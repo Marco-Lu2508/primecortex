@@ -1,0 +1,374 @@
+//! stdio transport: newline-delimited JSON-RPC over stdin/stdout.
+//!
+//! Dirigent spawns `primecortex acp` with piped stdio and speaks ACP
+//! v1 to it. Rules enforced here:
+//! - stdout carries ONLY JSON-RPC frames (one per line). Logs go to
+//!   stderr (the CLI wires `tracing` to stderr in ACP mode).
+//! - Outbound frames travel over an mpsc channel consumed by one
+//!   writer task (`write_all` + flush per frame), so the synchronous
+//!   wire callback in the server never blocks on I/O.
+//! - Requests (`id` + `method`) are dispatched to
+//!   [`AcpServer::handle`] on spawned tasks, so a `session/cancel`
+//!   notification (or a permission answer) is served while a prompt
+//!   turn runs. Notifications are handled inline.
+//! - Responses to agent→client requests (`session/request_permission`,
+//!   id present, no method) resolve the permission waiter.
+//! - Unparseable lines answer `-32700` (parse error) with `id: null`;
+//!   the transport keeps running.
+//! - EOF on stdin closes the writer channel; in-flight turns are
+//!   dropped when the process exits.
+
+use crate::server::{AcpServer, PARSE_ERROR, WireWriter};
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+
+/// Serve `server` over the process stdin/stdout until stdin EOF.
+///
+/// # Errors
+/// Returns an I/O error only when reading stdin or writing a response
+/// frame fails; per-line parse errors are answered in-band and do not
+/// end the loop.
+pub async fn serve_stdio(server: Arc<AcpServer>) -> std::io::Result<()> {
+    serve_stdio_over(server, tokio::io::stdin(), tokio::io::stdout()).await
+}
+
+/// Serve `server` over arbitrary byte streams (tests use in-memory pipes).
+///
+/// # Errors
+/// Same contract as [`serve_stdio`].
+pub async fn serve_stdio_over<R, W>(
+    server: Arc<AcpServer>,
+    reader: R,
+    writer: W,
+) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let frame_writer: WireWriter = Arc::new(move |frame| {
+        if let Ok(line) = serde_json::to_string(&frame) {
+            let _ = tx.send(line);
+        }
+    });
+    server.set_wire_writer(Arc::clone(&frame_writer));
+
+    let mut writer = writer;
+    let writer_task = tokio::spawn(async move {
+        while let Some(mut line) = rx.recv().await {
+            if !line.ends_with('\n') {
+                line.push('\n');
+            }
+            if writer.write_all(line.as_bytes()).await.is_err() {
+                break;
+            }
+            if writer.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut lines = BufReader::new(reader).lines();
+    let mut read_error: Option<std::io::Error> = None;
+    loop {
+        match lines.next_line().await {
+            Ok(Some(line)) => {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let value: serde_json::Value = match serde_json::from_str(&line) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        frame_writer(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": null,
+                            "error": {"code": PARSE_ERROR, "message": "parse error"},
+                        }));
+                        continue;
+                    }
+                };
+                let has_id = value.get("id").is_some();
+                let has_method = value.get("method").is_some();
+                if has_id && has_method {
+                    let srv = Arc::clone(&server);
+                    let respond: WireWriter = frame_writer.clone();
+                    tokio::spawn(async move {
+                        let response = srv.handle(&value).await;
+                        respond(response);
+                    });
+                } else if has_method {
+                    server.handle_notification(&value).await;
+                } else if has_id {
+                    // Response to an agent→client request (permission answer).
+                    server.resolve_wire_response(&value);
+                }
+                // Frames with neither id nor method are ignored.
+            }
+            Ok(None) => break,
+            Err(e) => {
+                read_error = Some(e);
+                break;
+            }
+        }
+    }
+    // Drop every writer clone so the writer task sees EOF once
+    // in-flight sends drain. A still-running turn may hold a clone via
+    // a spawned request task; bound the wait and abort instead of
+    // hanging the process shutdown.
+    server.clear_wire_writer();
+    drop(frame_writer);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), writer_task).await;
+    match read_error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use primecortex_core::AgentConfig;
+    use primecortex_provider::fake::FakeProvider;
+    use primecortex_tools::ToolRegistry;
+
+    fn server() -> Arc<AcpServer> {
+        Arc::new(AcpServer::new(
+            Arc::new(FakeProvider::text_only("stdio hello")),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            "/tmp",
+        ))
+    }
+
+    #[tokio::test]
+    async fn handle_distinguishes_requests_notifications_and_responses() {
+        let server = server();
+        // Request round-trip in-process (transport classification is
+        // exercised end-to-end by the CLI smoke test).
+        let out = server
+            .handle(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}))
+            .await;
+        assert_eq!(
+            out.pointer("/result/agentInfo/name")
+                .and_then(|v| v.as_str()),
+            Some("PrimeCortex")
+        );
+        // Unknown permission response id resolves nothing.
+        assert!(!server.resolve_wire_response(
+            &serde_json::json!({"jsonrpc":"2.0","id":"pc-perm-999","result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}),
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_stdio_permission_round_trip_over_pipes() {
+        use primecortex_provider::ProviderEvent;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        /// One gated `shell.run` call, then plain text.
+        struct ShellOnce(AtomicBool);
+        #[async_trait::async_trait]
+        impl primecortex_provider::Provider for ShellOnce {
+            fn slug(&self) -> &str {
+                "shell-once"
+            }
+            fn default_model(&self) -> &str {
+                "shell-once-model"
+            }
+            async fn stream(
+                &self,
+                _req: primecortex_provider::CompletionRequest,
+            ) -> primecortex_types::Result<
+                std::pin::Pin<
+                    Box<
+                        dyn futures::Stream<Item = primecortex_types::Result<ProviderEvent>> + Send,
+                    >,
+                >,
+            > {
+                let mut events = Vec::new();
+                if self.0.swap(true, Ordering::SeqCst) {
+                    events.push(Ok(ProviderEvent::TextDelta("after".to_owned())));
+                } else {
+                    events.push(Ok(ProviderEvent::ToolCall(
+                        primecortex_provider::ToolCallRequest {
+                            id: "c1".to_owned(),
+                            name: "shell.run".to_owned(),
+                            arguments: serde_json::json!({"command": "true"}),
+                        },
+                    )));
+                }
+                events.push(Ok(ProviderEvent::Done {
+                    finish_reason: "stop".to_owned(),
+                    prompt_tokens: Some(1),
+                    completion_tokens: Some(1),
+                }));
+                Ok(Box::pin(futures::stream::iter(events)))
+            }
+        }
+
+        let mut reg = primecortex_tools::ToolRegistry::new();
+        reg.register(Arc::new(primecortex_tools::builtins::ShellRunTool));
+        let server = Arc::new(AcpServer::new(
+            Arc::new(ShellOnce(AtomicBool::new(false))),
+            Arc::new(reg),
+            AgentConfig::default(),
+            "/tmp",
+        ));
+        let (client_read_end, server_write_end) = tokio::io::duplex(64 * 1024);
+        let (server_read_end, mut client_write_end) = tokio::io::duplex(64 * 1024);
+        let run_server = {
+            let srv = Arc::clone(&server);
+            tokio::spawn(
+                async move { serve_stdio_over(srv, server_read_end, server_write_end).await },
+            )
+        };
+        let mut client_read = client_read_end;
+        client_write_end
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"s1\",\"prompt\":\"run it\"}}\n")
+            .await
+            .expect("write prompt");
+
+        // Read frames until the permission request (or a timeout).
+        let mut collected = String::new();
+        let mut perm_id: Option<String> = None;
+        let mut buf = vec![0u8; 8192];
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while perm_id.is_none() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no permission request; got: {collected}"
+            );
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                client_read.read(&mut buf),
+            )
+            .await
+            {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    for line in collected.lines() {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                            if v.get("method").and_then(|m| m.as_str())
+                                == Some("session/request_permission")
+                            {
+                                perm_id = v.get("id").and_then(|i| i.as_str()).map(str::to_owned);
+                            }
+                        }
+                    }
+                }
+                Ok(Err(e)) => panic!("read: {e}"),
+                Err(_) => {}
+            }
+        }
+        let perm_id = perm_id.expect("permission request id");
+        assert!(
+            collected.contains("\"session/request_permission\""),
+            "permission request on the wire: {collected}"
+        );
+        // Host answers: allow_once.
+        let answer = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":\"{perm_id}\",\"result\":{{\"outcome\":{{\"outcome\":\"selected\",\"optionId\":\"allow_once\"}}}}}}\n"
+        );
+        client_write_end
+            .write_all(answer.as_bytes())
+            .await
+            .expect("write answer");
+
+        // Prompt result must arrive with end_turn.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut done = false;
+        while !done {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no prompt result; got: {collected}"
+            );
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                client_read.read(&mut buf),
+            )
+            .await
+            {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if collected.contains("\"stopReason\":\"end_turn\"") {
+                        done = true;
+                    }
+                }
+                Ok(Err(e)) => panic!("read: {e}"),
+                Err(_) => {}
+            }
+        }
+        assert!(done, "prompt completed after allow: {collected}");
+        drop(client_write_end);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), run_server).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_stdio_over_pipes_round_trip() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let server = server();
+        let (client_in_read, client_in_write) = tokio::io::duplex(64 * 1024);
+        let (server_in_read, mut server_in_write) = tokio::io::duplex(64 * 1024);
+        // Cross-wire: client writes go to the server reader; server
+        // writes go to the client reader.
+        let run_server = {
+            let srv = Arc::clone(&server);
+            tokio::spawn(
+                async move { serve_stdio_over(srv, server_in_read, client_in_write).await },
+            )
+        };
+        let mut client_read = client_in_read;
+        server_in_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
+            .await
+            .expect("write");
+        server_in_write
+            .write_all(b"not json\n")
+            .await
+            .expect("write");
+        server_in_write
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\"}}\n",
+            )
+            .await
+            .expect("write");
+
+        let mut buffer = vec![0u8; 8192];
+        let mut collected = String::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while collected.matches('\n').count() < 3 {
+            if tokio::time::Instant::now() > deadline {
+                panic!("timed out waiting for frames; got: {collected}");
+            }
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                client_read.read(&mut buffer),
+            )
+            .await
+            {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => collected.push_str(&String::from_utf8_lossy(&buffer[..n])),
+                Ok(Err(e)) => panic!("read: {e}"),
+                Err(_) => {}
+            }
+        }
+        assert!(
+            collected.contains("\"agentInfo\""),
+            "initialize answer: {collected}"
+        );
+        assert!(
+            collected.contains("\"code\":-32700") || collected.contains("\"code\": -32700"),
+            "parse error frame: {collected}"
+        );
+        assert!(
+            collected.contains("\"sessionId\""),
+            "session/new answer: {collected}"
+        );
+        drop(server_in_write);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), run_server).await;
+    }
+}

@@ -10,6 +10,7 @@
 //! Without an API key the binary runs the deterministic fake provider so
 //! `primecortex eval` and smoke tests work offline.
 
+use primecortex_acp::AcpServer;
 use primecortex_core::{Agent, AgentConfig};
 use primecortex_eval::{Scenario, run_scenarios};
 use primecortex_provider::Provider;
@@ -58,10 +59,19 @@ fn agent_config() -> AgentConfig {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter("primecortex=info")
-        .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // ACP mode: stdout is the JSON-RPC wire, so logs MUST go to stderr.
+    let acp_mode = matches!(
+        args.first().map(String::as_str),
+        Some("acp") | Some("serve")
+    );
+    let subscriber = tracing_subscriber::fmt().with_env_filter("primecortex=info");
+    if acp_mode {
+        // stdout is the JSON-RPC wire; tracing to stderr only.
+        subscriber.with_writer(std::io::stderr).init();
+    } else {
+        subscriber.init();
+    }
     let cwd = std::env::current_dir()?.to_string_lossy().into_owned();
     let provider: Arc<dyn Provider> = live_provider().map_or_else(fake_provider, |p| p);
     let tools = registry();
@@ -80,11 +90,16 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Some("serve") | Some("acp") => {
-            println!(
-                "PrimeCortex ACP facade ready (provider={}, model={}). stdin/stdout transport lands with the Dirigent driver wave; use `primecortex repl` meanwhile.",
+            // Real ACP agent: newline-delimited JSON-RPC over stdio
+            // (Dirigent / agent-client-protocol v1). stdout is the
+            // wire — nothing else may print there.
+            eprintln!(
+                "PrimeCortex ACP ready (provider={}, model={}); serving JSON-RPC on stdin/stdout",
                 provider.slug(),
                 provider.default_model()
             );
+            let server = Arc::new(AcpServer::new(provider, tools, cfg, cwd));
+            primecortex_acp::serve_stdio(server).await?;
         }
         Some("repl") | None => {
             println!(
