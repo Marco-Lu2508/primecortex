@@ -815,7 +815,9 @@ name = "primecortex-eval"
 version = "0.1.0"
 dependencies = [
  "primecortex-core",
+ "primecortex-memory",
  "primecortex-provider",
+ "primecortex-skills",
  "primecortex-tools",
  "primecortex-types",
  "serde",

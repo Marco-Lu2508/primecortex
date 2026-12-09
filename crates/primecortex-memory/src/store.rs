@@ -1,8 +1,32 @@
-//! SQLite-backed memory store with FTS5 recall.
+//! SQLite-backed memory store: hybrid recall (FTS5 + recency + confidence),
+//! dedup-on-upsert, decay, tag filtering and the knowledge-graph edges.
+//!
+//! Storage notes:
+//! - `memory_entries` is the source of truth. `memory_fts` is an external-
+//!   content FTS5 index kept in sync by AFTER INSERT/UPDATE/DELETE triggers
+//!   (the scaffold synced manually; triggers make every path — upsert,
+//!   dedup-merge, decay — consistent by construction).
+//! - `normalized_text` + a partial unique index implement dedup: a second
+//!   upsert of the same normalized text + kind merges into the existing row
+//!   (confidence boost) instead of duplicating it.
+//! - Existing scaffold databases migrate in place: `open` adds missing
+//!   columns/indexes/tables idempotently, then backfills + dedupes.
 
+use crate::graph::{Relation, RelationKind};
+use crate::rank::{
+    RecallQuery, ScoredEntry, fts_match_query, normalize_bm25, normalize_text, passes_tag_filter,
+    score_hit, tag_overlap,
+};
 use primecortex_types::{MemoryEntry, MemoryKind, PrimeCortexError, Result};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
+
+/// Confidence gained when a duplicate upsert merges into an existing entry.
+pub const DEDUP_BOOST: f32 = 0.08;
+/// Confidence gained per explicit [`MemoryStore::reinforce`].
+pub const REINFORCE_STEP: f32 = 0.05;
+/// Default candidate pool for hybrid recall before the caller's `limit` cut.
+const CANDIDATE_CAP: usize = 500;
 
 /// Local-first memory store.
 pub struct MemoryStore {
@@ -14,6 +38,7 @@ CREATE TABLE IF NOT EXISTS memory_entries (
     id TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
     text TEXT NOT NULL,
+    normalized_text TEXT NOT NULL DEFAULT '',
     tags_json TEXT NOT NULL DEFAULT '[]',
     confidence REAL NOT NULL,
     created_at INTEGER NOT NULL,
@@ -21,16 +46,45 @@ CREATE TABLE IF NOT EXISTS memory_entries (
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts
     USING fts5(id UNINDEXED, text, content='memory_entries', content_rowid='rowid');
+CREATE TABLE IF NOT EXISTS memory_relations (
+    entry_id TEXT NOT NULL,
+    relation TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    weight REAL NOT NULL DEFAULT 1.0,
+    PRIMARY KEY (entry_id, relation, target_id)
+);
+CREATE INDEX IF NOT EXISTS idx_memory_relations_target
+    ON memory_relations (target_id);
+";
+
+const TRIGGERS: &str = "
+CREATE TRIGGER IF NOT EXISTS memory_entries_ai AFTER INSERT ON memory_entries BEGIN
+    INSERT INTO memory_fts(rowid, id, text) VALUES (new.rowid, new.id, new.text);
+END;
+CREATE TRIGGER IF NOT EXISTS memory_entries_au AFTER UPDATE ON memory_entries BEGIN
+    INSERT INTO memory_fts(memory_fts, rowid, id, text) VALUES ('delete', old.rowid, old.id, old.text);
+    INSERT INTO memory_fts(rowid, id, text) VALUES (new.rowid, new.id, new.text);
+END;
+CREATE TRIGGER IF NOT EXISTS memory_entries_ad AFTER DELETE ON memory_entries BEGIN
+    INSERT INTO memory_fts(memory_fts, rowid, id, text) VALUES ('delete', old.rowid, old.id, old.text);
+END;
 ";
 
 impl MemoryStore {
     /// Open (creating if needed) the store at `path`, or in-memory for `:memory:`.
+    ///
+    /// Migration is idempotent: missing columns/indexes/tables are added,
+    /// `normalized_text` is backfilled for pre-existing rows, FTS is rebuilt
+    /// once (so trigger-era rows and scaffold-era rows share one index), and
+    /// legacy duplicates merge under the same rule as [`MemoryStore::upsert`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let conn =
             Connection::open(path).map_err(|e| PrimeCortexError::Storage(format!("open: {e}")))?;
         conn.execute_batch(SCHEMA)
             .map_err(|e| PrimeCortexError::Storage(format!("schema: {e}")))?;
-        Ok(Self { conn })
+        let store = Self { conn };
+        store.migrate()?;
+        Ok(store)
     }
 
     /// An ephemeral in-memory store (tests, evals).
@@ -38,17 +92,275 @@ impl MemoryStore {
         Self::open(":memory:")
     }
 
-    /// Insert or replace one entry and index it for FTS recall.
-    pub fn upsert(&self, entry: &MemoryEntry) -> Result<()> {
+    fn migrate(&self) -> Result<()> {
+        // Column added after the scaffold schema; ADD COLUMN is a no-op-safe
+        // way to evolve existing files (duplicate-column errors are ignored
+        // only for this exact column).
+        match self.conn.execute(
+            "ALTER TABLE memory_entries ADD COLUMN normalized_text TEXT NOT NULL DEFAULT ''",
+            [],
+        ) {
+            Ok(_) => {}
+            Err(e) if e.to_string().contains("duplicate column") => {}
+            Err(e) => return Err(storage(e)),
+        }
+        // Backfill rows written before normalized_text existed.
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, text FROM memory_entries WHERE normalized_text = ''")
+            .map_err(storage)?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(storage)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        drop(stmt);
+        for (id, text) in rows {
+            self.conn
+                .execute(
+                    "UPDATE memory_entries SET normalized_text = ?1 WHERE id = ?2",
+                    params![normalize_text(&text), id],
+                )
+                .map_err(storage)?;
+        }
+        self.conn
+            .execute_batch(TRIGGERS)
+            .map_err(|e| PrimeCortexError::Storage(format!("triggers: {e}")))?;
+        // One rebuild unifies rows indexed by the old manual path with rows
+        // the triggers will index from now on.
+        self.conn
+            .execute("INSERT INTO memory_fts(memory_fts) VALUES ('rebuild')", [])
+            .map_err(storage)?;
+        self.dedupe_existing()?;
+        self.conn
+            .execute_batch(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_dedup
+                 ON memory_entries (kind, normalized_text)
+                 WHERE normalized_text <> '';",
+            )
+            .map_err(|e| PrimeCortexError::Storage(format!("dedup index: {e}")))?;
+        Ok(())
+    }
+
+    /// Merge pre-existing duplicate (kind, normalized text) rows: the most
+    /// recently used row survives with max confidence + boost; relations of
+    /// merged rows are re-pointed at the survivor.
+    fn dedupe_existing(&self) -> Result<()> {
+        // Iterate dup groups until none remain (bounded: groups shrink by >=1).
+        for _ in 0..10_000 {
+            let group: Option<(String, String)> = self
+                .conn
+                .query_row(
+                    "SELECT kind, normalized_text FROM memory_entries
+                     WHERE normalized_text <> ''
+                     GROUP BY kind, normalized_text HAVING COUNT(*) > 1 LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(storage)?;
+            let Some((kind, norm)) = group else { break };
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, confidence, last_used_at, created_at FROM memory_entries
+                     WHERE kind = ?1 AND normalized_text = ?2
+                     ORDER BY last_used_at DESC, confidence DESC, rowid DESC",
+                )
+                .map_err(storage)?;
+            let members: Vec<(String, f64, i64, i64)> = stmt
+                .query_map(params![kind, norm], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .map_err(storage)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(storage)?;
+            drop(stmt);
+            let Some((keep_id, keep_conf, keep_used, keep_created)) = members.first() else {
+                break;
+            };
+            let keep_id = keep_id.clone();
+            let mut merged_conf = *keep_conf;
+            let mut merged_used = *keep_used;
+            let mut merged_created = *keep_created;
+            for (mid, mconf, mused, mcreated) in &members[1..] {
+                merged_conf = merged_conf.max(*mconf);
+                merged_used = merged_used.max(*mused);
+                merged_created = merged_created.min(*mcreated);
+                // Re-point each edge individually: a bulk UPDATE can violate
+                // the relation PK when the survivor already has the same
+                // (relation, other-end) edge. Colliding edges keep the
+                // stronger weight instead of failing the migration.
+                let outgoing: Vec<(String, String, f64)> = {
+                    let mut s = self
+                        .conn
+                        .prepare(
+                            "SELECT relation, target_id, weight FROM memory_relations WHERE entry_id = ?1",
+                        )
+                        .map_err(storage)?;
+                    s.query_map(params![mid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                        .map_err(storage)?
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .map_err(storage)?
+                };
+                for (rel, tgt, w) in outgoing {
+                    let tgt = if tgt == *mid { keep_id.clone() } else { tgt };
+                    if tgt == keep_id {
+                        continue; // would become a self-edge on the survivor
+                    }
+                    let existing: Option<f64> = self
+                        .conn
+                        .query_row(
+                            "SELECT weight FROM memory_relations
+                             WHERE entry_id = ?1 AND relation = ?2 AND target_id = ?3",
+                            params![keep_id, rel, tgt],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(storage)?;
+                    let best = existing.map_or(w, |e| e.max(w));
+                    self.conn
+                        .execute(
+                            "INSERT OR REPLACE INTO memory_relations (entry_id, relation, target_id, weight)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![keep_id, rel, tgt, best],
+                        )
+                        .map_err(storage)?;
+                }
+                self.conn
+                    .execute(
+                        "DELETE FROM memory_relations WHERE entry_id = ?1",
+                        params![mid],
+                    )
+                    .map_err(storage)?;
+                let incoming: Vec<(String, String, f64)> = {
+                    let mut s = self
+                        .conn
+                        .prepare(
+                            "SELECT entry_id, relation, weight FROM memory_relations WHERE target_id = ?1",
+                        )
+                        .map_err(storage)?;
+                    s.query_map(params![mid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                        .map_err(storage)?
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .map_err(storage)?
+                };
+                for (src, rel, w) in incoming {
+                    if src == keep_id || src == *mid {
+                        continue; // survivor self-edge or the merged row itself
+                    }
+                    let existing: Option<f64> = self
+                        .conn
+                        .query_row(
+                            "SELECT weight FROM memory_relations
+                             WHERE entry_id = ?1 AND relation = ?2 AND target_id = ?3",
+                            params![src, rel, keep_id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(storage)?;
+                    let best = existing.map_or(w, |e| e.max(w));
+                    self.conn
+                        .execute(
+                            "INSERT OR REPLACE INTO memory_relations (entry_id, relation, target_id, weight)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![src, rel, keep_id, best],
+                        )
+                        .map_err(storage)?;
+                }
+                self.conn
+                    .execute(
+                        "DELETE FROM memory_relations WHERE target_id = ?1",
+                        params![mid],
+                    )
+                    .map_err(storage)?;
+                self.conn
+                    .execute("DELETE FROM memory_entries WHERE id = ?1", params![mid])
+                    .map_err(storage)?;
+            }
+            let _ = self.conn.execute(
+                "DELETE FROM memory_relations WHERE entry_id = target_id",
+                [],
+            );
+            let boosted = (merged_conf as f32 + DEDUP_BOOST).min(1.0);
+            self.conn
+                .execute(
+                    "UPDATE memory_entries SET confidence = ?1, last_used_at = ?2, created_at = ?3 WHERE id = ?4",
+                    params![f64::from(boosted), merged_used, merged_created, keep_id],
+                )
+                .map_err(storage)?;
+        }
+        Ok(())
+    }
+
+    /// Insert an entry, or merge it into an existing one when another entry
+    /// already carries the same normalized text + kind. A merge keeps the
+    /// existing id, takes `max(confidence)` plus [`DEDUP_BOOST`] (capped at
+    /// 1.0), unions the tags, and refreshes `last_used_at` — recurrence is
+    /// evidence, not a duplicate row. Entries whose text normalizes to empty
+    /// never dedup. Re-upserting the *same id* is a plain replace.
+    ///
+    /// Returns the id of the row that now holds the entry.
+    pub fn upsert(&self, entry: &MemoryEntry) -> Result<String> {
         let tags = serde_json::to_string(&entry.tags)?;
+        let norm = normalize_text(&entry.text);
+        let kind = kind_str(entry.kind);
+        if !norm.is_empty() {
+            let existing: Option<(String, f64, String)> = self
+                .conn
+                .query_row(
+                    "SELECT id, confidence, tags_json FROM memory_entries
+                     WHERE kind = ?1 AND normalized_text = ?2 AND id <> ?3",
+                    params![kind, norm, entry.id.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(storage)?;
+            if let Some((keep_id, keep_conf, keep_tags_json)) = existing {
+                let mut merged_tags: Vec<String> =
+                    serde_json::from_str(&keep_tags_json).unwrap_or_default();
+                for t in &entry.tags {
+                    if !merged_tags.iter().any(|m| m.eq_ignore_ascii_case(t)) {
+                        merged_tags.push(t.clone());
+                    }
+                }
+                let merged_tags_json = serde_json::to_string(&merged_tags)?;
+                let boosted = (keep_conf as f32).max(entry.confidence) + DEDUP_BOOST;
+                self.conn
+                    .execute(
+                        "UPDATE memory_entries
+                         SET confidence = ?1, tags_json = ?2, last_used_at = ?3, text = ?4
+                         WHERE id = ?5",
+                        params![
+                            f64::from(boosted.min(1.0)),
+                            merged_tags_json,
+                            entry.last_used_at,
+                            entry.text,
+                            keep_id,
+                        ],
+                    )
+                    .map_err(storage)?;
+                // If the caller carried a different id, retire that stray row
+                // so the dedup key stays unique.
+                self.conn
+                    .execute(
+                        "DELETE FROM memory_entries WHERE id = ?1 AND id <> ?2",
+                        params![entry.id.to_string(), keep_id],
+                    )
+                    .map_err(storage)?;
+                return Ok(keep_id);
+            }
+        }
         self.conn
             .execute(
-                "INSERT OR REPLACE INTO memory_entries (id, kind, text, tags_json, confidence, created_at, last_used_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT OR REPLACE INTO memory_entries
+                    (id, kind, text, normalized_text, tags_json, confidence, created_at, last_used_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     entry.id.to_string(),
-                    kind_str(entry.kind),
+                    kind,
                     entry.text,
+                    norm,
                     tags,
                     f64::from(entry.confidence),
                     entry.created_at,
@@ -56,58 +368,122 @@ impl MemoryStore {
                 ],
             )
             .map_err(storage)?;
-        self.conn
-            .execute(
-                "INSERT OR REPLACE INTO memory_fts (rowid, id, text) VALUES ((SELECT rowid FROM memory_entries WHERE id = ?1), ?1, ?2)",
-                params![entry.id.to_string(), entry.text],
-            )
-            .map_err(storage)?;
-        Ok(())
+        Ok(entry.id.to_string())
     }
 
-    /// Hybrid recall, phase 1: FTS5 full-text match ordered by confidence.
-    /// Empty query returns the most recently used entries.
+    /// Hybrid recall: FTS5 relevance + recency + confidence (+ tag overlap),
+    /// combined by [`RecallQuery`] weights and sorted by total score.
+    ///
+    /// - Non-empty query: FTS5 MATCH candidates ranked by the hybrid score.
+    /// - Empty query: all entries ranked by score (text term neutral 1.0).
+    /// - Tag filter: entries must carry at least one of `query.tags`.
+    /// - `limit` caps the returned list (clamped to 1..=100).
+    pub fn recall_scored(
+        &self,
+        query: &RecallQuery,
+        limit: usize,
+    ) -> Result<Vec<ScoredEntry<MemoryEntry>>> {
+        let limit = limit.clamp(1, 100);
+        let cap = i64::try_from(CANDIDATE_CAP.max(limit)).unwrap_or(500);
+        let mut scored: Vec<ScoredEntry<MemoryEntry>> = match fts_match_query(&query.query) {
+            Some(match_expr) => {
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT e.id, e.kind, e.text, e.tags_json, e.confidence, e.created_at, e.last_used_at, bm25(memory_fts)
+                         FROM memory_fts JOIN memory_entries e ON e.id = memory_fts.id
+                         WHERE memory_fts MATCH ?1
+                         ORDER BY bm25(memory_fts) ASC LIMIT ?2",
+                    )
+                    .map_err(storage)?;
+                let rows = stmt
+                    .query_map(params![match_expr, cap], map_scored_row)
+                    .map_err(storage)?;
+                let mut raw: Vec<(MemoryEntry, f64)> = Vec::new();
+                for r in rows {
+                    let (entry, bm) = r.map_err(storage)?;
+                    if passes_tag_filter(&entry.tags, &query.tags) {
+                        raw.push((entry, bm));
+                    }
+                }
+                let rels = normalize_bm25(&raw.iter().map(|(_, b)| *b).collect::<Vec<_>>());
+                raw.into_iter()
+                    .zip(rels)
+                    .map(|((entry, bm), rel)| {
+                        let score = score_hit(
+                            rel,
+                            entry.confidence,
+                            entry.last_used_at,
+                            tag_overlap(&entry.tags, &query.tags),
+                            query,
+                        );
+                        ScoredEntry {
+                            entry,
+                            score,
+                            bm25: Some(bm),
+                        }
+                    })
+                    .collect()
+            }
+            None => {
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at
+                         FROM memory_entries ORDER BY last_used_at DESC LIMIT ?1",
+                    )
+                    .map_err(storage)?;
+                let rows = stmt.query_map(params![cap], map_row).map_err(storage)?;
+                let mut out = Vec::new();
+                for r in rows {
+                    let entry = row_to_entry(r.map_err(storage)?)?;
+                    if !passes_tag_filter(&entry.tags, &query.tags) {
+                        continue;
+                    }
+                    let score = score_hit(
+                        1.0,
+                        entry.confidence,
+                        entry.last_used_at,
+                        tag_overlap(&entry.tags, &query.tags),
+                        query,
+                    );
+                    out.push(ScoredEntry {
+                        entry,
+                        score,
+                        bm25: None,
+                    });
+                }
+                out
+            }
+        };
+        scored.sort_by(|a, b| {
+            b.score
+                .total
+                .partial_cmp(&a.score.total)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.entry.last_used_at.cmp(&a.entry.last_used_at))
+                .then_with(|| {
+                    b.entry
+                        .confidence
+                        .partial_cmp(&a.entry.confidence)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.entry.id.to_string().cmp(&b.entry.id.to_string()))
+        });
+        scored.truncate(limit);
+        Ok(scored)
+    }
+
+    /// Compatibility wrapper: ranked entries only (no scores), using the
+    /// default weights evaluated now. Kept so existing callers keep working.
     pub fn recall(&self, query: &str, limit: usize) -> Result<Vec<MemoryEntry>> {
-        let limit = i64::try_from(limit.min(100)).unwrap_or(100);
-        let mut stmt = if query.trim().is_empty() {
-            self.conn
-                .prepare(
-                    "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at
-                     FROM memory_entries ORDER BY last_used_at DESC, confidence DESC LIMIT ?1",
-                )
-                .map_err(storage)?
-        } else {
-            self.conn
-                .prepare(
-                    "SELECT e.id, e.kind, e.text, e.tags_json, e.confidence, e.created_at, e.last_used_at
-                     FROM memory_fts f JOIN memory_entries e ON e.id = f.id
-                     WHERE memory_fts MATCH ?1
-                     ORDER BY e.confidence DESC, e.last_used_at DESC LIMIT ?2",
-                )
-                .map_err(storage)?
-        };
-        let rows = if query.trim().is_empty() {
-            stmt.query_map(params![limit], map_row).map_err(storage)?
-        } else {
-            stmt.query_map(params![query.to_owned(), limit], map_row)
-                .map_err(storage)?
-        };
-        let mut out = Vec::new();
-        for r in rows {
-            let (id, kind, text, tags_json, conf, created, used) = r.map_err(storage)?;
-            out.push(MemoryEntry {
-                id: id
-                    .parse()
-                    .map_err(|_| PrimeCortexError::Storage("corrupt memory id".into()))?,
-                kind: kind_from_str(&kind),
-                text,
-                tags: serde_json::from_str(&tags_json).unwrap_or_default(),
-                confidence: conf as f32,
-                created_at: created,
-                last_used_at: used,
-            });
-        }
-        Ok(out)
+        let now = chrono::Utc::now().timestamp();
+        let q = RecallQuery::at(query, now);
+        Ok(self
+            .recall_scored(&q, limit)?
+            .into_iter()
+            .map(|s| s.entry)
+            .collect())
     }
 
     /// Reinforce an entry after successful reuse (raises confidence, bumps time).
@@ -115,11 +491,150 @@ impl MemoryStore {
         let now = chrono::Utc::now().timestamp();
         self.conn
             .execute(
-                "UPDATE memory_entries SET confidence = MIN(1.0, confidence + 0.05), last_used_at = ?1 WHERE id = ?2",
-                params![now, id],
+                "UPDATE memory_entries SET confidence = MIN(1.0, confidence + ?1), last_used_at = ?2 WHERE id = ?3",
+                params![f64::from(REINFORCE_STEP), now, id],
             )
             .map_err(storage)?;
         Ok(())
+    }
+
+    /// Decay stale entries in place: every entry not used for at least
+    /// `min_age_secs` gets its stored confidence multiplied by the recency
+    /// decay factor (floored at `floor`). Returns how many rows changed.
+    ///
+    /// Ranking already discounts age via the recency term; this is the
+    /// persisted counterpart for long-term hygiene (curator-style).
+    pub fn decay_stale(
+        &self,
+        now: i64,
+        half_life_secs: i64,
+        min_age_secs: i64,
+        floor: f32,
+    ) -> Result<usize> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, confidence, last_used_at FROM memory_entries WHERE last_used_at < ?1",
+            )
+            .map_err(storage)?;
+        let rows: Vec<(String, f64, i64)> = stmt
+            .query_map(params![now - min_age_secs], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(storage)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        drop(stmt);
+        let mut changed = 0usize;
+        for (id, conf, used) in rows {
+            let factor = crate::rank::decay_factor(now - used, half_life_secs, floor);
+            if factor >= 0.999 {
+                continue;
+            }
+            let next = ((conf as f32) * factor).clamp(0.0, 1.0);
+            self.conn
+                .execute(
+                    "UPDATE memory_entries SET confidence = ?1 WHERE id = ?2",
+                    params![f64::from(next), id],
+                )
+                .map_err(storage)?;
+            changed += 1;
+        }
+        Ok(changed)
+    }
+
+    /// Fetch one entry by id.
+    pub fn get(&self, id: &str) -> Result<Option<MemoryEntry>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at
+                 FROM memory_entries WHERE id = ?1",
+                params![id],
+                map_row,
+            )
+            .optional()
+            .map_err(storage)?;
+        match row {
+            Some(r) => Ok(Some(row_to_entry(r)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Add (or replace) a knowledge-graph edge. Both endpoints must exist;
+    /// self-edges are rejected. Re-adding the same edge replaces its weight.
+    pub fn add_relation(
+        &self,
+        entry_id: &str,
+        relation: RelationKind,
+        target_id: &str,
+        weight: f32,
+    ) -> Result<()> {
+        if entry_id == target_id {
+            return Err(PrimeCortexError::InvalidInput(
+                "memory relation must not be a self-edge".into(),
+            ));
+        }
+        for endpoint in [entry_id, target_id] {
+            let exists: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM memory_entries WHERE id = ?1",
+                    params![endpoint],
+                    |r| r.get(0),
+                )
+                .map_err(storage)?;
+            if exists == 0 {
+                return Err(PrimeCortexError::NotFound(format!(
+                    "memory entry not found: {endpoint}"
+                )));
+            }
+        }
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO memory_relations (entry_id, relation, target_id, weight)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![entry_id, relation.as_str(), target_id, f64::from(weight)],
+            )
+            .map_err(storage)?;
+        Ok(())
+    }
+
+    /// All outgoing edges of one entry, ordered by relation then target.
+    pub fn relations_of(&self, entry_id: &str) -> Result<Vec<Relation>> {
+        self.query_relations(
+            "SELECT entry_id, relation, target_id, weight FROM memory_relations
+             WHERE entry_id = ?1 ORDER BY relation, target_id",
+            params![entry_id],
+        )
+    }
+
+    /// All incoming edges pointing at one entry.
+    pub fn relations_to(&self, target_id: &str) -> Result<Vec<Relation>> {
+        self.query_relations(
+            "SELECT entry_id, relation, target_id, weight FROM memory_relations
+             WHERE target_id = ?1 ORDER BY relation, entry_id",
+            params![target_id],
+        )
+    }
+
+    /// All edges of one kind (e.g. every `contradicts` edge), weight-desc.
+    pub fn relations_by_kind(&self, relation: RelationKind) -> Result<Vec<Relation>> {
+        self.query_relations(
+            "SELECT entry_id, relation, target_id, weight FROM memory_relations
+             WHERE relation = ?1 ORDER BY weight DESC, entry_id, target_id",
+            params![relation.as_str()],
+        )
+    }
+
+    fn query_relations(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<Relation>> {
+        let mut stmt = self.conn.prepare(sql).map_err(storage)?;
+        let rows = stmt.query_map(params, map_relation).map_err(storage)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(storage)?);
+        }
+        Ok(out)
     }
 
     /// Number of stored entries.
@@ -155,6 +670,56 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRow> {
     ))
 }
 
+fn map_scored_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(MemoryEntry, f64)> {
+    let id: String = row.get(0)?;
+    let kind: String = row.get(1)?;
+    let text: String = row.get(2)?;
+    let tags_json: String = row.get(3)?;
+    let conf: f64 = row.get(4)?;
+    let created: i64 = row.get(5)?;
+    let used: i64 = row.get(6)?;
+    let bm25: f64 = row.get(7)?;
+    let entry = MemoryEntry {
+        id: id.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
+        kind: kind_from_str(&kind),
+        text,
+        tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+        confidence: conf as f32,
+        created_at: created,
+        last_used_at: used,
+    };
+    Ok((entry, bm25))
+}
+
+fn map_relation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Relation> {
+    let entry_id: String = row.get(0)?;
+    let relation: String = row.get(1)?;
+    let target_id: String = row.get(2)?;
+    let weight: f64 = row.get(3)?;
+    Ok(Relation {
+        entry_id,
+        relation: RelationKind::from_str_lossy(&relation),
+        target_id,
+        weight: weight as f32,
+    })
+}
+
+fn row_to_entry(
+    (id, kind, text, tags_json, conf, created, used): MemoryRow,
+) -> Result<MemoryEntry> {
+    Ok(MemoryEntry {
+        id: id
+            .parse()
+            .map_err(|_| PrimeCortexError::Storage("corrupt memory id".into()))?,
+        kind: kind_from_str(&kind),
+        text,
+        tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+        confidence: conf as f32,
+        created_at: created,
+        last_used_at: used,
+    })
+}
+
 fn kind_str(k: MemoryKind) -> &'static str {
     match k {
         MemoryKind::Fact => "fact",
@@ -176,9 +741,36 @@ fn kind_from_str(s: &str) -> MemoryKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rank::RankWeights;
+
+    const NOW: i64 = 1_700_000_000;
+    const DAY: i64 = 24 * 3600;
+
+    fn entry(kind: MemoryKind, text: &str, conf: f32, used: i64) -> MemoryEntry {
+        let mut e = MemoryEntry::new(kind, text);
+        e.confidence = conf;
+        e.created_at = used - 10 * DAY;
+        e.last_used_at = used;
+        e
+    }
+
+    fn filler_store() -> MemoryStore {
+        // Filler rows give bm25 a sane IDF so text relevance differentiates.
+        let store = MemoryStore::in_memory().expect("store");
+        for i in 0..20 {
+            let mut f = MemoryEntry::new(
+                MemoryKind::Fact,
+                format!("filler doc {i} gardening cooking travel music"),
+            );
+            f.confidence = 0.5;
+            f.last_used_at = NOW;
+            store.upsert(&f).expect("filler");
+        }
+        store
+    }
 
     #[test]
-    fn upsert_then_fts_recall() {
+    fn upsert_then_fts_recall_still_works() {
         let store = MemoryStore::in_memory().expect("store");
         store
             .upsert(&MemoryEntry::new(
@@ -208,5 +800,225 @@ mod tests {
         store.reinforce(&id).expect("reinforce");
         let hits = store.recall("", 5).expect("recall");
         assert!(hits[0].confidence > 0.5);
+    }
+
+    #[test]
+    fn hybrid_ranking_prefers_relevant_fresh_confident() {
+        let store = filler_store();
+        // Strong text match (all three query terms), fresh, confident.
+        store
+            .upsert(&entry(
+                MemoryKind::Fact,
+                "database migration rollback plan",
+                0.9,
+                NOW,
+            ))
+            .expect("a");
+        // Weak text match (one term), equally fresh/confident.
+        store
+            .upsert(&entry(MemoryKind::Fact, "database", 0.9, NOW))
+            .expect("b");
+        // Strong text match but stale and unconfident.
+        store
+            .upsert(&entry(
+                MemoryKind::Fact,
+                "database migration rollback notes",
+                0.1,
+                NOW - 180 * DAY,
+            ))
+            .expect("c");
+        let query = RecallQuery::at("database migration rollback", NOW);
+        let hits = store.recall_scored(&query, 3).expect("recall");
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].entry.text, "database migration rollback plan");
+        assert_eq!(hits[2].entry.confidence, 0.1);
+        assert!(hits[0].score.total > hits[1].score.total);
+        assert!(hits[1].score.total > hits[2].score.total);
+        assert!(hits[0].score.text >= hits[1].score.text);
+        assert!(hits[0].score.recency > hits[2].score.recency);
+    }
+
+    #[test]
+    fn weights_can_make_recency_decide() {
+        let store = filler_store();
+        store
+            .upsert(&entry(
+                MemoryKind::Fact,
+                "database migration rollback plan",
+                0.9,
+                NOW - 180 * DAY,
+            ))
+            .expect("old strong");
+        store
+            .upsert(&entry(MemoryKind::Fact, "database", 0.9, NOW))
+            .expect("fresh weak");
+        // Text term disabled: freshness alone must flip the order.
+        let mut query = RecallQuery::at("database migration rollback", NOW);
+        query.weights = RankWeights {
+            text: 0.0,
+            recency: 1.0,
+            confidence: 0.0,
+            tag: 0.0,
+        };
+        let hits = store.recall_scored(&query, 2).expect("recall");
+        assert_eq!(hits[0].entry.text, "database");
+    }
+
+    #[test]
+    fn tag_filter_excludes_non_matching() {
+        let store = MemoryStore::in_memory().expect("store");
+        let mut a = entry(MemoryKind::Fact, "deploy uses blue green", 0.9, NOW);
+        a.tags = vec!["project:example".into()];
+        let mut b = entry(MemoryKind::Fact, "deploy checklist", 0.9, NOW);
+        b.tags = vec!["project:other".into()];
+        store.upsert(&a).expect("a");
+        store.upsert(&b).expect("b");
+        let mut query = RecallQuery::at("deploy", NOW);
+        query.tags = vec!["project:example".into()];
+        let hits = store.recall_scored(&query, 5).expect("recall");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entry.text, "deploy uses blue green");
+        // Empty query + tag filter behaves the same way.
+        let mut q2 = RecallQuery::at("", NOW);
+        q2.tags = vec!["PROJECT:OTHER".into()];
+        let hits2 = store.recall_scored(&q2, 5).expect("recall");
+        assert_eq!(hits2.len(), 1);
+    }
+
+    #[test]
+    fn dedup_merges_same_normalized_text_and_kind() {
+        let store = MemoryStore::in_memory().expect("store");
+        let first = entry(MemoryKind::Lesson, "Always run CLIPPY!", 0.5, NOW - DAY);
+        let first_id = first.id.to_string();
+        store.upsert(&first).expect("first");
+        let mut dupe = entry(MemoryKind::Lesson, "always  run clippy", 0.6, NOW);
+        dupe.tags = vec!["ci".into()];
+        let kept = store.upsert(&dupe).expect("dupe");
+        assert_eq!(kept, first_id, "merge must keep the surviving row id");
+        assert_eq!(store.len().expect("len"), 1);
+        let merged = store.get(&first_id).expect("get").expect("row");
+        assert!(
+            (merged.confidence - 0.68).abs() < 1e-6,
+            "max(0.5,0.6)+0.08: {}",
+            merged.confidence
+        );
+        assert_eq!(merged.last_used_at, NOW);
+        assert_eq!(merged.tags, vec!["ci".to_owned()]);
+        // Same text, different kind: NOT a duplicate.
+        store
+            .upsert(&entry(MemoryKind::Fact, "always run clippy", 0.5, NOW))
+            .expect("other kind");
+        assert_eq!(store.len().expect("len"), 2);
+        // Text normalizing to empty never dedups.
+        store
+            .upsert(&entry(MemoryKind::Fact, "!!!", 0.5, NOW))
+            .expect("bang1");
+        store
+            .upsert(&entry(MemoryKind::Fact, "???", 0.5, NOW))
+            .expect("bang2");
+        assert_eq!(store.len().expect("len"), 4);
+    }
+
+    #[test]
+    fn decay_stale_lowers_old_confidence_only() {
+        let store = MemoryStore::in_memory().expect("store");
+        store
+            .upsert(&entry(MemoryKind::Fact, "fresh fact", 0.8, NOW))
+            .expect("fresh");
+        store
+            .upsert(&entry(MemoryKind::Fact, "stale fact", 0.8, NOW - 60 * DAY))
+            .expect("stale");
+        let changed = store
+            .decay_stale(NOW, 30 * DAY, 7 * DAY, 0.0)
+            .expect("decay");
+        assert_eq!(changed, 1);
+        let all = store.recall("", 5).expect("recall");
+        let stale = all
+            .iter()
+            .find(|e| e.text == "stale fact")
+            .expect("stale row");
+        let fresh = all
+            .iter()
+            .find(|e| e.text == "fresh fact")
+            .expect("fresh row");
+        // 60 days at 30-day half-life -> factor 0.25 -> 0.8 * 0.25 = 0.2
+        assert!(
+            (stale.confidence - 0.2).abs() < 1e-5,
+            "stale conf {}",
+            stale.confidence
+        );
+        assert_eq!(fresh.confidence, 0.8);
+    }
+
+    #[test]
+    fn relations_round_trip_and_filters() {
+        let store = MemoryStore::in_memory().expect("store");
+        let a = entry(MemoryKind::Fact, "alpha fact", 0.9, NOW);
+        let b = entry(MemoryKind::Fact, "beta fact", 0.9, NOW);
+        let c = entry(MemoryKind::Fact, "gamma fact", 0.9, NOW);
+        for e in [&a, &b, &c] {
+            store.upsert(e).expect("upsert");
+        }
+        let (a_id, b_id, c_id) = (a.id.to_string(), b.id.to_string(), c.id.to_string());
+        store
+            .add_relation(&a_id, RelationKind::Supports, &b_id, 0.7)
+            .expect("rel1");
+        store
+            .add_relation(&a_id, RelationKind::Contradicts, &c_id, 0.3)
+            .expect("rel2");
+        store
+            .add_relation(&c_id, RelationKind::Supersedes, &b_id, 0.9)
+            .expect("rel3");
+        // Re-adding replaces the weight.
+        store
+            .add_relation(&a_id, RelationKind::Supports, &b_id, 0.8)
+            .expect("rel1b");
+
+        let out = store.relations_of(&a_id).expect("of");
+        assert_eq!(out.len(), 2);
+        assert!(
+            out.iter()
+                .any(|r| r.relation == RelationKind::Supports && (r.weight - 0.8).abs() < 1e-6)
+        );
+        let incoming = store.relations_to(&b_id).expect("to");
+        assert_eq!(incoming.len(), 2);
+        let contra = store
+            .relations_by_kind(RelationKind::Contradicts)
+            .expect("by kind");
+        assert_eq!(contra.len(), 1);
+        assert_eq!(contra[0].target_id, c_id);
+        // Self-edges and unknown endpoints are rejected.
+        assert!(
+            store
+                .add_relation(&a_id, RelationKind::Supports, &a_id, 0.5)
+                .is_err()
+        );
+        assert!(
+            store
+                .add_relation(&a_id, RelationKind::Supports, "nope", 0.5)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn temp_file_store_persists_and_migrates() {
+        let dir = std::env::temp_dir().join(format!("pc-learn-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("memory.db");
+        {
+            let store = MemoryStore::open(&path).expect("open");
+            store
+                .upsert(&entry(MemoryKind::Lesson, "persist across opens", 0.7, NOW))
+                .expect("upsert");
+        }
+        {
+            // Reopen: migration must be idempotent and lossless.
+            let store = MemoryStore::open(&path).expect("reopen");
+            assert_eq!(store.len().expect("len"), 1);
+            let hits = store.recall("persist", 5).expect("recall");
+            assert_eq!(hits.len(), 1);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

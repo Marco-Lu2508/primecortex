@@ -5,9 +5,22 @@
 //! scenarios against the fake provider (no network, no keys) and scores
 //! loop correctness, tool use and guardrail behaviour. Skill promotion in
 //! `primecortex-skills` consumes these scores.
+//!
+//! Learning-loop evals live here too: [`rank_eval`] pins memory ranking to
+//! fixed fixtures, and [`promotion`] runs the extract -> eval -> promote
+//! loop end-to-end against the fake.
 
 pub mod bench;
+pub mod promotion;
+pub mod rank_eval;
 pub mod scenario;
 
 pub use bench::{BenchReport, ScenarioScore, run_scenarios};
+pub use promotion::{
+    PromotionOutcome, extract_eval_promote, promotion_scenarios, register_promoted, score_candidate,
+};
+pub use rank_eval::{
+    FIXTURE_NOW, RankExpectation, RankOutcome, fixture_entries, rank_expectations, run_rank_eval,
+    run_rank_eval_on,
+};
 pub use scenario::Scenario;
