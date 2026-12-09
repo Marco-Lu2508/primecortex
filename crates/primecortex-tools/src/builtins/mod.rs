@@ -21,6 +21,6 @@ pub use shell::{is_secret_key, scrubbed_env};
 
 pub use edit::EditFileTool;
 pub use fs::{GrepTool, ListDirTool, ReadFileTool};
-pub use git::{GitDiffTool, GitLogTool, GitStatusTool};
+pub use git::{GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool};
 pub use shell::ShellRunTool;
 pub use write::WriteFileTool;

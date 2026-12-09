@@ -322,7 +322,19 @@ pub fn stdin_is_terminal() -> bool {
 // JSON snapshot of its jobs so `schedule list/next` survives restarts.
 // ---------------------------------------------------------------------------
 
+/// One persisted job run (mirror of the orchestrate RunRecord).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedRun {
+    started_at: String,
+    finished_at: Option<String>,
+    outcome: String,
+    summary: String,
+    duration_ms: Option<u64>,
+}
+
 /// One persisted job (mirror of the in-memory Job, serializable fields).
+/// `last_run`/`runs` are additive (`#[serde(default)]`) so schedule.json
+/// files written before run-history persistence still load.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedJob {
     id: String,
@@ -333,6 +345,12 @@ struct PersistedJob {
     cwd: Option<String>,
     context_from: Option<String>,
     paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    runs: Vec<PersistedRun>,
 }
 
 impl PersistedJob {
@@ -346,8 +364,66 @@ impl PersistedJob {
             cwd: job.payload.cwd.clone(),
             context_from: job.payload.context_from.clone(),
             paused: job.is_paused(),
+            last_run: None,
+            status: None,
+            runs: Vec::new(),
         }
     }
+
+    fn from_job_with_runs(job: &Job, runs: &[primecortex_orchestrate::RunRecord]) -> Self {
+        let mut row = Self::from_job(job);
+        row.runs = runs.iter().map(PersistedRun::from_record).collect();
+        if let Some(last) = runs.last() {
+            row.last_run = Some(last.started_at.to_rfc3339());
+            row.status = Some(outcome_label(last.outcome).to_owned());
+        }
+        row
+    }
+}
+
+fn outcome_label(outcome: primecortex_orchestrate::RunOutcomeKind) -> &'static str {
+    match outcome {
+        primecortex_orchestrate::RunOutcomeKind::Success => "success",
+        primecortex_orchestrate::RunOutcomeKind::Failed => "failed",
+        primecortex_orchestrate::RunOutcomeKind::Cancelled => "cancelled",
+    }
+}
+
+fn outcome_from_label(text: &str) -> primecortex_orchestrate::RunOutcomeKind {
+    match text {
+        "failed" => primecortex_orchestrate::RunOutcomeKind::Failed,
+        "cancelled" => primecortex_orchestrate::RunOutcomeKind::Cancelled,
+        _ => primecortex_orchestrate::RunOutcomeKind::Success,
+    }
+}
+
+impl PersistedRun {
+    fn from_record(run: &primecortex_orchestrate::RunRecord) -> Self {
+        Self {
+            started_at: run.started_at.to_rfc3339(),
+            finished_at: run.finished_at.map(|t| t.to_rfc3339()),
+            outcome: outcome_label(run.outcome).to_owned(),
+            summary: run.summary.clone(),
+            duration_ms: run.duration_ms,
+        }
+    }
+
+    fn to_record(&self, job_id: &str) -> primecortex_orchestrate::RunRecord {
+        primecortex_orchestrate::RunRecord {
+            job_id: job_id.to_owned(),
+            started_at: parse_ts(&self.started_at),
+            finished_at: self.finished_at.as_deref().map(parse_ts),
+            outcome: outcome_from_label(&self.outcome),
+            summary: self.summary.clone(),
+            duration_ms: self.duration_ms,
+        }
+    }
+}
+
+fn parse_ts(text: &str) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .unwrap_or_else(|_| chrono::Utc::now())
 }
 
 impl PersistedJob {
@@ -386,23 +462,34 @@ impl FileJobStore {
                 .map_err(|e| anyhow::anyhow!("parse {}: {e}", path.display()))?;
             for row in persisted {
                 let job = row_to_job(&row)?;
+                // Capture history before the row moves into the store.
+                let runs: Vec<primecortex_orchestrate::RunRecord> =
+                    row.runs.iter().map(|r| r.to_record(&job.id)).collect();
                 store
                     .inner
                     .insert(job)
                     .map_err(|e| anyhow::anyhow!("load schedule: {e}"))?;
+                for run in runs {
+                    store
+                        .inner
+                        .record_run(run)
+                        .map_err(|e| anyhow::anyhow!("load schedule runs: {e}"))?;
+                }
             }
         }
         Ok(store)
     }
 
     fn persist(&self) -> Result<(), primecortex_orchestrate::ScheduleError> {
-        let jobs: Vec<PersistedJob> = self
+        let listed = self
             .inner
             .list()
-            .map_err(|e| primecortex_orchestrate::ScheduleError::Job(e.to_string()))?
-            .iter()
-            .map(PersistedJob::from_job)
-            .collect();
+            .map_err(|e| primecortex_orchestrate::ScheduleError::Job(e.to_string()))?;
+        let mut jobs: Vec<PersistedJob> = Vec::with_capacity(listed.len());
+        for job in &listed {
+            let runs = self.inner.runs_for(&job.id).unwrap_or_default();
+            jobs.push(PersistedJob::from_job_with_runs(job, &runs));
+        }
         let text = serde_json::to_string_pretty(&jobs)
             .map_err(|e| primecortex_orchestrate::ScheduleError::Job(e.to_string()))?;
         if let Some(parent) = self.path.parent() {
@@ -479,10 +566,8 @@ impl JobStore for FileJobStore {
         &self,
         run: primecortex_orchestrate::RunRecord,
     ) -> primecortex_orchestrate::ScheduleResult<()> {
-        // Run history is intentionally process-local today (the persisted
-        // snapshot stores jobs only); record into the in-memory store so
-        // the current process sees consistent history.
-        self.inner.record_run(run)
+        self.inner.record_run(run)?;
+        self.persist()
     }
 
     fn runs_for(
@@ -498,6 +583,207 @@ pub fn open_job_registry(data_dir: &Path) -> anyhow::Result<JobRegistry> {
     ensure_dir(data_dir)?;
     let store = FileJobStore::load(&data_dir.join(SCHEDULE_FILE_NAME))?;
     Ok(JobRegistry::with_store(store))
+}
+
+// ---------------------------------------------------------------------------
+// Scheduler ticker: fire due jobs as agent turns, persist run history.
+//
+// `schedule run` (foreground) loops: every `interval` it asks the
+// registry which jobs are due in the tick window ending now, runs
+// each due job's prompt as one agent turn (deny-by-default approver:
+// gated tools are refused unless the caller approves all), records
+// the run in the registry — which persists `last_run`/`status`/history
+// into schedule.json via FileJobStore — and sleeps until the next
+// tick. Ctrl-C (tokio::signal) ends the loop cleanly; an in-flight
+// turn is allowed to finish recording before exit because the signal
+// is only observed between ticks.
+// ---------------------------------------------------------------------------
+
+use primecortex_orchestrate::{RunOutcomeKind, RunRecord};
+use primecortex_provider::Provider;
+use primecortex_tools::ToolRegistry;
+use std::time::Duration;
+
+/// Default ticker interval for `schedule run` when `--interval` is absent.
+pub const DEFAULT_TICK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// One fired job's outcome, returned by [`run_due_once`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct FiredJob {
+    /// Job that ran.
+    pub job_id: String,
+    /// Assistant text produced by the turn (empty on failure).
+    pub text: String,
+    /// `success` / `failed` / `cancelled` (mirrors the persisted status).
+    pub status: String,
+}
+
+/// Bundled arguments for [`run_due_once`] / [`run_ticker`] (keeps the
+/// public signatures under clippy's argument limit).
+#[derive(Clone)]
+pub struct TickerConfig {
+    /// Provider the fired turns run against.
+    pub provider: Arc<dyn Provider>,
+    /// Tool registry for the fired turns (approval-gated tools still
+    /// go through `approver`).
+    pub tools: Arc<ToolRegistry>,
+    /// Agent configuration (system prompt, reasoning effort, guardrails).
+    pub cfg: primecortex_core::AgentConfig,
+    /// Approver for gated tools (deny-by-default unless approving).
+    pub approver: primecortex_core::agent::Approver,
+    /// Working directory for jobs without their own `cwd` override.
+    pub default_cwd: String,
+    /// Tick interval: due window width and sleep between checks.
+    pub interval: Duration,
+}
+
+/// Run every job due at `now` in the window `(now - tick, now]` once,
+/// as an agent turn each, recording history per job.
+///
+/// - Each job gets a fresh agent with the caller's approver (the CLI
+///   passes deny-by-default for `schedule run` without `--approve-all`).
+/// - `cwd` per job: the job's own `cwd` override, else `default_cwd`.
+/// - The turn's history is not persisted as a chat session; only the
+///   run record (start/finish/outcome/summary/duration) is, via the
+///   registry's store (schedule.json for the CLI).
+/// - A failing turn records `failed` and does not stop later jobs.
+///
+/// `now` is injected (fake-clock testable); production passes
+/// `chrono::Utc::now()`.
+pub async fn run_due_once(
+    registry: &JobRegistry,
+    cfg: &TickerConfig,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<Vec<FiredJob>> {
+    let due = registry
+        .due_jobs(now, cfg.interval)
+        .await
+        .map_err(|e| anyhow::anyhow!("due_jobs: {e}"))?;
+    let mut fired = Vec::new();
+    for job in due {
+        let started = chrono::Utc::now();
+        let started_at = started;
+        let job_cwd = job
+            .payload
+            .cwd
+            .clone()
+            .unwrap_or_else(|| cfg.default_cwd.clone());
+        let session =
+            Session::new_draft(cfg.provider.slug(), cfg.provider.default_model(), &job_cwd);
+        let agent = primecortex_core::Agent::new(
+            Arc::clone(&cfg.provider),
+            Arc::clone(&cfg.tools),
+            cfg.cfg.clone(),
+        )
+        .with_approver(Arc::clone(&cfg.approver));
+        let ctx = primecortex_tools::ToolContext {
+            cwd: job_cwd.clone(),
+            session_id: session.id.to_string(),
+        };
+        let mut history: Vec<Message> = Vec::new();
+        let (outcome_kind, summary) = match agent
+            .run_turn(&mut history, job.payload.prompt.clone(), &ctx)
+            .await
+        {
+            Ok(out) => {
+                let status = if out.cancelled {
+                    RunOutcomeKind::Cancelled
+                } else {
+                    RunOutcomeKind::Success
+                };
+                let mut text = out.text.clone();
+                if text.is_empty() {
+                    text = format!("(no text; tools: {})", out.tools_run.join(", "));
+                }
+                (status, text)
+            }
+            Err(e) => (RunOutcomeKind::Failed, e.to_string()),
+        };
+        let finished_at = chrono::Utc::now();
+        let duration_ms = u64::try_from(
+            finished_at
+                .signed_duration_since(started_at)
+                .num_milliseconds()
+                .max(0),
+        )
+        .unwrap_or(0);
+        let status = outcome_label(outcome_kind).to_owned();
+        registry
+            .record_run(RunRecord {
+                job_id: job.id.clone(),
+                started_at,
+                finished_at: Some(finished_at),
+                outcome: outcome_kind,
+                summary: summary.clone(),
+                duration_ms: Some(duration_ms),
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("record run for {}: {e}", job.id))?;
+        fired.push(FiredJob {
+            job_id: job.id.clone(),
+            text: summary,
+            status,
+        });
+    }
+    Ok(fired)
+}
+
+/// Foreground ticker: check for due jobs every `interval`, fire them
+/// via [`run_due_once`], print one line per fired job to stdout, and
+/// stop cleanly on Ctrl-C / SIGTERM (observed between ticks, so a
+/// turn in flight always finishes and records its run first).
+///
+/// Resolves when the stop signal fires. `now_fn` is injected for
+/// tests (fake clock); production passes `Utc::now`.
+pub async fn run_ticker<F>(
+    registry: JobRegistry,
+    mut cfg: TickerConfig,
+    mut now_fn: F,
+) -> anyhow::Result<()>
+where
+    F: FnMut() -> chrono::DateTime<chrono::Utc>,
+{
+    println!(
+        "schedule ticker: checking every {}s (Ctrl-C to stop)",
+        cfg.interval.as_secs()
+    );
+    if cfg.interval.is_zero() {
+        cfg.interval = Duration::from_secs(1);
+    }
+    let interval = cfg.interval;
+    let mut ticker = tokio::time::interval(interval);
+    // Fire immediately on start (first tick), then every interval.
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            _ = tokio::signal::ctrl_c() => {
+                println!("schedule ticker: stopping (signal received)");
+                return Ok(());
+            }
+            _ = ticker.tick() => {
+                let now = now_fn();
+                match run_due_once(&registry, &cfg, now).await {
+                    Ok(fired) => {
+                        for f in &fired {
+                            println!(
+                                "fired {} [{}]: {}",
+                                f.job_id,
+                                f.status,
+                                f.text.replace('\n', " ")
+                            );
+                        }
+                    }
+                    Err(e) => eprintln!("schedule ticker: tick failed: {e}"),
+                }
+            }
+        }
+    }
+}
+
+/// Convenience ticker over the builtin tool registry and real clock.
+pub async fn run_schedule_ticker(registry: JobRegistry, cfg: TickerConfig) -> anyhow::Result<()> {
+    run_ticker(registry, cfg, chrono::Utc::now).await
 }
 
 #[cfg(test)]
@@ -610,6 +896,93 @@ mod tests {
         let jobs = reloaded.list().expect("list");
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].id, "morning-1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[tokio::test]
+    async fn run_history_persists_last_run_and_status() {
+        let dir = std::env::temp_dir().join(format!(
+            "pc-cli-schedule-runs-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let reg = open_job_registry(&dir).expect("registry");
+        let job = reg
+            .create(NewJob::new("ticker", "* * * * * *", "UTC", "say hi"))
+            .await
+            .expect("create");
+        reg.record_run(RunRecord {
+            job_id: job.id.clone(),
+            started_at: chrono::Utc::now(),
+            finished_at: Some(chrono::Utc::now()),
+            outcome: RunOutcomeKind::Success,
+            summary: "ready".to_owned(),
+            duration_ms: Some(3),
+        })
+        .await
+        .expect("record");
+        // schedule.json carries last_run/status/runs on disk.
+        let text = std::fs::read_to_string(dir.join(SCHEDULE_FILE_NAME)).expect("read");
+        assert!(text.contains("\"last_run\""), "got: {text}");
+        assert!(text.contains("\"status\": \"success\""), "got: {text}");
+        assert!(text.contains("\"runs\""), "got: {text}");
+        // Fresh registry over the same dir sees the history.
+        let reg2 = open_job_registry(&dir).expect("reopen");
+        let runs = reg2.runs_for(&job.id).await.expect("runs");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].summary, "ready");
+        assert_eq!(runs[0].outcome, RunOutcomeKind::Success);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_due_once_fires_due_job_with_fake_provider() {
+        use primecortex_provider::fake::FakeProvider;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pc-cli-ticker-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let reg = open_job_registry(&dir).expect("registry");
+        // Seconds-field cron: due every second.
+        let job = reg
+            .create(NewJob::new(
+                "every-sec",
+                "* * * * * *",
+                "UTC",
+                "tick prompt",
+            ))
+            .await
+            .expect("create");
+        let now = chrono::Utc::now();
+        let fired = run_due_once(
+            &reg,
+            &TickerConfig {
+                provider: Arc::new(FakeProvider::text_only("ready")),
+                tools: Arc::new(primecortex_tools::builtin_registry()),
+                cfg: primecortex_core::AgentConfig::default(),
+                approver: deny_all_approver(),
+                default_cwd: "/tmp".to_owned(),
+                interval: Duration::from_secs(30),
+            },
+            now,
+        )
+        .await
+        .expect("run due once");
+        assert_eq!(fired.len(), 1, "expected one fired job: {fired:?}");
+        assert_eq!(fired[0].job_id, job.id);
+        assert_eq!(fired[0].status, "success");
+        assert_eq!(fired[0].text, "ready");
+        // History persisted to schedule.json and visible after reopen.
+        let reg2 = open_job_registry(&dir).expect("reopen");
+        let runs = reg2.runs_for(&job.id).await.expect("runs");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].outcome, RunOutcomeKind::Success);
+        let text = std::fs::read_to_string(dir.join(SCHEDULE_FILE_NAME)).expect("read");
+        assert!(text.contains("\"status\": \"success\""), "got: {text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
