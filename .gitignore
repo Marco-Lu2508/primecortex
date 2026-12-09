@@ -1,0 +1,8 @@
+/target
+**/target
+/opt/data/cache/cargo-target/
+.DS_Store
+*.log
+.env
+.env.*
+!.env.example
