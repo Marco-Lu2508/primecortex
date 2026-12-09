@@ -81,6 +81,9 @@ pub trait TurnObserver: Send + Sync {
     fn on_tool_started(&self, tool: &str, arguments: &serde_json::Value);
     /// A tool call finished; `is_error` mirrors the result fed to the model.
     fn on_tool_finished(&self, tool: &str, is_error: bool);
+    /// One streamed thinking/reasoning delta arrived. Default no-op so
+    /// existing hosts (ACP) are unaffected; the TUI opts in for display.
+    fn on_thinking_delta(&self, _delta: &str) {}
 }
 
 /// Shared observer handle.
@@ -305,7 +308,11 @@ impl Agent {
                         }
                         turn_text.push_str(&t);
                     }
-                    ProviderEvent::ThinkingDelta(_) => {}
+                    ProviderEvent::ThinkingDelta(t) => {
+                        if let Some(observer) = &self.observer {
+                            observer.on_thinking_delta(&t);
+                        }
+                    }
                     ProviderEvent::ToolCall(c) => {
                         calls.push(ToolCall {
                             id: c.id,
@@ -1071,6 +1078,70 @@ mod tests {
             .expect("turn");
         let seen = observer.0.lock().expect("lock").clone();
         assert!(seen.iter().any(|s| s == "text:done"), "{seen:?}");
+    }
+
+    /// Emits thinking + one text delta, then done.
+    struct ThinkingProvider;
+    #[async_trait]
+    impl Provider for ThinkingProvider {
+        fn slug(&self) -> &str {
+            "thinking"
+        }
+        fn default_model(&self) -> &str {
+            "thinking-model"
+        }
+        async fn stream(
+            &self,
+            _req: CompletionRequest,
+        ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>>
+        {
+            let events = vec![
+                Ok(ProviderEvent::ThinkingDelta("plane ".to_owned())),
+                Ok(ProviderEvent::ThinkingDelta("nach".to_owned())),
+                Ok(ProviderEvent::TextDelta("fertig".to_owned())),
+                Ok(ProviderEvent::Done {
+                    finish_reason: "stop".to_owned(),
+                    prompt_tokens: Some(1),
+                    completion_tokens: Some(1),
+                }),
+            ];
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    #[tokio::test]
+    async fn observer_sees_thinking_deltas() {
+        use std::sync::Mutex;
+        #[derive(Default)]
+        struct ThinkRecorder(Mutex<Vec<String>>);
+        impl TurnObserver for ThinkRecorder {
+            fn on_text_delta(&self, _delta: &str) {}
+            fn on_tool_started(&self, _tool: &str, _arguments: &serde_json::Value) {}
+            fn on_tool_finished(&self, _tool: &str, _is_error: bool) {}
+            fn on_thinking_delta(&self, delta: &str) {
+                if let Ok(mut g) = self.0.lock() {
+                    g.push(delta.to_owned());
+                }
+            }
+        }
+        let observer = Arc::new(ThinkRecorder::default());
+        let agent = Agent::new(
+            Arc::new(ThinkingProvider),
+            registry(),
+            AgentConfig::default(),
+        )
+        .with_observer(observer.clone());
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s".into(),
+        };
+        let mut history = Vec::new();
+        agent
+            .run_turn(&mut history, "hi", &ctx)
+            .await
+            .expect("turn");
+        let seen = observer.0.lock().expect("lock").clone();
+        assert_eq!(seen, vec!["plane ".to_owned(), "nach".to_owned()]);
     }
 
     #[tokio::test]

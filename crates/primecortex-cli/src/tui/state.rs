@@ -40,6 +40,10 @@ pub enum Key {
     CtrlC,
     /// Tab: focus the session list.
     Tab,
+    /// Ctrl-T: toggle thinking visibility (composer only).
+    CtrlT,
+    /// Shift+Enter: insert a line break in the composer.
+    ShiftEnter,
     /// Refresh the session list from the store.
     F5,
     /// Escape: cancel an approval (deny) or leave the session list.
@@ -64,6 +68,16 @@ pub enum Effect {
     /// Create a fresh (empty) session view; the store row appears on the
     /// first submitted turn.
     NewSession,
+    /// Fork the active session in the store (new draft copy).
+    ForkSession(SessionId),
+    /// Delete a session from the store (confirmed via `/delete`).
+    DeleteSession(SessionId),
+    /// Switch the model for subsequent turns (`/model <name>`).
+    SetModel(String),
+    /// Switch the reasoning effort for subsequent turns.
+    SetReasoning(String),
+    /// Focus the session-list pane (`/sessions`).
+    ShowSessions,
     /// Quit the TUI (terminal already restored by the runtime).
     Quit,
 }
@@ -86,6 +100,8 @@ pub enum TranscriptLine {
     },
     /// A notice (turn outcome, error, hint).
     System(String),
+    /// Dimmed thinking/reasoning text of the assistant (collapsible).
+    Thinking(String),
 }
 
 /// A gated-tool question waiting for `y`/`n`.
@@ -134,6 +150,22 @@ pub struct TuiState {
     pub scroll: usize,
     /// Set once the user asked to quit; the runtime exits its loop.
     pub quit: bool,
+    /// Previously submitted prompts, oldest first (↑/↓ history).
+    pub history: Vec<String>,
+    /// History browse position (`None` = editing the live draft).
+    pub history_index: Option<usize>,
+    /// Live composer draft saved while browsing history.
+    pub history_draft: String,
+    /// Whether thinking rows render expanded (Ctrl-T toggles).
+    pub show_thinking: bool,
+    /// Session awaiting `/delete` confirmation (`y` confirms).
+    pub pending_delete: Option<SessionId>,
+    /// Tool names advertised by the runtime (`/tools` listing).
+    pub tool_names: Vec<String>,
+    /// Current model label for the header (`/model` updates it).
+    pub model: String,
+    /// Current reasoning effort label (`/reasoning` updates it).
+    pub reasoning_effort: String,
 }
 
 impl TuiState {
@@ -152,6 +184,14 @@ impl TuiState {
             focus: Focus::Composer,
             scroll: 0,
             quit: false,
+            history: Vec::new(),
+            history_index: None,
+            history_draft: String::new(),
+            show_thinking: true,
+            pending_delete: None,
+            tool_names: Vec::new(),
+            model: String::new(),
+            reasoning_effort: String::new(),
         }
     }
 
@@ -178,6 +218,9 @@ impl TuiState {
         self.composer.clear();
         self.cursor = 0;
         self.focus = Focus::Composer;
+        self.history_index = None;
+        self.history_draft.clear();
+        self.pending_delete = None;
     }
 
     /// Start a fresh empty view (`n` shortcut / new session). The store
@@ -190,6 +233,9 @@ impl TuiState {
         self.scroll = 0;
         self.focus = Focus::Composer;
         self.selected = 0;
+        self.history_index = None;
+        self.history_draft.clear();
+        self.pending_delete = None;
     }
 
     /// Handle one key; returns the effects the runtime must execute.
@@ -227,6 +273,21 @@ impl TuiState {
                     vec![Effect::AnswerApproval(false)]
                 }
                 _ => Vec::new(),
+            };
+        }
+
+        // `/delete` confirmation owns the keyboard like an approval:
+        // `y` deletes the session, anything else (Esc/n) cancels.
+        if let Some(id) = self.pending_delete {
+            return match key {
+                Key::Char('y' | 'Y') => {
+                    self.pending_delete = None;
+                    vec![Effect::DeleteSession(id)]
+                }
+                _ => {
+                    self.pending_delete = None;
+                    Vec::new()
+                }
             };
         }
 
@@ -290,6 +351,11 @@ impl TuiState {
                 Vec::new()
             }
             Key::Enter => {
+                // Slash commands are composer-local and never run while
+                // a turn streams (Enter then stays the cancel path).
+                if let Some(effects) = self.try_slash_command() {
+                    return effects;
+                }
                 if self.running {
                     // Enter while streaming cancels the turn (documented
                     // in the footer); the composer text is kept.
@@ -303,6 +369,9 @@ impl TuiState {
                     self.focus = Focus::SessionList;
                     return Vec::new();
                 }
+                self.history.push(text.clone());
+                self.history_index = None;
+                self.history_draft.clear();
                 self.composer.clear();
                 self.cursor = 0;
                 self.running = true;
@@ -311,11 +380,37 @@ impl TuiState {
                 self.lines.push(TranscriptLine::Assistant(String::new()));
                 vec![Effect::SubmitTurn(text)]
             }
-            Key::Up | Key::PageUp => {
+            Key::ShiftEnter => {
+                self.insert_char('\n');
+                Vec::new()
+            }
+            Key::CtrlT => {
+                self.show_thinking = !self.show_thinking;
+                Vec::new()
+            }
+            Key::Up => {
+                // History first (previous prompts), transcript scroll
+                // only from an empty, non-browsing composer.
+                if self.history_index.is_some() || !self.composer.is_empty() {
+                    self.history_prev();
+                } else {
+                    self.scroll_up(Key::Up);
+                }
+                Vec::new()
+            }
+            Key::Down => {
+                if self.history_index.is_some() {
+                    self.history_next();
+                } else {
+                    self.scroll_down(Key::Down);
+                }
+                Vec::new()
+            }
+            Key::PageUp => {
                 self.scroll_up(key);
                 Vec::new()
             }
-            Key::Down | Key::PageDown => {
+            Key::PageDown => {
                 self.scroll_down(key);
                 Vec::new()
             }
@@ -407,6 +502,231 @@ impl TuiState {
         self.composer.remove(idx);
     }
 
+    /// ↑: step to the previous prompt in the submit history. The live
+    /// draft is parked on first entry and restored past the newest entry.
+    fn history_prev(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        match self.history_index {
+            None => {
+                self.history_draft = self.composer.clone();
+                let idx = self.history.len() - 1;
+                self.history_index = Some(idx);
+                self.composer.clone_from(&self.history[idx]);
+            }
+            Some(0) => return,
+            Some(idx) => {
+                self.history_index = Some(idx - 1);
+                self.composer.clone_from(&self.history[idx - 1]);
+            }
+        }
+        self.cursor = self.composer.chars().count();
+    }
+
+    /// ↓: step towards newer prompts; past the newest the parked draft
+    /// returns. No-op when not browsing history.
+    fn history_next(&mut self) {
+        let Some(idx) = self.history_index else {
+            return;
+        };
+        if idx + 1 < self.history.len() {
+            self.history_index = Some(idx + 1);
+            self.composer.clone_from(&self.history[idx + 1]);
+        } else {
+            self.history_index = None;
+            self.composer.clone_from(&self.history_draft);
+            self.history_draft.clear();
+        }
+        self.cursor = self.composer.chars().count();
+    }
+
+    /// Parse the composer as a slash command. Returns `Some(effects)`
+    /// when the text is a command (also when running: the command is
+    /// refused with a notice, but Enter must not double as cancel once
+    /// the user typed `/…`). `None` = ordinary prompt text.
+    fn try_slash_command(&mut self) -> Option<Vec<Effect>> {
+        let text = self.composer.trim().to_owned();
+        let rest = text.strip_prefix('/')?;
+        let (command, arg) = match rest.split_once(char::is_whitespace) {
+            Some((head, tail)) => (head, tail.trim()),
+            None => (rest, ""),
+        };
+        let run_command = |state: &mut Self| -> Vec<Effect> {
+            match command {
+                "help" => {
+                    state.clear_composer();
+                    state
+                        .lines
+                        .push(TranscriptLine::System(SLASH_HELP.to_owned()));
+                    Vec::new()
+                }
+                "new" => {
+                    state.clear_composer();
+                    state.start_new_session();
+                    vec![Effect::NewSession]
+                }
+                "sessions" => {
+                    state.clear_composer();
+                    state.focus = Focus::SessionList;
+                    vec![Effect::ShowSessions]
+                }
+                "fork" => match state.active_session {
+                    Some(id) => {
+                        state.clear_composer();
+                        vec![Effect::ForkSession(id)]
+                    }
+                    None => {
+                        state.clear_composer();
+                        state.lines.push(TranscriptLine::System(
+                            "no active session to fork yet — submit a prompt first".to_owned(),
+                        ));
+                        Vec::new()
+                    }
+                },
+                "delete" => match state.active_session {
+                    Some(id) => {
+                        state.clear_composer();
+                        state.pending_delete = Some(id);
+                        state.lines.push(TranscriptLine::System(
+                            "press y to delete this session, any other key cancels".to_owned(),
+                        ));
+                        Vec::new()
+                    }
+                    None => {
+                        state.clear_composer();
+                        state.lines.push(TranscriptLine::System(
+                            "no active session to delete".to_owned(),
+                        ));
+                        Vec::new()
+                    }
+                },
+                "model" => {
+                    state.clear_composer();
+                    if arg.is_empty() {
+                        state.lines.push(TranscriptLine::System(format!(
+                            "model: {} (usage: /model <name>)",
+                            state.model
+                        )));
+                        Vec::new()
+                    } else {
+                        state.model = arg.to_owned();
+                        state.lines.push(TranscriptLine::System(format!(
+                            "model set to {arg} for subsequent turns"
+                        )));
+                        vec![Effect::SetModel(arg.to_owned())]
+                    }
+                }
+                "reasoning" => {
+                    state.clear_composer();
+                    if arg.is_empty() {
+                        state.lines.push(TranscriptLine::System(format!(
+                            "reasoning: {} (usage: /reasoning <effort>)",
+                            state.reasoning_effort
+                        )));
+                        Vec::new()
+                    } else if matches!(arg, "low" | "medium" | "high" | "max" | "none") {
+                        state.reasoning_effort = arg.to_owned();
+                        state.lines.push(TranscriptLine::System(format!(
+                            "reasoning effort set to {arg} for subsequent turns"
+                        )));
+                        vec![Effect::SetReasoning(arg.to_owned())]
+                    } else {
+                        state.lines.push(TranscriptLine::System(format!(
+                            "unknown reasoning effort {arg:?} (low|medium|high|max|none)"
+                        )));
+                        Vec::new()
+                    }
+                }
+                "tools" => {
+                    state.clear_composer();
+                    state.lines.push(TranscriptLine::System(format!(
+                        "tools ({}): {}",
+                        state.tool_names.len(),
+                        state.tool_names.join(", ")
+                    )));
+                    Vec::new()
+                }
+                "clear" => {
+                    state.clear_composer();
+                    state.lines.clear();
+                    state.scroll = 0;
+                    Vec::new()
+                }
+                "quit" | "exit" => {
+                    state.clear_composer();
+                    state.quit = true;
+                    vec![Effect::Quit]
+                }
+                _ => {
+                    state.clear_composer();
+                    state.lines.push(TranscriptLine::System(format!(
+                        "unknown command /{command} — try /help"
+                    )));
+                    Vec::new()
+                }
+            }
+        };
+        if self.running {
+            self.clear_composer();
+            self.lines.push(TranscriptLine::System(
+                "commands unavailable while a turn is running (Enter/Esc cancel)".to_owned(),
+            ));
+            return Some(Vec::new());
+        }
+        Some(run_command(self))
+    }
+
+    fn clear_composer(&mut self) {
+        self.composer.clear();
+        self.cursor = 0;
+        self.history_index = None;
+        self.history_draft.clear();
+    }
+
+    /// Handle one translated mouse event (wheel / pane clicks). The
+    /// runtime maps crossterm coordinates to this abstract kind using
+    /// the same layout constants as the renderer.
+    pub fn apply_mouse(&mut self, kind: MouseKind) -> Vec<Effect> {
+        if self.quit {
+            return Vec::new();
+        }
+        match kind {
+            MouseKind::ScrollUp => {
+                self.scroll_up_n(3);
+                Vec::new()
+            }
+            MouseKind::ScrollDown => {
+                self.scroll_down_n(3);
+                Vec::new()
+            }
+            MouseKind::ClickComposer => {
+                self.focus = Focus::Composer;
+                Vec::new()
+            }
+            MouseKind::ClickSession(index) => {
+                let Some(session) = self.sessions.get(index) else {
+                    return Vec::new();
+                };
+                self.selected = index;
+                self.focus = Focus::SessionList;
+                if Some(session.id) != self.active_session {
+                    vec![Effect::LoadSession(session.id)]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    fn scroll_up_n(&mut self, step: usize) {
+        self.scroll = self.scroll.saturating_add(step);
+    }
+
+    fn scroll_down_n(&mut self, step: usize) {
+        self.scroll = self.scroll.saturating_sub(step);
+    }
+
     /// Feed one asynchronous event (observer / turn lifecycle) into the
     /// state. Pure with respect to IO: no effects are returned because
     /// turn events never trigger actions of their own.
@@ -424,6 +744,20 @@ impl TuiState {
                     }
                 } else {
                     self.lines.push(TranscriptLine::Assistant(delta));
+                }
+                self.scroll = 0;
+            }
+            TurnEvent::ThinkingDelta(delta) => {
+                // Append to the newest thinking row; a fresh block
+                // starts after any non-thinking row (text/tool/system).
+                let last_is_thinking =
+                    matches!(self.lines.last(), Some(TranscriptLine::Thinking(_)));
+                if last_is_thinking {
+                    if let Some(TranscriptLine::Thinking(text)) = self.lines.last_mut() {
+                        text.push_str(&delta);
+                    }
+                } else {
+                    self.lines.push(TranscriptLine::Thinking(delta));
                 }
                 self.scroll = 0;
             }
@@ -503,12 +837,33 @@ fn byte_index_of_char(text: &str, char_idx: usize) -> usize {
         .map_or(text.len(), |(byte, _)| byte)
 }
 
+/// One translated mouse event (the runtime maps raw crossterm
+/// coordinates through the renderer's layout constants).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseKind {
+    /// Wheel up over the transcript.
+    ScrollUp,
+    /// Wheel down over the transcript.
+    ScrollDown,
+    /// Click inside the composer pane.
+    ClickComposer,
+    /// Click on session-list row `index`.
+    ClickSession(usize),
+}
+
+/// Help text printed by `/help` (single transcript row).
+pub const SLASH_HELP: &str = "/help · /new · /sessions · /fork · /delete · /model <name> · \
+    /reasoning <low|medium|high|max|none> · /tools · /clear · /quit — \
+    Shift+Enter newline · Ctrl-T thinking · ↑/↓ history & scroll · F5 refresh";
+
 /// Events arriving from the agent run (observer / approver / lifecycle).
 /// (`Session` has no `PartialEq`, so this enum derives only `Debug`/`Clone`.)
 #[derive(Debug, Clone)]
 pub enum TurnEvent {
     /// One streamed assistant text delta.
     TextDelta(String),
+    /// One streamed thinking/reasoning delta (dimmed, collapsible).
+    ThinkingDelta(String),
     /// A tool call started dispatching.
     ToolStarted {
         /// Tool name.
@@ -581,7 +936,11 @@ pub fn messages_to_lines(messages: &[Message]) -> Vec<TranscriptLine> {
                                 args: compact_json(arguments),
                             });
                         }
-                        ContentPart::Thinking { .. } => {}
+                        ContentPart::Thinking { text } => {
+                            if !text.trim().is_empty() {
+                                lines.push(TranscriptLine::Thinking(text.clone()));
+                            }
+                        }
                         ContentPart::ToolResult { .. } => {}
                     }
                 }

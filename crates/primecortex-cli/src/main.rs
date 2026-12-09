@@ -355,9 +355,11 @@ fn map_crossterm_key(key: crossterm::event::KeyEvent) -> Option<TuiKey> {
         // the same way. Ctrl-J/K arrive as Enter/vertical-tab on some
         // terminals and are treated as plain chars below.
         KeyCode::Char('c' | 'q') if ctrl => TuiKey::CtrlC,
+        KeyCode::Char('t') if ctrl => TuiKey::CtrlT,
         KeyCode::Char('m') if ctrl => TuiKey::Enter, // Ctrl-M == Enter on some terminals
         KeyCode::Char(_) if ctrl => TuiKey::Other,
         KeyCode::Char(c) => TuiKey::Char(c),
+        KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => TuiKey::ShiftEnter,
         KeyCode::Enter => TuiKey::Enter,
         KeyCode::Backspace => TuiKey::Backspace,
         KeyCode::Delete => TuiKey::Delete,
@@ -374,6 +376,51 @@ fn map_crossterm_key(key: crossterm::event::KeyEvent) -> Option<TuiKey> {
         KeyCode::Esc => TuiKey::Esc,
         _ => TuiKey::Other,
     })
+}
+
+/// Map a crossterm mouse event to the pure reducer's
+/// [`primecortex_cli::tui::state::MouseKind`] using the renderer's
+/// layout constants (header 1 row, session list 28 cols, composer at
+/// the bottom above the 1-row status line). Returns `None` outside
+/// known panes or for non-wheel/non-click events.
+fn map_crossterm_mouse(
+    mouse: crossterm::event::MouseEvent,
+    state: &primecortex_cli::tui::state::TuiState,
+) -> Option<primecortex_cli::tui::state::MouseKind> {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    use primecortex_cli::tui::render::{
+        HEADER_HEIGHT, MAX_COMPOSER_ROWS, SESSION_LIST_WIDTH, composer_height,
+    };
+    use primecortex_cli::tui::state::MouseKind;
+    let (col, row) = (mouse.column, mouse.row);
+    let composer_rows = composer_height(state);
+    // Terminal height unknown here: the composer occupies the rows
+    // above the status line. A click is "composer" when it is in the
+    // bottom band (status row excluded) — approximate with the max
+    // composer height + borders; clicks there focus the composer,
+    // which is harmless anywhere in the bottom band.
+    let _ = MAX_COMPOSER_ROWS;
+    match mouse.kind {
+        MouseEventKind::ScrollUp => Some(MouseKind::ScrollUp),
+        MouseEventKind::ScrollDown => Some(MouseKind::ScrollDown),
+        MouseEventKind::Down(MouseButton::Left) => {
+            let in_session_list = col < SESSION_LIST_WIDTH;
+            let in_transcript_band = row > HEADER_HEIGHT;
+            if in_session_list && in_transcript_band {
+                // Row 0 is the list title/border; first item at row 2
+                // (header row 0, border row 1, items from row 2).
+                let item_row = row.saturating_sub(2);
+                return Some(MouseKind::ClickSession(item_row as usize));
+            }
+            if !in_transcript_band || composer_rows > 1 {
+                // Header clicks and (approximated) bottom-band clicks
+                // focus the composer.
+                return Some(MouseKind::ClickComposer);
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 /// `primecortex tui`: session list + streaming transcript + composer +
@@ -426,14 +473,38 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
     let store_for_factory = Arc::clone(&store);
     let approve_all_flag = flags.approve_all;
     let deny_gated_flag = flags.deny_gated;
+    // Live `/model` + `/reasoning` overrides: the factory reads these
+    // per turn so slash commands take effect without a restart. The
+    // provider is rebuilt when the model changes (key/base/slug from
+    // the original entrypoint config); without a live key the fake
+    // provider stays and only the session/header label changes.
+    let live_overrides: Arc<std::sync::Mutex<(String, String)>> = Arc::new(std::sync::Mutex::new(
+        (provider.default_model().to_owned(), reasoning.clone()),
+    ));
+    let overrides_for_factory = Arc::clone(&live_overrides);
+    let reasoning_for_factory = reasoning.clone();
+    let fake_requested = flags.fake;
     let agent_factory: primecortex_cli::tui::runtime::AgentFactory =
         Arc::new(move |session: Session, tx| {
             let registry: Arc<ToolRegistry> = Arc::new(builtin_registry());
+            let (model_now, reasoning_now) = overrides_for_factory.lock().map_or_else(
+                |_| (session.model.clone(), reasoning_for_factory.clone()),
+                |g| g.clone(),
+            );
+            let turn_provider: Arc<dyn primecortex_provider::Provider> =
+                if model_now != provider_for_factory.default_model() && !fake_requested {
+                    match live_config(Some(&model_now)) {
+                        Some(cfg) => live_provider(&cfg),
+                        None => Arc::clone(&provider_for_factory),
+                    }
+                } else {
+                    Arc::clone(&provider_for_factory)
+                };
             let mut agent = Agent::new(
-                Arc::clone(&provider_for_factory),
+                turn_provider,
                 registry,
                 AgentConfig {
-                    reasoning_effort: reasoning.clone(),
+                    reasoning_effort: reasoning_now,
                     ..AgentConfig::default()
                 },
             );
@@ -467,6 +538,13 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
         initial_session,
         initial_history,
     );
+    // Seed `/tools` listing + header labels from the real registry.
+    let tool_names: Vec<String> = builtin_registry()
+        .definitions()
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    runtime.set_labels(tool_names, provider.default_model().to_owned(), reasoning);
     runtime.refresh_sessions();
 
     // Terminal setup: raw mode + alternate screen. Every exit path goes
@@ -474,7 +552,11 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
     // because all fallible calls are `?`-propagated after setup.
     enable_raw_mode().map_err(|e| anyhow::anyhow!("enable raw mode: {e}"))?;
     let mut stdout = std::io::stdout();
-    if let Err(e) = execute!(stdout, EnterAlternateScreen) {
+    if let Err(e) = execute!(
+        stdout,
+        EnterAlternateScreen,
+        crossterm::event::EnableMouseCapture
+    ) {
         let _ = disable_raw_mode();
         return Err(anyhow::anyhow!("enter alternate screen: {e}"));
     }
@@ -499,8 +581,26 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
                         runtime.handle_key(mapped);
                     }
                 }
+                Ok(Some(Ok(Event::Mouse(mouse)))) => {
+                    if let Some(mapped) = map_crossterm_mouse(mouse, runtime.state()) {
+                        runtime.handle_mouse(mapped);
+                    }
+                }
                 Ok(_) => {}
                 Err(_) => {}
+            }
+            // Sync slash overrides back into the factory's shared cell.
+            if let Some(m) = runtime.model_override() {
+                let m = m.to_owned();
+                if let Ok(mut g) = live_overrides.lock() {
+                    g.0 = m;
+                }
+            }
+            if let Some(r) = runtime.reasoning_override() {
+                let r = r.to_owned();
+                if let Ok(mut g) = live_overrides.lock() {
+                    g.1 = r;
+                }
             }
             runtime.poll_worker();
             if runtime.state().running || runtime.state().pending_approval.is_some() {
@@ -515,7 +615,11 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
     .await;
 
     let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        crossterm::event::DisableMouseCapture
+    );
     let _ = terminal.show_cursor();
     loop_result
 }
