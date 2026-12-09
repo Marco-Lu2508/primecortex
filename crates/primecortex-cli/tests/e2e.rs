@@ -687,3 +687,21 @@ fn serve_acp_flag_works_over_stdio() {
         let _ = std::fs::remove_dir_all(&data);
     }
 }
+/// `tui` without a TTY (piped stdio in this harness) must exit cleanly
+/// with a hint — never panic, never hang waiting for keys.
+#[test]
+fn tui_without_tty_exits_cleanly_with_hint() {
+    let data = temp_data("tui-notty");
+    let out = run(&data, &["tui", "--fake"]);
+    assert!(
+        out.status.success(),
+        "tui-no-tty failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(
+        text.contains("needs an interactive terminal"),
+        "hint missing, got: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&data);
+}

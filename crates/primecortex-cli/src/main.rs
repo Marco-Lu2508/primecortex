@@ -1,6 +1,6 @@
 //! `primecortex` binary: persistent daily-use CLI.
 //!
-//! Commands: `run`, `repl`/`chat`, `sessions …`, `models`, `doctor`,
+//! Commands: `run`, `repl`/`chat`, `tui`, `sessions …`, `models`, `doctor`,
 //! `memory …`, `skills …`, `schedule …`, plus the existing
 //! `eval`/`bench`/`serve`/`acp`.
 //!
@@ -16,6 +16,8 @@
 //! so every command works offline in tests.
 
 use primecortex_acp::AcpServer;
+use primecortex_cli::tui::runtime::{TuiRuntime, tui_agent, tui_agent_without_approver};
+use primecortex_cli::tui::state::Key as TuiKey;
 use primecortex_cli::{
     MEMORY_DB_NAME, SCHEDULE_FILE_NAME, SESSION_DB_NAME, approve_all_approver, data_dir_from_env,
     deny_all_approver, ensure_dir, grep_sessions, open_job_registry, open_memory_store,
@@ -333,6 +335,189 @@ fn print_turn(out: &primecortex_core::TurnOutcome) {
         out.usage.total(),
         out.steps
     );
+}
+
+// ---------------------------------------------------------------------------
+// TUI command (`primecortex tui`)
+// ---------------------------------------------------------------------------
+
+/// Map a crossterm key event to the pure reducer's [`TuiKey`].
+/// Returns `None` for events the TUI ignores (releases, modifiers,
+/// mouse, paste, resize — resize is handled by ratatui itself).
+fn map_crossterm_key(key: crossterm::event::KeyEvent) -> Option<TuiKey> {
+    use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+    if key.kind == KeyEventKind::Release {
+        return None;
+    }
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    Some(match key.code {
+        // Raw mode delivers Ctrl-C as Char('c') + CONTROL; Ctrl-Q quits
+        // the same way. Ctrl-J/K arrive as Enter/vertical-tab on some
+        // terminals and are treated as plain chars below.
+        KeyCode::Char('c' | 'q') if ctrl => TuiKey::CtrlC,
+        KeyCode::Char('m') if ctrl => TuiKey::Enter, // Ctrl-M == Enter on some terminals
+        KeyCode::Char(_) if ctrl => TuiKey::Other,
+        KeyCode::Char(c) => TuiKey::Char(c),
+        KeyCode::Enter => TuiKey::Enter,
+        KeyCode::Backspace => TuiKey::Backspace,
+        KeyCode::Delete => TuiKey::Delete,
+        KeyCode::Left => TuiKey::Left,
+        KeyCode::Right => TuiKey::Right,
+        KeyCode::Home => TuiKey::Home,
+        KeyCode::End => TuiKey::End,
+        KeyCode::Up => TuiKey::Up,
+        KeyCode::Down => TuiKey::Down,
+        KeyCode::PageUp => TuiKey::PageUp,
+        KeyCode::PageDown => TuiKey::PageDown,
+        KeyCode::Tab => TuiKey::Tab,
+        KeyCode::F(5) => TuiKey::F5,
+        KeyCode::Esc => TuiKey::Esc,
+        _ => TuiKey::Other,
+    })
+}
+
+/// `primecortex tui`: session list + streaming transcript + composer +
+/// keyboard approvals. Without a TTY (stdin and stdout both checked)
+/// this prints one hint line and exits 0 — no panic, no hang, so it is
+/// safe to probe from scripts and tests.
+async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
+    use crossterm::event::{Event, EventStream};
+    use crossterm::execute;
+    use crossterm::terminal::{
+        EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    };
+    use futures::StreamExt;
+    use std::io::IsTerminal;
+
+    let flags = parse_flags(args)?;
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        println!(
+            "primecortex tui needs an interactive terminal (stdin/stdout TTY).\n\
+             Run it in a terminal, or use `primecortex repl` / `primecortex run` in scripts."
+        );
+        return Ok(());
+    }
+    let dir = data_dir(&flags);
+    let store = open_session_store(&dir)?;
+    let provider = pick_provider(flags.model.as_deref(), flags.fake);
+    let cwd = cwd(&flags);
+
+    // Optional resume target: first positional may be a session id
+    // (same convention as `repl`).
+    let mut initial_session: Option<Session> = None;
+    let mut initial_history: Vec<Message> = Vec::new();
+    if let Some(id_text) = flags.positional.first() {
+        if let Ok(id) = id_text.parse::<SessionId>() {
+            match store.resume(id) {
+                Ok((session, messages)) => {
+                    initial_session = Some(session);
+                    initial_history = messages;
+                }
+                Err(e) => {
+                    eprintln!("error: could not resume {id_text}: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+
+    let reasoning = agent_config(flags.reasoning.as_deref()).reasoning_effort;
+    let provider_for_factory = Arc::clone(&provider);
+    let store_for_factory = Arc::clone(&store);
+    let approve_all_flag = flags.approve_all;
+    let deny_gated_flag = flags.deny_gated;
+    let agent_factory: primecortex_cli::tui::runtime::AgentFactory =
+        Arc::new(move |session: Session, tx| {
+            let registry: Arc<ToolRegistry> = Arc::new(builtin_registry());
+            let mut agent = Agent::new(
+                Arc::clone(&provider_for_factory),
+                registry,
+                AgentConfig {
+                    reasoning_effort: reasoning.clone(),
+                    ..AgentConfig::default()
+                },
+            );
+            // Flag-driven short-circuits beat the keyboard approver.
+            // `tui_agent` installs the async TUI approver, which wins
+            // over the sync callback in the agent — so for these two
+            // modes the sink/observer wiring is applied through a
+            // factory variant without the async approver.
+            if deny_gated_flag {
+                agent = agent.with_approver(deny_all_approver());
+                tui_agent_without_approver(agent, Arc::clone(&store_for_factory), session, tx)
+            } else if approve_all_flag {
+                agent = agent.with_approver(approve_all_approver());
+                tui_agent_without_approver(agent, Arc::clone(&store_for_factory), session, tx)
+            } else {
+                tui_agent(agent, Arc::clone(&store_for_factory), session, tx)
+            }
+        });
+    let new_session: primecortex_cli::tui::runtime::NewSessionFactory = Arc::new({
+        let slug = provider.slug().to_owned();
+        let model = provider.default_model().to_owned();
+        let session_cwd = cwd.clone();
+        move || Session::new_draft(slug.clone(), model.clone(), session_cwd.clone())
+    });
+
+    let mut runtime = TuiRuntime::new(
+        store,
+        cwd,
+        agent_factory,
+        new_session,
+        initial_session,
+        initial_history,
+    );
+    runtime.refresh_sessions();
+
+    // Terminal setup: raw mode + alternate screen. Every exit path goes
+    // through `restore_terminal` — the loop below cannot panic past it
+    // because all fallible calls are `?`-propagated after setup.
+    enable_raw_mode().map_err(|e| anyhow::anyhow!("enable raw mode: {e}"))?;
+    let mut stdout = std::io::stdout();
+    if let Err(e) = execute!(stdout, EnterAlternateScreen) {
+        let _ = disable_raw_mode();
+        return Err(anyhow::anyhow!("enter alternate screen: {e}"));
+    }
+    let backend = ratatui::backend::CrosstermBackend::new(stdout);
+    let mut terminal =
+        ratatui::Terminal::new(backend).map_err(|e| anyhow::anyhow!("create terminal: {e}"))?;
+
+    let loop_result: anyhow::Result<()> = async {
+        let mut events = EventStream::new();
+        loop {
+            terminal
+                .draw(|frame| primecortex_cli::tui::render::draw(frame, runtime.state()))
+                .map_err(|e| anyhow::anyhow!("draw: {e}"))?;
+            if runtime.should_quit() {
+                break;
+            }
+            // Poll keys with a short timeout so streaming deltas still
+            // repaint even when EventStream has nothing to say.
+            match tokio::time::timeout(std::time::Duration::from_millis(50), events.next()).await {
+                Ok(Some(Ok(Event::Key(key)))) => {
+                    if let Some(mapped) = map_crossterm_key(key) {
+                        runtime.handle_key(mapped);
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {}
+            }
+            runtime.poll_worker();
+            if runtime.state().running || runtime.state().pending_approval.is_some() {
+                // Small settle delay so a burst of deltas coalesces into
+                // one redraw instead of flickering per delta.
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                runtime.poll_worker();
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    let _ = disable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = terminal.show_cursor();
+    loop_result
 }
 
 // ---------------------------------------------------------------------------
@@ -1097,7 +1282,8 @@ async fn cmd_schedule(args: &[String]) -> anyhow::Result<()> {
 
 const USAGE: &str = "usage: primecortex <command> [options]\n\
   run \"<prompt>\" [--cwd DIR] [--model M] [--reasoning E] [--approve-all|--deny-gated] [--data-dir DIR]\n\
-  repl|chat [<session-id>] [--cwd DIR] [--model M] [--data-dir DIR]   (alias: sessions resume <id>)\n\
+  repl|chat [<session-id>] [--cwd DIR] [--model M] [--data-dir DIR]   (alias: sessions resume <id>)\
+  tui [<session-id>] [--cwd DIR] [--model M] [--data-dir DIR] [--approve-all|--deny-gated] [--fake]   (needs a TTY)\n\
   sessions list|show <id>|resume <id>|fork <id> [--at N]|delete <id>|export <id> [--format md|jsonl|transcript-json]|grep \"<query>\"\n\
   models [--provider …] [--model M]\n\
   doctor [--online] [--data-dir DIR]\n\
@@ -1124,6 +1310,7 @@ async fn main() -> anyhow::Result<()> {
     match command {
         "run" => cmd_run(args).await?,
         "repl" | "chat" => cmd_repl(args).await?,
+        "tui" => cmd_tui(args).await?,
         "eval" | "bench" => {
             let flags = parse_flags(args)?;
             let provider = pick_provider(flags.model.as_deref(), flags.fake);
