@@ -41,6 +41,7 @@ fn live_provider() -> Option<Arc<dyn Provider>> {
             api_key: key,
             model,
             slug,
+            retry: primecortex_provider::retry::RetryConfig::default(),
         },
     )))
 }

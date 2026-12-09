@@ -53,3 +53,6 @@ uuid = { version = "1", features = ["v4", "serde"] }
 
 # HTTP / providers
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+bytes = "1"
+# SQLite sessions (bundled, same pin as primecortex-memory; local-first store)
+rusqlite = { version = "0.32", features = ["bundled"] }

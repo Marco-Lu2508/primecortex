@@ -3,7 +3,7 @@
 use crate::{Tool, ToolContext};
 use async_trait::async_trait;
 use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Resolve `path` relative to `cwd`, rejecting escapes (`..`, absolute-outside).
 fn confined(cwd: &str, path: &str) -> Result<PathBuf> {
@@ -13,8 +13,8 @@ fn confined(cwd: &str, path: &str) -> Result<PathBuf> {
     } else {
         base.join(path)
     };
-    let base_canon = base.canonicalize().unwrap_or_else(|_| base.clone());
-    let target_canon = joined.canonicalize().unwrap_or(joined);
+    let base_canon = base.canonicalize().unwrap_or_else(|_| normalize(&base));
+    let target_canon = joined.canonicalize().unwrap_or_else(|_| normalize(&joined));
     if target_canon.starts_with(&base_canon) {
         Ok(target_canon)
     } else {
@@ -22,6 +22,23 @@ fn confined(cwd: &str, path: &str) -> Result<PathBuf> {
             "path escapes workspace: {path}"
         )))
     }
+}
+
+/// Lexically resolve `.`/`..` without touching the filesystem, so a
+/// not-yet-existing target cannot smuggle `base/../outside` past the
+/// prefix check.
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// `fs.read` — read a UTF-8 text file inside the workspace.

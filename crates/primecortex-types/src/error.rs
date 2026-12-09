@@ -21,6 +21,17 @@ pub enum PrimeCortexError {
     /// Provider/model failure (network, quota, provider 5xx, ...).
     #[error("provider error: {0}")]
     Provider(String),
+    /// Provider/model failure with an HTTP status code when the provider
+    /// reported one (`None` for transport-level failures). Carrying the
+    /// status lets the retry layer distinguish retryable 429/5xx from
+    /// terminal 4xx without string matching.
+    #[error("provider error (status {status:?}): {message}")]
+    ProviderDetailed {
+        /// HTTP status code, when known.
+        status: Option<u16>,
+        /// Human-readable detail (body excerpt; never credentials).
+        message: String,
+    },
     /// Tool execution failure.
     #[error("tool error: {0}")]
     Tool(String),
@@ -41,18 +52,26 @@ impl serde::Serialize for PrimeCortexError {
         struct Repr<'a> {
             kind: &'static str,
             message: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            status: Option<u16>,
         }
-        let (kind, message) = match self {
-            Self::InvalidInput(m) => ("invalid_input", m.as_str()),
-            Self::NotFound(m) => ("not_found", m.as_str()),
-            Self::Unsupported(m) => ("unsupported", m.as_str()),
-            Self::Provider(m) => ("provider", m.as_str()),
-            Self::Tool(m) => ("tool", m.as_str()),
-            Self::Storage(m) => ("storage", m.as_str()),
-            Self::PermissionDenied(m) => ("permission_denied", m.as_str()),
-            Self::Serialization(m) => ("serialization", m.as_str()),
+        let (kind, message, status) = match self {
+            Self::InvalidInput(m) => ("invalid_input", m.as_str(), None),
+            Self::NotFound(m) => ("not_found", m.as_str(), None),
+            Self::Unsupported(m) => ("unsupported", m.as_str(), None),
+            Self::Provider(m) => ("provider", m.as_str(), None),
+            Self::ProviderDetailed { status, message } => ("provider", message.as_str(), *status),
+            Self::Tool(m) => ("tool", m.as_str(), None),
+            Self::Storage(m) => ("storage", m.as_str(), None),
+            Self::PermissionDenied(m) => ("permission_denied", m.as_str(), None),
+            Self::Serialization(m) => ("serialization", m.as_str(), None),
         };
-        Repr { kind, message }.serialize(s)
+        Repr {
+            kind,
+            message,
+            status,
+        }
+        .serialize(s)
     }
 }
 
@@ -62,8 +81,18 @@ impl<'de> serde::Deserialize<'de> for PrimeCortexError {
         struct Repr {
             kind: String,
             message: String,
+            #[serde(default)]
+            status: Option<u16>,
         }
         let r = Repr::deserialize(d)?;
+        // Provider errors carrying a status round-trip as ProviderDetailed;
+        // without one they stay plain Provider (old payloads still parse).
+        if r.kind == "provider" && r.status.is_some() {
+            return Ok(Self::ProviderDetailed {
+                status: r.status,
+                message: r.message,
+            });
+        }
         Ok(match r.kind.as_str() {
             "invalid_input" => Self::InvalidInput(r.message),
             "not_found" => Self::NotFound(r.message),
