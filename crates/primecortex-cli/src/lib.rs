@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Interactive terminal UI (`primecortex tui`): pure state machine,
+/// thin ratatui rendering, async runtime wiring. See `tui::state`.
+pub mod tui;
+
 /// File name of the SQLite session database inside the data dir.
 pub const SESSION_DB_NAME: &str = "primecortex.chat.db";
 /// File name of the SQLite memory database inside the data dir.

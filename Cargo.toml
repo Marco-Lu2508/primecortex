@@ -65,3 +65,10 @@ chrono-tz = "0.10.4"
 tokio-util = "0.7.20"
 # SQLite sessions (bundled, same pin as primecortex-memory; local-first store)
 rusqlite = { version = "0.32", features = ["bundled"] }
+# TUI (primecortex-cli `tui`): crates.io latest ratatui 0.30.2 checked 2026-12-09
+# needs rustc 1.88 > workspace MSRV 1.85; 0.29.0 is the newest MSRV-1.85-compatible
+# line (rust-version 1.74) — raise both together.
+ratatui = "=0.29.0"
+# Terminal input backend for ratatui 0.29 (its crossterm dependency line).
+# `event-stream` enables the async EventStream the TUI loop polls.
+crossterm = { version = "=0.28.1", features = ["event-stream"] }
