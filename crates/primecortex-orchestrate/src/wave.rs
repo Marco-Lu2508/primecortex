@@ -1,10 +1,21 @@
-//! Parallel child-task waves.
+//! Parallel child-task waves (subagent hardening).
+//!
+//! A wave runs independent child goals concurrently (each on its own
+//! provider/agent instance) and collects structured outcomes. Every
+//! child gets a child [`CancellationToken`] derived from the caller's
+//! token plus its own per-child timeout, so the parent can cancel the
+//! whole wave or bound a single child without affecting siblings.
+//! Cancellation is cooperative at the wave level: the token is checked
+//! via `tokio::select!` around each turn, and a cancelled child reports
+//! [`ChildStatus::Cancelled`] instead of hanging or vanishing.
 
 use primecortex_core::{Agent, AgentConfig};
 use primecortex_provider::Provider;
 use primecortex_tools::{ToolContext, ToolRegistry};
 use primecortex_types::Message;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 /// One independent child goal.
 #[derive(Debug, Clone)]
@@ -15,19 +26,102 @@ pub struct ChildTask {
     pub goal: String,
 }
 
+/// Structured terminal status of one child task (replaces the old `bool`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChildStatus {
+    /// Child finished and the model stopped cleanly.
+    Completed,
+    /// Child turn ended without a clean stop (step budget exhausted,
+    /// provider finish reason other than `stop`, ...).
+    Incomplete(String),
+    /// Child returned a provider/agent error.
+    Failed(String),
+    /// Child exceeded its per-child timeout.
+    TimedOut {
+        /// Timeout that fired, in milliseconds.
+        timeout_ms: u64,
+    },
+    /// Child was cancelled via the wave token before finishing.
+    Cancelled,
+    /// Child task panicked (join error); captured, never propagated.
+    Panicked(String),
+}
+
+impl ChildStatus {
+    /// Whether the child completed cleanly.
+    #[must_use]
+    pub const fn is_ok(&self) -> bool {
+        matches!(self, Self::Completed)
+    }
+
+    /// Short machine-readable kind tag for logs/UI.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Incomplete(_) => "incomplete",
+            Self::Failed(_) => "failed",
+            Self::TimedOut { .. } => "timed_out",
+            Self::Cancelled => "cancelled",
+            Self::Panicked(_) => "panicked",
+        }
+    }
+}
+
 /// Outcome of one child task.
 #[derive(Debug, Clone)]
 pub struct ChildOutcome {
     /// Label copied from the task.
     pub label: String,
-    /// Final assistant text, or an error description.
+    /// Final assistant text, or an error description when not completed.
     pub summary: String,
-    /// Whether the child finished cleanly.
-    pub ok: bool,
+    /// Structured terminal status.
+    pub status: ChildStatus,
+}
+
+impl ChildOutcome {
+    /// Whether the child finished cleanly (compat shim for the old
+    /// `ok: bool` field; prefer matching on [`ChildOutcome::status`]).
+    #[must_use]
+    pub const fn ok(&self) -> bool {
+        self.status.is_ok()
+    }
+}
+
+/// Knobs for one wave run.
+#[derive(Debug, Clone, Default)]
+pub struct WaveConfig {
+    /// Per-child wall-clock timeout (`None` = no per-child bound).
+    ///
+    /// When the wave token is cancelled the timeout is moot: children
+    /// report [`ChildStatus::Cancelled`].
+    pub per_child_timeout: Option<Duration>,
+}
+
+impl WaveConfig {
+    /// A config with no per-child timeout.
+    #[must_use]
+    pub const fn unbounded() -> Self {
+        Self {
+            per_child_timeout: None,
+        }
+    }
+
+    /// A config bounding each child to `timeout`.
+    #[must_use]
+    pub const fn with_timeout(timeout: Duration) -> Self {
+        Self {
+            per_child_timeout: Some(timeout),
+        }
+    }
 }
 
 /// Run all tasks concurrently, each with its own [`Agent`] instance built
 /// from the same provider/registry/config. Results preserve input order.
+///
+/// Back-compat entry point: no cancellation, no per-child timeout.
+/// Equivalent to [`run_wave_with`] with a fresh token and
+/// [`WaveConfig::unbounded`].
 pub async fn run_wave(
     provider: Arc<dyn Provider>,
     tools: Arc<ToolRegistry>,
@@ -35,77 +129,325 @@ pub async fn run_wave(
     cwd: impl Into<String>,
     tasks: Vec<ChildTask>,
 ) -> Vec<ChildOutcome> {
+    run_wave_with(
+        provider,
+        tools,
+        cfg,
+        cwd,
+        tasks,
+        CancellationToken::new(),
+        WaveConfig::unbounded(),
+    )
+    .await
+}
+
+/// Run all tasks concurrently under `cancel` with per-child bounds from
+/// `wave`.
+///
+/// Semantics:
+/// - Cancelling `cancel` stops every unfinished child; each reports
+///   [`ChildStatus::Cancelled`] (never a partial success).
+/// - A child exceeding `wave.per_child_timeout` is aborted at the
+///   deadline and reports [`ChildStatus::TimedOut`]; siblings are
+///   unaffected.
+/// - A child that panics reports [`ChildStatus::Panicked`]; the wave
+///   itself never panics and always returns one outcome per task, in
+///   input order.
+pub async fn run_wave_with(
+    provider: Arc<dyn Provider>,
+    tools: Arc<ToolRegistry>,
+    cfg: AgentConfig,
+    cwd: impl Into<String>,
+    tasks: Vec<ChildTask>,
+    cancel: CancellationToken,
+    wave: WaveConfig,
+) -> Vec<ChildOutcome> {
     let cwd = cwd.into();
-    let mut handles = Vec::new();
+    let mut handles = Vec::with_capacity(tasks.len());
     for task in tasks {
         let provider = Arc::clone(&provider);
         let tools = Arc::clone(&tools);
         let cfg = cfg.clone();
         let cwd = cwd.clone();
+        // Each child derives from the wave token: parent cancel reaches
+        // every child, but a child timeout cancels only its own token.
+        let child_cancel = cancel.child_token();
+        let wave = wave.clone();
         handles.push(tokio::spawn(async move {
-            let label = task.label.clone();
-            let agent = Agent::new(provider, tools, cfg);
-            let ctx = ToolContext {
-                cwd,
-                session_id: label.clone(),
-            };
-            let mut history: Vec<Message> = Vec::new();
-            match agent.run_turn(&mut history, task.goal, &ctx).await {
-                Ok(out) => ChildOutcome {
-                    label,
-                    summary: out.text,
-                    ok: out.finished_cleanly,
-                },
-                Err(e) => ChildOutcome {
-                    label,
-                    summary: format!("error: {e}"),
-                    ok: false,
-                },
-            }
+            run_child(provider, tools, cfg, cwd, task, child_cancel, wave).await
         }));
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(handles.len());
     for h in handles {
         match h.await {
             Ok(o) => out.push(o),
             Err(e) => out.push(ChildOutcome {
                 label: "child".to_owned(),
                 summary: format!("child task panicked: {e}"),
-                ok: false,
+                status: ChildStatus::Panicked(e.to_string()),
             }),
         }
     }
     out
 }
 
+/// Run one child to a structured outcome.
+async fn run_child(
+    provider: Arc<dyn Provider>,
+    tools: Arc<ToolRegistry>,
+    cfg: AgentConfig,
+    cwd: String,
+    task: ChildTask,
+    cancel: CancellationToken,
+    wave: WaveConfig,
+) -> ChildOutcome {
+    let label = task.label.clone();
+    let agent = Agent::new(provider, tools, cfg);
+    let ctx = ToolContext {
+        cwd,
+        session_id: label.clone(),
+    };
+    let mut history: Vec<Message> = Vec::new();
+    let run = agent.run_turn(&mut history, task.goal, &ctx);
+    // Race the turn against cancellation and (optionally) the timeout.
+    // `tokio::select!` drops the losing future on completion — the
+    // provider stream is simply abandoned, which is exactly the
+    // cooperative-cancel contract of this layer.
+    let outcome = run_child_race(run, &cancel, wave.per_child_timeout).await;
+    match outcome {
+        ChildRace::Finished(result) => match result {
+            Ok(out) if out.finished_cleanly => ChildOutcome {
+                label,
+                summary: out.text,
+                status: ChildStatus::Completed,
+            },
+            Ok(out) => ChildOutcome {
+                label,
+                summary: out.text,
+                status: ChildStatus::Incomplete("turn ended without a clean stop".to_owned()),
+            },
+            Err(e) => ChildOutcome {
+                label,
+                summary: format!("error: {e}"),
+                status: ChildStatus::Failed(e.to_string()),
+            },
+        },
+        ChildRace::Cancelled => ChildOutcome {
+            label,
+            summary: "cancelled".to_owned(),
+            status: ChildStatus::Cancelled,
+        },
+        ChildRace::TimedOut(timeout) => ChildOutcome {
+            label,
+            summary: format!("timed out after {} ms", timeout.as_millis()),
+            status: ChildStatus::TimedOut {
+                timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            },
+        },
+    }
+}
+
+/// Result of racing one child turn against cancel/timeout.
+enum ChildRace<T> {
+    /// Turn finished (success or agent error).
+    Finished(T),
+    /// Wave token fired first.
+    Cancelled,
+    /// Per-child deadline fired first.
+    TimedOut(Duration),
+}
+
+/// Race `run` against `cancel` and an optional `timeout`.
+async fn run_child_race<F>(
+    run: F,
+    cancel: &CancellationToken,
+    timeout: Option<Duration>,
+) -> ChildRace<F::Output>
+where
+    F: std::future::Future,
+{
+    match timeout {
+        None => tokio::select! {
+            biased;
+            _ = cancel.cancelled() => ChildRace::Cancelled,
+            result = run => ChildRace::Finished(result),
+        },
+        Some(d) => tokio::select! {
+            biased;
+            _ = cancel.cancelled() => ChildRace::Cancelled,
+            _ = tokio::time::sleep(d) => ChildRace::TimedOut(d),
+            result = run => ChildRace::Finished(result),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use futures::stream::{self, Stream};
     use primecortex_provider::fake::FakeProvider;
+    use primecortex_provider::{CompletionRequest, Provider, ProviderEvent};
+    use primecortex_types::Result as PcResult;
+    use std::pin::Pin;
+
+    /// Provider whose stream never yields until the test ends it —
+    /// stands in for a hung/slow model call.
+    struct HangingProvider;
+
+    #[async_trait]
+    impl Provider for HangingProvider {
+        fn slug(&self) -> &str {
+            "hanging"
+        }
+
+        fn default_model(&self) -> &str {
+            "hanging-model"
+        }
+
+        async fn stream(
+            &self,
+            _req: CompletionRequest,
+        ) -> PcResult<Pin<Box<dyn Stream<Item = PcResult<ProviderEvent>> + Send>>> {
+            Ok(Box::pin(stream::pending()))
+        }
+    }
+
+    /// Provider that always errors.
+    struct FailingProvider;
+
+    #[async_trait]
+    impl Provider for FailingProvider {
+        fn slug(&self) -> &str {
+            "failing"
+        }
+
+        fn default_model(&self) -> &str {
+            "failing-model"
+        }
+
+        async fn stream(
+            &self,
+            _req: CompletionRequest,
+        ) -> PcResult<Pin<Box<dyn Stream<Item = PcResult<ProviderEvent>> + Send>>> {
+            Err(primecortex_types::PrimeCortexError::Provider(
+                "boom".to_owned(),
+            ))
+        }
+    }
+
+    fn task(label: &str) -> ChildTask {
+        ChildTask {
+            label: label.to_owned(),
+            goal: format!("do {label}"),
+        }
+    }
 
     #[tokio::test]
     async fn wave_runs_children_concurrently() {
-        let mut reg = ToolRegistry::new();
-        let _ = &mut reg;
         let out = run_wave(
             Arc::new(FakeProvider::text_only("child done")),
-            Arc::new(reg),
+            Arc::new(ToolRegistry::new()),
             AgentConfig::default(),
             "/tmp",
-            vec![
-                ChildTask {
-                    label: "a".into(),
-                    goal: "do a".into(),
-                },
-                ChildTask {
-                    label: "b".into(),
-                    goal: "do b".into(),
-                },
-            ],
+            vec![task("a"), task("b")],
         )
         .await;
         assert_eq!(out.len(), 2);
-        assert!(out.iter().all(|o| o.ok));
+        assert!(out.iter().all(ChildOutcome::ok));
+        assert!(out.iter().all(|o| o.status == ChildStatus::Completed));
         assert_eq!(out[0].label, "a");
+        assert_eq!(out[0].summary, "child done");
+    }
+
+    #[tokio::test]
+    async fn cancelled_wave_reports_cancelled_children() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let out = run_wave_with(
+            Arc::new(FakeProvider::text_only("too late")),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            "/tmp",
+            vec![task("a"), task("b")],
+            cancel,
+            WaveConfig::unbounded(),
+        )
+        .await;
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|o| o.status == ChildStatus::Cancelled));
+        assert!(out.iter().all(|o| !o.ok()));
+    }
+
+    #[tokio::test]
+    async fn mid_flight_cancel_stops_hanging_children() {
+        let cancel = CancellationToken::new();
+        let wave_cancel = cancel.clone();
+        let handle = tokio::spawn(async move {
+            run_wave_with(
+                Arc::new(HangingProvider),
+                Arc::new(ToolRegistry::new()),
+                AgentConfig::default(),
+                "/tmp",
+                vec![task("slow")],
+                wave_cancel,
+                WaveConfig::unbounded(),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+        let out = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("wave must return after cancel")
+            .expect("wave handle");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].status, ChildStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn per_child_timeout_reports_timed_out() {
+        let out = run_wave_with(
+            Arc::new(HangingProvider),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            "/tmp",
+            vec![task("slow")],
+            CancellationToken::new(),
+            WaveConfig::with_timeout(Duration::from_millis(80)),
+        )
+        .await;
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].status.kind(), "timed_out");
+        assert!(!out[0].ok());
+    }
+
+    #[tokio::test]
+    async fn provider_error_reports_failed_status() {
+        let out = run_wave(
+            Arc::new(FailingProvider),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            "/tmp",
+            vec![task("x")],
+        )
+        .await;
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].status.kind(), "failed");
+        assert!(out[0].summary.contains("boom"));
+        assert!(!out[0].ok());
+    }
+
+    #[tokio::test]
+    async fn empty_wave_is_empty_outcome() {
+        let out = run_wave(
+            Arc::new(FakeProvider::text_only("x")),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            "/tmp",
+            vec![],
+        )
+        .await;
+        assert!(out.is_empty());
     }
 }

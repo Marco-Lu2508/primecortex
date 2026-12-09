@@ -3,9 +3,19 @@
 //! Dirigent drives external agents over ACP; PrimeCortex exposes itself the
 //! same way so it appears as a first-class agent row in the Dirigent
 //! workbench with its own surface (transcript, tools, approvals) inside it.
+//!
+//! Phase 1 hardening: `session/cancel`, permission round-trips
+//! ([`PermissionHandler`], deny-by-default), spec error codes
+//! (`-32601`/`-32602`/`-32603`), and [`AcpEvent`] emission including
+//! `ApprovalRequested`.
 
 pub mod events;
+pub mod permissions;
 pub mod server;
 
 pub use events::AcpEvent;
-pub use server::AcpServer;
+pub use permissions::{
+    AllowAllPermissions, DenyAllPermissions, PermissionHandler, PermissionRequest,
+    SharedPermissionHandler,
+};
+pub use server::{AcpServer, EventSink, INTERNAL_ERROR, INVALID_PARAMS, METHOD_NOT_FOUND};

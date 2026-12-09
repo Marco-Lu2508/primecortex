@@ -49,6 +49,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tokio = { version = "1", features = ["full"] }
 semver = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# IANA tz database compiled in (no host zoneinfo dependency): latest stable 0.10.4 checked 2026-12-09
+chrono-tz = "0.10.4"
+# CancellationToken for wave/ACP cancel propagation: latest stable 0.7.20 (needs MSRV 1.85) checked 2026-12-09
+tokio-util = "0.7.20"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 # HTTP / providers

@@ -37,6 +37,10 @@ pub enum AcpEvent {
         is_error: bool,
     },
     /// Human approval is required before a gated tool may run.
+    ///
+    /// Emitted when the agent hits a `requires_approval` tool; the host
+    /// answers via the permission handler (see
+    /// [`crate::PermissionHandler`]) before the tool runs.
     ApprovalRequested {
         /// Session id.
         session_id: String,
@@ -44,5 +48,10 @@ pub enum AcpEvent {
         tool: String,
         /// JSON arguments awaiting approval.
         arguments: serde_json::Value,
+    },
+    /// A running turn was cancelled by the host (`session/cancel`).
+    SessionCancelled {
+        /// Session id whose turn was cancelled.
+        session_id: String,
     },
 }
