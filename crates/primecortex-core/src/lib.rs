@@ -7,6 +7,8 @@
 pub mod agent;
 pub mod compaction;
 pub mod guardrails;
+pub mod hooks;
+pub mod redact;
 pub mod session_store;
 pub mod sink;
 
@@ -16,5 +18,7 @@ pub use agent::{
 };
 pub use compaction::compact;
 pub use guardrails::{GuardrailDecision, Guardrails};
+pub use hooks::{HookNotifier, HookPipeline, HookVerdict, NoopHooks};
+pub use redact::{REDACTED, RedactingHook, redact_str, redact_value};
 pub use session_store::SessionStore;
 pub use sink::{SessionSink, StoreSink};

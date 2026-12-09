@@ -18,3 +18,10 @@ serde_json.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
 regex = "1" # fs.grep pattern engine (already in the local registry cache)
+toml.workspace = true # MCP server config parsing (mcp::config)
+rmcp.workspace = true # MCP stdio client + fake server for tests (mcp::)
+tokio-util.workspace = true # CancellationToken for the fake MCP server binary
+
+[[bin]]
+name = "primecortex-mcp-fake"
+path = "src/bin/primecortex-mcp-fake.rs"

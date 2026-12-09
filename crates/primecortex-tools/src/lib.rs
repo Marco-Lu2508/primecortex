@@ -7,6 +7,7 @@
 //! core loop and evals have something real to drive.
 
 pub mod builtins;
+pub mod mcp_bridge;
 pub mod registry;
 
 pub use builtins::{

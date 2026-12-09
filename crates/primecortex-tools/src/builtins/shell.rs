@@ -167,7 +167,7 @@ fn shell_command(command: &str) -> tokio::process::Command {
 
 /// Environment handed to children: the current environment minus
 /// secret-looking and internal variables.
-pub(crate) fn scrubbed_env() -> HashMap<String, String> {
+pub fn scrubbed_env() -> HashMap<String, String> {
     std::env::vars_os()
         .filter_map(|(k, v)| {
             let key = k.to_string_lossy().into_owned();
@@ -182,7 +182,7 @@ pub(crate) fn scrubbed_env() -> HashMap<String, String> {
 }
 
 /// Whether an environment variable name looks secret-bearing.
-pub(crate) fn is_secret_key(key: &str) -> bool {
+pub fn is_secret_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     if upper.starts_with("PRIMECORTEX_") || upper.starts_with("DIRIGENT_") {
         return true;

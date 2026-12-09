@@ -1,0 +1,554 @@
+//! Role-based provider routing (Blueprint §2.4).
+//!
+//! A config maps each [`ModelRole`] (planner, worker, reviewer, compactor,
+//! embedder) to a provider slug + model id, with an ordered fallback chain.
+//! The worker default is Muse Ember 1.1 (`meta/muse-ember-1.1`, reasoning
+//! `max`) over the OpenAI-compatible chat wire; every other role honestly
+//! defaults to the worker route until configured otherwise — no fake
+//! capability claims.
+//!
+//! Fallback semantics: [`RoutingTable::resolve`] returns the primary route
+//! plus its fallbacks; [`RoutingTable::route_chain`] also appends the worker
+//! route at the end (unless already present) so a misconfigured role still
+//! lands somewhere real instead of failing loudly on typos.
+//!
+//! [`ProviderRegistry`] builds concrete [`Provider`]s from a table and hands
+//! callers a `dyn Provider` per role. Building a route never touches the
+//! network; building costs only happen when the provider is used.
+
+use crate::anthropic::AnthropicProvider;
+use crate::fake::FakeProvider;
+use crate::openai_compatible::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
+use crate::responses::{ResponsesConfig, ResponsesProvider};
+use crate::{Provider, retry::RetryConfig};
+use primecortex_types::{PrimeCortexError, Result};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Which wire a route speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireKind {
+    /// OpenAI-compatible `POST /chat/completions` (default, live-proven here).
+    #[default]
+    ChatCompletions,
+    /// OpenAI Responses API (`POST /responses`).
+    Responses,
+    /// Anthropic Messages API (`POST /v1/messages`).
+    Messages,
+    /// Deterministic offline fake (tests/evals only).
+    Fake,
+}
+
+impl WireKind {
+    /// Stable lowercase name for configs and diagnostics.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            WireKind::ChatCompletions => "chat_completions",
+            WireKind::Responses => "responses",
+            WireKind::Messages => "messages",
+            WireKind::Fake => "fake",
+        }
+    }
+}
+
+/// One named provider endpoint in the routing config. Secrets never live
+/// here: `api_key_env` names an environment variable to read at build time.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ProviderRoute {
+    /// Provider slug, e.g. `lutzrouter`.
+    pub slug: String,
+    /// Wire this endpoint speaks.
+    #[serde(default)]
+    pub wire: WireKind,
+    /// Base URL (`https://router.example/v1`); unused for `fake`.
+    #[serde(default)]
+    pub base_url: String,
+    /// Model id to call on this endpoint.
+    pub model: String,
+    /// Env var holding the API key (`""` = no key needed, e.g. local/fake).
+    #[serde(default = "default_api_key_env")]
+    pub api_key_env: String,
+    /// Reasoning effort passed through when the wire supports it.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+}
+
+fn default_api_key_env() -> String {
+    "PRIMECORTEX_API_KEY".to_owned()
+}
+
+impl ProviderRoute {
+    /// The built-in live worker route: Muse Ember 1.1, reasoning `max`,
+    /// chat-completions wire. The base URL/key come from env at build time
+    /// (see [`ProviderRegistry`]); this keeps secrets out of the config file.
+    #[must_use]
+    pub fn ember_worker() -> Self {
+        Self {
+            slug: "openai-compatible".to_owned(),
+            wire: WireKind::ChatCompletions,
+            base_url: "https://openrouter.ai/api/v1".to_owned(),
+            model: "meta/muse-ember-1.1".to_owned(),
+            api_key_env: default_api_key_env(),
+            reasoning_effort: Some("max".to_owned()),
+        }
+    }
+
+    /// An offline fake route (deterministic; tests/evals only).
+    #[must_use]
+    pub fn fake() -> Self {
+        Self {
+            slug: "fake".to_owned(),
+            wire: WireKind::Fake,
+            base_url: String::new(),
+            model: "fake-model".to_owned(),
+            api_key_env: String::new(),
+            reasoning_effort: None,
+        }
+    }
+}
+
+/// What a role resolves to: a primary route plus ordered fallbacks.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct RoleRoute {
+    /// Primary provider slug (must exist in the providers map).
+    pub provider: String,
+    /// Optional explicit model override; the provider's model is used
+    /// when empty.
+    #[serde(default)]
+    pub model: String,
+    /// Ordered fallback provider slugs, tried in order.
+    #[serde(default)]
+    pub fallbacks: Vec<String>,
+    /// Reasoning effort for this role (provider default when absent).
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+}
+
+/// The job a completion serves; each role may use a different model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelRole {
+    /// Strong planning model.
+    Planner,
+    /// Default volume model (Muse Ember 1.1).
+    Worker,
+    /// Code/text review pass.
+    Reviewer,
+    /// History compaction summaries.
+    Compactor,
+    /// Embedding/extraction helper (still a chat completion until an
+    /// embedding wire exists; honest about it).
+    Embedder,
+}
+
+impl ModelRole {
+    /// Every role, in config order.
+    #[must_use]
+    pub const fn all() -> [Self; 5] {
+        [
+            ModelRole::Planner,
+            ModelRole::Worker,
+            ModelRole::Reviewer,
+            ModelRole::Compactor,
+            ModelRole::Embedder,
+        ]
+    }
+
+    /// Stable config key (`worker`, `planner`, ...).
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            ModelRole::Planner => "planner",
+            ModelRole::Worker => "worker",
+            ModelRole::Reviewer => "reviewer",
+            ModelRole::Compactor => "compactor",
+            ModelRole::Embedder => "embedder",
+        }
+    }
+
+    /// Parse a config key; `None` for unknown roles (never guessed).
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "planner" => Some(ModelRole::Planner),
+            "worker" => Some(ModelRole::Worker),
+            "reviewer" => Some(ModelRole::Reviewer),
+            "compactor" => Some(ModelRole::Compactor),
+            "embedder" => Some(ModelRole::Embedder),
+            _ => None,
+        }
+    }
+}
+
+/// Full routing configuration (parsed from TOML; see `from_toml`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RoutingConfig {
+    /// Named provider endpoints, keyed by slug.
+    pub providers: HashMap<String, ProviderRoute>,
+    /// Per-role routes. Missing roles fall back to the worker route.
+    #[serde(default)]
+    pub roles: HashMap<String, RoleRoute>,
+}
+
+impl Default for RoutingConfig {
+    /// One live ember worker route; no other role configured yet, so every
+    /// role resolves to the worker (honest default, see module docs).
+    fn default() -> Self {
+        let mut providers = HashMap::new();
+        providers.insert(
+            "openai-compatible".to_owned(),
+            ProviderRoute::ember_worker(),
+        );
+        let mut roles = HashMap::new();
+        roles.insert(
+            "worker".to_owned(),
+            RoleRoute {
+                provider: "openai-compatible".to_owned(),
+                model: String::new(),
+                fallbacks: Vec::new(),
+                reasoning_effort: Some("max".to_owned()),
+            },
+        );
+        Self { providers, roles }
+    }
+}
+
+impl RoutingConfig {
+    /// All-fake config for offline tests/evals: one fake provider, every
+    /// role routed to it.
+    #[must_use]
+    pub fn fake() -> Self {
+        let mut providers = HashMap::new();
+        providers.insert("fake".to_owned(), ProviderRoute::fake());
+        let mut roles = HashMap::new();
+        for role in ModelRole::all() {
+            roles.insert(
+                role.as_str().to_owned(),
+                RoleRoute {
+                    provider: "fake".to_owned(),
+                    model: String::new(),
+                    fallbacks: Vec::new(),
+                    reasoning_effort: None,
+                },
+            );
+        }
+        Self { providers, roles }
+    }
+
+    /// Parse a TOML routing config.
+    pub fn from_toml(text: &str) -> Result<Self> {
+        toml::from_str(text)
+            .map_err(|e| PrimeCortexError::InvalidInput(format!("routing config: {e}")))
+    }
+
+    /// Serialize back to TOML (round-trip stable for tests and tooling).
+    pub fn to_toml(&self) -> Result<String> {
+        toml::to_string(self)
+            .map_err(|e| PrimeCortexError::InvalidInput(format!("routing config: {e}")))
+    }
+
+    /// Resolve `role` to (provider route, effective model, fallbacks).
+    ///
+    /// Missing roles resolve to the worker route. A role naming an unknown
+    /// provider is an `InvalidInput` error (config typo — loud, not faked).
+    pub fn resolve(&self, role: ModelRole) -> Result<ResolvedRoute> {
+        if let Some(rr) = self.roles.get(role.as_str()) {
+            return self.resolve_role_route(rr);
+        }
+        self.worker()
+    }
+
+    /// The worker route (ultimate fallback for every role).
+    pub fn worker(&self) -> Result<ResolvedRoute> {
+        let rr = self.roles.get("worker").ok_or_else(|| {
+            PrimeCortexError::InvalidInput(
+                "routing config has no worker role and no fallback".to_owned(),
+            )
+        })?;
+        self.resolve_role_route(rr)
+    }
+
+    fn resolve_role_route(&self, rr: &RoleRoute) -> Result<ResolvedRoute> {
+        let route = self.providers.get(&rr.provider).ok_or_else(|| {
+            PrimeCortexError::InvalidInput(format!(
+                "routing config names unknown provider {}",
+                rr.provider
+            ))
+        })?;
+        let model = if rr.model.is_empty() {
+            route.model.clone()
+        } else {
+            rr.model.clone()
+        };
+        let mut fallbacks = Vec::new();
+        for slug in &rr.fallbacks {
+            let fb = self.providers.get(slug).ok_or_else(|| {
+                PrimeCortexError::InvalidInput(format!(
+                    "routing config names unknown fallback provider {slug}"
+                ))
+            })?;
+            fallbacks.push(ResolvedRoute {
+                slug: slug.clone(),
+                wire: fb.wire,
+                base_url: fb.base_url.clone(),
+                model: fb.model.clone(),
+                api_key_env: fb.api_key_env.clone(),
+                reasoning_effort: rr.reasoning_effort.clone().or(fb.reasoning_effort.clone()),
+                fallbacks: Vec::new(),
+            });
+        }
+        Ok(ResolvedRoute {
+            slug: rr.provider.clone(),
+            wire: route.wire,
+            base_url: route.base_url.clone(),
+            model,
+            api_key_env: route.api_key_env.clone(),
+            reasoning_effort: rr
+                .reasoning_effort
+                .clone()
+                .or(route.reasoning_effort.clone()),
+            fallbacks,
+        })
+    }
+}
+
+/// A fully resolved route for one role.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedRoute {
+    /// Provider slug.
+    pub slug: String,
+    /// Wire to speak.
+    pub wire: WireKind,
+    /// Base URL of the endpoint.
+    pub base_url: String,
+    /// Effective model id.
+    pub model: String,
+    /// Env var to read the API key from at build time.
+    pub api_key_env: String,
+    /// Effective reasoning effort, when configured.
+    pub reasoning_effort: Option<String>,
+    /// Ordered fallback routes (may be empty).
+    pub fallbacks: Vec<ResolvedRoute>,
+}
+
+impl ResolvedRoute {
+    /// Flattened attempt order: primary, role fallbacks, then the worker
+    /// route appended once (unless already present) so every role has a
+    /// real last resort.
+    #[must_use]
+    pub fn chain(&self, worker: &ResolvedRoute) -> Vec<ResolvedRoute> {
+        let mut chain = vec![self.clone()];
+        chain.extend(self.fallbacks.iter().cloned());
+        if chain
+            .iter()
+            .all(|r| r.slug != worker.slug || r.model != worker.model)
+        {
+            chain.push(worker.clone());
+        }
+        chain
+    }
+}
+
+/// Builds concrete [`Provider`]s from a [`RoutingConfig`].
+pub struct ProviderRegistry {
+    cfg: RoutingConfig,
+}
+
+impl ProviderRegistry {
+    /// Wrap a routing config.
+    #[must_use]
+    pub fn new(cfg: RoutingConfig) -> Self {
+        Self { cfg }
+    }
+
+    /// The underlying config.
+    #[must_use]
+    pub fn config(&self) -> &RoutingConfig {
+        &self.cfg
+    }
+
+    /// Build the provider for `role` (primary route). API keys are read
+    /// from the environment named by the route; an unset key only fails
+    /// when the provider is actually used, except that building never
+    /// touches the network.
+    pub fn provider_for(&self, role: ModelRole) -> Result<Arc<dyn Provider>> {
+        let resolved = self.cfg.resolve(role)?;
+        self.build(&resolved)
+    }
+
+    /// Build providers for the whole fallback chain of `role`.
+    pub fn fallback_chain(&self, role: ModelRole) -> Result<Vec<Arc<dyn Provider>>> {
+        let primary = self.cfg.resolve(role)?;
+        let worker = self.cfg.worker()?;
+        primary
+            .chain(&worker)
+            .iter()
+            .map(|r| self.build(r))
+            .collect()
+    }
+
+    fn build(&self, route: &ResolvedRoute) -> Result<Arc<dyn Provider>> {
+        let api_key = if route.api_key_env.is_empty() {
+            String::new()
+        } else {
+            std::env::var(&route.api_key_env).unwrap_or_default()
+        };
+        let provider: Arc<dyn Provider> = match route.wire {
+            WireKind::ChatCompletions => {
+                Arc::new(OpenAiCompatibleProvider::new(OpenAiCompatibleConfig {
+                    base_url: route.base_url.clone(),
+                    api_key,
+                    model: route.model.clone(),
+                    slug: route.slug.clone(),
+                    retry: RetryConfig::default(),
+                }))
+            }
+            WireKind::Responses => Arc::new(ResponsesProvider::new(ResponsesConfig {
+                base_url: route.base_url.clone(),
+                api_key,
+                model: route.model.clone(),
+                slug: route.slug.clone(),
+                retry: RetryConfig::default(),
+            })),
+            WireKind::Messages => {
+                Arc::new(AnthropicProvider::new(crate::anthropic::AnthropicConfig {
+                    base_url: route.base_url.clone(),
+                    api_key,
+                    model: route.model.clone(),
+                    slug: route.slug.clone(),
+                    retry: RetryConfig::default(),
+                }))
+            }
+            WireKind::Fake => Arc::new(FakeProvider::text_only("ready")),
+        };
+        Ok(provider)
+    }
+}
+
+/// Free routing function: resolve `role` against `cfg`.
+///
+/// This is the one entry point callers should use; `ProviderRegistry`
+/// layers construction on top of it.
+pub fn route_for(cfg: &RoutingConfig, role: ModelRole) -> Result<ResolvedRoute> {
+    cfg.resolve(role)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_TOML: &str = r#"
+[providers.local]
+slug = "local"
+wire = "chat_completions"
+base_url = "http://127.0.0.1:9/v1"
+model = "meta/muse-ember-1.1"
+api_key_env = ""
+reasoning_effort = "max"
+
+[providers.second]
+slug = "second"
+wire = "responses"
+base_url = "http://127.0.0.1:9/v1"
+model = "second-model"
+
+[roles.worker]
+provider = "local"
+fallbacks = ["second"]
+
+[roles.planner]
+provider = "second"
+model = "planner-model"
+reasoning_effort = "low"
+"#;
+
+    #[test]
+    fn defaults_worker_is_ember_max_and_rest_fall_back_to_it() {
+        let cfg = RoutingConfig::default();
+        let worker = cfg.resolve(ModelRole::Worker).expect("worker");
+        assert_eq!(worker.model, "meta/muse-ember-1.1");
+        assert_eq!(worker.wire, WireKind::ChatCompletions);
+        assert_eq!(worker.reasoning_effort.as_deref(), Some("max"));
+        for role in [
+            ModelRole::Planner,
+            ModelRole::Reviewer,
+            ModelRole::Compactor,
+            ModelRole::Embedder,
+        ] {
+            let r = cfg.resolve(role).expect("role");
+            assert_eq!(r.slug, worker.slug, "{role:?} must default to worker");
+            assert_eq!(r.model, worker.model);
+        }
+    }
+
+    #[test]
+    fn toml_round_trip_and_explicit_roles() {
+        let cfg = RoutingConfig::from_toml(SAMPLE_TOML).expect("parse");
+        let planner = cfg.resolve(ModelRole::Planner).expect("planner");
+        assert_eq!(planner.slug, "second");
+        assert_eq!(planner.model, "planner-model");
+        assert_eq!(planner.wire, WireKind::Responses);
+        assert_eq!(planner.reasoning_effort.as_deref(), Some("low"));
+
+        let worker = cfg.resolve(ModelRole::Worker).expect("worker");
+        assert_eq!(worker.model, "meta/muse-ember-1.1");
+        assert_eq!(worker.fallbacks.len(), 1);
+        assert_eq!(worker.fallbacks[0].slug, "second");
+
+        // Unconfigured roles still land on the worker route.
+        let reviewer = cfg.resolve(ModelRole::Reviewer).expect("reviewer");
+        assert_eq!(reviewer.slug, "local");
+
+        // Chain: primary -> fallbacks -> worker (deduped when same).
+        let chain = worker.chain(&worker);
+        assert_eq!(chain.len(), 2);
+        let planner_chain = planner.chain(&worker);
+        assert_eq!(planner_chain.len(), 2);
+        assert_eq!(planner_chain[1].slug, "local");
+
+        let text = cfg.to_toml().expect("serialize");
+        let back = RoutingConfig::from_toml(&text).expect("reparse");
+        assert_eq!(
+            back.resolve(ModelRole::Planner).expect("p").model,
+            "planner-model"
+        );
+    }
+
+    #[test]
+    fn unknown_provider_is_an_error_not_a_guess() {
+        let cfg = RoutingConfig::from_toml(
+            "[providers.a]\nslug=\"a\"\nmodel=\"m\"\n[roles.worker]\nprovider=\"missing\"\n",
+        )
+        .expect("parse");
+        assert!(matches!(
+            cfg.resolve(ModelRole::Worker),
+            Err(PrimeCortexError::InvalidInput(_))
+        ));
+        assert!(ModelRole::parse("judge").is_none());
+        assert_eq!(ModelRole::parse("worker"), Some(ModelRole::Worker));
+    }
+
+    #[test]
+    fn fake_config_builds_fake_providers_for_every_role() {
+        let reg = ProviderRegistry::new(RoutingConfig::fake());
+        for role in ModelRole::all() {
+            let p = reg.provider_for(role).expect("build");
+            assert_eq!(p.slug(), "fake");
+            assert_eq!(p.default_model(), "fake-model");
+        }
+        assert_eq!(
+            reg.fallback_chain(ModelRole::Worker).expect("chain").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn wire_names_are_stable() {
+        assert_eq!(WireKind::ChatCompletions.as_str(), "chat_completions");
+        assert_eq!(WireKind::Responses.as_str(), "responses");
+        assert_eq!(WireKind::Messages.as_str(), "messages");
+        assert_eq!(WireKind::Fake.as_str(), "fake");
+    }
+}

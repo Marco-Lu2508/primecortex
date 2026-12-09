@@ -11,9 +11,13 @@
 //! `GET /models` for the HTTP provider; `Unsupported` where a provider
 //! cannot list).
 
+pub mod anthropic;
 pub mod fake;
 pub mod openai_compatible;
+pub mod responses;
 pub mod retry;
+pub mod routing;
+pub mod sse;
 
 use async_trait::async_trait;
 use futures::stream::Stream;
