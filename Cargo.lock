@@ -1135,6 +1135,7 @@ dependencies = [
  "async-trait",
  "primecortex-types",
  "regex",
+ "reqwest",
  "rmcp",
  "serde",
  "serde_json",
