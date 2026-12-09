@@ -12,7 +12,10 @@
 //!   pathspecs; the child `cwd` is the workspace root (or a confined
 //!   subdirectory), never a caller-chosen absolute directory.
 
-use super::path::{optional_string, optional_usize, resolve_confined, truncate_middle};
+use super::path::{
+    optional_bool, optional_string, optional_usize, required_string, resolve_confined,
+    truncate_middle,
+};
 use crate::{Tool, ToolContext};
 use async_trait::async_trait;
 use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
@@ -269,6 +272,193 @@ impl Tool for GitLogTool {
             }));
         }
         Ok(ToolOutput::ok(serde_json::json!({ "commits": commits })))
+    }
+}
+
+/// `git.commit` — commit staged changes (approval-gated, argv-only).
+///
+/// Safety contract:
+/// - `requires_approval = true`: the agent loop asks the host/user
+///   before anything is committed (deny-by-default when no approver
+///   is attached).
+/// - No shell, no push: only `git add` (confined pathspecs or explicit
+///   `-a`) and `git commit` are spawned, each argument a single argv
+///   entry. There is deliberately no push/fetch/remote operation.
+/// - Paths: either an explicit `paths` list (every entry confined to
+///   the workspace, leading-`-` rejected, then `git add -- <paths>`)
+///   or `all = true` which adds the documented `-a` flag. With neither
+///   (and no `paths`), only what is already staged is committed.
+/// - `message` is required and passed as one `-m` argv entry (never a
+///   shell string). Empty/whitespace-only messages are rejected.
+/// - Branch check: optional `expected_branch` must equal the current
+///   branch (`git rev-parse --abbrev-ref HEAD`); a detached HEAD or a
+///   mismatch aborts before staging/committing. The branch actually
+///   committed on is always reported in the result.
+pub struct GitCommitTool;
+
+#[async_trait]
+impl Tool for GitCommitTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "git.commit".to_owned(),
+            description: "Commit changes in the workspace repository (approval-gated; \
+                 never pushes). Pass a commit `message` (required). Optionally commit \
+                 only the listed workspace-relative `paths` (staged first), or set \
+                 `all: true` to stage every tracked change. Optionally require the \
+                 current branch to equal `expected_branch`."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "message": {"type": "string", "description": "Commit message (required, non-empty)."},
+                    "paths": {"type": "array", "items": {"type": "string"}, "description": "Workspace-relative paths to stage before committing. Mutually exclusive with `all`."},
+                    "all": {"type": "boolean", "description": "Stage all tracked changes (`git commit -a`) instead of only staged/listed paths. Default false."},
+                    "expected_branch": {"type": "string", "description": "Abort unless the current branch equals this name."}
+                },
+                "additionalProperties": false
+            }),
+            requires_approval: true,
+        }
+    }
+
+    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let message = required_string(&arguments, "message")?;
+        if message.trim().is_empty() {
+            return Err(PrimeCortexError::InvalidInput(
+                "argument `message` must not be empty".to_owned(),
+            ));
+        }
+        let paths = string_array(&arguments, "paths")?;
+        let all = optional_bool(&arguments, "all", false)?;
+        if all && !paths.is_empty() {
+            return Err(PrimeCortexError::InvalidInput(
+                "arguments `paths` and `all` are mutually exclusive".to_owned(),
+            ));
+        }
+        let expected_branch = checked_arg(
+            optional_string(&arguments, "expected_branch")?,
+            "expected_branch",
+        )?;
+
+        let (root, base) = workspace(&ctx.cwd)?;
+
+        // Branch check first: never stage/commit on the wrong branch,
+        // and never on a detached HEAD (there is no branch to report).
+        let (code, stdout, stderr) = run_git(
+            &root,
+            &["rev-parse".into(), "--abbrev-ref".into(), "HEAD".into()],
+        )
+        .await?;
+        if code != 0 {
+            return Err(PrimeCortexError::Tool(format!(
+                "git.commit branch check failed (exit {code}): {}",
+                stderr.trim()
+            )));
+        }
+        let branch = stdout.trim().to_owned();
+        if branch.is_empty() || branch == "HEAD" {
+            return Err(PrimeCortexError::PermissionDenied(
+                "git.commit refused on a detached HEAD (no branch)".to_owned(),
+            ));
+        }
+        if let Some(expected) = &expected_branch {
+            if branch != *expected {
+                return Err(PrimeCortexError::PermissionDenied(format!(
+                    "git.commit refused: branch check failed (expected {expected:?}, on {branch:?})"
+                )));
+            }
+        }
+
+        // Stage explicit paths (confined, argv-only, `--` separator so a
+        // pathspec can never be read as an option even after checks).
+        let mut staged_paths: Vec<String> = Vec::new();
+        if !paths.is_empty() {
+            for p in &paths {
+                let confined = resolve_confined(&ctx.cwd, p)?;
+                let rel = confined
+                    .strip_prefix(&base)
+                    .map_err(|_| {
+                        PrimeCortexError::PermissionDenied(format!("path escapes workspace: {p}"))
+                    })?
+                    .to_path_buf();
+                staged_paths.push(super::path::slash_path(&rel));
+            }
+            let mut add_args: Vec<String> = vec!["add".into(), "--".into()];
+            add_args.extend(staged_paths.iter().cloned());
+            let (code, _stdout, stderr) = run_git(&root, &add_args).await?;
+            if code != 0 {
+                return Err(PrimeCortexError::Tool(format!(
+                    "git.commit staging failed (exit {code}): {}",
+                    stderr.trim()
+                )));
+            }
+        }
+
+        let mut commit_args: Vec<String> = vec!["commit".into()];
+        if all {
+            commit_args.push("-a".into());
+        }
+        commit_args.push("-m".into());
+        commit_args.push(message.clone());
+        if !paths.is_empty() {
+            commit_args.push("--".into());
+            commit_args.extend(staged_paths.iter().cloned());
+        }
+        let (code, stdout, stderr) = run_git(&root, &commit_args).await?;
+        if code != 0 {
+            return Err(PrimeCortexError::Tool(format!(
+                "git.commit failed (exit {code}): {}",
+                stderr.trim()
+            )));
+        }
+
+        // Report the new HEAD sha so callers never have to re-query.
+        let sha = match run_git(&root, &["rev-parse".into(), "HEAD".into()]).await {
+            Ok((0, out, _)) => out.trim().to_owned(),
+            _ => String::new(),
+        };
+        Ok(ToolOutput::ok(serde_json::json!({
+            "committed": true,
+            "branch": branch,
+            "sha": sha,
+            "message": message,
+            "paths": staged_paths,
+            "all": all,
+            "output": truncate_middle(stdout.trim(), MAX_TEXT_CHARS).0,
+        })))
+    }
+}
+
+/// Optional string-array argument (present but wrong-typed is an error;
+/// every entry must be a non-empty string not starting with `-`).
+fn string_array(arguments: &serde_json::Value, name: &str) -> Result<Vec<String>> {
+    match arguments.get(name) {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(text) = item.as_str() else {
+                    return Err(PrimeCortexError::InvalidInput(format!(
+                        "argument `{name}` must be an array of strings"
+                    )));
+                };
+                if text.trim().is_empty() {
+                    return Err(PrimeCortexError::InvalidInput(format!(
+                        "argument `{name}` must not contain empty entries"
+                    )));
+                }
+                if text.starts_with('-') {
+                    return Err(PrimeCortexError::InvalidInput(format!(
+                        "argument `{name}` entry must not start with '-': {text:?}"
+                    )));
+                }
+                out.push(text.to_owned());
+            }
+            Ok(out)
+        }
+        Some(_) => Err(PrimeCortexError::InvalidInput(format!(
+            "argument `{name}` must be an array of strings"
+        ))),
     }
 }
 

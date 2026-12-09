@@ -138,6 +138,8 @@ struct Flags {
     kind: Option<String>,
     score: Option<f32>,
     save: bool,
+    interval: Option<u64>,
+    acp: bool,
 }
 
 fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
@@ -192,6 +194,11 @@ fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
                 i += 1;
                 flags.score = args.get(i).and_then(|v| v.parse().ok());
             }
+            "--acp" => flags.acp = true,
+            "--interval" => {
+                i += 1;
+                flags.interval = args.get(i).and_then(|v| v.parse().ok());
+            }
             "--approve-all" => flags.approve_all = true,
             "--deny-gated" => flags.deny_gated = true,
             "--fake" => flags.fake = true,
@@ -220,6 +227,8 @@ fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
                     flags.score = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--eval-score=") {
                     flags.score = v.parse().ok();
+                } else if let Some(v) = other.strip_prefix("--interval=") {
+                    flags.interval = v.parse().ok();
                 } else if other == "--" {
                     // everything after is positional
                     flags.positional.extend_from_slice(&args[i + 1..]);
@@ -1049,9 +1058,33 @@ async fn cmd_schedule(args: &[String]) -> anyhow::Result<()> {
             println!("created {} ({})", job.id, job.expression);
             Ok(())
         }
+        "run" => {
+            // Foreground ticker: fire due jobs every --interval seconds
+            // (default 30) as agent turns. Deny-by-default approver
+            // (gated tools refused) unless --approve-all is given.
+            // Run history persists into schedule.json (last_run/status).
+            let interval_secs = flags.interval.unwrap_or(30);
+            if interval_secs == 0 {
+                eprintln!("schedule run: --interval must be >= 1 second");
+                std::process::exit(2);
+            }
+            primecortex_cli::run_schedule_ticker(
+                registry,
+                primecortex_cli::TickerConfig {
+                    provider: pick_provider(flags.model.as_deref(), flags.fake),
+                    tools: std::sync::Arc::new(primecortex_tools::builtin_registry()),
+                    cfg: agent_config(flags.reasoning.as_deref()),
+                    approver: approver_for(flags.approve_all, flags.deny_gated),
+                    default_cwd: cwd(&flags),
+                    interval: std::time::Duration::from_secs(interval_secs),
+                },
+            )
+            .await?;
+            Ok(())
+        }
         other => {
             eprintln!(
-                "unknown schedule subcommand: {other}\nusage: primecortex schedule list|next|add \"<label>\" \"<cron>\" \"<zone>\" \"<prompt>\" (persisted in schedule.json; jobs do not auto-fire from the CLI — no ticker in this build)"
+                "unknown schedule subcommand: {other}\nusage: primecortex schedule list|next|add \"<label>\" \"<cron>\" \"<zone>\" \"<prompt>\"|run [--interval SECONDS] [--approve-all|--deny-gated] (foreground ticker; due jobs fire as agent turns, history persists in schedule.json; Ctrl-C stops)"
             );
             std::process::exit(2);
         }
@@ -1070,8 +1103,8 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   doctor [--online] [--data-dir DIR]\n\
   memory recall \"<query>\" [--limit N]|add [--kind fact|preference|lesson|procedure] \"<text>\"|lessons|list\n\
   skills list|select \"<prompt>\"|promote <name> --score E|show <name>\n\
-  schedule list|next|add \"<label>\" \"<cron>\" \"<zone>\" \"<prompt>\"\n\
-  eval|bench|serve|acp\n\
+  schedule list|next|add \"<label>\" \"<cron>\" \"<zone>\" \"<prompt>\"|run [--interval SECONDS] [--approve-all|--deny-gated] [--data-dir DIR] [--fake]\n\
+  eval|bench|serve [--acp] [...flags]|acp [...flags]   (ACP stdio server; Dirigent launches `serve --acp`)\n\
 Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_PROVIDER, PRIMECORTEX_REASONING, PRIMECORTEX_DATA_DIR";
 
 #[tokio::main]
@@ -1110,6 +1143,11 @@ async fn main() -> anyhow::Result<()> {
             // Real ACP agent: newline-delimited JSON-RPC over stdio
             // (Dirigent / agent-client-protocol v1). stdout is the
             // wire — nothing else may print there.
+            //
+            // Dirigent launches `primecortex serve --acp`; the bare
+            // `primecortex acp` spelling stays valid. `--acp` after
+            // `serve` is therefore accepted (and ignored beyond
+            // selecting this mode, which both spellings share).
             let flags = parse_flags(args)?;
             let provider = pick_provider(flags.model.as_deref(), flags.fake);
             let cfg = agent_config(flags.reasoning.as_deref());
@@ -1119,7 +1157,11 @@ async fn main() -> anyhow::Result<()> {
                 provider.slug(),
                 provider.default_model()
             );
-            let server = Arc::new(AcpServer::new(provider, registry(), cfg, cwd));
+            // Durable sessions: attach the data-dir session store so
+            // session/load + resume replay history after a restart.
+            let store = open_session_store(&data_dir(&flags))?;
+            let server =
+                Arc::new(AcpServer::new(provider, registry(), cfg, cwd).with_session_store(store));
             primecortex_acp::serve_stdio(server).await?;
         }
         "sessions" => {

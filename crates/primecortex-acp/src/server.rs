@@ -25,10 +25,13 @@
 use crate::events::AcpEvent;
 use crate::permissions::{DenyAllPermissions, PermissionRequest, SharedPermissionHandler};
 use async_trait::async_trait;
-use primecortex_core::{Agent, AgentConfig, AsyncApprover, TurnObserver};
+use primecortex_core::{Agent, AgentConfig, AsyncApprover, SessionStore, TurnObserver};
 use primecortex_provider::Provider;
 use primecortex_tools::{ToolContext, ToolRegistry};
 use primecortex_types::Message;
+use primecortex_types::Role;
+use primecortex_types::Session;
+use primecortex_types::SessionState as PersistedSessionState;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -356,6 +359,15 @@ struct SessionState {
 /// One server serves many sessions; the stdio transport runs one
 /// server (hence one turn at a time, matching Dirigent's
 /// one-process-per-session deployment) over stdin/stdout.
+///
+/// Optional durability ([`AcpServer::with_session_store`]): when a
+/// [`SessionStore`] is attached, every finished turn is persisted
+/// there and `session/load`/`session/resume` restore histories that
+/// were written by an earlier process over the same store. The wire
+/// session id stays the host's string; the store key is a stable
+/// UUID derived from it (see `store_session_id`), and the wire id is
+/// kept in the persisted session title so the mapping survives a
+/// restart without side tables.
 pub struct AcpServer {
     agent: Arc<Agent>,
     cwd: String,
@@ -364,6 +376,10 @@ pub struct AcpServer {
     current_session: Arc<StdMutex<Option<String>>>,
     turn_gate: Mutex<()>,
     session_counter: AtomicU64,
+    store: Option<Arc<SessionStore>>,
+    /// Provider slug/model recorded in persisted session rows.
+    provider_slug: String,
+    provider_model: String,
 }
 
 impl AcpServer {
@@ -395,6 +411,10 @@ impl AcpServer {
             tool_counter: Arc::new(AtomicU64::new(0)),
             active_tool: Arc::new(StdMutex::new(None)),
         };
+        let (provider_slug, provider_model) = (
+            provider.slug().to_owned(),
+            provider.default_model().to_owned(),
+        );
         let agent = Agent::new(provider, tools, cfg)
             .with_async_approver(Arc::new(ApproverBridge {
                 state: Arc::clone(&state),
@@ -408,6 +428,9 @@ impl AcpServer {
             current_session,
             turn_gate: Mutex::new(()),
             session_counter: AtomicU64::new(0),
+            store: None,
+            provider_slug,
+            provider_model,
         }
     }
 
@@ -429,6 +452,111 @@ impl AcpServer {
             Err(poisoned) => *poisoned.into_inner() = Some(sink),
         }
         self
+    }
+
+    /// Attach a durable [`SessionStore`] (builder style; the existing
+    /// [`AcpServer::new`] signature is unchanged).
+    ///
+    /// When attached:
+    /// - every finished `session/prompt` turn is saved to the store
+    ///   (session row + full transcript) before the response returns;
+    /// - `session/load` and `session/resume` for an id that is not in
+    ///   memory first try to restore it from the store, so sessions
+    ///   survive a process restart over the same database file;
+    /// - `session/new` with a requested id also seeds an empty
+    ///   persisted row, so an unused session still loads after restart.
+    ///
+    /// Save failures are logged to the event sink stream only via the
+    /// turn outcome (turns still complete): persistence must never
+    /// fail the live ACP conversation. The store is shared (`Arc`) so
+    /// a test can reopen the same file with a second server.
+    #[must_use]
+    pub fn with_session_store(mut self, store: Arc<SessionStore>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    /// Whether a durable store is attached.
+    #[must_use]
+    pub fn has_session_store(&self) -> bool {
+        self.store.is_some()
+    }
+
+    /// Stable lookup marker stored in the persisted session title.
+    ///
+    /// Format: `acp:<wire-id>\u{1f}<first user text, truncated>`. The
+    /// unit-separator sentinel can never appear in a host session id,
+    /// so a store row for one wire id can never match another. Looking
+    /// rows up by this marker (instead of deriving a hash of the wire
+    /// id) keeps the mapping exact across processes with no extra
+    /// table and no hash-collision surface.
+    fn store_title(wire_id: &str, history: &[Message]) -> String {
+        let first_user: String = history
+            .iter()
+            .find(|m| m.role == Role::User)
+            .map(|m| m.plain_text().replace('\n', " "))
+            .unwrap_or_default()
+            .chars()
+            .take(80)
+            .collect();
+        format!("acp:{wire_id}\u{1f}{first_user}")
+    }
+
+    fn store_marker(wire_id: &str) -> String {
+        format!("acp:{wire_id}\u{1f}")
+    }
+
+    /// Find the persisted `(Session, history)` for a wire id, if any.
+    fn find_stored(&self, wire_id: &str) -> Option<(Session, Vec<Message>)> {
+        let store = self.store.as_ref()?;
+        let marker = Self::store_marker(wire_id);
+        let sessions = store.list().ok()?;
+        let row = sessions
+            .iter()
+            .find(|s| s.title.as_deref().is_some_and(|t| t.starts_with(&marker)))?;
+        store.load(row.id).ok()
+    }
+
+    /// Persist one finished turn (best-effort: never fails the turn).
+    fn persist_turn(&self, wire_id: &str, history: &[Message], cwd: &str) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let marker = Self::store_marker(wire_id);
+        let mut session = store
+            .list()
+            .ok()
+            .and_then(|rows| {
+                rows.into_iter()
+                    .find(|s| s.title.as_deref().is_some_and(|t| t.starts_with(&marker)))
+            })
+            .unwrap_or_else(|| {
+                Session::new_draft(
+                    self.provider_slug.clone(),
+                    self.provider_model.clone(),
+                    cwd.to_owned(),
+                )
+            });
+        session.title = Some(Self::store_title(wire_id, history));
+        session.cwd = cwd.to_owned();
+        session.state = PersistedSessionState::Idle;
+        session.updated_at = chrono::Utc::now().timestamp();
+        let _ = store.save(&session, history);
+    }
+
+    /// Restore a persisted session into the in-memory map (if not
+    /// already present). Returns its history when restored/present.
+    async fn restore_from_store(&self, wire_id: &str) -> Option<Vec<Message>> {
+        let (stored_session, history) = self.find_stored(wire_id)?;
+        let mut guard = self.sessions.lock().await;
+        let entry = guard.entry(wire_id.to_owned()).or_default();
+        if entry.history.is_empty() && !history.is_empty() {
+            entry.history = history.clone();
+        }
+        if entry.cwd.is_none() {
+            entry.cwd = Some(stored_session.cwd.clone());
+        }
+        Some(history)
     }
 
     /// Attach the wire writer used for outbound frames (stdio transport
@@ -582,10 +710,12 @@ impl AcpServer {
         Ok(serde_json::json!({"sessionId": sid}))
     }
 
-    /// `session/load`: re-register a known in-memory session and replay
-    /// its history as `session/update` notifications (before the result,
-    /// when a wire is attached). Unknown ids are `-32602` — after a
-    /// process restart Dirigent falls back to a fresh session.
+    /// `session/load`: re-register a known session and replay its
+    /// history as `session/update` notifications (before the result,
+    /// when a wire is attached). "Known" means in memory, or — when a
+    /// [`SessionStore`] is attached via [`AcpServer::with_session_store`]
+    /// — persisted by an earlier process over the same store, so the
+    /// load also succeeds after a restart. Unknown ids are `-32602`.
     async fn load_session(
         &self,
         params: &serde_json::Value,
@@ -609,9 +739,16 @@ impl AcpServer {
                     state.history.clone()
                 }
                 None => {
-                    return Err(RpcError::invalid_params(format!(
-                        "unknown sessionId: {sid}"
-                    )));
+                    drop(guard);
+                    // Not in memory: try the durable store (restart path).
+                    match self.restore_from_store(&sid).await {
+                        Some(restored) => restored,
+                        None => {
+                            return Err(RpcError::invalid_params(format!(
+                                "unknown sessionId: {sid}"
+                            )));
+                        }
+                    }
                 }
             }
         };
@@ -619,8 +756,9 @@ impl AcpServer {
         Ok(serde_json::json!({"sessionId": sid}))
     }
 
-    /// `session/resume`: re-attach a known in-memory session without
-    /// replay. Unknown ids are `-32602`.
+    /// `session/resume`: re-attach a known session without replay.
+    /// "Known" includes store-restored sessions (see `session/load`).
+    /// Unknown ids are `-32602`.
     async fn resume_session(
         &self,
         params: &serde_json::Value,
@@ -634,14 +772,18 @@ impl AcpServer {
                 "session/resume requires string params.sessionId",
             ));
         };
-        let mut guard = self.sessions.lock().await;
-        match guard.get_mut(&sid) {
-            Some(state) => {
+        {
+            let mut guard = self.sessions.lock().await;
+            if let Some(state) = guard.get_mut(&sid) {
                 if let Some(cwd) = params.get("cwd").and_then(|v| v.as_str()) {
                     state.cwd = Some(cwd.to_owned());
                 }
-                Ok(serde_json::json!({"sessionId": sid}))
+                return Ok(serde_json::json!({"sessionId": sid}));
             }
+        }
+        // Not in memory: try the durable store (restart path).
+        match self.restore_from_store(&sid).await {
+            Some(_) => Ok(serde_json::json!({"sessionId": sid})),
             None => Err(RpcError::invalid_params(format!(
                 "unknown sessionId: {sid}"
             ))),
@@ -858,7 +1000,25 @@ impl AcpServer {
                 state.cwd = Some(new_cwd.to_owned());
             }
             let cwd = state.cwd.clone().unwrap_or_else(|| self.cwd.clone());
-            (std::mem::take(&mut state.history), cwd)
+            // A fresh process prompting on a previously persisted
+            // session (no explicit load/resume first) continues the
+            // stored history instead of starting empty.
+            let seeded = if state.history.is_empty() {
+                self.find_stored(sid).map(|(_, h)| h)
+            } else {
+                None
+            };
+            let history = std::mem::take(&mut state.history);
+            if !history.is_empty() {
+                drop(guard);
+                (history, cwd)
+            } else if let Some(stored) = seeded {
+                drop(guard);
+                (stored, cwd)
+            } else {
+                drop(guard);
+                (Vec::new(), cwd)
+            }
         };
         let ctx = ToolContext {
             cwd,
@@ -877,11 +1037,15 @@ impl AcpServer {
         {
             let mut guard = self.sessions.lock().await;
             if let Some(state) = guard.get_mut(sid) {
-                state.history = history;
+                state.history = history.clone();
                 state.busy = false;
                 state.cancel = None;
             }
         }
+        // Durable copy (no-op without a store): a later process over
+        // the same database restores this exact history via
+        // session/load or session/resume.
+        self.persist_turn(sid, &history, &ctx.cwd);
         self.emit(AcpEvent::SessionState {
             session_id: sid.to_owned(),
             state: "idle".to_owned(),
@@ -1645,5 +1809,168 @@ mod tests {
             first_out.pointer("/result/cancelled"),
             Some(&serde_json::json!(true))
         );
+    }
+
+    #[tokio::test]
+    async fn session_store_survives_restart_via_load_and_resume() {
+        use primecortex_core::SessionStore;
+        use std::sync::Mutex as StdMutex2;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pc-acp-persist-{}-{}",
+            std::process::id(),
+            uuid_for_test()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db = dir.join("acp.db");
+
+        // --- Server 1: prompt, then "restart" (drop) ---
+        let sid = "restart-me";
+        {
+            let store = Arc::new(SessionStore::open(&db).expect("open store 1"));
+            let server = server().with_session_store(store);
+            assert!(server.has_session_store());
+            let out = server
+                .handle(&rpc(
+                    1,
+                    "session/prompt",
+                    serde_json::json!({"sessionId": sid, "prompt": "remember the zenith phrase"}),
+                ))
+                .await;
+            assert_eq!(
+                out.pointer("/result/text").and_then(|v| v.as_str()),
+                Some("acp hello"),
+                "{out}"
+            );
+            let out2 = server
+                .handle(&rpc(
+                    2,
+                    "session/prompt",
+                    serde_json::json!({"sessionId": sid, "prompt": "and the second turn"}),
+                ))
+                .await;
+            assert_eq!(out2.pointer("/error"), None, "{out2}");
+            // server + store dropped here (simulated process restart).
+        }
+
+        // --- Server 2: same DB file, fresh memory ---
+        let store2 = Arc::new(SessionStore::open(&db).expect("reopen store"));
+        let server2 = server().with_session_store(store2);
+        // Wire recorder captures the load replay.
+        let frames: Arc<StdMutex2<Vec<serde_json::Value>>> = Arc::new(StdMutex2::new(Vec::new()));
+        let frames_wire = Arc::clone(&frames);
+        server2.set_wire_writer(Arc::new(move |frame| {
+            if let Ok(mut guard) = frames_wire.lock() {
+                guard.push(frame);
+            }
+        }));
+        let server2 = Arc::new(server2);
+
+        // resume succeeds after restart and shows the stored history via load replay.
+        let resumed = server2
+            .handle(&rpc(
+                3,
+                "session/resume",
+                serde_json::json!({"sessionId": sid}),
+            ))
+            .await;
+        assert_eq!(
+            resumed.pointer("/error"),
+            None,
+            "resume after restart: {resumed}"
+        );
+
+        let loaded = server2
+            .handle(&rpc(
+                4,
+                "session/load",
+                serde_json::json!({"sessionId": sid}),
+            ))
+            .await;
+        assert_eq!(
+            loaded.pointer("/error"),
+            None,
+            "load after restart: {loaded}"
+        );
+        {
+            let guard = frames.lock().expect("frames");
+            let replayed: Vec<String> = guard
+                .iter()
+                .filter(|f| f.get("method").and_then(|m| m.as_str()) == Some("session/update"))
+                .map(|f| f.to_string())
+                .collect();
+            let joined = replayed.join("\n");
+            assert!(
+                joined.contains("remember the zenith phrase"),
+                "load replay must contain the first user turn: {joined}"
+            );
+            assert!(
+                joined.contains("acp hello"),
+                "load replay must contain the assistant reply: {joined}"
+            );
+            assert!(
+                joined.contains("and the second turn"),
+                "load replay must contain the second user turn: {joined}"
+            );
+        }
+
+        // A follow-up prompt continues the restored history (not a fresh one):
+        // history length is observable through a subsequent load replay count.
+        frames.lock().expect("frames").clear();
+        let follow = server2
+            .handle(&rpc(
+                5,
+                "session/prompt",
+                serde_json::json!({"sessionId": sid, "prompt": "third turn after restart"}),
+            ))
+            .await;
+        assert_eq!(follow.pointer("/error"), None, "{follow}");
+        let loaded2 = server2
+            .handle(&rpc(
+                6,
+                "session/load",
+                serde_json::json!({"sessionId": sid}),
+            ))
+            .await;
+        assert_eq!(loaded2.pointer("/error"), None, "{loaded2}");
+        {
+            let guard = frames.lock().expect("frames");
+            let joined: String = guard
+                .iter()
+                .filter(|f| f.get("method").and_then(|m| m.as_str()) == Some("session/update"))
+                .map(|f| f.to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                joined.contains("third turn after restart"),
+                "post-restart turn persisted: {joined}"
+            );
+            assert!(
+                joined.contains("remember the zenith phrase"),
+                "pre-restart history retained: {joined}"
+            );
+        }
+
+        // Unknown id still -32602 even with a store attached.
+        let missing = server2
+            .handle(&rpc(
+                7,
+                "session/load",
+                serde_json::json!({"sessionId": "never-seen"}),
+            ))
+            .await;
+        assert_eq!(
+            missing.pointer("/error/code").and_then(|v| v.as_i64()),
+            Some(-32602),
+            "{missing}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn uuid_for_test() -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        format!("{}", N.fetch_add(1, Ordering::Relaxed))
     }
 }

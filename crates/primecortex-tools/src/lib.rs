@@ -11,14 +11,14 @@ pub mod mcp_bridge;
 pub mod registry;
 
 pub use builtins::{
-    EditFileTool, GitDiffTool, GitLogTool, GitStatusTool, GrepTool, ListDirTool, ReadFileTool,
-    ShellRunTool, WriteFileTool,
+    EditFileTool, GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool, GrepTool, ListDirTool,
+    ReadFileTool, ShellRunTool, WriteFileTool,
 };
 pub use registry::ToolRegistry;
 
 /// Build a [`ToolRegistry`] pre-populated with every Phase-1 built-in:
 /// `fs.read`, `fs.write`, `fs.edit`, `fs.ls`, `fs.grep`, `shell.run`,
-/// `git.status`, `git.diff`, `git.log`.
+/// `git.status`, `git.diff`, `git.log`, `git.commit`.
 #[must_use]
 pub fn builtin_registry() -> ToolRegistry {
     let mut registry = ToolRegistry::new();
@@ -31,6 +31,7 @@ pub fn builtin_registry() -> ToolRegistry {
     registry.register(std::sync::Arc::new(GitStatusTool));
     registry.register(std::sync::Arc::new(GitDiffTool));
     registry.register(std::sync::Arc::new(GitLogTool));
+    registry.register(std::sync::Arc::new(GitCommitTool));
     registry
 }
 

@@ -466,3 +466,224 @@ fn unknown_command_exits_2() {
     assert_eq!(out.status.code(), Some(2));
     let _ = std::fs::remove_dir_all(&data);
 }
+
+/// `schedule run` ticker (E2E): a seconds-field job fires as an agent
+/// turn with the fake provider, run history persists into
+/// schedule.json (last_run/status), and SIGINT stops it cleanly.
+#[test]
+fn schedule_run_ticker_fires_and_persists_history() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let data = temp_data("schedule-run");
+
+    // Seed a job that is due every second (6-field cron) in UTC.
+    let out = run(
+        &data,
+        &[
+            "schedule",
+            "add",
+            "everysec",
+            "* * * * * *",
+            "UTC",
+            "please tick",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "add failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let job_id = stdout(&out)
+        .split_whitespace()
+        .nth(1)
+        .expect("created <id> in add output")
+        .to_owned();
+
+    // Start the foreground ticker with a 1s interval, fake provider.
+    let mut child = Command::new(bin())
+        .env_remove("PRIMECORTEX_API_KEY")
+        .env_remove("PRIMECORTEX_DATA_DIR")
+        .args([
+            "schedule",
+            "run",
+            "--fake",
+            "--interval",
+            "1",
+            "--data-dir",
+            data.to_str().expect("path"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn schedule run");
+
+    // Read stdout lines until the job fired (or a generous deadline).
+    // Keep the reader (and thus the pipe) alive until the child exits:
+    // dropping it early would make the ticker's next println! panic on
+    // EPIPE instead of exiting cleanly on SIGINT.
+    let stdout_pipe = child.stdout.take().expect("child stdout");
+    let mut reader = BufReader::new(stdout_pipe);
+    let mut fired_line = String::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut line_buf = String::new();
+    loop {
+        line_buf.clear();
+        match reader.read_line(&mut line_buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if line_buf.contains(&job_id) && line_buf.contains("success") {
+                    fired_line = line_buf.trim_end().to_owned();
+                    break;
+                }
+                if std::time::Instant::now() > deadline {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(
+        !fired_line.is_empty(),
+        "ticker must fire {job_id} within the deadline (last line was {fired_line:?})"
+    );
+    assert!(
+        fired_line.contains("ready"),
+        "fake reply expected: {fired_line}"
+    );
+
+    // SIGINT stops the ticker cleanly (exit 0, no hang).
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        let pid = child.id() as i32;
+        // SAFETY: kill(2) with a constant signal number on our own child.
+        let rc = unsafe { libc_kill(pid, 2) };
+        assert_eq!(rc, 0, "kill SIGINT failed");
+        let _ = child.wait();
+        let status = child.try_wait().expect("wait").expect("status");
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "ticker must exit cleanly on SIGINT (signal={:?})",
+            status.signal()
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    drop(reader);
+
+    // History persisted: schedule.json carries last_run/status/runs.
+    let text = std::fs::read_to_string(data.join("schedule.json")).expect("schedule.json");
+    assert!(text.contains(&job_id), "job in schedule.json: {text}");
+    assert!(text.contains("\"last_run\""), "last_run persisted: {text}");
+    assert!(
+        text.contains("\"status\": \"success\""),
+        "status persisted: {text}"
+    );
+    assert!(text.contains("\"runs\""), "runs persisted: {text}");
+
+    let doc: serde_json::Value = serde_json::from_str(&text).expect("schedule.json is valid json");
+    let rows = doc.as_array().expect("jobs array");
+    let row = rows
+        .iter()
+        .find(|r| r["id"].as_str() == Some(job_id.as_str()))
+        .expect("job row");
+    assert_eq!(row["status"], serde_json::json!("success"));
+    assert!(
+        !row["runs"].as_array().expect("runs").is_empty(),
+        "at least one recorded run: {row}"
+    );
+
+    // `schedule list` still works after the ticker stopped.
+    let out = run(&data, &["schedule", "list"]);
+    assert!(out.status.success());
+    assert!(stdout(&out).contains(&job_id));
+
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// Minimal `kill(2)` binding (no libc dependency in this crate).
+#[cfg(unix)]
+unsafe fn libc_kill(pid: i32, sig: i32) -> i32 {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    unsafe { kill(pid, sig) }
+}
+
+/// `primecortex serve --acp` (E2E, the Dirigent launch spelling):
+/// initialize over stdio pipes answers as ACP; the bare `acp`
+/// subcommand stays valid with the same handshake.
+#[test]
+fn serve_acp_flag_works_over_stdio() {
+    use std::io::{BufRead, BufReader, Write};
+
+    for argv in [&["serve", "--acp"][..], &["acp"][..]] {
+        let data = temp_data("serve-acp");
+        let mut child = Command::new(bin())
+            .env_remove("PRIMECORTEX_API_KEY")
+            .env_remove("PRIMECORTEX_DATA_DIR")
+            .env_remove("XDG_DATA_HOME")
+            .args(argv.iter().copied())
+            .args(["--fake", "--data-dir", data.to_str().expect("path")])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn serve/acp");
+
+        let mut stdin = child.stdin.take().expect("stdin");
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":1}}}}"
+        )
+        .expect("write initialize");
+        stdin.flush().expect("flush");
+
+        let stdout_pipe = child.stdout.take().expect("stdout");
+        let mut reader = BufReader::new(stdout_pipe);
+        let mut line = String::new();
+        // initialize must answer with agentInfo (read until it arrives).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut answer = String::new();
+        while std::time::Instant::now() < deadline {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if line.contains("agentInfo") {
+                        answer = line.clone();
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(
+            !answer.is_empty(),
+            "no initialize answer for {argv:?}; last line: {line:?}"
+        );
+        let doc: serde_json::Value =
+            serde_json::from_str(&answer).expect("initialize answer is json");
+        assert_eq!(
+            doc.pointer("/result/agentInfo/name")
+                .and_then(|v| v.as_str()),
+            Some("PrimeCortex"),
+            "answer: {answer}"
+        );
+        assert_eq!(
+            doc.pointer("/result/protocolVersion")
+                .and_then(|v| v.as_i64()),
+            Some(1)
+        );
+
+        drop(stdin);
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&data);
+    }
+}
