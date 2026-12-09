@@ -779,11 +779,14 @@ name = "primecortex-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "primecortex-acp",
  "primecortex-core",
  "primecortex-eval",
+ "primecortex-memory",
  "primecortex-orchestrate",
  "primecortex-provider",
+ "primecortex-skills",
  "primecortex-tools",
  "primecortex-types",
  "serde",
@@ -791,6 +794,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
