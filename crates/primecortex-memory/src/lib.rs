@@ -1,9 +1,20 @@
-//! Durable memory: SQLite store (FTS5 + hybrid recall).
+//! Durable memory: SQLite store with hybrid recall and a knowledge graph.
 //!
-//! Phase 1 ships the store contract and FTS5 text recall; the knowledge
-//! graph and vector ranking layer on top in later waves. Everything is
-//! local-first: one SQLite file, no server, no network.
+//! Recall combines FTS5 text relevance, recency decay, stored confidence and
+//! tag overlap into one deterministic score (see [`rank`]). Upsert dedups on
+//! normalized text + kind (a repeat sighting boosts confidence instead of
+//! duplicating the row), and [`graph`] edges give the store a light
+//! knowledge-graph foundation. Everything is local-first: one SQLite file,
+//! no server, no network.
 
+pub mod graph;
+pub mod rank;
 pub mod store;
 
-pub use store::MemoryStore;
+pub use graph::{Relation, RelationKind};
+pub use rank::{
+    RankWeights, RecallQuery, ScoreParts, ScoredEntry, decay_factor, effective_confidence,
+    fts_match_query, normalize_bm25, normalize_text, passes_tag_filter, recency_score, score_hit,
+    tag_overlap,
+};
+pub use store::{DEDUP_BOOST, MemoryStore, REINFORCE_STEP};

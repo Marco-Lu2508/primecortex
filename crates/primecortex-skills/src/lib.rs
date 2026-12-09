@@ -1,10 +1,15 @@
-//! Skill lifecycle: extract candidates from runs, promote only on eval wins.
+//! Skill files, registry and eval-gated lifecycle.
 //!
-//! A skill is a named procedure with instructions. Candidates are extracted
-//! from successful sessions, scored by the eval crate, and promoted to
-//! `Active` only when the measured win clears the threshold — that gate is
-//! the core of PrimeCortex's learning advantage.
+//! - [`format`]: the SKILL.md on-disk format (front-matter + body).
+//! - [`registry`]: directory loading and keyword-based on-demand selection
+//!   (active skills only).
+//! - [`lifecycle`]: candidate extraction from runs + promotion gate
+//!   (score >= threshold and a win over the incumbent active skill).
 
+pub mod format;
 pub mod lifecycle;
+pub mod registry;
 
+pub use format::{SkillDocument, parse as parse_skill_md, render as render_skill_md};
 pub use lifecycle::{PROMOTION_THRESHOLD, extract_candidate, promote_if_better};
+pub use registry::{SkillRegistry, keyword_score};

@@ -6,6 +6,27 @@ use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
 use std::path::{Path, PathBuf};
 
 /// Resolve `path` relative to `cwd`, rejecting escapes (`..`, absolute-outside).
+/// Lexically resolve `.`/`..` components (for paths that do not exist yet,
+/// where `canonicalize` cannot help). Absolute paths stay absolute.
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
 fn confined(cwd: &str, path: &str) -> Result<PathBuf> {
     let base = PathBuf::from(cwd);
     let joined = if Path::new(path).is_absolute() {
@@ -14,7 +35,11 @@ fn confined(cwd: &str, path: &str) -> Result<PathBuf> {
         base.join(path)
     };
     let base_canon = base.canonicalize().unwrap_or_else(|_| base.clone());
-    let target_canon = joined.canonicalize().unwrap_or(joined);
+    // canonicalize() only resolves existing paths; normalize `..`/`.` lexically
+    // so a not-yet-existing escape target is still rejected.
+    let target_canon = joined
+        .canonicalize()
+        .unwrap_or_else(|_| normalize_path(&joined));
     if target_canon.starts_with(&base_canon) {
         Ok(target_canon)
     } else {
