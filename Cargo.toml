@@ -54,5 +54,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 # HTTP / providers
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 bytes = "1"
+# IANA timezones for cron next-run (orchestrate scheduling; pinned 2026-12-09)
+chrono-tz = "0.10.4"
+# CancellationToken for wave/ACP cancel propagation (orchestrate)
+tokio-util = "0.7.20"
 # SQLite sessions (bundled, same pin as primecortex-memory; local-first store)
 rusqlite = { version = "0.32", features = ["bundled"] }

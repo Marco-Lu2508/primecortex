@@ -17,4 +17,12 @@ primecortex-core.workspace = true
 primecortex-provider.workspace = true
 primecortex-tools.workspace = true
 serde.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+futures.workspace = true
