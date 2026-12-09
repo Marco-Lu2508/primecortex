@@ -1,6 +1,22 @@
 //! The agent loop: stream -> tools -> feed back -> repeat.
+//!
+//! Cancellation (ACP wave): [`Agent::run_turn_cancellable`] takes a
+//! [`CancellationToken`] that is honoured while streaming, while waiting
+//! for an approval answer and while dispatching tools. A cancelled turn
+//! returns `Ok(TurnOutcome { cancelled: true, finished_cleanly: false })`
+//! with whatever partial text/tools the turn produced — hosts (Dirigent)
+//! map that to `stopReason: "cancelled"` instead of an error frame.
+//! [`Agent::run_turn`] is the unchanged-signature wrapper with a token
+//! that is never cancelled.
+//!
+//! Approvals (ACP wave): the synchronous [`Approver`] callback stays for
+//! CLI embedding; transports that answer asynchronously (Dirigent over
+//! stdio) attach an [`AsyncApprover`] via [`Agent::with_async_approver`].
+//! When both are set the async one wins; when neither is set a gated tool
+//! is denied (deny-by-default).
 
 use crate::{GuardrailDecision, Guardrails, SessionSink};
+use async_trait::async_trait;
 use futures::StreamExt;
 use primecortex_provider::{CompletionRequest, Provider, ProviderEvent, Usage, UsageAccounting};
 use primecortex_tools::{ToolContext, ToolRegistry};
@@ -8,6 +24,7 @@ use primecortex_types::{
     ContentPart, Message, PrimeCortexError, Result, Role, SessionId, ToolCall,
 };
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 /// Runtime knobs for one agent instance.
 #[derive(Debug, Clone)]
@@ -31,7 +48,43 @@ impl Default for AgentConfig {
 }
 
 /// Human approval callback: returns true to allow a gated tool call.
+///
+/// Synchronous seam for in-process embedding (CLI prompts). Async hosts
+/// use [`AsyncApprover`] instead; see [`Agent::with_async_approver`].
 pub type Approver = Arc<dyn Fn(&str, &serde_json::Value) -> bool + Send + Sync>;
+
+/// Async approval seam: asked before a `requires_approval` tool runs.
+///
+/// The session id is part of the question so one host bridge can serve
+/// many sessions (Dirigent multiplexes one agent process per session,
+/// but the bridge stays correct if that ever changes). Implementors
+/// must be cancellation-friendly: the future is dropped when the turn
+/// token fires, which hosts treat as "not approved".
+#[async_trait]
+pub trait AsyncApprover: Send + Sync {
+    /// Decide whether `tool` with `arguments` may run in `session_id`.
+    async fn approve(&self, session_id: &str, tool: &str, arguments: &serde_json::Value) -> bool;
+}
+
+/// Shared async approver handle.
+pub type SharedAsyncApprover = Arc<dyn AsyncApprover>;
+
+/// Live events of one turn, for transports that stream to a host.
+///
+/// Synchronous callbacks (called with the turn in flight); keep them
+/// cheap and non-blocking. The ACP layer turns these into
+/// `session/update` notifications.
+pub trait TurnObserver: Send + Sync {
+    /// One assistant text delta arrived from the provider.
+    fn on_text_delta(&self, delta: &str);
+    /// A tool call is about to be dispatched (approved or allowed).
+    fn on_tool_started(&self, tool: &str, arguments: &serde_json::Value);
+    /// A tool call finished; `is_error` mirrors the result fed to the model.
+    fn on_tool_finished(&self, tool: &str, is_error: bool);
+}
+
+/// Shared observer handle.
+pub type SharedTurnObserver = Arc<dyn TurnObserver>;
 
 /// Result of one user turn.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,6 +100,24 @@ pub struct TurnOutcome {
     /// Token usage reported by the provider during this turn (summed
     /// across model rounds; zero when the provider reports none).
     pub usage: Usage,
+    /// Whether the turn ended early because the caller's cancellation
+    /// token fired. `finished_cleanly` is `false` in that case; hosts
+    /// map this to ACP `stopReason: "cancelled"`.
+    pub cancelled: bool,
+}
+
+impl TurnOutcome {
+    /// ACP-style stop reason label for this outcome.
+    #[must_use]
+    pub fn stop_reason(&self) -> &'static str {
+        if self.cancelled {
+            "cancelled"
+        } else if self.finished_cleanly {
+            "end_turn"
+        } else {
+            "max_turn_requests"
+        }
+    }
 }
 
 /// The PrimeCortex agent loop.
@@ -54,6 +125,8 @@ pub struct Agent {
     provider: Arc<dyn Provider>,
     tools: Arc<ToolRegistry>,
     approver: Option<Approver>,
+    async_approver: Option<SharedAsyncApprover>,
+    observer: Option<SharedTurnObserver>,
     sink: Option<Arc<dyn SessionSink>>,
     cfg: AgentConfig,
 }
@@ -66,6 +139,8 @@ impl Agent {
             provider,
             tools,
             approver: None,
+            async_approver: None,
+            observer: None,
             sink: None,
             cfg,
         }
@@ -86,13 +161,50 @@ impl Agent {
         self
     }
 
+    /// Attach an async approver for gated tools (takes precedence over
+    /// the synchronous [`Agent::with_approver`] callback when both set).
+    #[must_use]
+    pub fn with_async_approver(mut self, approver: SharedAsyncApprover) -> Self {
+        self.async_approver = Some(approver);
+        self
+    }
+
+    /// Attach a live observer receiving text deltas and tool boundaries.
+    #[must_use]
+    pub fn with_observer(mut self, observer: SharedTurnObserver) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
     /// Run one user turn against `history` (mutated in place with the new
     /// user message, assistant replies and tool results).
+    ///
+    /// Uncancellable wrapper: delegates to [`Agent::run_turn_cancellable`]
+    /// with a token that never fires. Existing callers/tests are unchanged.
     pub async fn run_turn(
         &self,
         history: &mut Vec<Message>,
         user_text: impl Into<String>,
         ctx: &ToolContext,
+    ) -> Result<TurnOutcome> {
+        self.run_turn_cancellable(history, user_text, ctx, CancellationToken::new())
+            .await
+    }
+
+    /// Run one user turn that honours `cancel` while streaming, while
+    /// waiting for approval and while dispatching tools.
+    ///
+    /// On cancellation the partial turn is already in `history` (user
+    /// message, any assistant parts and finished tool results; the
+    /// in-flight tool call gets an error result so the history stays
+    /// well-formed for resume) and the outcome reports
+    /// `cancelled: true`.
+    pub async fn run_turn_cancellable(
+        &self,
+        history: &mut Vec<Message>,
+        user_text: impl Into<String>,
+        ctx: &ToolContext,
+        cancel: CancellationToken,
     ) -> Result<TurnOutcome> {
         history.push(Message::user(user_text));
         let mut all_text = String::new();
@@ -102,6 +214,18 @@ impl Agent {
         let mut usage = UsageAccounting::new();
 
         for step in 0..self.cfg.guardrails.max_steps {
+            if cancel.is_cancelled() {
+                let steps = step;
+                self.notify_sink(history, ctx, steps)?;
+                return Ok(TurnOutcome {
+                    text: all_text,
+                    tools_run,
+                    steps,
+                    finished_cleanly: false,
+                    usage: usage.usage(),
+                    cancelled: true,
+                });
+            }
             let req = CompletionRequest {
                 system: self.cfg.system.clone(),
                 messages: history.clone(),
@@ -109,15 +233,42 @@ impl Agent {
                 reasoning_effort: self.cfg.reasoning_effort.clone(),
                 max_tokens: None,
             };
-            let mut stream = self.provider.stream(req).await?;
+            let mut stream = match tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                opened = self.provider.stream(req) => Some(opened?),
+            } {
+                Some(stream) => stream,
+                None => {
+                    self.notify_sink(history, ctx, step)?;
+                    return Ok(TurnOutcome {
+                        text: all_text,
+                        tools_run,
+                        steps: step,
+                        finished_cleanly: false,
+                        usage: usage.usage(),
+                        cancelled: true,
+                    });
+                }
+            };
             let mut turn_text = String::new();
             let mut calls: Vec<ToolCall> = Vec::new();
             let mut finish_reason = String::new();
-            while let Some(event) = stream.next().await {
+            let mut cancelled_mid_stream = false;
+            while let Some(event) = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                next = stream.next() => next,
+            } {
                 let event = event?;
                 usage.observe(&event);
                 match event {
-                    ProviderEvent::TextDelta(t) => turn_text.push_str(&t),
+                    ProviderEvent::TextDelta(t) => {
+                        if let Some(observer) = &self.observer {
+                            observer.on_text_delta(&t);
+                        }
+                        turn_text.push_str(&t);
+                    }
                     ProviderEvent::ThinkingDelta(_) => {}
                     ProviderEvent::ToolCall(c) => {
                         calls.push(ToolCall {
@@ -130,6 +281,9 @@ impl Agent {
                         finish_reason: fr, ..
                     } => finish_reason = fr,
                 }
+            }
+            if cancel.is_cancelled() {
+                cancelled_mid_stream = true;
             }
 
             let mut assistant_parts: Vec<ContentPart> = Vec::new();
@@ -153,6 +307,33 @@ impl Agent {
             }
             all_text.push_str(&turn_text);
 
+            if cancelled_mid_stream {
+                // Close any tool calls already received with an error
+                // result so a resumed history has no dangling calls.
+                for call in &calls {
+                    history.push(Message {
+                        role: Role::Tool,
+                        content: vec![ContentPart::ToolResult {
+                            tool_call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            content: serde_json::json!({
+                                "error": format!("tool {} cancelled", call.name)
+                            }),
+                            is_error: true,
+                        }],
+                    });
+                }
+                self.notify_sink(history, ctx, step)?;
+                return Ok(TurnOutcome {
+                    text: all_text,
+                    tools_run,
+                    steps: step,
+                    finished_cleanly: false,
+                    usage: usage.usage(),
+                    cancelled: true,
+                });
+            }
+
             if calls.is_empty() {
                 let steps = step + 1;
                 self.notify_sink(history, ctx, steps)?;
@@ -162,11 +343,38 @@ impl Agent {
                     steps,
                     finished_cleanly: finish_reason == "stop" || finish_reason.is_empty(),
                     usage: usage.usage(),
+                    cancelled: false,
                 });
             }
 
             let defs = self.tools.definitions();
             for call in &calls {
+                if cancel.is_cancelled() {
+                    // Remaining calls in this batch never ran: record an
+                    // error result each so history stays well-formed.
+                    for remaining in calls.iter().skip_while(|c| !std::ptr::eq(*c, call)) {
+                        history.push(Message {
+                            role: Role::Tool,
+                            content: vec![ContentPart::ToolResult {
+                                tool_call_id: remaining.id.clone(),
+                                name: remaining.name.clone(),
+                                content: serde_json::json!({
+                                    "error": format!("tool {} cancelled", remaining.name)
+                                }),
+                                is_error: true,
+                            }],
+                        });
+                    }
+                    self.notify_sink(history, ctx, step)?;
+                    return Ok(TurnOutcome {
+                        text: all_text,
+                        tools_run,
+                        steps: step,
+                        finished_cleanly: false,
+                        usage: usage.usage(),
+                        cancelled: true,
+                    });
+                }
                 let sig = (call.name.clone(), call.arguments.to_string());
                 if last_call_sig.as_ref() == Some(&sig) {
                     repeats += 1;
@@ -180,23 +388,33 @@ impl Agent {
                     None => GuardrailDecision::Deny,
                 };
                 let output = match decision {
-                    GuardrailDecision::Allow => match self.tools.dispatch(ctx, call).await {
-                        Ok(o) => o,
-                        Err(PrimeCortexError::NotFound(m)) => {
-                            primecortex_types::ToolOutput::error(m)
-                        }
-                        Err(e) => primecortex_types::ToolOutput::error(e.to_string()),
-                    },
+                    GuardrailDecision::Allow => self.dispatch_observed(ctx, call, &cancel).await,
                     GuardrailDecision::NeedsApproval => {
-                        let approved = self
-                            .approver
-                            .as_ref()
-                            .map(|a| a(&call.name, &call.arguments))
-                            .unwrap_or(false);
+                        let approved = self.ask_approval(ctx, call, &cancel).await;
+                        if cancel.is_cancelled() {
+                            history.push(Message {
+                                role: Role::Tool,
+                                content: vec![ContentPart::ToolResult {
+                                    tool_call_id: call.id.clone(),
+                                    name: call.name.clone(),
+                                    content: serde_json::json!({
+                                        "error": format!("tool {} cancelled", call.name)
+                                    }),
+                                    is_error: true,
+                                }],
+                            });
+                            self.notify_sink(history, ctx, step)?;
+                            return Ok(TurnOutcome {
+                                text: all_text,
+                                tools_run,
+                                steps: step,
+                                finished_cleanly: false,
+                                usage: usage.usage(),
+                                cancelled: true,
+                            });
+                        }
                         if approved {
-                            self.tools.dispatch(ctx, call).await.unwrap_or_else(|e| {
-                                primecortex_types::ToolOutput::error(e.to_string())
-                            })
+                            self.dispatch_observed(ctx, call, &cancel).await
                         } else {
                             primecortex_types::ToolOutput::error(format!(
                                 "tool {} was not approved by the user",
@@ -209,6 +427,44 @@ impl Agent {
                         call.name
                     )),
                 };
+                if cancel.is_cancelled() {
+                    // Dispatch was cut short mid-tool: the output above is
+                    // the synthetic cancelled error from dispatch_observed
+                    // (or an approval race); record it and stop the turn.
+                    tools_run.push(call.name.clone());
+                    history.push(Message {
+                        role: Role::Tool,
+                        content: vec![ContentPart::ToolResult {
+                            tool_call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            content: output.content,
+                            is_error: output.is_error,
+                        }],
+                    });
+                    // Remaining batch calls never ran.
+                    for remaining in calls.iter().skip_while(|c| !std::ptr::eq(*c, call)).skip(1) {
+                        history.push(Message {
+                            role: Role::Tool,
+                            content: vec![ContentPart::ToolResult {
+                                tool_call_id: remaining.id.clone(),
+                                name: remaining.name.clone(),
+                                content: serde_json::json!({
+                                    "error": format!("tool {} cancelled", remaining.name)
+                                }),
+                                is_error: true,
+                            }],
+                        });
+                    }
+                    self.notify_sink(history, ctx, step)?;
+                    return Ok(TurnOutcome {
+                        text: all_text,
+                        tools_run,
+                        steps: step,
+                        finished_cleanly: false,
+                        usage: usage.usage(),
+                        cancelled: true,
+                    });
+                }
                 tools_run.push(call.name.clone());
                 history.push(Message {
                     role: Role::Tool,
@@ -230,7 +486,58 @@ impl Agent {
             steps,
             finished_cleanly: false,
             usage: usage.usage(),
+            cancelled: cancel.is_cancelled(),
         })
+    }
+
+    /// Dispatch one tool call with observer notifications, honouring
+    /// cancellation: a tool that is still running when the token fires
+    /// is dropped and reported as a cancelled error output.
+    async fn dispatch_observed(
+        &self,
+        ctx: &ToolContext,
+        call: &ToolCall,
+        cancel: &CancellationToken,
+    ) -> primecortex_types::ToolOutput {
+        if let Some(observer) = &self.observer {
+            observer.on_tool_started(&call.name, &call.arguments);
+        }
+        let output = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => primecortex_types::ToolOutput::error(
+                format!("tool {} cancelled", call.name)
+            ),
+            result = self.tools.dispatch(ctx, call) => match result {
+                Ok(o) => o,
+                Err(PrimeCortexError::NotFound(m)) => primecortex_types::ToolOutput::error(m),
+                Err(e) => primecortex_types::ToolOutput::error(e.to_string()),
+            },
+        };
+        if let Some(observer) = &self.observer {
+            observer.on_tool_finished(&call.name, output.is_error);
+        }
+        output
+    }
+
+    /// Ask for approval: async approver first, then the synchronous
+    /// callback, then deny. The async future is dropped on cancel.
+    async fn ask_approval(
+        &self,
+        ctx: &ToolContext,
+        call: &ToolCall,
+        cancel: &CancellationToken,
+    ) -> bool {
+        if let Some(approver) = &self.async_approver {
+            return tokio::select! {
+                biased;
+                _ = cancel.cancelled() => false,
+                verdict = approver.approve(&ctx.session_id, &call.name, &call.arguments) => verdict,
+            };
+        }
+        self.approver
+            .as_ref()
+            .map(|a| a(&call.name, &call.arguments))
+            .unwrap_or(false)
     }
 
     fn notify_sink(&self, history: &[Message], ctx: &ToolContext, steps: usize) -> Result<()> {
@@ -275,6 +582,8 @@ mod tests {
             .expect("turn");
         assert_eq!(out.text, "done");
         assert!(out.finished_cleanly);
+        assert!(!out.cancelled);
+        assert_eq!(out.stop_reason(), "end_turn");
         assert_eq!(history.len(), 2);
         // FakeProvider reports 1/1 tokens on Done.
         assert_eq!(out.usage.prompt_tokens, 1);
@@ -349,5 +658,267 @@ mod tests {
         let (loaded, back) = store.resume(session.id).expect("resume");
         assert_eq!(loaded.id, session.id);
         assert_eq!(back, history);
+    }
+
+    /// Provider whose stream never yields (cancel must cut it).
+    struct HangingProvider;
+    #[async_trait]
+    impl Provider for HangingProvider {
+        fn slug(&self) -> &str {
+            "hanging"
+        }
+        fn default_model(&self) -> &str {
+            "hanging-model"
+        }
+        async fn stream(
+            &self,
+            _req: CompletionRequest,
+        ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>>
+        {
+            Ok(Box::pin(futures::stream::pending()))
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_turn_reports_cancelled() {
+        let agent = Agent::new(
+            Arc::new(FakeProvider::text_only("done")),
+            registry(),
+            AgentConfig::default(),
+        );
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s".into(),
+        };
+        let token = CancellationToken::new();
+        token.cancel();
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn_cancellable(&mut history, "hi", &ctx, token)
+            .await
+            .expect("turn");
+        assert!(out.cancelled);
+        assert!(!out.finished_cleanly);
+        assert_eq!(out.stop_reason(), "cancelled");
+        // User message is recorded; no assistant reply was produced.
+        assert_eq!(history.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_during_streaming_aborts_turn() {
+        let agent = Arc::new(Agent::new(
+            Arc::new(HangingProvider),
+            registry(),
+            AgentConfig::default(),
+        ));
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s".into(),
+        };
+        let token = CancellationToken::new();
+        let fire = token.clone();
+        let agent2 = Arc::clone(&agent);
+        let handle = tokio::spawn(async move {
+            let mut history = Vec::new();
+            agent2
+                .run_turn_cancellable(&mut history, "hi", &ctx, token)
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        fire.cancel();
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("turn must return after cancel")
+            .expect("join")
+            .expect("turn ok");
+        assert!(out.cancelled);
+        assert_eq!(out.stop_reason(), "cancelled");
+    }
+
+    /// Gated tool (`shell.run`) needs approval; approver decides.
+    fn gated_registry() -> Arc<ToolRegistry> {
+        let mut r = ToolRegistry::new();
+        r.register(Arc::new(primecortex_tools::builtins::ShellRunTool));
+        Arc::new(r)
+    }
+
+    /// Scripted provider: emits one `shell.run` call on the first round,
+    /// plain text afterwards (FakeProvider is stateless and would loop).
+    struct ShellOnceProvider(std::sync::atomic::AtomicBool);
+    #[async_trait]
+    impl Provider for ShellOnceProvider {
+        fn slug(&self) -> &str {
+            "shell-once"
+        }
+        fn default_model(&self) -> &str {
+            "shell-once-model"
+        }
+        async fn stream(
+            &self,
+            _req: CompletionRequest,
+        ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>>
+        {
+            use std::sync::atomic::Ordering;
+            let mut events = Vec::new();
+            if self.0.swap(true, Ordering::SeqCst) {
+                events.push(Ok(ProviderEvent::TextDelta("after".to_owned())));
+            } else {
+                events.push(Ok(ProviderEvent::ToolCall(
+                    primecortex_provider::ToolCallRequest {
+                        id: "c1".to_owned(),
+                        name: "shell.run".to_owned(),
+                        arguments: serde_json::json!({"command": "true"}),
+                    },
+                )));
+            }
+            events.push(Ok(ProviderEvent::Done {
+                finish_reason: "stop".to_owned(),
+                prompt_tokens: Some(1),
+                completion_tokens: Some(1),
+            }));
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    fn shell_provider() -> ShellOnceProvider {
+        ShellOnceProvider(std::sync::atomic::AtomicBool::new(false))
+    }
+
+    #[tokio::test]
+    async fn sync_approver_gates_shell_run() {
+        let allowed: Approver = Arc::new(|_tool, _args| true);
+        let agent = Agent::new(
+            Arc::new(shell_provider()),
+            gated_registry(),
+            AgentConfig::default(),
+        )
+        .with_approver(allowed);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "hi", &ctx)
+            .await
+            .expect("turn");
+        assert_eq!(out.tools_run, vec!["shell.run".to_owned()]);
+        // The tool result fed back is not an error.
+        let tool_msgs: Vec<&Message> = history.iter().filter(|m| m.role == Role::Tool).collect();
+        assert_eq!(tool_msgs.len(), 1);
+        match &tool_msgs[0].content[0] {
+            ContentPart::ToolResult { is_error, .. } => assert!(!is_error),
+            other => panic!("expected tool result, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn no_approver_denies_gated_tool() {
+        let agent = Agent::new(
+            Arc::new(shell_provider()),
+            gated_registry(),
+            AgentConfig::default(),
+        );
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s".into(),
+        };
+        let mut history = Vec::new();
+        let _out = agent
+            .run_turn(&mut history, "hi", &ctx)
+            .await
+            .expect("turn");
+        let tool_msgs: Vec<&Message> = history.iter().filter(|m| m.role == Role::Tool).collect();
+        match &tool_msgs[0].content[0] {
+            ContentPart::ToolResult {
+                is_error, content, ..
+            } => {
+                assert!(is_error);
+                assert!(content.to_string().contains("not approved"), "{content}");
+            }
+            other => panic!("expected tool result, got {other:?}"),
+        }
+    }
+
+    struct FixedAsyncApprover(bool);
+    #[async_trait]
+    impl AsyncApprover for FixedAsyncApprover {
+        async fn approve(
+            &self,
+            _session_id: &str,
+            _tool: &str,
+            _arguments: &serde_json::Value,
+        ) -> bool {
+            self.0
+        }
+    }
+
+    #[tokio::test]
+    async fn async_approver_gates_shell_run_and_wins_over_sync() {
+        let deny_sync: Approver = Arc::new(|_tool, _args| false);
+        let agent = Agent::new(
+            Arc::new(shell_provider()),
+            gated_registry(),
+            AgentConfig::default(),
+        )
+        .with_approver(deny_sync)
+        .with_async_approver(Arc::new(FixedAsyncApprover(true)));
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "hi", &ctx)
+            .await
+            .expect("turn");
+        assert_eq!(out.tools_run, vec!["shell.run".to_owned()]);
+        let tool_msgs: Vec<&Message> = history.iter().filter(|m| m.role == Role::Tool).collect();
+        match &tool_msgs[0].content[0] {
+            ContentPart::ToolResult { is_error, .. } => assert!(!is_error, "async allow must win"),
+            other => panic!("expected tool result, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn observer_sees_text_and_tool_boundaries() {
+        use std::sync::Mutex;
+        #[derive(Default)]
+        struct Recorder(Mutex<Vec<String>>);
+        impl TurnObserver for Recorder {
+            fn on_text_delta(&self, delta: &str) {
+                if let Ok(mut g) = self.0.lock() {
+                    g.push(format!("text:{delta}"));
+                }
+            }
+            fn on_tool_started(&self, tool: &str, _arguments: &serde_json::Value) {
+                if let Ok(mut g) = self.0.lock() {
+                    g.push(format!("start:{tool}"));
+                }
+            }
+            fn on_tool_finished(&self, tool: &str, is_error: bool) {
+                if let Ok(mut g) = self.0.lock() {
+                    g.push(format!("finish:{tool}:{is_error}"));
+                }
+            }
+        }
+        let observer = Arc::new(Recorder::default());
+        let agent = Agent::new(
+            Arc::new(FakeProvider::text_only("done")),
+            registry(),
+            AgentConfig::default(),
+        )
+        .with_observer(observer.clone());
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s".into(),
+        };
+        let mut history = Vec::new();
+        agent
+            .run_turn(&mut history, "hi", &ctx)
+            .await
+            .expect("turn");
+        let seen = observer.0.lock().expect("lock").clone();
+        assert!(seen.iter().any(|s| s == "text:done"), "{seen:?}");
     }
 }

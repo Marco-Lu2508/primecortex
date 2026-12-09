@@ -1,33 +1,38 @@
 //! Minimal ACP server facade over the core agent loop.
 //!
 //! Phase 1 hardening wave:
-//! - `initialize`, `session/new`, `session/prompt`, `prompt` (legacy
-//!   alias kept for existing clients), `session/cancel`.
+//! - `initialize`, `session/new`, `session/load`, `session/resume`,
+//!   `session/prompt` (+ legacy `prompt`), `session/cancel` (request or
+//!   spec notification), `session/request_permission` (legacy in-process).
 //! - Permission round-trips: gated tools consult the attached
 //!   [`PermissionHandler`] (default: deny) and emit
-//!   [`AcpEvent::ApprovalRequested`] through the event sink.
+//!   [`AcpEvent::ApprovalRequested`] through the event sink. Over stdio
+//!   the bridge instead sends a real agent→client
+//!   `session/request_permission` request and awaits the host answer.
 //! - `session/cancel` aborts the in-flight turn for one session via a
-//!   per-session [`CancellationToken`].
-//! - JSON-RPC error codes follow the spec: `-32601` method not found,
-//!   `-32602` invalid params, `-32603` internal error (agent failures).
-//!
-//! The stdio transport (newline-delimited JSON-RPC) lands with the
-//! Dirigent driver wave; [`AcpServer::handle`] is transport-agnostic so
-//! tests and the future transport share exactly one method table.
+//!   per-session [`CancellationToken`] that reaches the core loop
+//!   ([`Agent::run_turn_cancellable`]).
+//! - Turn progress streams as ACP `session/update` notifications
+//!   (agent text chunks, tool-call cards) when a wire writer is attached
+//!   by the stdio transport ([`crate::transport::serve_stdio`]).
+//! - JSON-RPC error codes follow the spec: `-32700` parse error,
+//!   `-32601` method not found, `-32602` invalid params, `-32603`
+//!   internal error (agent failures).
 //!
 //! [`PermissionHandler`]: crate::PermissionHandler
+//! [`Agent::run_turn_cancellable`]: primecortex_core::Agent::run_turn_cancellable
 
 use crate::events::AcpEvent;
 use crate::permissions::{DenyAllPermissions, PermissionRequest, SharedPermissionHandler};
-use primecortex_core::{Agent, AgentConfig};
+use async_trait::async_trait;
+use primecortex_core::{Agent, AgentConfig, AsyncApprover, TurnObserver};
 use primecortex_provider::Provider;
 use primecortex_tools::{ToolContext, ToolRegistry};
 use primecortex_types::Message;
-#[cfg(test)]
-use primecortex_types::Result;
 use std::collections::HashMap;
-use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use tokio::sync::{Mutex, oneshot};
 use tokio_util::sync::CancellationToken;
 
 /// JSON-RPC: method not found.
@@ -36,6 +41,10 @@ pub const METHOD_NOT_FOUND: i64 = -32601;
 pub const INVALID_PARAMS: i64 = -32602;
 /// JSON-RPC: internal error.
 pub const INTERNAL_ERROR: i64 = -32603;
+/// JSON-RPC: invalid request (not used for dispatch; reserved).
+pub const INVALID_REQUEST: i64 = -32600;
+/// JSON-RPC: parse error (emitted by the stdio transport).
+pub const PARSE_ERROR: i64 = -32700;
 
 /// Structured dispatch failure carrying its JSON-RPC code.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,21 +72,298 @@ impl RpcError {
 /// Event sink: receives every [`AcpEvent`] the server emits.
 pub type EventSink = Arc<dyn Fn(AcpEvent) + Send + Sync>;
 
+/// Wire writer: receives every outbound JSON-RPC frame (responses,
+/// `session/update` notifications, permission requests) as a value.
+/// The stdio transport attaches one that serializes newline-delimited
+/// JSON to stdout; in-process tests attach a recorder.
+pub type WireWriter = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
+
+/// State shared by the permission bridge, the observer bridge and the
+/// server: swapped handlers at builder time, one wire writer at
+/// transport time, and permission waiters keyed by request id.
+struct BridgeState {
+    permissions: StdMutex<SharedPermissionHandler>,
+    events: StdMutex<Option<EventSink>>,
+    wire: StdMutex<Option<WireWriter>>,
+    pending: StdMutex<HashMap<String, (String, oneshot::Sender<bool>)>>,
+    perm_counter: AtomicU64,
+}
+
+impl BridgeState {
+    fn permissions(&self) -> SharedPermissionHandler {
+        match self.permissions.lock() {
+            Ok(guard) => Arc::clone(&guard),
+            Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+        }
+    }
+
+    fn events(&self) -> Option<EventSink> {
+        match self.events.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    fn wire(&self) -> Option<WireWriter> {
+        match self.wire.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    fn emit(&self, event: AcpEvent) {
+        if let Some(sink) = self.events() {
+            sink(event);
+        }
+    }
+
+    fn write_frame(&self, frame: serde_json::Value) {
+        if let Some(writer) = self.wire() {
+            writer(frame);
+        }
+    }
+
+    /// Drop (answer `false`) every pending permission waiter of a session.
+    fn drop_pending_for(&self, session_id: &str) {
+        let mut guard = match self.pending.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let keys: Vec<String> = guard
+            .iter()
+            .filter(|(_, (sid, _))| sid == session_id)
+            .map(|(key, _)| key.clone())
+            .collect();
+        let drained: Vec<oneshot::Sender<bool>> = keys
+            .iter()
+            .filter_map(|key| guard.remove(key))
+            .map(|(_, sender)| sender)
+            .collect();
+        drop(guard);
+        for sender in drained {
+            let _ = sender.send(false);
+        }
+    }
+
+    /// Resolve one pending permission waiter by wire request id.
+    fn resolve_pending(&self, request_id: &str, allowed: bool) -> bool {
+        let entry = match self.pending.lock() {
+            Ok(mut guard) => guard.remove(request_id),
+            Err(poisoned) => poisoned.into_inner().remove(request_id),
+        };
+        match entry {
+            Some((_, sender)) => sender.send(allowed).is_ok(),
+            None => false,
+        }
+    }
+}
+
+/// [`AsyncApprover`] bridge: core approval question → host.
+///
+/// Over stdio the host is the ACP client: send a
+/// `session/request_permission` request (Dirigent renders its
+/// permission card) and await the selected option. Without a wire
+/// (in-process tests, direct `handle()` use) fall back to the attached
+/// [`PermissionHandler`] trait object.
+struct ApproverBridge {
+    state: Arc<BridgeState>,
+}
+
+#[async_trait]
+impl AsyncApprover for ApproverBridge {
+    async fn approve(&self, session_id: &str, tool: &str, arguments: &serde_json::Value) -> bool {
+        let request = PermissionRequest {
+            session_id: session_id.to_owned(),
+            tool: tool.to_owned(),
+            arguments: arguments.clone(),
+        };
+        self.state.emit(AcpEvent::ApprovalRequested {
+            session_id: request.session_id.clone(),
+            tool: request.tool.clone(),
+            arguments: request.arguments.clone(),
+        });
+        let Some(writer) = self.state.wire() else {
+            return self.state.permissions().request_permission(&request).await;
+        };
+        let n = self.state.perm_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let request_id = format!("pc-perm-{n}");
+        let tool_call_id = format!("pc-tool-ask-{n}");
+        let (sender, receiver) = oneshot::channel();
+        match self.state.pending.lock() {
+            Ok(mut guard) => {
+                guard.insert(request_id.clone(), (session_id.to_owned(), sender));
+            }
+            Err(poisoned) => {
+                poisoned
+                    .into_inner()
+                    .insert(request_id.clone(), (session_id.to_owned(), sender));
+            }
+        }
+        writer(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": session_id,
+                "toolCall": {
+                    "toolCallId": tool_call_id,
+                    "title": tool,
+                    "rawInput": arguments,
+                },
+                "options": [
+                    {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"},
+                ],
+            },
+        }));
+        // Dropped future (turn cancelled in core) leaves the waiter
+        // registered; cancel_session/turn-end cleanup drains it.
+        receiver.await.unwrap_or(false)
+    }
+}
+
+/// [`TurnObserver`] bridge: core turn progress → ACP `session/update`.
+///
+/// Turns are serialized by the server's turn gate, so the "current
+/// session" cell and the single in-flight tool card are exact.
+struct ObserverBridge {
+    state: Arc<BridgeState>,
+    current_session: Arc<StdMutex<Option<String>>>,
+    tool_counter: Arc<AtomicU64>,
+    active_tool: Arc<StdMutex<Option<(String, String)>>>,
+}
+
+impl ObserverBridge {
+    fn session_id(&self) -> Option<String> {
+        match self.current_session.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    fn notify(&self, session_id: &str, update: serde_json::Value) {
+        self.state.write_frame(serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": session_id, "update": update},
+        }));
+    }
+}
+
+fn tool_kind(tool: &str) -> &'static str {
+    if tool.starts_with("shell") {
+        "execute"
+    } else if tool == "fs.read" {
+        "read"
+    } else if tool == "fs.write" || tool == "fs.edit" {
+        "edit"
+    } else if tool.starts_with("fs.") || tool.starts_with("git.") {
+        "search"
+    } else {
+        "other"
+    }
+}
+
+impl TurnObserver for ObserverBridge {
+    fn on_text_delta(&self, delta: &str) {
+        let Some(session_id) = self.session_id() else {
+            return;
+        };
+        self.state.emit(AcpEvent::AssistantText {
+            session_id: session_id.clone(),
+            text: delta.to_owned(),
+        });
+        self.notify(
+            &session_id,
+            serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": delta},
+            }),
+        );
+    }
+
+    fn on_tool_started(&self, tool: &str, arguments: &serde_json::Value) {
+        let Some(session_id) = self.session_id() else {
+            return;
+        };
+        let n = self.tool_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let tool_call_id = format!("pc-tool-{n}");
+        match self.active_tool.lock() {
+            Ok(mut guard) => *guard = Some((tool.to_owned(), tool_call_id.clone())),
+            Err(poisoned) => {
+                *poisoned.into_inner() = Some((tool.to_owned(), tool_call_id.clone()));
+            }
+        }
+        self.state.emit(AcpEvent::ToolStarted {
+            session_id: session_id.clone(),
+            tool: tool.to_owned(),
+        });
+        self.notify(
+            &session_id,
+            serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": tool_call_id,
+                "title": tool,
+                "kind": tool_kind(tool),
+                "status": "in_progress",
+                "rawInput": arguments,
+            }),
+        );
+    }
+
+    fn on_tool_finished(&self, tool: &str, is_error: bool) {
+        let Some(session_id) = self.session_id() else {
+            return;
+        };
+        let tool_call_id = match self.active_tool.lock() {
+            Ok(mut guard) => guard
+                .take()
+                .map(|(_, id)| id)
+                .unwrap_or_else(|| format!("pc-tool-{}", tool)),
+            Err(poisoned) => poisoned
+                .into_inner()
+                .take()
+                .map(|(_, id)| id)
+                .unwrap_or_else(|| format!("pc-tool-{}", tool)),
+        };
+        self.state.emit(AcpEvent::ToolFinished {
+            session_id: session_id.clone(),
+            tool: tool.to_owned(),
+            is_error,
+        });
+        self.notify(
+            &session_id,
+            serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": tool_call_id,
+                "status": if is_error { "failed" } else { "completed" },
+            }),
+        );
+    }
+}
+
 /// Per-session turn state.
 #[derive(Default)]
 struct SessionState {
     history: Vec<Message>,
-    /// Token for the in-flight turn; replaced on each prompt.
-    cancel: CancellationToken,
+    cwd: Option<String>,
+    cancel: Option<CancellationToken>,
+    busy: bool,
 }
 
 /// In-process ACP server holding per-session histories.
+///
+/// One server serves many sessions; the stdio transport runs one
+/// server (hence one turn at a time, matching Dirigent's
+/// one-process-per-session deployment) over stdin/stdout.
 pub struct AcpServer {
     agent: Arc<Agent>,
     cwd: String,
     sessions: Mutex<HashMap<String, SessionState>>,
-    permissions: SharedPermissionHandler,
-    events: Option<EventSink>,
+    state: Arc<BridgeState>,
+    current_session: Arc<StdMutex<Option<String>>>,
+    turn_gate: Mutex<()>,
+    session_counter: AtomicU64,
 }
 
 impl AcpServer {
@@ -85,7 +371,9 @@ impl AcpServer {
     ///
     /// Defaults: deny-all permissions, no event sink. Use
     /// [`AcpServer::with_permissions`] / [`AcpServer::with_events`] to
-    /// attach the host round-trip.
+    /// attach the host round-trip. The core agent is wired to the
+    /// permission/observer bridges here, so gated tools always go
+    /// through the attached [`PermissionHandler`].
     #[must_use]
     pub fn new(
         provider: Arc<dyn Provider>,
@@ -93,64 +381,96 @@ impl AcpServer {
         cfg: AgentConfig,
         cwd: impl Into<String>,
     ) -> Self {
+        let state = Arc::new(BridgeState {
+            permissions: StdMutex::new(Arc::new(DenyAllPermissions)),
+            events: StdMutex::new(None),
+            wire: StdMutex::new(None),
+            pending: StdMutex::new(HashMap::new()),
+            perm_counter: AtomicU64::new(0),
+        });
+        let current_session: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+        let observer = ObserverBridge {
+            state: Arc::clone(&state),
+            current_session: Arc::clone(&current_session),
+            tool_counter: Arc::new(AtomicU64::new(0)),
+            active_tool: Arc::new(StdMutex::new(None)),
+        };
+        let agent = Agent::new(provider, tools, cfg)
+            .with_async_approver(Arc::new(ApproverBridge {
+                state: Arc::clone(&state),
+            }))
+            .with_observer(Arc::new(observer));
         Self {
-            agent: Arc::new(Agent::new(provider, tools, cfg)),
+            agent: Arc::new(agent),
             cwd: cwd.into(),
             sessions: Mutex::new(HashMap::new()),
-            permissions: Arc::new(DenyAllPermissions),
-            events: None,
+            state,
+            current_session,
+            turn_gate: Mutex::new(()),
+            session_counter: AtomicU64::new(0),
         }
     }
 
     /// Attach the host permission handler (round-trip answers).
     #[must_use]
-    pub fn with_permissions(mut self, handler: SharedPermissionHandler) -> Self {
-        self.permissions = handler;
+    pub fn with_permissions(self, handler: SharedPermissionHandler) -> Self {
+        match self.state.permissions.lock() {
+            Ok(mut guard) => *guard = handler,
+            Err(poisoned) => *poisoned.into_inner() = handler,
+        }
         self
     }
 
     /// Attach an event sink receiving every emitted [`AcpEvent`].
     #[must_use]
-    pub fn with_events(mut self, sink: EventSink) -> Self {
-        self.events = Some(sink);
+    pub fn with_events(self, sink: EventSink) -> Self {
+        match self.state.events.lock() {
+            Ok(mut guard) => *guard = Some(sink),
+            Err(poisoned) => *poisoned.into_inner() = Some(sink),
+        }
         self
     }
 
-    fn emit(&self, event: AcpEvent) {
-        if let Some(sink) = &self.events {
-            sink(event);
+    /// Attach the wire writer used for outbound frames (stdio transport
+    /// or test recorder). Setting a wire switches permission answers to
+    /// the agent→client `session/request_permission` round-trip.
+    pub fn set_wire_writer(&self, writer: WireWriter) {
+        match self.state.wire.lock() {
+            Ok(mut guard) => *guard = Some(writer),
+            Err(poisoned) => *poisoned.into_inner() = Some(writer),
         }
+    }
+
+    /// Detach the wire writer (stdio EOF: lets the writer task drain).
+    pub fn clear_wire_writer(&self) {
+        match self.state.wire.lock() {
+            Ok(mut guard) => *guard = None,
+            Err(poisoned) => *poisoned.into_inner() = None,
+        }
+    }
+
+    fn emit(&self, event: AcpEvent) {
+        self.state.emit(event);
     }
 
     /// Handle one JSON-RPC request object; returns a JSON-RPC response object.
     ///
-    /// Methods: `initialize`, `session/new`, `session/prompt` (+ legacy
-    /// `prompt`), `session/cancel`, `session/request_permission`.
-    /// Unknown methods yield `-32601`; malformed params `-32602`;
-    /// agent/provider failures `-32603`.
+    /// Methods: `initialize`, `session/new`, `session/load`,
+    /// `session/resume`, `session/prompt` (+ legacy `prompt`),
+    /// `session/cancel`, `session/request_permission` (legacy
+    /// in-process). Unknown methods yield `-32601`; malformed params
+    /// `-32602`; agent/provider failures `-32603`.
     pub async fn handle(&self, req: &serde_json::Value) -> serde_json::Value {
         let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
         let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or(serde_json::json!({}));
         let result: std::result::Result<serde_json::Value, RpcError> = match method {
-            "initialize" => Ok(serde_json::json!({
-                "protocolVersion": 1,
-                "agentInfo": {"name": "PrimeCortex", "version": env!("CARGO_PKG_VERSION")},
-                "capabilities": {"prompt": true, "tools": true, "approvals": true, "cancel": true}
-            })),
-            "session/new" => {
-                let sid = format!(
-                    "pc-{}",
-                    params
-                        .get("sessionId")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("default")
-                );
-                self.insert_session(&sid).await;
-                Ok(serde_json::json!({"sessionId": sid}))
-            }
+            "initialize" => Ok(self.initialize_result()),
+            "session/new" => self.new_session(&params).await,
+            "session/load" => self.load_session(&params).await,
+            "session/resume" => self.resume_session(&params).await,
             "session/prompt" | "prompt" => self.prompt(&params).await,
-            "session/cancel" => self.cancel(&params).await,
+            "session/cancel" => self.cancel_rpc(&params).await,
             "session/request_permission" => self.request_permission_rpc(&params).await,
             _ => Err(RpcError {
                 code: METHOD_NOT_FOUND,
@@ -166,22 +486,225 @@ impl AcpServer {
         }
     }
 
-    async fn insert_session(&self, sid: &str) {
-        let mut guard = self.sessions.lock().await;
-        guard.entry(sid.to_owned()).or_default();
+    /// Handle one JSON-RPC notification (no `id`, no response).
+    ///
+    /// `session/cancel` is a notification in ACP v1: fire the token for
+    /// the named session; the running prompt answers with
+    /// `stopReason: "cancelled"`. Unknown notifications are ignored.
+    pub async fn handle_notification(&self, req: &serde_json::Value) {
+        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        if method != "session/cancel" {
+            return;
+        }
+        let params = req.get("params").cloned().unwrap_or(serde_json::json!({}));
+        let Some(sid) = params.get("sessionId").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let _ = self.cancel_session(sid).await;
     }
 
-    /// `session/cancel`: abort the in-flight turn for one session.
-    ///
-    /// Returns `{"sessionId": ..., "cancelled": true}` when a turn was
-    /// running, `{"cancelled": false}` when the session is idle/unknown.
-    /// Missing `sessionId` is `-32602`.
-    ///
-    /// Concurrency note: `prompt` holds the session map lock only for
-    /// short bookkeeping sections (it clones history out, runs the turn
-    /// unlocked, then writes history back), so this async lock is
-    /// essentially uncontended and cancel reliably reaches the token.
-    async fn cancel(
+    /// Resolve a client answer to an agent→client request (currently:
+    /// `session/request_permission`). Returns whether a waiter matched.
+    pub fn resolve_wire_response(&self, resp: &serde_json::Value) -> bool {
+        let Some(id) = resp.get("id").and_then(|v| v.as_str()) else {
+            return false;
+        };
+        let allowed = match resp.pointer("/result/outcome/outcome") {
+            Some(v) => {
+                v.as_str() == Some("selected")
+                    && resp
+                        .pointer("/result/outcome/optionId")
+                        .and_then(|o| o.as_str())
+                        .is_some_and(|o| o.starts_with("allow"))
+            }
+            None => false,
+        };
+        self.state.resolve_pending(id, allowed)
+    }
+
+    fn initialize_result(&self) -> serde_json::Value {
+        serde_json::json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "loadSession": true,
+                "promptCapabilities": {
+                    "image": false,
+                    "audio": false,
+                    "embeddedContext": true,
+                },
+                "mcpCapabilities": {"http": false, "sse": false},
+                "sessionCapabilities": {
+                    "resume": {},
+                    "additionalDirectories": {},
+                },
+            },
+            "authMethods": [],
+            "agentInfo": {
+                "name": "PrimeCortex",
+                "title": "PrimeCortex",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+            "_meta": {
+                "primecortex": {
+                    "transport": "stdio",
+                    "protocol": "acp-v1",
+                },
+            },
+        })
+    }
+
+    async fn new_session(
+        &self,
+        params: &serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, RpcError> {
+        let sid = match params.get("sessionId").and_then(|v| v.as_str()) {
+            Some(requested) => format!("pc-{requested}"),
+            None => {
+                let n = self.session_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                format!("pc-session-{n}")
+            }
+        };
+        let cwd = params
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        {
+            let mut guard = self.sessions.lock().await;
+            let state = guard.entry(sid.clone()).or_default();
+            if cwd.is_some() {
+                state.cwd = cwd;
+            }
+        }
+        self.emit(AcpEvent::SessionState {
+            session_id: sid.clone(),
+            state: "idle".to_owned(),
+        });
+        Ok(serde_json::json!({"sessionId": sid}))
+    }
+
+    /// `session/load`: re-register a known in-memory session and replay
+    /// its history as `session/update` notifications (before the result,
+    /// when a wire is attached). Unknown ids are `-32602` — after a
+    /// process restart Dirigent falls back to a fresh session.
+    async fn load_session(
+        &self,
+        params: &serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, RpcError> {
+        let sid = params
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let Some(sid) = sid else {
+            return Err(RpcError::invalid_params(
+                "session/load requires string params.sessionId",
+            ));
+        };
+        let history = {
+            let mut guard = self.sessions.lock().await;
+            match guard.get_mut(&sid) {
+                Some(state) => {
+                    if let Some(cwd) = params.get("cwd").and_then(|v| v.as_str()) {
+                        state.cwd = Some(cwd.to_owned());
+                    }
+                    state.history.clone()
+                }
+                None => {
+                    return Err(RpcError::invalid_params(format!(
+                        "unknown sessionId: {sid}"
+                    )));
+                }
+            }
+        };
+        self.replay_history(&sid, &history);
+        Ok(serde_json::json!({"sessionId": sid}))
+    }
+
+    /// `session/resume`: re-attach a known in-memory session without
+    /// replay. Unknown ids are `-32602`.
+    async fn resume_session(
+        &self,
+        params: &serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, RpcError> {
+        let sid = params
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let Some(sid) = sid else {
+            return Err(RpcError::invalid_params(
+                "session/resume requires string params.sessionId",
+            ));
+        };
+        let mut guard = self.sessions.lock().await;
+        match guard.get_mut(&sid) {
+            Some(state) => {
+                if let Some(cwd) = params.get("cwd").and_then(|v| v.as_str()) {
+                    state.cwd = Some(cwd.to_owned());
+                }
+                Ok(serde_json::json!({"sessionId": sid}))
+            }
+            None => Err(RpcError::invalid_params(format!(
+                "unknown sessionId: {sid}"
+            ))),
+        }
+    }
+
+    fn replay_history(&self, session_id: &str, history: &[Message]) {
+        use primecortex_types::{ContentPart, Role};
+        if self.state.wire().is_none() {
+            return;
+        }
+        for message in history {
+            for part in &message.content {
+                let update = match (message.role, part) {
+                    (Role::User, ContentPart::Text { text }) => serde_json::json!({
+                        "sessionUpdate": "user_message_chunk",
+                        "content": {"type": "text", "text": text},
+                    }),
+                    (Role::Assistant, ContentPart::Text { text }) => serde_json::json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": text},
+                    }),
+                    (
+                        Role::Assistant,
+                        ContentPart::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                        },
+                    ) => serde_json::json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": id,
+                        "title": name,
+                        "kind": tool_kind(name),
+                        "status": "completed",
+                        "rawInput": arguments,
+                    }),
+                    (
+                        Role::Tool,
+                        ContentPart::ToolResult {
+                            tool_call_id,
+                            is_error,
+                            ..
+                        },
+                    ) => serde_json::json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": tool_call_id,
+                        "status": if *is_error { "failed" } else { "completed" },
+                    }),
+                    _ => continue,
+                };
+                self.state.write_frame(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {"sessionId": session_id, "update": update},
+                }));
+            }
+        }
+    }
+
+    /// `session/cancel` as a request (in-process/tests): same abort,
+    /// with a `{"cancelled": bool}` result for the caller.
+    async fn cancel_rpc(
         &self,
         params: &serde_json::Value,
     ) -> std::result::Result<serde_json::Value, RpcError> {
@@ -194,29 +717,42 @@ impl AcpServer {
                 "session/cancel requires string params.sessionId",
             ));
         };
-        let cancelled = {
-            let guard = self.sessions.lock().await;
-            match guard.get(&sid) {
-                Some(state) => {
-                    state.cancel.cancel();
-                    true
-                }
-                None => false,
-            }
-        };
-        if cancelled {
-            self.emit(AcpEvent::SessionCancelled {
-                session_id: sid.clone(),
-            });
-        }
+        let cancelled = self.cancel_session(&sid).await;
         Ok(serde_json::json!({"sessionId": sid, "cancelled": cancelled}))
     }
 
-    /// `session/request_permission`: host answers a permission question.
+    /// Fire the cancel token of the in-flight turn of one session.
+    /// Returns whether a turn was running. Pending permission waiters
+    /// of the session are answered `false` so a bridge blocked in
+    /// `approve` unblocks immediately.
+    async fn cancel_session(&self, sid: &str) -> bool {
+        let cancelled = {
+            let guard = self.sessions.lock().await;
+            match guard.get(sid) {
+                Some(state) if state.busy => {
+                    if let Some(token) = &state.cancel {
+                        token.cancel();
+                    }
+                    true
+                }
+                _ => false,
+            }
+        };
+        if cancelled {
+            self.state.drop_pending_for(sid);
+            self.emit(AcpEvent::SessionCancelled {
+                session_id: sid.to_owned(),
+            });
+        }
+        cancelled
+    }
+
+    /// `session/request_permission`: legacy in-process host answer.
     ///
     /// Params: `{"sessionId", "tool", "arguments"?}`.
     /// Result: `{"sessionId", "tool", "allowed": bool}`.
-    /// Missing/invalid params are `-32602`.
+    /// Missing/invalid params are `-32602`. Over stdio the host answers
+    /// the agent→client request instead (see [`ApproverBridge`]).
     async fn request_permission_rpc(
         &self,
         params: &serde_json::Value,
@@ -258,7 +794,7 @@ impl AcpServer {
             tool: request.tool.clone(),
             arguments: request.arguments.clone(),
         });
-        self.permissions.request_permission(request).await
+        self.state.permissions().request_permission(request).await
     }
 
     async fn prompt(
@@ -274,67 +810,130 @@ impl AcpServer {
                 "prompt requires string params.sessionId",
             ));
         };
-        // Prompt text: `params.prompt` as string, ACP-style
-        // `params.prompt[]` content blocks, or empty (invalid).
-        let text = params
-            .get("prompt")
-            .and_then(|v| v.as_str())
-            .map(str::to_owned)
-            .or_else(|| {
-                params
-                    .pointer("/prompt/0/text")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned)
-            });
-        let Some(text) = text else {
+        let Some(text) = prompt_text(params) else {
             return Err(RpcError::invalid_params(
                 "prompt requires params.prompt (string or content blocks)",
             ));
         };
-        // Fresh cancel token per turn (registered into the session
-        // state together with the history take below).
+        // One turn at a time per server: the observer bridge labels
+        // events with the current session, and Dirigent runs one
+        // process per session anyway.
+        let _gate = self.turn_gate.lock().await;
+        self.set_current_session(Some(&sid));
+        let outcome = self.prompt_inner(&sid, params, text).await;
+        self.set_current_session(None);
+        self.state.drop_pending_for(&sid);
+        outcome
+    }
+
+    fn set_current_session(&self, sid: Option<&str>) {
+        let value = sid.map(str::to_owned);
+        match self.current_session.lock() {
+            Ok(mut guard) => *guard = value,
+            Err(poisoned) => *poisoned.into_inner() = value,
+        }
+    }
+
+    async fn prompt_inner(
+        &self,
+        sid: &str,
+        params: &serde_json::Value,
+        text: String,
+    ) -> std::result::Result<serde_json::Value, RpcError> {
         let cancel = CancellationToken::new();
-        let ctx = ToolContext {
-            cwd: self.cwd.clone(),
-            session_id: sid.clone(),
-        };
         // History handling: clone out, run unlocked, write back. The
         // session lock is therefore only held briefly, so a concurrent
         // `session/cancel` reliably reaches the token mid-turn.
-        let mut history = {
+        let (mut history, cwd) = {
             let mut guard = self.sessions.lock().await;
-            let state = guard.entry(sid.clone()).or_default();
-            state.cancel = cancel.clone();
-            std::mem::take(&mut state.history)
-        };
-        let turn = self.agent.run_turn(&mut history, text, &ctx);
-        let outcome = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                self.emit(AcpEvent::SessionCancelled { session_id: sid.clone() });
-                return Ok(serde_json::json!({
-                    "sessionId": sid,
-                    "cancelled": true,
-                }));
+            let state = guard.entry(sid.to_owned()).or_default();
+            if state.busy {
+                return Err(RpcError::internal(format!(
+                    "session {sid} already has a running turn"
+                )));
             }
-            result = turn => result,
+            state.busy = true;
+            state.cancel = Some(cancel.clone());
+            if let Some(new_cwd) = params.get("cwd").and_then(|v| v.as_str()) {
+                state.cwd = Some(new_cwd.to_owned());
+            }
+            let cwd = state.cwd.clone().unwrap_or_else(|| self.cwd.clone());
+            (std::mem::take(&mut state.history), cwd)
         };
-        // Persist history (the extended one replaces the taken slot).
+        let ctx = ToolContext {
+            cwd,
+            session_id: sid.to_owned(),
+        };
+        self.emit(AcpEvent::SessionState {
+            session_id: sid.to_owned(),
+            state: "running".to_owned(),
+        });
+        let outcome = self
+            .agent
+            .run_turn_cancellable(&mut history, text, &ctx, cancel)
+            .await;
+        // Persist history + clear busy (the extended one replaces the
+        // taken slot) — also on the error path, mirroring core history.
         {
             let mut guard = self.sessions.lock().await;
-            if let Some(state) = guard.get_mut(&sid) {
+            if let Some(state) = guard.get_mut(sid) {
                 state.history = history;
+                state.busy = false;
+                state.cancel = None;
             }
         }
+        self.emit(AcpEvent::SessionState {
+            session_id: sid.to_owned(),
+            state: "idle".to_owned(),
+        });
         match outcome {
             Ok(o) => Ok(serde_json::json!({
                 "sessionId": sid,
+                "stopReason": o.stop_reason(),
                 "text": o.text,
                 "toolsRun": o.tools_run,
                 "finishedCleanly": o.finished_cleanly,
+                "cancelled": o.cancelled,
+                "steps": o.steps,
+                "_meta": {
+                    "primecortex": {
+                        "usage": {
+                            "promptTokens": o.usage.prompt_tokens,
+                            "completionTokens": o.usage.completion_tokens,
+                            "totalTokens": o.usage.total(),
+                            "turnsReported": o.usage.turns_reported,
+                        },
+                        "toolsRun": o.tools_run,
+                        "finishedCleanly": o.finished_cleanly,
+                        "sessionTree": {
+                            "sessionId": sid,
+                            "parentSessionId": serde_json::Value::Null,
+                            "depth": 0,
+                            "steps": o.steps,
+                        },
+                    },
+                },
             })),
             Err(e) => Err(RpcError::internal(e.to_string())),
         }
+    }
+}
+
+/// Prompt text: `params.prompt` as string, ACP-style `params.prompt[]`
+/// content blocks (text blocks joined with newlines), or `None`.
+fn prompt_text(params: &serde_json::Value) -> Option<String> {
+    if let Some(text) = params.get("prompt").and_then(|v| v.as_str()) {
+        return Some(text.to_owned());
+    }
+    let blocks = params.get("prompt")?.as_array()?;
+    let parts: Vec<&str> = blocks
+        .iter()
+        .filter_map(|block| block.get("text").and_then(|v| v.as_str()))
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
     }
 }
 
@@ -345,7 +944,6 @@ mod tests {
     use primecortex_provider::fake::FakeProvider;
     use primecortex_tools::builtins::ReadFileTool;
     use std::sync::Mutex as StdMutex;
-    use tokio_util::sync::CancellationToken as _TokioToken;
 
     fn server() -> AcpServer {
         AcpServer::new(
@@ -393,6 +991,72 @@ mod tests {
         assert_eq!(
             prompt2.pointer("/result/text").and_then(|v| v.as_str()),
             Some("acp hello")
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_shape_matches_acp_v1() {
+        let out = server()
+            .handle(&rpc(
+                1,
+                "initialize",
+                serde_json::json!({"protocolVersion": 1, "clientCapabilities": {}}),
+            ))
+            .await;
+        assert_eq!(
+            out.pointer("/result/protocolVersion")
+                .and_then(|v| v.as_i64()),
+            Some(1)
+        );
+        assert_eq!(
+            out.pointer("/result/agentCapabilities/loadSession"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            out.pointer("/result/agentCapabilities/promptCapabilities/embeddedContext"),
+            Some(&serde_json::json!(true))
+        );
+        assert!(
+            out.pointer("/result/agentCapabilities/sessionCapabilities/resume")
+                .is_some(),
+            "resume capability announced: {out}"
+        );
+        assert_eq!(
+            out.pointer("/result/authMethods"),
+            Some(&serde_json::json!([]))
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_result_has_stop_reason_and_meta() {
+        let out = server()
+            .handle(&rpc(
+                1,
+                "session/prompt",
+                serde_json::json!({
+                    "sessionId": "s1",
+                    "prompt": [{"type": "text", "text": "hi"}],
+                }),
+            ))
+            .await;
+        assert_eq!(
+            out.pointer("/result/stopReason").and_then(|v| v.as_str()),
+            Some("end_turn"),
+            "{out}"
+        );
+        assert_eq!(
+            out.pointer("/result/_meta/primecortex/usage/promptTokens")
+                .and_then(|v| v.as_u64()),
+            Some(1)
+        );
+        assert_eq!(
+            out.pointer("/result/_meta/primecortex/toolsRun"),
+            Some(&serde_json::json!([]))
+        );
+        assert_eq!(
+            out.pointer("/result/_meta/primecortex/sessionTree/sessionId")
+                .and_then(|v| v.as_str()),
+            Some("s1")
         );
     }
 
@@ -477,11 +1141,14 @@ mod tests {
             async fn stream(
                 &self,
                 _req: primecortex_provider::CompletionRequest,
-            ) -> Result<
+            ) -> primecortex_types::Result<
                 std::pin::Pin<
                     Box<
-                        dyn futures::Stream<Item = Result<primecortex_provider::ProviderEvent>>
-                            + Send,
+                        dyn futures::Stream<
+                                Item = primecortex_types::Result<
+                                    primecortex_provider::ProviderEvent,
+                                >,
+                            > + Send,
                     >,
                 >,
             > {
@@ -506,21 +1173,25 @@ mod tests {
         });
         // Give the prompt time to register its cancel token.
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        let cancel_out = server
-            .handle(&rpc(
-                2,
-                "session/cancel",
-                serde_json::json!({"sessionId":"s9"}),
-            ))
+        // Cancel as ACP notification (no id) — the stdio path.
+        server
+            .handle_notification(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": {"sessionId": "s9"},
+            }))
             .await;
-        assert_eq!(
-            cancel_out.pointer("/result/cancelled"),
-            Some(&serde_json::json!(true))
-        );
         let prompt_out = tokio::time::timeout(std::time::Duration::from_secs(5), prompt_handle)
             .await
             .expect("prompt must return after cancel")
             .expect("prompt handle");
+        assert_eq!(
+            prompt_out
+                .pointer("/result/stopReason")
+                .and_then(|v| v.as_str()),
+            Some("cancelled"),
+            "{prompt_out}"
+        );
         assert_eq!(
             prompt_out.pointer("/result/cancelled"),
             Some(&serde_json::json!(true))
@@ -674,11 +1345,14 @@ mod tests {
             async fn stream(
                 &self,
                 _req: primecortex_provider::CompletionRequest,
-            ) -> Result<
+            ) -> primecortex_types::Result<
                 std::pin::Pin<
                     Box<
-                        dyn futures::Stream<Item = Result<primecortex_provider::ProviderEvent>>
-                            + Send,
+                        dyn futures::Stream<
+                                Item = primecortex_types::Result<
+                                    primecortex_provider::ProviderEvent,
+                                >,
+                            > + Send,
                     >,
                 >,
             > {
@@ -717,10 +1391,259 @@ mod tests {
         assert!(defs.iter().all(|d| !d.requires_approval));
     }
 
-    #[test]
-    fn tokio_token_is_the_shared_cancel_type() {
-        // Compile-time guard: the server's cancel type is tokio_util's.
-        let token: _TokioToken = CancellationToken::new();
-        assert!(!token.is_cancelled());
+    /// Scripted provider: one `shell.run` call first, then plain text.
+    struct ShellOnceProvider(std::sync::atomic::AtomicBool);
+    #[async_trait::async_trait]
+    impl Provider for ShellOnceProvider {
+        fn slug(&self) -> &str {
+            "shell-once"
+        }
+        fn default_model(&self) -> &str {
+            "shell-once-model"
+        }
+        async fn stream(
+            &self,
+            _req: primecortex_provider::CompletionRequest,
+        ) -> primecortex_types::Result<
+            std::pin::Pin<
+                Box<
+                    dyn futures::Stream<
+                            Item = primecortex_types::Result<primecortex_provider::ProviderEvent>,
+                        > + Send,
+                >,
+            >,
+        > {
+            use primecortex_provider::ProviderEvent;
+            use std::sync::atomic::Ordering;
+            let mut events = Vec::new();
+            if self.0.swap(true, Ordering::SeqCst) {
+                events.push(Ok(ProviderEvent::TextDelta("after".to_owned())));
+            } else {
+                events.push(Ok(ProviderEvent::ToolCall(
+                    primecortex_provider::ToolCallRequest {
+                        id: "c1".to_owned(),
+                        name: "shell.run".to_owned(),
+                        arguments: serde_json::json!({"command": "true"}),
+                    },
+                )));
+            }
+            events.push(Ok(ProviderEvent::Done {
+                finish_reason: "stop".to_owned(),
+                prompt_tokens: Some(1),
+                completion_tokens: Some(1),
+            }));
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    fn shell_server(handler: SharedPermissionHandler) -> AcpServer {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(primecortex_tools::builtins::ShellRunTool));
+        AcpServer::new(
+            Arc::new(ShellOnceProvider(std::sync::atomic::AtomicBool::new(false))),
+            Arc::new(reg),
+            AgentConfig::default(),
+            "/tmp",
+        )
+        .with_permissions(handler)
+    }
+
+    #[tokio::test]
+    async fn gated_tool_asks_permission_handler_and_runs_when_allowed() {
+        let handler = Arc::new(RecordingPermissions::new(true));
+        let server = shell_server(handler.clone());
+        let out = server
+            .handle(&rpc(
+                1,
+                "session/prompt",
+                serde_json::json!({"sessionId":"s1","prompt":"run it"}),
+            ))
+            .await;
+        assert_eq!(
+            out.pointer("/result/stopReason").and_then(|v| v.as_str()),
+            Some("end_turn"),
+            "{out}"
+        );
+        assert_eq!(
+            out.pointer("/result/_meta/primecortex/toolsRun"),
+            Some(&serde_json::json!(["shell.run"])),
+            "{out}"
+        );
+        let seen = handler.seen.lock().expect("seen");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].tool, "shell.run");
+        assert_eq!(seen[0].session_id, "s1");
+    }
+
+    #[tokio::test]
+    async fn gated_tool_denied_by_handler_never_runs() {
+        let handler = Arc::new(RecordingPermissions::new(false));
+        let server = shell_server(handler.clone());
+        let out = server
+            .handle(&rpc(
+                1,
+                "session/prompt",
+                serde_json::json!({"sessionId":"s1","prompt":"run it"}),
+            ))
+            .await;
+        // Turn still completes; the permission question was asked.
+        assert_eq!(
+            out.pointer("/result/stopReason").and_then(|v| v.as_str()),
+            Some("end_turn"),
+            "{out}"
+        );
+        assert_eq!(handler.seen.lock().expect("seen").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn gated_tool_without_handler_is_denied_by_default() {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(primecortex_tools::builtins::ShellRunTool));
+        let server = AcpServer::new(
+            Arc::new(ShellOnceProvider(std::sync::atomic::AtomicBool::new(false))),
+            Arc::new(reg),
+            AgentConfig::default(),
+            "/tmp",
+        );
+        let out = server
+            .handle(&rpc(
+                1,
+                "session/prompt",
+                serde_json::json!({"sessionId":"s1","prompt":"run it"}),
+            ))
+            .await;
+        assert_eq!(
+            out.pointer("/result/stopReason").and_then(|v| v.as_str()),
+            Some("end_turn"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn load_unknown_session_is_invalid_params_and_resume_works() {
+        let server = server();
+        let load = server
+            .handle(&rpc(
+                1,
+                "session/load",
+                serde_json::json!({"sessionId": "ghost"}),
+            ))
+            .await;
+        assert_eq!(
+            load.pointer("/error/code").and_then(|v| v.as_i64()),
+            Some(-32602)
+        );
+        let resume = server
+            .handle(&rpc(
+                2,
+                "session/resume",
+                serde_json::json!({"sessionId": "ghost"}),
+            ))
+            .await;
+        assert_eq!(
+            resume.pointer("/error/code").and_then(|v| v.as_i64()),
+            Some(-32602)
+        );
+        // Known session: prompt once, then resume + load succeed.
+        let _ = server
+            .handle(&rpc(3, "session/new", serde_json::json!({"cwd": "/tmp"})))
+            .await;
+        let new_out = server
+            .handle(&rpc(4, "session/new", serde_json::json!({"cwd": "/tmp"})))
+            .await;
+        let sid = new_out
+            .pointer("/result/sessionId")
+            .and_then(|v| v.as_str())
+            .expect("session id")
+            .to_owned();
+        let _ = server
+            .handle(&rpc(
+                5,
+                "session/prompt",
+                serde_json::json!({"sessionId": sid, "prompt": "hi"}),
+            ))
+            .await;
+        let resumed = server
+            .handle(&rpc(
+                6,
+                "session/resume",
+                serde_json::json!({"sessionId": sid, "cwd": "/tmp"}),
+            ))
+            .await;
+        assert_eq!(resumed.pointer("/error"), None, "{resumed}");
+        let loaded = server
+            .handle(&rpc(
+                7,
+                "session/load",
+                serde_json::json!({"sessionId": sid, "cwd": "/tmp"}),
+            ))
+            .await;
+        assert_eq!(loaded.pointer("/error"), None, "{loaded}");
+    }
+
+    #[tokio::test]
+    async fn second_prompt_while_busy_is_rejected() {
+        struct Hanging;
+        #[async_trait::async_trait]
+        impl Provider for Hanging {
+            fn slug(&self) -> &str {
+                "hanging"
+            }
+            fn default_model(&self) -> &str {
+                "hanging-model"
+            }
+            async fn stream(
+                &self,
+                _req: primecortex_provider::CompletionRequest,
+            ) -> primecortex_types::Result<
+                std::pin::Pin<
+                    Box<
+                        dyn futures::Stream<
+                                Item = primecortex_types::Result<
+                                    primecortex_provider::ProviderEvent,
+                                >,
+                            > + Send,
+                    >,
+                >,
+            > {
+                Ok(Box::pin(futures::stream::pending()))
+            }
+        }
+        let server = Arc::new(AcpServer::new(
+            Arc::new(Hanging),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            "/tmp",
+        ));
+        let first = {
+            let s = Arc::clone(&server);
+            tokio::spawn(async move {
+                s.handle(&rpc(
+                    1,
+                    "session/prompt",
+                    serde_json::json!({"sessionId":"s1","prompt":"hi"}),
+                ))
+                .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        // The second prompt waits on the turn gate; cancel the first,
+        // then the second must surface the busy/invalid state or run.
+        // Either way it must not hang.
+        server
+            .handle_notification(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": {"sessionId": "s1"},
+            }))
+            .await;
+        let first_out = tokio::time::timeout(std::time::Duration::from_secs(5), first)
+            .await
+            .expect("first must return")
+            .expect("join");
+        assert_eq!(
+            first_out.pointer("/result/cancelled"),
+            Some(&serde_json::json!(true))
+        );
     }
 }

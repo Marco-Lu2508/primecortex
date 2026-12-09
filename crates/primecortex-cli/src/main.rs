@@ -15,6 +15,7 @@
 //! Without an API key the binary uses the deterministic fake provider
 //! so every command works offline in tests.
 
+use primecortex_acp::AcpServer;
 use primecortex_cli::{
     MEMORY_DB_NAME, SCHEDULE_FILE_NAME, SESSION_DB_NAME, approve_all_approver, data_dir_from_env,
     deny_all_approver, ensure_dir, grep_sessions, open_job_registry, open_memory_store,
@@ -1075,12 +1076,17 @@ Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_P
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter("primecortex=info")
-        .init();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let command = argv.first().map(String::as_str).unwrap_or("repl");
     let args: &[String] = if argv.is_empty() { &[] } else { &argv[1..] };
+    // ACP mode: stdout is the JSON-RPC wire, so logs MUST go to stderr.
+    let acp_mode = matches!(command, "acp" | "serve");
+    let subscriber = tracing_subscriber::fmt().with_env_filter("primecortex=info");
+    if acp_mode {
+        subscriber.with_writer(std::io::stderr).init();
+    } else {
+        subscriber.init();
+    }
 
     match command {
         "run" => cmd_run(args).await?,
@@ -1101,13 +1107,20 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         "serve" | "acp" => {
+            // Real ACP agent: newline-delimited JSON-RPC over stdio
+            // (Dirigent / agent-client-protocol v1). stdout is the
+            // wire — nothing else may print there.
             let flags = parse_flags(args)?;
             let provider = pick_provider(flags.model.as_deref(), flags.fake);
-            println!(
-                "PrimeCortex ACP facade ready (provider={}, model={}). stdin/stdout transport lands with the Dirigent driver wave; use `primecortex repl` meanwhile.",
+            let cfg = agent_config(flags.reasoning.as_deref());
+            let cwd = cwd(&flags);
+            eprintln!(
+                "PrimeCortex ACP ready (provider={}, model={}); serving JSON-RPC on stdin/stdout",
                 provider.slug(),
                 provider.default_model()
             );
+            let server = Arc::new(AcpServer::new(provider, registry(), cfg, cwd));
+            primecortex_acp::serve_stdio(server).await?;
         }
         "sessions" => {
             if args.first().map(String::as_str) == Some("resume") {
