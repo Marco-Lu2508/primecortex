@@ -2,23 +2,25 @@
 //!
 //! Phase-1 built-ins: `fs.read`, `fs.write`, `fs.edit`, `fs.ls`,
 //! `fs.grep`, `shell.run` (approval-gated), `git.status`, `git.diff`,
-//! `git.log` — all registered by [`builtin_registry`] so callers wire
-//! them with one line. The registry contract lands in phase 1 so the
-//! core loop and evals have something real to drive.
+//! `git.log` — plus `web.fetch`, `web.search` and the `Unsupported`
+//! `browser.fetch` placeholder. All registered by [`builtin_registry`]
+//! so callers wire them with one line. The registry contract lands in
+//! phase 1 so the core loop and evals have something real to drive.
 
 pub mod builtins;
 pub mod mcp_bridge;
 pub mod registry;
 
 pub use builtins::{
-    EditFileTool, GitDiffTool, GitLogTool, GitStatusTool, GrepTool, ListDirTool, ReadFileTool,
-    ShellRunTool, WriteFileTool,
+    BrowserFetchTool, EditFileTool, GitDiffTool, GitLogTool, GitStatusTool, GrepTool, ListDirTool,
+    ReadFileTool, ShellRunTool, WebFetchTool, WebSearchTool, WriteFileTool,
 };
 pub use registry::ToolRegistry;
 
-/// Build a [`ToolRegistry`] pre-populated with every Phase-1 built-in:
+/// Build a [`ToolRegistry`] pre-populated with every built-in:
 /// `fs.read`, `fs.write`, `fs.edit`, `fs.ls`, `fs.grep`, `shell.run`,
-/// `git.status`, `git.diff`, `git.log`.
+/// `git.status`, `git.diff`, `git.log`, `web.fetch`, `web.search`,
+/// `browser.fetch`.
 #[must_use]
 pub fn builtin_registry() -> ToolRegistry {
     let mut registry = ToolRegistry::new();
@@ -31,6 +33,13 @@ pub fn builtin_registry() -> ToolRegistry {
     registry.register(std::sync::Arc::new(GitStatusTool));
     registry.register(std::sync::Arc::new(GitDiffTool));
     registry.register(std::sync::Arc::new(GitLogTool));
+    registry.register(std::sync::Arc::new(WebFetchTool));
+    registry.register(std::sync::Arc::new(WebSearchTool));
+    // Honest placeholder: browser automation (JS rendering) is planned
+    // for a later phase, so `browser.fetch` always returns
+    // `Unsupported` — registering it lets UIs hide/disable the control
+    // instead of the tool silently missing or faking results.
+    registry.register(std::sync::Arc::new(BrowserFetchTool));
     registry
 }
 
