@@ -1,0 +1,55 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/primecortex-types",
+    "crates/primecortex-provider",
+    "crates/primecortex-tools",
+    "crates/primecortex-memory",
+    "crates/primecortex-skills",
+    "crates/primecortex-core",
+    "crates/primecortex-orchestrate",
+    "crates/primecortex-acp",
+    "crates/primecortex-eval",
+    "crates/primecortex-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/Marco-Lu2508/primecortex"
+homepage = "https://github.com/Marco-Lu2508/primecortex"
+authors = ["Marco Lutz"]
+description = "PrimeCortex: a 100% Rust agent harness that learns — faster and better than Hermes, Prime, Claude Code, Codex and pi."
+keywords = ["agent", "ai", "llm", "harness", "rust"]
+categories = ["development-tools", "science"]
+
+[workspace.dependencies]
+# PrimeCortex crates
+primecortex-types = { path = "crates/primecortex-types", version = "0.1.0" }
+primecortex-provider = { path = "crates/primecortex-provider", version = "0.1.0" }
+primecortex-tools = { path = "crates/primecortex-tools", version = "0.1.0" }
+primecortex-memory = { path = "crates/primecortex-memory", version = "0.1.0" }
+primecortex-skills = { path = "crates/primecortex-skills", version = "0.1.0" }
+primecortex-core = { path = "crates/primecortex-core", version = "0.1.0" }
+primecortex-orchestrate = { path = "crates/primecortex-orchestrate", version = "0.1.0" }
+primecortex-acp = { path = "crates/primecortex-acp", version = "0.1.0" }
+primecortex-eval = { path = "crates/primecortex-eval", version = "0.1.0" }
+
+# Shared
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+futures = "0.3"
+async-trait = "0.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tokio = { version = "1", features = ["full"] }
+semver = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# HTTP / providers
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
