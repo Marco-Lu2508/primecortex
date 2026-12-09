@@ -1,76 +1,1097 @@
-//! `primecortex` binary: REPL, ACP serve, eval and bench.
+//! `primecortex` binary: persistent daily-use CLI.
 //!
-//! Live default: Muse Ember 1.1 (`meta/muse-ember-1.1`) via an
-//! OpenAI-compatible endpoint. Configure with env vars, never flags:
+//! Commands: `run`, `repl`/`chat`, `sessions …`, `models`, `doctor`,
+//! `memory …`, `skills …`, `schedule …`, plus the existing
+//! `eval`/`bench`/`serve`/`acp`.
+//!
+//! Configuration via env (never flags, never logged):
 //!   PRIMECORTEX_BASE_URL (default https://openrouter.ai/api/v1)
 //!   PRIMECORTEX_API_KEY  (required for live mode)
 //!   PRIMECORTEX_MODEL    (default meta/muse-ember-1.1)
 //!   PRIMECORTEX_PROVIDER (default openrouter; use lutzrouter with your router URL)
 //!   PRIMECORTEX_REASONING (default max)
-//! Without an API key the binary runs the deterministic fake provider so
-//! `primecortex eval` and smoke tests work offline.
+//!   PRIMECORTEX_DATA_DIR (session/memory/skills/schedule storage root)
+//!
+//! Without an API key the binary uses the deterministic fake provider
+//! so every command works offline in tests.
 
-use primecortex_core::{Agent, AgentConfig};
+use primecortex_cli::{
+    MEMORY_DB_NAME, SCHEDULE_FILE_NAME, SESSION_DB_NAME, approve_all_approver, data_dir_from_env,
+    deny_all_approver, ensure_dir, grep_sessions, open_job_registry, open_memory_store,
+    open_session_store, parse_approval_answer, render_jsonl, render_markdown,
+    render_transcript_json, resolve_data_dir, skills_dir, stdin_is_terminal, terminal_approver,
+};
+use primecortex_core::{Agent, AgentConfig, SessionSink, SessionStore, StoreSink};
 use primecortex_eval::{Scenario, run_scenarios};
+use primecortex_orchestrate::JobRegistry;
 use primecortex_provider::Provider;
 use primecortex_provider::fake::FakeProvider;
 use primecortex_provider::openai_compatible::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
 use primecortex_provider::retry::RetryConfig;
+use primecortex_skills::{SkillRegistry, render_skill_md};
 use primecortex_tools::{ToolContext, ToolRegistry, builtin_registry};
-use primecortex_types::Message;
+use primecortex_types::{
+    MemoryEntry, MemoryKind, Message, PrimeCortexError, Session, SessionId, SkillStatus,
+};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+// ---------------------------------------------------------------------------
+// Config / provider resolution
+// ---------------------------------------------------------------------------
+
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// Live provider config from env (+ optional `--model` override).
+struct LiveConfig {
+    base_url: String,
+    api_key: String,
+    model: String,
+    slug: String,
+}
+
+fn live_config(model_override: Option<&str>) -> Option<LiveConfig> {
+    let key = env_nonempty("PRIMECORTEX_API_KEY")?;
+    Some(LiveConfig {
+        base_url: env_nonempty("PRIMECORTEX_BASE_URL")
+            .unwrap_or_else(|| "https://openrouter.ai/api/v1".to_owned()),
+        api_key: key,
+        model: model_override
+            .map(str::to_owned)
+            .or_else(|| env_nonempty("PRIMECORTEX_MODEL"))
+            .unwrap_or_else(|| "meta/muse-ember-1.1".to_owned()),
+        slug: env_nonempty("PRIMECORTEX_PROVIDER").unwrap_or_else(|| "openrouter".to_owned()),
+    })
+}
+
+fn live_provider(cfg: &LiveConfig) -> Arc<dyn Provider> {
+    Arc::new(OpenAiCompatibleProvider::new(OpenAiCompatibleConfig {
+        base_url: cfg.base_url.clone(),
+        api_key: cfg.api_key.clone(),
+        model: cfg.model.clone(),
+        slug: cfg.slug.clone(),
+        retry: RetryConfig::default(),
+    }))
+}
+
+/// Provider for agent commands: live when a key exists, fake otherwise.
+/// `--fake` forces the fake (tests must never call a live model).
+fn pick_provider(model_override: Option<&str>, force_fake: bool) -> Arc<dyn Provider> {
+    if !force_fake {
+        if let Some(cfg) = live_config(model_override) {
+            return live_provider(&cfg);
+        }
+    }
+    Arc::new(FakeProvider::text_only("ready"))
+}
 
 fn registry() -> Arc<ToolRegistry> {
     Arc::new(builtin_registry())
 }
 
-fn live_provider() -> Option<Arc<dyn Provider>> {
-    let key = std::env::var("PRIMECORTEX_API_KEY")
-        .ok()
-        .filter(|k| !k.is_empty())?;
-    let base = std::env::var("PRIMECORTEX_BASE_URL")
-        .unwrap_or_else(|_| "https://openrouter.ai/api/v1".to_owned());
-    let model =
-        std::env::var("PRIMECORTEX_MODEL").unwrap_or_else(|_| "meta/muse-ember-1.1".to_owned());
-    let slug = std::env::var("PRIMECORTEX_PROVIDER").unwrap_or_else(|_| "openrouter".to_owned());
-    Some(Arc::new(OpenAiCompatibleProvider::new(
-        OpenAiCompatibleConfig {
-            base_url: base,
-            api_key: key,
-            model,
-            slug,
-            retry: RetryConfig::default(),
-        },
-    )))
-}
-
-fn fake_provider() -> Arc<dyn Provider> {
-    Arc::new(FakeProvider::text_only("ready"))
-}
-
-fn agent_config() -> AgentConfig {
-    let reasoning = std::env::var("PRIMECORTEX_REASONING").unwrap_or_else(|_| "max".to_owned());
+fn agent_config(reasoning_override: Option<&str>) -> AgentConfig {
+    let reasoning = reasoning_override
+        .map(str::to_owned)
+        .or_else(|| env_nonempty("PRIMECORTEX_REASONING"))
+        .unwrap_or_else(|| "max".to_owned());
     AgentConfig {
         reasoning_effort: reasoning,
         ..AgentConfig::default()
     }
 }
 
+/// Approval policy for one invocation: `--approve-all` allows gated
+/// tools, `--deny-gated` denies, otherwise interactive terminal prompt
+/// when stdin is a TTY and silent deny elsewhere (headless-safe).
+fn approver_for(approve_all: bool, deny_gated: bool) -> primecortex_core::agent::Approver {
+    if approve_all {
+        approve_all_approver()
+    } else if deny_gated || !stdin_is_terminal() {
+        deny_all_approver()
+    } else {
+        terminal_approver()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tiny flag parsing (no clap: prompt text must allow arbitrary words)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Flags {
+    positional: Vec<String>,
+    cwd: Option<String>,
+    model: Option<String>,
+    reasoning: Option<String>,
+    data_dir: Option<PathBuf>,
+    approve_all: bool,
+    deny_gated: bool,
+    fake: bool,
+    online: bool,
+    format: Option<String>,
+    at: Option<usize>,
+    limit: Option<usize>,
+    provider: Option<String>,
+    kind: Option<String>,
+    score: Option<f32>,
+    save: bool,
+}
+
+fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
+    let mut flags = Flags::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let mut take_value = |name: &str, flags: &mut Flags| -> anyhow::Result<String> {
+            let _ = name;
+            let _ = flags;
+            anyhow::bail!("flag {arg} requires a value")
+        };
+        match arg.as_str() {
+            "--cwd" => {
+                i += 1;
+                flags.cwd = Some(args.get(i).cloned().unwrap_or_default());
+                let _ = &mut take_value;
+            }
+            "--model" => {
+                i += 1;
+                flags.model = args.get(i).cloned();
+            }
+            "--reasoning" => {
+                i += 1;
+                flags.reasoning = args.get(i).cloned();
+            }
+            "--data-dir" => {
+                i += 1;
+                flags.data_dir = args.get(i).map(PathBuf::from);
+            }
+            "--format" => {
+                i += 1;
+                flags.format = args.get(i).cloned();
+            }
+            "--at" => {
+                i += 1;
+                flags.at = args.get(i).and_then(|v| v.parse().ok());
+            }
+            "--limit" => {
+                i += 1;
+                flags.limit = args.get(i).and_then(|v| v.parse().ok());
+            }
+            "--provider" => {
+                i += 1;
+                flags.provider = args.get(i).cloned();
+            }
+            "--kind" => {
+                i += 1;
+                flags.kind = args.get(i).cloned();
+            }
+            "--score" | "--eval-score" => {
+                i += 1;
+                flags.score = args.get(i).and_then(|v| v.parse().ok());
+            }
+            "--approve-all" => flags.approve_all = true,
+            "--deny-gated" => flags.deny_gated = true,
+            "--fake" => flags.fake = true,
+            "--online" => flags.online = true,
+            "--save" => flags.save = true,
+            other => {
+                if let Some(v) = other.strip_prefix("--cwd=") {
+                    flags.cwd = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--model=") {
+                    flags.model = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--reasoning=") {
+                    flags.reasoning = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--data-dir=") {
+                    flags.data_dir = Some(PathBuf::from(v));
+                } else if let Some(v) = other.strip_prefix("--format=") {
+                    flags.format = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--at=") {
+                    flags.at = v.parse().ok();
+                } else if let Some(v) = other.strip_prefix("--limit=") {
+                    flags.limit = v.parse().ok();
+                } else if let Some(v) = other.strip_prefix("--provider=") {
+                    flags.provider = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--kind=") {
+                    flags.kind = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--score=") {
+                    flags.score = v.parse().ok();
+                } else if let Some(v) = other.strip_prefix("--eval-score=") {
+                    flags.score = v.parse().ok();
+                } else if other == "--" {
+                    // everything after is positional
+                    flags.positional.extend_from_slice(&args[i + 1..]);
+                    break;
+                } else if other.starts_with("--") {
+                    anyhow::bail!("unknown flag: {other}");
+                } else {
+                    flags.positional.push(other.to_owned());
+                }
+            }
+        }
+        i += 1;
+    }
+    if flags.approve_all && flags.deny_gated {
+        anyhow::bail!("--approve-all and --deny-gated are mutually exclusive");
+    }
+    Ok(flags)
+}
+
+fn data_dir(flags: &Flags) -> PathBuf {
+    resolve_data_dir(flags.data_dir.as_deref(), data_dir_from_env().as_deref())
+}
+
+fn cwd(flags: &Flags) -> String {
+    flags.cwd.clone().unwrap_or_else(|| {
+        std::env::current_dir()
+            .map_or_else(|_| ".".to_owned(), |p| p.to_string_lossy().into_owned())
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Session agent construction (persistence via with_sink)
+// ---------------------------------------------------------------------------
+
+/// Session identity used by the sink: title derives from the first user
+/// message once known; until then `None`.
+fn new_session(provider: &Arc<dyn Provider>, cwd: &str) -> Session {
+    Session::new_draft(provider.slug(), provider.default_model(), cwd)
+}
+
+struct PersistingSink {
+    store: Arc<SessionStore>,
+    session: Session,
+}
+
+impl SessionSink for PersistingSink {
+    fn on_turn(
+        &self,
+        _session_id: primecortex_types::SessionId,
+        history: &[Message],
+        _steps: usize,
+    ) -> primecortex_types::Result<()> {
+        let mut s = self.session.clone();
+        if s.title.is_none() {
+            if let Some(first) = history
+                .iter()
+                .find(|m| m.role == primecortex_types::Role::User)
+            {
+                let text = first.plain_text();
+                let title: String = text.chars().take(80).collect();
+                if !title.is_empty() {
+                    s.title = Some(title);
+                }
+            }
+        }
+        s.updated_at = chrono::Utc::now().timestamp();
+        s.state = primecortex_types::SessionState::Idle;
+        self.store.save(&s, history)
+    }
+}
+
+fn build_agent(
+    provider: Arc<dyn Provider>,
+    flags: &Flags,
+    store: &Arc<SessionStore>,
+    session: &Session,
+) -> Agent {
+    let sink: Arc<dyn SessionSink> = Arc::new(PersistingSink {
+        store: Arc::clone(store),
+        session: session.clone(),
+    });
+    Agent::new(
+        provider,
+        registry(),
+        agent_config(flags.reasoning.as_deref()),
+    )
+    .with_sink(sink)
+    .with_approver(approver_for(flags.approve_all, flags.deny_gated))
+}
+
+fn print_turn(out: &primecortex_core::TurnOutcome) {
+    if !out.text.is_empty() {
+        println!("{}", out.text);
+    }
+    if !out.tools_run.is_empty() {
+        println!("[tools: {}]", out.tools_run.join(", "));
+    }
+    println!(
+        "[usage: prompt={} completion={} total={} steps={}]",
+        out.usage.prompt_tokens,
+        out.usage.completion_tokens,
+        out.usage.total(),
+        out.steps
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
+    let flags = parse_flags(args)?;
+    if flags.positional.is_empty() {
+        eprintln!(
+            "usage: primecortex run [--cwd DIR] [--model M] [--reasoning E] [--approve-all|--deny-gated] [--data-dir DIR] \"<prompt>\""
+        );
+        std::process::exit(2);
+    }
+    let prompt = flags.positional.join(" ");
+    let dir = data_dir(&flags);
+    let store = open_session_store(&dir)?;
+    let provider = pick_provider(flags.model.as_deref(), flags.fake);
+    let cwd = cwd(&flags);
+    let session = new_session(&provider, &cwd);
+    let agent = build_agent(provider, &flags, &store, &session);
+    let ctx = ToolContext {
+        cwd: cwd.clone(),
+        session_id: session.id.to_string(),
+    };
+    let mut history: Vec<Message> = Vec::new();
+    match agent.run_turn(&mut history, prompt, &ctx).await {
+        Ok(out) => {
+            print_turn(&out);
+            println!("session: {}", session.id);
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+async fn cmd_repl(args: &[String]) -> anyhow::Result<()> {
+    let flags = parse_flags(args)?;
+    let dir = data_dir(&flags);
+    let store = open_session_store(&dir)?;
+    let provider = pick_provider(flags.model.as_deref(), flags.fake);
+    let cwd = cwd(&flags);
+
+    // Optional resume target: first positional may be a session id.
+    let mut session = new_session(&provider, &cwd);
+    let mut history: Vec<Message> = Vec::new();
+    if let Some(id_text) = flags.positional.first() {
+        if let Ok(id) = id_text.parse::<SessionId>() {
+            match store.resume(id) {
+                Ok((loaded, restored)) => {
+                    session = loaded;
+                    history = restored;
+                    println!(
+                        "resumed session {} ({} messages)",
+                        session.id,
+                        history.len()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("error: could not resume {id_text}: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+
+    println!(
+        "PrimeCortex {} — provider={} model={} reasoning={} session={} data={}",
+        env!("CARGO_PKG_VERSION"),
+        provider.slug(),
+        provider.default_model(),
+        agent_config(flags.reasoning.as_deref()).reasoning_effort,
+        session.id,
+        dir.display()
+    );
+    println!("Type a prompt and press Enter. Empty line or Ctrl-C exits.");
+
+    let agent = build_agent(provider, &flags, &store, &session);
+    let ctx = ToolContext {
+        cwd,
+        session_id: session.id.to_string(),
+    };
+    let mut line = String::new();
+    loop {
+        line.clear();
+        print!("> ");
+        use std::io::Write;
+        std::io::stdout().flush().ok();
+        if std::io::stdin().read_line(&mut line)? == 0 {
+            break;
+        }
+        let text = line.trim();
+        if text.is_empty() {
+            break;
+        }
+        match agent.run_turn(&mut history, text.to_owned(), &ctx).await {
+            Ok(out) => print_turn(&out),
+            Err(e) => eprintln!("error: {e}"),
+        }
+    }
+    Ok(())
+}
+
+fn parse_session_id(text: &str) -> anyhow::Result<SessionId> {
+    text.parse::<SessionId>()
+        .map_err(|_| anyhow::anyhow!("invalid session id: {text}"))
+}
+
+fn fmt_ts(ts: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0).map_or_else(
+        || ts.to_string(),
+        |d| d.format("%Y-%m-%d %H:%M:%S").to_string(),
+    )
+}
+
+fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
+    let flags = parse_flags(rest)?;
+    let dir = data_dir(&flags);
+    let store = open_session_store(&dir)?;
+
+    match sub {
+        "list" => {
+            let sessions = store.list().map_err(|e| anyhow::anyhow!("{e}"))?;
+            if sessions.is_empty() {
+                println!("no sessions yet (data: {})", dir.display());
+                return Ok(());
+            }
+            for s in &sessions {
+                println!(
+                    "{}  {}  {}  {}  {}",
+                    s.id,
+                    fmt_ts(s.updated_at),
+                    s.provider,
+                    s.model,
+                    s.title.as_deref().unwrap_or("(untitled)")
+                );
+            }
+            Ok(())
+        }
+        "show" => {
+            let id_text = flags
+                .positional
+                .first()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("usage: sessions show <id>"))?;
+            let id = parse_session_id(&id_text)?;
+            let (session, messages) = store.load(id).map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("id:       {}", session.id);
+            println!(
+                "title:    {}",
+                session.title.as_deref().unwrap_or("(untitled)")
+            );
+            println!("state:    {}", session.state.label());
+            println!("provider: {}", session.provider);
+            println!("model:    {}", session.model);
+            println!("cwd:      {}", session.cwd);
+            println!("created:  {}", fmt_ts(session.created_at));
+            println!("updated:  {}", fmt_ts(session.updated_at));
+            println!("messages: {}", messages.len());
+            for (i, m) in messages.iter().enumerate() {
+                println!(
+                    "[{i}] {}: {}",
+                    primecortex_cli::role_label(m.role),
+                    m.plain_text().replace('\n', " ")
+                );
+            }
+            Ok(())
+        }
+        "delete" => {
+            let id_text = flags
+                .positional
+                .first()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("usage: sessions delete <id>"))?;
+            let id = parse_session_id(&id_text)?;
+            store.delete(id).map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("deleted {id}");
+            Ok(())
+        }
+        "fork" => {
+            let id_text = flags
+                .positional
+                .first()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("usage: sessions fork <id> [--at N]"))?;
+            let id = parse_session_id(&id_text)?;
+            let (child, copied) = store
+                .fork(id, flags.at)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("forked {id} -> {} ({} messages)", child.id, copied.len());
+            Ok(())
+        }
+        "export" => {
+            let id_text = flags.positional.first().cloned().ok_or_else(|| {
+                anyhow::anyhow!("usage: sessions export <id> [--format md|jsonl|transcript-json]")
+            })?;
+            let id = parse_session_id(&id_text)?;
+            let fmt = flags.format.as_deref().unwrap_or("md");
+            let (session, messages) = store.load(id).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let text = match fmt {
+                "md" | "markdown" => render_markdown(&session, &messages),
+                "jsonl" => render_jsonl(&session, &messages),
+                "transcript-json" | "json" => render_transcript_json(&session, &messages),
+                other => {
+                    eprintln!("unknown export format: {other} (expected md|jsonl|transcript-json)");
+                    std::process::exit(2);
+                }
+            };
+            print!("{text}");
+            if !text.ends_with('\n') {
+                println!();
+            }
+            Ok(())
+        }
+        "grep" => {
+            let query = flags.positional.join(" ");
+            if query.trim().is_empty() {
+                eprintln!("usage: sessions grep \"<query>\"");
+                std::process::exit(2);
+            }
+            let hits = grep_sessions(&store, &query)?;
+            if hits.is_empty() {
+                println!("no matches for {query:?}");
+                return Ok(());
+            }
+            for hit in &hits {
+                println!(
+                    "{} [{}] {}: {}",
+                    hit.session_id, hit.index, hit.role, hit.snippet
+                );
+            }
+            Ok(())
+        }
+        "resume" => {
+            // Handled by the async repl path in main dispatch; kept here
+            // for a clear message when invoked through this fn.
+            eprintln!("usage: primecortex sessions resume <id>  (starts the repl on that session)");
+            std::process::exit(2);
+        }
+        other => {
+            eprintln!(
+                "unknown sessions subcommand: {other}\nusage: primecortex sessions list|show <id>|resume <id>|fork <id> [--at N]|delete <id>|export <id> [--format md|jsonl|transcript-json]|grep \"<query>\""
+            );
+            std::process::exit(2);
+        }
+    }
+}
+
+async fn cmd_models(args: &[String]) -> anyhow::Result<()> {
+    let flags = parse_flags(args)?;
+    if flags.fake {
+        println!("fake provider: model listing unsupported (deterministic fake has no catalogue)");
+        println!("default model: fake-model");
+        return Ok(());
+    }
+    let Some(cfg) = live_config(flags.model.as_deref()) else {
+        println!("no API key configured (PRIMECORTEX_API_KEY is unset)");
+        println!(
+            "set PRIMECORTEX_API_KEY (and PRIMECORTEX_BASE_URL if needed), or pass --fake to see the offline fake."
+        );
+        println!(
+            "default model would be: {}",
+            env_nonempty("PRIMECORTEX_MODEL").unwrap_or_else(|| "meta/muse-ember-1.1".to_owned())
+        );
+        return Ok(());
+    };
+    // --provider only influences the displayed slug when it matches the
+    // configured provider; there is one configured endpoint per process.
+    let provider = live_provider(&cfg);
+    match provider.list_models().await {
+        Ok(models) => {
+            println!(
+                "provider={} ({} models)",
+                if flags.provider.is_some() {
+                    cfg.slug.as_str()
+                } else {
+                    provider.slug()
+                },
+                models.len()
+            );
+            for m in &models {
+                match &m.owned_by {
+                    Some(owner) => println!("{}  ({owner})", m.id),
+                    None => println!("{}", m.id),
+                }
+            }
+            Ok(())
+        }
+        Err(PrimeCortexError::Unsupported(msg)) => {
+            println!("model listing unsupported: {msg}");
+            println!("default model: {}", provider.default_model());
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("error listing models: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn cmd_doctor(args: &[String], online: bool) -> anyhow::Result<()> {
+    let flags = parse_flags(args)?;
+    let dir = data_dir(&flags);
+    let base = env_nonempty("PRIMECORTEX_BASE_URL")
+        .unwrap_or_else(|| "https://openrouter.ai/api/v1".to_owned());
+    let model = flags
+        .model
+        .clone()
+        .or_else(|| env_nonempty("PRIMECORTEX_MODEL"))
+        .unwrap_or_else(|| "meta/muse-ember-1.1".to_owned());
+    let slug = env_nonempty("PRIMECORTEX_PROVIDER").unwrap_or_else(|| "openrouter".to_owned());
+    let reasoning = flags
+        .reasoning
+        .clone()
+        .or_else(|| env_nonempty("PRIMECORTEX_REASONING"))
+        .unwrap_or_else(|| "max".to_owned());
+    let key_set = env_nonempty("PRIMECORTEX_API_KEY").is_some();
+
+    println!("primecortex doctor (offline config check — no model calls)");
+    println!("  base_url:  {base}");
+    println!("  provider:  {slug}");
+    println!("  model:     {model}");
+    println!("  reasoning: {reasoning}");
+    println!("  data_dir:  {}", dir.display());
+    println!(
+        "  api_key:   {}",
+        if key_set {
+            "set (hidden)"
+        } else {
+            "NOT SET — live modes fall back to the fake provider"
+        }
+    );
+
+    // Local store writability probe (creates the data dir when missing).
+    match ensure_dir(&dir) {
+        Ok(()) => println!("  data_dir:  writable/creatable: yes"),
+        Err(e) => println!("  data_dir:  problem: {e}"),
+    }
+    let session_db = dir.join(SESSION_DB_NAME);
+    println!(
+        "  session_db: {}",
+        if session_db.exists() {
+            "present"
+        } else {
+            "absent (created on first run)"
+        }
+    );
+    let memory_db = dir.join(MEMORY_DB_NAME);
+    println!(
+        "  memory_db:  {}",
+        if memory_db.exists() {
+            "present"
+        } else {
+            "absent (created on first memory use)"
+        }
+    );
+    let schedule = dir.join(SCHEDULE_FILE_NAME);
+    println!(
+        "  schedule:   {}",
+        if schedule.exists() {
+            "present"
+        } else {
+            "absent (no jobs persisted yet)"
+        }
+    );
+
+    if key_set && online {
+        println!(
+            "  online:    requested — pass --online explicitly with a key; performing NO model call here (use `primecortex models` to probe the endpoint)"
+        );
+        println!("  verdict:   config looks complete; endpoint not probed by doctor");
+    } else if key_set {
+        println!("  online:    skipped (pass --online to allow an endpoint probe via `models`)");
+        println!("  verdict:   config complete for live mode (offline check only)");
+    } else {
+        println!("  online:    skipped (no API key)");
+        println!("  verdict:   offline/fake mode ready; set PRIMECORTEX_API_KEY for live turns");
+    }
+    Ok(())
+}
+
+fn kind_label(kind: MemoryKind) -> &'static str {
+    match kind {
+        MemoryKind::Fact => "fact",
+        MemoryKind::Preference => "preference",
+        MemoryKind::Lesson => "lesson",
+        MemoryKind::Procedure => "procedure",
+    }
+}
+
+fn parse_kind(text: &str) -> anyhow::Result<MemoryKind> {
+    match text.to_lowercase().as_str() {
+        "fact" => Ok(MemoryKind::Fact),
+        "preference" => Ok(MemoryKind::Preference),
+        "lesson" => Ok(MemoryKind::Lesson),
+        "procedure" => Ok(MemoryKind::Procedure),
+        other => Err(anyhow::anyhow!(
+            "unknown memory kind {other:?} (expected fact|preference|lesson|procedure)"
+        )),
+    }
+}
+
+fn cmd_memory(args: &[String]) -> anyhow::Result<()> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
+    let flags = parse_flags(rest)?;
+    let dir = data_dir(&flags);
+    let store = open_memory_store(&dir)?;
+    let now = chrono::Utc::now().timestamp();
+
+    match sub {
+        "recall" => {
+            let query = flags.positional.join(" ");
+            let limit = flags.limit.unwrap_or(10);
+            let q = primecortex_memory::RecallQuery::at(query.clone(), now);
+            let scored = store
+                .recall_scored(&q, limit)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            if scored.is_empty() {
+                println!("no memories match {query:?}");
+                return Ok(());
+            }
+            for hit in &scored {
+                println!(
+                    "[{:.2}] {} {} (conf {:.2}): {}",
+                    hit.score.total,
+                    hit.entry.id,
+                    kind_label(hit.entry.kind),
+                    hit.entry.confidence,
+                    hit.entry.text
+                );
+            }
+            Ok(())
+        }
+        "add" => {
+            // Usage: memory add [--kind fact|preference|lesson|procedure] "<text>"
+            // (--kind may appear before or after the text; parse_flags
+            // already extracted it into flags.kind.)
+            let kind = match &flags.kind {
+                Some(k) => parse_kind(k)?,
+                None => MemoryKind::Fact,
+            };
+            let text = flags.positional.join(" ");
+            if text.trim().is_empty() {
+                eprintln!(
+                    "usage: primecortex memory add [--kind fact|preference|lesson|procedure] \"<text>\""
+                );
+                std::process::exit(2);
+            }
+            let entry = MemoryEntry::new(kind, text.trim().to_owned());
+            let id = store.upsert(&entry).map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("stored {id} ({})", kind_label(kind));
+            Ok(())
+        }
+        "lessons" => {
+            // All lesson-kind entries, newest first (empty query = recent).
+            let q = primecortex_memory::RecallQuery::at("", now);
+            let scored = store
+                .recall_scored(&q, flags.limit.unwrap_or(20).min(100))
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let lessons: Vec<_> = scored
+                .iter()
+                .filter(|h| h.entry.kind == MemoryKind::Lesson)
+                .collect();
+            if lessons.is_empty() {
+                println!("no lessons stored yet");
+                return Ok(());
+            }
+            for hit in lessons {
+                println!("{}: {}", hit.entry.id, hit.entry.text);
+            }
+            Ok(())
+        }
+        "list" => {
+            let q = primecortex_memory::RecallQuery::at("", now);
+            let scored = store
+                .recall_scored(&q, flags.limit.unwrap_or(20).min(100))
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            if scored.is_empty() {
+                println!("memory is empty");
+                return Ok(());
+            }
+            for hit in &scored {
+                println!(
+                    "{} {} (conf {:.2}): {}",
+                    hit.entry.id,
+                    kind_label(hit.entry.kind),
+                    hit.entry.confidence,
+                    hit.entry.text
+                );
+            }
+            Ok(())
+        }
+        other => {
+            eprintln!(
+                "unknown memory subcommand: {other}\nusage: primecortex memory recall \"<query>\" [--limit N]|add [--kind …] \"<text>\"|lessons|list"
+            );
+            std::process::exit(2);
+        }
+    }
+}
+
+fn load_skills(dir: &Path) -> anyhow::Result<SkillRegistry> {
+    let root = skills_dir(dir);
+    if !root.exists() {
+        return Ok(SkillRegistry::new());
+    }
+    SkillRegistry::load_dir(&root).map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
+    let flags = parse_flags(rest)?;
+    let dir = data_dir(&flags);
+
+    match sub {
+        "list" => {
+            let reg = load_skills(&dir)?;
+            if reg.is_empty() {
+                println!(
+                    "no skills installed ({} does not exist yet)",
+                    skills_dir(&dir).display()
+                );
+                return Ok(());
+            }
+            for name in reg.names() {
+                if let Some(doc) = reg.get(&name) {
+                    println!(
+                        "{} [{}] {}",
+                        doc.name,
+                        status_label(doc.status),
+                        doc.description
+                    );
+                }
+            }
+            Ok(())
+        }
+        "select" => {
+            let prompt = flags.positional.join(" ");
+            if prompt.trim().is_empty() {
+                eprintln!("usage: primecortex skills select \"<prompt>\"");
+                std::process::exit(2);
+            }
+            let reg = load_skills(&dir)?;
+            let picked = reg.select(&prompt);
+            if picked.is_empty() {
+                println!("no active skill matches {prompt:?}");
+                return Ok(());
+            }
+            for (name, score) in &picked {
+                println!("{name} (score {score:.2})");
+            }
+            Ok(())
+        }
+        "promote" => {
+            // Usage: skills promote <name> [--eval-score E|--score E]
+            // Promotes a candidate to active when the given score clears
+            // the strict lifecycle threshold (fail-closed, same rule as
+            // primecortex-skills::promote_if_better without an incumbent).
+            let name = flags
+                .positional
+                .first()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("usage: skills promote <name> [--score E]"))?;
+            let score = flags.score.or_else(|| scan_score(rest));
+            let Some(score) = score else {
+                eprintln!("pass --score <0..1> (eval score); promotion is refused without one");
+                std::process::exit(2);
+            };
+            let root = skills_dir(&dir);
+            ensure_dir(&root)?;
+            let mut reg = load_skills(&dir)?;
+            let Some(existing) = reg.get(&name).cloned() else {
+                eprintln!("skill {name:?} not found under {}", root.display());
+                std::process::exit(1);
+            };
+            let mut skill = existing.to_skill();
+            let incumbent = skill.clone();
+            let promoted =
+                primecortex_skills::promote_if_better(&mut skill, Some(&incumbent), score);
+            if !promoted {
+                println!(
+                    "not promoted: score {score:.2} does not clear threshold {:.2} (or does not beat the incumbent)",
+                    primecortex_skills::PROMOTION_THRESHOLD
+                );
+                return Ok(());
+            }
+            let mut doc = existing.clone();
+            doc.status = SkillStatus::Active;
+            doc.eval_score = Some(score);
+            reg.save(&root, &doc).map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("promoted {name} to active (score {score:.2})");
+            Ok(())
+        }
+        "show" => {
+            let name = flags
+                .positional
+                .first()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("usage: skills show <name>"))?;
+            let reg = load_skills(&dir)?;
+            let Some(doc) = reg.get(&name) else {
+                eprintln!("skill {name:?} not found");
+                std::process::exit(1);
+            };
+            print!("{}", render_skill_md(doc));
+            Ok(())
+        }
+        other => {
+            eprintln!(
+                "unknown skills subcommand: {other}\nusage: primecortex skills list|select \"<prompt>\"|promote <name> --score E|show <name>"
+            );
+            std::process::exit(2);
+        }
+    }
+}
+
+fn status_label(status: SkillStatus) -> &'static str {
+    match status {
+        SkillStatus::Active => "active",
+        SkillStatus::Candidate => "candidate",
+        SkillStatus::Archived => "archived",
+    }
+}
+
+fn scan_score(args: &[String]) -> Option<f32> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if (a == "--score" || a == "--eval-score") && i + 1 < args.len() {
+            return args[i + 1].parse().ok();
+        }
+        if let Some(v) = a
+            .strip_prefix("--score=")
+            .or_else(|| a.strip_prefix("--eval-score="))
+        {
+            return v.parse().ok();
+        }
+        i += 1;
+    }
+    None
+}
+
+async fn cmd_schedule(args: &[String]) -> anyhow::Result<()> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
+    let flags = parse_flags(rest)?;
+    let dir = data_dir(&flags);
+    let registry: JobRegistry = open_job_registry(&dir)?;
+    let now = chrono::Utc::now();
+
+    match sub {
+        "list" => {
+            let jobs = registry.list().await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            if jobs.is_empty() {
+                println!(
+                    "no scheduled jobs (persisted in {} — none yet)",
+                    dir.join(SCHEDULE_FILE_NAME).display()
+                );
+                return Ok(());
+            }
+            for job in &jobs {
+                let next = match job.next_run_after(now) {
+                    Ok(dt) => dt.to_rfc3339(),
+                    Err(_) => "paused-or-never".to_owned(),
+                };
+                println!(
+                    "{}  [{}]  {} ({})  next: {}",
+                    job.id,
+                    if job.is_paused() { "paused" } else { "active" },
+                    job.expression,
+                    job.zone,
+                    next
+                );
+            }
+            Ok(())
+        }
+        "next" => {
+            let jobs = registry.list().await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut best: Option<(String, String)> = None;
+            for job in &jobs {
+                if let Ok(dt) = job.next_run_after(now) {
+                    let when = dt.to_rfc3339();
+                    let replace = match &best {
+                        None => true,
+                        Some((_, best_when)) => when < *best_when,
+                    };
+                    if replace {
+                        best = Some((job.id.clone(), when));
+                    }
+                }
+            }
+            match best {
+                Some((id, when)) => println!("next run: {id} at {when}"),
+                None => println!("no upcoming runs (no active jobs)"),
+            }
+            Ok(())
+        }
+        "add" => {
+            // Usage: schedule add "<label>" "<cron>" "<zone>" "<prompt>"
+            let p = &flags.positional;
+            if p.len() < 4 {
+                eprintln!(
+                    "usage: primecortex schedule add \"<label>\" \"<cron>\" \"<zone>\" \"<prompt>\""
+                );
+                std::process::exit(2);
+            }
+            let job = registry
+                .create(primecortex_orchestrate::NewJob::new(
+                    p[0].clone(),
+                    p[1].clone(),
+                    p[2].clone(),
+                    p[3..].join(" "),
+                ))
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("created {} ({})", job.id, job.expression);
+            Ok(())
+        }
+        other => {
+            eprintln!(
+                "unknown schedule subcommand: {other}\nusage: primecortex schedule list|next|add \"<label>\" \"<cron>\" \"<zone>\" \"<prompt>\" (persisted in schedule.json; jobs do not auto-fire from the CLI — no ticker in this build)"
+            );
+            std::process::exit(2);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+
+const USAGE: &str = "usage: primecortex <command> [options]\n\
+  run \"<prompt>\" [--cwd DIR] [--model M] [--reasoning E] [--approve-all|--deny-gated] [--data-dir DIR]\n\
+  repl|chat [<session-id>] [--cwd DIR] [--model M] [--data-dir DIR]   (alias: sessions resume <id>)\n\
+  sessions list|show <id>|resume <id>|fork <id> [--at N]|delete <id>|export <id> [--format md|jsonl|transcript-json]|grep \"<query>\"\n\
+  models [--provider …] [--model M]\n\
+  doctor [--online] [--data-dir DIR]\n\
+  memory recall \"<query>\" [--limit N]|add [--kind fact|preference|lesson|procedure] \"<text>\"|lessons|list\n\
+  skills list|select \"<prompt>\"|promote <name> --score E|show <name>\n\
+  schedule list|next|add \"<label>\" \"<cron>\" \"<zone>\" \"<prompt>\"\n\
+  eval|bench|serve|acp\n\
+Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_PROVIDER, PRIMECORTEX_REASONING, PRIMECORTEX_DATA_DIR";
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter("primecortex=info")
         .init();
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let cwd = std::env::current_dir()?.to_string_lossy().into_owned();
-    let provider: Arc<dyn Provider> = live_provider().map_or_else(fake_provider, |p| p);
-    let tools = registry();
-    let cfg = agent_config();
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let command = argv.first().map(String::as_str).unwrap_or("repl");
+    let args: &[String] = if argv.is_empty() { &[] } else { &argv[1..] };
 
-    match args.first().map(String::as_str) {
-        Some("eval") | Some("bench") => {
+    match command {
+        "run" => cmd_run(args).await?,
+        "repl" | "chat" => cmd_repl(args).await?,
+        "eval" | "bench" => {
+            let flags = parse_flags(args)?;
+            let provider = pick_provider(flags.model.as_deref(), flags.fake);
+            let cfg = agent_config(flags.reasoning.as_deref());
+            let cwd = cwd(&flags);
             let scenarios = Scenario::builtin();
-            let report = run_scenarios(Arc::clone(&provider), tools, cfg, cwd, &scenarios).await;
+            let report = run_scenarios(provider, registry(), cfg, cwd, &scenarios).await;
             for s in &report.scores {
                 println!("{}: score={:.3} ({} ms)", s.name, s.score, s.millis);
             }
@@ -79,58 +1100,39 @@ async fn main() -> anyhow::Result<()> {
                 std::process::exit(1);
             }
         }
-        Some("serve") | Some("acp") => {
+        "serve" | "acp" => {
+            let flags = parse_flags(args)?;
+            let provider = pick_provider(flags.model.as_deref(), flags.fake);
             println!(
                 "PrimeCortex ACP facade ready (provider={}, model={}). stdin/stdout transport lands with the Dirigent driver wave; use `primecortex repl` meanwhile.",
                 provider.slug(),
                 provider.default_model()
             );
         }
-        Some("repl") | None => {
-            println!(
-                "PrimeCortex {} — provider={} model={} reasoning={}",
-                env!("CARGO_PKG_VERSION"),
-                provider.slug(),
-                provider.default_model(),
-                cfg.reasoning_effort
-            );
-            println!("Type a prompt and press Enter. Empty line or Ctrl-C exits.");
-            let agent = Agent::new(provider, tools, cfg);
-            let ctx = ToolContext {
-                cwd,
-                session_id: "cli-repl".to_owned(),
-            };
-            let mut history: Vec<Message> = Vec::new();
-            let mut line = String::new();
-            loop {
-                line.clear();
-                print!("> ");
-                use std::io::Write;
-                std::io::stdout().flush().ok();
-                if std::io::stdin().read_line(&mut line)? == 0 {
-                    break;
-                }
-                let text = line.trim();
-                if text.is_empty() {
-                    break;
-                }
-                match agent.run_turn(&mut history, text.to_owned(), &ctx).await {
-                    Ok(out) => {
-                        if !out.text.is_empty() {
-                            println!("{}", out.text);
-                        }
-                        if !out.tools_run.is_empty() {
-                            println!("[tools: {}]", out.tools_run.join(", "));
-                        }
-                    }
-                    Err(e) => eprintln!("error: {e}"),
-                }
+        "sessions" => {
+            if args.first().map(String::as_str) == Some("resume") {
+                // `sessions resume <id>` == `repl <id>`.
+                let rest: &[String] = &args[1..];
+                cmd_repl(rest).await?;
+            } else {
+                cmd_sessions(args)?;
             }
         }
-        Some(other) => {
-            eprintln!("unknown command: {other}\nusage: primecortex [repl|eval|bench|serve|acp]");
+        "models" => cmd_models(args).await?,
+        "doctor" => {
+            let online = args.iter().any(|a| a == "--online");
+            cmd_doctor(args, online)?;
+        }
+        "memory" => cmd_memory(args)?,
+        "skills" => cmd_skills(args)?,
+        "schedule" => cmd_schedule(args).await?,
+        "--help" | "-h" | "help" => println!("{USAGE}"),
+        other => {
+            eprintln!("unknown command: {other}\n{USAGE}");
             std::process::exit(2);
         }
     }
+    let _ = parse_approval_answer(None); // exercised by lib tests; keeps import honest
+    let _ = StoreSink::new; // re-exported sink type stays linked for docs
     Ok(())
 }
