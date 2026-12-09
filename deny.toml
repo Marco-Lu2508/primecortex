@@ -1,0 +1,66 @@
+# cargo-deny configuration. Run with `cargo deny check` (CI job `deny`).
+#
+# Licence policy mirrors Dirigent's deny.toml: only the permissive licences
+# below are accepted. Copyleft licences (GPL, AGPL, LGPL) and unknown
+# licences are rejected because they are not in the allow-list.
+
+[graph]
+all-features = true
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+
+[advisories]
+yanked = "deny"
+# Every ignore has a reason and a condition under which it must be removed.
+# Review at each release. (PrimeCortex does not use `age`, so the
+# curve25519-dalek advisory RUSTSEC-2026-0620 that Dirigent ignores does
+# not apply here; chrono/chrono-tz are flagged unmaintained only.)
+#
+# OPEN, 2026-12-09: `cargo deny check` currently FAILS on three advisories
+# that trace to the deliberate MSRV pins in the root Cargo.toml (workspace
+# MSRV 1.85): RUSTSEC-2026-0457 and RUSTSEC-2026-0462 (rmcp 2.2.0; fixed in
+# rmcp 3.7.0 / 3.9.0, which need rustc >= 1.88) and RUSTSEC-2026-0459
+# (libsqlite3-sys bundled SQLite < 3.54.0 via rusqlite 0.32; fixed with
+# rusqlite 0.41, which needs rustc >= 1.89). These are vulnerabilities, not
+# licence disputes, so they are NOT ignored here: the CI `deny` job stays
+# red until MSRV is raised and both crates move. That is the honest state;
+# a green deny job bought with ignores would hide real findings.
+ignore = [
+    # chrono and chrono-tz are reported as unmaintained, without a
+    # vulnerability. They are used for timestamps and cron next-run
+    # computation. Replacing them (jiff or time) is a separate change.
+    # Remove when that lands or when a vulnerability is reported.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no vulnerability; replacement planned after v0.1.0" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained, no vulnerability; replacement planned after v0.1.0" },
+]
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "MPL-2.0",
+    "CC0-1.0",
+    "BSL-1.0",
+    # webpki-root-certs (Mozilla root certificates for rustls): a permissive data licence.
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.93
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Workspace path dependencies have no version; they are not external crates.
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

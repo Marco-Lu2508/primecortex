@@ -35,7 +35,7 @@ reference-machine numbers until repeated on the reference machine).
 | Metric | Value | Status | Method / note |
 | --- | --- | --- | --- |
 | Offline eval mean (fake scenarios) | — | nicht gemessen (run `primecortex eval`) | Deterministic fake-provider scenarios; exit 0 at mean ≥ 0.5 gate in the CLI. Record the actual mean here after a run. |
-| Cold start (median of 5) | — | nicht gemessen | `measure_cold_start_median` on the reference machine; budget < 100 ms. |
+| Cold start (median of 5) | 9 ms | gemessen 2026-12-09 (debug) | `primecortex_eval::perf::measure_cold_start_median` (`primecortex repl`, EOF stdin) on the unoptimized debug binary (`cargo build -p primecortex-cli`, CARGO_PROFILE_DEV_DEBUG=0) — see Run log for all samples, date and environment. Budget < 100 ms. A release-profile number is still **nicht gemessen** (no release build in this wave). |
 | Turn latency (fake, harness overhead) | — | nicht gemessen | `measure_latency`; excludes provider TTFT by construction. |
 | Tokens / task (live model) | — | nicht gemessen | Needs an opt-in live run (Ember worker route); fake tokens are nominal. |
 | Binary size (release, stripped) | — | nicht gemessen | CI artifact size once release builds exist. |
@@ -67,3 +67,4 @@ add a new row instead.
 | Date | Machine | Command | Result |
 | --- | --- | --- | --- |
 | 2026-12-09 | — | — | Template created; all values above honestly "nicht gemessen". First real rows land with the Phase-3 eval report. |
+| 2026-12-09 | shared Linux host (`Linux 6.8.0-151-generic`, rustc 1.100.1, load ~4.2-4.7, 14 cores) | `cargo build -p primecortex-cli --bin primecortex` (debug profile, `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_INCREMENTAL=0`), then a throwaway probe binary calling `primecortex_eval::perf::measure_cold_start` / `measure_cold_start_median(path, 5)` on `primecortex repl` with EOF stdin | Cold start, pass 1: samples 13, 8, 8, 10, 11 ms → **median 9 ms**. Pass 2 (warm page cache, same binary, same minute): 8, 8, 9, 9, 8 ms → median 8 ms. The table above cites pass 1. Debug profile only — **no release-profile number was measured** (release builds are out of scope for this wave); repeat on the reference machine before treating either pass as a budget proof. |

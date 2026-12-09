@@ -1,0 +1,80 @@
+name: Release
+
+# Tag-triggered release: Linux binaries for x86_64 and aarch64, checksums
+# for every asset and a GitHub release. No container image job: the
+# primecortex binary is the product (Dirigent carries the image side).
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  binaries:
+    name: Binaries (${{ matrix.target }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build release binaries
+        run: >
+          cargo build --release --locked --target ${{ matrix.target }}
+          -p primecortex-cli --bin primecortex
+          -p primecortex-tools --bin primecortex-mcp-fake
+      - name: Package
+        run: |
+          set -euo pipefail
+          dir="primecortex-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir "$dir"
+          cp "target/${{ matrix.target }}/release/primecortex" "$dir/"
+          cp "target/${{ matrix.target }}/release/primecortex-mcp-fake" "$dir/"
+          cp LICENSE "$dir/"
+          tar -czf "$dir.tar.gz" "$dir"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: primecortex-${{ matrix.target }}
+          path: primecortex-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: GitHub release
+    needs: binaries
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: primecortex-*
+          merge-multiple: true
+          path: dist
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about
+      - name: Generate licence report
+        run: cargo about generate about.hbs > dist/THIRD_PARTY_LICENSES.html
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum -- *.tar.gz THIRD_PARTY_LICENSES.html > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/THIRD_PARTY_LICENSES.html
+            dist/SHA256SUMS.txt
