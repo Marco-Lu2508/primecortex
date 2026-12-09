@@ -54,6 +54,11 @@ uuid = { version = "1", features = ["v4", "serde"] }
 # HTTP / providers
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 bytes = "1"
+# Role-routing config format (provider crate; latest 1.2.3 checked 2026-12-09, MSRV 1.85 ok)
+toml = "1.2.3"
+# Official MCP Rust SDK, stdio client (crates.io latest 3.13.0 checked 2026-12-09 needs
+# rustc 1.88; 2.2.0 is the newest line compatible with workspace MSRV 1.85 — raise both together)
+rmcp = { version = "=2.2.0", default-features = false, features = ["client", "server", "transport-child-process", "transport-async-rw", "transport-io"] }
 # IANA timezones for cron next-run (orchestrate scheduling; pinned 2026-12-09)
 chrono-tz = "0.10.4"
 # CancellationToken for wave/ACP cancel propagation (orchestrate)

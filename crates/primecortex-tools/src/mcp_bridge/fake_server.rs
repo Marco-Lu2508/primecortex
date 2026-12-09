@@ -1,0 +1,120 @@
+//! Minimal in-process fake MCP server for tests: a real `rmcp` server
+//! handler speaking the real protocol over an in-memory duplex pipe.
+//! No subprocess, no network. Exposes two synthetic tools (`echo`,
+//! `fail`) so client tests can pin list/call/error mapping.
+
+use rmcp::ServerHandler;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResult, ContentBlock, ErrorCode, ListToolsResult,
+    PaginatedRequestParams, ServerCapabilities, Tool,
+};
+use rmcp::service::{RequestContext, RoleServer};
+use rmcp::transport::async_rw::AsyncRwTransport;
+use std::sync::Arc;
+
+/// The fake handler: deterministic, stateless, synthetic data only.
+#[derive(Debug, Clone, Default)]
+pub struct FakeMcpServer;
+
+impl FakeMcpServer {
+    /// The tool list this fake advertises.
+    #[must_use]
+    pub fn tool_defs() -> Vec<Tool> {
+        vec![
+            Tool::new(
+                "echo",
+                "Echo the `text` argument back",
+                Arc::new(
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {"text": {"type": "string"}},
+                        "required": ["text"],
+                    })
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+                ),
+            ),
+            Tool::new(
+                "fail",
+                "Always report a tool-level error",
+                Arc::new(
+                    serde_json::json!({"type": "object"})
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default(),
+                ),
+            ),
+        ]
+    }
+}
+
+impl ServerHandler for FakeMcpServer {
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, rmcp::model::ErrorData> {
+        Ok(ListToolsResult::with_all_items(Self::tool_defs()))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, rmcp::model::ErrorData> {
+        match request.name.as_ref() {
+            "echo" => {
+                let text = request
+                    .arguments
+                    .as_ref()
+                    .and_then(|a| a.get("text"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+            }
+            "fail" => Ok(CallToolResult::error(vec![ContentBlock::text(
+                "synthetic failure from fake server",
+            )])),
+            other => Err(rmcp::model::ErrorData::new(
+                ErrorCode::METHOD_NOT_FOUND,
+                format!("unknown tool: {other}"),
+                None,
+            )),
+        }
+    }
+
+    fn get_info(&self) -> rmcp::model::ServerInfo {
+        #[allow(clippy::field_reassign_with_default)]
+        {
+            let mut info =
+                rmcp::model::ServerInfo::new(ServerCapabilities::builder().enable_tools().build());
+            info.server_info = rmcp::model::Implementation::new("primecortex-fake-mcp", "0.1.0");
+            info
+        }
+    }
+}
+
+/// Spawn the fake server on one end of a duplex pipe; returns the client
+/// end as a plain `(read, write)` pair (the client transport adapter
+/// wraps it for `RoleClient`). The server task runs until the client end
+/// drops.
+#[must_use]
+pub fn fake_server_transport() -> (
+    tokio::io::ReadHalf<tokio::io::DuplexStream>,
+    tokio::io::WriteHalf<tokio::io::DuplexStream>,
+) {
+    let (client_io, server_io) = tokio::io::duplex(8192);
+    let (server_r, server_w) = tokio::io::split(server_io);
+    tokio::spawn(async move {
+        let transport = AsyncRwTransport::<RoleServer, _, _>::new(server_r, server_w);
+        // Keep the RunningService alive until the client end drops;
+        // dropping it immediately would cancel the connection (that is
+        // exactly what the stdio binary avoids by awaiting waiting()).
+        if let Ok(service) = rmcp::serve_server(FakeMcpServer, transport).await {
+            let _ = service.waiting().await;
+        }
+    });
+    tokio::io::split(client_io)
+}

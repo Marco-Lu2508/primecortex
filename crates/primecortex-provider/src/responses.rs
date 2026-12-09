@@ -1,0 +1,571 @@
+//! OpenAI Responses API transport (`POST /responses`, SSE streaming).
+//!
+//! Same [`Provider`] trait as the chat-completions transport, different
+//! wire: input items instead of messages, named stream events
+//! (`response.output_text.delta`, `response.reasoning_summary_text.delta`,
+//! `response.function_call_arguments.delta`, ...) instead of
+//! choice/delta chunks, and usage on `response.completed`.
+//!
+//! Hardening mirrors the chat transport: the initial request is retried
+//! with backoff for 429/5xx (never mid-stream), per-request timeouts apply,
+//! and non-2xx maps to `ProviderDetailed` with the status. Function calls
+//! are assembled per `output_index` from `response.output_item.added` +
+//! `...arguments.delta` and emitted once `response.output_item.done`
+//! arrives; text and reasoning deltas stream immediately.
+
+use super::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper, retry};
+use super::sse::{SseFrame, sse_frames};
+use super::{CompletionRequest, Provider, ProviderEvent, ToolCallRequest};
+use async_trait::async_trait;
+use futures::stream::{self, Stream, StreamExt};
+use primecortex_types::{ContentPart, Message, PrimeCortexError, Result, Role};
+use reqwest::{Client, StatusCode};
+use std::collections::HashMap;
+use std::pin::Pin;
+use std::sync::Arc;
+
+/// Config for a Responses-API endpoint.
+#[derive(Debug, Clone)]
+pub struct ResponsesConfig {
+    /// Base URL without trailing slash, e.g. `https://api.openai.com/v1`.
+    pub base_url: String,
+    /// API key (from env; never logged).
+    pub api_key: String,
+    /// Model id to call.
+    pub model: String,
+    /// Provider slug for telemetry.
+    pub slug: String,
+    /// Retry + timeout policy.
+    pub retry: RetryConfig,
+}
+
+impl Default for ResponsesConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "https://api.openai.com/v1".to_owned(),
+            api_key: String::new(),
+            model: "meta/muse-ember-1.1".to_owned(),
+            slug: "responses".to_owned(),
+            retry: RetryConfig::default(),
+        }
+    }
+}
+
+/// Streaming Responses-API provider.
+pub struct ResponsesProvider {
+    cfg: ResponsesConfig,
+    client: Client,
+    sleeper: Arc<dyn Sleeper>,
+    jitter: Arc<dyn JitterSource>,
+}
+
+impl ResponsesProvider {
+    /// Build a provider from config (tokio sleeper + clock jitter).
+    #[must_use]
+    pub fn new(cfg: ResponsesConfig) -> Self {
+        Self::with_seams(cfg, Arc::new(TokioSleeper), Arc::new(ClockJitter))
+    }
+
+    /// Build with injected sleeper/jitter seams (tests: no real sleeps).
+    #[must_use]
+    pub fn with_seams(
+        cfg: ResponsesConfig,
+        sleeper: Arc<dyn Sleeper>,
+        jitter: Arc<dyn JitterSource>,
+    ) -> Self {
+        let mut builder = Client::builder();
+        if let Some(timeout) = cfg.retry.request_timeout {
+            builder = builder.timeout(timeout);
+        }
+        let client = builder.build().unwrap_or_else(|_| Client::new());
+        Self {
+            cfg,
+            client,
+            sleeper,
+            jitter,
+        }
+    }
+
+    fn build_body(&self, req: &CompletionRequest) -> serde_json::Value {
+        let mut input: Vec<serde_json::Value> = Vec::new();
+        for m in &req.messages {
+            input.extend(message_to_input(m));
+        }
+        let tools: Vec<serde_json::Value> = req
+            .tools
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "type": "function",
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters,
+                })
+            })
+            .collect();
+        let mut body = serde_json::json!({
+            "model": self.cfg.model,
+            "input": input,
+            "stream": true,
+        });
+        if !req.system.is_empty() {
+            body["instructions"] = serde_json::json!(req.system);
+        }
+        if !tools.is_empty() {
+            body["tools"] = serde_json::json!(tools);
+        }
+        if !req.reasoning_effort.is_empty() && req.reasoning_effort != "none" {
+            body["reasoning"] = serde_json::json!({ "effort": req.reasoning_effort });
+        }
+        if let Some(max) = req.max_tokens {
+            body["max_output_tokens"] = serde_json::json!(max);
+        }
+        body
+    }
+
+    async fn post_once(&self, url: &str, body: &serde_json::Value) -> Result<reqwest::Response> {
+        let send = self
+            .client
+            .post(url)
+            .bearer_auth(&self.cfg.api_key)
+            .json(body)
+            .send();
+        let resp = match self.cfg.retry.request_timeout {
+            Some(timeout) => match tokio::time::timeout(timeout, send).await {
+                Ok(r) => r,
+                Err(_) => {
+                    return Err(PrimeCortexError::ProviderDetailed {
+                        status: None,
+                        message: format!("request timed out after {timeout:?}"),
+                    });
+                }
+            },
+            None => send.await,
+        }
+        .map_err(|e| PrimeCortexError::ProviderDetailed {
+            status: e.status().map(|s| s.as_u16()),
+            message: format!("request failed: {e}"),
+        })?;
+        if resp.status().is_success() {
+            Ok(resp)
+        } else {
+            Err(status_error(resp).await)
+        }
+    }
+}
+
+/// Map a non-2xx response to `ProviderDetailed` (status + body excerpt).
+async fn status_error(resp: reqwest::Response) -> PrimeCortexError {
+    let status: StatusCode = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    PrimeCortexError::ProviderDetailed {
+        status: Some(status.as_u16()),
+        message: format!(
+            "provider returned {status}: {}",
+            text.chars().take(300).collect::<String>()
+        ),
+    }
+}
+
+fn message_to_input(m: &Message) -> Vec<serde_json::Value> {
+    let role = match m.role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+    };
+    let mut items = Vec::new();
+    let mut text = String::new();
+    for part in &m.content {
+        match part {
+            ContentPart::Text { text: t } => text.push_str(t),
+            ContentPart::ToolCall {
+                id,
+                name,
+                arguments,
+            } => {
+                if !text.is_empty() {
+                    items.push(item_for(role, &text));
+                    text.clear();
+                }
+                items.push(serde_json::json!({
+                    "type": "function_call",
+                    "call_id": id,
+                    "name": name,
+                    "arguments": arguments.to_string(),
+                }));
+            }
+            ContentPart::ToolResult {
+                tool_call_id,
+                content,
+                ..
+            } => {
+                if !text.is_empty() {
+                    items.push(item_for(role, &text));
+                    text.clear();
+                }
+                items.push(serde_json::json!({
+                    "type": "function_call_output",
+                    "call_id": tool_call_id,
+                    "output": content.to_string(),
+                }));
+            }
+            ContentPart::Thinking { .. } => {}
+        }
+    }
+    if !text.is_empty() || items.is_empty() {
+        items.push(item_for(role, &text));
+    }
+    items
+}
+
+fn item_for(role: &str, text: &str) -> serde_json::Value {
+    serde_json::json!({
+        "role": role,
+        "content": [{ "type": "input_text", "text": text }],
+    })
+}
+
+/// Partial function-call assembly, keyed by streaming `output_index`.
+#[derive(Debug, Default)]
+struct PartialCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+type CallTable = HashMap<i64, PartialCall>;
+
+/// Map one decoded SSE payload (its `type` field drives dispatch) into
+/// provider events. Unknown event types are ignored, never fatal.
+fn parse_payload(payload: &serde_json::Value, calls: &mut CallTable) -> Vec<Result<ProviderEvent>> {
+    let ty = payload.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    match ty {
+        "response.output_text.delta" => str_delta(payload, "/delta"),
+        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+            str_delta(payload, "/delta")
+                .into_iter()
+                .map(|e| {
+                    e.map(|ev| match ev {
+                        ProviderEvent::TextDelta(t) => ProviderEvent::ThinkingDelta(t),
+                        other => other,
+                    })
+                })
+                .collect()
+        }
+        "response.output_item.added" => {
+            if payload.pointer("/item/type").and_then(|t| t.as_str()) == Some("function_call") {
+                let idx = payload
+                    .get("output_index")
+                    .and_then(|i| i.as_i64())
+                    .unwrap_or(0);
+                let entry = calls.entry(idx).or_default();
+                entry.id = payload
+                    .pointer("/item/call_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                entry.name = payload
+                    .pointer("/item/name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                entry.arguments = payload
+                    .pointer("/item/arguments")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+            }
+            Vec::new()
+        }
+        "response.function_call_arguments.delta" => {
+            let idx = payload
+                .get("output_index")
+                .and_then(|i| i.as_i64())
+                .unwrap_or(0);
+            if let Some(delta) = payload.get("delta").and_then(|d| d.as_str()) {
+                calls.entry(idx).or_default().arguments.push_str(delta);
+            }
+            Vec::new()
+        }
+        "response.output_item.done" => {
+            if payload.pointer("/item/type").and_then(|t| t.as_str()) == Some("function_call") {
+                let idx = payload
+                    .get("output_index")
+                    .and_then(|i| i.as_i64())
+                    .unwrap_or(0);
+                // Prefer the finished item's fields over the fragments.
+                let item = payload.get("item");
+                let mut partial = calls.remove(&idx).unwrap_or_default();
+                if let Some(id) = item.and_then(|i| i.get("call_id")).and_then(|v| v.as_str()) {
+                    partial.id = id.to_owned();
+                }
+                if let Some(name) = item.and_then(|i| i.get("name")).and_then(|v| v.as_str()) {
+                    partial.name = name.to_owned();
+                }
+                if let Some(args) = item
+                    .and_then(|i| i.get("arguments"))
+                    .and_then(|v| v.as_str())
+                {
+                    partial.arguments = args.to_owned();
+                }
+                if partial.id.is_empty() && partial.name.is_empty() {
+                    return Vec::new();
+                }
+                return vec![Ok(ProviderEvent::ToolCall(ToolCallRequest {
+                    id: partial.id,
+                    name: partial.name,
+                    arguments: serde_json::from_str(&partial.arguments)
+                        .unwrap_or(serde_json::Value::Null),
+                }))];
+            }
+            Vec::new()
+        }
+        "response.completed" => {
+            let response = payload.get("response");
+            let usage = response.and_then(|r| r.get("usage"));
+            let finish = response
+                .and_then(|r| r.get("status"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("stop")
+                .to_owned();
+            vec![Ok(ProviderEvent::Done {
+                finish_reason: finish,
+                prompt_tokens: usage_u32(usage, "input_tokens"),
+                completion_tokens: usage_u32(usage, "output_tokens"),
+            })]
+        }
+        "response.failed" | "error" => {
+            let message = payload
+                .pointer("/response/error/message")
+                .or_else(|| payload.get("message"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("response failed");
+            vec![Err(PrimeCortexError::ProviderDetailed {
+                status: None,
+                message: format!("responses stream error: {message}"),
+            })]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn usage_u32(usage: Option<&serde_json::Value>, key: &str) -> Option<u32> {
+    usage
+        .and_then(|u| u.get(key))
+        .and_then(|v| v.as_u64())
+        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+fn str_delta(payload: &serde_json::Value, pointer: &str) -> Vec<Result<ProviderEvent>> {
+    match payload.pointer(pointer).and_then(|v| v.as_str()) {
+        Some(text) if !text.is_empty() => vec![Ok(ProviderEvent::TextDelta(text.to_owned()))],
+        _ => Vec::new(),
+    }
+}
+
+fn events_stream(
+    frames: impl Stream<Item = std::result::Result<SseFrame, String>> + Send + 'static,
+) -> Pin<Box<dyn Stream<Item = Result<ProviderEvent>> + Send>> {
+    Box::pin(stream::unfold(
+        (
+            Box::pin(frames),
+            CallTable::new(),
+            Vec::<Result<ProviderEvent>>::new(),
+        ),
+        |(mut inner, mut calls, mut pending)| async move {
+            loop {
+                if !pending.is_empty() {
+                    let ev = pending.remove(0);
+                    return Some((ev, (inner, calls, pending)));
+                }
+                match inner.next().await {
+                    Some(Ok(frame)) => {
+                        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&frame.data) {
+                            pending.extend(parse_payload(&value, &mut calls));
+                        }
+                    }
+                    Some(Err(e)) => {
+                        return Some((
+                            Err(PrimeCortexError::ProviderDetailed {
+                                status: None,
+                                message: e,
+                            }),
+                            (inner, calls, pending),
+                        ));
+                    }
+                    None => {
+                        if pending.is_empty() {
+                            // Flush still-open calls so a stream that ended
+                            // without output_item.done does not lose them.
+                            for (_, partial) in calls.drain() {
+                                if !partial.id.is_empty() || !partial.name.is_empty() {
+                                    pending.push(Ok(ProviderEvent::ToolCall(ToolCallRequest {
+                                        id: partial.id,
+                                        name: partial.name,
+                                        arguments: serde_json::from_str(&partial.arguments)
+                                            .unwrap_or(serde_json::Value::Null),
+                                    })));
+                                }
+                            }
+                            if pending.is_empty() {
+                                return None;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+        },
+    ))
+}
+
+#[async_trait]
+impl Provider for ResponsesProvider {
+    fn slug(&self) -> &str {
+        &self.cfg.slug
+    }
+
+    fn default_model(&self) -> &str {
+        &self.cfg.model
+    }
+
+    async fn stream(
+        &self,
+        req: CompletionRequest,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<ProviderEvent>> + Send>>> {
+        let url = format!("{}/responses", self.cfg.base_url.trim_end_matches('/'));
+        let body = self.build_body(&req);
+        let resp = retry(&self.cfg.retry, &self.sleeper, &self.jitter, |_attempt| {
+            let body = body.clone();
+            let url = url.clone();
+            async move { self.post_once(&url, &body).await }
+        })
+        .await?;
+        Ok(events_stream(sse_frames(resp.bytes_stream())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn no_calls() -> CallTable {
+        HashMap::new()
+    }
+
+    #[test]
+    fn parses_text_and_reasoning_deltas() {
+        let mut calls = no_calls();
+        let v: serde_json::Value =
+            serde_json::from_str(r#"{"type":"response.output_text.delta","delta":"hel"}"#)
+                .expect("json");
+        let evts = parse_payload(&v, &mut calls);
+        assert_eq!(evts.len(), 1);
+        assert!(matches!(
+            &evts[0],
+            Ok(ProviderEvent::TextDelta(t)) if t == "hel"
+        ));
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"type":"response.reasoning_summary_text.delta","delta":"why"}"#,
+        )
+        .expect("json");
+        let evts = parse_payload(&v, &mut calls);
+        assert_eq!(evts.len(), 1);
+        assert!(matches!(
+            &evts[0],
+            Ok(ProviderEvent::ThinkingDelta(t)) if t == "why"
+        ));
+    }
+
+    #[test]
+    fn assembles_function_call_from_fragments() {
+        let mut calls = no_calls();
+        let added: serde_json::Value = serde_json::from_str(
+            r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"c1","name":"fs.read","arguments":""}}"#,
+        )
+        .expect("json");
+        assert!(parse_payload(&added, &mut calls).is_empty());
+        let delta: serde_json::Value = serde_json::from_str(
+            r#"{"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"path\":"}"#,
+        )
+        .expect("json");
+        assert!(parse_payload(&delta, &mut calls).is_empty());
+        let delta2: serde_json::Value = serde_json::from_str(
+            r#"{"type":"response.function_call_arguments.delta","output_index":1,"delta":"\"a.txt\"}"}"#,
+        )
+        .expect("json");
+        assert!(parse_payload(&delta2, &mut calls).is_empty());
+        let done: serde_json::Value = serde_json::from_str(
+            r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","call_id":"c1","name":"fs.read","arguments":"{\"path\":\"a.txt\"}"}}"#,
+        )
+        .expect("json");
+        let evts = parse_payload(&done, &mut calls);
+        assert_eq!(evts.len(), 1);
+        match &evts[0] {
+            Ok(ProviderEvent::ToolCall(c)) => {
+                assert_eq!(c.id, "c1");
+                assert_eq!(c.name, "fs.read");
+                assert_eq!(c.arguments["path"], serde_json::json!("a.txt"));
+            }
+            other => panic!("expected tool call, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn completed_carries_usage_and_unknown_events_are_ignored() {
+        let mut calls = no_calls();
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":11,"output_tokens":7}}}"#,
+        )
+        .expect("json");
+        let evts = parse_payload(&v, &mut calls);
+        assert_eq!(evts.len(), 1);
+        assert!(matches!(
+            &evts[0],
+            Ok(ProviderEvent::Done { finish_reason, prompt_tokens: Some(11), completion_tokens: Some(7) })
+            if finish_reason == "completed"
+        ));
+        let unknown: serde_json::Value =
+            serde_json::from_str(r#"{"type":"response.in_progress"}"#).expect("json");
+        assert!(parse_payload(&unknown, &mut calls).is_empty());
+    }
+
+    #[test]
+    fn build_body_maps_tools_reasoning_and_instructions() {
+        let p = ResponsesProvider::new(ResponsesConfig::default());
+        let req = CompletionRequest {
+            system: "SYS".into(),
+            messages: vec![Message::user("hi")],
+            tools: vec![primecortex_types::ToolDefinition {
+                name: "fs.read".into(),
+                description: "read".into(),
+                parameters: serde_json::json!({"type": "object"}),
+                requires_approval: false,
+            }],
+            reasoning_effort: "max".into(),
+            max_tokens: Some(99),
+        };
+        let body = p.build_body(&req);
+        assert_eq!(body["instructions"], serde_json::json!("SYS"));
+        assert_eq!(body["tools"][0]["name"], serde_json::json!("fs.read"));
+        assert_eq!(body["reasoning"]["effort"], serde_json::json!("max"));
+        assert_eq!(body["max_output_tokens"], serde_json::json!(99));
+        assert_eq!(body["input"][0]["role"], serde_json::json!("user"));
+    }
+
+    #[test]
+    fn failed_response_is_an_error_event() {
+        let mut calls = no_calls();
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"type":"response.failed","response":{"error":{"message":"boom"}}}"#,
+        )
+        .expect("json");
+        let evts = parse_payload(&v, &mut calls);
+        assert_eq!(evts.len(), 1);
+        assert!(matches!(
+            &evts[0],
+            Err(PrimeCortexError::ProviderDetailed { message, .. }) if message.contains("boom")
+        ));
+    }
+}
