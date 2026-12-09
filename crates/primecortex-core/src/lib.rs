@@ -7,7 +7,11 @@
 pub mod agent;
 pub mod compaction;
 pub mod guardrails;
+pub mod session_store;
+pub mod sink;
 
 pub use agent::{Agent, AgentConfig, TurnOutcome};
 pub use compaction::compact;
 pub use guardrails::{GuardrailDecision, Guardrails};
+pub use session_store::SessionStore;
+pub use sink::{SessionSink, StoreSink};

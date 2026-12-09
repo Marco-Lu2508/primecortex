@@ -15,6 +15,7 @@ use primecortex_eval::{Scenario, run_scenarios};
 use primecortex_provider::Provider;
 use primecortex_provider::fake::FakeProvider;
 use primecortex_provider::openai_compatible::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
+use primecortex_provider::retry::RetryConfig;
 use primecortex_tools::{ToolContext, ToolRegistry, builtin_registry};
 use primecortex_types::Message;
 use std::sync::Arc;
@@ -38,6 +39,7 @@ fn live_provider() -> Option<Arc<dyn Provider>> {
             api_key: key,
             model,
             slug,
+            retry: RetryConfig::default(),
         },
     )))
 }

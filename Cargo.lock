@@ -766,14 +766,17 @@ dependencies = [
 name = "primecortex-core"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "futures",
  "primecortex-provider",
  "primecortex-tools",
  "primecortex-types",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -817,6 +820,7 @@ name = "primecortex-provider"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "futures",
  "primecortex-types",
  "reqwest",

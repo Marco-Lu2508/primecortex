@@ -1,0 +1,466 @@
+//! SQLite session store: sessions + message transcripts (JSON round-trip).
+//!
+//! Lives in `primecortex-core` (not `primecortex-types`, which stays
+//! sans-IO/serde-only, and not `primecortex-memory`, which owns FTS5
+//! memory nodes): the Agent loop lives here, so persistence hooks stay
+//! next to their consumer. Same `rusqlite` bundled pin as memory.
+//!
+//! Schema v1: `sessions(id, parent_id, title, state, provider, model, cwd,
+//! created_at, updated_at)` + `messages(session_id, seq, payload_json)`.
+//! Messages are stored as exact `Message` JSON and replayed in `seq`
+//! order. `resume` returns `(Session, Vec<Message>)`; `fork` copies the
+//! transcript up to an index into a new session (original untouched).
+
+use primecortex_types::{Message, PrimeCortexError, Result, Session, SessionId, SessionState};
+use rusqlite::{Connection, params};
+use std::path::Path;
+use std::sync::Mutex;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    parent_id TEXT,
+    title TEXT,
+    state TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (session_id, seq)
+);
+";
+
+/// SQLite-backed session persistence.
+pub struct SessionStore {
+    conn: Mutex<Connection>,
+}
+
+impl SessionStore {
+    /// Open (creating if needed) the store at `path`, or `:memory:`.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let conn =
+            Connection::open(path).map_err(|e| PrimeCortexError::Storage(format!("open: {e}")))?;
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(storage)?;
+        conn.execute_batch(SCHEMA)
+            .map_err(|e| PrimeCortexError::Storage(format!("schema: {e}")))?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Ephemeral in-memory store (tests, evals).
+    pub fn in_memory() -> Result<Self> {
+        Self::open(":memory:")
+    }
+
+    /// Insert or replace one session row and its full transcript.
+    ///
+    /// `messages` are stored in order (seq 0..n); the previous transcript
+    /// for the session is replaced atomically. `updated_at` is refreshed
+    /// to now unless the caller already set a newer value.
+    pub fn save(&self, session: &Session, messages: &[Message]) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let now = chrono::Utc::now().timestamp();
+        let updated = session.updated_at.max(now);
+        let state = state_str(session.state);
+        conn.execute(
+            "INSERT INTO sessions (id, parent_id, title, state, provider, model, cwd, created_at, updated_at)
+             VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET title = excluded.title, state = excluded.state,
+                 provider = excluded.provider, model = excluded.model, cwd = excluded.cwd,
+                 updated_at = excluded.updated_at",
+            params![
+                session.id.to_string(),
+                session.title,
+                state,
+                session.provider,
+                session.model,
+                session.cwd,
+                session.created_at,
+                updated,
+            ],
+        )
+        .map_err(storage)?;
+        conn.execute(
+            "DELETE FROM messages WHERE session_id = ?1",
+            params![session.id.to_string()],
+        )
+        .map_err(storage)?;
+        for (seq, msg) in messages.iter().enumerate() {
+            let payload = serde_json::to_string(msg)?;
+            conn.execute(
+                "INSERT INTO messages (session_id, seq, payload_json) VALUES (?1, ?2, ?3)",
+                params![
+                    session.id.to_string(),
+                    i64::try_from(seq).unwrap_or(i64::MAX),
+                    payload
+                ],
+            )
+            .map_err(storage)?;
+        }
+        Ok(())
+    }
+
+    /// Load one session + transcript. `NotFound` when unknown.
+    pub fn load(&self, id: SessionId) -> Result<(Session, Vec<Message>)> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let session = load_session(&conn, id)?;
+        let messages = load_messages(&conn, id)?;
+        Ok((session, messages))
+    }
+
+    /// List sessions, newest activity first.
+    pub fn list(&self) -> Result<Vec<Session>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, parent_id, title, state, provider, model, cwd, created_at, updated_at
+                 FROM sessions ORDER BY updated_at DESC, created_at DESC",
+            )
+            .map_err(storage)?;
+        let rows = stmt.query_map([], map_session_row).map_err(storage)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(storage)?);
+        }
+        Ok(out)
+    }
+
+    /// Resume = load (exists for call-site clarity: continue this session).
+    pub fn resume(&self, id: SessionId) -> Result<(Session, Vec<Message>)> {
+        self.load(id)
+    }
+
+    /// Fork: create a new session copying the parent's transcript up to
+    /// (and including) message index `up_to`. `up_to: None` copies all.
+    /// Returns the new session + copied transcript; parent untouched.
+    pub fn fork(&self, source: SessionId, up_to: Option<usize>) -> Result<(Session, Vec<Message>)> {
+        let (mut parent, transcript) = self.load(source)?;
+        let keep = up_to.map_or(transcript.len(), |n| {
+            n.saturating_add(1).min(transcript.len())
+        });
+        let copied: Vec<Message> = transcript.into_iter().take(keep).collect();
+        let now = chrono::Utc::now().timestamp();
+        let child = Session {
+            id: uuid::Uuid::new_v4(),
+            title: parent.title.take().map(|t| format!("{t} (fork)")),
+            state: SessionState::Idle,
+            provider: parent.provider.clone(),
+            model: parent.model.clone(),
+            cwd: parent.cwd.clone(),
+            created_at: now,
+            updated_at: now,
+        };
+        self.save_with_parent(&child, &copied, Some(source))?;
+        Ok((child, copied))
+    }
+
+    /// Delete a session and its transcript. `NotFound` when unknown.
+    pub fn delete(&self, id: SessionId) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM messages WHERE session_id = ?1",
+            params![id.to_string()],
+        )
+        .map_err(storage)?;
+        let n = conn
+            .execute(
+                "DELETE FROM sessions WHERE id = ?1",
+                params![id.to_string()],
+            )
+            .map_err(storage)?;
+        if n == 0 {
+            return Err(PrimeCortexError::NotFound(format!("session {id}")));
+        }
+        Ok(())
+    }
+
+    fn save_with_parent(
+        &self,
+        session: &Session,
+        messages: &[Message],
+        parent: Option<SessionId>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO sessions (id, parent_id, title, state, provider, model, cwd, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET title = excluded.title, state = excluded.state,
+                 provider = excluded.provider, model = excluded.model, cwd = excluded.cwd,
+                 updated_at = excluded.updated_at",
+            params![
+                session.id.to_string(),
+                parent.map(|p| p.to_string()),
+                session.title,
+                state_str(session.state),
+                session.provider,
+                session.model,
+                session.cwd,
+                session.created_at,
+                session.updated_at,
+            ],
+        )
+        .map_err(storage)?;
+        conn.execute(
+            "DELETE FROM messages WHERE session_id = ?1",
+            params![session.id.to_string()],
+        )
+        .map_err(storage)?;
+        for (seq, msg) in messages.iter().enumerate() {
+            let payload = serde_json::to_string(msg)?;
+            conn.execute(
+                "INSERT INTO messages (session_id, seq, payload_json) VALUES (?1, ?2, ?3)",
+                params![
+                    session.id.to_string(),
+                    i64::try_from(seq).unwrap_or(i64::MAX),
+                    payload
+                ],
+            )
+            .map_err(storage)?;
+        }
+        Ok(())
+    }
+}
+
+fn storage(e: rusqlite::Error) -> PrimeCortexError {
+    PrimeCortexError::Storage(e.to_string())
+}
+
+type SessionRow = (
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+);
+
+fn map_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
+    let (id, _parent, title, state, provider, model, cwd, created, updated): SessionRow = (
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+    );
+    let id = id
+        .parse::<SessionId>()
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    Ok(Session {
+        id,
+        title,
+        state: state_from_str(&state),
+        provider,
+        model,
+        cwd,
+        created_at: created,
+        updated_at: updated,
+    })
+}
+
+fn load_session(conn: &Connection, id: SessionId) -> Result<Session> {
+    conn.query_row(
+        "SELECT id, parent_id, title, state, provider, model, cwd, created_at, updated_at
+         FROM sessions WHERE id = ?1",
+        params![id.to_string()],
+        map_session_row,
+    )
+    .map_err(|e| match e {
+        rusqlite::Error::QueryReturnedNoRows => PrimeCortexError::NotFound(format!("session {id}")),
+        other => storage(other),
+    })
+}
+
+fn load_messages(conn: &Connection, id: SessionId) -> Result<Vec<Message>> {
+    let mut stmt = conn
+        .prepare("SELECT payload_json FROM messages WHERE session_id = ?1 ORDER BY seq ASC")
+        .map_err(storage)?;
+    let rows = stmt
+        .query_map(params![id.to_string()], |r| r.get::<_, String>(0))
+        .map_err(storage)?;
+    let mut out = Vec::new();
+    for r in rows {
+        let payload = r.map_err(storage)?;
+        out.push(serde_json::from_str::<Message>(&payload)?);
+    }
+    Ok(out)
+}
+
+fn state_str(s: SessionState) -> &'static str {
+    match s {
+        SessionState::Draft => "draft",
+        SessionState::Running => "running",
+        SessionState::AwaitingInput => "awaiting_input",
+        SessionState::Idle => "idle",
+        SessionState::Failed => "failed",
+        SessionState::Closed => "closed",
+    }
+}
+
+fn state_from_str(s: &str) -> SessionState {
+    match s {
+        "running" => SessionState::Running,
+        "awaiting_input" => SessionState::AwaitingInput,
+        "idle" => SessionState::Idle,
+        "failed" => SessionState::Failed,
+        "closed" => SessionState::Closed,
+        _ => SessionState::Draft,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use primecortex_types::{ContentPart, Role};
+
+    fn session() -> Session {
+        Session::new_draft("fake", "fake-model", "/tmp")
+    }
+
+    fn transcript() -> Vec<Message> {
+        use serde_json::json;
+        vec![
+            Message::user("hello"),
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentPart::Text {
+                        text: "hi there".into(),
+                    },
+                    ContentPart::ToolCall {
+                        id: "c1".into(),
+                        name: "fs.read".into(),
+                        arguments: json!({"path": "a.txt"}),
+                    },
+                    ContentPart::Thinking {
+                        text: "reasoning".into(),
+                    },
+                ],
+            },
+            Message {
+                role: Role::Tool,
+                content: vec![ContentPart::ToolResult {
+                    tool_call_id: "c1".into(),
+                    name: "fs.read".into(),
+                    content: json!({"ok": true}),
+                    is_error: false,
+                }],
+            },
+            Message::user("thanks"),
+        ]
+    }
+
+    #[test]
+    fn roundtrip_preserves_exact_messages() {
+        let store = SessionStore::in_memory().expect("store");
+        let s = session();
+        let msgs = transcript();
+        store.save(&s, &msgs).expect("save");
+        let (loaded, back) = store.load(s.id).expect("load");
+        assert_eq!(loaded.id, s.id);
+        assert_eq!(loaded.provider, "fake");
+        assert_eq!(back, msgs, "message JSON must round-trip exactly");
+    }
+
+    #[test]
+    fn save_replaces_transcript() {
+        let store = SessionStore::in_memory().expect("store");
+        let s = session();
+        store.save(&s, &transcript()).expect("save1");
+        store
+            .save(&s, &[Message::user("only this")])
+            .expect("save2");
+        let (_, back) = store.load(s.id).expect("load");
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].plain_text(), "only this");
+    }
+
+    #[test]
+    fn list_orders_newest_first_and_delete_removes() {
+        let store = SessionStore::in_memory().expect("store");
+        let a = session();
+        let mut b = session();
+        b.updated_at = a.updated_at + 10;
+        store.save(&a, &[]).expect("save a");
+        store.save(&b, &[]).expect("save b");
+        let listed = store.list().expect("list");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, b.id);
+        store.delete(a.id).expect("delete");
+        assert_eq!(store.list().expect("list").len(), 1);
+        assert!(matches!(
+            store.load(a.id),
+            Err(PrimeCortexError::NotFound(_))
+        ));
+        assert!(matches!(
+            store.delete(a.id),
+            Err(PrimeCortexError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn fork_copies_prefix_and_leaves_parent_untouched() {
+        let store = SessionStore::in_memory().expect("store");
+        let s = session();
+        let msgs = transcript();
+        store.save(&s, &msgs).expect("save");
+        let (child, copied) = store.fork(s.id, Some(1)).expect("fork");
+        assert_ne!(child.id, s.id);
+        assert_eq!(copied.len(), 2);
+        assert_eq!(copied, msgs[..2].to_vec());
+        let (_, parent_back) = store.load(s.id).expect("load parent");
+        assert_eq!(parent_back, msgs, "parent must be untouched");
+        let (_, child_back) = store.load(child.id).expect("load child");
+        assert_eq!(child_back, copied);
+        // Fork without index copies everything.
+        let (_, full) = store.fork(s.id, None).expect("fork full");
+        assert_eq!(full.len(), msgs.len());
+        // Index past the end clamps to the full transcript.
+        let (_, clamped) = store.fork(s.id, Some(999)).expect("fork clamp");
+        assert_eq!(clamped.len(), msgs.len());
+    }
+
+    #[test]
+    fn resume_unknown_is_not_found() {
+        let store = SessionStore::in_memory().expect("store");
+        assert!(matches!(
+            store.resume(uuid::Uuid::new_v4()),
+            Err(PrimeCortexError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn persists_across_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "pc-session-test-{}-{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let s = session();
+        let msgs = transcript();
+        {
+            let store = SessionStore::open(&dir).expect("open");
+            store.save(&s, &msgs).expect("save");
+        }
+        {
+            let store = SessionStore::open(&dir).expect("reopen");
+            let (_, back) = store.load(s.id).expect("load");
+            assert_eq!(back, msgs);
+        }
+        let _ = std::fs::remove_file(&dir);
+    }
+}
