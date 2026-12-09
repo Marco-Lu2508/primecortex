@@ -15,15 +15,12 @@ use primecortex_eval::{Scenario, run_scenarios};
 use primecortex_provider::Provider;
 use primecortex_provider::fake::FakeProvider;
 use primecortex_provider::openai_compatible::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
-use primecortex_tools::builtins::ReadFileTool;
-use primecortex_tools::{ToolContext, ToolRegistry};
+use primecortex_tools::{ToolContext, ToolRegistry, builtin_registry};
 use primecortex_types::Message;
 use std::sync::Arc;
 
 fn registry() -> Arc<ToolRegistry> {
-    let mut r = ToolRegistry::new();
-    r.register(Arc::new(ReadFileTool));
-    Arc::new(r)
+    Arc::new(builtin_registry())
 }
 
 fn live_provider() -> Option<Arc<dyn Provider>> {

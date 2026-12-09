@@ -17,3 +17,4 @@ serde.workspace = true
 serde_json.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
+regex = "1" # fs.grep pattern engine (already in the local registry cache)
