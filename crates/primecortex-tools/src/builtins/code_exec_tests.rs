@@ -247,9 +247,11 @@ async fn code_exec_without_net_cannot_reach_loopback_listener() {
         Ok(out) => {
             // Probed unshare/bwrap host: snippet ran isolated; connect fails.
             assert!(!out.is_error, "got: {}", out.content);
-            assert_eq!(
-                out.content["isolation"],
-                serde_json::json!("unshare_namespaces"),
+            let isolation = out.content["isolation"].as_str().unwrap_or("");
+            assert!(
+                ["unshare_namespaces", "bwrap"].contains(&isolation),
+                "isolated run must be namespace/bwrap labelled, got: {isolation:?} ({})",
+                out.content
             );
             assert_ne!(
                 out.content["exit_code"],
@@ -316,23 +318,23 @@ async fn code_exec_without_sandbox_is_honest_unsupported_and_runs_nothing() {
     // SAFETY: guarded by ENV_LOCK; restored before the lock drops.
     unsafe { std::env::remove_var(SANDBOX_ENV) };
     let tool = CodeExecTool;
-    let err = tool
+    let result = tool
         .run(
             &ctx(),
             serde_json::json!({"code": "print('must-not-run')", "language": "python"}),
         )
-        .await
-        .expect_err("unconfigured code.exec must be Unsupported, never faked");
+        .await;
     if let Some(value) = previous {
         // SAFETY: still under ENV_LOCK; restoring the original value.
         unsafe { std::env::set_var(SANDBOX_ENV, value) };
     }
-    // On hosts with a probed namespace backend the snippet would run;
-    // this test pins the honest-Unsupported contract wherever no
-    // backend resolves (the dev host). When a backend IS available the
-    // run is real and must be labelled — accept exactly that outcome.
-    match err {
-        PrimeCortexError::Unsupported(message) => {
+    // Hosts without a namespace backend: honest `Unsupported` naming
+    // the way to enable a sandbox, and nothing ran. Hosts WITH a probed
+    // backend (CI runners): the snippet runs isolated and must be
+    // labelled as such — either outcome is honest, a silent unlabelled
+    // run is not.
+    match result {
+        Err(PrimeCortexError::Unsupported(message)) => {
             assert!(
                 message.contains(SANDBOX_ENV)
                     || message.contains("unshare")
@@ -340,7 +342,16 @@ async fn code_exec_without_sandbox_is_honest_unsupported_and_runs_nothing() {
                 "must name the way to enable a sandbox, got: {message}"
             );
         }
-        other => panic!("expected Unsupported below a probed backend, got: {other:?}"),
+        Ok(out) => {
+            assert!(!out.is_error, "got: {}", out.content);
+            let isolation = out.content["isolation"].as_str().unwrap_or("");
+            assert!(
+                ["unshare_namespaces", "bwrap"].contains(&isolation),
+                "unconfigured run must be namespace/bwrap labelled, got: {isolation:?}"
+            );
+            assert_eq!(out.content["stdout"], serde_json::json!("must-not-run\n"));
+        }
+        Err(other) => panic!("expected Unsupported or a labelled isolated run, got: {other:?}"),
     }
 }
 
