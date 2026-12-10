@@ -14,6 +14,34 @@
 //! stdio) attach an [`AsyncApprover`] via [`Agent::with_async_approver`].
 //! When both are set the async one wins; when neither is set a gated tool
 //! is denied (deny-by-default).
+//!
+//! Harness profiles (Welle 4): [`AgentConfig::profile`] selects the
+//! toolset offered to the model (`rich` = all built-ins, `minimal` =
+//! coding core, `bash-only` = only `shell.run`; see
+//! [`primecortex_tools::HarnessProfile`]). [`Agent::new`] filters the
+//! registry passed in through
+//! [`primecortex_tools::profiled_registry`] whenever the profile is
+//! not `rich`, so every construction site (CLI run/repl/wave, ACP,
+//! eval, orchestrate children) inherits the same semantics.
+//! Skills injection is prompt-side and stays active under every
+//! profile; MemGPT paging tools are only advertised under `rich`
+//! (paging is off under the smaller profiles, see
+//! `run_turn_cancellable`).
+//!
+//! Loop guard (repetition protection inside one turn — NOT the
+//! security guardrail policy): identical tool name + identical
+//! canonical arguments within one turn are counted (hash map, not
+//! only consecutive repeats). From the 3rd identical call the call
+//! is not dispatched; instead the model receives a deterministic
+//! loop-guard nudge as the tool result and may change approach.
+//! At the 5th identical call the turn aborts with
+//! `loop_guard_stopped: true` / `stop_reason() == "loop_guard"`
+//! (an honest outcome, never silent looping until the step budget).
+//!
+//! Quiet stop: a turn that ends (normal stop, no error, not
+//! cancelled) with empty/whitespace-only text, no executed tool
+//! calls is classified `quiet_stop` — `finished_cleanly` is `false`
+//! for it, so reflection/ExpeL pool it as failure, never success.
 
 use crate::{
     CompactionConfig, Compactor, GuardrailDecision, Guardrails, HookNotifier, HookVerdict,
@@ -22,7 +50,11 @@ use crate::{
 use async_trait::async_trait;
 use futures::StreamExt;
 use primecortex_provider::{CompletionRequest, Provider, ProviderEvent, Usage, UsageAccounting};
-use primecortex_tools::{ToolContext, ToolRegistry};
+/// Harness profile type (defined in the tools crate, which the core
+/// depends on — re-exported here so core-only callers need no second
+/// crate path).
+pub use primecortex_tools::HarnessProfile;
+use primecortex_tools::{ToolContext, ToolRegistry, profiled_registry};
 use primecortex_types::{
     ContentPart, Message, PrimeCortexError, Result, Role, SessionId, ToolCall,
 };
@@ -107,6 +139,13 @@ pub struct AgentConfig {
     /// `profile_store` (uniform handle shape; locked briefly per
     /// turn, read-only there).
     pub skill_registry: Option<Arc<std::sync::Mutex<primecortex_skills::SkillRegistry>>>,
+    /// Harness profile selecting the offered toolset (see module
+    /// docs and [`primecortex_tools::HarnessProfile`]). Default
+    /// `Rich` = every built-in, behaviour identical to before this
+    /// field existed. [`Agent::new`] filters the passed registry
+    /// for non-`Rich` profiles; skills injection stays active for
+    /// all profiles, MemGPT paging tools only under `Rich`.
+    pub profile: HarnessProfile,
 }
 
 impl std::fmt::Debug for AgentConfig {
@@ -127,6 +166,7 @@ impl std::fmt::Debug for AgentConfig {
             .field("profile_nudge_interval", &self.profile_nudge_interval)
             .field("self_refine_rounds", &self.self_refine_rounds)
             .field("skill_registry", &self.skill_registry.is_some())
+            .field("profile", &self.profile)
             .finish()
     }
 }
@@ -149,6 +189,7 @@ impl Default for AgentConfig {
             profile_nudge_interval: crate::profile::DEFAULT_PROFILE_NUDGE_INTERVAL,
             self_refine_rounds: 0,
             skill_registry: None,
+            profile: HarnessProfile::Rich,
         }
     }
 }
@@ -198,6 +239,13 @@ pub trait TurnObserver: Send + Sync {
     /// no-op; the web UI shows it in the transcript. `continue_` is
     /// the parsed stop-condition verdict.
     fn on_self_refine_feedback(&self, _round: usize, _feedback: &str, _continue_: bool) {}
+    /// Loop-guard nudge/abort for one identical tool call: `count`
+    /// is the per-turn occurrence count of this (name, arguments)
+    /// signature (>= [`LOOP_GUARD_NUDGE_AT`]). Default no-op.
+    fn on_loop_guard(&self, _tool: &str, _count: usize) {}
+    /// The turn was classified as a quiet stop (empty text, no tool
+    /// calls, normal end). Default no-op.
+    fn on_quiet_stop(&self) {}
 }
 
 /// Hard cap on Self-Refine rounds per turn (`--self-refine N` is
@@ -214,6 +262,88 @@ const SELF_REFINE_STOP_MARKER: &str = "no further changes needed";
 #[must_use]
 pub fn self_refine_continues(feedback: &str) -> bool {
     !feedback.to_lowercase().contains(SELF_REFINE_STOP_MARKER)
+}
+
+/// Loop-guard nudge threshold: the Nth identical (tool name,
+/// canonical arguments) call within one turn is not dispatched;
+/// the model receives [`loop_guard_nudge_text`] instead.
+pub const LOOP_GUARD_NUDGE_AT: usize = 3;
+/// Loop-guard abort threshold: at the Nth identical call the turn
+/// aborts (`loop_guard_stopped`, `stop_reason() == "loop_guard"`).
+pub const LOOP_GUARD_ABORT_AT: usize = 5;
+
+/// Deterministic loop-guard nudge text fed to the model as the
+/// tool result for a repeated identical call.
+#[must_use]
+pub fn loop_guard_nudge_text(tool: &str, count: usize) -> String {
+    format!(
+        "[loop-guard] {tool} was already called {count} times in this turn with \
+         identical arguments; the repeated call was not executed. Repetition \
+         detected — try a different approach: change the arguments, use a \
+         different tool, or finish with a text answer."
+    )
+}
+
+/// Deterministic loop-guard abort text recorded in the turn outcome
+/// and in the tool result that closes the aborted call.
+#[must_use]
+pub fn loop_guard_abort_text(tool: &str, count: usize) -> String {
+    format!(
+        "[loop-guard] aborting turn: {tool} was called {count} times in this \
+         turn with identical arguments (limit {LOOP_GUARD_ABORT_AT}); \
+         repeated identical calls were already nudged from call \
+         {LOOP_GUARD_NUDGE_AT}. No further tool calls in this turn."
+    )
+}
+
+/// Canonical JSON rendering for loop-guard signatures: object keys
+/// sorted recursively, so argument key order never creates or
+/// hides a repeat. Arrays keep their order (order is meaning).
+#[must_use]
+pub fn canonical_arguments(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            let inner: Vec<String> = entries
+                .iter()
+                .map(|(k, v)| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(k).unwrap_or_default(),
+                        canonical_arguments(v)
+                    )
+                })
+                .collect();
+            format!("{{{}}}", inner.join(","))
+        }
+        serde_json::Value::Array(items) => {
+            let inner: Vec<String> = items.iter().map(canonical_arguments).collect();
+            format!("[{}]", inner.join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Loop-guard signature for one call: (tool name, hash of the
+/// canonical arguments). Hashing keeps per-turn counting cheap for
+/// large arguments (e.g. file writes) without storing them again.
+#[must_use]
+pub fn tool_call_signature(name: &str, arguments: &serde_json::Value) -> (String, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    canonical_arguments(arguments).hash(&mut hasher);
+    (name.to_owned(), hasher.finish())
+}
+
+/// Quiet-stop classification (Finish-Gate light): a turn that ended
+/// without cancellation, without any executed tool call, and with
+/// empty/whitespace-only text. Such turns are a main failure mode
+/// of small models (normal exit, empty workdir, no substance) and
+/// must never count as success in reflect/ExpeL.
+#[must_use]
+pub fn is_quiet_stop(text: &str, tools_run: &[String], cancelled: bool) -> bool {
+    !cancelled && tools_run.is_empty() && text.trim().is_empty()
 }
 
 /// Compact task slug for the ExpeL pool tag (`expel:<task>`): the
@@ -351,6 +481,16 @@ pub struct TurnOutcome {
     /// Self-Refine rounds actually run after the initial answer
     /// (`0` when disabled or when the first feedback was final).
     pub self_refine_rounds: usize,
+    /// Whether the turn ended as a quiet stop: normal end without
+    /// error/cancellation, but empty/whitespace-only text and no
+    /// executed tool calls (see [`is_quiet_stop`]).
+    /// `finished_cleanly` is `false` whenever this is `true`, so
+    /// reflect/ExpeL pool the turn as failure, never success.
+    pub quiet_stop: bool,
+    /// Whether the loop guard aborted the turn after
+    /// [`LOOP_GUARD_ABORT_AT`] identical (tool, arguments) calls.
+    /// `finished_cleanly` is `false` in that case.
+    pub loop_guard_stopped: bool,
 }
 
 impl TurnOutcome {
@@ -359,6 +499,10 @@ impl TurnOutcome {
     pub fn stop_reason(&self) -> &'static str {
         if self.cancelled {
             "cancelled"
+        } else if self.loop_guard_stopped {
+            "loop_guard"
+        } else if self.quiet_stop {
+            "quiet_stop"
         } else if self.finished_cleanly {
             "end_turn"
         } else {
@@ -387,8 +531,20 @@ pub struct Agent {
 
 impl Agent {
     /// Build an agent from provider + registry (approver optional).
+    ///
+    /// When `cfg.profile` is not [`HarnessProfile::Rich`], the
+    /// registry is filtered through
+    /// [`primecortex_tools::profiled_registry`] here — the single
+    /// construction funnel — so the offered toolset always matches
+    /// the configured profile regardless of which registry the
+    /// caller built (built-ins, built-ins+MCP, ACP host-fs wrappers).
     #[must_use]
     pub fn new(provider: Arc<dyn Provider>, tools: Arc<ToolRegistry>, cfg: AgentConfig) -> Self {
+        let tools = if cfg.profile == HarnessProfile::Rich {
+            tools
+        } else {
+            Arc::new(profiled_registry(&tools, cfg.profile))
+        };
         Self {
             provider,
             paged_state: std::sync::Mutex::new(None),
@@ -402,6 +558,13 @@ impl Agent {
             compactor: None,
             cfg,
         }
+    }
+
+    /// The harness profile this agent was built with (the toolset
+    /// actually offered is the filtered registry, see [`Agent::new`]).
+    #[must_use]
+    pub fn profile(&self) -> HarnessProfile {
+        self.cfg.profile
     }
 
     /// Attach an optional persistence hook, called after every turn with
@@ -556,6 +719,19 @@ impl Agent {
         let mut tools_run: Vec<String> = Vec::new();
         let mut last_call_sig: Option<(String, String)> = None;
         let mut repeats = 0usize;
+        // Loop guard: per-turn count of identical (tool name,
+        // canonical-arguments hash) calls across ALL steps/batches
+        // of this turn (not only consecutive ones like `repeats`).
+        let mut loop_counts: std::collections::HashMap<(String, u64), usize> =
+            std::collections::HashMap::new();
+        // MemGPT paging tools (`memory.page_*`) are rich-only: under
+        // minimal/bash-only paging stays off entirely instead of
+        // swapping pages out that the model could never page back in.
+        let paging_budget = if self.cfg.profile == HarnessProfile::Rich {
+            self.cfg.paging_budget
+        } else {
+            None
+        };
         let mut usage = UsageAccounting::new();
 
         for step in 0..self.cfg.guardrails.max_steps {
@@ -570,6 +746,8 @@ impl Agent {
                     usage: usage.usage(),
                     cancelled: true,
                     self_refine_rounds: 0,
+                    quiet_stop: false,
+                    loop_guard_stopped: false,
                 });
             }
             // MemGPT paging first (explicit, reversible): swap oldest
@@ -578,7 +756,7 @@ impl Agent {
             // stays verbatim (the durable copy); only the request
             // rendering is paged (see `req` construction).
             let mut paged_request_history: Option<Vec<Message>> = None;
-            if let Some(budget) = self.cfg.paging_budget {
+            if let Some(budget) = paging_budget {
                 let size = if self.cfg.page_size == 0 {
                     crate::paging::DEFAULT_PAGE_SIZE
                 } else {
@@ -639,7 +817,7 @@ impl Agent {
                     .unwrap_or_else(|| history.clone()),
                 tools: {
                     let mut defs = self.tools.definitions();
-                    if self.cfg.paging_budget.is_some() {
+                    if paging_budget.is_some() {
                         defs.extend(crate::paging::page_tool_definitions());
                     }
                     defs
@@ -668,6 +846,8 @@ impl Agent {
                         usage: usage.usage(),
                         cancelled: true,
                         self_refine_rounds: 0,
+                        quiet_stop: false,
+                        loop_guard_stopped: false,
                     });
                 }
             };
@@ -766,11 +946,13 @@ impl Agent {
                     usage: usage.usage(),
                     cancelled: true,
                     self_refine_rounds: 0,
+                    quiet_stop: false,
+                    loop_guard_stopped: false,
                 });
             }
 
             if calls.is_empty() {
-                let finished_cleanly = finish_reason == "stop" || finish_reason.is_empty();
+                let model_stopped_cleanly = finish_reason == "stop" || finish_reason.is_empty();
                 // Self-Refine (Hermes FEEDBACK→REFINE): the same model
                 // reviews its own answer and either declares it final
                 // (stop marker in the feedback) or refines it. Each
@@ -780,7 +962,7 @@ impl Agent {
                 let mut refined_text = turn_text.clone();
                 let mut refine_rounds = 0usize;
                 let refine_budget = self.cfg.self_refine_rounds.min(MAX_SELF_REFINE_ROUNDS);
-                if finished_cleanly && refine_budget > 0 && !cancel.is_cancelled() {
+                if model_stopped_cleanly && refine_budget > 0 && !cancel.is_cancelled() {
                     for round in 1..=refine_budget {
                         if cancel.is_cancelled() {
                             break;
@@ -827,26 +1009,41 @@ impl Agent {
                     }
                 }
                 let steps = step + 1;
+                // Quiet-stop gate (Finish-Gate light): evaluated on
+                // the EFFECTIVE text (a refined answer rescues the
+                // turn; an empty refined text stays quiet) and the
+                // tools actually executed. A quiet stop is not a
+                // clean finish: reflect/ExpeL below receive
+                // `finished_cleanly = false` (failure pool), the
+                // sink is notified as for every finished turn, and
+                // observers get the dedicated event. NOTE:
+                // `SessionSink` itself lives in `sink.rs` (outside
+                // this change's file scope) — the quiet_stop fact
+                // rides on the outcome + observer, the sink call
+                // itself stays the existing per-turn event.
+                let effective_text = if refine_rounds > 0 {
+                    refined_text.clone()
+                } else {
+                    all_text.clone()
+                };
+                let quiet_stop = is_quiet_stop(&effective_text, &tools_run, cancel.is_cancelled());
+                let finished_cleanly = model_stopped_cleanly && !quiet_stop;
+                if quiet_stop && let Some(observer) = &self.observer {
+                    observer.on_quiet_stop();
+                }
                 self.notify_sink(history, ctx, steps)?;
-                self.reflect_after_turn(
-                    history,
-                    ctx,
-                    finish_reason == "stop" || finish_reason.is_empty(),
-                    false,
-                )
-                .await;
+                self.reflect_after_turn(history, ctx, finished_cleanly, false)
+                    .await;
                 return Ok(TurnOutcome {
-                    text: if refine_rounds > 0 {
-                        refined_text
-                    } else {
-                        all_text
-                    },
+                    text: effective_text,
                     tools_run,
                     steps,
                     finished_cleanly,
                     usage: usage.usage(),
                     cancelled: cancel.is_cancelled(),
                     self_refine_rounds: refine_rounds,
+                    quiet_stop,
+                    loop_guard_stopped: false,
                 });
             }
 
@@ -877,6 +1074,8 @@ impl Agent {
                         usage: usage.usage(),
                         cancelled: true,
                         self_refine_rounds: 0,
+                        quiet_stop: false,
+                        loop_guard_stopped: false,
                     });
                 }
                 let sig = (call.name.clone(), call.arguments.to_string());
@@ -885,6 +1084,76 @@ impl Agent {
                 } else {
                     repeats = 0;
                     last_call_sig = Some(sig);
+                }
+                // Loop guard: count this (name, canonical-arguments
+                // hash) across the WHOLE turn (interleaved repeats
+                // count too, unlike the consecutive `repeats` above
+                // which still feeds the security guardrails). From
+                // the 3rd identical call the call is NOT dispatched:
+                // the model gets a deterministic nudge as tool result
+                // and can change approach. At the 5th identical call
+                // the turn aborts honestly (`loop_guard_stopped`),
+                // with sink notified and reflection pooled as
+                // failure — never silent looping to the step budget.
+                // Nudged/aborted calls are not added to `tools_run`
+                // (that list holds calls actually executed).
+                let loop_count = {
+                    let entry = loop_counts
+                        .entry(tool_call_signature(&call.name, &call.arguments))
+                        .or_insert(0);
+                    *entry += 1;
+                    *entry
+                };
+                if loop_count >= LOOP_GUARD_ABORT_AT {
+                    let abort_text = loop_guard_abort_text(&call.name, loop_count);
+                    if let Some(observer) = &self.observer {
+                        observer.on_loop_guard(&call.name, loop_count);
+                    }
+                    for remaining in calls.iter().skip_while(|c| !std::ptr::eq(*c, call)) {
+                        history.push(Message {
+                            role: Role::Tool,
+                            content: vec![ContentPart::ToolResult {
+                                tool_call_id: remaining.id.clone(),
+                                name: remaining.name.clone(),
+                                content: serde_json::json!({ "error": abort_text.clone() }),
+                                is_error: true,
+                            }],
+                        });
+                    }
+                    if !all_text.is_empty() && !all_text.ends_with('\n') {
+                        all_text.push('\n');
+                    }
+                    all_text.push_str(&abort_text);
+                    self.notify_sink(history, ctx, step + 1)?;
+                    self.reflect_after_turn(history, ctx, false, false).await;
+                    return Ok(TurnOutcome {
+                        text: all_text,
+                        tools_run,
+                        steps: step + 1,
+                        finished_cleanly: false,
+                        usage: usage.usage(),
+                        cancelled: false,
+                        self_refine_rounds: 0,
+                        quiet_stop: false,
+                        loop_guard_stopped: true,
+                    });
+                }
+                if loop_count >= LOOP_GUARD_NUDGE_AT {
+                    if let Some(observer) = &self.observer {
+                        observer.on_loop_guard(&call.name, loop_count);
+                    }
+                    history.push(Message {
+                        role: Role::Tool,
+                        content: vec![ContentPart::ToolResult {
+                            tool_call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            content: serde_json::json!({
+                                "error": loop_guard_nudge_text(&call.name, loop_count)
+                            }),
+                            is_error: true,
+                        }],
+                    });
+                    continue;
                 }
                 let def = defs.iter().find(|d| d.name == call.name).cloned();
                 let def_for_hook = def.as_ref().map(|d| d.name.as_str());
@@ -947,6 +1216,8 @@ impl Agent {
                                 usage: usage.usage(),
                                 cancelled: true,
                                 self_refine_rounds: 0,
+                                quiet_stop: false,
+                                loop_guard_stopped: false,
                             });
                         }
                         if approved {
@@ -1005,6 +1276,8 @@ impl Agent {
                         usage: usage.usage(),
                         cancelled: true,
                         self_refine_rounds: 0,
+                        quiet_stop: false,
+                        loop_guard_stopped: false,
                     });
                 }
                 tools_run.push(call.name.clone());
@@ -1038,6 +1311,8 @@ impl Agent {
             usage: usage.usage(),
             cancelled: cancel.is_cancelled(),
             self_refine_rounds: 0,
+            quiet_stop: false,
+            loop_guard_stopped: false,
         })
     }
 
@@ -2978,5 +3253,307 @@ mod tests {
             "failure turn extracts immediately"
         );
         assert_eq!(profile_row_count(&memory_f), 1);
+    }
+
+    // --- harness profiles + loop guard + quiet stop (Welle 4) ---
+
+    #[test]
+    fn quiet_stop_classification_table() {
+        assert!(is_quiet_stop("", &[], false));
+        assert!(is_quiet_stop("  \n\t ", &[], false));
+        assert!(
+            !is_quiet_stop("done", &[], false),
+            "substance is no quiet stop"
+        );
+        assert!(
+            !is_quiet_stop("", &["fs.read".to_owned()], false),
+            "executed tools are substance"
+        );
+        assert!(!is_quiet_stop("", &[], true), "cancelled is not quiet");
+    }
+
+    #[test]
+    fn canonical_arguments_sort_object_keys_recursively() {
+        let a = serde_json::json!({"b": 1, "a": {"d": 4, "c": 3}});
+        let b = serde_json::json!({"a": {"c": 3, "d": 4}, "b": 1});
+        assert_eq!(canonical_arguments(&a), canonical_arguments(&b));
+        assert_eq!(
+            tool_call_signature("fs.read", &a),
+            tool_call_signature("fs.read", &b),
+            "key order must not hide a repeat"
+        );
+        assert_ne!(
+            tool_call_signature("fs.read", &a),
+            tool_call_signature("fs.write", &b),
+            "tool name is part of the signature"
+        );
+    }
+
+    #[tokio::test]
+    async fn quiet_stop_turn_is_not_a_success() {
+        // Empty provider reply, no tools, normal stop => quiet_stop.
+        let agent = Agent::new(
+            Arc::new(FakeProvider::text_only("")),
+            registry(),
+            AgentConfig::default(),
+        );
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-quiet".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "do something", &ctx)
+            .await
+            .expect("turn");
+        assert!(
+            out.quiet_stop,
+            "empty turn must classify as quiet_stop: {out:?}"
+        );
+        assert!(!out.finished_cleanly, "quiet stop must not count as clean");
+        assert!(!out.loop_guard_stopped);
+        assert_eq!(out.stop_reason(), "quiet_stop");
+    }
+
+    #[tokio::test]
+    async fn quiet_stop_pools_as_expel_failure_not_success() {
+        let memory = Arc::new(Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        let cfg = AgentConfig {
+            profile_store: Some(Arc::clone(&memory)),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(Arc::new(FakeProvider::text_only("   ")), registry(), cfg);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-quiet-pool".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "fix the flaky test", &ctx)
+            .await
+            .expect("turn");
+        assert!(out.quiet_stop);
+        let guard = memory.lock().expect("lock");
+        let mut fail_query =
+            primecortex_memory::RecallQuery::at("", chrono::Utc::now().timestamp());
+        fail_query.tags = vec![primecortex_memory::expel::POOL_FAILURE_TAG.to_owned()];
+        let failures = guard.recall_scored(&fail_query, 10).expect("failure pool");
+        assert!(
+            !failures.is_empty(),
+            "quiet stop must pool as ExpeL failure, never success"
+        );
+        let mut ok_query = primecortex_memory::RecallQuery::at("", chrono::Utc::now().timestamp());
+        ok_query.tags = vec![primecortex_memory::expel::POOL_SUCCESS_TAG.to_owned()];
+        let successes = guard.recall_scored(&ok_query, 10).expect("success pool");
+        assert!(
+            successes.is_empty(),
+            "quiet stop must not pool a success entry"
+        );
+        // Reflect label agrees: failure, not success.
+        assert_eq!(
+            crate::reflect::turn_outcome_label(out.finished_cleanly, false, false),
+            "failure"
+        );
+    }
+
+    #[derive(Default)]
+    struct LoopRecorder {
+        nudges: Mutex<Vec<(String, usize)>>,
+        quiet_stops: Mutex<usize>,
+    }
+    impl TurnObserver for LoopRecorder {
+        fn on_text_delta(&self, _delta: &str) {}
+        fn on_tool_started(&self, _tool: &str, _arguments: &serde_json::Value) {}
+        fn on_tool_finished(&self, _tool: &str, _is_error: bool) {}
+        fn on_loop_guard(&self, tool: &str, count: usize) {
+            self.nudges
+                .lock()
+                .expect("recorder lock")
+                .push((tool.to_owned(), count));
+        }
+        fn on_quiet_stop(&self) {
+            *self.quiet_stops.lock().expect("recorder lock") += 1;
+        }
+    }
+
+    #[tokio::test]
+    async fn loop_guard_nudges_at_three_and_aborts_at_five() {
+        // FakeProvider replays the SAME fs.read call on every round.
+        let dir = temp_dir("loop-guard");
+        std::fs::write(dir.join("note.txt"), "loop body").expect("fixture");
+        let mut fake = FakeProvider::text_only("trying");
+        fake.tool_calls = vec![primecortex_provider::ToolCallRequest {
+            id: "c1".into(),
+            name: "fs.read".into(),
+            arguments: serde_json::json!({ "path": "note.txt" }),
+        }];
+        let observer = Arc::new(LoopRecorder::default());
+        let agent = Agent::new(Arc::new(fake), registry(), AgentConfig::default())
+            .with_observer(observer.clone());
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-loop".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "read it", &ctx)
+            .await
+            .expect("turn aborts as an honest outcome, not Err/panic");
+        assert!(out.loop_guard_stopped, "{out:?}");
+        assert!(!out.finished_cleanly);
+        assert!(!out.quiet_stop);
+        assert_eq!(out.stop_reason(), "loop_guard");
+        assert!(
+            out.text.contains("[loop-guard] aborting turn"),
+            "outcome text carries the honest abort: {}",
+            out.text
+        );
+        // Executed: calls 1-2 only. Nudged (3-4) and aborted (5) never ran.
+        assert_eq!(
+            out.tools_run,
+            vec!["fs.read".to_owned(), "fs.read".to_owned()]
+        );
+        let joined = history
+            .iter()
+            .map(|m| serde_json::to_string(m).unwrap_or_default())
+            .collect::<String>();
+        assert!(
+            joined.contains("Repetition detected — try a different approach"),
+            "nudge text must reach the model: {joined}"
+        );
+        assert!(joined.contains("[loop-guard] aborting turn"), "{joined}");
+        assert_eq!(
+            joined.matches("loop body").count(),
+            2,
+            "tool body seen only from the two executed calls"
+        );
+        let nudges = observer.nudges.lock().expect("recorder lock").clone();
+        assert_eq!(
+            nudges,
+            vec![
+                ("fs.read".to_owned(), 3),
+                ("fs.read".to_owned(), 4),
+                ("fs.read".to_owned(), 5),
+            ],
+            "observer sees nudge at 3/4 and abort at 5"
+        );
+    }
+
+    /// Provider that calls fs.read with a DIFFERENT path per round,
+    /// then finishes with text: varying arguments must never trip
+    /// the loop guard.
+    struct VaryingArgsProvider(std::sync::atomic::AtomicUsize);
+    #[async_trait]
+    impl Provider for VaryingArgsProvider {
+        fn slug(&self) -> &str {
+            "varying"
+        }
+        fn default_model(&self) -> &str {
+            "varying-model"
+        }
+        async fn stream(
+            &self,
+            _req: CompletionRequest,
+        ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>>
+        {
+            let round = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut events = Vec::new();
+            if round < 3 {
+                events.push(Ok(ProviderEvent::ToolCall(
+                    primecortex_provider::ToolCallRequest {
+                        id: format!("c{round}"),
+                        name: "fs.read".to_owned(),
+                        arguments: serde_json::json!({ "path": format!("note{round}.txt") }),
+                    },
+                )));
+            } else {
+                events.push(Ok(ProviderEvent::TextDelta("all read".to_owned())));
+            }
+            events.push(Ok(ProviderEvent::Done {
+                finish_reason: "stop".to_owned(),
+                prompt_tokens: Some(1),
+                completion_tokens: Some(1),
+            }));
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    #[tokio::test]
+    async fn loop_guard_ignores_varying_arguments() {
+        let dir = temp_dir("loop-varying");
+        for i in 0..3 {
+            std::fs::write(dir.join(format!("note{i}.txt")), format!("body {i}")).expect("fixture");
+        }
+        let agent = Agent::new(
+            Arc::new(VaryingArgsProvider(std::sync::atomic::AtomicUsize::new(0))),
+            registry(),
+            AgentConfig::default(),
+        );
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-varying".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "read them all", &ctx)
+            .await
+            .expect("turn");
+        assert!(!out.loop_guard_stopped);
+        assert!(out.finished_cleanly, "{out:?}");
+        assert!(!out.quiet_stop);
+        assert_eq!(out.tools_run.len(), 3);
+    }
+
+    #[test]
+    fn agent_new_applies_profile_to_registry() {
+        let builtins = Arc::new(primecortex_tools::builtin_registry());
+        let names = |cfg: AgentConfig| {
+            let agent = Agent::new(
+                Arc::new(FakeProvider::text_only("x")),
+                Arc::clone(&builtins),
+                cfg,
+            );
+            let names: Vec<String> = agent
+                .tools
+                .definitions()
+                .iter()
+                .map(|d| d.name.clone())
+                .collect();
+            (agent.profile(), names)
+        };
+        let (profile, rich_names) = names(AgentConfig::default());
+        assert_eq!(profile, HarnessProfile::Rich);
+        assert_eq!(rich_names.len(), builtins.definitions().len());
+
+        let (profile, minimal) = names(AgentConfig {
+            profile: HarnessProfile::Minimal,
+            ..AgentConfig::default()
+        });
+        assert_eq!(profile, HarnessProfile::Minimal);
+        assert_eq!(
+            minimal,
+            [
+                "fs.edit",
+                "fs.ls",
+                "fs.read",
+                "fs.write",
+                "git.commit",
+                "git.diff",
+                "git.status",
+                "shell.run",
+                "web.fetch",
+            ]
+        );
+
+        let (profile, bash) = names(AgentConfig {
+            profile: HarnessProfile::BashOnly,
+            ..AgentConfig::default()
+        });
+        assert_eq!(profile, HarnessProfile::BashOnly);
+        assert_eq!(bash, ["shell.run"]);
+        // Input registry untouched by construction-time filtering.
+        assert!(builtins.contains("code.exec"));
     }
 }
