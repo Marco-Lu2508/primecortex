@@ -8,9 +8,10 @@
 //! missing. Speech synthesis (`voice.speak`) runs a locally
 //! installed TTS binary found in this order — `espeak-ng`/`espeak`
 //! in `PATH`, then `piper` in `PATH` (with a model file from
-//! `PRIMECORTEX_TTS_PIPER_MODEL`) — or honestly `Unsupported` when
-//! no backend exists on the machine. Explicit bin overrides
-//! (`PRIMECORTEX_TTS_ESPEAK_BIN`, `PRIMECORTEX_TTS_PIPER_BIN`) win
+//! `PRIMECORTEX_TTS_PIPER_MODEL`), then `flite` in `PATH` — or
+//! honestly `Unsupported` when no backend exists on the machine.
+//! Explicit bin overrides (`PRIMECORTEX_TTS_ESPEAK_BIN`,
+//! `PRIMECORTEX_TTS_PIPER_BIN`, `PRIMECORTEX_TTS_FLITE_BIN`) win
 //! over `PATH` lookup. No network is ever used and no transcript
 //! or audio is ever fabricated.
 
@@ -33,6 +34,8 @@ pub(crate) const TTS_ESPEAK_BIN_ENV: &str = "PRIMECORTEX_TTS_ESPEAK_BIN";
 pub(crate) const TTS_PIPER_BIN_ENV: &str = "PRIMECORTEX_TTS_PIPER_BIN";
 /// Env var naming the piper model file (`.onnx`, required for piper).
 pub(crate) const TTS_PIPER_MODEL_ENV: &str = "PRIMECORTEX_TTS_PIPER_MODEL";
+/// Env var naming an explicit flite binary (wins over `PATH`).
+pub(crate) const TTS_FLITE_BIN_ENV: &str = "PRIMECORTEX_TTS_FLITE_BIN";
 /// Hard cap on one transcription run (seconds).
 const TRANSCRIBE_TIMEOUT_SECS: u64 = 120;
 /// Default per-synthesis timeout (seconds).
@@ -98,7 +101,7 @@ impl VoiceStatus {
         };
         let tts = match &self.tts_backend {
             Some(b) => format!("ready ({})", b.describe()),
-            None => "not found (install espeak-ng/espeak or piper, or set PRIMECORTEX_TTS_ESPEAK_BIN/PIPER_BIN)".to_owned(),
+            None => "not found (install espeak-ng/espeak, piper, or flite, or set PRIMECORTEX_TTS_ESPEAK_BIN/PRIMECORTEX_TTS_PIPER_BIN/PRIMECORTEX_TTS_FLITE_BIN)".to_owned(),
         };
         let verdict = if self.stt_ready() && self.tts_ready() {
             "voice.transcribe and voice.speak can both run against local binaries"
@@ -162,6 +165,11 @@ pub enum TtsBackend {
         /// Piper model path (`PRIMECORTEX_TTS_PIPER_MODEL`).
         model: String,
     },
+    /// `flite` binary (Festival-lite; explicit env path or `PATH`).
+    Flite {
+        /// Binary path/name that was found.
+        bin: String,
+    },
 }
 
 impl TtsBackend {
@@ -171,6 +179,7 @@ impl TtsBackend {
         match self {
             Self::Espeak { .. } => "espeak",
             Self::Piper { .. } => "piper",
+            Self::Flite { .. } => "flite",
         }
     }
 
@@ -178,7 +187,7 @@ impl TtsBackend {
     #[must_use]
     pub fn bin(&self) -> &str {
         match self {
-            Self::Espeak { bin } | Self::Piper { bin, .. } => bin,
+            Self::Espeak { bin } | Self::Piper { bin, .. } | Self::Flite { bin } => bin,
         }
     }
 
@@ -188,6 +197,7 @@ impl TtsBackend {
         match self {
             Self::Espeak { bin } => format!("espeak at {bin}"),
             Self::Piper { bin, model } => format!("piper at {bin} (model {model})"),
+            Self::Flite { bin } => format!("flite at {bin}"),
         }
     }
 
@@ -203,6 +213,10 @@ impl TtsBackend {
                 "kind": "piper",
                 "bin": bin,
                 "model": model,
+            }),
+            Self::Flite { bin } => serde_json::json!({
+                "kind": "flite",
+                "bin": bin,
             }),
         }
     }
@@ -231,7 +245,7 @@ pub fn voice_status() -> VoiceStatus {
 /// env) keeps backend resolution testable without mutating the
 /// global `PATH`, which parallel tests in this binary rely on
 /// (e.g. `git` spawning).
-fn find_on_path_in(name: &str, path_var: &std::ffi::OsStr) -> Option<String> {
+pub(crate) fn find_on_path_in(name: &str, path_var: &std::ffi::OsStr) -> Option<String> {
     for dir in std::env::split_paths(path_var) {
         let candidate = dir.join(name);
         if candidate.is_file() {
@@ -257,8 +271,9 @@ fn find_on_path_in(name: &str, path_var: &std::ffi::OsStr) -> Option<String> {
 /// Resolve the local TTS backend in the documented order:
 /// `espeak(-ng)` first (explicit env bin wins, else `PATH`), then
 /// `piper` (explicit env bin or `PATH`, plus the required model
-/// file). `None` = no backend on this machine — callers surface an
-/// honest `Unsupported`, never a fake synthesis.
+/// file), then `flite` (explicit env bin or `PATH`). `None` = no
+/// backend on this machine — callers surface an honest
+/// `Unsupported`, never a fake synthesis.
 #[must_use]
 pub fn detect_tts_backend() -> Option<TtsBackend> {
     detect_tts_backend_with(std::env::var("PATH").ok().as_deref())
@@ -289,6 +304,16 @@ pub fn detect_tts_backend_with(path_var: Option<&str>) -> Option<TtsBackend> {
     {
         return Some(TtsBackend::Piper { bin, model });
     }
+    if let Some(explicit) = env_nonempty(TTS_FLITE_BIN_ENV)
+        && Path::new(&explicit).is_file()
+    {
+        return Some(TtsBackend::Flite { bin: explicit });
+    }
+    // Explicit-but-missing env bin: fall through to PATH lookup
+    // rather than pretending it is usable.
+    if let Some(bin) = path_var.and_then(|p| find_on_path_in("flite", p.as_ref())) {
+        return Some(TtsBackend::Flite { bin });
+    }
     None
 }
 
@@ -299,6 +324,8 @@ pub fn detect_tts_backend_with(path_var: Option<&str>) -> Option<TtsBackend> {
 ///   argv element (no shell, so quotes/metacharacters are inert).
 /// - piper: argv `[--model <m> --output-file <wav>]` with the text
 ///   on stdin, which is piper's real interface.
+/// - flite: `<bin> -t <text> -o <wav>` — text as a single argv
+///   element (flite's real CLI), WAV written to the `-o` path.
 pub(crate) fn speak_argv(backend: &TtsBackend, wav_path: &Path, text: &str) -> Vec<String> {
     match backend {
         TtsBackend::Espeak { bin } => {
@@ -319,6 +346,13 @@ pub(crate) fn speak_argv(backend: &TtsBackend, wav_path: &Path, text: &str) -> V
             "--model".to_owned(),
             model.clone(),
             "--output-file".to_owned(),
+            wav_path.to_string_lossy().into_owned(),
+        ],
+        TtsBackend::Flite { bin } => vec![
+            bin.clone(),
+            "-t".to_owned(),
+            text.to_owned(),
+            "-o".to_owned(),
             wav_path.to_string_lossy().into_owned(),
         ],
     }
@@ -465,7 +499,8 @@ impl Tool for VoiceTranscribeTool {
 
 /// `voice.speak` — synthesize speech to a WAV file with a locally
 /// installed TTS binary (`espeak-ng`/`espeak` in `PATH`, then
-/// `piper`), or honestly `Unsupported` when no backend exists.
+/// `piper`, then `flite`), or honestly `Unsupported` when no
+/// backend exists.
 /// The output path is cwd-confined; no network is used.
 ///
 /// The unit struct is the production tool (env/PATH detection).
@@ -530,8 +565,9 @@ impl Tool for VoiceSpeakTool {
             name: "voice.speak".to_owned(),
             description: "Synthesize speech from text into a WAV file using a locally \
                  installed TTS binary (espeak-ng/espeak first, then piper with \
-                 PRIMECORTEX_TTS_PIPER_MODEL; explicit PRIMECORTEX_TTS_ESPEAK_BIN / \
-                 PRIMECORTEX_TTS_PIPER_BIN win over PATH). Without a local backend \
+                 PRIMECORTEX_TTS_PIPER_MODEL, then flite; explicit \
+                 PRIMECORTEX_TTS_ESPEAK_BIN / PRIMECORTEX_TTS_PIPER_BIN / \
+                 PRIMECORTEX_TTS_FLITE_BIN win over PATH). Without a local backend \
                  this honestly returns Unsupported — audio is never fabricated and \
                  no network is used. The WAV path is confined to the workspace."
                 .to_owned(),
@@ -573,7 +609,8 @@ impl Tool for VoiceSpeakTool {
             PrimeCortexError::Unsupported(
                 "voice.speak has no local TTS backend on this machine: looked for \
                  espeak-ng/espeak in PATH (or PRIMECORTEX_TTS_ESPEAK_BIN), then piper \
-                 in PATH (or PRIMECORTEX_TTS_PIPER_BIN) with PRIMECORTEX_TTS_PIPER_MODEL; \
+                 in PATH (or PRIMECORTEX_TTS_PIPER_BIN) with PRIMECORTEX_TTS_PIPER_MODEL, \
+                 then flite in PATH (or PRIMECORTEX_TTS_FLITE_BIN); \
                  none was found — install one of them (see `primecortex voice status`)"
                     .to_owned(),
             )

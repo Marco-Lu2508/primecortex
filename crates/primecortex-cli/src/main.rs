@@ -518,6 +518,9 @@ struct Flags {
     /// Cross-harness probe for `bench` (`--external`): report foreign
     /// binaries as installed/not-installed (never spawns them here).
     external: bool,
+    /// Probe-only `bench` (`--probe-only`): report foreign harnesses
+    /// as installed/not-installed and exit 0 — no fake scenarios run.
+    probe_only: bool,
     /// `--harness` (wave: force the spawned-wave path with bus display).
     harness: bool,
     /// `--focus TEXT` (refine: narrows the reflector's attention).
@@ -648,6 +651,7 @@ fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
             "--latest" => flags.latest = true,
             "--force" => flags.force = true,
             "--external" => flags.external = true,
+            "--probe-only" => flags.probe_only = true,
             "--approve-all" => flags.approve_all = true,
             "--deny-gated" => flags.deny_gated = true,
             "--vector" => flags.vector = true,
@@ -4147,7 +4151,7 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   goal \"<text>\" [--session ID]|goal show [--session ID]|goal clear [--session ID]   (durable autonomy goal + goal turn)\n\
   wave \"<prompt>\" [--agents N] [--cwd DIR] [--data-dir DIR] [--fake]   (parallel subagent wave, JSON outcomes; Ctrl-C cancels)\n\
   rollback [--session ID] [--latest|<checkpoint-id>] [--cwd DIR]   (list/restore filesystem checkpoints)\n\
-  eval|bench|serve [--acp] [...flags]|acp [...flags]   (ACP stdio server; Dirigent launches `serve --acp`)\n\
+  eval|bench [--external] [--probe-only]|serve [--acp] [...flags]|acp [...flags]   (ACP stdio server; Dirigent launches `serve --acp`; bench --probe-only reports installed/not-installed per harness and exits 0)\n\
 Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_PROVIDER, PRIMECORTEX_REASONING, PRIMECORTEX_DATA_DIR, PRIMECORTEX_CONFIG, PRIMECORTEX_ROLE, PRIMECORTEX_MAX_CONTEXT_TOKENS, PRIMECORTEX_KEEP_RECENT, PRIMECORTEX_EMBEDDER, PRIMECORTEX_EMBEDDING_MODEL, PRIMECORTEX_PERSONALITY, PRIMECORTEX_PERSONALITY_FILE, PRIMECORTEX_LEARNING (0=off), PRIMECORTEX_PAGE_BUDGET, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION";
 
 #[tokio::main]
@@ -4263,8 +4267,25 @@ async fn main() -> anyhow::Result<()> {
         "reflect" => cmd_reflect(args).await?,
         "playbook" => cmd_playbook(args).await?,
         "bench" => {
-            // Cross-harness fake bench (--external probes foreign CLIs honestly).
+            // Cross-harness fake bench (--external probes foreign CLIs honestly;
+            // --probe-only reports the probe alone and always exits 0).
             let flags = parse_flags(args)?;
+            if flags.probe_only {
+                for harness in primecortex_eval::ExternalHarness::known() {
+                    match harness.probe() {
+                        Some(path) => {
+                            println!("external {}: installed ({})", harness.name, path.display());
+                        }
+                        None => {
+                            println!("external {}: not installed", harness.name);
+                        }
+                    }
+                }
+                // Exit 0 even when nothing is installed: a probe is a
+                // report, not a measurement. Default bench behaviour
+                // (fake scenarios + mean gate) is unchanged below.
+                return Ok(());
+            }
             let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
             let cwd = cwd(&flags);
             let mut fake = FakeProvider::text_only("ready");
@@ -4298,10 +4319,13 @@ async fn main() -> anyhow::Result<()> {
             println!("mean: {mean:.3}");
             if flags.external {
                 for harness in primecortex_eval::ExternalHarness::known() {
-                    if harness.is_installed() {
-                        println!("external {}: installed ({})", harness.name, harness.binary);
-                    } else {
-                        println!("external {}: not installed", harness.name);
+                    match harness.probe() {
+                        Some(path) => {
+                            println!("external {}: installed ({})", harness.name, path.display());
+                        }
+                        None => {
+                            println!("external {}: not installed", harness.name);
+                        }
                     }
                 }
             }
