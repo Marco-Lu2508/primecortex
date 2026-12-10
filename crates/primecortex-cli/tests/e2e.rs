@@ -2154,3 +2154,149 @@ fn learning_opt_out_and_page_budget_cli() {
 
     let _ = std::fs::remove_dir_all(&data);
 }
+
+/// `skills extract` distills exactly ONE inactive candidate from a
+/// transcript (--text and stdin variants); the candidate is listed
+/// but never selectable until eval-gated promotion.
+#[test]
+fn skills_extract_writes_inactive_candidate() {
+    let data = temp_data("skills-extract");
+
+    // --text variant (fake mode: deterministic heuristic candidate).
+    let out = run(
+        &data,
+        &[
+            "skills",
+            "extract",
+            "extract-demo",
+            "--fake",
+            "--text",
+            "[user] fix the flaky test\n[assistant] reproduced 20 times then fixed the race",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "extract: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("extract-demo"), "id/name printed: {text}");
+    assert!(text.contains("candidate"), "candidate labelled: {text}");
+
+    // On disk: status candidate (inactive), never auto-activated.
+    let on_disk =
+        std::fs::read_to_string(data.join("skills").join("extract-demo").join("SKILL.md"))
+            .expect("skill file");
+    assert!(
+        on_disk.contains("status: candidate"),
+        "inactive on disk: {on_disk}"
+    );
+
+    // List shows it as candidate; select must NOT pick it.
+    let out = run(&data, &["skills", "list"]);
+    assert!(
+        stdout(&out).contains("extract-demo") && stdout(&out).contains("candidate"),
+        "list: {}",
+        stdout(&out)
+    );
+    let out = run(
+        &data,
+        &["skills", "select", "fix the flaky test reproduced race"],
+    );
+    assert!(
+        stdout(&out).contains("no active skill matches"),
+        "candidate must stay unselectable: {}",
+        stdout(&out)
+    );
+
+    // stdin variant (no --text/--file): transcript piped in.
+    let mut child = Command::new(bin())
+        .env_remove("PRIMECORTEX_API_KEY")
+        .env_remove("PRIMECORTEX_DATA_DIR")
+        .env_remove("XDG_DATA_HOME")
+        .args(["skills", "extract", "stdin-demo", "--fake"])
+        .args(["--data-dir", data.to_str().expect("utf8")])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn extract stdin");
+    {
+        use std::io::Write as _;
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin
+            .write_all(b"[user] deploy the service\n[assistant] tagged the release and shipped it")
+            .expect("write transcript");
+    }
+    let out = child.wait_with_output().expect("wait extract stdin");
+    assert!(
+        out.status.success(),
+        "extract stdin: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout(&out).contains("stdin-demo"),
+        "stdin candidate printed: {}",
+        stdout(&out)
+    );
+
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// `playbook curate` runs the ACE curator cycle manually: fresh
+/// lessons fill the playbook (delta merge), and an over-threshold
+/// playbook prunes harmful bullets. Counters are printed.
+#[test]
+fn playbook_curate_fills_and_prunes() {
+    let data = temp_data("playbook-curate");
+    let memory =
+        MemoryStore::open(data.join(primecortex_cli::MEMORY_DB_NAME)).expect("open memory");
+    // 40 healthy playbook entries + 1 harmful>=2 bullet: 41 total
+    // exceeds PLAYBOOK_MAX_ENTRIES, so curate's grow-and-refine fires.
+    for i in 0..40 {
+        let mut e = primecortex_types::MemoryEntry::new(
+            primecortex_types::MemoryKind::Lesson,
+            format!("Topic{i}: unique bullet number {i} [helpful=1 harmful=0]"),
+        );
+        e.tags = vec!["playbook".to_owned()];
+        memory.upsert(&e).expect("seed playbook");
+    }
+    let mut bad = primecortex_types::MemoryEntry::new(
+        primecortex_types::MemoryKind::Lesson,
+        "TopicX: guess fixes blindly [helpful=0 harmful=2]",
+    );
+    bad.tags = vec!["playbook".to_owned()];
+    memory.upsert(&bad).expect("seed harmful");
+    // Fresh lessons (NOT playbook-tagged) become curate candidates.
+    for text in [
+        "always reproduce races before patching",
+        "tag the release before deploying",
+    ] {
+        let e = primecortex_types::MemoryEntry::new(primecortex_types::MemoryKind::Lesson, text);
+        memory.upsert(&e).expect("seed lesson");
+    }
+    drop(memory);
+
+    let out = run(&data, &["playbook", "curate"]);
+    assert!(
+        out.status.success(),
+        "curate: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("added 2"), "lessons filled in: {text}");
+    assert!(text.contains("pruned 1"), "harmful pruned: {text}");
+
+    let out = run(&data, &["playbook", "list"]);
+    let pb = stdout(&out);
+    assert!(
+        pb.contains("always reproduce races"),
+        "lesson now in playbook: {pb}"
+    );
+    assert!(
+        !pb.contains("guess fixes blindly"),
+        "harmful bullet gone: {pb}"
+    );
+
+    let _ = std::fs::remove_dir_all(&data);
+}

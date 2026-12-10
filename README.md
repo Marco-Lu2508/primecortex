@@ -31,16 +31,26 @@ attach a learning layer by default — opt out with
   reflection]` template.
 - **ExpeL**: experience pool (success/failure pairs) + insights
   (ADD/EDIT/UPVOTE/DOWNVOTE, count starts 2, deleted at 0) as
-  `kind=insight` memories, shown by `memory lessons`.
+  `kind=insight` memories, shown by `memory lessons`. Every
+  non-cancelled turn is pooled automatically (deterministic
+  summary, no provider call); a success+failure pair for one task
+  persists one deduped insight.
 - **ACE playbook**: structured bullets
   (`heading/bullet/helpful/harmful`) with Generator/Reflector/Curator
   separation; the Curator merges a deterministic delta and grow-and-
   refine prunes duplicates and `harmful>=2` bullets. Rendered into
-  the system prompt when non-empty.
-- **Voyager composition**: SKILL.md `composition: a, b` injects all
-  active base skills; top-5 retrieval at turn start (keyword by
-  default, cosine blend when vectors are supplied). The 0.7 eval
-  gate applies to compositions too.
+  the system prompt when non-empty; the curator also runs
+  automatically post-turn when the playbook needs refinement, and
+  manually via `playbook curate`.
+- **Voyager skills**: SKILL.md `composition: a, b` injects all
+  active base skills; at turn start the top-3 matching active
+  skills are injected into the system prompt (progressive
+  disclosure: name+description for all, full text only for a
+  strong top-1, hard 6000-char cap; keyword ranking by default,
+  cosine blend when vectors are supplied). The 0.7 eval
+  gate applies to compositions too. `skills extract <name>`
+  distills one inactive candidate from a transcript — promotion
+  stays eval-gated.
 - **MemGPT paging**: `--page-budget N` /
   `$PRIMECORTEX_PAGE_BUDGET` enables explicit, reversible
   `memory.page_in`/`page_out` over the compaction service
@@ -152,13 +162,14 @@ deliberate: tests and probes must never spend a real model call by accident.
 | `memory insight add\|edit\|upvote\|downvote <id>` | ExpeL insight operators (count starts 2, deleted at 0). |
 | `memory reflect [--force]` | Generative-agents reflection when the importance sum crosses the threshold (or forced). |
 | `reflect list [--session ID]\|show <n>` | Episodic reflection buffer (Reflexion). |
-| `playbook list\|show <id>\|prune` | ACE evolving playbook (heading/bullet/helpful/harmful). |
+| `playbook list\|show <id>\|prune\|curate` | ACE evolving playbook (heading/bullet/helpful/harmful); `curate` runs the curator cycle over fresh lessons and prints kept/added/merged/pruned. |
 | `memory add [--kind fact\|preference\|lesson\|procedure] "<text>"` | Store one entry (default kind `fact`). |
 | `memory lessons` / `memory list` | Lesson-kind entries / recent entries (default limit 20, max 100). |
 | `skills list` | Installed skills with status (`active`/`candidate`/`archived`). |
 | `skills select "<prompt>"` | Active skills matching the prompt, with scores. |
 | `skills show <name>` | Print the skill document. |
 | `skills promote <name> --score E` | Promote to active only if `E` clears the gate (≥ 0.7 and beats any incumbent) — refused without a score. |
+| `skills extract <name> [--text TEXT\|--file PATH]` | Distill one INACTIVE candidate skill from a transcript (`--text`, `--file`, or stdin; role-tagged lines). Promotion stays eval-gated via `skills promote`. |
 | `voice status` | Offline STT/TTS configuration probe (`PRIMECORTEX_WHISPER_BIN`/`_MODEL`, TTS backend detection for `espeak-ng`/`espeak`/`piper`/`flite` incl. found paths): prints what is set and present. Never calls a model. |
 | `voice speak "<text>" [--out PATH]` | Real TTS: synthesizes `text` to a WAV (default `speak.wav`, cwd-confined) via a local `espeak-ng`/`espeak`, `piper`, or `flite` binary; honest `Unsupported` (exit 1) without one. No network. |
 | `web [--port N] [--host ADDR] [--data-dir DIR] [--fake] [--self-refine N] [--delegation-depth N]` | HTTP server from the same binary: embedded web UI (session list, streaming chat, tool cards, approval buttons, `@`-mention picker, Personal Assistants, background counter, remote-control panel), `/api/sessions…` JSON API, delegation task cards and the OpenAI-compatible `/v1/models` + `/v1/chat/completions` (streaming SSE). Loopback-only by default; `PRIMECORTEX_WEB_TOKEN` gates `/api`+`/v1`. Plain HTTP — TLS belongs to a reverse proxy in front. Ctrl-C stops. |
