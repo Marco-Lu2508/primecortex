@@ -397,12 +397,12 @@ impl JobRegistry {
         // Serialize id generation + insert so concurrent creates with
         // the same label cannot collide on the counter read.
         let _guard = self.mutation_lock.lock().await;
-        if let Some(ctx) = &new.context_from {
-            if self.store.get(ctx)?.is_none() {
-                return Err(ScheduleError::Job(format!(
-                    "context_from job {ctx} not found"
-                )));
-            }
+        if let Some(ctx) = &new.context_from
+            && self.store.get(ctx)?.is_none()
+        {
+            return Err(ScheduleError::Job(format!(
+                "context_from job {ctx} not found"
+            )));
         }
         let n = self
             .counter

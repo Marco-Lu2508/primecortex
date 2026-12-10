@@ -231,10 +231,10 @@ fn render_body(body: &[u8], content_type: Option<&str>) -> Result<(String, &'sta
         let text = html_to_text(&html);
         let title = extract_title(&html);
         let mut rendered = text;
-        if let Some(title) = title {
-            if !rendered.starts_with(&title) {
-                rendered = format!("{title}\n{rendered}");
-            }
+        if let Some(title) = title
+            && !rendered.starts_with(&title)
+        {
+            rendered = format!("{title}\n{rendered}");
         }
         return Ok((rendered, "html_text"));
     }

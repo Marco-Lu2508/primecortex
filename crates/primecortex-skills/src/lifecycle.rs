@@ -38,14 +38,12 @@ pub fn promote_if_better(candidate: &mut Skill, incumbent: Option<&Skill>, score
     if score < PROMOTION_THRESHOLD {
         return false;
     }
-    if let Some(inc) = incumbent {
-        if inc.is_usable() {
-            if let Some(inc_score) = inc.eval_score {
-                if score <= inc_score {
-                    return false;
-                }
-            }
-        }
+    if let Some(inc) = incumbent
+        && inc.is_usable()
+        && let Some(inc_score) = inc.eval_score
+        && score <= inc_score
+    {
+        return false;
     }
     candidate.status = SkillStatus::Active;
     candidate.eval_score = Some(score);

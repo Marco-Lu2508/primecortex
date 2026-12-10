@@ -9,9 +9,8 @@
 //! direct-exposure tools only — deferred/codemode/hidden are
 //! config-ready but register nothing (and say so in the report).
 //!
-//! `rmcp` is pinned to 2.2.0: crates.io latest (3.13.0) requires
-//! rustc 1.88 while this workspace's MSRV is 1.85 (checked 2026-12-09);
-//! raise both together. Both transports are real: stdio
+//! `rmcp` is pinned to 3.13 (workspace MSRV 1.89; raise both together —
+//! see `docs/MSRV-UPGRADE.md`). Both transports are real: stdio
 //! ([`McpClient::connect_stdio`]) and streamable HTTP over reqwest
 //! ([`McpClient::connect_http`], feature
 //! `transport-streamable-http-client-reqwest`); [`McpClient::connect`]
@@ -111,10 +110,10 @@ impl McpClient {
             return Self::connect_stdio(server).await;
         };
         let mut config = StreamableHttpClientTransportConfig::with_uri(url.clone());
-        if let Some(token) = auth_header {
-            if !token.is_empty() {
-                config = config.auth_header(token.clone());
-            }
+        if let Some(token) = auth_header
+            && !token.is_empty()
+        {
+            config = config.auth_header(token.clone());
         }
         let transport = StreamableHttpClientTransport::<reqwest_013::Client>::with_client(
             reqwest_013::Client::new(),

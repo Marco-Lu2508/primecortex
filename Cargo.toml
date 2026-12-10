@@ -16,7 +16,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "Apache-2.0"
 repository = "https://github.com/Marco-Lu2508/primecortex"
 homepage = "https://github.com/Marco-Lu2508/primecortex"
@@ -56,11 +56,11 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 bytes = "1"
 # Role-routing config format (provider crate; latest 1.2.3 checked 2026-12-09, MSRV 1.85 ok)
 toml = "1.2.3"
-# Official MCP Rust SDK, stdio client (crates.io latest 3.13.0 checked 2026-12-09 needs
-# rustc 1.88; 2.2.0 is the newest line compatible with workspace MSRV 1.85 — raise both together)
+# Official MCP Rust SDK, stdio client (crates.io latest 3.13.0, needs rustc 1.88;
+# workspace MSRV raised to 1.89 together with this pin — see docs/MSRV-UPGRADE.md)
 # Feature `transport-streamable-http-client-reqwest` adds the real streamable-HTTP client
-# transport (same 2.2.0 pin) used by `McpTransport::Http`; it pulls in rmcp's own reqwest 0.13.
-rmcp = { version = "=2.2.0", default-features = false, features = ["client", "server", "transport-child-process", "transport-async-rw", "transport-io", "transport-streamable-http-client-reqwest", "transport-streamable-http-server", "transport-streamable-http-server-session"] }
+# transport used by `McpTransport::Http`; it pulls in rmcp's own reqwest 0.13.
+rmcp = { version = "3.13", default-features = false, features = ["client", "server", "transport-child-process", "transport-async-rw", "transport-io", "transport-streamable-http-client-reqwest", "transport-streamable-http-server", "transport-streamable-http-server-session"] }
 # PTY for interactive shell sessions (shell.open/write/read/kill; crates.io 0.9.0 checked
 # 2026-12-09, edition 2018, no rust-version floor above MSRV 1.85 — pinned exactly).
 portable-pty = "=0.9.0"
@@ -72,11 +72,12 @@ chrono-tz = "0.10.4"
 # CancellationToken for wave/ACP cancel propagation (orchestrate)
 tokio-util = "0.7.20"
 # SQLite sessions (bundled, same pin as primecortex-memory; local-first store)
-rusqlite = { version = "0.32", features = ["bundled"] }
-# TUI (primecortex-cli `tui`): crates.io latest ratatui 0.30.2 checked 2026-12-09
-# needs rustc 1.88 > workspace MSRV 1.85; 0.29.0 is the newest MSRV-1.85-compatible
-# line (rust-version 1.74) — raise both together.
-ratatui = "=0.29.0"
-# Terminal input backend for ratatui 0.29 (its crossterm dependency line).
+# rusqlite 0.41 needs rustc 1.89 and bundles libsqlite3-sys with SQLite >= 3.54
+# (fixes RUSTSEC-2026-0459) — see docs/MSRV-UPGRADE.md.
+rusqlite = { version = "0.41", features = ["bundled"] }
+# TUI (primecortex-cli `tui`): crates.io latest ratatui 0.30.2 needs rustc 1.88;
+# workspace MSRV raised to 1.89 together with this pin.
+ratatui = "0.30"
+# Terminal input backend for ratatui 0.30 (its crossterm ^0.29 dependency line).
 # `event-stream` enables the async EventStream the TUI loop polls.
-crossterm = { version = "=0.28.1", features = ["event-stream"] }
+crossterm = { version = "0.29", features = ["event-stream"] }

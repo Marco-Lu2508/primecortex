@@ -20,11 +20,11 @@ jobs:
   deny:
     name: cargo-deny
     runs-on: ubuntu-latest
-    # KNOWN RED as of 2026-12-09: three advisories trace to the deliberate
-    # MSRV pins (rmcp 2.2.0, rusqlite 0.32, workspace MSRV 1.85) -- see the
-    # OPEN note in deny.toml. The job is not optional or ignored; it turns
-    # green once MSRV is raised and both crates move. Until then a red
-    # deny job is the honest signal, not a CI bug.
+    # RESOLVED 2026-12-10 (MSRV 1.89 wave): the three advisories that traced
+    # to the deliberate MSRV pins (rmcp 2.2.0, rusqlite 0.32, workspace MSRV
+    # 1.85) are gone -- rmcp is on 3.13, rusqlite on 0.41 (bundled SQLite
+    # >= 3.54), workspace MSRV 1.89. See the RESOLVED note in deny.toml and
+    # docs/MSRV-UPGRADE.md.
     steps:
       - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2

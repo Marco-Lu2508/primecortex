@@ -1,9 +1,11 @@
-# MSRV-Upgrade: Rust 1.85 → 1.89, rmcp 2.2 → 3.13, rusqlite 0.32 → aktuell
+# MSRV-Upgrade: durchgeführt (Rust 1.85 → 1.89)
 
-> **Status: NICHT durchgeführt (Stand 2026-12-10).** Dieses Dokument beschreibt
-> die exakte Schrittfolge für den späteren Upgrade. Es ändert **keine**
-> Versions-Pins. Die Advisories, die den Upgrade motivieren, sind in
-> `deny.toml` ehrlich als offen dokumentiert (keine Vuln-Ignores):
+> **Status: DURCHGEFÜHRT (Stand 2026-12-10, feat/pc5-msrv).** Workspace-MSRV
+> ist 1.89; rmcp 3.13, rusqlite 0.41 (bundled SQLite ≥ 3.54), ratatui 0.30,
+> crossterm 0.29. Die drei Advisories unten sind behoben — in `deny.toml`
+> steht jetzt ein RESOLVED-Vermerk statt des OFFEN-Blocks, ohne zusätzliche
+> Ignores. `cargo deny check` ist grün. Die untenstehende Schrittfolge ist
+> der nachvollziehbare Vollzugspfad; als Ist-Doku bleibt der Status.
 >
 > | Advisory | Betrifft | Gefixt in | Benötigt |
 > |---|---|---|---|
@@ -11,8 +13,23 @@
 > | RUSTSEC-2026-0462 | rmcp 2.2.0 | rmcp 3.9.0 | rustc ≥ 1.88 |
 > | RUSTSEC-2026-0459 | libsqlite3-sys via rusqlite 0.32 (< SQLite 3.54.0) | rusqlite 0.41 | rustc ≥ 1.89 |
 >
-> `cargo deny check` ist bis dahin **bewusst rot** (siehe OFFEN-Vermerk in
-> `deny.toml`). Ein grüner Deny-Lauf via Ignores würde echte Findings verstecken.
+> `cargo deny check` wurde **grün** (MSRV-1.89-Welle, 2026-12-10):
+> 0457/0462/0459 sind weg, keine Vuln-Ignores eingetragen. Die zwei
+> chrono/unmaintained-Ignores bleiben unverändert, bis der Ersatz landet.
+
+## Durchgeführte API-Anpassungen (rmcp 2.2 → 3.13)
+
+- Serverseitig (`fake_server.rs`): `ServerHandler::call_tool` gibt jetzt
+  `CallToolResponse::Complete(CallToolResult)` zurück (statt direkt
+  `CallToolResult`); `get_info` liefert `ServerConfig` (Alias von
+  `InitializeResult`) statt des deprecated `ServerInfo`. Clientseitig
+  bleibt `Peer::call_tool` bei `CallToolResult` — kein Bruch.
+- Streamable-HTTP-Test-Fixture (`mcp_bridge/mod.rs`):
+  `StreamableHttpServerConfig::with_stateful_mode(false)` → Feld
+  `legacy_session_mode = false` via `.with_legacy_session_mode(false)`.
+- Zusätzlich 26× `clippy::collapsible_if` (rustc-1.100-Lint, entfällt auf
+  älteren Toolchains) auf Let-Chains (`if let … && …`) zusammengefasst —
+  verhaltensneutral, MSRV 1.89 trägt Let-Chains.
 
 ## Warum 1.89 (nicht 1.88)
 

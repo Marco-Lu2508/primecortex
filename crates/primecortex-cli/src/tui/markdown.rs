@@ -154,11 +154,11 @@ fn push_text(spans: &mut Vec<MdSpan>, text: &str, style: SpanStyle) {
     if text.is_empty() {
         return;
     }
-    if let Some(last) = spans.last_mut() {
-        if last.style == style {
-            last.text.push_str(text);
-            return;
-        }
+    if let Some(last) = spans.last_mut()
+        && last.style == style
+    {
+        last.text.push_str(text);
+        return;
     }
     spans.push(span(text, style));
 }

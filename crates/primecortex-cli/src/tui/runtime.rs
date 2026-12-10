@@ -123,15 +123,14 @@ impl SessionSink for TuiPersistSink {
         _steps: usize,
     ) -> primecortex_types::Result<()> {
         let mut session = self.session.clone();
-        if session.title.is_none() {
-            if let Some(first) = history
+        if session.title.is_none()
+            && let Some(first) = history
                 .iter()
                 .find(|m| m.role == primecortex_types::Role::User)
-            {
-                let title: String = first.plain_text().chars().take(80).collect();
-                if !title.is_empty() {
-                    session.title = Some(title);
-                }
+        {
+            let title: String = first.plain_text().chars().take(80).collect();
+            if !title.is_empty() {
+                session.title = Some(title);
             }
         }
         session.updated_at = chrono::Utc::now().timestamp();
