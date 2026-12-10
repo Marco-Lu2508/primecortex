@@ -97,6 +97,118 @@ pub fn builtin_registry() -> ToolRegistry {
     registry
 }
 
+/// Harness profile: which built-in toolset a turn is offered.
+///
+/// Rationale (Welle 4, bericht-5/8/11/12/14): less harness wins only
+/// for frontier models; weak models need a small, disciplined toolset
+/// (Pi 4-tool Pareto, HarnessTax). PrimeCortex previously offered one
+/// fixed toolset to every model — the profile makes the choice
+/// explicit and measurable per model class:
+///
+/// - [`HarnessProfile::Rich`] (default): every built-in, exactly as
+///   before (`builtin_registry` unchanged).
+/// - [`HarnessProfile::Minimal`]: the coding core only —
+///   `fs.read`, `fs.write`, `fs.edit`, `fs.ls`, `shell.run`,
+///   `git.status`, `git.diff`, `git.commit`, `web.fetch`, plus
+///   `memory.recall` when a registry provides it (no built-in of that
+///   name exists today, so the filtered built-in registry yields the
+///   other nine). Note the list tool is named `fs.ls`, not `fs.list`.
+/// - [`HarnessProfile::BashOnly`]: only `shell.run` (skills injection
+///   in the core loop is prompt-side and stays active).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HarnessProfile {
+    /// All built-ins (historical behaviour).
+    #[default]
+    Rich,
+    /// Coding-core subset ([`MINIMAL_PROFILE_TOOLS`]).
+    Minimal,
+    /// Only `shell.run`.
+    BashOnly,
+}
+
+/// Tool names the [`HarnessProfile::Minimal`] profile allows. Names
+/// are matched against the registry actually passed to
+/// [`profiled_registry`]; `memory.recall` is listed so a registry
+/// that registers it (memory tools are wired outside the built-ins)
+/// keeps it under `minimal` instead of silently losing it.
+pub const MINIMAL_PROFILE_TOOLS: &[&str] = &[
+    "fs.read",
+    "fs.write",
+    "fs.edit",
+    "fs.ls",
+    "shell.run",
+    "git.status",
+    "git.diff",
+    "git.commit",
+    "web.fetch",
+    "memory.recall",
+];
+
+/// Tool names the [`HarnessProfile::BashOnly`] profile allows.
+pub const BASH_ONLY_PROFILE_TOOLS: &[&str] = &["shell.run"];
+
+impl HarnessProfile {
+    /// Stable CLI/env name (`rich` | `minimal` | `bash-only`).
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Rich => "rich",
+            Self::Minimal => "minimal",
+            Self::BashOnly => "bash-only",
+        }
+    }
+
+    /// All stable names, for `--profile` error messages.
+    pub const NAMES: [&'static str; 3] = ["rich", "minimal", "bash-only"];
+
+    /// Parse a CLI/env profile name (case-insensitive; `bash_only`
+    /// accepted as an alias of the canonical `bash-only`). `None`
+    /// for anything else — callers turn that into an unsupported
+    /// message, never a panic.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "rich" => Some(Self::Rich),
+            "minimal" => Some(Self::Minimal),
+            "bash-only" | "bash_only" => Some(Self::BashOnly),
+            _ => None,
+        }
+    }
+
+    /// Whether this profile offers tool `name`. `Rich` allows every
+    /// name (including MCP tools loaded into the registry);
+    /// `Minimal`/`BashOnly` allow only their listed core names.
+    #[must_use]
+    pub fn allows(&self, name: &str) -> bool {
+        match self {
+            Self::Rich => true,
+            Self::Minimal => MINIMAL_PROFILE_TOOLS.contains(&name),
+            Self::BashOnly => BASH_ONLY_PROFILE_TOOLS.contains(&name),
+        }
+    }
+}
+
+/// Pure registry filter: build a new registry holding only the
+/// tools `profile` allows, cloned (`Arc`) from `builtins` under
+/// their advertised names (`register_replacing` keeps names stable
+/// for wrapper tools whose own definition name differs).
+///
+/// Deterministic and side-effect free: the input registry is
+/// untouched, and filtering twice is idempotent. `Rich` returns an
+/// equivalent copy (same names, same tool handles).
+#[must_use]
+pub fn profiled_registry(builtins: &ToolRegistry, profile: HarnessProfile) -> ToolRegistry {
+    let mut out = ToolRegistry::new();
+    for def in builtins.definitions() {
+        if profile.allows(&def.name)
+            && let Some(tool) = builtins.get(&def.name)
+        {
+            out.register_replacing(&def.name, tool);
+        }
+    }
+    out
+}
+
 use async_trait::async_trait;
 use primecortex_types::{Result, ToolDefinition, ToolOutput};
 
@@ -117,4 +229,119 @@ pub trait Tool: Send + Sync {
 
     /// Run the tool with validated JSON arguments.
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use primecortex_types::{ToolDefinition, ToolOutput};
+    use std::sync::Arc;
+
+    fn names(reg: &ToolRegistry) -> Vec<String> {
+        reg.definitions().iter().map(|d| d.name.clone()).collect()
+    }
+
+    #[test]
+    fn rich_profile_keeps_every_builtin() {
+        let builtins = builtin_registry();
+        let rich = profiled_registry(&builtins, HarnessProfile::Rich);
+        assert_eq!(names(&rich), names(&builtins));
+        // Spot-check the long tail rich must not lose.
+        for expected in ["code.exec", "browser.fetch", "programmatic", "voice.speak"] {
+            assert!(rich.contains(expected), "rich must keep {expected}");
+        }
+        // Idempotent: filtering a filtered registry changes nothing.
+        let again = profiled_registry(&rich, HarnessProfile::Rich);
+        assert_eq!(names(&again), names(&builtins));
+    }
+
+    #[test]
+    fn minimal_profile_keeps_exact_coding_core() {
+        let builtins = builtin_registry();
+        let minimal = profiled_registry(&builtins, HarnessProfile::Minimal);
+        assert_eq!(
+            names(&minimal),
+            [
+                "fs.edit",
+                "fs.ls",
+                "fs.read",
+                "fs.write",
+                "git.commit",
+                "git.diff",
+                "git.status",
+                "shell.run",
+                "web.fetch",
+            ],
+            "minimal = coding core without memory.recall (no such built-in exists)"
+        );
+        assert!(!minimal.contains("code.exec"));
+        assert!(!minimal.contains("fs.grep"));
+    }
+
+    #[test]
+    fn bash_only_profile_keeps_only_shell_run() {
+        let builtins = builtin_registry();
+        let bash = profiled_registry(&builtins, HarnessProfile::BashOnly);
+        assert_eq!(names(&bash), ["shell.run"]);
+    }
+
+    /// Minimal named tool for synthetic-registry tests.
+    struct NamedTool(&'static str);
+    #[async_trait]
+    impl Tool for NamedTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: self.0.to_owned(),
+                description: "synthetic".to_owned(),
+                parameters: serde_json::json!({}),
+                requires_approval: false,
+                mutates: false,
+            }
+        }
+        async fn run(
+            &self,
+            _ctx: &ToolContext,
+            _arguments: serde_json::Value,
+        ) -> Result<ToolOutput> {
+            Ok(ToolOutput::ok(serde_json::json!(self.0)))
+        }
+    }
+
+    #[test]
+    fn minimal_profile_keeps_memory_recall_when_present() {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(NamedTool("memory.recall")));
+        reg.register(Arc::new(NamedTool("fs.read")));
+        reg.register(Arc::new(NamedTool("code.exec")));
+        let minimal = profiled_registry(&reg, HarnessProfile::Minimal);
+        assert_eq!(names(&minimal), ["fs.read", "memory.recall"]);
+        let bash = profiled_registry(&reg, HarnessProfile::BashOnly);
+        assert!(bash.definitions().is_empty(), "bash-only drops both");
+        // The input registry is untouched (pure function).
+        assert_eq!(names(&reg), ["code.exec", "fs.read", "memory.recall"]);
+    }
+
+    #[test]
+    fn profile_parse_round_trips_and_rejects_unknown() {
+        for profile in [
+            HarnessProfile::Rich,
+            HarnessProfile::Minimal,
+            HarnessProfile::BashOnly,
+        ] {
+            assert_eq!(HarnessProfile::parse(profile.as_str()), Some(profile));
+        }
+        assert_eq!(
+            HarnessProfile::parse(" MINIMAL "),
+            Some(HarnessProfile::Minimal)
+        );
+        assert_eq!(
+            HarnessProfile::parse("bash_only"),
+            Some(HarnessProfile::BashOnly)
+        );
+        assert_eq!(HarnessProfile::parse("bogus"), None);
+        assert_eq!(HarnessProfile::parse(""), None);
+        assert!(HarnessProfile::Rich.allows("anything.at-all"));
+        assert!(!HarnessProfile::Minimal.allows("code.exec"));
+        assert!(HarnessProfile::Minimal.allows("memory.recall"));
+    }
 }

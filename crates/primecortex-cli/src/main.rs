@@ -36,8 +36,8 @@ use primecortex_provider::retry::RetryConfig;
 use primecortex_provider::routing::{ModelRole, ProviderRegistry, RoleRoute, RoutingConfig};
 use primecortex_skills::{SkillRegistry, render_skill_md};
 use primecortex_tools::{
-    LoadedMcp, Tool, ToolContext, ToolRegistry, VoiceSpeakTool, builtin_registry, load_mcp_into,
-    mcp_config_path, voice_status,
+    HarnessProfile, LoadedMcp, Tool, ToolContext, ToolRegistry, VoiceSpeakTool, builtin_registry,
+    load_mcp_into, mcp_config_path, profiled_registry, voice_status,
 };
 use primecortex_types::{
     ContentPart, MemoryEntry, MemoryKind, Message, PrimeCortexError, Role, Session, SessionId,
@@ -396,6 +396,18 @@ fn registry() -> Arc<ToolRegistry> {
 /// - individual server connect failures are reported on stderr and
 ///   recorded in the handle — they never abort the agent.
 async fn registry_with_mcp(data: &Path) -> anyhow::Result<(Arc<ToolRegistry>, LoadedMcp)> {
+    registry_with_mcp_for(data, HarnessProfile::Rich).await
+}
+
+/// Like [`registry_with_mcp`], then filtered through
+/// [`profiled_registry`]: under `minimal`/`bash-only` MCP tools are
+/// dropped too (none of their names are on the profile allowlists) —
+/// the profile is the whole offered toolset, not built-ins only.
+/// `Rich` is the identity (historical behaviour).
+async fn registry_with_mcp_for(
+    data: &Path,
+    profile: HarnessProfile,
+) -> anyhow::Result<(Arc<ToolRegistry>, LoadedMcp)> {
     let mut reg = builtin_registry();
     let loaded = load_mcp_into(data, &mut reg)
         .await
@@ -415,7 +427,49 @@ async fn registry_with_mcp(data: &Path) -> anyhow::Result<(Arc<ToolRegistry>, Lo
     for (name, error) in &loaded.failures {
         eprintln!("mcp: server {name} failed to load: {error}");
     }
-    Ok((Arc::new(reg), loaded))
+    Ok((Arc::new(profiled_registry(&reg, profile)), loaded))
+}
+
+/// Resolve the harness profile from an explicit flag value and an
+/// env value (`--profile` wins over `$PRIMECORTEX_PROFILE`; neither
+/// set = `rich`, the historical default). An unknown name is an
+/// `Err` carrying the supported list — callers decide between a
+/// loud exit-2 ([`profile_or_exit2`], validated commands) and a
+/// documented fallback (unvalidated helper paths). Pure function.
+fn resolve_profile_from(flag: Option<&str>, env: Option<&str>) -> Result<HarnessProfile, String> {
+    let raw = flag.or(env);
+    match raw {
+        None => Ok(HarnessProfile::Rich),
+        Some(v) => HarnessProfile::parse(v).ok_or_else(|| {
+            format!(
+                "unsupported --profile {v:?} (supported: {}; \
+                 also via env PRIMECORTEX_PROFILE)",
+                HarnessProfile::NAMES.join(", ")
+            )
+        }),
+    }
+}
+
+/// [`resolve_profile_from`] for one invocation's flags + env.
+fn resolve_profile(flags: &Flags) -> Result<HarnessProfile, String> {
+    resolve_profile_from(
+        flags.profile.as_deref(),
+        env_nonempty("PRIMECORTEX_PROFILE").as_deref(),
+    )
+}
+
+/// Validated profile resolution for agent-building commands
+/// (run/repl/wave/eval): an unknown `--profile`/`$PRIMECORTEX_PROFILE`
+/// value prints the unsupported message with the supported list and
+/// exits 2 — never a panic, never a silent `rich` fallback.
+fn profile_or_exit2(flags: &Flags) -> HarnessProfile {
+    match resolve_profile(flags) {
+        Ok(profile) => profile,
+        Err(message) => {
+            eprintln!("error: {message}");
+            std::process::exit(2);
+        }
+    }
 }
 
 fn agent_config(reasoning_override: Option<&str>) -> AgentConfig {
@@ -441,15 +495,28 @@ fn agent_config_for(reasoning_override: Option<&str>, personality: Option<&str>)
         reasoning_effort: reasoning,
         personality,
         self_refine_rounds,
+        // Env profile as the global default for helper paths that
+        // build configs without Flags (TUI factory, ACP). Unknown
+        // env values fall back to rich HERE; the validated commands
+        // (run/repl/wave/eval) exit 2 via profile_or_exit2 first.
+        profile: resolve_profile_from(None, env_nonempty("PRIMECORTEX_PROFILE").as_deref())
+            .unwrap_or_default(),
         ..AgentConfig::default()
     }
 }
 
 fn flags_agent_config(flags: &Flags) -> AgentConfig {
-    with_self_refine(
+    let mut cfg = with_self_refine(
         agent_config_for(flags.reasoning.as_deref(), flags.personality.as_deref()),
         flags.self_refine,
-    )
+    );
+    // --profile (else env, else rich) is the single flags wiring
+    // point: build_agent (run/repl), wave and bench all reach it,
+    // and AgentConfig::profile makes Agent::new filter the toolset.
+    // Validated commands already exited 2 on an unknown value; the
+    // unwrap_or_default here only guards unvalidated helper paths.
+    cfg.profile = resolve_profile(flags).unwrap_or_default();
+    cfg
 }
 
 /// Layer the `--self-refine N` flag onto an [`AgentConfig`]
@@ -569,6 +636,10 @@ struct Flags {
     text: Option<String>,
     /// Transcript file path for `skills extract` (`--file`).
     file: Option<String>,
+    /// Harness profile (`--profile rich|minimal|bash-only`, else
+    /// `$PRIMECORTEX_PROFILE`, else `rich`). Raw string here;
+    /// validated by [`profile_or_exit2`] on agent-building commands.
+    profile: Option<String>,
 }
 
 fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
@@ -687,6 +758,10 @@ fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
             "--personality" => {
                 i += 1;
                 flags.personality = args.get(i).cloned();
+            }
+            "--profile" => {
+                i += 1;
+                flags.profile = args.get(i).cloned();
             }
             "--session" => {
                 i += 1;
@@ -815,6 +890,8 @@ fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
                     flags.page_budget = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--personality=") {
                     flags.personality = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--profile=") {
+                    flags.profile = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--session=") {
                     flags.session = Some(v.to_owned());
                 } else if other == "--" {
@@ -1004,6 +1081,12 @@ fn build_agent(
 fn print_turn(out: &primecortex_core::TurnOutcome) {
     if !out.text.is_empty() {
         println!("{}", out.text);
+    }
+    if out.quiet_stop {
+        println!("[quiet_stop: turn ended without text or tool calls — not counted as success]");
+    }
+    if out.loop_guard_stopped {
+        println!("[loop_guard: identical tool call repeated — turn aborted]");
     }
     if !out.tools_run.is_empty() {
         println!("[tools: {}]", out.tools_run.join(", "));
@@ -1395,9 +1478,11 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
 
 async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
+    // Unknown --profile/$PRIMECORTEX_PROFILE: exit 2 with the list.
+    let profile = profile_or_exit2(&flags);
     if flags.positional.is_empty() {
         eprintln!(
-            "usage: primecortex run [--cwd DIR] [--model M] [--reasoning E] [--approve-all|--deny-gated] [--data-dir DIR] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD] \"<prompt>\""
+            "usage: primecortex run [--cwd DIR] [--model M] [--reasoning E] [--profile rich|minimal|bash-only] [--approve-all|--deny-gated] [--data-dir DIR] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD] \"<prompt>\""
         );
         std::process::exit(2);
     }
@@ -1408,7 +1493,7 @@ async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
     let dir = data_dir(&flags);
     let store = open_session_store(&dir)?;
     let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
-    let (tools, _mcp) = registry_with_mcp(&dir).await?;
+    let (tools, _mcp) = registry_with_mcp_for(&dir, profile).await?;
     let cwd = cwd(&flags);
     let session = new_session(&provider, &cwd);
     let agent = build_agent(provider, tools, &flags, &store, &session);
@@ -1461,6 +1546,12 @@ async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
         Ok(out) => {
             print_turn(&out);
             println!("session: {}", session.id);
+            // Honest exit codes: a loop-guard abort or a quiet stop
+            // is not a successful run (repl keeps the session alive;
+            // one-shot `run` reports the failure to the caller).
+            if out.loop_guard_stopped || out.quiet_stop {
+                std::process::exit(1);
+            }
             Ok(())
         }
         Err(e) => {
@@ -1472,6 +1563,7 @@ async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
 
 async fn cmd_repl(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
+    let profile = profile_or_exit2(&flags);
     let dir = data_dir(&flags);
     let store = open_session_store(&dir)?;
     let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
@@ -1528,7 +1620,7 @@ async fn cmd_repl(args: &[String]) -> anyhow::Result<()> {
 
     // `_mcp` owns the MCP connections: it must stay alive for the
     // whole repl session (dropping it closes the servers).
-    let (tools, _mcp) = registry_with_mcp(&dir).await?;
+    let (tools, _mcp) = registry_with_mcp_for(&dir, profile).await?;
     let agent = build_agent(provider.clone(), tools, &flags, &store, &session);
     let ctx = ToolContext {
         cwd,
@@ -3721,6 +3813,7 @@ async fn cmd_goal(args: &[String]) -> anyhow::Result<()> {
 /// (children report `cancelled`).
 async fn cmd_wave(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
+    let profile = profile_or_exit2(&flags);
     if flags.positional.is_empty() {
         eprintln!(
             "usage: primecortex wave \"<prompt>\" [--agents N] [--cwd DIR] [--data-dir DIR] [--fake] | wave <label=goal> [...] [--harness]"
@@ -3742,7 +3835,7 @@ async fn cmd_wave(args: &[String]) -> anyhow::Result<()> {
     let agents = flags.agents.unwrap_or(2).clamp(1, 64);
     let dir = data_dir(&flags);
     let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
-    let (tools, _mcp) = registry_with_mcp(&dir).await?;
+    let (tools, _mcp) = registry_with_mcp_for(&dir, profile).await?;
     let cwd = cwd(&flags);
     let mut cfg = flags_agent_config(&flags);
     if let Ok(wave_sessions) = open_session_store(&dir) {
@@ -4239,6 +4332,7 @@ async fn run_one_batch_task(
 /// messages are visible, never hidden.
 async fn cmd_wave_spawned(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
+    let profile = profile_or_exit2(&flags);
     if flags.positional.is_empty() {
         eprintln!(
             "usage: primecortex wave <label=goal> [<label=goal> …] [--fake] [--data-dir DIR] [--cwd DIR]"
@@ -4265,7 +4359,7 @@ async fn cmd_wave_spawned(args: &[String]) -> anyhow::Result<()> {
     }
     let dir = data_dir(&flags);
     let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
-    let (tools, _mcp) = registry_with_mcp(&dir).await?;
+    let (tools, _mcp) = registry_with_mcp_for(&dir, profile).await?;
     let bus = primecortex_orchestrate::MessageBus::new();
     let mut cfg = flags_agent_config(&flags);
     if let Ok(wave_sessions) = open_session_store(&dir) {
@@ -4653,8 +4747,8 @@ async fn cmd_refine(args: &[String]) -> anyhow::Result<()> {
 }
 
 const USAGE: &str = "usage: primecortex <command> [options]\n\
-  run \"<prompt>\" [--cwd DIR] [--model M] [--reasoning E] [--role R] [--config FILE] [--max-context-tokens N] [--keep-recent N] [--approve-all|--deny-gated] [--data-dir DIR] [--fake] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD]\n\
-  repl|chat [<session-id>] [--cwd DIR] [--model M] [--role R] [--config FILE] [--max-context-tokens N] [--data-dir DIR]   (alias: sessions resume <id>)\
+  run \"<prompt>\" [--cwd DIR] [--model M] [--reasoning E] [--role R] [--config FILE] [--profile rich|minimal|bash-only] [--max-context-tokens N] [--keep-recent N] [--approve-all|--deny-gated] [--data-dir DIR] [--fake] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD]\n\
+  repl|chat [<session-id>] [--cwd DIR] [--model M] [--role R] [--config FILE] [--profile rich|minimal|bash-only] [--max-context-tokens N] [--data-dir DIR]   (alias: sessions resume <id>)\
   tui [<session-id>] [--cwd DIR] [--model M] [--role R] [--config FILE] [--max-context-tokens N] [--data-dir DIR] [--approve-all|--deny-gated] [--fake]   (needs a TTY)\n\
   sessions list|show <id>|resume <id>|fork <id> [--at N]|delete <id>|export <id> [--format md|jsonl|transcript-json]|grep \"<query>\" [--limit N] [--role user|assistant|system|tool]|tree [--max-depth N]\n\
   models [--provider …] [--model M]\n\
@@ -4673,11 +4767,11 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   refine [--focus TEXT] [--fake] [--cwd DIR] [--data-dir DIR]   (two-phase harness refinement: plan + apply)\n\
   schedule list|next|add \"<label>\" \"<cron>\" \"<zone>\" \"<prompt>\"|run [--interval SECONDS] [--max-concurrent N] [--catch-up skip|once|catch-up] [--heartbeat SECONDS] [--approve-all|--deny-gated] [--data-dir DIR] [--fake]\n\
   goal \"<text>\" [--session ID]|goal show [--session ID]|goal clear [--session ID]   (durable autonomy goal + goal turn)\n\
-  wave \"<prompt>\" [--agents N] [--cwd DIR] [--data-dir DIR] [--fake]   (parallel subagent wave, JSON outcomes; Ctrl-C cancels)\n\
+  wave \"<prompt>\" [--agents N] [--cwd DIR] [--data-dir DIR] [--fake] [--profile rich|minimal|bash-only]   (parallel subagent wave, JSON outcomes; Ctrl-C cancels)\n\
   rollback [--session ID] [--latest|<checkpoint-id>] [--cwd DIR]   (list/restore filesystem checkpoints)\n\
   eval|bench [--external] [--probe-only]|serve [--acp] [...flags]|acp [...flags]   (ACP stdio server; Dirigent launches `serve --acp`; bench --probe-only reports installed/not-installed per harness and exits 0)\n\
   telegram [--fake] [--data-dir DIR] [--cwd DIR] [--model M] [--approve-all|--deny-gated]   (Telegram bot gateway: long-poll getUpdates, mandatory PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS allowlist, token only from PRIMECORTEX_TELEGRAM_BOT_TOKEN; Ctrl-C stops)\n\
-Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_PROVIDER, PRIMECORTEX_REASONING, PRIMECORTEX_DATA_DIR, PRIMECORTEX_CONFIG, PRIMECORTEX_ROLE, PRIMECORTEX_MAX_CONTEXT_TOKENS, PRIMECORTEX_KEEP_RECENT, PRIMECORTEX_EMBEDDER, PRIMECORTEX_EMBEDDING_MODEL, PRIMECORTEX_PERSONALITY, PRIMECORTEX_PERSONALITY_FILE, PRIMECORTEX_LEARNING (0=off), PRIMECORTEX_PAGE_BUDGET, PRIMECORTEX_TELEGRAM_BOT_TOKEN, PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS, PRIMECORTEX_TELEGRAM_API_BASE, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION";
+Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_PROVIDER, PRIMECORTEX_REASONING, PRIMECORTEX_DATA_DIR, PRIMECORTEX_CONFIG, PRIMECORTEX_ROLE, PRIMECORTEX_MAX_CONTEXT_TOKENS, PRIMECORTEX_KEEP_RECENT, PRIMECORTEX_EMBEDDER, PRIMECORTEX_EMBEDDING_MODEL, PRIMECORTEX_PERSONALITY, PRIMECORTEX_PERSONALITY_FILE, PRIMECORTEX_LEARNING (0=off), PRIMECORTEX_PAGE_BUDGET, PRIMECORTEX_PROFILE (rich|minimal|bash-only), PRIMECORTEX_TELEGRAM_BOT_TOKEN, PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS, PRIMECORTEX_TELEGRAM_API_BASE, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION";
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -4698,8 +4792,14 @@ async fn main() -> anyhow::Result<()> {
         "tui" => cmd_tui(args).await?,
         "eval" => {
             let flags = parse_flags(args)?;
+            // Stable --profile semantics for eval callers: a known
+            // profile filters the scenario toolset below; an unknown
+            // value prints the unsupported message (with the list)
+            // and exits 2 — no panic, no silent rich fallback.
+            let profile = profile_or_exit2(&flags);
             let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
             let mut cfg = agent_config(flags.reasoning.as_deref());
+            cfg.profile = profile;
             // Eval stays bit-stable by default; the learning layer
             // joins only with an explicit paging budget (reflections
             // off in eval — scores must not depend on run history).
@@ -4713,7 +4813,8 @@ async fn main() -> anyhow::Result<()> {
             }
             let cwd = cwd(&flags);
             let scenarios = Scenario::builtin();
-            let report = run_scenarios(provider, registry(), cfg, cwd, &scenarios).await;
+            let eval_tools = Arc::new(profiled_registry(&registry(), profile));
+            let report = run_scenarios(provider, eval_tools, cfg, cwd, &scenarios).await;
             for s in &report.scores {
                 println!("{}: score={:.3} ({} ms)", s.name, s.score, s.millis);
             }
@@ -4971,5 +5072,56 @@ mod learning_builder_tests {
             std::env::remove_var("PRIMECORTEX_LEARNING");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_resolution_precedence_and_unknown() {
+        // Pure resolution: flag > env > rich; unknown = Err with list.
+        assert_eq!(resolve_profile_from(None, None), Ok(HarnessProfile::Rich));
+        assert_eq!(
+            resolve_profile_from(None, Some("minimal")),
+            Ok(HarnessProfile::Minimal)
+        );
+        assert_eq!(
+            resolve_profile_from(Some("bash-only"), Some("minimal")),
+            Ok(HarnessProfile::BashOnly),
+            "flag wins over env"
+        );
+        let err = resolve_profile_from(Some("bogus"), None).expect_err("unknown must fail");
+        assert!(err.contains("unsupported --profile"), "{err}");
+        assert!(err.contains("rich, minimal, bash-only"), "{err}");
+        let err = resolve_profile_from(None, Some("nope")).expect_err("unknown env must fail");
+        assert!(err.contains("unsupported"), "{err}");
+    }
+
+    #[test]
+    fn parse_flags_accepts_profile_forms() {
+        let spaced = parse_flags(&[
+            "--profile".to_owned(),
+            "minimal".to_owned(),
+            "hi".to_owned(),
+        ])
+        .expect("parse spaced");
+        assert_eq!(spaced.profile.as_deref(), Some("minimal"));
+
+        let equals = parse_flags(&["--profile=bash-only".to_owned(), "hi".to_owned()])
+            .expect("parse equals");
+        assert_eq!(equals.profile.as_deref(), Some("bash-only"));
+
+        // Unknown VALUES parse (raw storage); validation is the
+        // command's job (exit 2 / unsupported text), never a parser
+        // bail or panic — this is the stable eval-facing contract.
+        let bogus = parse_flags(&["--profile".to_owned(), "bogus".to_owned()])
+            .expect("bogus value still parses");
+        assert_eq!(bogus.profile.as_deref(), Some("bogus"));
+        assert!(resolve_profile_from(bogus.profile.as_deref(), None).is_err());
+
+        // flags_agent_config carries the resolved profile (env-free
+        // here because the flag is explicit).
+        let cfg = flags_agent_config(&Flags {
+            profile: Some("minimal".to_owned()),
+            ..Flags::default()
+        });
+        assert_eq!(cfg.profile, HarnessProfile::Minimal);
     }
 }
