@@ -288,6 +288,11 @@ fn build_compactor(flags: &Flags) -> Option<Arc<primecortex_core::Compactor>> {
 /// - **Playbook**: loaded once from the memory store
 ///   (`load_playbook`); empty → no section (bit-stable for users
 ///   without playbook entries).
+/// - **Profile facts**: the SAME memory store (opened once here) is
+///   attached as `profile_store`; post-turn extraction of explicitly
+///   stated user/infra facts+preferences runs through the Reviewer
+///   provider (`crate::profile`). Open failure leaves it `None`
+///   (extraction off, turn paths unchanged).
 /// - **Paging**: `--page-budget N` / `$PRIMECORTEX_PAGE_BUDGET`
 ///   (estimated tokens). Composes BEFORE compaction folding and is
 ///   reversible (`memory.page_in`); compaction signatures unchanged.
@@ -303,11 +308,19 @@ fn attach_learning(
     }
     cfg.reflections = Some(Arc::clone(sessions));
     cfg.reflector_provider = Some(reviewer);
-    if let Ok(memory) = open_memory_store(data)
-        && let Ok(entries) = primecortex_memory::load_playbook(&memory)
-        && !entries.is_empty()
-    {
-        cfg.playbook = Some(entries);
+    // One memory-store open serves both the playbook snapshot and
+    // post-turn profile extraction (no second open). `Mutex` because
+    // the rusqlite store is not `Sync` and the Agent is shared
+    // across tasks (see `AgentConfig::profile_store`).
+    if let Ok(memory) = open_memory_store(data) {
+        let memory = Arc::new(std::sync::Mutex::new(memory));
+        cfg.profile_store = Some(Arc::clone(&memory));
+        if let Ok(guard) = memory.lock()
+            && let Ok(entries) = primecortex_memory::load_playbook(&guard)
+            && !entries.is_empty()
+        {
+            cfg.playbook = Some(entries);
+        }
     }
     let paging_budget = flags.page_budget.filter(|b| *b > 0).or_else(|| {
         env_nonempty("PRIMECORTEX_PAGE_BUDGET")
@@ -1115,7 +1128,7 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
     let compactor_for_factory = build_compactor(&flags);
     // Learning layer (one attach per TUI invocation; the factory
     // clones the resolved fields into every session agent).
-    let (learn_reflections, learn_reviewer, learn_playbook, learn_paging) = {
+    let (learn_reflections, learn_reviewer, learn_playbook, learn_paging, learn_profile) = {
         let mut probe = AgentConfig::default();
         let dir_probe = data_dir(&flags);
         attach_learning(
@@ -1130,6 +1143,7 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
             probe.reflector_provider,
             probe.playbook,
             probe.paging_budget,
+            probe.profile_store,
         )
     };
     let store_for_factory_learning = Arc::clone(&store);
@@ -1179,6 +1193,7 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
                     .or_else(|| Some(Arc::clone(&store_for_factory_learning))),
                 reflector_provider: learn_reviewer.clone(),
                 playbook: learn_playbook.clone(),
+                profile_store: learn_profile.clone(),
                 paging_budget: learn_paging,
                 ..AgentConfig::default()
             };
@@ -1187,6 +1202,7 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
                 agent_cfg.reflections = None;
                 agent_cfg.reflector_provider = None;
                 agent_cfg.playbook = None;
+                agent_cfg.profile_store = None;
                 agent_cfg.paging_budget = None;
             }
             let mut agent = Agent::new(turn_provider, registry, agent_cfg);
@@ -4372,6 +4388,10 @@ mod learning_builder_tests {
         );
         assert!(cfg.reflections.is_some());
         assert!(cfg.reflector_provider.is_some());
+        assert!(
+            cfg.profile_store.is_some(),
+            "learning on -> profile store attached (same memory open as playbook)"
+        );
         assert_eq!(cfg.paging_budget, Some(321));
         let playbook = cfg.playbook.expect("playbook loaded");
         assert_eq!(playbook.len(), 1);
@@ -4391,6 +4411,10 @@ mod learning_builder_tests {
         assert!(cfg2.reflections.is_none());
         assert!(cfg2.reflector_provider.is_none());
         assert!(cfg2.playbook.is_none());
+        assert!(
+            cfg2.profile_store.is_none(),
+            "PRIMECORTEX_LEARNING=0 -> no profile store (no extraction)"
+        );
         assert_eq!(cfg2.paging_budget, None);
         unsafe {
             std::env::remove_var("PRIMECORTEX_LEARNING");

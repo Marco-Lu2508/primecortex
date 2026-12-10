@@ -75,6 +75,18 @@ pub struct AgentConfig {
     /// Playbook rendered into the system prompt at turn start
     /// (ACE). `Some(entries)` renders the section; `None` = none.
     pub playbook: Option<Vec<primecortex_memory::PlaybookEntry>>,
+    /// Memory store for automatic user/infra profile extraction
+    /// (see [`crate::profile`]). `Some` enables post-turn extraction
+    /// of explicitly stated `Fact`/`Preference` entries (via the
+    /// SAME `reflector_provider`, never a second one). `None`
+    /// (default) = extraction off — behaviour identical to before.
+    pub profile_store: Option<Arc<std::sync::Mutex<primecortex_memory::MemoryStore>>>,
+    /// Hermes-style nudge interval for profile extraction: run the
+    /// extractor only every Nth completed turn (failure turns always
+    /// extract). `0` = every turn; default
+    /// [`crate::profile::DEFAULT_PROFILE_NUDGE_INTERVAL`] (10).
+    /// Clamped to ≤ 1000 by callers.
+    pub profile_nudge_interval: usize,
     /// Self-Refine iterations (Hermes-style FEEDBACK→REFINE at the
     /// same model): after a cleanly finished turn the model reviews
     /// its own answer; if the feedback says "continue" it refines
@@ -98,6 +110,8 @@ impl std::fmt::Debug for AgentConfig {
             .field("reflections", &self.reflections.is_some())
             .field("reflector_provider", &self.reflector_provider.is_some())
             .field("playbook", &self.playbook.as_ref().map(Vec::len))
+            .field("profile_store", &self.profile_store.is_some())
+            .field("profile_nudge_interval", &self.profile_nudge_interval)
             .field("self_refine_rounds", &self.self_refine_rounds)
             .finish()
     }
@@ -117,10 +131,16 @@ impl Default for AgentConfig {
             reflections: None,
             reflector_provider: None,
             playbook: None,
+            profile_store: None,
+            profile_nudge_interval: crate::profile::DEFAULT_PROFILE_NUDGE_INTERVAL,
             self_refine_rounds: 0,
         }
     }
 }
+
+/// Max existing profile entries rendered into the system prompt
+/// as preferences (see `render_profile_preferences`).
+const MAX_PROFILE_PREFS_IN_PROMPT: usize = 10;
 
 /// Human approval callback: returns true to allow a gated tool call.
 ///
@@ -226,6 +246,9 @@ pub struct Agent {
     provider: Arc<dyn Provider>,
     /// MemGPT paging state for the in-flight turn (page_in/out tools).
     paged_state: std::sync::Mutex<Option<crate::paging::PagedHistory>>,
+    /// Completed (non-cancelled) turns since the last profile
+    /// extraction — Hermes-style nudge counter.
+    profile_turn_counter: std::sync::Mutex<usize>,
     tools: Arc<ToolRegistry>,
     approver: Option<Approver>,
     async_approver: Option<SharedAsyncApprover>,
@@ -243,6 +266,7 @@ impl Agent {
         Self {
             provider,
             paged_state: std::sync::Mutex::new(None),
+            profile_turn_counter: std::sync::Mutex::new(0),
             tools,
             approver: None,
             async_approver: None,
@@ -358,6 +382,22 @@ impl Agent {
                 crate::reflect::recent_reflections_for_prompt(store, &ctx.session_id)
         {
             system.push_str(&crate::reflect::render_reflections(&recent));
+        }
+        // Profile preferences (Letta-light): stored `preference`
+        // entries shape every turn; facts surface via normal recall.
+        // Best effort: a store error (or poisoned lock) renders
+        // nothing, never fails the turn.
+        if let Some(store) = &self.cfg.profile_store
+            && let Ok(guard) = store.lock()
+            && let Ok(prefs) = guard.recall("", 100)
+        {
+            system.push_str(&crate::profile::render_profile_preferences(
+                &prefs
+                    .into_iter()
+                    .filter(|e| e.kind == primecortex_types::MemoryKind::Preference)
+                    .take(MAX_PROFILE_PREFS_IN_PROMPT)
+                    .collect::<Vec<_>>(),
+            ));
         }
         self.hooks.session_start(&ctx.session_id);
         let mut all_text = String::new();
@@ -851,7 +891,17 @@ impl Agent {
     /// Post-turn reflection (best effort): when a reflection store is
     /// configured, write one verbal reflection for this turn. Never
     /// fails the turn (errors are swallowed — reflection is learning,
-    /// not control flow). Cancelled turns do not reflect.
+    /// not control flow). Cancelled turns do not reflect — and do not
+    /// extract profile facts either.
+    ///
+    /// Profile extraction ([`crate::profile`]) runs afterwards:
+    /// when `profile_store` is set AND the Reviewer provider
+    /// (`reflector_provider`) is present, explicitly stated durable
+    /// user/infra facts+preferences are extracted from the transcript
+    /// tail and persisted (deduped). Without a real provider — fake
+    /// mode included — the extractor gets a non-JSON/absent reply and
+    /// persists nothing. Best effort throughout: nothing here may
+    /// fail the turn.
     async fn reflect_after_turn(
         &self,
         history: &[Message],
@@ -859,23 +909,81 @@ impl Agent {
         finished_cleanly: bool,
         cancelled: bool,
     ) {
-        let Some(store) = &self.cfg.reflections else {
-            return;
-        };
         if cancelled {
             return;
         }
-        let outcome = crate::reflect::turn_outcome_label(finished_cleanly, false, false);
-        let provider = match &self.cfg.reflector_provider {
-            Some(p) => Arc::clone(p),
-            None => Arc::new(primecortex_provider::fake::FakeProvider::text_only(
-                "review the turn; repeat what worked.",
-            )),
-        };
-        let reflector = crate::reflect::Reflector::new(provider);
-        let _ = reflector
-            .reflect_on_turn(store, &ctx.session_id, outcome, history, Vec::new())
+        if let Some(store) = &self.cfg.reflections {
+            let outcome = crate::reflect::turn_outcome_label(finished_cleanly, false, false);
+            let provider = match &self.cfg.reflector_provider {
+                Some(p) => Arc::clone(p),
+                None => Arc::new(primecortex_provider::fake::FakeProvider::text_only(
+                    "review the turn; repeat what worked.",
+                )),
+            };
+            let reflector = crate::reflect::Reflector::new(provider);
+            let _ = reflector
+                .reflect_on_turn(store, &ctx.session_id, outcome, history, Vec::new())
+                .await;
+        }
+        self.extract_profile_after_turn(history, finished_cleanly)
             .await;
+    }
+
+    /// Post-turn profile extraction (best effort, never fails the
+    /// turn): Hermes-style nudge — every Nth completed turn
+    /// (`profile_nudge_interval`, default 10; `0` = every turn),
+    /// failure turns ALWAYS extract. Loads the top related existing
+    /// facts for dedup, extracts via the Reviewer provider,
+    /// persists ADD-only (see [`crate::profile`]).
+    async fn extract_profile_after_turn(&self, history: &[Message], finished_cleanly: bool) {
+        let (Some(store), Some(provider)) = (&self.cfg.profile_store, &self.cfg.reflector_provider)
+        else {
+            return;
+        };
+        // `Mutex<MemoryStore>`: the rusqlite connection inside is not
+        // `Sync`, so the raw store cannot sit in an `Arc` on the
+        // shared Agent. Lock briefly per call below; a poisoned lock
+        // skips extraction (best effort, never fails the turn).
+        // NOTE: no FakeProvider fallback here (unlike reflection):
+        // without a configured Reviewer there is no model call at
+        // all — in fake mode the CLI still wires the deterministic
+        // fake as Reviewer, whose non-JSON reply parses to nothing.
+        let interval = self.cfg.profile_nudge_interval.min(1_000);
+        let should_run = if !finished_cleanly || interval == 0 {
+            true
+        } else if let Ok(mut count) = self.profile_turn_counter.lock() {
+            *count += 1;
+            if *count >= interval {
+                *count = 0;
+                true
+            } else {
+                false
+            }
+        } else {
+            true // poisoned counter: extract rather than silently skip
+        };
+        if !should_run {
+            return;
+        }
+        // Transcript tail first: keys the FTS dedup context. The
+        // store lock is NOT held across the provider await (the
+        // guard is not `Send`): recall → drop → extract → lock again
+        // only to persist. A concurrent turn may interleave; ADD-only
+        // + dedup-at-persist keeps that safe.
+        let tail = crate::profile::transcript_tail(history);
+        let existing = {
+            let Ok(guard) = store.lock() else {
+                return; // poisoned store lock: skip, never fail the turn
+            };
+            crate::profile::related_profile_context(&guard, &tail)
+        };
+        let extractor = crate::profile::ProfileExtractor::new(Arc::clone(provider));
+        let facts = extractor.extract(&tail, &existing).await;
+        if !facts.is_empty()
+            && let Ok(guard) = store.lock()
+        {
+            let _ = crate::profile::persist_profile_facts(&guard, &facts);
+        }
     }
 
     /// Snapshot affected paths before a mutating dispatch (best
@@ -2153,5 +2261,265 @@ mod tests {
         assert!(!self_refine_continues("done. No Further Changes Needed."));
         assert!(!self_refine_continues("final: no further changes needed"));
         assert!(self_refine_continues(""));
+    }
+
+    // --- profile extraction wiring (fake providers only, no network) ---
+
+    /// Fake Reviewer that answers EVERY call with the same scripted
+    /// text (reflection AND extraction both consume it). Call count
+    /// is recorded so tests can prove no call happened.
+    struct CountingProvider {
+        text: String,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl Provider for CountingProvider {
+        fn slug(&self) -> &str {
+            "counting-fake"
+        }
+        fn default_model(&self) -> &str {
+            "counting-fake-model"
+        }
+        async fn stream(
+            &self,
+            _req: CompletionRequest,
+        ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>>
+        {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let events = vec![
+                Ok(ProviderEvent::TextDelta(self.text.clone())),
+                Ok(ProviderEvent::Done {
+                    finish_reason: "stop".to_owned(),
+                    prompt_tokens: Some(1),
+                    completion_tokens: Some(1),
+                }),
+            ];
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    #[tokio::test]
+    async fn profile_facts_from_turn1_persist_and_turn2_dedupes() {
+        // Turn 1: the fake Reviewer returns one fact + one preference
+        // as JSON (for BOTH the reflector and the extractor — the
+        // reflection text is irrelevant here, the parsed facts are
+        // what must land in the memory store). Turn 2 returns the
+        // same JSON again: persist must dedupe (no duplicate rows).
+        let memory = Arc::new(std::sync::Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        let reviewer = Arc::new(CountingProvider {
+            text: "[{\"kind\":\"fact\",\"text\":\"Host A betreibt Stack B\",\"importance\":9},\
+                   {\"kind\":\"preference\",\"text\":\"Antworten auf Deutsch\",\"importance\":7}]"
+                .to_owned(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let cfg = AgentConfig {
+            profile_store: Some(Arc::clone(&memory)),
+            profile_nudge_interval: 0, // every turn (default is the Hermes nudge)
+            reflector_provider: Some(reviewer.clone() as Arc<dyn Provider>),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(Arc::new(FakeProvider::text_only("ok")), registry(), cfg);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-profile-e2e".into(),
+        };
+        let mut history = Vec::new();
+        agent
+            .run_turn(
+                &mut history,
+                "Host A betreibt Stack B und antworte auf Deutsch",
+                &ctx,
+            )
+            .await
+            .expect("turn 1");
+        let hits = memory.lock().expect("lock").recall("", 10).expect("recall");
+        assert_eq!(hits.len(), 2, "both facts persisted: {hits:?}");
+        let fact = hits
+            .iter()
+            .find(|e| e.text.contains("Host A"))
+            .expect("fact row");
+        assert_eq!(fact.kind, primecortex_types::MemoryKind::Fact);
+        assert_eq!(fact.importance, Some(9));
+        assert!(
+            fact.tags.iter().any(|t| t == "profile"),
+            "profile tag expected: {:?}",
+            fact.tags
+        );
+        let pref = hits
+            .iter()
+            .find(|e| e.text.contains("Deutsch"))
+            .expect("preference row");
+        assert_eq!(pref.kind, primecortex_types::MemoryKind::Preference);
+        assert_eq!(pref.importance, Some(7));
+
+        // Turn 2 with no new mention: same extractor reply again —
+        // persist must skip both (dedup), store stays at 2 rows.
+        agent
+            .run_turn(&mut history, "und sonst so?", &ctx)
+            .await
+            .expect("turn 2");
+        assert_eq!(
+            memory.lock().expect("lock").len().expect("len"),
+            2,
+            "turn 2 must not duplicate profile facts"
+        );
+        assert!(
+            reviewer.calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "extractor ran on both turns (via the Reviewer provider)"
+        );
+    }
+
+    #[tokio::test]
+    async fn profile_extraction_without_provider_writes_nothing() {
+        // No-network guarantee (fake mode): profile_store set but NO
+        // reflector_provider -> no model call, nothing persisted,
+        // turn still succeeds. Also: with the deterministic fake as
+        // Reviewer its non-JSON reply parses to zero facts.
+        let memory = Arc::new(std::sync::Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        let cfg = AgentConfig {
+            profile_store: Some(Arc::clone(&memory)),
+            reflector_provider: None,
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(Arc::new(FakeProvider::text_only("ok")), registry(), cfg);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-profile-off".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "Host A betreibt Stack B", &ctx)
+            .await
+            .expect("turn");
+        assert!(out.finished_cleanly);
+        assert!(
+            memory.lock().expect("lock").is_empty().expect("empty"),
+            "no provider -> no extraction"
+        );
+
+        // Fake-Reviewer variant: provider present but deterministic
+        // non-JSON text -> parse empty -> nothing persisted.
+        let memory2 = Arc::new(std::sync::Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory2"),
+        ));
+        let cfg2 = AgentConfig {
+            profile_store: Some(Arc::clone(&memory2)),
+            reflector_provider: Some(Arc::new(FakeProvider::text_only(
+                "review the turn; repeat what worked.",
+            ))),
+            ..AgentConfig::default()
+        };
+        let agent2 = Agent::new(Arc::new(FakeProvider::text_only("ok")), registry(), cfg2);
+        let mut history2 = Vec::new();
+        agent2
+            .run_turn(&mut history2, "Host A betreibt Stack B", &ctx)
+            .await
+            .expect("turn 2");
+        assert!(
+            memory2.lock().expect("lock").is_empty().expect("empty2"),
+            "fake non-JSON reply must persist nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn profile_nudge_defers_success_until_interval_failure_extracts_now() {
+        // Hermes nudge: with interval 3, successful turns 1-2 skip
+        // extraction (no Reviewer call), turn 3 extracts. A failure
+        // turn (steps exhausted) extracts immediately regardless.
+        let memory = Arc::new(std::sync::Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        let reviewer = Arc::new(CountingProvider {
+            text: "[{\"kind\":\"fact\",\"text\":\"Host A betreibt Stack B\",\"importance\":9}]"
+                .to_owned(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let cfg = AgentConfig {
+            profile_store: Some(Arc::clone(&memory)),
+            profile_nudge_interval: 3,
+            reflector_provider: Some(reviewer.clone() as Arc<dyn Provider>),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(Arc::new(FakeProvider::text_only("ok")), registry(), cfg);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-profile-nudge".into(),
+        };
+        let mut history = Vec::new();
+        for turn in 1..=2 {
+            agent
+                .run_turn(&mut history, "Host A betreibt Stack B", &ctx)
+                .await
+                .expect("turn");
+            assert_eq!(
+                reviewer.calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "success turn {turn} is before the nudge boundary"
+            );
+            assert!(
+                memory.lock().expect("lock").is_empty().expect("empty"),
+                "nothing extracted yet"
+            );
+        }
+        agent
+            .run_turn(&mut history, "Host A betreibt Stack B", &ctx)
+            .await
+            .expect("turn 3");
+        assert_eq!(
+            reviewer.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "turn 3 hits the nudge boundary (one extraction call)"
+        );
+        assert_eq!(
+            memory.lock().expect("lock").len().expect("len"),
+            1,
+            "fact persisted at boundary"
+        );
+
+        // Failure turn extracts immediately (no interval wait):
+        // exhaust the step budget via a looping tool provider.
+        let memory_f = Arc::new(std::sync::Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory f"),
+        ));
+        let reviewer_f = Arc::new(CountingProvider {
+            text: "[{\"kind\":\"fact\",\"text\":\"Host A betreibt Stack B\",\"importance\":9}]"
+                .to_owned(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let guardrails = crate::guardrails::Guardrails {
+            max_steps: 1,
+            ..Default::default()
+        };
+        let cfg_f = AgentConfig {
+            profile_store: Some(Arc::clone(&memory_f)),
+            profile_nudge_interval: 10,
+            reflector_provider: Some(reviewer_f.clone() as Arc<dyn Provider>),
+            guardrails,
+            ..AgentConfig::default()
+        };
+        // FakeProvider with a tool call loops until steps exhaust.
+        let mut fake = FakeProvider::text_only("ok");
+        fake.tool_calls = vec![primecortex_provider::ToolCallRequest {
+            id: "c1".into(),
+            name: "fs.read".into(),
+            arguments: serde_json::json!({ "path": "note.txt" }),
+        }];
+        let agent_f = Agent::new(Arc::new(fake), registry(), cfg_f);
+        let mut history_f = Vec::new();
+        let out = agent_f
+            .run_turn(&mut history_f, "Host A betreibt Stack B", &ctx)
+            .await
+            .expect("failure turn");
+        assert!(!out.finished_cleanly, "steps exhausted => failure outcome");
+        assert_eq!(
+            reviewer_f.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "failure turn extracts immediately"
+        );
+        assert_eq!(memory_f.lock().expect("lock").len().expect("len"), 1);
     }
 }
