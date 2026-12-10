@@ -370,6 +370,9 @@ struct SessionState {
 /// instead of a full session-list scan per turn.
 pub struct AcpServer {
     agent: Arc<Agent>,
+    /// Host-fs bridge (fs/read_text_file + fs/write_text_file when the
+    /// host advertises them; local tools otherwise).
+    host_fs: Arc<crate::fs::HostFsBridge>,
     cwd: String,
     sessions: Mutex<HashMap<String, SessionState>>,
     state: Arc<BridgeState>,
@@ -440,6 +443,12 @@ impl AcpServer {
             provider.slug().to_owned(),
             provider.default_model().to_owned(),
         );
+        // Host-fs delegation: fs.read/fs.write answer via the host
+        // when it advertised the capability, else locally (the
+        // wrappers share this bridge with the wire the transport
+        // attaches later via set_wire_writer).
+        let host_fs: Arc<crate::fs::HostFsBridge> = Arc::new(crate::fs::HostFsBridge::new());
+        let tools = crate::fs::registry_with_host_fs(tools, Arc::clone(&host_fs));
         let agent = Agent::new(provider, tools, cfg)
             .with_async_approver(Arc::new(ApproverBridge {
                 state: Arc::clone(&state),
@@ -451,6 +460,7 @@ impl AcpServer {
         };
         Self {
             agent: Arc::new(agent),
+            host_fs,
             cwd: cwd.into(),
             sessions: Mutex::new(HashMap::new()),
             state,
@@ -602,6 +612,7 @@ impl AcpServer {
     /// or test recorder). Setting a wire switches permission answers to
     /// the agent→client `session/request_permission` round-trip.
     pub fn set_wire_writer(&self, writer: WireWriter) {
+        self.host_fs.set_wire(Arc::clone(&writer));
         match self.state.wire.lock() {
             Ok(mut guard) => *guard = Some(writer),
             Err(poisoned) => *poisoned.into_inner() = Some(writer),
@@ -632,7 +643,10 @@ impl AcpServer {
         let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or(serde_json::json!({}));
         let result: std::result::Result<serde_json::Value, RpcError> = match method {
-            "initialize" => Ok(self.initialize_result()),
+            "initialize" => {
+                self.host_fs.note_client_capabilities(&params);
+                Ok(self.initialize_result())
+            }
             "session/new" => self.new_session(&params).await,
             "session/load" => self.load_session(&params).await,
             "session/resume" => self.resume_session(&params).await,
@@ -686,7 +700,17 @@ impl AcpServer {
             }
             None => false,
         };
-        self.state.resolve_pending(id, allowed)
+        let perm = self.state.resolve_pending(id, allowed);
+        // Host-fs answers share the wire but a different waiter table;
+        // try both (ids are namespaced pc-perm-* vs pc-fs-*).
+        let fs = self.host_fs.resolve(resp);
+        perm || fs
+    }
+
+    /// The host-fs bridge (tests/fake hosts attach here).
+    #[must_use]
+    pub fn host_fs(&self) -> &Arc<crate::fs::HostFsBridge> {
+        &self.host_fs
     }
 
     fn initialize_result(&self) -> serde_json::Value {
@@ -715,6 +739,10 @@ impl AcpServer {
                 "primecortex": {
                     "transport": "stdio",
                     "protocol": "acp-v1",
+                    "hostFs": {
+                        "readTextFile": self.host_fs.read_advertised(),
+                        "writeTextFile": self.host_fs.write_advertised(),
+                    },
                 },
             },
         })

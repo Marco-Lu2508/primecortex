@@ -1519,3 +1519,547 @@ fn refine_without_parseable_proposal_is_honest_noop() {
     );
     let _ = std::fs::remove_dir_all(&data);
 }
+
+/// Routing strict: two routes (fake worker + fake planner) via a temp
+/// config; `--fake` without config stays fake; a config with an
+/// unknown wire/provider fails loudly (never a silent fake).
+#[test]
+fn routing_two_routes_fake_and_broken_config_fails_loudly() {
+    let data = temp_data("routing-strict");
+    let cfg_path = data.join("routing.toml");
+    std::fs::write(
+        &cfg_path,
+        "[providers.fake]\nslug = \"fake\"\nwire = \"fake\"\nmodel = \"fake-model\"\napi_key_env = \"\"\n\n[providers.backup]\nslug = \"backup\"\nwire = \"fake\"\nmodel = \"backup-model\"\napi_key_env = \"\"\n\n[roles.worker]\nprovider = \"fake\"\nfallbacks = [\"backup\"]\n\n[roles.planner]\nprovider = \"backup\"\n",
+    )
+    .expect("routing config");
+
+    // --fake (no --config): stays the deterministic fake.
+    let out = run(&data, &["run", "--fake", "still fake"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout(&out).contains("ready"));
+
+    // --config with two routes: worker route builds via registry.
+    let out = run(
+        &data,
+        &[
+            "run",
+            "--fake",
+            "--config",
+            cfg_path.to_str().expect("utf8"),
+            "routed fake",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout(&out).contains("ready"));
+
+    // data-dir/routing.toml is picked up without --config too.
+    let out = run(&data, &["doctor"]);
+    assert!(out.status.success());
+    assert!(
+        stdout(&out).contains("route[planner"),
+        "doctor must show routes: {}",
+        stdout(&out)
+    );
+
+    // Unknown wire: loud failure, no turn, no silent fake.
+    let bad = data.join("bad.toml");
+    std::fs::write(
+        &bad,
+        "[providers.x]\nslug = \"x\"\nwire = \"warp_drive\"\nmodel = \"m\"\n\n[roles.worker]\nprovider = \"x\"\n",
+    )
+    .expect("bad config");
+    let out = run(
+        &data,
+        &[
+            "run",
+            "--config",
+            bad.to_str().expect("utf8"),
+            "must not run",
+        ],
+    );
+    assert!(!out.status.success(), "unknown wire must fail");
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        err.contains("routing config") && err.contains("bad.toml"),
+        "loud error expected: {err}"
+    );
+
+    // Unknown provider in a role: loud failure at load time.
+    let bad2 = data.join("bad2.toml");
+    std::fs::write(
+        &bad2,
+        "[providers.x]\nslug = \"x\"\nwire = \"fake\"\nmodel = \"m\"\n\n[roles.worker]\nprovider = \"missing\"\n",
+    )
+    .expect("bad2 config");
+    let out = run(
+        &data,
+        &[
+            "run",
+            "--config",
+            bad2.to_str().expect("utf8"),
+            "must not run",
+        ],
+    );
+    assert!(!out.status.success(), "unknown provider must fail");
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// Skills per-project scoping through the CLI: a skill scoped to the
+/// workspace dir selects there, not elsewhere; a global skill selects
+/// everywhere.
+#[test]
+fn skills_scoping_filters_by_cwd() {
+    let data = temp_data("skills-scope");
+    let work = data.join("proj");
+    std::fs::create_dir_all(work.join("skills-proj")).expect("mkdir");
+    let skill_root = data.join("skills");
+    for (name, scope_line) in [
+        (
+            "proj-deploy",
+            format!("scope: {}\n", work.to_string_lossy()),
+        ),
+        ("global-deploy", String::new()),
+    ] {
+        let dir = skill_root.join(name);
+        std::fs::create_dir_all(&dir).expect("mkdir skill");
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!(
+                "---\nname: {name}\ndescription: deploy helper\nwhen_to_use: deploy now\nversion: 1\nstatus: active\n{scope_line}---\nDeploy steps.\n"
+            ),
+        )
+        .expect("write skill");
+    }
+
+    // Inside the scoped project: both skills match.
+    let out = Command::new(bin())
+        .env_remove("PRIMECORTEX_API_KEY")
+        .args([
+            "skills",
+            "select",
+            "please deploy now",
+            "--cwd",
+            work.to_str().expect("path"),
+            "--data-dir",
+            data.to_str().expect("path"),
+        ])
+        .output()
+        .expect("spawn select in proj");
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        text.contains("proj-deploy"),
+        "scoped skill must match in its project: {text}"
+    );
+    assert!(
+        text.contains("global-deploy"),
+        "global skill must match: {text}"
+    );
+
+    // Outside: only the global skill matches.
+    let elsewhere = temp_data("skills-scope-elsewhere");
+    let out = Command::new(bin())
+        .env_remove("PRIMECORTEX_API_KEY")
+        .args([
+            "skills",
+            "select",
+            "please deploy now",
+            "--cwd",
+            elsewhere.to_str().expect("path"),
+            "--data-dir",
+            data.to_str().expect("path"),
+        ])
+        .output()
+        .expect("spawn select elsewhere");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        !text.contains("proj-deploy"),
+        "scoped skill must be filtered elsewhere: {text}"
+    );
+    assert!(
+        text.contains("global-deploy"),
+        "global skill applies everywhere: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&elsewhere);
+}
+
+/// `goal` lifecycle through the binary: set (runs a turn), show,
+/// clear — persisted across processes in the session store.
+#[test]
+fn goal_persists_shows_and_clears() {
+    let data = temp_data("goal");
+    let out = run(&data, &["goal", "--fake", "ship the release checklist"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("ready"), "fake goal turn: {text}");
+    assert!(
+        text.contains("goal: ship the release checklist"),
+        "goal echo: {text}"
+    );
+
+    let out = run(&data, &["goal", "show"]);
+    assert!(out.status.success());
+    assert!(
+        stdout(&out).contains("ship the release checklist"),
+        "goal show: {}",
+        stdout(&out)
+    );
+
+    let out = run(&data, &["goal", "clear"]);
+    assert!(out.status.success());
+    let out = run(&data, &["goal", "show"]);
+    assert!(
+        stdout(&out).contains("no goal set"),
+        "cleared: {}",
+        stdout(&out)
+    );
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// `wave` with the fake provider: structured JSON outcomes, two
+/// completed children.
+#[test]
+fn wave_runs_fake_children_and_prints_json() {
+    let data = temp_data("wave");
+    let out = run(&data, &["wave", "--fake", "--agents", "2", "do the thing"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    let doc: serde_json::Value = serde_json::from_str(&text).expect("wave JSON");
+    assert_eq!(doc["completed"], serde_json::json!(2), "doc: {doc}");
+    assert_eq!(doc["failed"], serde_json::json!(0));
+    assert_eq!(doc["outcomes"].as_array().expect("outcomes").len(), 2);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// `rollback` CLI: list empty honestly; with a checkpoint created by
+/// the store API it lists and restores.
+#[test]
+fn rollback_lists_and_restores_checkpoint() {
+    let data = temp_data("rollback");
+    let work = temp_data("rollback-work");
+    let out = Command::new(bin())
+        .env_remove("PRIMECORTEX_API_KEY")
+        .args([
+            "rollback",
+            "--cwd",
+            work.to_str().expect("path"),
+            "--data-dir",
+            data.to_str().expect("path"),
+        ])
+        .output()
+        .expect("spawn rollback list");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout2(&out).contains("no checkpoints"),
+        "{}",
+        stdout2(&out)
+    );
+
+    // Create a checkpoint via the public store (same layout the CLI reads).
+    std::fs::write(work.join("note.txt"), "v1").expect("seed");
+    let store = primecortex_core::CheckpointStore::new(&work);
+    let manifest = store
+        .snapshot("s-rollback", "fs.write", &["note.txt".to_owned()])
+        .expect("snapshot");
+    std::fs::write(work.join("note.txt"), "v2").expect("mutate");
+
+    let out = Command::new(bin())
+        .env_remove("PRIMECORTEX_API_KEY")
+        .args([
+            "rollback",
+            "--session",
+            "s-rollback",
+            "--latest",
+            "--cwd",
+            work.to_str().expect("path"),
+            "--data-dir",
+            data.to_str().expect("path"),
+        ])
+        .output()
+        .expect("spawn rollback latest");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout2(&out).contains("rolled back"), "{}", stdout2(&out));
+    assert_eq!(
+        std::fs::read_to_string(work.join("note.txt")).expect("read"),
+        "v1"
+    );
+    let _ = manifest;
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+fn stdout2(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Learning systems E2E: a `run` turn writes a reflection (fake
+/// reflector), `reflect list|show` reads it back, `memory insight`
+/// manages ExpeL insights, `playbook` lists/prunes, and
+/// `memory reflect --force` writes a memory reflection with evidence.
+#[test]
+fn learning_systems_cli_round_trip() {
+    let data = temp_data("learning");
+
+    // 1) run turn -> post-turn reflection persisted (fake reviewer).
+    let out = run(&data, &["run", "--fake", "fix the flaky thing"]);
+    assert!(
+        out.status.success(),
+        "run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("ready"), "fake reply expected: {text}");
+
+    // 2) reflect list shows it; show 0 prints the full record.
+    let out = run(&data, &["reflect", "list"]);
+    assert!(
+        out.status.success(),
+        "reflect list: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let listed = stdout(&out);
+    assert!(listed.contains("trigger=turn_outcome"), "list: {listed}");
+    assert!(
+        listed.contains("evidence=0"),
+        "deterministic empty evidence: {listed}"
+    );
+
+    let out = run(&data, &["reflect", "show", "0"]);
+    assert!(
+        out.status.success(),
+        "reflect show: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let shown = stdout(&out);
+    assert!(shown.contains("trigger: turn_outcome"), "show: {shown}");
+    // The fake reviewer's "ready" text IS the reflection (honest: the
+    // fake wire echoes its scripted reply for every role).
+    assert!(
+        shown.contains("ready"),
+        "reflection text (fake reviewer): {shown}"
+    );
+
+    // 3) memory insight lifecycle: add(2) -> upvote(3) -> edit -> downvote x3 deletes.
+    let out = run(
+        &data,
+        &["memory", "insight", "add", "always reproduce races first"],
+    );
+    assert!(
+        out.status.success(),
+        "insight add: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let added = stdout(&out);
+    let insight_id = added
+        .split_whitespace()
+        .nth(1)
+        .expect("insight id in output")
+        .to_owned();
+
+    let out = run(&data, &["memory", "insight", "upvote", &insight_id]);
+    assert!(
+        out.status.success(),
+        "upvote: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = run(
+        &data,
+        &[
+            "memory",
+            "insight",
+            "edit",
+            &insight_id,
+            "reproduce 20x before patching",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "edit: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = run(&data, &["memory", "lessons"]);
+    assert!(
+        out.status.success(),
+        "lessons: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lessons = stdout(&out);
+    assert!(lessons.contains("insights (expeL)"), "lessons: {lessons}");
+    assert!(
+        lessons.contains("[count=3]"),
+        "start 2 + upvote = 3: {lessons}"
+    );
+    assert!(lessons.contains("reproduce 20x"), "edited text: {lessons}");
+
+    for _ in 0..3 {
+        let out = run(&data, &["memory", "insight", "downvote", &insight_id]);
+        assert!(
+            out.status.success(),
+            "downvote: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let out = run(&data, &["memory", "lessons"]);
+    let lessons_after = stdout(&out);
+    assert!(
+        !lessons_after.contains(&insight_id),
+        "deleted at count 0: {lessons_after}"
+    );
+
+    // 4) playbook: seed via memory store API (same layout the CLI reads),
+    //    list + show + prune through the CLI.
+    let memory =
+        MemoryStore::open(data.join(primecortex_cli::MEMORY_DB_NAME)).expect("open memory");
+    let mut playbook_entry = primecortex_types::MemoryEntry::new(
+        primecortex_types::MemoryKind::Lesson,
+        "Testing: reproduce first [helpful=5 harmful=0]",
+    );
+    playbook_entry.tags = vec!["playbook".to_owned()];
+    let playbook_id = memory.upsert(&playbook_entry).expect("seed playbook");
+    let mut harmful_entry = primecortex_types::MemoryEntry::new(
+        primecortex_types::MemoryKind::Lesson,
+        "Testing: guess fixes blindly [helpful=0 harmful=2]",
+    );
+    harmful_entry.tags = vec!["playbook".to_owned()];
+    let _harmful_id = memory.upsert(&harmful_entry).expect("seed harmful");
+
+    let out = run(&data, &["playbook", "list"]);
+    assert!(
+        out.status.success(),
+        "playbook list: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pb = stdout(&out);
+    assert!(pb.contains("reproduce first"), "playbook list: {pb}");
+    assert!(pb.contains("helpful=5"), "counters shown: {pb}");
+
+    let out = run(&data, &["playbook", "show", &playbook_id]);
+    assert!(
+        out.status.success(),
+        "playbook show: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout(&out).contains("Testing"), "show: {}", stdout(&out));
+
+    let out = run(&data, &["playbook", "prune"]);
+    assert!(
+        out.status.success(),
+        "playbook prune: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pruned = stdout(&out);
+    assert!(pruned.contains("removed 1"), "harmful>=2 pruned: {pruned}");
+
+    let out = run(&data, &["playbook", "list"]);
+    let pb_after = stdout(&out);
+    assert!(
+        pb_after.contains("reproduce first"),
+        "survivor stays: {pb_after}"
+    );
+    assert!(
+        !pb_after.contains("guess fixes blindly"),
+        "harmful gone: {pb_after}"
+    );
+
+    // 5) memory reflect --force writes a reflection citing evidence.
+    let out = run(&data, &["memory", "reflect", "--force", "--fake"]);
+    assert!(
+        out.status.success(),
+        "memory reflect: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let refl = stdout(&out);
+    assert!(
+        refl.contains("reflection written"),
+        "memory reflect: {refl}"
+    );
+    assert!(refl.contains("evidence="), "evidence cited: {refl}");
+
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// Learning opt-out / paging wiring at the CLI surface: with a page
+/// budget the turn still runs offline (fake) and the session persists;
+/// with PRIMECORTEX_LEARNING=0 no reflection is written (opt-out works).
+#[test]
+fn learning_opt_out_and_page_budget_cli() {
+    let data = temp_data("learning-optout");
+
+    // Paging budget set -> turn runs, reflection still written (learning on).
+    let mut cmd = Command::new(bin());
+    cmd.env_remove("PRIMECORTEX_API_KEY")
+        .env_remove("PRIMECORTEX_DATA_DIR")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("PRIMECORTEX_LEARNING")
+        .args(["run", "--fake", "--page-budget", "200", "paged turn"])
+        .args(["--data-dir", data.to_str().expect("utf8")])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let out = cmd.output().expect("spawn paged run");
+    assert!(
+        out.status.success(),
+        "paged run: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = run(&data, &["reflect", "list"]);
+    assert!(
+        stdout(&out).contains("turn_outcome"),
+        "learning on writes reflection: {}",
+        stdout(&out)
+    );
+
+    // Opt-out -> new turn writes NO new reflection (count stays 1).
+    let mut cmd = Command::new(bin());
+    cmd.env_remove("PRIMECORTEX_API_KEY")
+        .env_remove("PRIMECORTEX_DATA_DIR")
+        .env_remove("XDG_DATA_HOME")
+        .env("PRIMECORTEX_LEARNING", "0")
+        .args(["run", "--fake", "second turn optout"])
+        .args(["--data-dir", data.to_str().expect("utf8")])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let out = cmd.output().expect("spawn optout run");
+    assert!(
+        out.status.success(),
+        "optout run: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = run(&data, &["reflect", "list"]);
+    let listed = stdout(&out);
+    let count = listed
+        .lines()
+        .filter(|l| l.contains("trigger=turn_outcome"))
+        .count();
+    assert_eq!(count, 1, "opt-out must not write reflections: {listed}");
+
+    let _ = std::fs::remove_dir_all(&data);
+}

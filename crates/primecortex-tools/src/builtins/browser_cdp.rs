@@ -93,6 +93,7 @@ impl Tool for BrowserFetchTool {
                 "additionalProperties": false
             }),
             requires_approval: false,
+            mutates: false,
         }
     }
 

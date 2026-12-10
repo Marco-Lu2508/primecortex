@@ -686,6 +686,16 @@ pub struct TickerConfig {
     /// behaves like "one tick ago". The ticker updates this every
     /// tick; tests set it explicitly.
     pub previous_tick: Option<chrono::DateTime<chrono::Utc>>,
+    /// Optional heartbeat: when set, the ticker fires this heartbeat's
+    /// prompt as an agent turn whenever it is due (see
+    /// [`primecortex_orchestrate::Heartbeat::is_due`], first tick
+    /// immediately, then every `heartbeat.interval`). `None` = no
+    /// heartbeat (legacy behaviour). Wired by `schedule run
+    /// --heartbeat SECONDS`.
+    pub heartbeat: Option<primecortex_orchestrate::Heartbeat>,
+    /// Last heartbeat wake (anchor for `is_due`); the ticker advances
+    /// it after every fire. Tests set it explicitly (fake clock).
+    pub heartbeat_last: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl TickerConfig {
@@ -710,6 +720,8 @@ impl TickerConfig {
             max_concurrent: DEFAULT_MAX_CONCURRENT_JOBS,
             catch_up: primecortex_orchestrate::CatchUpPolicy::FireOnce,
             previous_tick: None,
+            heartbeat: None,
+            heartbeat_last: None,
         }
     }
 
@@ -732,6 +744,15 @@ impl TickerConfig {
     #[must_use]
     pub fn with_catch_up(mut self, policy: primecortex_orchestrate::CatchUpPolicy) -> Self {
         self.catch_up = policy;
+        self
+    }
+
+    /// Attach a heartbeat (fires as an agent turn whenever due during
+    /// the ticker loop; first tick immediately). `None` keeps the
+    /// ticker heartbeat-free.
+    #[must_use]
+    pub fn with_heartbeat(mut self, heartbeat: Option<primecortex_orchestrate::Heartbeat>) -> Self {
+        self.heartbeat = heartbeat;
         self
     }
 }
@@ -912,6 +933,77 @@ async fn fire_one_turn(
     })
 }
 
+/// One fired heartbeat outcome (mirrors [`FiredJob`] for the ticker log).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FiredHeartbeat {
+    /// Heartbeat id.
+    pub heartbeat_id: String,
+    /// Assistant text produced by the wake turn (empty on failure).
+    pub text: String,
+    /// `success` / `failed` / `cancelled`.
+    pub status: String,
+}
+
+/// Fire the configured heartbeat once when due at `now` (fake-clock
+/// testable). Returns `Ok(None)` when no heartbeat is configured or
+/// none is due; advances `cfg.heartbeat_last` on a fire. The wake
+/// turn runs like a due job's turn (deny-by-default approver from
+/// `cfg`) but is **not** recorded in the job registry — heartbeats
+/// are wake-ups, not cron jobs (no `schedule.json` history).
+pub async fn fire_heartbeat_if_due(
+    cfg: &TickerConfig,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<Option<FiredHeartbeat>> {
+    let Some(heartbeat) = &cfg.heartbeat else {
+        return Ok(None);
+    };
+    if !heartbeat.is_due(cfg.heartbeat_last, now) {
+        return Ok(None);
+    }
+    let session = Session::new_draft(
+        cfg.provider.slug(),
+        cfg.provider.default_model(),
+        &cfg.default_cwd,
+    );
+    let agent = primecortex_core::Agent::new(
+        Arc::clone(&cfg.provider),
+        Arc::clone(&cfg.tools),
+        cfg.cfg.clone(),
+    )
+    .with_approver(Arc::clone(&cfg.approver));
+    let ctx = primecortex_tools::ToolContext {
+        cwd: cfg.default_cwd.clone(),
+        session_id: session.id.to_string(),
+    };
+    let mut history: Vec<Message> = Vec::new();
+    let (status, text) = match agent
+        .run_turn(&mut history, heartbeat.prompt.clone(), &ctx)
+        .await
+    {
+        Ok(out) => {
+            let mut t = out.text.clone();
+            if t.is_empty() {
+                t = format!("(no text; tools: {})", out.tools_run.join(", "));
+            }
+            (
+                if out.cancelled {
+                    "cancelled"
+                } else {
+                    "success"
+                }
+                .to_owned(),
+                t,
+            )
+        }
+        Err(e) => ("failed".to_owned(), e.to_string()),
+    };
+    Ok(Some(FiredHeartbeat {
+        heartbeat_id: heartbeat.id.clone(),
+        text,
+        status,
+    }))
+}
+
 /// Foreground ticker: check for due jobs every `interval`, fire them
 /// via [`run_due_once`], print one line per fired job to stdout, and
 /// stop cleanly on Ctrl-C / SIGTERM (observed between ticks, so a
@@ -947,6 +1039,22 @@ where
             }
             _ = ticker.tick() => {
                 let now = now_fn();
+                // Heartbeat first (wake-up semantics): fire when due,
+                // then advance the anchor so the next wake is one
+                // interval later — never burst-fire missed wakes.
+                match fire_heartbeat_if_due(&cfg, now).await {
+                    Ok(Some(fired_hb)) => {
+                        println!(
+                            "heartbeat {} [{}]: {}",
+                            fired_hb.heartbeat_id,
+                            fired_hb.status,
+                            fired_hb.text.replace('\n', " ")
+                        );
+                        cfg.heartbeat_last = Some(now);
+                    }
+                    Ok(None) => {}
+                    Err(e) => eprintln!("schedule ticker: heartbeat failed: {e}"),
+                }
                 match run_due_once(&registry, &cfg, now).await {
                     Ok(fired) => {
                         for f in &fired {
@@ -1382,5 +1490,83 @@ mod tests {
             DEFAULT_MAX_RUNS_PER_JOB
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::*;
+    use primecortex_orchestrate::Heartbeat;
+    use primecortex_provider::fake::FakeProvider;
+    use std::time::Duration;
+
+    fn heartbeat_cfg(last: Option<chrono::DateTime<chrono::Utc>>) -> TickerConfig {
+        let mut cfg = TickerConfig::new(
+            Arc::new(FakeProvider::text_only("ready")),
+            Arc::new(primecortex_tools::builtin_registry()),
+            primecortex_core::AgentConfig::default(),
+            deny_all_approver(),
+            "/tmp",
+            Duration::from_secs(30),
+        )
+        .with_heartbeat(Some(Heartbeat::new(
+            "hb1",
+            "check goals",
+            Duration::from_secs(60),
+        )));
+        cfg.heartbeat_last = last;
+        cfg
+    }
+
+    #[tokio::test]
+    async fn heartbeat_fires_immediately_then_waits_for_interval() {
+        let t0 = chrono::DateTime::<chrono::Utc>::from_timestamp(1_700_000_000, 0).expect("t0");
+        let mut cfg = heartbeat_cfg(None);
+        // First wake: never woken => due now.
+        let fired = fire_heartbeat_if_due(&cfg, t0).await.expect("fire 1");
+        let fired = fired.expect("must fire on first tick");
+        assert_eq!(fired.heartbeat_id, "hb1");
+        assert_eq!(fired.status, "success");
+        assert_eq!(fired.text, "ready");
+        cfg.heartbeat_last = Some(t0);
+        // +30s: interval (60s) not elapsed => no fire.
+        let early = fire_heartbeat_if_due(&cfg, t0 + chrono::Duration::seconds(30))
+            .await
+            .expect("fire early");
+        assert!(early.is_none(), "must not fire before interval: {early:?}");
+        // +60s: due again.
+        let due = fire_heartbeat_if_due(&cfg, t0 + chrono::Duration::seconds(60))
+            .await
+            .expect("fire due");
+        assert!(due.is_some(), "must fire at interval boundary");
+    }
+
+    #[tokio::test]
+    async fn heartbeat_disabled_and_absent_never_fire() {
+        let now = chrono::DateTime::<chrono::Utc>::from_timestamp(1_700_000_000, 0).expect("now");
+        let mut cfg = heartbeat_cfg(None);
+        if let Some(hb) = &mut cfg.heartbeat {
+            hb.enabled = false;
+        }
+        assert!(
+            fire_heartbeat_if_due(&cfg, now)
+                .await
+                .expect("call")
+                .is_none()
+        );
+        let bare = TickerConfig::new(
+            Arc::new(FakeProvider::text_only("ready")),
+            Arc::new(primecortex_tools::builtin_registry()),
+            primecortex_core::AgentConfig::default(),
+            deny_all_approver(),
+            "/tmp",
+            Duration::from_secs(30),
+        );
+        assert!(
+            fire_heartbeat_if_due(&bare, now)
+                .await
+                .expect("call")
+                .is_none()
+        );
     }
 }

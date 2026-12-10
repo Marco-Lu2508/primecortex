@@ -32,8 +32,9 @@ Verified against the tree — not against the CLI strings:
   (`UsageAccounting`), model listing (OpenAI-compatible `GET /models`;
   `Unsupported` where a provider cannot list), native Anthropic Messages
   and OpenAI Responses transports (plus role routing — every non-worker
-  role defaults to the worker route until configured). **Bedrock native
-  transport: still open** — no Bedrock code exists in the tree.
+  role defaults to the worker route until configured). Amazon Bedrock
+  Converse transport landed in wave 6 (SigV4 by hand with `sha2`/`hmac`,
+  event-stream parsing, AWS vector + fixture tests; no live AWS calls).
 - [x] Session persistence (SQLite): resume/fork/branch, history search
   (`sessions grep`, in-process substring scan — no FTS over sessions),
   export (md/JSONL/transcript-JSON). Memory recall is the separate
@@ -43,7 +44,8 @@ Verified against the tree — not against the CLI strings:
   `session/update` streaming, `session/cancel`, permission round-trips
   over a real stdio transport), catalog entry in Dirigent
   (system-only; launch aligned to `primecortex acp`). Host `fs/*`
-  callbacks: **not implemented** — tools run locally in the workspace.
+  callbacks: implemented in wave 6 (advertise-gated delegation of
+  `fs.read`/`fs.write`; local fallback otherwise).
 
 ## Phase 1.5 — Platform & runtime waves (done on `main`, 2026-12-09/10)
 
@@ -116,20 +118,42 @@ Verified against the tree — not against the CLI strings:
   rusqlite 0.32→0.41 procedure. No pins changed yet — `cargo deny`
   advisories stay honestly red until the upgrade lands.
 
+
+> **Wave 6.5 update (2026-12-10, worktree `feat/pc6-core`, not yet on
+> `main`):** the paper learning systems below are implemented and
+> wired into every turn path (see `docs/LEARNING-SYSTEM.md`):
+> Reflexion buffer (`reflections` table, Reviewer role, capped
+> prompt injection, `primecortex reflect`), ExpeL pool + insights
+> (ADD/EDIT/UPVOTE/DOWNVOTE, `memory lessons`/`memory insight`),
+> ACE playbook (delta curator + grow-and-refine, `primecortex
+> playbook`), Voyager composition + top-5 retrieval, generative-
+> agents importance-triggered reflection (`memory reflect`), and
+> MemGPT paging over the compaction service (`--page-budget`,
+> `memory.page_in/out`). Opt-out: `PRIMECORTEX_LEARNING=0`.
+> Trigger context persists losslessly as JSON (`trigger_json`).
+> All of it is fake-provider tested; no live-model numbers exist.
+
 ## Phase 2 — Learning advantage
 
-- [ ] Hybrid memory recall (FTS + graph traversal + vector ranking), contradiction decay
-      (FTS5 + recency + confidence + tag-overlap ranking exists, plus a
-      knowledge-graph edge store queryable from the crate; **vectors and
-      contradiction decay do not exist**, and graph edges are not exposed
-      in the CLI or fed into recall ranking.)
-- [ ] Model-assisted skill distillation; per-project skill scoping; eval suites per skill
-      (heuristic transcript extraction + eval-gated promotion ≥ 0.7 exist;
-      model-assisted distillation and per-project scoping do not.)
-- [ ] Benchmarks vs Hermes/Prime/Claude Code/Codex/pi on shared scenarios (speed, pass rate, tokens)
-      (offline `eval`/`bench` harness exists — currently one built-in
-      `text-turn` scenario against the fake provider; **no cross-harness
-      numbers are measured**, see `docs/BENCHMARKS.md`.)
+- [x] Hybrid memory recall (FTS + graph traversal + vector ranking), contradiction decay
+      (1-hop graph expansion feeds recall ranking with a `graph` score part,
+      tag filter intact, default-on but bit-stable with no edges;
+      contradiction decay via a documented polarity heuristic lowers the
+      older entry's effective confidence at ranking time; edges manageable
+      via `memory link/unlink/edges`. Vector ranking remains opt-in
+      (`--vector`), not default.)
+- [x] Model-assisted skill distillation; per-project skill scoping; eval suites per skill
+      (`extract_candidate_model_assisted` summarises via a configured
+      provider with heuristic fallback; `scope` front-matter filters
+      `skills select` by cwd, globals apply everywhere; promotion gate
+      ≥ 0.7 + incumbent win unchanged.)
+- [~] Benchmarks vs Hermes/Prime/Claude Code/Codex/pi on shared scenarios (speed, pass rate, tokens)
+      (`bench` now runs three shared scenarios — readonly repo task, tool
+      loop, memory recall — deterministically against the fake provider;
+      an optional external runner probes `claude`/`codex`/`pi`/`hermes`/
+      `grok`/`dot` and honestly reports `not installed` when absent.
+      **No foreign-harness numbers are measured** (binaries absent on the
+      build host); fake-provider timings are recorded in BENCHMARKS.md.)
 
 ## Phase 3 — Surface & autonomy
 
@@ -140,13 +164,14 @@ Verified against the tree — not against the CLI strings:
       commands, mouse and keyboard approvals; without a TTY it prints a
       hint and exits 0. A web UI does **not** exist — `serve` is the ACP
       stdio server, not an HTTP UI.)
-- [~] Scheduling/cron, heartbeats, goal/autonomy dialogs, subagent-steer.
-      (Persisted cron registry + `next_run_after` exist and the
-      foreground `schedule run` ticker fires due jobs as agent turns —
-      in parallel, bounded, with catch-up policy since wave 4.
-      `Heartbeat` is library data/math only — nothing fires it. Goal/
-      autonomy dialogs and subagent-steer from the CLI do not exist;
-      parallel waves exist as the `run_wave` library only.)
+- [x] Scheduling/cron, heartbeats, goal/autonomy dialogs, subagent-steer.
+      (`schedule run --heartbeat SECONDS` fires the heartbeat in the ticker;
+      `primecortex goal` persists a durable goal + runs a goal-prefixed
+      turn (`goal show`/`clear`); `primecortex wave --agents N` runs
+      `run_wave_with` with Ctrl-C cancellation and JSON outcomes.
+      Filesystem checkpoints before mutating dispatches + `rollback`,
+      session-start context files (SOUL first), `@`-reference expansion
+      and `/personality` presets landed in the same wave.)
 - [ ] Browser tool surface, voice (dictation/TTS hooks), sandbox containers
       (`web.fetch`/`web.search` exist — SSRF-guarded static fetch with
       DNS pinning, SearXNG search via `PRIMECORTEX_WEB_SEARCH_URL` — and

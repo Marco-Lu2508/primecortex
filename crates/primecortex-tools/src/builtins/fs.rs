@@ -47,6 +47,7 @@ impl Tool for ReadFileTool {
                 "additionalProperties": false
             }),
             requires_approval: false,
+            mutates: false,
         }
     }
 
@@ -83,6 +84,7 @@ impl Tool for ListDirTool {
                 "additionalProperties": false
             }),
             requires_approval: false,
+            mutates: false,
         }
     }
 
@@ -196,6 +198,7 @@ impl Tool for GrepTool {
                 "additionalProperties": false
             }),
             requires_approval: false,
+            mutates: false,
         }
     }
 

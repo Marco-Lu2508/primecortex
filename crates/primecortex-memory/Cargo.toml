@@ -20,6 +20,7 @@ serde_json.workspace = true
 chrono.workspace = true
 rusqlite.workspace = true # bundled SQLite store (workspace pin, see root Cargo.toml)
 async-trait.workspace = true
+futures.workspace = true # ExpeL provider stream polling
 
 [dev-dependencies]
 tokio.workspace = true

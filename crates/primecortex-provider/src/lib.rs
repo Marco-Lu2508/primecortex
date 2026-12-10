@@ -15,6 +15,7 @@
 //! `FakeEmbedder` + OpenAI-compatible client) for hybrid memory recall.
 
 pub mod anthropic;
+pub mod bedrock;
 pub mod embeddings;
 pub mod fake;
 pub mod openai_compatible;

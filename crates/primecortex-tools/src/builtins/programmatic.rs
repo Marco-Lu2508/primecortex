@@ -311,6 +311,11 @@ impl Tool for ProgrammaticTool {
                 "additionalProperties": false
             }),
             requires_approval: true,
+            // Arbitrary Python can mutate via the REPL; semantically it
+            // mutates. Checkpointing snapshots only tool-argument paths
+            // (fs.write/edit, git.commit) today, so this stays false to
+            // avoid implying a snapshot we cannot take from `code`.
+            mutates: false,
         }
     }
 

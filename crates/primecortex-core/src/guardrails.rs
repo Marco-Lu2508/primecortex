@@ -56,6 +56,7 @@ mod tests {
             description: "d".into(),
             parameters: serde_json::json!({}),
             requires_approval: approval,
+            mutates: false,
         }
     }
 

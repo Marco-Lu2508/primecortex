@@ -69,3 +69,67 @@ add a new row instead.
 | 2026-12-09 | — | — | Template created; all values above honestly "nicht gemessen". First real rows land with the Phase-3 eval report. |
 | 2026-12-09 | shared Linux host (`Linux 6.8.0-151-generic`, rustc 1.100.1, load ~4.2-4.7, 14 cores) | `cargo build -p primecortex-cli --bin primecortex` (debug profile, `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_INCREMENTAL=0`), then a throwaway probe binary calling `primecortex_eval::perf::measure_cold_start` / `measure_cold_start_median(path, 5)` on `primecortex repl` with EOF stdin | Cold start, pass 1: samples 13, 8, 8, 10, 11 ms → **median 9 ms**. Pass 2 (warm page cache, same binary, same minute): 8, 8, 9, 9, 8 ms → median 8 ms. The table above cites pass 1. Debug profile only — **no release-profile number was measured** (release builds are out of scope for this wave); repeat on the reference machine before treating either pass as a budget proof. |
 | 2026-12-10 | shared Linux host (`Linux 6.8.0-151-generic`, rustc 1.100.1, load ~6.6–8.1, 14 cores) | `cargo build --release -p primecortex-cli --bin primecortex` (release profile), then a throwaway probe calling `primecortex_eval::perf::measure_cold_start` ×5 + `measure_cold_start_median(path, 5)` on `primecortex repl` with EOF stdin | Release cold start: samples 9, 8, 9, 8, 7 ms → **median 7 ms** (7.076 ms). A second identical probe run in the same minute: 10, 8, 7, 8, 8 ms → median 7 ms (7.354 ms). An independent Python spawn-and-close-stdin timing of the same binary gave median 6.4 ms (pass 1: 15.8, 6.3, 5.9, 6.4, 7.3 ms) and 6.9 ms warm — same order, cited table value is the `measure_cold_start_median` result (7 ms). Binary size: **17 285 984 bytes** (`stat`, ELF, sha256 `eed184b5…cc60de89ec3f08`), unstripped local release build. Host was loaded (load ~8) — repeat on the reference machine before treating this as a budget proof. |
+
+## Wave 6 (2026-12-10) — cross-harness interface + fake numbers
+
+Measurement: `primecortex bench --fake --external` (debug binary built
+from this worktree, shared Linux host `Linux 6.8.0-151-generic`,
+rustc 1.100.1, 14 cores, load not recorded — treat as same shared-host
+caveats as above). Two consecutive runs in the same minute:
+
+| Scenario (fake provider) | Run 1 | Run 2 | Score |
+| --- | --- | --- | --- |
+| `readonly-repo-task` | 31 ms | 26 ms | 1.000 PASS |
+| `tool-loop` (scripted `fs.read`) | 8 ms | 8 ms | 1.000 PASS |
+| `memory-recall` | 7 ms | 8 ms | 1.000 PASS |
+| mean | — | — | 1.000 |
+
+These are **harness-overhead numbers against the deterministic fake**
+(text `ready` + scripted tool call), not model quality and not tokens
+per task (fake usage is nominal 1/1). They prove the scenario set runs
+end-to-end through the real loop; they prove nothing about any live
+model.
+
+Foreign harnesses probed by the same command (`--external` PATH probe,
+nothing installed, nothing spawned): `claude`, `codex`, `pi`, `hermes`,
+`grok`, `dot` — **all six honestly reported `not installed`** on this
+host. No foreign numbers exist; none are invented here. The optional
+runner (`primecortex_eval::cross_bench::run_external_scenario`) spawns
+an installed binary with the scenario prompt, measures wall time, and
+judges exit code + expected substrings; token/cost accounting for
+foreign CLIs remains the operator's job (each CLI meters differently).
+
+| Date | Machine | Command | Result |
+| --- | --- | --- | --- |
+| 2026-12-10 | shared Linux host (`Linux 6.8.0-151-generic`, rustc 1.100.1, 14 cores) | `primecortex bench --fake --external` (debug binary, this worktree) ×2 | Fake scenarios all PASS at score 1.000 (26–31 ms first scenario incl. tool registry build; 7–8 ms subsequent). External probe: claude/codex/pi/hermes/grok/dot all `not installed`. No foreign-harness numbers measured. |
+
+## Wave 6.5 (2026-12-10) — learning systems, fake-only smoke
+
+No new benchmark numbers were taken for wave 6.5, and none are
+claimed. The wave is covered by fake-provider unit/E2E tests:
+
+- Recorder test (core): a fake reflector writes a reflection after
+  turn 1; turn 2's captured worker prompt contains it and the
+  `## Reflections from earlier turns` section.
+- Trigger round-trip: `ReflectionTrigger` JSON persists losslessly
+  (outcome / importance sum / window) with a legacy-label fallback.
+- Playbook: delta-merge preserves existing bullets; grow-and-refine
+  dedupes and prunes `harmful>=2` (unit + CLI `playbook prune`).
+- ExpeL: pair → insight at count 2; downvotes to 0 delete
+  (unit + CLI `memory insight` + `memory lessons` shows `[count=N]`).
+- Voyager: composition injects all active base skills, never
+  candidates; top-5 retrieval picks the matching skills.
+- CLI E2E (temp data dir, `--fake`): `run` → `reflect list|show`,
+  `memory insight` lifecycle, `playbook list|show|prune`,
+  `memory reflect --force` with evidence, `--page-budget` turn,
+  and `PRIMECORTEX_LEARNING=0` opt-out (no new reflection).
+- Builder unit test: `attach_learning` wires reflections/playbook/
+  paging; opt-out leaves the config untouched.
+
+These prove the learning paths execute end-to-end through the real
+loop offline. They prove nothing about reflection/insight *quality*
+against a live model — no such numbers exist and none are invented.
+
+| Date | Machine | Command | Result |
+| --- | --- | --- | --- |
+| 2026-12-10 | shared Linux host (`Linux 6.8.0-151-generic`, rustc 1.100.1, 14 cores) | `cargo test -p primecortex-core reflection_from_previous_turn`, `cargo test -p primecortex-cli --test e2e learning`, `cargo test -p primecortex-cli --bin primecortex learning_` (this worktree) | All passed (core recorder test 1/1, CLI learning E2E 2/2, bin builder test 1/1). No timings recorded; no live-model calls. |

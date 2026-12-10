@@ -76,6 +76,9 @@ pub enum Effect {
     SetModel(String),
     /// Switch the reasoning effort for subsequent turns.
     SetReasoning(String),
+    /// Switch the personality preset for subsequent turns
+    /// (`/personality <name>`; `default` = built-in prompt).
+    SetPersonality(String),
     /// Focus the session-list pane (`/sessions`).
     ShowSessions,
     /// Quit the TUI (terminal already restored by the runtime).
@@ -166,6 +169,9 @@ pub struct TuiState {
     pub model: String,
     /// Current reasoning effort label (`/reasoning` updates it).
     pub reasoning_effort: String,
+    /// Current personality preset label (`/personality` updates it;
+    /// `default` until set).
+    pub personality: String,
 }
 
 impl TuiState {
@@ -192,6 +198,7 @@ impl TuiState {
             tool_names: Vec::new(),
             model: String::new(),
             reasoning_effort: String::new(),
+            personality: "default".to_owned(),
         }
     }
 
@@ -638,6 +645,22 @@ impl TuiState {
                         Vec::new()
                     }
                 }
+                "personality" => {
+                    state.clear_composer();
+                    if arg.is_empty() {
+                        state.lines.push(TranscriptLine::System(format!(
+                            "personality: {} (usage: /personality <name>; default = built-in prompt, custom reads $PRIMECORTEX_PERSONALITY_FILE or ~/.config/primecortex/personality.md)",
+                            state.personality
+                        )));
+                        Vec::new()
+                    } else {
+                        state.personality = arg.to_owned();
+                        state.lines.push(TranscriptLine::System(format!(
+                            "personality set to {arg} for subsequent turns"
+                        )));
+                        vec![Effect::SetPersonality(arg.to_owned())]
+                    }
+                }
                 "tools" => {
                     state.clear_composer();
                     state.lines.push(TranscriptLine::System(format!(
@@ -853,7 +876,7 @@ pub enum MouseKind {
 
 /// Help text printed by `/help` (single transcript row).
 pub const SLASH_HELP: &str = "/help · /new · /sessions · /fork · /delete · /model <name> · \
-    /reasoning <low|medium|high|max|none> · /tools · /clear · /quit — \
+    /reasoning <low|medium|high|max|none> · /personality <name> · /tools · /clear · /quit — \
     Shift+Enter newline · Ctrl-T thinking · ↑/↓ history & scroll · F5 refresh";
 
 /// Events arriving from the agent run (observer / approver / lifecycle).

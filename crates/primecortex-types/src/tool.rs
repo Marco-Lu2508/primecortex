@@ -14,6 +14,12 @@ pub struct ToolDefinition {
     /// Whether this tool needs human approval before running.
     #[serde(default)]
     pub requires_approval: bool,
+    /// Whether this tool mutates the workspace (writes files, commits).
+    /// The agent loop snapshots affected paths (checkpoints) before
+    /// dispatching tools that set this. Default `false` (read-only);
+    /// only `fs.write`/`fs.edit` and `git.commit` set it today.
+    #[serde(default)]
+    pub mutates: bool,
 }
 
 /// A validated request to run a tool.

@@ -64,6 +64,12 @@ pub struct Session {
     pub created_at: i64,
     /// Last-activity timestamp (unix seconds).
     pub updated_at: i64,
+    /// Optional durable autonomy goal for this session (set by
+    /// `primecortex goal "<text>"`; shown by `goal show`, removed by
+    /// `goal clear`). Persisted in the session row so it survives
+    /// restarts; `None` = no goal. Additive column (schema v3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
 }
 
 impl Session {
@@ -84,6 +90,7 @@ impl Session {
             cwd: cwd.into(),
             created_at: now,
             updated_at: now,
+            goal: None,
         }
     }
 }

@@ -24,8 +24,9 @@
 
 use crate::graph::{Relation, RelationKind};
 use crate::rank::{
-    RecallQuery, ScoredEntry, cosine_similarity, fts_match_query, normalize_bm25, normalize_text,
-    passes_tag_filter, score_hit_with_vector, tag_overlap,
+    RecallQuery, ScoredEntry, contradiction_decay_factor, cosine_similarity, fts_match_query,
+    normalize_bm25, normalize_text, passes_tag_filter, rescore_with_graph, score_hit_with_vector,
+    tag_overlap, texts_contradict,
 };
 use primecortex_provider::embeddings::Embedder;
 use primecortex_types::{MemoryEntry, MemoryKind, PrimeCortexError, Result};
@@ -59,7 +60,9 @@ CREATE TABLE IF NOT EXISTS memory_entries (
     confidence REAL NOT NULL,
     created_at INTEGER NOT NULL,
     last_used_at INTEGER NOT NULL,
-    embedding_json TEXT
+    embedding_json TEXT,
+    importance INTEGER,
+    insight_count INTEGER
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts
     USING fts5(id UNINDEXED, text, content='memory_entries', content_rowid='rowid');
@@ -130,6 +133,17 @@ impl MemoryStore {
             Ok(_) => {}
             Err(e) if e.to_string().contains("duplicate column") => {}
             Err(e) => return Err(storage(e)),
+        }
+        // Importance (Generative Agents) + insight_count (ExpeL), NULL for legacy rows.
+        for stmt in [
+            "ALTER TABLE memory_entries ADD COLUMN importance INTEGER",
+            "ALTER TABLE memory_entries ADD COLUMN insight_count INTEGER",
+        ] {
+            match self.conn.execute(stmt, []) {
+                Ok(_) => {}
+                Err(e) if e.to_string().contains("duplicate column") => {}
+                Err(e) => return Err(storage(e)),
+            }
         }
         // Backfill rows written before normalized_text existed.
         let mut stmt = self
@@ -390,8 +404,8 @@ impl MemoryStore {
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO memory_entries
-                    (id, kind, text, normalized_text, tags_json, confidence, created_at, last_used_at, embedding_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    (id, kind, text, normalized_text, tags_json, confidence, created_at, last_used_at, embedding_json, importance, insight_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     entry.id.to_string(),
                     kind,
@@ -401,7 +415,9 @@ impl MemoryStore {
                     f64::from(entry.confidence),
                     entry.created_at,
                     entry.last_used_at,
-                    embedding_json
+                    embedding_json,
+                    entry.importance.map(i64::from),
+                    entry.insight_count.map(i64::from),
                 ],
             )
             .map_err(storage)?;
@@ -438,7 +454,7 @@ impl MemoryStore {
                 let mut stmt = self
                     .conn
                     .prepare(
-                        "SELECT e.id, e.kind, e.text, e.tags_json, e.confidence, e.created_at, e.last_used_at, bm25(memory_fts), e.embedding_json
+                        "SELECT e.id, e.kind, e.text, e.tags_json, e.confidence, e.created_at, e.last_used_at, bm25(memory_fts), e.embedding_json, e.importance, e.insight_count
                          FROM memory_fts JOIN memory_entries e ON e.id = memory_fts.id
                          WHERE memory_fts MATCH ?1
                          ORDER BY bm25(memory_fts) ASC LIMIT ?2",
@@ -482,7 +498,7 @@ impl MemoryStore {
                 let mut stmt = self
                     .conn
                     .prepare(
-                        "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at, embedding_json
+                        "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at, embedding_json, importance, insight_count
                          FROM memory_entries ORDER BY last_used_at DESC LIMIT ?1",
                     )
                     .map_err(storage)?;
@@ -517,6 +533,12 @@ impl MemoryStore {
         if vector_active {
             self.merge_vector_only_hits(query, &mut scored)?;
         }
+        // Graph expansion + contradiction decay (default-on via
+        // `weights.graph > 0.0`; with no edges and no contradicting
+        // newer entries every score is bit-identical to before).
+        if query.weights.graph > 0.0 {
+            self.apply_graph_and_contradictions(query, &mut scored)?;
+        }
         scored.sort_by(|a, b| {
             b.score
                 .total
@@ -548,6 +570,156 @@ impl MemoryStore {
             .collect())
     }
 
+    /// 1-hop graph expansion + contradiction decay over an already
+    /// scored candidate set (seeds).
+    ///
+    /// - Seeds keep their scores except for contradiction decay (below).
+    /// - Every 1-hop neighbour of a seed that passes the tag filter
+    ///   joins the candidate set with `graph = max_edge_weight ×
+    ///   best-seed text relevance` and `text = 0.0` (same convention as
+    ///   vector-only hits). Neighbours already present get the graph
+    ///   bonus added to their `parts.graph` (max, not sum).
+    /// - Contradiction decay: for each candidate, count *newer*
+    ///   entries (by `last_used_at`, tie-break `created_at`) with
+    ///   opposite polarity and ≥2 shared content tokens (see
+    ///   [`crate::rank::texts_contradict`], honestly a heuristic).
+    ///   The candidate's effective confidence is multiplied by
+    ///   [`contradiction_decay_factor`] in the score (the stored row
+    ///   is untouched). The pool is the full store (capped), not just
+    ///   the seeds, so an older fact decays even when its contradictor
+    ///   did not match the query text.
+    /// - No edges + no contradictors => every score unchanged
+    ///   (bit-stable): `graph` stays 0.0 and confidence is re-scored
+    ///   with factor 1.0, which reproduces the original float exactly
+    ///   for the terms that were already there.
+    fn apply_graph_and_contradictions(
+        &self,
+        query: &RecallQuery,
+        scored: &mut Vec<ScoredEntry<MemoryEntry>>,
+    ) -> Result<()> {
+        if scored.is_empty() {
+            return Ok(());
+        }
+        // --- contradiction decay over the full store (bounded) ---
+        let mut pool: Vec<MemoryEntry> = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at, embedding_json, importance, insight_count
+                     FROM memory_entries ORDER BY last_used_at DESC LIMIT ?1",
+                )
+                .map_err(storage)?;
+            let cap = i64::try_from(CANDIDATE_CAP).unwrap_or(500);
+            let rows = stmt
+                .query_map(params![cap], map_row_with_embedding)
+                .map_err(storage)?;
+            for r in rows {
+                pool.push(row_to_entry(r.map_err(storage)?)?);
+            }
+        }
+        let decay_for = |entry: &MemoryEntry| -> f32 {
+            let mut contradictors = 0usize;
+            for other in &pool {
+                if other.id == entry.id {
+                    continue;
+                }
+                let newer = other.last_used_at > entry.last_used_at
+                    || (other.last_used_at == entry.last_used_at
+                        && other.created_at > entry.created_at);
+                if newer && texts_contradict(&entry.text, &other.text) {
+                    contradictors += 1;
+                }
+            }
+            contradiction_decay_factor(contradictors)
+        };
+        for hit in scored.iter_mut() {
+            let factor = decay_for(&hit.entry);
+            if factor < 1.0 {
+                hit.score = rescore_with_graph(
+                    hit.score,
+                    hit.score.graph,
+                    hit.score.confidence * factor,
+                    &query.weights,
+                );
+            }
+        }
+
+        // --- 1-hop neighbours of the seeds ---
+        let seed_relevance: std::collections::HashMap<String, f32> = scored
+            .iter()
+            .map(|s| (s.entry.id.to_string(), s.score.text.max(s.score.total)))
+            .collect();
+        let mut bonuses: std::collections::HashMap<String, f32> = std::collections::HashMap::new();
+        for (seed_id, relevance) in &seed_relevance {
+            let incoming = self.query_relations(
+                "SELECT entry_id, relation, target_id, weight FROM memory_relations
+                 WHERE target_id = ?1",
+                params![seed_id],
+            )?;
+            for rel in incoming {
+                let bonus = rel.weight.clamp(0.0, 1.0) * relevance;
+                let slot = bonuses.entry(rel.entry_id).or_insert(0.0);
+                if bonus > *slot {
+                    *slot = bonus;
+                }
+            }
+            let outgoing = self.query_relations(
+                "SELECT entry_id, relation, target_id, weight FROM memory_relations
+                 WHERE entry_id = ?1",
+                params![seed_id],
+            )?;
+            for rel in outgoing {
+                let bonus = rel.weight.clamp(0.0, 1.0) * relevance;
+                let slot = bonuses.entry(rel.target_id).or_insert(0.0);
+                if bonus > *slot {
+                    *slot = bonus;
+                }
+            }
+        }
+        if bonuses.is_empty() {
+            return Ok(());
+        }
+        let present: HashSet<String> = scored.iter().map(|s| s.entry.id.to_string()).collect();
+        for hit in scored.iter_mut() {
+            let id = hit.entry.id.to_string();
+            if let Some(bonus) = bonuses.get(&id).copied() {
+                let merged = hit.score.graph.max(bonus);
+                hit.score =
+                    rescore_with_graph(hit.score, merged, hit.score.confidence, &query.weights);
+            }
+        }
+        for (neighbour_id, bonus) in bonuses {
+            if present.contains(&neighbour_id) {
+                continue;
+            }
+            let Some(entry) = self.get(&neighbour_id)? else {
+                continue;
+            };
+            if !passes_tag_filter(&entry.tags, &query.tags) {
+                continue;
+            }
+            let factor = decay_for(&entry);
+            let effective = entry.confidence * factor;
+            let mut score = score_hit_with_vector(
+                0.0,
+                effective,
+                entry.last_used_at,
+                tag_overlap(&entry.tags, &query.tags),
+                query,
+                None,
+            );
+            score = rescore_with_graph(score, bonus, effective, &query.weights);
+            scored.push(ScoredEntry {
+                entry,
+                score,
+                bm25: None,
+                cosine: None,
+            });
+        }
+        Ok(())
+    }
+
     /// Merge entries that FTS did not return but whose embedding cosine
     /// against the query vector clears [`VECTOR_FLOOR`]. Their text term
     /// is 0.0 (no FTS match), so they rank below comparable text hits but
@@ -564,7 +736,7 @@ impl MemoryStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at, embedding_json
+                "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at, embedding_json, importance, insight_count
                  FROM memory_entries
                  WHERE embedding_json IS NOT NULL AND embedding_json <> ''",
             )
@@ -712,7 +884,7 @@ impl MemoryStore {
         let row = self
             .conn
             .query_row(
-                "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at, embedding_json
+                "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at, embedding_json, importance, insight_count
                  FROM memory_entries WHERE id = ?1",
                 params![id],
                 map_row_with_embedding,
@@ -764,6 +936,23 @@ impl MemoryStore {
         Ok(())
     }
 
+    /// Remove one edge. Returns whether an edge was deleted.
+    pub fn remove_relation(
+        &self,
+        entry_id: &str,
+        relation: RelationKind,
+        target_id: &str,
+    ) -> Result<bool> {
+        let n = self
+            .conn
+            .execute(
+                "DELETE FROM memory_relations WHERE entry_id = ?1 AND relation = ?2 AND target_id = ?3",
+                params![entry_id, relation.as_str(), target_id],
+            )
+            .map_err(storage)?;
+        Ok(n > 0)
+    }
+
     /// All outgoing edges of one entry, ordered by relation then target.
     pub fn relations_of(&self, entry_id: &str) -> Result<Vec<Relation>> {
         self.query_relations(
@@ -801,6 +990,30 @@ impl MemoryStore {
         Ok(out)
     }
 
+    /// Delete one entry (and its edges). Returns whether a row existed.
+    pub fn delete(&self, id: &str) -> Result<bool> {
+        let n = self
+            .conn
+            .execute("DELETE FROM memory_entries WHERE id = ?1", params![id])
+            .map_err(storage)?;
+        let _ = self
+            .conn
+            .execute(
+                "DELETE FROM memory_relations WHERE entry_id = ?1 OR target_id = ?1",
+                params![id],
+            )
+            .map_err(storage)?;
+        Ok(n > 0)
+    }
+
+    /// Newest `limit` entries (Generative-Agents memory stream order:
+    /// most recently used first). Used by reflection triggers.
+    pub fn recent_entries(&self, limit: usize) -> Result<Vec<MemoryEntry>> {
+        let q = crate::rank::RecallQuery::at("", chrono::Utc::now().timestamp());
+        let scored = self.recall_scored(&q, limit.clamp(1, 100))?;
+        Ok(scored.into_iter().map(|s| s.entry).collect())
+    }
+
     /// Number of stored entries.
     pub fn len(&self) -> Result<usize> {
         let n: i64 = self
@@ -829,6 +1042,8 @@ type MemoryRow = (
     i64,
     i64,
     Option<String>,
+    Option<i64>,
+    Option<i64>,
 );
 
 fn map_row_with_embedding(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRow> {
@@ -841,6 +1056,8 @@ fn map_row_with_embedding(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRow
         row.get(5)?,
         row.get(6)?,
         row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
     ))
 }
 
@@ -874,6 +1091,8 @@ fn map_scored_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScoredEntry<Memor
     let used: i64 = row.get(6)?;
     let bm25: f64 = row.get(7)?;
     let embedding_json: Option<String> = row.get(8)?;
+    let importance: Option<i64> = row.get(9)?;
+    let insight_count: Option<i64> = row.get(10)?;
     let entry = MemoryEntry {
         id: id.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
         kind: kind_from_str(&kind),
@@ -883,6 +1102,8 @@ fn map_scored_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScoredEntry<Memor
         created_at: created,
         last_used_at: used,
         embedding: parse_embedding_json(&embedding_json),
+        importance: importance.and_then(|v| i32::try_from(v).ok()),
+        insight_count: insight_count.and_then(|v| i32::try_from(v).ok()),
     };
     Ok(ScoredEntry {
         entry,
@@ -892,6 +1113,7 @@ fn map_scored_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScoredEntry<Memor
             confidence: 0.0,
             tag: 0.0,
             vector: 0.0,
+            graph: 0.0,
             total: 0.0,
         },
         bm25: Some(bm25),
@@ -913,7 +1135,7 @@ fn map_relation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Relation> {
 }
 
 fn row_to_entry(
-    (id, kind, text, tags_json, conf, created, used, embedding_json): MemoryRow,
+    (id, kind, text, tags_json, conf, created, used, embedding_json, importance, insight_count): MemoryRow,
 ) -> Result<MemoryEntry> {
     Ok(MemoryEntry {
         id: id
@@ -926,6 +1148,8 @@ fn row_to_entry(
         created_at: created,
         last_used_at: used,
         embedding: parse_embedding_json(&embedding_json),
+        importance: importance.and_then(|v| i32::try_from(v).ok()),
+        insight_count: insight_count.and_then(|v| i32::try_from(v).ok()),
     })
 }
 
@@ -935,6 +1159,7 @@ fn kind_str(k: MemoryKind) -> &'static str {
         MemoryKind::Preference => "preference",
         MemoryKind::Lesson => "lesson",
         MemoryKind::Procedure => "procedure",
+        MemoryKind::Insight => "insight",
     }
 }
 
@@ -943,6 +1168,7 @@ fn kind_from_str(s: &str) -> MemoryKind {
         "preference" => MemoryKind::Preference,
         "lesson" => MemoryKind::Lesson,
         "procedure" => MemoryKind::Procedure,
+        "insight" => MemoryKind::Insight,
         _ => MemoryKind::Fact,
     }
 }
@@ -1069,6 +1295,7 @@ mod tests {
             confidence: 0.0,
             tag: 0.0,
             vector: 0.0,
+            graph: 0.0,
         };
         let hits = store.recall_scored(&query, 2).expect("recall");
         assert_eq!(hits[0].entry.text, "database");
@@ -1343,5 +1570,198 @@ mod tests {
             assert_eq!(hits.len(), 1);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod graph_recall_tests {
+    use super::*;
+
+    const NOW: i64 = 1_700_000_000;
+    const DAY: i64 = 24 * 3600;
+
+    fn filler_store() -> MemoryStore {
+        let store = MemoryStore::in_memory().expect("store");
+        for i in 0..20 {
+            let mut f = MemoryEntry::new(
+                MemoryKind::Fact,
+                format!("filler doc {i} gardening cooking travel music"),
+            );
+            f.confidence = 0.5;
+            f.last_used_at = NOW;
+            store.upsert(&f).expect("filler");
+        }
+        store
+    }
+
+    fn entry(kind: MemoryKind, text: &str, conf: f32, used: i64) -> MemoryEntry {
+        let mut e = MemoryEntry::new(kind, text);
+        e.confidence = conf;
+        e.created_at = used - 10 * DAY;
+        e.last_used_at = used;
+        e
+    }
+
+    fn graph_entry(text: &str, conf: f32, used: i64, tags: &[&str]) -> MemoryEntry {
+        let mut e = MemoryEntry::new(MemoryKind::Fact, text);
+        e.confidence = conf;
+        e.created_at = used - 10 * DAY;
+        e.last_used_at = used;
+        e.tags = tags.iter().map(|t| (*t).to_owned()).collect();
+        e
+    }
+
+    #[test]
+    fn edge_recall_lifts_neighbour_and_tag_filter_still_applies() {
+        let store = MemoryStore::in_memory().expect("store");
+        let seed = graph_entry("database migration rollback plan", 0.9, NOW, &[]);
+        let neighbour = graph_entry("rollback runbook checklist", 0.9, NOW, &[]);
+        let blocked = graph_entry("rollback secret notes", 0.9, NOW, &["other"]);
+        for e in [&seed, &neighbour, &blocked] {
+            store.upsert(e).expect("upsert");
+        }
+        store
+            .add_relation(
+                &seed.id.to_string(),
+                RelationKind::Supports,
+                &neighbour.id.to_string(),
+                0.9,
+            )
+            .expect("edge neighbour");
+        store
+            .add_relation(
+                &seed.id.to_string(),
+                RelationKind::Supports,
+                &blocked.id.to_string(),
+                0.9,
+            )
+            .expect("edge blocked");
+
+        // Baseline (graph disabled): neighbour does not match "database
+        // migration" textually beyond "rollback" — FTS may still return
+        // it via OR; use a query only the seed matches fully and assert
+        // the graph term explicitly instead of absence.
+        let mut off = RecallQuery::at("database migration rollback", NOW);
+        off.weights.graph = 0.0;
+        let base = store.recall_scored(&off, 10).expect("base recall");
+        let base_neighbour = base.iter().find(|h| h.entry.id == neighbour.id);
+        if let Some(hit) = base_neighbour {
+            assert_eq!(hit.score.graph, 0.0, "graph off => no graph term");
+        }
+
+        let query = RecallQuery::at("database migration rollback", NOW);
+        let hits = store.recall_scored(&query, 10).expect("graph recall");
+        let lifted = hits
+            .iter()
+            .find(|h| h.entry.id == neighbour.id)
+            .expect("1-hop neighbour must surface via edge");
+        assert!(lifted.score.graph > 0.0, "graph bonus: {:?}", lifted.score);
+        assert!(lifted.score.total > 0.0);
+
+        // Tag filter still applies to expanded neighbours.
+        let mut tagged = RecallQuery::at("database migration rollback", NOW);
+        tagged.tags = vec!["missing-tag".to_owned()];
+        let filtered = store.recall_scored(&tagged, 10).expect("tagged recall");
+        assert!(
+            filtered.is_empty(),
+            "tag filter must exclude neighbours: {filtered:?}"
+        );
+    }
+
+    #[test]
+    fn contradiction_decay_lowers_older_entry_only() {
+        let store = MemoryStore::in_memory().expect("store");
+        let older = graph_entry("deploy uses blue green strategy", 0.9, NOW - 10 * DAY, &[]);
+        let newer = graph_entry("deploy never uses blue green strategy", 0.9, NOW, &[]);
+        // Same tokens minus the negator => opposite polarity, >=2 shared.
+        store.upsert(&older).expect("older");
+        store.upsert(&newer).expect("newer");
+
+        let query = RecallQuery::at("deploy blue green", NOW);
+        let hits = store.recall_scored(&query, 10).expect("recall");
+        let old_hit = hits
+            .iter()
+            .find(|h| h.entry.id == older.id)
+            .expect("older hit");
+        let new_hit = hits
+            .iter()
+            .find(|h| h.entry.id == newer.id)
+            .expect("newer hit");
+        assert!(
+            old_hit.score.confidence < 0.9,
+            "older confidence must decay: {}",
+            old_hit.score.confidence
+        );
+        assert_eq!(
+            new_hit.score.confidence, 0.9,
+            "newer entry is not decayed by the older one"
+        );
+        // Stored rows are untouched (decay is a ranking-time effect).
+        let stored_old = store.get(&older.id.to_string()).expect("get").expect("row");
+        assert_eq!(stored_old.confidence, 0.9);
+    }
+
+    #[test]
+    fn without_edges_or_contradiction_ranking_is_bit_stable() {
+        let store = filler_store();
+        store
+            .upsert(&entry(
+                MemoryKind::Fact,
+                "database migration rollback plan",
+                0.9,
+                NOW,
+            ))
+            .expect("a");
+        store
+            .upsert(&entry(MemoryKind::Fact, "database", 0.9, NOW))
+            .expect("b");
+        store
+            .upsert(&entry(
+                MemoryKind::Fact,
+                "database migration rollback notes",
+                0.1,
+                NOW - 180 * DAY,
+            ))
+            .expect("c");
+        let mut off = RecallQuery::at("database migration rollback", NOW);
+        off.weights.graph = 0.0;
+        let baseline = store.recall_scored(&off, 3).expect("baseline");
+        let on = RecallQuery::at("database migration rollback", NOW);
+        let with_graph = store.recall_scored(&on, 3).expect("with graph default");
+        assert_eq!(baseline.len(), with_graph.len());
+        for (a, b) in baseline.iter().zip(with_graph.iter()) {
+            assert_eq!(a.entry.id, b.entry.id);
+            assert_eq!(
+                a.score.total.to_bits(),
+                b.score.total.to_bits(),
+                "bit-stable totals"
+            );
+            assert_eq!(a.score.graph, 0.0);
+            assert_eq!(b.score.graph, 0.0);
+        }
+    }
+
+    #[test]
+    fn polarity_heuristic_detects_negation() {
+        assert_eq!(
+            crate::rank::text_polarity("always deploy on friday"),
+            Some(true)
+        );
+        assert_eq!(
+            crate::rank::text_polarity("never deploy on friday"),
+            Some(false)
+        );
+        assert_eq!(
+            crate::rank::text_polarity("niemals freitags deployen"),
+            Some(false)
+        );
+        assert!(crate::rank::texts_contradict(
+            "deploy uses blue green strategy",
+            "deploy never uses blue green strategy"
+        ));
+        assert!(!crate::rank::texts_contradict(
+            "deploy uses blue green strategy",
+            "deploy uses rolling strategy"
+        ));
     }
 }

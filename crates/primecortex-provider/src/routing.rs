@@ -17,6 +17,7 @@
 //! network; building costs only happen when the provider is used.
 
 use crate::anthropic::AnthropicProvider;
+use crate::bedrock::{BedrockConfig, BedrockProvider};
 use crate::fake::FakeProvider;
 use crate::openai_compatible::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
 use crate::responses::{ResponsesConfig, ResponsesProvider};
@@ -36,6 +37,11 @@ pub enum WireKind {
     Responses,
     /// Anthropic Messages API (`POST /v1/messages`).
     Messages,
+    /// Amazon Bedrock Converse (`POST /model/{id}/converse-stream`,
+    /// SigV4-signed). Credentials/region come from `AWS_*` env vars
+    /// (see `primecortex-provider::bedrock::BedrockConfig::from_env`);
+    /// `api_key_env` is ignored for this wire.
+    Bedrock,
     /// Deterministic offline fake (tests/evals only).
     Fake,
 }
@@ -48,6 +54,7 @@ impl WireKind {
             WireKind::ChatCompletions => "chat_completions",
             WireKind::Responses => "responses",
             WireKind::Messages => "messages",
+            WireKind::Bedrock => "bedrock",
             WireKind::Fake => "fake",
         }
     }
@@ -70,6 +77,10 @@ pub struct ProviderRoute {
     /// Env var holding the API key (`""` = no key needed, e.g. local/fake).
     #[serde(default = "default_api_key_env")]
     pub api_key_env: String,
+    /// AWS region for the `bedrock` wire (`""` = `AWS_REGION` env var,
+    /// else the `us-east-1` default). Ignored on other wires.
+    #[serde(default)]
+    pub region: String,
     /// Reasoning effort passed through when the wire supports it.
     #[serde(default)]
     pub reasoning_effort: Option<String>,
@@ -91,6 +102,7 @@ impl ProviderRoute {
             base_url: "https://openrouter.ai/api/v1".to_owned(),
             model: "meta/muse-ember-1.1".to_owned(),
             api_key_env: default_api_key_env(),
+            region: String::new(),
             reasoning_effort: Some("max".to_owned()),
         }
     }
@@ -104,6 +116,7 @@ impl ProviderRoute {
             base_url: String::new(),
             model: "fake-model".to_owned(),
             api_key_env: String::new(),
+            region: String::new(),
             reasoning_effort: None,
         }
     }
@@ -295,6 +308,7 @@ impl RoutingConfig {
                 base_url: fb.base_url.clone(),
                 model: fb.model.clone(),
                 api_key_env: fb.api_key_env.clone(),
+                region: fb.region.clone(),
                 reasoning_effort: rr.reasoning_effort.clone().or(fb.reasoning_effort.clone()),
                 fallbacks: Vec::new(),
             });
@@ -305,6 +319,7 @@ impl RoutingConfig {
             base_url: route.base_url.clone(),
             model,
             api_key_env: route.api_key_env.clone(),
+            region: route.region.clone(),
             reasoning_effort: rr
                 .reasoning_effort
                 .clone()
@@ -327,6 +342,8 @@ pub struct ResolvedRoute {
     pub model: String,
     /// Env var to read the API key from at build time.
     pub api_key_env: String,
+    /// AWS region for the `bedrock` wire (empty = env/default).
+    pub region: String,
     /// Effective reasoning effort, when configured.
     pub reasoning_effort: Option<String>,
     /// Ordered fallback routes (may be empty).
@@ -420,6 +437,23 @@ impl ProviderRegistry {
                     slug: route.slug.clone(),
                     retry: RetryConfig::default(),
                 }))
+            }
+            WireKind::Bedrock => {
+                // Credentials + region from AWS_* env; an explicit
+                // config region wins over the env-derived one. The
+                // offline rule still applies: building touches no
+                // network, and a missing credential fails loudly at
+                // first use (BedrockProvider names the missing vars).
+                let mut cfg = BedrockConfig::from_env(route.model.clone());
+                if !route.region.is_empty() {
+                    cfg.region = route.region.clone();
+                }
+                if !route.base_url.is_empty() {
+                    cfg.base_url = Some(route.base_url.clone());
+                }
+                cfg.slug = route.slug.clone();
+                cfg.retry = RetryConfig::default();
+                Arc::new(BedrockProvider::new(cfg))
             }
             WireKind::Fake => Arc::new(FakeProvider::text_only("ready")),
         };
@@ -549,6 +583,21 @@ reasoning_effort = "low"
         assert_eq!(WireKind::ChatCompletions.as_str(), "chat_completions");
         assert_eq!(WireKind::Responses.as_str(), "responses");
         assert_eq!(WireKind::Messages.as_str(), "messages");
+        assert_eq!(WireKind::Bedrock.as_str(), "bedrock");
         assert_eq!(WireKind::Fake.as_str(), "fake");
+    }
+
+    #[test]
+    fn bedrock_route_builds_provider_with_env_credentials() {
+        // No network, no real key: building must succeed (values are
+        // synthetic env names/values only for this process check).
+        let cfg = RoutingConfig::from_toml(
+            "[providers.aws]\nslug=\"aws\"\nwire=\"bedrock\"\nmodel=\"anthropic.claude-3-5:0\"\nregion=\"eu-central-1\"\n\n[roles.worker]\nprovider=\"aws\"\n",
+        )
+        .expect("parse");
+        let reg = ProviderRegistry::new(cfg);
+        let p = reg.provider_for(ModelRole::Worker).expect("build");
+        assert_eq!(p.slug(), "aws");
+        assert_eq!(p.default_model(), "anthropic.claude-3-5:0");
     }
 }
