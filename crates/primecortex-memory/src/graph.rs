@@ -1,4 +1,4 @@
-//! Knowledge-graph edges: `supports|contradicts|supersedes|derived_from`.
+//! Knowledge-graph edges: `supports|contradicts|supersedes|derived_from|extends`.
 //!
 //! Edges live in their own table so graph traversal stays cheap SQL instead
 //! of a second store. The relation vocabulary is fixed on purpose (Blueprint
@@ -31,6 +31,8 @@ pub enum RelationKind {
     Supersedes,
     /// Source was derived from target.
     DerivedFrom,
+    /// Source extends (refines/elaborates) target without replacing it.
+    Extends,
 }
 
 impl RelationKind {
@@ -42,6 +44,7 @@ impl RelationKind {
             Self::Contradicts => "contradicts",
             Self::Supersedes => "supersedes",
             Self::DerivedFrom => "derived_from",
+            Self::Extends => "extends",
         }
     }
 
@@ -53,18 +56,20 @@ impl RelationKind {
             "contradicts" => Self::Contradicts,
             "supersedes" => Self::Supersedes,
             "derived_from" => Self::DerivedFrom,
+            "extends" => Self::Extends,
             _ => Self::Supports,
         }
     }
 
     /// All relation kinds (used by tests/diagnostics).
     #[must_use]
-    pub const fn all() -> [Self; 4] {
+    pub const fn all() -> [Self; 5] {
         [
             Self::Supports,
             Self::Contradicts,
             Self::Supersedes,
             Self::DerivedFrom,
+            Self::Extends,
         ]
     }
 }
@@ -81,6 +86,13 @@ mod tests {
         assert_eq!(
             RelationKind::from_str_lossy("nonsense"),
             RelationKind::Supports
+        );
+        // Extends is a first-class kind ("extends" -> Extends), unknown
+        // strings keep falling back to Supports.
+        assert_eq!(RelationKind::Extends.as_str(), "extends");
+        assert_eq!(
+            RelationKind::from_str_lossy("extends"),
+            RelationKind::Extends
         );
     }
 }

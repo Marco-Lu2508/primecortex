@@ -24,14 +24,16 @@
 
 use crate::graph::{Relation, RelationKind};
 use crate::rank::{
-    RecallQuery, ScoredEntry, contradiction_decay_factor, cosine_similarity, fts_match_query,
-    normalize_bm25, normalize_text, passes_tag_filter, rescore_with_graph, score_hit_with_vector,
-    tag_overlap, texts_contradict,
+    FusionMode, RecallQuery, ScoredEntry, contradiction_decay_factor, cosine_similarity,
+    entity_boost, entity_match_weight, entry_entity_links, extract_query_entities, fts_match_query,
+    normalize_bm25, normalize_bm25_sigmoid, normalize_text, passes_tag_filter,
+    rescore_with_entity_utility, rescore_with_graph, rrf_fuse, score_hit_with_vector, tag_overlap,
+    texts_contradict, utility_update,
 };
 use primecortex_provider::embeddings::Embedder;
 use primecortex_types::{MemoryEntry, MemoryKind, PrimeCortexError, Result};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Confidence gained when a duplicate upsert merges into an existing entry.
@@ -62,7 +64,13 @@ CREATE TABLE IF NOT EXISTS memory_entries (
     last_used_at INTEGER NOT NULL,
     embedding_json TEXT,
     importance INTEGER,
-    insight_count INTEGER
+    insight_count INTEGER,
+    valid_from INTEGER,
+    valid_until INTEGER,
+    expired_at INTEGER,
+    source_text TEXT,
+    state_key TEXT,
+    q_utility REAL
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts
     USING fts5(id UNINDEXED, text, content='memory_entries', content_rowid='rowid');
@@ -75,6 +83,14 @@ CREATE TABLE IF NOT EXISTS memory_relations (
 );
 CREATE INDEX IF NOT EXISTS idx_memory_relations_target
     ON memory_relations (target_id);
+CREATE TABLE IF NOT EXISTS memory_entity_links (
+    entity_tag TEXT NOT NULL,
+    entry_id TEXT NOT NULL,
+    weight REAL NOT NULL DEFAULT 0.3,
+    PRIMARY KEY (entity_tag, entry_id)
+);
+CREATE INDEX IF NOT EXISTS idx_memory_entity_links_entry
+    ON memory_entity_links (entry_id);
 ";
 
 const TRIGGERS: &str = "
@@ -113,6 +129,7 @@ impl MemoryStore {
     }
 
     fn migrate(&self) -> Result<()> {
+        self.ensure_v2_columns()?;
         // Column added after the scaffold schema; ADD COLUMN is a no-op-safe
         // way to evolve existing files (duplicate-column errors are ignored
         // only for this exact column).
@@ -180,6 +197,61 @@ impl MemoryStore {
                  WHERE normalized_text <> '';",
             )
             .map_err(|e| PrimeCortexError::Storage(format!("dedup index: {e}")))?;
+        let _ = self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memory_state_key
+             ON memory_entries (state_key) WHERE state_key IS NOT NULL",
+            [],
+        );
+        Ok(())
+    }
+
+    /// Add the Memory-v2 columns that a pre-v2 database lacks, discovered
+    /// via `PRAGMA table_info(memory_entries)` (never by trial-and-error
+    /// ALTERs, so a column added twice — or a future column — cannot
+    /// silently desync the row mapper). All v2 columns are nullable, so
+    /// legacy rows read back with `None` semantics (open intervals,
+    /// neutral utility) and no data is rewritten or lost.
+    fn ensure_v2_columns(&self) -> Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare("PRAGMA table_info(memory_entries)")
+            .map_err(storage)?;
+        let cols: HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(storage)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(storage)?;
+        drop(stmt);
+        for (name, ddl) in [
+            (
+                "valid_from",
+                "ALTER TABLE memory_entries ADD COLUMN valid_from INTEGER",
+            ),
+            (
+                "valid_until",
+                "ALTER TABLE memory_entries ADD COLUMN valid_until INTEGER",
+            ),
+            (
+                "expired_at",
+                "ALTER TABLE memory_entries ADD COLUMN expired_at INTEGER",
+            ),
+            (
+                "source_text",
+                "ALTER TABLE memory_entries ADD COLUMN source_text TEXT",
+            ),
+            (
+                "state_key",
+                "ALTER TABLE memory_entries ADD COLUMN state_key TEXT",
+            ),
+            (
+                "q_utility",
+                "ALTER TABLE memory_entries ADD COLUMN q_utility REAL",
+            ),
+        ] {
+            if !cols.contains(name) {
+                self.conn.execute(ddl, []).map_err(storage)?;
+            }
+        }
         Ok(())
     }
 
@@ -316,6 +388,12 @@ impl MemoryStore {
                     )
                     .map_err(storage)?;
                 self.conn
+                    .execute(
+                        "DELETE FROM memory_entity_links WHERE entry_id = ?1",
+                        params![mid],
+                    )
+                    .map_err(storage)?;
+                self.conn
                     .execute("DELETE FROM memory_entries WHERE id = ?1", params![mid])
                     .map_err(storage)?;
             }
@@ -328,6 +406,29 @@ impl MemoryStore {
                 .execute(
                     "UPDATE memory_entries SET confidence = ?1, last_used_at = ?2, created_at = ?3 WHERE id = ?4",
                     params![f64::from(boosted), merged_used, merged_created, keep_id],
+                )
+                .map_err(storage)?;
+        }
+        Ok(())
+    }
+
+    /// Rebuild the `memory_entity_links` rows for one entry from its
+    /// `entity:` tags (see [`crate::rank::entry_entity_links`] for the
+    /// primary/secondary weighting). Called on every upsert path
+    /// (insert, replace, dedup-merge) so links never outlive their tags.
+    fn refresh_entity_links(&self, entry_id: &str, tags: &[String], text: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "DELETE FROM memory_entity_links WHERE entry_id = ?1",
+                params![entry_id],
+            )
+            .map_err(storage)?;
+        for (tag, weight) in entry_entity_links(tags, text) {
+            self.conn
+                .execute(
+                    "INSERT OR REPLACE INTO memory_entity_links (entity_tag, entry_id, weight)
+                     VALUES (?1, ?2, ?3)",
+                    params![tag, entry_id, f64::from(weight)],
                 )
                 .map_err(storage)?;
         }
@@ -378,7 +479,13 @@ impl MemoryStore {
                 self.conn
                     .execute(
                         "UPDATE memory_entries
-                         SET confidence = ?1, tags_json = ?2, last_used_at = ?3, text = ?4, embedding_json = ?5
+                         SET confidence = ?1, tags_json = ?2, last_used_at = ?3, text = ?4, embedding_json = ?5,
+                             valid_from = COALESCE(?7, valid_from),
+                             valid_until = COALESCE(?8, valid_until),
+                             expired_at = COALESCE(?9, expired_at),
+                             source_text = COALESCE(?10, source_text),
+                             state_key = COALESCE(?11, state_key),
+                             q_utility = COALESCE(?12, q_utility)
                          WHERE id = ?6",
                         params![
                             f64::from(boosted.min(1.0)),
@@ -387,6 +494,12 @@ impl MemoryStore {
                             entry.text,
                             merged_embedding,
                             keep_id,
+                            entry.valid_from,
+                            entry.valid_until,
+                            entry.expired_at,
+                            entry.source_text.as_deref(),
+                            entry.state_key.as_deref(),
+                            entry.q_utility.map(f64::from),
                         ],
                     )
                     .map_err(storage)?;
@@ -398,14 +511,21 @@ impl MemoryStore {
                         params![entry.id.to_string(), keep_id],
                     )
                     .map_err(storage)?;
+                self.conn
+                    .execute(
+                        "DELETE FROM memory_entity_links WHERE entry_id = ?1 AND entry_id <> ?2",
+                        params![entry.id.to_string(), keep_id],
+                    )
+                    .map_err(storage)?;
+                self.refresh_entity_links(&keep_id, &merged_tags, &entry.text)?;
                 return Ok(keep_id);
             }
         }
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO memory_entries
-                    (id, kind, text, normalized_text, tags_json, confidence, created_at, last_used_at, embedding_json, importance, insight_count)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    (id, kind, text, normalized_text, tags_json, confidence, created_at, last_used_at, embedding_json, importance, insight_count, valid_from, valid_until, expired_at, source_text, state_key, q_utility)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     entry.id.to_string(),
                     kind,
@@ -418,9 +538,16 @@ impl MemoryStore {
                     embedding_json,
                     entry.importance.map(i64::from),
                     entry.insight_count.map(i64::from),
+                    entry.valid_from,
+                    entry.valid_until,
+                    entry.expired_at,
+                    entry.source_text.as_deref(),
+                    entry.state_key.as_deref(),
+                    entry.q_utility.map(f64::from),
                 ],
             )
             .map_err(storage)?;
+        self.refresh_entity_links(&entry.id.to_string(), &entry.tags, &entry.text)?;
         Ok(entry.id.to_string())
     }
 
@@ -446,6 +573,22 @@ impl MemoryStore {
         query: &RecallQuery,
         limit: usize,
     ) -> Result<Vec<ScoredEntry<MemoryEntry>>> {
+        self.recall_scored_at(query, limit, None)
+    }
+
+    /// [`MemoryStore::recall_scored`] with an optional bi-temporal
+    /// as-of filter: when `as_of` is set, only entries whose valid-time
+    /// *and* transaction-time intervals contain the instant survive
+    /// (see [`MemoryEntry::is_valid_at`]); `None` is the plain current
+    /// view. Filtering happens after scoring/fusion and before the
+    /// `limit` cut, so graph neighbours and vector-only hits are held
+    /// to the same instant.
+    fn recall_scored_at(
+        &self,
+        query: &RecallQuery,
+        limit: usize,
+        as_of: Option<i64>,
+    ) -> Result<Vec<ScoredEntry<MemoryEntry>>> {
         let limit = limit.clamp(1, 100);
         let cap = i64::try_from(CANDIDATE_CAP.max(limit)).unwrap_or(500);
         let vector_active = query.weights.vector > 0.0 && query.query_vector.is_some();
@@ -454,7 +597,7 @@ impl MemoryStore {
                 let mut stmt = self
                     .conn
                     .prepare(
-                        "SELECT e.id, e.kind, e.text, e.tags_json, e.confidence, e.created_at, e.last_used_at, bm25(memory_fts), e.embedding_json, e.importance, e.insight_count
+                        "SELECT e.id, e.kind, e.text, e.tags_json, e.confidence, e.created_at, e.last_used_at, bm25(memory_fts), e.embedding_json, e.importance, e.insight_count, e.valid_from, e.valid_until, e.expired_at, e.source_text, e.state_key, e.q_utility
                          FROM memory_fts JOIN memory_entries e ON e.id = memory_fts.id
                          WHERE memory_fts MATCH ?1
                          ORDER BY bm25(memory_fts) ASC LIMIT ?2",
@@ -472,7 +615,13 @@ impl MemoryStore {
                         raw.push((scored_row.entry, scored_row.bm25.unwrap_or(0.0)));
                     }
                 }
-                let rels = normalize_bm25(&raw.iter().map(|(_, b)| *b).collect::<Vec<_>>());
+                let raw_bms: Vec<f64> = raw.iter().map(|(_, b)| *b).collect();
+                let rels = if query.weights.sigmoid_bm25 {
+                    let terms = query.query.split_whitespace().count();
+                    normalize_bm25_sigmoid(&raw_bms, terms)
+                } else {
+                    normalize_bm25(&raw_bms)
+                };
                 raw.into_iter()
                     .zip(rels)
                     .map(|((entry, bm), rel)| {
@@ -498,7 +647,7 @@ impl MemoryStore {
                 let mut stmt = self
                     .conn
                     .prepare(
-                        "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at, embedding_json, importance, insight_count
+                        "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at, embedding_json, importance, insight_count, valid_from, valid_until, expired_at, source_text, state_key, q_utility
                          FROM memory_entries ORDER BY last_used_at DESC LIMIT ?1",
                     )
                     .map_err(storage)?;
@@ -533,11 +682,26 @@ impl MemoryStore {
         if vector_active {
             self.merge_vector_only_hits(query, &mut scored)?;
         }
+        // Entity boost + utility blend (opt-in via weights; with both at
+        // 0.0 this block is skipped and scores are bit-identical).
+        if query.weights.entity > 0.0 || query.weights.utility > 0.0 {
+            self.apply_entity_and_utility(query, &mut scored)?;
+        }
         // Graph expansion + contradiction decay (default-on via
         // `weights.graph > 0.0`; with no edges and no contradicting
         // newer entries every score is bit-identical to before).
         if query.weights.graph > 0.0 {
             self.apply_graph_and_contradictions(query, &mut scored)?;
+        }
+        // RRF fusion (opt-in): replaces totals with normalised fused
+        // scores; the weighted-sum default path never enters here.
+        if query.weights.fusion == FusionMode::Rrf {
+            apply_rrf_fusion(&mut scored);
+        }
+        // Bi-temporal as-of filter (only on the as-of path; plain
+        // recall_scored/recall keep the unfiltered current view).
+        if let Some(as_of) = as_of {
+            scored.retain(|s| s.entry.is_valid_at(as_of));
         }
         scored.sort_by(|a, b| {
             b.score
@@ -568,6 +732,89 @@ impl MemoryStore {
             .into_iter()
             .map(|s| s.entry)
             .collect())
+    }
+
+    /// As-of recall: hybrid recall as it was valid at instant `as_of`
+    /// (unix seconds). Candidates must satisfy the bi-temporal
+    /// predicate: `valid_from <= as_of < valid_until` (with
+    /// `valid_from` falling back to `created_at`, open ends otherwise)
+    /// *and* `created_at <= as_of < expired_at`. Recency/confidence
+    /// terms are evaluated at `as_of` (the query's `now`). Plain
+    /// [`MemoryStore::recall`] is unchanged and applies no temporal
+    /// filter (current view).
+    pub fn recall_as_of(&self, query: &str, limit: usize, as_of: i64) -> Result<Vec<MemoryEntry>> {
+        let q = RecallQuery::at(query, as_of);
+        Ok(self
+            .recall_scored_at(&q, limit, Some(as_of))?
+            .into_iter()
+            .map(|s| s.entry)
+            .collect())
+    }
+
+    /// Fill the entity/utility score parts for the current candidates
+    /// and recompute totals:
+    ///
+    /// - Utility: every candidate's `q_utility` (neutral `0.5` when
+    ///   unscored) becomes its utility part.
+    /// - Entity boost: only candidates that already passed a floor of
+    ///   this recall — an FTS hit (`bm25` present) or a vector hit at or
+    ///   above [`VECTOR_FLOOR`] cosine — may be lifted by a query-entity
+    ///   link (Mem0-style: entity resemblance must never surface an
+    ///   entry that neither text nor vector matched). `n_linked` for the
+    ///   [`entity_boost`] denominator is the entry's total link count.
+    fn apply_entity_and_utility(
+        &self,
+        query: &RecallQuery,
+        scored: &mut [ScoredEntry<MemoryEntry>],
+    ) -> Result<()> {
+        let query_entities = if query.weights.entity > 0.0 {
+            extract_query_entities(&query.query)
+        } else {
+            Vec::new()
+        };
+        let mut links_by_entry: HashMap<String, Vec<(String, f32)>> = HashMap::new();
+        if !query_entities.is_empty() {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT entity_tag, entry_id, weight FROM memory_entity_links")
+                .map_err(storage)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, f64>(2)?,
+                    ))
+                })
+                .map_err(storage)?;
+            for r in rows {
+                let (tag, entry_id, weight) = r.map_err(storage)?;
+                links_by_entry
+                    .entry(entry_id)
+                    .or_default()
+                    .push((tag, weight as f32));
+            }
+        }
+        for hit in scored.iter_mut() {
+            let links = links_by_entry
+                .get(&hit.entry.id.to_string())
+                .cloned()
+                .unwrap_or_default();
+            let floor_passed = hit.bm25.is_some() || hit.cosine.is_some_and(|c| c >= VECTOR_FLOOR);
+            let boost = if floor_passed && !query_entities.is_empty() {
+                let m = entity_match_weight(&links, &query_entities);
+                entity_boost(m, links.len())
+            } else {
+                0.0
+            };
+            hit.score = rescore_with_entity_utility(
+                hit.score,
+                boost,
+                hit.entry.effective_q_utility(),
+                &query.weights,
+            );
+        }
+        Ok(())
     }
 
     /// 1-hop graph expansion + contradiction decay over an already
@@ -606,7 +853,7 @@ impl MemoryStore {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at, embedding_json, importance, insight_count
+                    "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at, embedding_json, importance, insight_count, valid_from, valid_until, expired_at, source_text, state_key, q_utility
                      FROM memory_entries ORDER BY last_used_at DESC LIMIT ?1",
                 )
                 .map_err(storage)?;
@@ -709,6 +956,10 @@ impl MemoryStore {
                 query,
                 None,
             );
+            // Neighbours join after the entity/utility pass; carry their
+            // learned utility so a positive utility weight still applies
+            // (entity stays 0.0 — neighbours passed no text/vector floor).
+            score.utility = entry.effective_q_utility();
             score = rescore_with_graph(score, bonus, effective, &query.weights);
             scored.push(ScoredEntry {
                 entry,
@@ -736,7 +987,7 @@ impl MemoryStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at, embedding_json, importance, insight_count
+                "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at, embedding_json, importance, insight_count, valid_from, valid_until, expired_at, source_text, state_key, q_utility
                  FROM memory_entries
                  WHERE embedding_json IS NOT NULL AND embedding_json <> ''",
             )
@@ -822,6 +1073,93 @@ impl MemoryStore {
         Ok(done)
     }
 
+    /// Close the bi-temporal intervals of `old_id` because `new_id`
+    /// supersedes it: the old row's `valid_until` becomes the new row's
+    /// `valid_from` (falling back to the new row's `created_at` when no
+    /// explicit validity start was set) and its `expired_at` becomes
+    /// now (the transaction instant at which the supersession was
+    /// recorded — deliberately the wall clock, so `expired_at` stays a
+    /// recording-time fact even for back-dated validity intervals).
+    /// The old row is kept (history stays queryable via
+    /// [`MemoryStore::recall_as_of`]); only its intervals close.
+    /// Errors when either id is unknown or both ids are equal.
+    /// `add_relation` with [`RelationKind::Supersedes`] calls this for
+    /// the edge's target automatically.
+    pub fn apply_supersession(&self, new_id: &str, old_id: &str) -> Result<()> {
+        if new_id == old_id {
+            return Err(PrimeCortexError::InvalidInput(
+                "memory entry cannot supersede itself".into(),
+            ));
+        }
+        let boundary: Option<(Option<i64>, i64)> = self
+            .conn
+            .query_row(
+                "SELECT valid_from, created_at FROM memory_entries WHERE id = ?1",
+                params![new_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(storage)?;
+        let Some((valid_from, created_at)) = boundary else {
+            return Err(PrimeCortexError::NotFound(format!(
+                "memory entry not found: {new_id}"
+            )));
+        };
+        let old_exists: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM memory_entries WHERE id = ?1",
+                params![old_id],
+                |r| r.get(0),
+            )
+            .map_err(storage)?;
+        if old_exists == 0 {
+            return Err(PrimeCortexError::NotFound(format!(
+                "memory entry not found: {old_id}"
+            )));
+        }
+        let until = valid_from.unwrap_or(created_at);
+        let now = chrono::Utc::now().timestamp();
+        self.conn
+            .execute(
+                "UPDATE memory_entries SET valid_until = ?1, expired_at = ?2 WHERE id = ?3",
+                params![until, now, old_id],
+            )
+            .map_err(storage)?;
+        Ok(())
+    }
+
+    /// Record a reuse outcome for one entry (MemRL-style): its learned
+    /// utility moves toward `reward` via `Q <- Q + 0.1 * (r - Q)`
+    /// (starting from neutral `0.5` when unscored), clamped to
+    /// `[0, 1]` — see [`utility_update`]. Errors when the entry does
+    /// not exist. Positive `utility` weight in ranking then blends
+    /// the learned Q into the score.
+    pub fn record_memory_outcome(&self, entry_id: &str, reward: f32) -> Result<()> {
+        let current: Option<Option<f64>> = self
+            .conn
+            .query_row(
+                "SELECT q_utility FROM memory_entries WHERE id = ?1",
+                params![entry_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage)?;
+        let Some(stored) = current else {
+            return Err(PrimeCortexError::NotFound(format!(
+                "memory entry not found: {entry_id}"
+            )));
+        };
+        let next = utility_update(stored.map(|v| v as f32), reward);
+        self.conn
+            .execute(
+                "UPDATE memory_entries SET q_utility = ?1 WHERE id = ?2",
+                params![f64::from(next), entry_id],
+            )
+            .map_err(storage)?;
+        Ok(())
+    }
+
     /// Reinforce an entry after successful reuse (raises confidence, bumps time).
     pub fn reinforce(&self, id: &str) -> Result<()> {
         let now = chrono::Utc::now().timestamp();
@@ -884,7 +1222,7 @@ impl MemoryStore {
         let row = self
             .conn
             .query_row(
-                "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at, embedding_json, importance, insight_count
+                "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at, embedding_json, importance, insight_count, valid_from, valid_until, expired_at, source_text, state_key, q_utility
                  FROM memory_entries WHERE id = ?1",
                 params![id],
                 map_row_with_embedding,
@@ -933,6 +1271,12 @@ impl MemoryStore {
                 params![entry_id, relation.as_str(), target_id, f64::from(weight)],
             )
             .map_err(storage)?;
+        // A supersedes edge also closes the bi-temporal intervals of the
+        // superseded (target) entry — the graph link and the temporal
+        // record are two views of the same fact.
+        if relation == RelationKind::Supersedes {
+            self.apply_supersession(entry_id, target_id)?;
+        }
         Ok(())
     }
 
@@ -1003,6 +1347,13 @@ impl MemoryStore {
                 params![id],
             )
             .map_err(storage)?;
+        let _ = self
+            .conn
+            .execute(
+                "DELETE FROM memory_entity_links WHERE entry_id = ?1",
+                params![id],
+            )
+            .map_err(storage)?;
         Ok(n > 0)
     }
 
@@ -1029,6 +1380,61 @@ impl MemoryStore {
     }
 }
 
+/// Entry ids of `scored` ranked by one score-part accessor, descending
+/// (ties: id ascending, so fusion input is deterministic).
+fn rank_ids_by(
+    scored: &[ScoredEntry<MemoryEntry>],
+    key: fn(&crate::rank::ScoreParts) -> f32,
+) -> Vec<String> {
+    let mut ids: Vec<String> = scored.iter().map(|s| s.entry.id.to_string()).collect();
+    let part: HashMap<String, f32> = scored
+        .iter()
+        .map(|s| (s.entry.id.to_string(), key(&s.score)))
+        .collect();
+    ids.sort_by(|a, b| {
+        part.get(b)
+            .copied()
+            .unwrap_or(0.0)
+            .partial_cmp(&part.get(a).copied().unwrap_or(0.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.cmp(b))
+    });
+    ids
+}
+
+/// Replace each candidate's total with its normalised RRF score
+/// (best fused candidate = 1.0) over the total/text/recency rankings —
+/// plus the vector ranking when any candidate carries vector signal.
+/// Other score parts are left untouched for inspection.
+fn apply_rrf_fusion(scored: &mut [ScoredEntry<MemoryEntry>]) {
+    if scored.len() < 2 {
+        return;
+    }
+    let by_total = rank_ids_by(scored, |p| p.total);
+    let by_text = rank_ids_by(scored, |p| p.text);
+    let by_recency = rank_ids_by(scored, |p| p.recency);
+    let by_vector = rank_ids_by(scored, |p| p.vector);
+    let mut rankings: Vec<&[String]> = vec![&by_total, &by_text, &by_recency];
+    if scored.iter().any(|s| s.score.vector > 0.0) {
+        rankings.push(&by_vector);
+    }
+    let fused = rrf_fuse(&rankings, 60.0);
+    let Some(best) = fused.first().map(|(_, score)| *score) else {
+        return;
+    };
+    if best <= 0.0 {
+        return;
+    }
+    let fused_map: HashMap<String, f64> = fused.into_iter().collect();
+    for hit in scored.iter_mut() {
+        let score = fused_map
+            .get(&hit.entry.id.to_string())
+            .copied()
+            .unwrap_or(0.0);
+        hit.score.total = ((score / best) as f32).clamp(0.0, 1.0);
+    }
+}
+
 fn storage(e: rusqlite::Error) -> PrimeCortexError {
     PrimeCortexError::Storage(e.to_string())
 }
@@ -1044,6 +1450,12 @@ type MemoryRow = (
     Option<String>,
     Option<i64>,
     Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<f64>,
 );
 
 fn map_row_with_embedding(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRow> {
@@ -1058,6 +1470,12 @@ fn map_row_with_embedding(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRow
         row.get(7)?,
         row.get(8)?,
         row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+        row.get(12)?,
+        row.get(13)?,
+        row.get(14)?,
+        row.get(15)?,
     ))
 }
 
@@ -1093,6 +1511,12 @@ fn map_scored_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScoredEntry<Memor
     let embedding_json: Option<String> = row.get(8)?;
     let importance: Option<i64> = row.get(9)?;
     let insight_count: Option<i64> = row.get(10)?;
+    let valid_from: Option<i64> = row.get(11)?;
+    let valid_until: Option<i64> = row.get(12)?;
+    let expired_at: Option<i64> = row.get(13)?;
+    let source_text: Option<String> = row.get(14)?;
+    let state_key: Option<String> = row.get(15)?;
+    let q_utility: Option<f64> = row.get(16)?;
     let entry = MemoryEntry {
         id: id.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
         kind: kind_from_str(&kind),
@@ -1104,6 +1528,12 @@ fn map_scored_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScoredEntry<Memor
         embedding: parse_embedding_json(&embedding_json),
         importance: importance.and_then(|v| i32::try_from(v).ok()),
         insight_count: insight_count.and_then(|v| i32::try_from(v).ok()),
+        valid_from,
+        valid_until,
+        expired_at,
+        source_text,
+        state_key,
+        q_utility: q_utility.map(|v| v as f32),
     };
     Ok(ScoredEntry {
         entry,
@@ -1114,6 +1544,8 @@ fn map_scored_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScoredEntry<Memor
             tag: 0.0,
             vector: 0.0,
             graph: 0.0,
+            entity: 0.0,
+            utility: 0.5,
             total: 0.0,
         },
         bm25: Some(bm25),
@@ -1135,7 +1567,24 @@ fn map_relation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Relation> {
 }
 
 fn row_to_entry(
-    (id, kind, text, tags_json, conf, created, used, embedding_json, importance, insight_count): MemoryRow,
+    (
+        id,
+        kind,
+        text,
+        tags_json,
+        conf,
+        created,
+        used,
+        embedding_json,
+        importance,
+        insight_count,
+        valid_from,
+        valid_until,
+        expired_at,
+        source_text,
+        state_key,
+        q_utility,
+    ): MemoryRow,
 ) -> Result<MemoryEntry> {
     Ok(MemoryEntry {
         id: id
@@ -1150,6 +1599,12 @@ fn row_to_entry(
         embedding: parse_embedding_json(&embedding_json),
         importance: importance.and_then(|v| i32::try_from(v).ok()),
         insight_count: insight_count.and_then(|v| i32::try_from(v).ok()),
+        valid_from,
+        valid_until,
+        expired_at,
+        source_text,
+        state_key,
+        q_utility: q_utility.map(|v| v as f32),
     })
 }
 
@@ -1296,6 +1751,10 @@ mod tests {
             tag: 0.0,
             vector: 0.0,
             graph: 0.0,
+            entity: 0.0,
+            utility: 0.0,
+            fusion: FusionMode::WeightedSum,
+            sigmoid_bm25: false,
         };
         let hits = store.recall_scored(&query, 2).expect("recall");
         assert_eq!(hits[0].entry.text, "database");
@@ -1763,5 +2222,378 @@ mod graph_recall_tests {
             "deploy uses blue green strategy",
             "deploy uses rolling strategy"
         ));
+    }
+}
+
+#[cfg(test)]
+mod v2_tests {
+    use super::*;
+
+    const NOW: i64 = 1_700_000_000;
+    const DAY: i64 = 24 * 3600;
+
+    fn entry(kind: MemoryKind, text: &str, conf: f32, used: i64) -> MemoryEntry {
+        let mut e = MemoryEntry::new(kind, text);
+        e.confidence = conf;
+        e.created_at = used - 10 * DAY;
+        e.last_used_at = used;
+        e
+    }
+
+    fn timed(text: &str, created: i64) -> MemoryEntry {
+        let mut e = entry(MemoryKind::Fact, text, 0.9, created);
+        e.created_at = created;
+        e.last_used_at = created;
+        e
+    }
+
+    fn ids(entries: &[MemoryEntry]) -> Vec<String> {
+        entries.iter().map(|e| e.id.to_string()).collect()
+    }
+
+    #[test]
+    fn old_schema_db_migrates_without_data_loss() {
+        let dir = std::env::temp_dir().join(format!("pc8-migration-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("memory.db");
+        // Hand-build a pre-v2 database: no v2 columns, no normalized_text,
+        // no FTS, no triggers — exactly what an old install left behind.
+        {
+            let conn = rusqlite::Connection::open(&path).expect("raw open");
+            conn.execute_batch(
+                "CREATE TABLE memory_entries (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    confidence REAL NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    last_used_at INTEGER NOT NULL
+                 );
+                 INSERT INTO memory_entries (id, kind, text, tags_json, confidence, created_at, last_used_at)
+                 VALUES ('11111111-1111-1111-1111-111111111111', 'fact', 'legacy alpha fact', '[]', 0.7, 1000, 2000);",
+            )
+            .expect("legacy db");
+        }
+        {
+            let store = MemoryStore::open(&path).expect("open migrates");
+            assert_eq!(store.len().expect("len"), 1);
+            let got = store
+                .get("11111111-1111-1111-1111-111111111111")
+                .expect("get")
+                .expect("legacy row survives");
+            assert_eq!(got.text, "legacy alpha fact");
+            assert_eq!(got.confidence, 0.7);
+            assert_eq!(got.valid_from, None);
+            assert_eq!(got.valid_until, None);
+            assert_eq!(got.expired_at, None);
+            assert_eq!(got.source_text, None);
+            assert_eq!(got.state_key, None);
+            assert_eq!(got.q_utility, None);
+            let hits = store.recall("legacy", 5).expect("recall");
+            assert_eq!(hits.len(), 1);
+            // New fields are writable after migration.
+            let mut updated = got.clone();
+            updated.valid_from = Some(1500);
+            updated.q_utility = Some(0.8);
+            store.upsert(&updated).expect("upsert after migration");
+            let again = store.get(&got.id.to_string()).expect("get").expect("row");
+            assert_eq!(again.valid_from, Some(1500));
+            assert_eq!(again.q_utility, Some(0.8));
+        }
+        // Reopen stays idempotent.
+        let store = MemoryStore::open(&path).expect("reopen");
+        assert_eq!(store.len().expect("len"), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn as_of_recall_filters_both_temporal_axes() {
+        let store = MemoryStore::in_memory().expect("store");
+        let mut past = timed("temporal past fact", NOW - 20 * DAY);
+        past.valid_from = Some(NOW - 10 * DAY);
+        past.valid_until = Some(NOW + 10 * DAY);
+        let mut future = timed("temporal future fact", NOW - 20 * DAY);
+        future.valid_from = Some(NOW + 10 * DAY);
+        let mut expired = timed("temporal expired fact", NOW - 20 * DAY);
+        expired.expired_at = Some(NOW - 5 * DAY);
+        for e in [&past, &future, &expired] {
+            store.upsert(e).expect("upsert");
+        }
+        let (past_id, future_id, expired_id) = (
+            past.id.to_string(),
+            future.id.to_string(),
+            expired.id.to_string(),
+        );
+        // At NOW: past valid, future not yet valid, expired already closed.
+        let now_ids = ids(&store.recall_as_of("temporal", 10, NOW).expect("as_of now"));
+        assert!(now_ids.contains(&past_id), "{now_ids:?}");
+        assert!(!now_ids.contains(&future_id), "{now_ids:?}");
+        assert!(!now_ids.contains(&expired_id), "{now_ids:?}");
+        // In the past (before past.valid_from, before future.valid_from,
+        // after expired.created): only the then-current row shows.
+        let then_ids = ids(&store
+            .recall_as_of("temporal", 10, NOW - 15 * DAY)
+            .expect("as_of past"));
+        assert!(then_ids.contains(&expired_id), "{then_ids:?}");
+        assert!(!then_ids.contains(&past_id), "{then_ids:?}");
+        assert!(!then_ids.contains(&future_id), "{then_ids:?}");
+        // After past.valid_until it drops out; future has begun.
+        let later_ids = ids(&store
+            .recall_as_of("temporal", 10, NOW + 20 * DAY)
+            .expect("as_of later"));
+        assert!(later_ids.contains(&future_id), "{later_ids:?}");
+        assert!(!later_ids.contains(&past_id), "{later_ids:?}");
+        // Plain recall() is the unfiltered current view: all three.
+        let current_ids = ids(&store.recall("temporal", 10).expect("recall"));
+        assert!(current_ids.contains(&past_id), "{current_ids:?}");
+        assert!(current_ids.contains(&future_id), "{current_ids:?}");
+        assert!(current_ids.contains(&expired_id), "{current_ids:?}");
+    }
+
+    #[test]
+    fn supersession_closes_intervals_and_supersedes_links_hook() {
+        let store = MemoryStore::in_memory().expect("store");
+        let old = timed("version one statement", NOW - 30 * DAY);
+        let mut new = timed("version two statement", NOW - DAY);
+        new.valid_from = Some(NOW - DAY);
+        store.upsert(&old).expect("old");
+        store.upsert(&new).expect("new");
+        store
+            .apply_supersession(&new.id.to_string(), &old.id.to_string())
+            .expect("supersede");
+        let closed = store
+            .get(&old.id.to_string())
+            .expect("get")
+            .expect("old row kept");
+        assert_eq!(
+            closed.valid_until,
+            Some(NOW - DAY),
+            "valid_until = new.valid_from"
+        );
+        assert!(
+            closed.expired_at.is_some(),
+            "expired_at = recording instant"
+        );
+        // Before the boundary the old fact was the visible one...
+        let before = ids(&store
+            .recall_as_of("version", 10, NOW - 2 * DAY)
+            .expect("as_of before"));
+        assert!(before.contains(&old.id.to_string()), "{before:?}");
+        assert!(!before.contains(&new.id.to_string()), "{before:?}");
+        // ...at NOW the new fact holds and the old interval is closed.
+        let now_ids = ids(&store.recall_as_of("version", 10, NOW).expect("as_of now"));
+        assert!(now_ids.contains(&new.id.to_string()), "{now_ids:?}");
+        assert!(!now_ids.contains(&old.id.to_string()), "{now_ids:?}");
+
+        // Fallback: no valid_from on the new row -> its created_at bounds.
+        let old2 = timed("channel note one", NOW - 30 * DAY);
+        let new2 = timed("channel note two", NOW - 3 * DAY);
+        store.upsert(&old2).expect("old2");
+        store.upsert(&new2).expect("new2");
+        store
+            .add_relation(
+                &new2.id.to_string(),
+                RelationKind::Supersedes,
+                &old2.id.to_string(),
+                1.0,
+            )
+            .expect("supersedes edge");
+        let closed2 = store.get(&old2.id.to_string()).expect("get").expect("row");
+        assert_eq!(
+            closed2.valid_until,
+            Some(NOW - 3 * DAY),
+            "created_at fallback"
+        );
+        assert!(closed2.expired_at.is_some());
+
+        // Self-supersession and unknown ids are rejected.
+        assert!(
+            store
+                .apply_supersession(&new.id.to_string(), &new.id.to_string())
+                .is_err()
+        );
+        assert!(
+            store
+                .apply_supersession("00000000-0000-0000-0000-000000000099", &old.id.to_string())
+                .is_err()
+        );
+        assert!(
+            store
+                .apply_supersession(&new.id.to_string(), "00000000-0000-0000-0000-000000000099")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn entity_boost_lifts_match_only_with_positive_weight_and_floor() {
+        let store = MemoryStore::in_memory().expect("store");
+        let mut a = entry(MemoryKind::Fact, "deploy Alpha server", 0.9, NOW);
+        a.tags = vec!["entity:Alpha".into()];
+        let mut b = entry(MemoryKind::Fact, "deploy Beta server", 0.9, NOW);
+        b.tags = vec!["entity:Beta".into()];
+        // Matches the entity tag but neither query term: no text floor,
+        // so it must never be lifted into the results by the boost.
+        let mut c = entry(MemoryKind::Fact, "unrelated gamma notes", 0.9, NOW);
+        c.tags = vec!["entity:Alpha".into()];
+        for e in [&a, &b, &c] {
+            store.upsert(e).expect("upsert");
+        }
+        let mut off = RecallQuery::at("deploy Alpha server", NOW);
+        off.weights.graph = 0.0;
+        let base = store.recall_scored(&off, 10).expect("base recall");
+        let base_a = base.iter().find(|h| h.entry.id == a.id).expect("a present");
+        assert_eq!(
+            base_a.score.entity, 0.0,
+            "default weight 0.0: no entity term"
+        );
+        assert!(
+            !base.iter().any(|h| h.entry.id == c.id),
+            "c has no text floor"
+        );
+
+        let mut on = RecallQuery::at("deploy Alpha server", NOW);
+        on.weights.graph = 0.0;
+        on.weights.entity = 0.5;
+        let boosted = store.recall_scored(&on, 10).expect("boosted recall");
+        let hit_a = boosted
+            .iter()
+            .find(|h| h.entry.id == a.id)
+            .expect("a present");
+        let hit_b = boosted
+            .iter()
+            .find(|h| h.entry.id == b.id)
+            .expect("b present");
+        // Alpha link weight 1.0 (only entity, first in text), n_linked 1
+        // => boost = 1.0 * 0.5 / 1 = 0.5; Beta entry matches no query entity.
+        assert!((hit_a.score.entity - 0.5).abs() < 1e-6, "{:?}", hit_a.score);
+        assert_eq!(hit_b.score.entity, 0.0);
+        assert!(
+            hit_a.score.total > base_a.score.total,
+            "boost lifts the match"
+        );
+        assert!(
+            !boosted.iter().any(|h| h.entry.id == c.id),
+            "entity boost must not surface floor-less entries"
+        );
+    }
+
+    #[test]
+    fn utility_blend_and_record_memory_outcome() {
+        let store = MemoryStore::in_memory().expect("store");
+        let mut x = entry(MemoryKind::Fact, "utility alpha report", 0.9, NOW);
+        x.q_utility = Some(1.0);
+        let mut y = entry(MemoryKind::Fact, "utility beta report", 0.9, NOW);
+        y.q_utility = Some(0.0);
+        store.upsert(&x).expect("x");
+        store.upsert(&y).expect("y");
+
+        // Default utility weight 0.0: learned Q must not move the total.
+        let mut off = RecallQuery::at("utility report", NOW);
+        off.weights.graph = 0.0;
+        let base = store.recall_scored(&off, 10).expect("base");
+        let bx = base.iter().find(|h| h.entry.id == x.id).expect("x");
+        let by = base.iter().find(|h| h.entry.id == y.id).expect("y");
+        assert!(
+            (bx.score.total - by.score.total).abs() < 1e-6,
+            "symmetric fixtures"
+        );
+
+        let mut on = RecallQuery::at("utility report", NOW);
+        // Isolate the utility term (other weights 0) so the blend is
+        // visible without the [0, 1] total clamp eating it.
+        on.weights = crate::rank::RankWeights {
+            text: 0.0,
+            recency: 0.0,
+            confidence: 0.0,
+            tag: 0.0,
+            vector: 0.0,
+            graph: 0.0,
+            entity: 0.0,
+            utility: 0.5,
+            fusion: FusionMode::WeightedSum,
+            sigmoid_bm25: false,
+        };
+        let blended = store.recall_scored(&on, 10).expect("blended");
+        let hx = blended.iter().find(|h| h.entry.id == x.id).expect("x");
+        let hy = blended.iter().find(|h| h.entry.id == y.id).expect("y");
+        assert_eq!(hx.score.utility, 1.0);
+        assert_eq!(hy.score.utility, 0.0);
+        assert!(hx.score.total > hy.score.total + 0.4, "Q blends anteilig");
+
+        // Outcome learning: Q <- Q + 0.1 * (r - Q) from neutral 0.5.
+        let mut z = entry(MemoryKind::Fact, "outcome learning entry", 0.5, NOW);
+        z.q_utility = None;
+        let zid = z.id.to_string();
+        store.upsert(&z).expect("z");
+        store.record_memory_outcome(&zid, 1.0).expect("reward");
+        let after = store.get(&zid).expect("get").expect("row");
+        assert!((after.q_utility.expect("q") - 0.55).abs() < 1e-6);
+        store.record_memory_outcome(&zid, 0.0).expect("penalty");
+        let after2 = store.get(&zid).expect("get").expect("row");
+        assert!((after2.q_utility.expect("q") - 0.495).abs() < 1e-6);
+        assert!(
+            store
+                .record_memory_outcome("00000000-0000-0000-0000-000000000099", 1.0)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn v2_fields_persist_through_upsert_and_recall() {
+        let store = MemoryStore::in_memory().expect("store");
+        let mut e = entry(MemoryKind::Fact, "provenance check entry", 0.9, NOW);
+        e.valid_from = Some(NOW - DAY);
+        e.valid_until = Some(NOW + DAY);
+        e.source_text = Some("verbatim snippet from the transcript".into());
+        e.state_key = Some("project:provenance".into());
+        e.q_utility = Some(0.8);
+        store.upsert(&e).expect("upsert");
+        let got = store.get(&e.id.to_string()).expect("get").expect("row");
+        assert_eq!(got.valid_from, Some(NOW - DAY));
+        assert_eq!(got.valid_until, Some(NOW + DAY));
+        assert_eq!(got.expired_at, None);
+        assert_eq!(
+            got.source_text.as_deref(),
+            Some("verbatim snippet from the transcript")
+        );
+        assert_eq!(got.state_key.as_deref(), Some("project:provenance"));
+        assert_eq!(got.q_utility, Some(0.8));
+        let hits = store.recall("provenance", 5).expect("recall");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].source_text, got.source_text,
+            "recall carries source_text"
+        );
+    }
+
+    #[test]
+    fn rrf_fusion_reranks_candidates_when_enabled() {
+        let store = MemoryStore::in_memory().expect("store");
+        store
+            .upsert(&entry(MemoryKind::Fact, "fusion alpha strong", 0.9, NOW))
+            .expect("a");
+        store
+            .upsert(&entry(MemoryKind::Fact, "fusion beta", 0.9, NOW))
+            .expect("b");
+        let mut weighted = RecallQuery::at("fusion alpha strong", NOW);
+        weighted.weights.graph = 0.0;
+        let base = store.recall_scored(&weighted, 10).expect("weighted");
+        assert_eq!(base.len(), 2);
+        let mut fused_q = RecallQuery::at("fusion alpha strong", NOW);
+        fused_q.weights.graph = 0.0;
+        fused_q.weights.fusion = FusionMode::Rrf;
+        let fused = store.recall_scored(&fused_q, 10).expect("rrf");
+        assert_eq!(fused.len(), 2);
+        // Normalised RRF totals: best fused candidate = 1.0 exactly.
+        assert!(
+            (fused[0].score.total - 1.0).abs() < 1e-6,
+            "{:?}",
+            fused[0].score
+        );
+        assert!(fused[0].score.total > fused[1].score.total);
+        // The strong text+total winner stays first under fusion too.
+        assert_eq!(fused[0].entry.text, "fusion alpha strong");
     }
 }
