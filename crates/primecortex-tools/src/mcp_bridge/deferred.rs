@@ -1,0 +1,381 @@
+//! Deferred MCP tools: held-back definitions plus the builtin
+//! `tool_search` tool that activates matches for the session.
+//!
+//! How it is wired (and its honest limit): [`crate::registry::ToolRegistry`]
+//! is an immutable-after-`Arc` map — the agent core snapshots
+//! `definitions()` per model step and denies calls whose name is not in
+//! that snapshot, and this crate may not change core/registry internals.
+//! A deferred tool therefore registers a *gated proxy* under its real
+//! `mcp.<server>.<tool>` name whose `definition()` returns only a
+//! placeholder (name + activation hint, no upstream description/schema)
+//! until activated, and whose `run()` refuses to execute before
+//! activation. `tool_search` mutates the shared
+//! [`DeferredStore`] (`Arc<Mutex<…>>`, the same pattern the core uses for
+//! its skill registry), flipping the proxy to its full definition; the
+//! next per-step `definitions()` snapshot then advertises the real
+//! schema and the proxy forwards calls. The one visible leak of this
+//! design is the tool *name*, which stays in the advertised list from
+//! the start; truly hiding names would need interior mutability in the
+//! registry itself (outside this change's file scope).
+
+use super::super::{Tool, ToolContext};
+use async_trait::async_trait;
+use primecortex_types::{Result, ToolDefinition, ToolOutput};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+/// One deferred tool definition held back from the model.
+#[derive(Debug, Clone)]
+pub struct DeferredEntry {
+    /// Exposed PrimeCortex name (`mcp.<server>.<tool>`).
+    pub exposed_name: String,
+    /// The server's own tool name.
+    pub upstream_name: String,
+    /// Server the tool belongs to.
+    pub server_name: String,
+    /// Upstream description (held back until activation).
+    pub description: String,
+    /// Upstream input schema (held back until activation).
+    pub parameters: serde_json::Value,
+}
+
+/// A search hit: the entry plus whether it was already active.
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    /// The matched deferred entry.
+    pub entry: DeferredEntry,
+    /// Match score (higher is better; name tokens weigh double).
+    pub score: usize,
+    /// Whether the tool was already activated before this search.
+    pub already_active: bool,
+}
+
+#[derive(Debug, Default)]
+struct DeferredInner {
+    entries: BTreeMap<String, DeferredEntry>,
+    activated: BTreeSet<String>,
+}
+
+/// Shared, mutex-guarded store of deferred definitions and the set of
+/// names activated for this session. One store per MCP load (shared by
+/// every server's proxies and the single `tool_search` tool).
+#[derive(Debug, Default)]
+pub struct DeferredStore {
+    inner: Mutex<DeferredInner>,
+}
+
+impl DeferredStore {
+    /// An empty store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, DeferredInner> {
+        self.inner.lock().expect("deferred store lock poisoned")
+    }
+
+    /// Hold back one tool definition (later registration replaces).
+    pub fn register(&self, entry: DeferredEntry) {
+        self.lock()
+            .entries
+            .insert(entry.exposed_name.clone(), entry);
+    }
+
+    /// Whether any deferred tools are held.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.lock().entries.is_empty()
+    }
+
+    /// Number of deferred tools held.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.lock().entries.len()
+    }
+
+    /// All held-back exposed names, sorted.
+    #[must_use]
+    pub fn names(&self) -> Vec<String> {
+        self.lock().entries.keys().cloned().collect()
+    }
+
+    /// Whether `exposed_name` has been activated for this session.
+    #[must_use]
+    pub fn is_activated(&self, exposed_name: &str) -> bool {
+        self.lock().activated.contains(exposed_name)
+    }
+
+    /// The held-back entry under `exposed_name`, if any.
+    #[must_use]
+    pub fn entry(&self, exposed_name: &str) -> Option<DeferredEntry> {
+        self.lock().entries.get(exposed_name).cloned()
+    }
+
+    /// Search held-back tools by name/description keywords and activate
+    /// the hits. Deterministic keyword scoring (distinct query tokens;
+    /// a token in the exposed name weighs 2, in the description 1);
+    /// ties break by name. Only positive scores are hits.
+    #[must_use]
+    pub fn search_and_activate(&self, query: &str, limit: usize) -> Vec<SearchHit> {
+        let query_tokens = tokenize(query);
+        let mut inner = self.lock();
+        let mut hits: Vec<SearchHit> = Vec::new();
+        if query_tokens.is_empty() {
+            return hits;
+        }
+        for entry in inner.entries.values() {
+            let name_tokens = tokenize(&entry.exposed_name);
+            let desc_tokens = tokenize(&entry.description);
+            let score: usize = query_tokens
+                .iter()
+                .map(|t| {
+                    let in_name = name_tokens.contains(t);
+                    let in_desc = desc_tokens.contains(t);
+                    (in_name as usize * 2) + in_desc as usize
+                })
+                .sum();
+            if score > 0 {
+                hits.push(SearchHit {
+                    entry: entry.clone(),
+                    score,
+                    already_active: inner.activated.contains(&entry.exposed_name),
+                });
+            }
+        }
+        hits.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.entry.exposed_name.cmp(&b.entry.exposed_name))
+        });
+        hits.truncate(limit.max(1));
+        for hit in &hits {
+            inner.activated.insert(hit.entry.exposed_name.clone());
+        }
+        hits
+    }
+}
+
+fn tokenize(text: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for tok in text
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+    {
+        if seen.insert(tok.to_owned()) {
+            out.push(tok.to_owned());
+        }
+    }
+    out
+}
+
+/// The builtin `tool_search` tool: finds deferred MCP tools by
+/// name/description keywords and activates the matches for this session.
+pub struct ToolSearchTool {
+    store: Arc<DeferredStore>,
+}
+
+impl ToolSearchTool {
+    /// A search tool over `store` (empty in a plain builtin registry;
+    /// the MCP loader replaces it with one sharing the live store).
+    #[must_use]
+    pub fn new(store: Arc<DeferredStore>) -> Self {
+        Self { store }
+    }
+
+    /// The store this tool searches.
+    #[must_use]
+    pub fn store(&self) -> &Arc<DeferredStore> {
+        &self.store
+    }
+}
+
+#[async_trait]
+impl Tool for ToolSearchTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "tool_search".to_owned(),
+            description: "Search deferred MCP-server tools by keywords (matching tool name and description) and activate the matches for this session. Activated tools become callable under their full mcp.<server>.<tool> name from the next step, with the schema returned here. Use when a needed MCP tool is not in the tool list yet.".to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Keywords to match against deferred tool names and descriptions, e.g. \"echo text\" or the exact tool name"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of tools to activate (default 5)",
+                        "default": 5
+                    }
+                },
+                "required": ["query"]
+            }),
+            requires_approval: false,
+            mutates: false,
+        }
+    }
+
+    async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let query = arguments
+            .get("query")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if query.is_empty() {
+            return Ok(ToolOutput::error(
+                "tool_search: `query` is required and must be non-empty (keywords matching a deferred tool's name or description)",
+            ));
+        }
+        let limit = arguments
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(5)
+            .clamp(1, 20) as usize;
+        if self.store.is_empty() {
+            return Ok(ToolOutput::error(
+                "tool_search: no deferred MCP tools are configured in this session (no MCP server declared deferred tools)",
+            ));
+        }
+        let hits = self.store.search_and_activate(&query, limit);
+        if hits.is_empty() {
+            let available = self.store.names().join(", ");
+            return Ok(ToolOutput::error(format!(
+                "tool_search: no deferred tool matches query {query:?}. Deferred tools available: {available}"
+            )));
+        }
+        let tools_json: Vec<serde_json::Value> = hits
+            .iter()
+            .map(|h| {
+                serde_json::json!({
+                    "name": h.entry.exposed_name,
+                    "description": h.entry.description,
+                    "parameters": h.entry.parameters,
+                    "already_active": h.already_active,
+                })
+            })
+            .collect();
+        let fresh: Vec<&str> = hits
+            .iter()
+            .filter(|h| !h.already_active)
+            .map(|h| h.entry.exposed_name.as_str())
+            .collect();
+        let text = if fresh.is_empty() {
+            format!(
+                "tool_search: matched tool(s) were already active: {}",
+                hits.iter()
+                    .map(|h| h.entry.exposed_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else {
+            format!(
+                "tool_search: activated deferred tool(s) {} — callable by their full name from the next step; schemas:",
+                fresh.join(", ")
+            )
+        };
+        Ok(ToolOutput {
+            content: serde_json::json!({ "text": text, "tools": tools_json }),
+            is_error: false,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ToolContext;
+
+    fn entry(name: &str, desc: &str) -> DeferredEntry {
+        DeferredEntry {
+            exposed_name: format!("mcp.fake.{name}"),
+            upstream_name: name.to_owned(),
+            server_name: "fake".to_owned(),
+            description: desc.to_owned(),
+            parameters: serde_json::json!({"type": "object"}),
+        }
+    }
+
+    fn store() -> Arc<DeferredStore> {
+        let s = Arc::new(DeferredStore::new());
+        s.register(entry("echo", "Echo the text argument back"));
+        s.register(entry("fail", "Always report a tool-level error"));
+        s
+    }
+
+    #[test]
+    fn search_scores_names_and_activates() {
+        let s = store();
+        assert!(!s.is_activated("mcp.fake.echo"));
+        let hits = s.search_and_activate("echo", 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entry.exposed_name, "mcp.fake.echo");
+        assert!(!hits[0].already_active);
+        assert!(s.is_activated("mcp.fake.echo"));
+        assert!(!s.is_activated("mcp.fake.fail"));
+        // Second search reports already_active.
+        let hits = s.search_and_activate("echo text", 5);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].already_active);
+        assert!(s.search_and_activate("unrelated", 5).is_empty());
+        assert!(s.search_and_activate("  ", 5).is_empty());
+    }
+
+    #[tokio::test]
+    async fn tool_search_activates_and_returns_full_schema() {
+        let s = store();
+        let tool = ToolSearchTool::new(s.clone());
+        assert_eq!(tool.definition().name, "tool_search");
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "deferred-test".into(),
+        };
+        let out = tool
+            .run(&ctx, serde_json::json!({"query": "echo text"}))
+            .await
+            .expect("search run");
+        assert!(!out.is_error, "{out:?}");
+        assert_eq!(out.content["tools"][0]["name"], "mcp.fake.echo");
+        assert!(s.is_activated("mcp.fake.echo"));
+    }
+
+    #[tokio::test]
+    async fn tool_search_empty_query_and_no_match_are_honest_errors() {
+        let s = store();
+        let tool = ToolSearchTool::new(s);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "deferred-test".into(),
+        };
+        let out = tool.run(&ctx, serde_json::json!({})).await.expect("run");
+        assert!(out.is_error);
+        let out = tool
+            .run(&ctx, serde_json::json!({"query": "zzzznothing"}))
+            .await
+            .expect("run");
+        assert!(out.is_error);
+        assert!(
+            out.content["error"]
+                .as_str()
+                .expect("error")
+                .contains("mcp.fake.echo"),
+            "{out:?}"
+        );
+        // Empty store: honest "nothing configured", not a fake hit.
+        let tool = ToolSearchTool::new(Arc::new(DeferredStore::new()));
+        let out = tool
+            .run(&ctx, serde_json::json!({"query": "echo"}))
+            .await
+            .expect("run");
+        assert!(out.is_error);
+        assert!(
+            out.content["error"]
+                .as_str()
+                .expect("error")
+                .contains("no deferred")
+        );
+    }
+}

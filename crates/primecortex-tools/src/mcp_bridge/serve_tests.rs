@@ -94,6 +94,7 @@ async fn serve_handler_round_trips_over_duplex_pipe() {
         env: HashMap::new(),
         transport: McpTransport::Stdio,
         exposure: Exposure::Direct,
+        mode: crate::mcp_bridge::ProtocolMode::Session,
         tools: HashMap::new(),
     };
     let client = McpClient::from_running_service_for_test(service, config);

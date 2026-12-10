@@ -2773,14 +2773,23 @@ async fn cmd_mcp(args: &[String]) -> anyhow::Result<()> {
                 println!("(config present but no servers configured)");
             }
             for (name, report) in &loaded.reports {
-                println!("server {name}:");
+                println!(
+                    "server {name}: {}",
+                    report.negotiated.describe(report.requested_mode)
+                );
                 for tool in &report.registered {
                     println!("  {tool} (direct)");
+                }
+                for tool in &report.deferred {
+                    println!("  {tool} (deferred — activate via tool_search)");
                 }
                 for (tool, mode) in &report.skipped {
                     println!("  {tool} (skipped: exposure {mode:?} not wired)");
                 }
-                if report.registered.is_empty() && report.skipped.is_empty() {
+                if report.registered.is_empty()
+                    && report.deferred.is_empty()
+                    && report.skipped.is_empty()
+                {
                     println!("  (no tools advertised)");
                 }
             }
