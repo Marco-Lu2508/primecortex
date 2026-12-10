@@ -1,12 +1,13 @@
 //! MCP server configuration (TOML) and tool exposure modes (Blueprint §2.6).
 //!
 //! Exposure mirrors pi's MCP modes: `direct` tools are advertised to the
-//! model verbatim (supported now), `deferred` tools are discoverable via
-//! a search tool later, `codemode` composes them in a sandbox later, and
-//! `hidden` tools are never advertised. Only `direct` registers tools
-//! today; the other variants parse and validate so configs written
-//! against the full surface fail honestly (`Unsupported` at registration
-//! time) instead of silently exposing more than intended.
+//! model verbatim, `deferred` tools are held back behind the builtin
+//! `tool_search` tool (which activates matches for the session; see
+//! [`super::deferred`]), `codemode` composes them in a sandbox later, and
+//! `hidden` tools are never advertised. `direct` and `deferred` register
+//! tools today; the other variants parse and validate so configs written
+//! against the full surface fail honestly (skipped at registration time)
+//! instead of silently exposing more than intended.
 
 use primecortex_types::{PrimeCortexError, Result};
 use std::collections::HashMap;
@@ -18,7 +19,8 @@ pub enum Exposure {
     /// Tools advertised verbatim (supported now).
     #[default]
     Direct,
-    /// Tools discoverable on demand via search (config-ready; not wired).
+    /// Tools discoverable on demand via the `tool_search` builtin, which
+    /// activates matches for the session (see `super::deferred`).
     Deferred,
     /// Tools composed in a code sandbox (config-ready; not wired).
     Codemode,
@@ -38,10 +40,42 @@ impl Exposure {
         }
     }
 
-    /// Whether this mode can register tools today.
+    /// Whether this mode can register tools today (`deferred` registers
+    /// gated proxies that `tool_search` activates; its full definition is
+    /// held back until activation).
     #[must_use]
     pub const fn is_supported(&self) -> bool {
-        matches!(self, Exposure::Direct)
+        matches!(self, Exposure::Direct | Exposure::Deferred)
+    }
+}
+
+/// Which MCP protocol lifecycle to speak with a server (MCP 2026-07-28
+/// dual-stack): the stateless core (`server/discover`, no handshake, no
+/// `Mcp-Session-Id`) and/or the legacy session lifecycle (2025-06-18
+/// `initialize` handshake + session id). `Auto` probes `server/discover`
+/// first and falls back to the session lifecycle when the server cannot
+/// answer it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtocolMode {
+    /// Probe stateless `server/discover` first, fall back to session.
+    #[default]
+    Auto,
+    /// Force the stateless 2026-07-28 lifecycle (`server/discover`).
+    Stateless,
+    /// Force the legacy session lifecycle (`initialize`, session id).
+    Session,
+}
+
+impl ProtocolMode {
+    /// Stable lowercase name for configs and diagnostics.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            ProtocolMode::Auto => "auto",
+            ProtocolMode::Stateless => "stateless",
+            ProtocolMode::Session => "session",
+        }
     }
 }
 
@@ -109,6 +143,9 @@ pub struct McpServerConfig {
     /// Tool exposure mode.
     #[serde(default)]
     pub exposure: Exposure,
+    /// Protocol lifecycle mode (`auto` default: discover-first dual-stack).
+    #[serde(default)]
+    pub mode: ProtocolMode,
     /// Per-tool exposure overrides (tool name -> mode).
     #[serde(default)]
     pub tools: HashMap<String, Exposure>,
@@ -233,7 +270,9 @@ secret_tool = "hidden"
         assert_eq!(echo.exposure_for("anything"), Exposure::Direct);
         assert_eq!(echo.exposure_for("secret_tool"), Exposure::Hidden);
         assert!(echo.exposure.is_supported());
-        assert!(!Exposure::Deferred.is_supported());
+        assert!(echo.mode == ProtocolMode::Auto, "mode defaults to auto");
+        // Deferred is wired now: gated proxies activated by `tool_search`.
+        assert!(Exposure::Deferred.is_supported());
         assert!(!Exposure::Codemode.is_supported());
         assert!(!Exposure::Hidden.is_supported());
     }
@@ -265,6 +304,33 @@ secret_tool = "hidden"
         // Bad http url is rejected at validation, honestly.
         let bad =
             "[servers.r]\nname=\"r\"\n[servers.r.transport]\nkind=\"http\"\nurl=\"ftp://x/mcp\"\n";
+        assert!(matches!(
+            McpConfig::from_toml(bad),
+            Err(PrimeCortexError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn protocol_mode_parses_and_defaults_to_auto() {
+        for (toml_mode, expected) in [
+            ("auto", ProtocolMode::Auto),
+            ("stateless", ProtocolMode::Stateless),
+            ("session", ProtocolMode::Session),
+        ] {
+            let text = format!("[servers.s]\nname=\"s\"\ncommand=\"c\"\nmode=\"{toml_mode}\"\n");
+            let cfg = McpConfig::from_toml(&text).expect("parse");
+            let s = cfg.servers.get("s").expect("s");
+            assert_eq!(s.mode, expected);
+            assert_eq!(s.mode.as_str(), toml_mode);
+        }
+        // Absent `mode` (existing configs) stays auto.
+        let cfg = McpConfig::from_toml(SAMPLE).expect("parse");
+        assert_eq!(
+            cfg.servers.get("echo").expect("echo").mode,
+            ProtocolMode::Auto
+        );
+        // Unknown mode is a hard parse error, never silently auto.
+        let bad = "[servers.s]\nname=\"s\"\ncommand=\"c\"\nmode=\"bogus\"\n";
         assert!(matches!(
             McpConfig::from_toml(bad),
             Err(PrimeCortexError::InvalidInput(_))

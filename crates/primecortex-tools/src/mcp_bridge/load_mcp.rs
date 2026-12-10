@@ -18,9 +18,11 @@
 
 use super::client::{McpClient, RegisterReport};
 use super::config::{McpConfig, McpServerConfig};
+use super::deferred::DeferredStore;
 use crate::registry::ToolRegistry;
 use primecortex_types::{PrimeCortexError, Result};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// File name of the MCP config inside the data dir.
 pub const MCP_CONFIG_NAME: &str = "mcp.toml";
@@ -58,13 +60,24 @@ pub struct LoadedMcp {
     pub reports: Vec<(String, RegisterReport)>,
     /// Servers that failed to connect: `(name, error)`.
     pub failures: Vec<(String, String)>,
+    /// Session-shared store of deferred tool definitions (proxies and
+    /// the `tool_search` builtin share this one store).
+    pub deferred_store: Arc<DeferredStore>,
 }
 
 impl LoadedMcp {
-    /// Whether any MCP tool was registered.
+    /// Whether any MCP tool was registered or held deferred.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.reports.iter().all(|(_, r)| r.registered.is_empty())
+        self.reports
+            .iter()
+            .all(|(_, r)| r.registered.is_empty() && r.deferred.is_empty())
+    }
+
+    /// Names of deferred tools held back behind `tool_search`, sorted.
+    #[must_use]
+    pub fn deferred_tool_names(&self) -> Vec<String> {
+        self.deferred_store.names()
     }
 
     /// Gracefully close every connected server.
@@ -89,6 +102,7 @@ pub async fn load_mcp_into(data_dir: &Path, registry: &mut ToolRegistry) -> Resu
             clients: Vec::new(),
             reports: Vec::new(),
             failures: Vec::new(),
+            deferred_store: Arc::new(DeferredStore::new()),
         });
     };
     load_mcp_config_into(&config, registry).await
@@ -109,19 +123,26 @@ pub async fn load_mcp_config_into(
         clients: Vec::new(),
         reports: Vec::new(),
         failures: Vec::new(),
+        deferred_store: Arc::new(DeferredStore::new()),
     };
     for server in servers {
         let name = server.name.clone();
         match McpClient::connect(server).await {
-            Ok(client) => match client.register_into(registry).await {
-                Ok(report) => {
-                    loaded.reports.push((name, report));
-                    loaded.clients.push(client);
+            Ok(mut client) => {
+                // One shared deferred store for the whole session: every
+                // server's gated proxies and the single `tool_search`
+                // builtin (registered by `register_into`) share it.
+                client.set_deferred_store(loaded.deferred_store.clone());
+                match client.register_into(registry).await {
+                    Ok(report) => {
+                        loaded.reports.push((name, report));
+                        loaded.clients.push(client);
+                    }
+                    Err(e) => {
+                        loaded.failures.push((name, e.to_string()));
+                    }
                 }
-                Err(e) => {
-                    loaded.failures.push((name, e.to_string()));
-                }
-            },
+            }
             Err(e) => {
                 loaded.failures.push((name, e.to_string()));
             }

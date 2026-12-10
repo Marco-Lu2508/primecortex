@@ -1,6 +1,6 @@
 use super::super::load_mcp::*;
 use crate::ToolContext;
-use crate::mcp_bridge::config::{Exposure, McpConfig, McpServerConfig, McpTransport};
+use crate::mcp_bridge::config::{Exposure, McpConfig, McpServerConfig, McpTransport, ProtocolMode};
 use crate::mcp_bridge::fake_server::fake_server_transport;
 use crate::registry::ToolRegistry;
 use primecortex_types::ToolCall;
@@ -108,6 +108,7 @@ async fn in_process_fake_registers_and_calls_through_loader() {
         env: HashMap::new(),
         transport: McpTransport::Stdio,
         exposure: Exposure::Direct,
+        mode: ProtocolMode::Auto,
         tools: HashMap::new(),
     };
     let client = connect_in_process(server).await;
@@ -164,6 +165,7 @@ async fn loader_keeps_clients_alive_for_registered_tools() {
                 env: HashMap::new(),
                 transport: McpTransport::Stdio,
                 exposure: Exposure::Direct,
+                mode: ProtocolMode::Auto,
                 tools: HashMap::new(),
             },
         )]),

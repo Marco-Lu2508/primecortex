@@ -1,13 +1,38 @@
-//! MCP stdio client (`rmcp`) and the bridge to PrimeCortex tools.
+//! MCP client (`rmcp`) and the bridge to PrimeCortex tools.
 //!
-//! [`connect_stdio`] spawns a server, runs the MCP `initialize`
-//! handshake (via `rmcp::serve_client`), and returns a
-//! [`McpClient`] holding the running service. [`McpClient::tools`]
-//! performs `tools/list`; [`McpTool`] adapts one listed tool into the
-//! [`Tool`] trait so it registers in [`crate::ToolRegistry`] like any
-//! built-in. [`McpClient::register_into`] is the one-line wiring:
-//! direct-exposure tools only — deferred/codemode/hidden are
-//! config-ready but register nothing (and say so in the report).
+//! Dual-stack lifecycle (MCP 2026-07-28): [`McpClient::connect`] speaks
+//! either the stateless 2026-07-28 lifecycle (`server/discover`, no
+//! `initialize` handshake, no `Mcp-Session-Id`; version/capabilities ride
+//! in per-request `_meta` and the `Mcp-Method`/`Mcp-Name`/
+//! `MCP-Protocol-Version` HTTP headers) or the legacy session lifecycle
+//! (2025-06-18 `initialize` + session id), selected per server by
+//! [`ProtocolMode`] (`auto` default). Detection: stdio uses rmcp's
+//! native `ClientLifecycleMode::Auto` probe-and-fallback; HTTP `auto`
+//! first sends one defensive raw `server/discover` probe (so a legacy
+//! 404/405 endpoint falls back to session mode, which rmcp's HTTP
+//! transport would otherwise surface as a bare transport error), then
+//! connects with the matching rmcp lifecycle. The negotiated mode is
+//! read back from the peer info and exposed via
+//! [`McpClient::negotiated`] — it is logged by the CLI (`mcp tools`).
+//! `rmcp` 3.13 (workspace pin) already implements discover, header
+//! routing and MRTR types, so no hand-rolled JSON-RPC client is needed
+//! beyond the probe.
+//!
+//! [`McpClient::tools`] performs `tools/list`; [`McpTool`] adapts one
+//! listed tool into the [`Tool`] trait. [`McpClient::register_into`] is
+//! the one-line wiring: `direct` tools register verbatim, `deferred`
+//! tools register gated proxies activated by the builtin `tool_search`
+//! tool (see [`super::deferred`]), `codemode`/`hidden` register nothing.
+//!
+//! MRTR (SEP-2322) scope: when a stateless `tools/call` answers
+//! `resultType: "input_required"`, the client retries the original call
+//! with `inputResponses` (max [`MRTR_MAX_ROUNDS`] rounds, then an error).
+//! Answers come from (a) answers configured via
+//! [`McpClient::set_elicitation_answers`] keyed by input-request id, or
+//! (b) form-elicitation schema `default`s when every property declares
+//! one. URL-mode elicitation, sampling and roots requests are *not*
+//! answered (this client declares no such capabilities) and fail with
+//! an error naming the limit instead of fabricating an answer.
 //!
 //! `rmcp` is pinned to 3.13 (workspace MSRV 1.89; raise both together —
 //! see `docs/MSRV-UPGRADE.md`). Both transports are real: stdio
@@ -19,38 +44,117 @@
 use super::super::builtins::scrubbed_env;
 use super::super::registry::ToolRegistry;
 use super::super::{Tool, ToolContext};
-use super::config::{Exposure, McpConfig, McpServerConfig, McpTransport};
+use super::config::{Exposure, McpConfig, McpServerConfig, McpTransport, ProtocolMode};
+use super::deferred::{DeferredEntry, DeferredStore, ToolSearchTool};
 use async_trait::async_trait;
 use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
 use rmcp::model::{
-    CallToolRequestParams, ClientCapabilities, ContentBlock, Implementation,
-    InitializeRequestParams, ListToolsResult, Tool as McpToolDef,
+    CallToolRequestParams, CallToolResponse, ClientCapabilities, ContentBlock, ElicitRequestParams,
+    ElicitResult, ElicitationAction, Implementation, InitializeRequestParams, InputRequest,
+    InputRequiredResult, InputResponses, ListToolsResult, ProtocolVersion, Tool as McpToolDef,
 };
-use rmcp::service::{Peer, RoleClient, RunningService};
+use rmcp::service::{ClientLifecycleMode, Peer, RoleClient, RunningService};
 use rmcp::transport::TokioChildProcess;
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
 };
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Maximum MRTR (`input_required`) retry rounds for one `tools/call`
+/// before the call fails honestly. See the module docs for what can be
+/// answered automatically.
+pub const MRTR_MAX_ROUNDS: usize = 2;
+
+/// The protocol lifecycle a connection actually negotiated (as opposed
+/// to the requested [`ProtocolMode`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedProtocolMode {
+    /// Stateless 2026-07-28: `server/discover`, per-request `_meta`.
+    Stateless,
+    /// Legacy session: `initialize` handshake + `Mcp-Session-Id`.
+    Session,
+}
+
+impl ResolvedProtocolMode {
+    /// Stable lowercase name for diagnostics.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            ResolvedProtocolMode::Stateless => "stateless",
+            ResolvedProtocolMode::Session => "session",
+        }
+    }
+}
+
+/// What a connection negotiated: resolved mode, protocol version string
+/// and the server's self-reported identity when it provided one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NegotiatedProtocol {
+    /// Resolved lifecycle in use.
+    pub mode: ResolvedProtocolMode,
+    /// Negotiated protocol version (e.g. `2026-07-28`, `2025-06-18`).
+    pub protocol_version: String,
+    /// `"<name> <version>"` from the server's discover/initialize info.
+    pub server_identity: Option<String>,
+}
+
+impl NegotiatedProtocol {
+    /// One-line honest summary for `mcp tools` / doctor-style output.
+    #[must_use]
+    pub fn describe(&self, requested: ProtocolMode) -> String {
+        let server = self.server_identity.as_deref().unwrap_or("unknown");
+        format!(
+            "mode={} (requested {}), protocol={}, server={server}",
+            self.mode.as_str(),
+            requested.as_str(),
+            self.protocol_version
+        )
+    }
+}
 
 /// Outcome of registering one server's tools.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisterReport {
     /// Tool names registered (PrimeCortex names, `mcp.<server>.<tool>`).
     pub registered: Vec<String>,
-    /// Tools skipped because their exposure is not wired yet.
+    /// Deferred tools registered as gated proxies (not yet activated;
+    /// activate via the `tool_search` builtin).
+    pub deferred: Vec<String>,
+    /// Tools skipped because their exposure does not register tools.
     pub skipped: Vec<(String, Exposure)>,
+    /// Protocol lifecycle this connection negotiated.
+    pub negotiated: NegotiatedProtocol,
+    /// Protocol mode the server config requested (`auto`/`stateless`/`session`).
+    pub requested_mode: ProtocolMode,
 }
 
-/// A connected MCP server (stdio). Owns the running service; dropping it
-/// closes the connection and the child process.
+/// A connected MCP server. Owns the running service; dropping it closes
+/// the connection and the child process.
 pub struct McpClient {
     service: RunningService<RoleClient, InitializeRequestParams>,
     server: McpServerConfig,
+    negotiated: NegotiatedProtocol,
+    deferred_store: Arc<DeferredStore>,
+    elicitation_answers: Arc<BTreeMap<String, serde_json::Value>>,
 }
 
 impl McpClient {
+    fn finish(
+        service: RunningService<RoleClient, InitializeRequestParams>,
+        server: McpServerConfig,
+    ) -> Self {
+        let negotiated = negotiated_from_peer(service.peer());
+        Self {
+            service,
+            server,
+            negotiated,
+            deferred_store: Arc::new(DeferredStore::new()),
+            elicitation_answers: Arc::new(BTreeMap::new()),
+        }
+    }
+
     /// Adopt an already-connected running service (in-process tests).
     #[doc(hidden)]
     #[must_use]
@@ -58,10 +162,56 @@ impl McpClient {
         service: RunningService<RoleClient, InitializeRequestParams>,
         server: McpServerConfig,
     ) -> Self {
-        Self { service, server }
+        Self::finish(service, server)
     }
 
-    /// Spawn `server`, run the initialize handshake, return the client.
+    /// Attach the session-shared deferred store (the MCP loader does
+    /// this so one `tool_search` tool serves every server). Call before
+    /// [`McpClient::register_into`].
+    pub fn set_deferred_store(&mut self, store: Arc<DeferredStore>) {
+        self.deferred_store = store;
+    }
+
+    /// The deferred store this client's proxies report to.
+    #[must_use]
+    pub fn deferred_store(&self) -> &Arc<DeferredStore> {
+        &self.deferred_store
+    }
+
+    /// Configure MRTR elicitation answers, keyed by the server-assigned
+    /// input-request id, valued with the elicitation `content` object.
+    /// Unconfigured requests fall back to schema defaults (see module
+    /// docs); anything else fails with an honest limit error.
+    pub fn set_elicitation_answers(&mut self, answers: BTreeMap<String, serde_json::Value>) {
+        self.elicitation_answers = Arc::new(answers);
+    }
+
+    /// The protocol lifecycle this connection negotiated.
+    #[must_use]
+    pub fn protocol_mode(&self) -> ResolvedProtocolMode {
+        self.negotiated.mode
+    }
+
+    /// The negotiated protocol details (mode, version, server identity).
+    #[must_use]
+    pub fn negotiated(&self) -> &NegotiatedProtocol {
+        &self.negotiated
+    }
+
+    fn stdio_lifecycle(mode: ProtocolMode) -> ClientLifecycleMode {
+        match mode {
+            ProtocolMode::Session => ClientLifecycleMode::Initialize,
+            ProtocolMode::Stateless => ClientLifecycleMode::Discover {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            },
+            ProtocolMode::Auto => ClientLifecycleMode::Auto {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                legacy_version: Some(ProtocolVersion::LATEST_WITH_INITIALIZE),
+            },
+        }
+    }
+
+    /// Spawn `server`, establish the configured lifecycle, return the client.
     pub async fn connect_stdio(server: McpServerConfig) -> Result<Self> {
         let expanded_env = expand_env_for(&server);
         let mut command = tokio::process::Command::new(&server.command);
@@ -85,12 +235,20 @@ impl McpClient {
             ClientCapabilities::default(),
             Implementation::new("primecortex", env!("CARGO_PKG_VERSION")),
         );
-        let service = rmcp::serve_client(client_info, transport)
-            .await
-            .map_err(|e| {
-                PrimeCortexError::Tool(format!("mcp {}: initialize failed: {e}", server.name))
-            })?;
-        Ok(Self { service, server })
+        let service = rmcp::serve_client_with_lifecycle(
+            client_info,
+            transport,
+            Self::stdio_lifecycle(server.mode),
+        )
+        .await
+        .map_err(|e| {
+            PrimeCortexError::Tool(format!(
+                "mcp {}: connect failed (mode={}): {e}",
+                server.name,
+                server.mode.as_str()
+            ))
+        })?;
+        Ok(Self::finish(service, server))
     }
 
     /// Connect using `server.transport` (stdio or streamable HTTP).
@@ -101,19 +259,44 @@ impl McpClient {
         }
     }
 
-    /// Connect to a streamable-HTTP MCP endpoint (`transport.url`),
-    /// run the initialize handshake, return the client. The endpoint
-    /// URL is taken from the config as-is (trusted local config);
-    /// `auth_header` becomes `Authorization: Bearer …` when set.
+    /// Connect to a streamable-HTTP MCP endpoint (`transport.url`) with
+    /// the configured lifecycle. In `auto` mode one raw
+    /// `server/discover` probe decides stateless vs session (404/405 and
+    /// JSON-RPC method-not-found fall back to session; version/auth
+    /// rejections are errors, never silently retried as session).
+    /// The endpoint URL is taken from the config as-is (trusted local
+    /// config); `auth_header` becomes `Authorization: Bearer *** when set.
     pub async fn connect_http(server: McpServerConfig) -> Result<Self> {
         let McpTransport::Http { url, auth_header } = &server.transport else {
             return Self::connect_stdio(server).await;
         };
+        let url = url.clone();
+        let auth_header = auth_header.clone();
+        let lifecycle = match server.mode {
+            ProtocolMode::Session => ClientLifecycleMode::Initialize,
+            ProtocolMode::Stateless => ClientLifecycleMode::Discover {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            },
+            ProtocolMode::Auto => {
+                match probe_discover_http(&server.name, &url, auth_header.as_deref()).await? {
+                    DiscoverProbe::Stateless { .. } => ClientLifecycleMode::Discover {
+                        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                    },
+                    DiscoverProbe::Legacy { .. } => ClientLifecycleMode::Initialize,
+                    DiscoverProbe::Rejected { message } => {
+                        return Err(PrimeCortexError::Tool(format!(
+                            "mcp {}: server/discover probe rejected stateless mode for {url}: {message}",
+                            server.name
+                        )));
+                    }
+                }
+            }
+        };
         let mut config = StreamableHttpClientTransportConfig::with_uri(url.clone());
-        if let Some(token) = auth_header
+        if let Some(token) = auth_header.as_deref()
             && !token.is_empty()
         {
-            config = config.auth_header(token.clone());
+            config = config.auth_header(token.to_owned());
         }
         let transport = StreamableHttpClientTransport::<reqwest_013::Client>::with_client(
             reqwest_013::Client::new(),
@@ -123,15 +306,16 @@ impl McpClient {
             ClientCapabilities::default(),
             Implementation::new("primecortex", env!("CARGO_PKG_VERSION")),
         );
-        let service = rmcp::serve_client(client_info, transport)
+        let service = rmcp::serve_client_with_lifecycle(client_info, transport, lifecycle)
             .await
             .map_err(|e| {
                 PrimeCortexError::Tool(format!(
-                    "mcp {}: http initialize failed for {url}: {e}",
-                    server.name
+                    "mcp {}: http connect failed for {url} (mode={}): {e}",
+                    server.name,
+                    server.mode.as_str()
                 ))
             })?;
-        Ok(Self { service, server })
+        Ok(Self::finish(service, server))
     }
 
     /// The peer used for `tools/list` / `tools/call`.
@@ -153,57 +337,80 @@ impl McpClient {
         })
     }
 
-    /// One `tools/call` against the server's own tool name.
+    /// One `tools/call` against the server's own tool name, driving MRTR
+    /// `input_required` rounds per the module docs (max
+    /// [`MRTR_MAX_ROUNDS`], then an error).
     pub async fn call_tool_raw(
         &self,
         name: &str,
         arguments: serde_json::Value,
     ) -> Result<rmcp::model::CallToolResult> {
-        let params = match arguments {
-            serde_json::Value::Object(map) => {
-                CallToolRequestParams::new(name.to_owned()).with_arguments(map)
-            }
-            serde_json::Value::Null => CallToolRequestParams::new(name.to_owned()),
-            other => {
-                return Err(PrimeCortexError::InvalidInput(format!(
-                    "mcp tool arguments must be a JSON object, got {}",
-                    type_name(&other)
-                )));
-            }
-        };
-        self.peer().call_tool(params).await.map_err(|e| {
-            PrimeCortexError::Tool(format!(
-                "mcp {}: tools/call {name} failed: {e}",
-                self.server.name
-            ))
-        })
+        let params = call_params(name, arguments)?;
+        call_tool_mrtr(
+            self.peer(),
+            params,
+            &self.elicitation_answers,
+            &self.server.name,
+        )
+        .await
     }
 
-    /// List tools and adapt every direct-exposure one into a [`McpTool`].
+    /// List tools and adapt every direct/deferred one into a [`Tool`]:
+    /// direct tools verbatim ([`McpTool`]), deferred tools as gated
+    /// proxies ([`DeferredMcpTool`]) held in this client's deferred
+    /// store until `tool_search` activates them.
     pub async fn tools(&self) -> Result<(Vec<Arc<dyn Tool>>, RegisterReport)> {
         let mut adapted = Vec::new();
         let mut report = RegisterReport {
             registered: Vec::new(),
+            deferred: Vec::new(),
             skipped: Vec::new(),
+            negotiated: self.negotiated.clone(),
+            requested_mode: self.server.mode,
         };
         for def in self.list_tools_raw().await? {
             let exposed_name = format!("mcp.{}.{}", self.server.name, def.name);
+            let description = def
+                .description
+                .as_ref()
+                .map(|d| d.to_string())
+                .unwrap_or_else(|| {
+                    format!("MCP tool {} from server {}", def.name, self.server.name)
+                });
+            let parameters = serde_json::Value::Object((*def.input_schema).clone());
             match self.server.exposure_for(&def.name) {
                 Exposure::Direct => {
                     report.registered.push(exposed_name.clone());
                     adapted.push(Arc::new(McpTool {
                         exposed_name,
                         upstream_name: def.name.to_string(),
-                        description: def
-                            .description
-                            .as_ref()
-                            .map(|d| d.to_string())
-                            .unwrap_or_else(|| {
-                                format!("MCP tool {} from server {}", def.name, self.server.name)
-                            }),
-                        parameters: serde_json::Value::Object((*def.input_schema).clone()),
+                        server_name: self.server.name.clone(),
+                        description,
+                        parameters,
                         peer: self.peer().clone(),
                         timeout: Duration::from_secs(60),
+                        elicitation_answers: self.elicitation_answers.clone(),
+                    }) as Arc<dyn Tool>);
+                }
+                Exposure::Deferred => {
+                    report.deferred.push(exposed_name.clone());
+                    self.deferred_store.register(DeferredEntry {
+                        exposed_name: exposed_name.clone(),
+                        upstream_name: def.name.to_string(),
+                        server_name: self.server.name.clone(),
+                        description: description.clone(),
+                        parameters: parameters.clone(),
+                    });
+                    adapted.push(Arc::new(DeferredMcpTool {
+                        exposed_name,
+                        upstream_name: def.name.to_string(),
+                        server_name: self.server.name.clone(),
+                        description,
+                        parameters,
+                        peer: self.peer().clone(),
+                        timeout: Duration::from_secs(60),
+                        store: self.deferred_store.clone(),
+                        elicitation_answers: self.elicitation_answers.clone(),
                     }) as Arc<dyn Tool>);
                 }
                 mode => report.skipped.push((exposed_name, mode)),
@@ -212,11 +419,17 @@ impl McpClient {
         Ok((adapted, report))
     }
 
-    /// List tools and register the direct ones into `registry`.
+    /// List tools and register the direct ones into `registry`
+    /// (deferred ones as gated proxies; when any deferred tool exists
+    /// this also registers/replaces the builtin `tool_search` tool over
+    /// the shared deferred store).
     pub async fn register_into(&self, registry: &mut ToolRegistry) -> Result<RegisterReport> {
         let (tools, report) = self.tools().await?;
         for tool in tools {
             registry.register(tool);
+        }
+        if !report.deferred.is_empty() {
+            registry.register(Arc::new(ToolSearchTool::new(self.deferred_store.clone())));
         }
         Ok(report)
     }
@@ -228,6 +441,168 @@ impl McpClient {
         })?;
         Ok(())
     }
+}
+
+fn negotiated_from_peer(peer: &Peer<RoleClient>) -> NegotiatedProtocol {
+    match peer.peer_info() {
+        Some(info) => NegotiatedProtocol {
+            mode: if info.protocol_version.has_initialize() {
+                ResolvedProtocolMode::Session
+            } else {
+                ResolvedProtocolMode::Stateless
+            },
+            protocol_version: info.protocol_version.to_string(),
+            server_identity: info
+                .server_info
+                .as_ref()
+                .map(|i| format!("{} {}", i.name, i.version)),
+        },
+        None => NegotiatedProtocol {
+            mode: ResolvedProtocolMode::Session,
+            protocol_version: "unknown".to_owned(),
+            server_identity: None,
+        },
+    }
+}
+
+/// Outcome of the raw HTTP `server/discover` probe used in `auto` mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DiscoverProbe {
+    /// Server answered discover with a result (advertised versions kept
+    /// for diagnostics; rmcp does the actual negotiation).
+    Stateless { versions: Vec<String> },
+    /// Server cannot answer discover (404/405/501, JSON-RPC
+    /// method-not-found, or an unparseable response): speak session.
+    Legacy { reason: String },
+    /// Server answered but rejected us (version/auth): honest error,
+    /// no silent session fallback.
+    Rejected { message: String },
+}
+
+/// One defensive `server/discover` POST (spec headers + `_meta`),
+/// classified by [`classify_discover_probe`]. Unknown result fields are
+/// ignored; capabilities are left to rmcp's discover negotiation.
+async fn probe_discover_http(
+    server_name: &str,
+    url: &str,
+    auth_header: Option<&str>,
+) -> Result<DiscoverProbe> {
+    let client = reqwest_013::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| {
+            PrimeCortexError::Tool(format!(
+                "mcp {server_name}: discover probe client build failed: {e}"
+            ))
+        })?;
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "primecortex-discover-probe",
+        "method": "server/discover",
+        "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": {
+                    "name": "primecortex",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                "io.modelcontextprotocol/clientCapabilities": {},
+            }
+        },
+    });
+    let mut request = client
+        .post(url)
+        .header("Accept", "application/json")
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .header("Mcp-Method", "server/discover")
+        .json(&body);
+    if let Some(token) = auth_header.filter(|t| !t.is_empty()) {
+        request = request.header("Authorization", format!("Bearer {token}"));
+    }
+    let response = request.send().await.map_err(|e| {
+        PrimeCortexError::Tool(format!(
+            "mcp {server_name}: server/discover probe to {url} failed (unreachable?): {e}"
+        ))
+    })?;
+    let status = response.status().as_u16();
+    let text = response.text().await.unwrap_or_default();
+    Ok(classify_discover_probe(status, &text))
+}
+
+/// Classify a discover-probe HTTP response. Pure (unit-tested); see
+/// [`DiscoverProbe`] for the variants' meaning.
+fn classify_discover_probe(status: u16, body: &str) -> DiscoverProbe {
+    if let Some(payload) = parse_rpc_payload(body) {
+        // Only an object error with a numeric code is a JSON-RPC error;
+        // anything else (e.g. a plain-text/HTML proxy 404 body) falls
+        // through to HTTP-status classification below.
+        if let Some(error) = payload.get("error").filter(|e| e.is_object()) {
+            let code = error.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+            let message = error
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("unknown error");
+            return match code {
+                // `-32022` UnsupportedProtocolVersion: modern server,
+                // incompatible versions — never a silent session retry.
+                -32022 => DiscoverProbe::Rejected {
+                    message: format!("unsupported protocol version (-32022): {message}"),
+                },
+                // `-32601` method not found: classic legacy answer.
+                -32601 => DiscoverProbe::Legacy {
+                    reason: format!("JSON-RPC method not found (-32601): {message}"),
+                },
+                _ => DiscoverProbe::Rejected {
+                    message: format!("JSON-RPC error {code}: {message}"),
+                },
+            };
+        }
+        if let Some(result) = payload.get("result") {
+            let versions = result
+                .get("supportedVersions")
+                .or_else(|| result.get("supported_versions"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            return DiscoverProbe::Stateless { versions };
+        }
+    }
+    match status {
+        404 | 405 | 501 => DiscoverProbe::Legacy {
+            reason: format!("http {status} on server/discover"),
+        },
+        401 | 403 => DiscoverProbe::Rejected {
+            message: format!("http {status} on server/discover (authorization)"),
+        },
+        _ if (200..300).contains(&status) => DiscoverProbe::Legacy {
+            reason: "unparseable server/discover response".to_owned(),
+        },
+        _ => DiscoverProbe::Legacy {
+            reason: format!("http {status} without a JSON-RPC error body"),
+        },
+    }
+}
+
+/// Parse a JSON-RPC payload from a response body: whole-body JSON, or
+/// the first parseable SSE `data:` line (defensive; some servers answer
+/// POSTs as event streams).
+fn parse_rpc_payload(body: &str) -> Option<serde_json::Value> {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body.trim()) {
+        return Some(value);
+    }
+    for line in body.lines() {
+        let Some(data) = line.trim().strip_prefix("data:") else {
+            continue;
+        };
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(data.trim()) {
+            return Some(value);
+        }
+    }
+    None
 }
 
 fn expand_env_for(server: &McpServerConfig) -> std::collections::HashMap<String, String> {
@@ -243,6 +618,159 @@ fn type_name(v: &serde_json::Value) -> &'static str {
         serde_json::Value::Array(_) => "array",
         serde_json::Value::Object(_) => "object",
     }
+}
+
+fn call_params(name: &str, arguments: serde_json::Value) -> Result<CallToolRequestParams> {
+    match arguments {
+        serde_json::Value::Object(map) => {
+            Ok(CallToolRequestParams::new(name.to_owned()).with_arguments(map))
+        }
+        serde_json::Value::Null => Ok(CallToolRequestParams::new(name.to_owned())),
+        other => Err(PrimeCortexError::InvalidInput(format!(
+            "mcp tool arguments must be a JSON object, got {}",
+            type_name(&other)
+        ))),
+    }
+}
+
+/// Drive one `tools/call` through MRTR rounds (see module docs):
+/// `call_tool_once` → on `InputRequired`, build `inputResponses` from
+/// configured answers / schema defaults, echo `requestState`, retry —
+/// at most [`MRTR_MAX_ROUNDS`] retries, then an honest error.
+pub(crate) async fn call_tool_mrtr(
+    peer: &Peer<RoleClient>,
+    mut params: CallToolRequestParams,
+    answers: &BTreeMap<String, serde_json::Value>,
+    server_name: &str,
+) -> Result<rmcp::model::CallToolResult> {
+    let tool_name = params.name.to_string();
+    let mut rounds = 0usize;
+    loop {
+        match peer.call_tool_once(params.clone()).await {
+            Ok(CallToolResponse::Complete(result)) => return Ok(result),
+            Ok(CallToolResponse::Task(_)) => {
+                return Err(PrimeCortexError::Tool(format!(
+                    "mcp {server_name}: tools/call {tool_name} returned a task \
+                     (io.modelcontextprotocol/tasks extension is not driven by this client)"
+                )));
+            }
+            Ok(CallToolResponse::InputRequired(result)) => {
+                if rounds >= MRTR_MAX_ROUNDS {
+                    return Err(PrimeCortexError::Tool(format!(
+                        "mcp {server_name}: tools/call {tool_name} still returned \
+                         input_required after {MRTR_MAX_ROUNDS} MRTR round(s); giving up"
+                    )));
+                }
+                rounds += 1;
+                params.input_responses = Some(build_input_responses(
+                    &result,
+                    answers,
+                    server_name,
+                    &tool_name,
+                )?);
+                params.request_state = result.request_state.clone();
+            }
+            Ok(_) => {
+                return Err(PrimeCortexError::Tool(format!(
+                    "mcp {server_name}: tools/call {tool_name} returned an unrecognized response"
+                )));
+            }
+            Err(e) => {
+                return Err(PrimeCortexError::Tool(format!(
+                    "mcp {server_name}: tools/call {tool_name} failed: {e}"
+                )));
+            }
+        }
+    }
+}
+
+/// Build `inputResponses` for one `InputRequiredResult`. Only form
+/// elicitations are answerable (configured answers, else all-default
+/// schema); everything else is an honest, named limit error.
+fn build_input_responses(
+    result: &InputRequiredResult,
+    answers: &BTreeMap<String, serde_json::Value>,
+    server_name: &str,
+    tool_name: &str,
+) -> Result<InputResponses> {
+    let requests = result.input_requests.clone().unwrap_or_default();
+    if requests.is_empty() {
+        return Err(PrimeCortexError::Tool(format!(
+            "mcp {server_name}: tools/call {tool_name} returned input_required \
+             without any inputRequests; cannot retry"
+        )));
+    }
+    let mut responses: InputResponses = BTreeMap::new();
+    for (id, request) in requests {
+        match request {
+            InputRequest::Elicitation(elicit) => {
+                let content = if let Some(configured) = answers.get(&id) {
+                    configured.clone()
+                } else {
+                    match &elicit.params {
+                        ElicitRequestParams::FormElicitationParams {
+                            requested_schema, ..
+                        } => elicitation_defaults(requested_schema).ok_or_else(|| {
+                            PrimeCortexError::Tool(format!(
+                                "mcp {server_name}: tools/call {tool_name} MRTR elicitation \
+                                 {id:?} cannot be answered: no configured answer and not every \
+                                 schema property declares a default (this client does not \
+                                 prompt interactively)"
+                            ))
+                        })?,
+                        ElicitRequestParams::UrlElicitationParams { url, .. } => {
+                            return Err(PrimeCortexError::Tool(format!(
+                                "mcp {server_name}: tools/call {tool_name} MRTR URL-mode \
+                                 elicitation {id:?} ({url}) cannot be answered by this client"
+                            )));
+                        }
+                        _ => {
+                            return Err(PrimeCortexError::Tool(format!(
+                                "mcp {server_name}: tools/call {tool_name} MRTR elicitation \
+                                 {id:?} has an unrecognized form; cannot answer"
+                            )));
+                        }
+                    }
+                };
+                let mut answer = ElicitResult::new(ElicitationAction::Accept);
+                answer.content = Some(content);
+                responses.insert(
+                    id,
+                    serde_json::to_value(answer).unwrap_or(serde_json::Value::Null),
+                );
+            }
+            InputRequest::CreateMessage(_) => {
+                return Err(PrimeCortexError::Tool(format!(
+                    "mcp {server_name}: tools/call {tool_name} MRTR sampling request \
+                     {id:?} cannot be answered (this client declares no sampling capability)"
+                )));
+            }
+            InputRequest::ListRoots(_) => {
+                return Err(PrimeCortexError::Tool(format!(
+                    "mcp {server_name}: tools/call {tool_name} MRTR roots request \
+                     {id:?} cannot be answered (this client declares no roots capability)"
+                )));
+            }
+            _ => {
+                return Err(PrimeCortexError::Tool(format!(
+                    "mcp {server_name}: tools/call {tool_name} MRTR input request \
+                     {id:?} has an unrecognized type; cannot answer"
+                )));
+            }
+        }
+    }
+    Ok(responses)
+}
+
+/// Elicitation content from schema defaults: `Some` only when *every*
+/// property declares a `default` (partial guesses would fabricate input).
+fn elicitation_defaults(schema: &rmcp::model::ElicitationSchema) -> Option<serde_json::Value> {
+    let mut content = serde_json::Map::new();
+    for (name, property) in &schema.properties {
+        let default = serde_json::to_value(property).ok()?.get("default")?.clone();
+        content.insert(name.clone(), default);
+    }
+    Some(serde_json::Value::Object(content))
 }
 
 /// Convert a raw MCP tool definition into a PrimeCortex definition.
@@ -298,10 +826,12 @@ pub fn call_result_to_output(result: &rmcp::model::CallToolResult) -> ToolOutput
 pub struct McpTool {
     exposed_name: String,
     upstream_name: String,
+    server_name: String,
     description: String,
     parameters: serde_json::Value,
     peer: Peer<RoleClient>,
     timeout: Duration,
+    elicitation_answers: Arc<BTreeMap<String, serde_json::Value>>,
 }
 
 impl McpTool {
@@ -331,29 +861,110 @@ impl Tool for McpTool {
     }
 
     async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
-        let params = match arguments {
-            serde_json::Value::Object(map) => {
-                CallToolRequestParams::new(self.upstream_name.clone()).with_arguments(map)
+        let params = call_params(&self.upstream_name, arguments)?;
+        let result = tokio::time::timeout(
+            self.timeout,
+            call_tool_mrtr(
+                &self.peer,
+                params,
+                &self.elicitation_answers,
+                &self.server_name,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            PrimeCortexError::Tool(format!(
+                "mcp tool {} timed out after {:?}",
+                self.upstream_name, self.timeout
+            ))
+        })??;
+        Ok(call_result_to_output(&result))
+    }
+}
+
+/// A deferred MCP tool: registered under its real name, but gated.
+/// Before activation its definition advertises only a placeholder and
+/// `run` refuses; after `tool_search` activates it (shared
+/// [`DeferredStore`] flag) it advertises the full upstream definition
+/// and forwards calls (with MRTR). See [`super::deferred`].
+pub struct DeferredMcpTool {
+    exposed_name: String,
+    upstream_name: String,
+    server_name: String,
+    description: String,
+    parameters: serde_json::Value,
+    peer: Peer<RoleClient>,
+    timeout: Duration,
+    store: Arc<DeferredStore>,
+    elicitation_answers: Arc<BTreeMap<String, serde_json::Value>>,
+}
+
+impl DeferredMcpTool {
+    /// PrimeCortex name (`mcp.<server>.<tool>`).
+    #[must_use]
+    pub fn exposed_name(&self) -> &str {
+        &self.exposed_name
+    }
+
+    /// Whether `tool_search` has activated this tool for the session.
+    #[must_use]
+    pub fn is_activated(&self) -> bool {
+        self.store.is_activated(&self.exposed_name)
+    }
+}
+
+#[async_trait]
+impl Tool for DeferredMcpTool {
+    fn definition(&self) -> ToolDefinition {
+        if self.is_activated() {
+            ToolDefinition {
+                name: self.exposed_name.clone(),
+                description: self.description.clone(),
+                parameters: self.parameters.clone(),
+                requires_approval: false,
+                mutates: false,
             }
-            serde_json::Value::Null => CallToolRequestParams::new(self.upstream_name.clone()),
-            other => {
-                return Err(PrimeCortexError::InvalidInput(format!(
-                    "mcp tool arguments must be a JSON object, got {}",
-                    type_name(&other)
-                )));
+        } else {
+            ToolDefinition {
+                name: self.exposed_name.clone(),
+                description: format!(
+                    "Deferred MCP tool `{}` from server `{}` — not activated yet. \
+                     Call `tool_search` with a query matching this tool to activate it \
+                     (its full schema is held back until then).",
+                    self.upstream_name, self.server_name
+                ),
+                parameters: serde_json::json!({"type": "object"}),
+                requires_approval: false,
+                mutates: false,
             }
-        };
-        let result = tokio::time::timeout(self.timeout, self.peer.call_tool(params))
-            .await
-            .map_err(|_| {
-                PrimeCortexError::Tool(format!(
-                    "mcp tool {} timed out after {:?}",
-                    self.upstream_name, self.timeout
-                ))
-            })?
-            .map_err(|e| {
-                PrimeCortexError::Tool(format!("mcp tool {} failed: {e}", self.upstream_name))
-            })?;
+        }
+    }
+
+    async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        if !self.is_activated() {
+            return Ok(ToolOutput::error(format!(
+                "tool {} is deferred and not activated: call `tool_search` first \
+                 (e.g. query \"{}\") to activate it for this session",
+                self.exposed_name, self.upstream_name
+            )));
+        }
+        let params = call_params(&self.upstream_name, arguments)?;
+        let result = tokio::time::timeout(
+            self.timeout,
+            call_tool_mrtr(
+                &self.peer,
+                params,
+                &self.elicitation_answers,
+                &self.server_name,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            PrimeCortexError::Tool(format!(
+                "mcp tool {} timed out after {:?}",
+                self.upstream_name, self.timeout
+            ))
+        })??;
         Ok(call_result_to_output(&result))
     }
 }
@@ -364,4 +975,69 @@ pub async fn list_tools_once(peer: &Peer<RoleClient>) -> Result<ListToolsResult>
     peer.list_tools(None)
         .await
         .map_err(|e| PrimeCortexError::Tool(format!("mcp tools/list failed: {e}")))
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::{DiscoverProbe, classify_discover_probe};
+
+    #[test]
+    fn stateless_result_classifies_stateless() {
+        let body = r#"{"jsonrpc":"2.0","id":1,"result":{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"serverInfo":{"name":"x","version":"1"},"ttlMs":60000,"cacheScope":"public","unknownFutureField":42}}"#;
+        assert_eq!(
+            classify_discover_probe(200, body),
+            DiscoverProbe::Stateless {
+                versions: vec!["2026-07-28".to_owned()]
+            }
+        );
+    }
+
+    #[test]
+    fn legacy_signals_classify_legacy() {
+        for (status, body) in [
+            (404, ""),
+            (405, "Method Not Allowed"),
+            (501, ""),
+            (
+                200,
+                r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"method not found"}}"#,
+            ),
+            (200, "not json at all"),
+        ] {
+            assert!(
+                matches!(
+                    classify_discover_probe(status, body),
+                    DiscoverProbe::Legacy { .. }
+                ),
+                "status={status} body={body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn modern_rejections_classify_rejected() {
+        let version = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32022,"message":"unsupported","data":{"supported":["2025-06-18"]}}}"#;
+        assert!(matches!(
+            classify_discover_probe(400, version),
+            DiscoverProbe::Rejected { .. }
+        ));
+        assert!(matches!(
+            classify_discover_probe(401, ""),
+            DiscoverProbe::Rejected { .. }
+        ));
+        let other = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32099,"message":"boom"}}"#;
+        assert!(matches!(
+            classify_discover_probe(200, other),
+            DiscoverProbe::Rejected { .. }
+        ));
+    }
+
+    #[test]
+    fn sse_wrapped_result_classifies_stateless() {
+        let body = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"supportedVersions\":[\"2026-07-28\"]}}\n\n";
+        assert!(matches!(
+            classify_discover_probe(200, body),
+            DiscoverProbe::Stateless { .. }
+        ));
+    }
 }

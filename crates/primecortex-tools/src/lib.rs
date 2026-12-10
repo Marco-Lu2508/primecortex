@@ -29,7 +29,8 @@ pub use builtins::{
     WebSearchTool, WriteFileTool, voice_status,
 };
 pub use mcp_bridge::{
-    LoadedMcp, McpConfig, McpServerConfig, load_mcp_config, load_mcp_into, mcp_config_path,
+    LoadedMcp, McpConfig, McpServerConfig, ToolSearchTool, load_mcp_config, load_mcp_into,
+    mcp_config_path,
 };
 pub use registry::ToolRegistry;
 
@@ -94,6 +95,13 @@ pub fn builtin_registry() -> ToolRegistry {
     // Chromium binary (CDP rendering); without it the tool returns an
     // honest Unsupported naming the env var — never a fake fetch.
     registry.register(std::sync::Arc::new(BrowserFetchTool));
+    // tool_search activates deferred MCP tools (`mcp.<server>.<tool>`
+    // registered gated by the MCP loader, which replaces this instance
+    // with one over the session-shared deferred store). With no MCP
+    // server configured it honestly reports that nothing is deferred.
+    registry.register(std::sync::Arc::new(ToolSearchTool::new(
+        std::sync::Arc::new(mcp_bridge::DeferredStore::new()),
+    )));
     registry
 }
 

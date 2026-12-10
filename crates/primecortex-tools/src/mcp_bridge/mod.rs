@@ -1,5 +1,8 @@
-//! MCP integration: `rmcp` stdio client, server config (TOML), exposure
-//! modes, and a tool bridge into [`crate::ToolRegistry`].
+//! MCP integration: `rmcp` client (dual-stack: stateless 2026-07-28
+//! `server/discover` lifecycle plus legacy session lifecycle, see
+//! [`client`]), server config (TOML), exposure modes, deferred-tool
+//! activation via the builtin `tool_search` tool (see [`deferred`]),
+//! and a tool bridge into [`crate::ToolRegistry`].
 //!
 //! CLI wiring: [`load_mcp::load_mcp_into`] reads `<data_dir>/mcp.toml`
 //! (missing file = honestly empty, no error), connects every server
@@ -15,14 +18,17 @@
 
 pub mod client;
 pub mod config;
+pub mod deferred;
 pub mod fake_server;
 pub mod load_mcp;
 pub mod serve;
 
 pub use client::{
-    McpClient, McpTool, RegisterReport, call_result_to_output, list_tools_once, to_tool_definition,
+    DeferredMcpTool, MRTR_MAX_ROUNDS, McpClient, McpTool, NegotiatedProtocol, RegisterReport,
+    ResolvedProtocolMode, call_result_to_output, list_tools_once, to_tool_definition,
 };
-pub use config::{Exposure, McpConfig, McpServerConfig, McpTransport};
+pub use config::{Exposure, McpConfig, McpServerConfig, McpTransport, ProtocolMode};
+pub use deferred::{DeferredEntry, DeferredStore, ToolSearchTool};
 pub use fake_server::FakeMcpServer;
 pub use load_mcp::{
     LoadedMcp, load_mcp_config, load_mcp_config_into, load_mcp_into, mcp_config_path,
@@ -32,7 +38,7 @@ pub use serve::{PrimeCortexMcpServer, serve_stdio};
 #[cfg(test)]
 mod tests {
     use super::client::{McpClient, call_result_to_output, to_tool_definition};
-    use super::config::{Exposure, McpServerConfig, McpTransport};
+    use super::config::{Exposure, McpServerConfig, McpTransport, ProtocolMode};
     use super::fake_server::fake_server_transport;
     use crate::registry::ToolRegistry;
     use crate::{Tool, ToolContext};
@@ -51,6 +57,7 @@ mod tests {
             env: HashMap::new(),
             transport: McpTransport::Stdio,
             exposure,
+            mode: ProtocolMode::Auto,
             tools: HashMap::new(),
         }
     }
@@ -133,16 +140,132 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deferred_and_hidden_register_nothing() {
-        for mode in [Exposure::Deferred, Exposure::Hidden, Exposure::Codemode] {
+    async fn hidden_and_codemode_register_nothing() {
+        for mode in [Exposure::Hidden, Exposure::Codemode] {
             let client = connect_in_process(test_server(mode)).await;
             let mut registry = ToolRegistry::new();
             let report = client.register_into(&mut registry).await.expect("register");
             assert!(report.registered.is_empty(), "{mode:?}");
+            assert!(report.deferred.is_empty(), "{mode:?}");
             assert_eq!(report.skipped.len(), 2, "{mode:?}");
             assert!(report.skipped.iter().all(|(_, m)| *m == mode));
             assert!(!registry.contains("mcp.fake.echo"));
+            assert!(!registry.contains("tool_search"));
         }
+    }
+
+    #[tokio::test]
+    async fn deferred_proxies_stay_gated_until_tool_search_activates() {
+        let client = connect_in_process(test_server(Exposure::Deferred)).await;
+        // In-process fake speaks the legacy initialize lifecycle.
+        assert_eq!(
+            client.negotiated().mode,
+            super::client::ResolvedProtocolMode::Session
+        );
+        let mut registry = ToolRegistry::new();
+        let report = client.register_into(&mut registry).await.expect("register");
+        assert!(report.registered.is_empty());
+        assert_eq!(report.deferred, ["mcp.fake.echo", "mcp.fake.fail"]);
+        assert!(report.skipped.is_empty());
+        assert_eq!(
+            report.negotiated.mode,
+            super::client::ResolvedProtocolMode::Session
+        );
+        assert!(registry.contains("tool_search"));
+
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "deferred-test".into(),
+        };
+
+        // Before activation: placeholder definition (no upstream schema),
+        // and dispatch is refused with a tool_search hint.
+        let defs = registry.definitions();
+        let echo = defs
+            .iter()
+            .find(|d| d.name == "mcp.fake.echo")
+            .expect("proxy def");
+        assert!(
+            echo.description.contains("not activated yet"),
+            "{}",
+            echo.description
+        );
+        assert_eq!(echo.parameters, serde_json::json!({"type": "object"}));
+        let out = registry
+            .dispatch(
+                &ctx,
+                &ToolCall {
+                    id: "d1".into(),
+                    name: "mcp.fake.echo".into(),
+                    arguments: serde_json::json!({ "text": "too soon" }),
+                },
+            )
+            .await
+            .expect("gated dispatch returns an output, not a panic");
+        assert!(out.is_error, "{out:?}");
+        assert!(
+            out.content["error"]
+                .as_str()
+                .expect("error")
+                .contains("tool_search")
+        );
+
+        // tool_search activates echo (query matches name+description).
+        let out = registry
+            .dispatch(
+                &ctx,
+                &ToolCall {
+                    id: "d2".into(),
+                    name: "tool_search".into(),
+                    arguments: serde_json::json!({ "query": "echo text" }),
+                },
+            )
+            .await
+            .expect("tool_search dispatch");
+        assert!(!out.is_error, "{out:?}");
+        assert_eq!(out.content["tools"][0]["name"], "mcp.fake.echo");
+
+        // Now the full definition is advertised and the tool callable;
+        // the sibling deferred tool stays gated.
+        let defs = registry.definitions();
+        let echo = defs
+            .iter()
+            .find(|d| d.name == "mcp.fake.echo")
+            .expect("activated def");
+        assert!(echo.description.contains("Echo"), "{}", echo.description);
+        assert!(echo.parameters["properties"]["text"].is_object());
+        let out = registry
+            .dispatch(
+                &ctx,
+                &ToolCall {
+                    id: "d3".into(),
+                    name: "mcp.fake.echo".into(),
+                    arguments: serde_json::json!({ "text": "after activation" }),
+                },
+            )
+            .await
+            .expect("activated echo call");
+        assert!(!out.is_error, "{out:?}");
+        assert_eq!(out.content["text"], serde_json::json!("after activation"));
+
+        let out = registry
+            .dispatch(
+                &ctx,
+                &ToolCall {
+                    id: "d4".into(),
+                    name: "mcp.fake.fail".into(),
+                    arguments: serde_json::json!({}),
+                },
+            )
+            .await
+            .expect("gated fail dispatch");
+        assert!(out.is_error, "{out:?}");
+        assert!(
+            out.content["error"]
+                .as_str()
+                .expect("error")
+                .contains("tool_search")
+        );
     }
 
     #[test]
@@ -191,6 +314,7 @@ mod tests {
             env: HashMap::new(),
             transport: McpTransport::Stdio,
             exposure: Exposure::Direct,
+            mode: ProtocolMode::Auto,
             tools: HashMap::new(),
         };
         let client = McpClient::connect_stdio(server)
@@ -252,6 +376,9 @@ mod tests {
             args: Vec::new(),
             env: HashMap::new(),
             exposure: Exposure::Direct,
+            // Pin the pre-existing session-lifecycle HTTP fixture: this
+            // test guards that the legacy path keeps working unchanged.
+            mode: ProtocolMode::Session,
             tools: HashMap::new(),
         };
         let connected = McpClient::connect_http(server).await;
@@ -275,3 +402,7 @@ mod tests {
     #[allow(dead_code)]
     fn _unused(_t: Arc<dyn Tool>) {}
 }
+
+#[cfg(test)]
+#[path = "dualstack_tests.rs"]
+mod dualstack_tests;
