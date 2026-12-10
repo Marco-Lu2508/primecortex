@@ -19,8 +19,19 @@
 //! Messages are stored as exact `Message` JSON and replayed in `seq`
 //! order. `resume` returns `(Session, Vec<Message>)`; `fork` copies the
 //! transcript up to an index into a new session (original untouched).
+//!
+//! Full-text search: `session_messages_fts` is a standalone FTS5 table
+//! `(session_id, message_id, role, text)` with only `text` indexed (the
+//! other columns are metadata for filtering/snippets). It is kept in
+//! sync by the save/delete paths (transcript replace = delete + insert
+//! of the session's FTS rows), and backfilled at open when the FTS table
+//! is empty but `messages` rows exist (pre-FTS databases). Query terms
+//! are double-quoted (same pattern as `primecortex-memory`'s
+//! `fts_match_query`) so user input can never inject FTS5 syntax.
 
-use primecortex_types::{Message, PrimeCortexError, Result, Session, SessionId, SessionState};
+use primecortex_types::{
+    ContentPart, Message, PrimeCortexError, Result, Role, Session, SessionId, SessionState,
+};
 use rusqlite::{Connection, params};
 use std::path::Path;
 use std::sync::Mutex;
@@ -57,6 +68,8 @@ CREATE TABLE IF NOT EXISTS reflections (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_reflections_session ON reflections (session_id, created_at DESC);
+CREATE VIRTUAL TABLE IF NOT EXISTS session_messages_fts
+    USING fts5(session_id UNINDEXED, message_id UNINDEXED, role UNINDEXED, text);
 ";
 
 /// Idempotent v1 -> v2 migration: add the `wire_id` column when the
@@ -116,6 +129,26 @@ fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// One FTS5 hit: a single message in some session, BM25-ranked by
+/// [`SessionStore::search_messages`]. `message_id` is the message's
+/// 0-based index (`seq`) inside its session transcript, `snippet`
+/// carries FTS5 `[…]` highlight markers around the matched terms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionHit {
+    /// Owning session.
+    pub session_id: SessionId,
+    /// Session title (`None` = untitled).
+    pub title: Option<String>,
+    /// 0-based message index within the session transcript.
+    pub message_id: i64,
+    /// Author role of the matching message.
+    pub role: Role,
+    /// Highlighted snippet around the match (`[…]` marks matched terms).
+    pub snippet: String,
+    /// Owning session's last-activity timestamp.
+    pub updated_at: i64,
+}
+
 /// SQLite-backed session persistence.
 pub struct SessionStore {
     conn: Mutex<Connection>,
@@ -136,6 +169,10 @@ impl SessionStore {
             "ALTER TABLE reflections ADD COLUMN trigger_json TEXT NOT NULL DEFAULT '{}'",
             [],
         );
+        // Backfill the FTS index for pre-FTS databases (idempotent,
+        // count-checked: only when the FTS table is empty but messages
+        // exist — steady state writes keep it in sync via save paths).
+        backfill_session_fts(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -192,6 +229,7 @@ impl SessionStore {
             )
             .map_err(storage)?;
         }
+        sync_session_fts(&conn, &session.id.to_string(), messages)?;
         Ok(())
     }
 
@@ -213,6 +251,117 @@ impl SessionStore {
             )
             .map_err(storage)?;
         let rows = stmt.query_map([], map_session_row).map_err(storage)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(storage)?);
+        }
+        Ok(out)
+    }
+
+    /// List sessions with their parent link, newest activity first
+    /// (same order as [`SessionStore::list`]). `parent_id` comes from
+    /// the `sessions.parent_id` column (`fork` sets it); roots and
+    /// rows whose parent no longer exists carry `None`/a dangling id
+    /// respectively — callers building a tree treat both as roots.
+    pub fn list_with_parent(&self) -> Result<Vec<(Session, Option<SessionId>)>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, parent_id, title, state, provider, model, cwd, created_at, updated_at, goal
+                 FROM sessions ORDER BY updated_at DESC, created_at DESC",
+            )
+            .map_err(storage)?;
+        let rows = stmt
+            .query_map([], |row| {
+                let parent: Option<String> = row.get(1)?;
+                let session = map_session_row(row)?;
+                let parent_id = parent.and_then(|p| p.parse::<SessionId>().ok());
+                Ok((session, parent_id))
+            })
+            .map_err(storage)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(storage)?);
+        }
+        Ok(out)
+    }
+
+    /// Full-text search over every session's messages (FTS5), ranked by
+    /// BM25 (best first) with `[…]`-highlighted snippets. `query` terms
+    /// are double-quoted before building the MATCH expression, so FTS5
+    /// operators in user input stay literal text, never syntax. An
+    /// effectively-empty query (or `limit == 0`, or an empty
+    /// `role_filter`) yields an empty result. `role_filter = None`
+    /// searches all roles.
+    pub fn search_messages(
+        &self,
+        query: &str,
+        limit: usize,
+        role_filter: Option<&[Role]>,
+    ) -> Result<Vec<SessionHit>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(roles) = role_filter
+            && roles.is_empty()
+        {
+            return Ok(Vec::new());
+        }
+        let Some(match_expr) = fts_match_query(query) else {
+            return Ok(Vec::new());
+        };
+        let allowed = |role: Role| -> i64 {
+            match role_filter {
+                Some(roles) => i64::from(roles.contains(&role)),
+                None => 1,
+            }
+        };
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT session_messages_fts.session_id, s.title,
+                        session_messages_fts.message_id, session_messages_fts.role,
+                        snippet(session_messages_fts, 3, '[', ']', '…', 16),
+                        s.updated_at
+                 FROM session_messages_fts
+                 JOIN sessions s ON s.id = session_messages_fts.session_id
+                 WHERE session_messages_fts MATCH ?1
+                   AND (?2 = 1 OR session_messages_fts.role <> 'system')
+                   AND (?3 = 1 OR session_messages_fts.role <> 'user')
+                   AND (?4 = 1 OR session_messages_fts.role <> 'assistant')
+                   AND (?5 = 1 OR session_messages_fts.role <> 'tool')
+                 ORDER BY bm25(session_messages_fts) ASC
+                 LIMIT ?6",
+            )
+            .map_err(storage)?;
+        let rows = stmt
+            .query_map(
+                params![
+                    match_expr,
+                    allowed(Role::System),
+                    allowed(Role::User),
+                    allowed(Role::Assistant),
+                    allowed(Role::Tool),
+                    i64::try_from(limit).unwrap_or(i64::MAX),
+                ],
+                |row| {
+                    let session_id: String = row.get(0)?;
+                    let message_id: String = row.get(2)?;
+                    let role: String = row.get(3)?;
+                    let snippet: String = row.get(4)?;
+                    Ok(SessionHit {
+                        session_id: session_id
+                            .parse::<SessionId>()
+                            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                        title: row.get(1)?,
+                        message_id: message_id.parse::<i64>().unwrap_or(-1),
+                        role: role_from_str(&role),
+                        snippet: snippet.trim_end_matches('\n').to_owned(),
+                        updated_at: row.get(5)?,
+                    })
+                },
+            )
+            .map_err(storage)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r.map_err(storage)?);
@@ -423,6 +572,11 @@ impl SessionStore {
     pub fn delete(&self, id: SessionId) -> Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
+            "DELETE FROM session_messages_fts WHERE session_id = ?1",
+            params![id.to_string()],
+        )
+        .map_err(storage)?;
+        conn.execute(
             "DELETE FROM messages WHERE session_id = ?1",
             params![id.to_string()],
         )
@@ -483,8 +637,150 @@ impl SessionStore {
             )
             .map_err(storage)?;
         }
+        sync_session_fts(&conn, &session.id.to_string(), messages)?;
         Ok(())
     }
+}
+
+/// Searchable plain text of a message for the FTS index: text +
+/// thinking payloads, tool-call names/arguments and tool-result
+/// names/payloads (mirrors the CLI's `message_search_text` haystack so
+/// FTS and the substring fallback see the same text).
+fn message_search_text(message: &Message) -> String {
+    let mut out = String::new();
+    for part in &message.content {
+        match part {
+            ContentPart::Text { text } | ContentPart::Thinking { text } => {
+                out.push_str(text);
+                out.push('\n');
+            }
+            ContentPart::ToolCall {
+                name, arguments, ..
+            } => {
+                out.push_str(name);
+                out.push(' ');
+                out.push_str(&arguments.to_string());
+                out.push('\n');
+            }
+            ContentPart::ToolResult { name, content, .. } => {
+                out.push_str(name);
+                out.push(' ');
+                out.push_str(&content.to_string());
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+fn role_str(role: Role) -> &'static str {
+    match role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+    }
+}
+
+fn role_from_str(s: &str) -> Role {
+    match s {
+        "system" => Role::System,
+        "assistant" => Role::Assistant,
+        "tool" => Role::Tool,
+        _ => Role::User,
+    }
+}
+
+/// FTS5 MATCH expression for a free-text query: each term quoted (so
+/// user input can never inject FTS5 syntax), joined with OR. Same
+/// pattern as `primecortex-memory`'s `fts_match_query` (core does not
+/// depend on the memory crate, so the pattern is kept locally).
+/// Returns `None` for an effectively-empty query.
+fn fts_match_query(query: &str) -> Option<String> {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(|t| format!("\"{}\"", t.replace('"', " ")))
+        .filter(|t| t.chars().any(|c| c.is_alphanumeric()))
+        .collect();
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" OR "))
+    }
+}
+
+/// Replace one session's FTS rows with rows for `messages` (called by
+/// every save path after the transcript rows are rewritten).
+fn sync_session_fts(conn: &Connection, session_id: &str, messages: &[Message]) -> Result<()> {
+    conn.execute(
+        "DELETE FROM session_messages_fts WHERE session_id = ?1",
+        params![session_id],
+    )
+    .map_err(storage)?;
+    for (seq, msg) in messages.iter().enumerate() {
+        let text = message_search_text(msg);
+        if text.trim().is_empty() {
+            continue;
+        }
+        conn.execute(
+            "INSERT INTO session_messages_fts (session_id, message_id, role, text)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                session_id,
+                i64::try_from(seq).unwrap_or(i64::MAX).to_string(),
+                role_str(msg.role),
+                text,
+            ],
+        )
+        .map_err(storage)?;
+    }
+    Ok(())
+}
+
+/// Backfill the FTS index from `messages` when the FTS table is empty
+/// but message rows exist (pre-FTS databases, or a manually cleared
+/// index). Count-checked and idempotent: a non-empty FTS table is
+/// left untouched, steady-state writes keep it in sync via save paths.
+fn backfill_session_fts(conn: &Connection) -> Result<()> {
+    let msg_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+        .map_err(storage)?;
+    if msg_count == 0 {
+        return Ok(());
+    }
+    let fts_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM session_messages_fts", [], |r| {
+            r.get(0)
+        })
+        .map_err(storage)?;
+    if fts_count > 0 {
+        return Ok(());
+    }
+    let rows: Vec<(String, i64, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT session_id, seq, payload_json FROM messages ORDER BY session_id, seq")
+            .map_err(storage)?;
+        let mapped = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(storage)?;
+        mapped
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(storage)?
+    };
+    for (session_id, seq, payload) in &rows {
+        let msg: Message = serde_json::from_str(payload)?;
+        let text = message_search_text(&msg);
+        if text.trim().is_empty() {
+            continue;
+        }
+        conn.execute(
+            "INSERT INTO session_messages_fts (session_id, message_id, role, text)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![session_id, seq.to_string(), role_str(msg.role), text,],
+        )
+        .map_err(storage)?;
+    }
+    Ok(())
 }
 
 fn map_reflection_row(
@@ -877,6 +1173,203 @@ mod goal_tests {
             assert_eq!(
                 store.goal_of(s.id).expect("goal").as_deref(),
                 Some("durable goal")
+            );
+        }
+        let _ = std::fs::remove_file(&dir);
+    }
+}
+
+#[cfg(test)]
+mod fts_tests {
+    use super::*;
+    use primecortex_types::ContentPart;
+
+    fn titled(title: &str) -> Session {
+        let mut s = Session::new_draft("fake", "fake-model", "/tmp");
+        s.title = Some(title.to_owned());
+        s
+    }
+
+    fn assistant(text: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentPart::Text {
+                text: text.to_owned(),
+            }],
+        }
+    }
+
+    #[test]
+    fn search_finds_second_session_with_highlight_role_filter_and_safe_query() {
+        let store = SessionStore::in_memory().expect("store");
+        let a = titled("alpha");
+        let b = titled("beta");
+        store
+            .save(
+                &a,
+                &[
+                    Message::user("plain opening"),
+                    assistant("the lantern is lit"),
+                ],
+            )
+            .expect("save a");
+        store
+            .save(
+                &b,
+                &[
+                    Message::user("follow the zenith lantern"),
+                    assistant("zenith noted"),
+                ],
+            )
+            .expect("save b");
+
+        // The zenith hits live in the second session only.
+        let hits = store.search_messages("zenith", 10, None).expect("search");
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|h| h.session_id == b.id));
+        assert!(hits.iter().all(|h| h.title.as_deref() == Some("beta")));
+        let user_hit = hits
+            .iter()
+            .find(|h| h.role == Role::User)
+            .expect("user hit");
+        assert_eq!(user_hit.message_id, 0);
+        assert!(
+            user_hit.snippet.contains("[zenith]"),
+            "snippet must carry highlight markers, got: {}",
+            user_hit.snippet
+        );
+        assert!(user_hit.updated_at >= b.updated_at);
+        assert!(hits.iter().any(|h| h.role == Role::Assistant));
+
+        // Role filter narrows to exactly one role.
+        let only_user = store
+            .search_messages("zenith", 10, Some(&[Role::User]))
+            .expect("search user");
+        assert_eq!(only_user.len(), 1);
+        assert_eq!(only_user[0].role, Role::User);
+        let only_asst = store
+            .search_messages("lantern", 10, Some(&[Role::Assistant]))
+            .expect("search assistant");
+        assert_eq!(only_asst.len(), 1);
+        assert_eq!(only_asst[0].session_id, a.id);
+        assert_eq!(only_asst[0].message_id, 1);
+
+        // Effectively-empty queries and limit 0 yield nothing.
+        assert!(
+            store
+                .search_messages("", 10, None)
+                .expect("empty query")
+                .is_empty()
+        );
+        assert!(
+            store
+                .search_messages("   ", 10, None)
+                .expect("blank query")
+                .is_empty()
+        );
+        assert!(
+            store
+                .search_messages("zenith", 0, None)
+                .expect("zero limit")
+                .is_empty()
+        );
+
+        // FTS5-shaped injection input stays literal quoted terms: no
+        // error, no bare-operator semantics.
+        let inj = store
+            .search_messages("\" OR session_id:*", 10, None)
+            .expect("injection-shaped query must not error");
+        assert!(inj.iter().all(|h| !h.snippet.is_empty()));
+    }
+
+    #[test]
+    fn fts_rows_follow_transcript_replace_and_delete() {
+        let store = SessionStore::in_memory().expect("store");
+        let s = titled("replaceable");
+        store
+            .save(&s, &[Message::user("quixotic first draft")])
+            .expect("save1");
+        assert_eq!(
+            store
+                .search_messages("quixotic", 10, None)
+                .expect("s1")
+                .len(),
+            1
+        );
+        // Transcript replace: old terms die, new terms index at seq 0.
+        store
+            .save(&s, &[Message::user("replaced entirely")])
+            .expect("save2");
+        assert!(
+            store
+                .search_messages("quixotic", 10, None)
+                .expect("s2")
+                .is_empty()
+        );
+        let hits = store.search_messages("replaced", 10, None).expect("s3");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message_id, 0);
+        // Delete removes the session's FTS rows too.
+        store.delete(s.id).expect("delete");
+        assert!(
+            store
+                .search_messages("replaced", 10, None)
+                .expect("s4")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn backfill_after_manual_fts_clear_on_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "pc-fts-backfill-{}-{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let s = titled("backfill");
+        {
+            let store = SessionStore::open(&dir).expect("open");
+            store
+                .save(&s, &[Message::user("backfillme please")])
+                .expect("save");
+            assert_eq!(
+                store
+                    .search_messages("backfillme", 10, None)
+                    .expect("search before clear")
+                    .len(),
+                1
+            );
+        }
+        // Manually empty the FTS table (simulates a pre-FTS-era index
+        // loss): reopen must backfill from `messages`.
+        {
+            let raw = Connection::open(&dir).expect("raw open");
+            raw.execute("DELETE FROM session_messages_fts", [])
+                .expect("clear fts");
+            let count: i64 = raw
+                .query_row("SELECT COUNT(*) FROM session_messages_fts", [], |r| {
+                    r.get(0)
+                })
+                .expect("count");
+            assert_eq!(count, 0);
+        }
+        {
+            let store = SessionStore::open(&dir).expect("reopen backfills");
+            let hits = store
+                .search_messages("backfillme", 10, None)
+                .expect("search after backfill");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].session_id, s.id);
+        }
+        // Idempotent: a second reopen neither duplicates nor loses rows.
+        {
+            let store = SessionStore::open(&dir).expect("second reopen");
+            assert_eq!(
+                store
+                    .search_messages("backfillme", 10, None)
+                    .expect("search again")
+                    .len(),
+                1
             );
         }
         let _ = std::fs::remove_file(&dir);

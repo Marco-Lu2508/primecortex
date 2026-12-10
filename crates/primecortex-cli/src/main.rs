@@ -1559,7 +1559,53 @@ fn fmt_ts(ts: i64) -> String {
 fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("");
     let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
-    let flags = parse_flags(rest)?;
+    // `--max-depth N` is sessions-local (`sessions tree`); the shared
+    // flag parser has no such option, so extract it here before
+    // delegating the remaining flags to `parse_flags`. Likewise
+    // `sessions grep --role <msg-role>`: the shared parser validates
+    // `--role` as a *routing* role (planner|worker|…), so the
+    // message-role filter is extracted here for the grep subcommand
+    // only and never reaches the shared parser.
+    let mut max_depth: Option<usize> = None;
+    let mut grep_role: Option<String> = None;
+    let mut rest_owned: Vec<String> = Vec::with_capacity(rest.len());
+    let mut rest_iter = rest.iter().peekable();
+    while let Some(arg) = rest_iter.next() {
+        if arg == "--max-depth" {
+            let value = rest_iter
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("usage: sessions tree [--max-depth N]"))?;
+            max_depth = Some(
+                value
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("--max-depth expects a number, got {value:?}"))?,
+            );
+        } else if let Some(value) = arg.strip_prefix("--max-depth=") {
+            max_depth = Some(
+                value
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("--max-depth expects a number, got {value:?}"))?,
+            );
+        } else if sub == "grep" && arg == "--role" {
+            grep_role = Some(
+                rest_iter
+                    .next()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "usage: sessions grep \"<query>\" [--role user|assistant|system|tool]"
+                        )
+                    })?
+                    .clone(),
+            );
+        } else if sub == "grep"
+            && let Some(value) = arg.strip_prefix("--role=")
+        {
+            grep_role = Some(value.to_owned());
+        } else {
+            rest_owned.push(arg.clone());
+        }
+    }
+    let flags = parse_flags(&rest_owned)?;
     let dir = data_dir(&flags);
     let store = open_session_store(&dir)?;
 
@@ -1660,10 +1706,61 @@ fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
         "grep" => {
             let query = flags.positional.join(" ");
             if query.trim().is_empty() {
-                eprintln!("usage: sessions grep \"<query>\"");
+                eprintln!(
+                    "usage: sessions grep \"<query>\" [--limit N] [--role user|assistant|system|tool]"
+                );
                 std::process::exit(2);
             }
+            // `--role` here filters message roles (extracted in the
+            // `cmd_sessions` pre-scan; see there for why it must not
+            // go through the shared parser's routing-role slot).
+            let role_filter: Option<Vec<primecortex_types::Role>> = match grep_role.as_deref() {
+                None => None,
+                Some(r) => {
+                    let role = match r.to_ascii_lowercase().as_str() {
+                        "system" => primecortex_types::Role::System,
+                        "user" => primecortex_types::Role::User,
+                        "assistant" => primecortex_types::Role::Assistant,
+                        "tool" => primecortex_types::Role::Tool,
+                        other => anyhow::bail!(
+                            "unknown --role {other:?} (expected user|assistant|system|tool)"
+                        ),
+                    };
+                    Some(vec![role])
+                }
+            };
+            let limit = flags.limit.unwrap_or(50);
+            // FTS5 first (BM25-ranked, `[…]`-highlighted snippets). The
+            // substring scan below is only a fallback for when FTS
+            // yields nothing (empty FTS table / no FTS hits, e.g.
+            // punctuation-only queries) — never the primary path.
+            let fts_hits = store
+                .search_messages(&query, limit, role_filter.as_deref())
+                .unwrap_or_default();
+            if !fts_hits.is_empty() {
+                for hit in &fts_hits {
+                    println!(
+                        "{} [{}] {}: {}",
+                        hit.session_id,
+                        hit.message_id,
+                        primecortex_cli::role_label(hit.role),
+                        hit.snippet
+                    );
+                }
+                return Ok(());
+            }
             let hits = grep_sessions(&store, &query)?;
+            let hits: Vec<_> = hits
+                .into_iter()
+                .filter(|h| {
+                    role_filter.as_ref().is_none_or(|roles| {
+                        roles
+                            .iter()
+                            .any(|r| primecortex_cli::role_label(*r) == h.role)
+                    })
+                })
+                .take(limit)
+                .collect();
             if hits.is_empty() {
                 println!("no matches for {query:?}");
                 return Ok(());
@@ -1676,6 +1773,56 @@ fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        "tree" => {
+            let entries = store
+                .list_with_parent()
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            if entries.is_empty() {
+                println!("no sessions yet (data: {})", dir.display());
+                return Ok(());
+            }
+            use std::collections::{HashMap, HashSet};
+            let known: HashSet<SessionId> = entries.iter().map(|(s, _)| s.id).collect();
+            let mut children: HashMap<SessionId, Vec<usize>> = HashMap::new();
+            let mut roots: Vec<usize> = Vec::new();
+            for (i, (_, parent)) in entries.iter().enumerate() {
+                match parent {
+                    // Self-parented rows and dangling parent ids are
+                    // treated as roots (honest tree, no fake nesting).
+                    Some(p) if known.contains(p) && *p != entries[i].0.id => {
+                        children.entry(*p).or_default().push(i);
+                    }
+                    _ => roots.push(i),
+                }
+            }
+            // Iterative DFS (roots, then children, newest first as
+            // listed); `visited` guards against parent cycles.
+            let mut visited: HashSet<SessionId> = HashSet::new();
+            let mut stack: Vec<(usize, usize)> = roots.iter().rev().map(|&i| (i, 0)).collect();
+            while let Some((idx, depth)) = stack.pop() {
+                let (session, _) = &entries[idx];
+                if !visited.insert(session.id) {
+                    continue;
+                }
+                println!(
+                    "{}{}  {}  {}  {}",
+                    "  ".repeat(depth),
+                    session.id,
+                    session.state.label(),
+                    fmt_ts(session.updated_at),
+                    session.title.as_deref().unwrap_or("(untitled)"),
+                );
+                if max_depth.is_some_and(|max| depth >= max) {
+                    continue;
+                }
+                if let Some(kids) = children.get(&session.id) {
+                    for &k in kids.iter().rev() {
+                        stack.push((k, depth + 1));
+                    }
+                }
+            }
+            Ok(())
+        }
         "resume" => {
             // Handled by the async repl path in main dispatch; kept here
             // for a clear message when invoked through this fn.
@@ -1684,7 +1831,7 @@ fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
         }
         other => {
             eprintln!(
-                "unknown sessions subcommand: {other}\nusage: primecortex sessions list|show <id>|resume <id>|fork <id> [--at N]|delete <id>|export <id> [--format md|jsonl|transcript-json]|grep \"<query>\""
+                "unknown sessions subcommand: {other}\nusage: primecortex sessions list|show <id>|resume <id>|fork <id> [--at N]|delete <id>|export <id> [--format md|jsonl|transcript-json]|grep \"<query>\" [--limit N] [--role user|assistant|system|tool]|tree [--max-depth N]"
             );
             std::process::exit(2);
         }
@@ -4210,7 +4357,7 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   run \"<prompt>\" [--cwd DIR] [--model M] [--reasoning E] [--role R] [--config FILE] [--max-context-tokens N] [--keep-recent N] [--approve-all|--deny-gated] [--data-dir DIR] [--fake] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD]\n\
   repl|chat [<session-id>] [--cwd DIR] [--model M] [--role R] [--config FILE] [--max-context-tokens N] [--data-dir DIR]   (alias: sessions resume <id>)\
   tui [<session-id>] [--cwd DIR] [--model M] [--role R] [--config FILE] [--max-context-tokens N] [--data-dir DIR] [--approve-all|--deny-gated] [--fake]   (needs a TTY)\n\
-  sessions list|show <id>|resume <id>|fork <id> [--at N]|delete <id>|export <id> [--format md|jsonl|transcript-json]|grep \"<query>\"\n\
+  sessions list|show <id>|resume <id>|fork <id> [--at N]|delete <id>|export <id> [--format md|jsonl|transcript-json]|grep \"<query>\" [--limit N] [--role user|assistant|system|tool]|tree [--max-depth N]\n\
   models [--provider …] [--model M]\n\
   doctor [--online] [--data-dir DIR]\n\
   voice status   (STT/TTS configuration probe; no model calls)\n\
