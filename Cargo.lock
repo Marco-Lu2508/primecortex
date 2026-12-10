@@ -1916,9 +1916,11 @@ dependencies = [
  "primecortex-tools",
  "primecortex-types",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "uuid",
 ]
 
 [[package]]
