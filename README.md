@@ -46,6 +46,11 @@ attach a learning layer by default — opt out with
   `memory.page_in`/`page_out` over the compaction service
   (compaction signatures unchanged). `eval` stays bit-stable unless
   a budget is set explicitly.
+- **Profile facts**: after each non-cancelled turn the Reviewer
+  also extracts explicitly stated, durable user/infra facts and
+  preferences (no secrets, no guesses) into the memory store as
+  tagged `fact`/`preference` entries — off with
+  `PRIMECORTEX_LEARNING=0`, a no-op in fake mode.
 
 Detail, limits and the heuristic-vs-model split:
 [`docs/LEARNING-SYSTEM.md`](docs/LEARNING-SYSTEM.md).

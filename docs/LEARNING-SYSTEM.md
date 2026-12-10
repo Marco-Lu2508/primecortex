@@ -262,3 +262,67 @@ the compaction service (no signature breaks):
 | Playbook merge/prune | yes (delta, counters) | — |
 | Skill retrieval | keyword default; cosine only with vectors | embedder optional |
 | Paging | yes (explicit, reversible) | — |
+
+## 7. User/profile facts (auto-extraction)
+
+`crates/primecortex-core/src/profile.rs`, wired in
+`Agent::reflect_after_turn` (after reflection, best-effort) and in
+`attach_learning` (`cfg.profile_store`, same memory-store open as
+the playbook; opt-out `PRIMECORTEX_LEARNING=0` leaves it unset).
+
+- **Nudge (Hermes-style):** extraction runs only every Nth
+  completed turn (`profile_nudge_interval`, default 10, `0` = every
+  turn; clamped ≤1000) — **failure turns always extract
+  immediately**. An empty result ("nothing new") is valid output;
+  the prompt says so explicitly (`If nothing is worth saving,
+  return an empty JSON array`) and nothing is forced/faked.
+- After a due turn, the Reviewer provider (the SAME
+  `reflector_provider`, never a second provider) is asked once to
+  extract **only explicitly stated, durable** facts about the
+  user/project/infrastructure from the transcript tail (~8000 chars:
+  preferences, standing rules, hosts, stacks) as
+  `[{"kind":"fact|preference","text":"...","importance":1-10}]`.
+  The top-10 related existing facts (FTS recall over transcript
+  keywords, Mem0-style) are passed as dedup context.
+- Importance: critical rules/prohibitions 9–10, stable preferences
+  6–8, fleeting facts 1–4 (clamped at parse; missing → 5).
+- Persisted **ADD-only** as `Fact`/`Preference` entries with
+  `importance=Some`, tag `profile` plus heuristic `entity:<name>`
+  tags (capitalized phrases/quoted terms, no LLM call), confidence
+  0.7, deduplicated against the store (normalized text + kind;
+  repeats are skipped, no confidence boost). Existing entries are
+  never overwritten or deleted. Caps: ≤8 facts/extraction, ≤500
+  chars/fact, broken entries skipped individually, unknown kinds
+  discarded, code-fenced JSON tolerated.
+- **Contradiction (ADD-only):** a new fact sharing an `entity:` tag
+  whose text contradicts an old entry (`texts_contradict`) keeps the
+  old row, tags it `superseded`, halves its confidence, and links
+  `supersedes` → old. The old row is never deleted.
+- **Links (A-MEM-light):** ≤2 `supports` graph edges per new fact
+  to existing entries sharing an entity tag (ranked by token
+  overlap). No evolution/rewriting of old texts.
+- **Prompt rendering (Letta-light):** stored `preference` entries
+  (≤10 newest, 2000-char cap) render into every turn's system
+  prompt (`## User profile preferences`); facts surface via normal
+  recall only.
+- **What is NOT extracted:** secrets, passwords, keys (prompt
+  forbids them); guesses or inferred traits (prompt requires
+  explicit statements only); transient small talk. Without a
+  Reviewer provider there is no model call at all; with the fake
+  provider the non-JSON reply parses to nothing — nothing is
+  persisted and nothing is fabricated. Cancelled turns extract
+  nothing (same rule as reflections). Errors never fail the turn.
+- **Honest limits:** extraction quality depends entirely on the
+  live model's adherence to the prompt — tested only against fake
+  providers (scripted replies); live quality is unmeasured. Dedup
+  is exact/normalized-text only, not semantic: a rephrased repeat
+  can still duplicate (the FTS dedup context only *asks* the model
+  to avoid repeats). No bi-temporal `valid_at`/`invalid_at` (Zep):
+  `superseded` is a tag + `supersedes` edge + confidence decay, not
+  a validity interval — only `created_at`/`last_used_at` exist. No
+  sleep-time/background agent: extraction runs synchronously
+  best-effort after the turn (turn latency grows when due — one
+  extra Reviewer call), never as a daemon. No Letta-style memory
+  blocks with hard char-limit enforcement by the store: the
+  preference block is a capped render at prompt time, facts have
+  no block home at all.

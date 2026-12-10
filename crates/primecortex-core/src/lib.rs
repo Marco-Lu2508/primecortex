@@ -12,6 +12,7 @@ pub mod guardrails;
 pub mod harness;
 pub mod hooks;
 pub mod paging;
+pub mod profile;
 pub mod redact;
 pub mod refine;
 pub mod reflect;
@@ -43,6 +44,14 @@ pub use hooks::{HookNotifier, HookPipeline, HookVerdict, NoopHooks};
 pub use paging::{
     DEFAULT_PAGE_SIZE, Page, PageStatus, PagedHistory, page_token_table, page_tool_definitions,
     run_page_tool,
+};
+pub use profile::{
+    DEFAULT_PROFILE_NUDGE_INTERVAL, ENTITY_TAG_PREFIX, MAX_DEDUP_CONTEXT, MAX_ENTITIES_PER_FACT,
+    MAX_EXISTING_PROFILE_FACTS, MAX_LINKS_PER_FACT, MAX_PROFILE_FACT_CHARS,
+    MAX_PROFILE_FACTS_PER_TURN, MAX_PROFILE_PROMPT_CHARS, PROFILE_TAG, ProfileExtractor,
+    ProfileFact, SUPERSEDED_CONFIDENCE_FACTOR, SUPERSEDED_TAG, extract_entities,
+    parse_profile_facts, persist_profile_facts, related_profile_context,
+    render_profile_preferences, transcript_tail,
 };
 pub use redact::{REDACTED, RedactingHook, redact_str, redact_value};
 pub use refine::{
