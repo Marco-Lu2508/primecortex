@@ -70,6 +70,12 @@ impl TurnObserver for ChannelObserver {
             is_error,
         }));
     }
+
+    fn on_thinking_delta(&self, delta: &str) {
+        let _ = self
+            .tx
+            .try_send(WorkerMsg::Event(TurnEvent::ThinkingDelta(delta.to_owned())));
+    }
 }
 
 /// `AsyncApprover` that parks the agent turn until the event loop
@@ -189,6 +195,11 @@ pub struct TuiRuntime {
     rx: mpsc::Receiver<WorkerMsg>,
     /// Set when an effect asked to quit.
     quit_requested: bool,
+    /// Model override from `/model` (wins over the session's model on
+    /// the next turn spawn).
+    model_override: Option<String>,
+    /// Reasoning effort override from `/reasoning`.
+    reasoning_override: Option<String>,
 }
 
 impl TuiRuntime {
@@ -223,6 +234,8 @@ impl TuiRuntime {
             tx,
             rx,
             quit_requested: false,
+            model_override: None,
+            reasoning_override: None,
         }
     }
 
@@ -252,6 +265,34 @@ impl TuiRuntime {
     pub fn handle_key(&mut self, key: Key) {
         let effects = self.state.apply_key(key);
         self.execute(effects);
+    }
+
+    /// Handle one translated mouse event (wheel / pane clicks).
+    pub fn handle_mouse(&mut self, kind: super::state::MouseKind) {
+        let effects = self.state.apply_mouse(kind);
+        self.execute(effects);
+    }
+
+    /// Seed the state labels the reducer cannot derive itself:
+    /// tool names for `/tools`, current model + reasoning for the
+    /// header. Called once by the binary entrypoint.
+    pub fn set_labels(&mut self, tool_names: Vec<String>, model: String, reasoning: String) {
+        self.state.tool_names = tool_names;
+        self.state.model = model;
+        self.state.reasoning_effort = reasoning;
+    }
+
+    /// Current `/model` override (for the entrypoint's next factory
+    /// call to build a provider with the new model, if it polls).
+    #[must_use]
+    pub fn model_override(&self) -> Option<&str> {
+        self.model_override.as_deref()
+    }
+
+    /// Current `/reasoning` override.
+    #[must_use]
+    pub fn reasoning_override(&self) -> Option<&str> {
+        self.reasoning_override.as_deref()
     }
 
     /// Drain pending worker messages without blocking (event-loop tick).
@@ -318,6 +359,18 @@ impl TuiRuntime {
                 }
                 Effect::LoadSession(id) => self.load_session(id),
                 Effect::RefreshSessions => self.refresh_sessions(),
+                Effect::ShowSessions => self.refresh_sessions(),
+                Effect::SetModel(name) => {
+                    self.model_override = Some(name.clone());
+                    self.current_session.model.clone_from(&name);
+                    self.state.model = name;
+                }
+                Effect::SetReasoning(effort) => {
+                    self.reasoning_override = Some(effort.clone());
+                    self.state.reasoning_effort = effort;
+                }
+                Effect::ForkSession(id) => self.fork_session(id),
+                Effect::DeleteSession(id) => self.delete_session(id),
                 Effect::NewSession => {
                     self.current_session = (self.new_session)();
                     self.history.clear();
@@ -347,6 +400,47 @@ impl TuiRuntime {
             Err(e) => {
                 self.state.apply_event(TurnEvent::Notice(format!(
                     "could not open session {id}: {e}"
+                )));
+            }
+        }
+    }
+
+    fn fork_session(&mut self, id: SessionId) {
+        match self.store.fork(id, None) {
+            Ok((session, messages)) => {
+                let lines = messages_to_lines(&messages);
+                self.history = messages;
+                self.current_session = session.clone();
+                self.state.load_transcript(session.id, lines);
+                self.state.apply_event(TurnEvent::Notice(format!(
+                    "forked session {id} -> {}",
+                    session.id
+                )));
+                self.refresh_sessions();
+            }
+            Err(e) => {
+                self.state.apply_event(TurnEvent::Notice(format!(
+                    "could not fork session {id}: {e}"
+                )));
+            }
+        }
+    }
+
+    fn delete_session(&mut self, id: SessionId) {
+        match self.store.delete(id) {
+            Ok(()) => {
+                self.state
+                    .apply_event(TurnEvent::Notice(format!("deleted session {id}")));
+                if self.current_session.id == id {
+                    self.current_session = (self.new_session)();
+                    self.history.clear();
+                    self.state.start_new_session();
+                }
+                self.refresh_sessions();
+            }
+            Err(e) => {
+                self.state.apply_event(TurnEvent::Notice(format!(
+                    "could not delete session {id}: {e}"
                 )));
             }
         }
@@ -535,6 +629,92 @@ mod tests {
             .collect::<String>();
         assert!(joined.contains("shell.run"), "{joined}");
         assert!(!joined.contains("was not approved"), "{joined}");
+    }
+
+    #[tokio::test]
+    async fn runtime_model_override_and_delete_active_session() {
+        let store = Arc::new(SessionStore::in_memory().expect("store"));
+        let store2 = Arc::clone(&store);
+        let new_session: NewSessionFactory =
+            Arc::new(|| Session::new_draft("fake", "fake-model", "/tmp"));
+        let mut rt = TuiRuntime::new(
+            Arc::clone(&store),
+            "/tmp".to_owned(),
+            fake_factory(store2),
+            new_session,
+            None,
+            Vec::new(),
+        );
+        rt.set_labels(
+            vec!["fs.read".to_owned()],
+            "fake-model".to_owned(),
+            "max".to_owned(),
+        );
+        // /model sets the override + state label.
+        for c in "/model gpt-x".chars() {
+            rt.handle_key(Key::Char(c));
+        }
+        rt.handle_key(Key::Enter);
+        assert_eq!(rt.model_override(), Some("gpt-x"));
+        assert_eq!(rt.state().model, "gpt-x");
+        // /tools lists the seeded names.
+        for c in "/tools".chars() {
+            rt.handle_key(Key::Char(c));
+        }
+        rt.handle_key(Key::Enter);
+        assert!(
+            rt.state().lines.iter().any(|l| matches!(
+                l,
+                super::super::state::TranscriptLine::System(t) if t.contains("fs.read")
+            )),
+            "tools listing missing"
+        );
+        // One real turn so a persisted session exists, then /delete + y.
+        for c in "hallo".chars() {
+            rt.handle_key(Key::Char(c));
+        }
+        rt.handle_key(Key::Enter);
+        for _ in 0..100 {
+            rt.poll_worker();
+            if !rt.state().running {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let active = rt.state().active_session.expect("active session");
+        for c in "/delete".chars() {
+            rt.handle_key(Key::Char(c));
+        }
+        rt.handle_key(Key::Enter);
+        assert_eq!(rt.state().pending_delete, Some(active));
+        rt.handle_key(Key::Char('y'));
+        assert!(rt.state().pending_delete.is_none());
+        assert!(store.load(active).is_err(), "session must be deleted");
+        assert!(
+            rt.state().active_session.is_none(),
+            "fresh draft after delete"
+        );
+    }
+
+    #[test]
+    fn runtime_mouse_click_loads_and_wheel_scrolls() {
+        // Pure reducer mouse path through the runtime (no IO).
+        let store = Arc::new(SessionStore::in_memory().expect("store"));
+        let store2 = Arc::clone(&store);
+        let new_session: NewSessionFactory =
+            Arc::new(|| Session::new_draft("fake", "fake-model", "/tmp"));
+        let mut rt = TuiRuntime::new(
+            Arc::clone(&store),
+            "/tmp".to_owned(),
+            fake_factory(store2),
+            new_session,
+            None,
+            Vec::new(),
+        );
+        rt.handle_mouse(super::super::state::MouseKind::ScrollUp);
+        assert_eq!(rt.state().scroll, 3);
+        rt.handle_mouse(super::super::state::MouseKind::ScrollDown);
+        assert_eq!(rt.state().scroll, 0);
     }
 
     /// Emits one gated `shell.run` call, then plain text (see core tests).

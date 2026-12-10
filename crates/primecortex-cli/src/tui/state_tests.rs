@@ -20,6 +20,11 @@ fn type_str(state: &mut TuiState, text: &str) {
     }
 }
 
+fn run_slash(state: &mut TuiState, text: &str) -> Vec<Effect> {
+    type_str(state, text);
+    state.apply_key(Key::Enter)
+}
+
 #[test]
 fn typing_builds_composer_and_cursor_moves() {
     let mut st = TuiState::new();
@@ -313,4 +318,195 @@ fn keys_after_quit_are_ignored() {
     assert!(st.quit);
     assert!(st.apply_key(Key::Char('y')).is_empty());
     assert!(st.composer.is_empty());
+}
+
+#[test]
+fn shift_enter_inserts_newline_and_enter_submits_multiline() {
+    let mut st = TuiState::new();
+    type_str(&mut st, "zeile1");
+    st.apply_key(Key::ShiftEnter);
+    type_str(&mut st, "zeile2");
+    assert_eq!(st.composer, "zeile1\nzeile2");
+    let effects = st.apply_key(Key::Enter);
+    assert_eq!(
+        effects,
+        vec![Effect::SubmitTurn("zeile1\nzeile2".to_owned())]
+    );
+    assert_eq!(st.history, vec!["zeile1\nzeile2"]);
+}
+
+#[test]
+fn history_up_down_browses_and_restores_draft() {
+    let mut st = TuiState::new();
+    for prompt in ["erst", "zweit"] {
+        type_str(&mut st, prompt);
+        st.apply_key(Key::Enter);
+        st.apply_event(TurnEvent::TurnFinished {
+            summary: String::new(),
+        });
+        st.apply_event(TurnEvent::TextDelta("x".to_owned()));
+    }
+    type_str(&mut st, "entwurf");
+    st.apply_key(Key::Up);
+    assert_eq!(st.composer, "zweit");
+    st.apply_key(Key::Up);
+    assert_eq!(st.composer, "erst");
+    st.apply_key(Key::Up); // clamped at oldest
+    assert_eq!(st.composer, "erst");
+    st.apply_key(Key::Down);
+    assert_eq!(st.composer, "zweit");
+    st.apply_key(Key::Down); // back to the parked draft
+    assert_eq!(st.composer, "entwurf");
+    assert!(st.history_index.is_none());
+}
+
+#[test]
+fn slash_help_new_sessions_clear_quit() {
+    let mut st = TuiState::new();
+    let effects = run_slash(&mut st, "/help");
+    assert!(effects.is_empty());
+    assert!(st.lines.iter().any(|l| matches!(
+        l,
+        TranscriptLine::System(t) if t.contains("/quit")
+    )));
+
+    let effects = run_slash(&mut st, "/new");
+    assert_eq!(effects, vec![Effect::NewSession]);
+
+    let effects = run_slash(&mut st, "/sessions");
+    assert_eq!(effects, vec![Effect::ShowSessions]);
+    assert_eq!(st.focus, Focus::SessionList);
+
+    st.apply_key(Key::Tab); // back to composer
+    let effects = run_slash(&mut st, "/clear");
+    assert!(effects.is_empty());
+    assert!(st.lines.is_empty());
+
+    let effects = run_slash(&mut st, "/quit");
+    assert_eq!(effects, vec![Effect::Quit]);
+    assert!(st.quit);
+}
+
+#[test]
+fn slash_fork_and_delete_require_active_session() {
+    let mut st = TuiState::new();
+    assert!(run_slash(&mut st, "/fork").is_empty());
+    assert!(st.pending_delete.is_none());
+    assert!(run_slash(&mut st, "/delete").is_empty());
+    assert!(st.pending_delete.is_none());
+
+    let session = translate_session("a", 10);
+    st.load_transcript(session.id, Vec::new());
+    let effects = run_slash(&mut st, "/fork");
+    assert_eq!(effects, vec![Effect::ForkSession(session.id)]);
+
+    let effects = run_slash(&mut st, "/delete");
+    assert!(effects.is_empty(), "delete must wait for confirmation");
+    assert_eq!(st.pending_delete, Some(session.id));
+    // Any non-y key cancels.
+    assert!(st.apply_key(Key::Char('n')).is_empty());
+    assert!(st.pending_delete.is_none());
+
+    let _ = run_slash(&mut st, "/delete");
+    let effects = st.apply_key(Key::Char('y'));
+    assert_eq!(effects, vec![Effect::DeleteSession(session.id)]);
+}
+
+#[test]
+fn slash_model_reasoning_tools() {
+    let mut st = TuiState::new();
+    st.model = "alt-model".to_owned();
+    st.reasoning_effort = "max".to_owned();
+    st.tool_names = vec!["fs.read".to_owned(), "shell.run".to_owned()];
+
+    let effects = run_slash(&mut st, "/model neu/model");
+    assert_eq!(effects, vec![Effect::SetModel("neu/model".to_owned())]);
+    assert_eq!(st.model, "neu/model");
+
+    // Bare /model shows the current value without an effect.
+    assert!(run_slash(&mut st, "/model").is_empty());
+
+    let effects = run_slash(&mut st, "/reasoning low");
+    assert_eq!(effects, vec![Effect::SetReasoning("low".to_owned())]);
+    assert_eq!(st.reasoning_effort, "low");
+
+    // Unknown effort is refused.
+    assert!(run_slash(&mut st, "/reasoning turbo").is_empty());
+    assert_eq!(st.reasoning_effort, "low");
+
+    let _ = run_slash(&mut st, "/tools");
+    assert!(st.lines.iter().any(|l| matches!(
+        l,
+        TranscriptLine::System(t) if t.contains("fs.read") && t.contains("shell.run")
+    )));
+
+    // Unknown command is a notice, not a turn.
+    let effects = run_slash(&mut st, "/wasistdas");
+    assert!(effects.is_empty());
+    assert!(!st.running);
+}
+
+#[test]
+fn slash_command_refused_while_running() {
+    let mut st = TuiState::new();
+    st.running = true;
+    let effects = run_slash(&mut st, "/quit");
+    assert!(effects.is_empty(), "no quit while running via slash");
+    assert!(!st.quit);
+    assert!(st.running, "refused command must not cancel the turn");
+}
+
+#[test]
+fn thinking_deltas_append_and_ctrl_t_toggles() {
+    let mut st = TuiState::new();
+    st.apply_event(TurnEvent::ThinkingDelta("plane ".to_owned()));
+    st.apply_event(TurnEvent::ThinkingDelta("nach".to_owned()));
+    assert_eq!(
+        st.lines,
+        vec![TranscriptLine::Thinking("plane nach".to_owned())]
+    );
+    st.apply_event(TurnEvent::TextDelta("Antwort".to_owned()));
+    st.apply_event(TurnEvent::ThinkingDelta("neu".to_owned()));
+    assert_eq!(st.lines[2], TranscriptLine::Thinking("neu".to_owned()));
+    assert!(st.show_thinking);
+    st.apply_key(Key::CtrlT);
+    assert!(!st.show_thinking);
+    st.apply_key(Key::CtrlT);
+    assert!(st.show_thinking);
+}
+
+#[test]
+fn stored_thinking_maps_to_thinking_lines() {
+    let messages = vec![Message {
+        role: Role::Assistant,
+        content: vec![ContentPart::Thinking {
+            text: "gedacht".to_owned(),
+        }],
+    }];
+    assert_eq!(
+        messages_to_lines(&messages),
+        vec![TranscriptLine::Thinking("gedacht".to_owned())]
+    );
+}
+
+#[test]
+fn mouse_wheel_and_clicks_drive_reducer() {
+    use super::state::MouseKind;
+    let mut st = TuiState::new();
+    let a = translate_session("a", 30);
+    let b = translate_session("b", 20);
+    st.set_sessions(vec![a.clone(), b.clone()]);
+    assert!(st.apply_mouse(MouseKind::ScrollUp).is_empty());
+    assert_eq!(st.scroll, 3);
+    assert!(st.apply_mouse(MouseKind::ScrollDown).is_empty());
+    assert_eq!(st.scroll, 0);
+    // Click on row 1 (b, not active): focus session list + load effect.
+    let effects = st.apply_mouse(MouseKind::ClickSession(1));
+    assert_eq!(effects, vec![Effect::LoadSession(b.id)]);
+    assert_eq!(st.selected, 1);
+    assert_eq!(st.focus, Focus::SessionList);
+    // Click composer refocuses; out-of-range session click is a no-op.
+    assert!(st.apply_mouse(MouseKind::ClickComposer).is_empty());
+    assert_eq!(st.focus, Focus::Composer);
+    assert!(st.apply_mouse(MouseKind::ClickSession(99)).is_empty());
 }
