@@ -203,9 +203,15 @@ Verified against the tree — not against the CLI strings:
       honest `Unsupported` otherwise). `code.exec` gained a probed built-in
       sandbox (wave 6: operator launcher → unshare namespaces → bwrap →
       rlimit fallback with `allow_net=true`; honest `Unsupported`
-      otherwise, loopback-listener test). `computer.screenshot` needs
-      `PRIMECORTEX_SCREENSHOT_CMD`; `computer.click`/`computer.type` are
-      always honest `Unsupported` (no GUI backend, no fake automation).
+      otherwise, loopback-listener test). `computer.screenshot` runs the
+      operator template (`PRIMECORTEX_SCREENSHOT_CMD`) or an
+      auto-detected `grim` (Wayland) / `scrot` / ImageMagick `import`
+      (X11); `computer.click`/`computer.type` run the real `xdotool`
+      when `DISPLAY` + `xdotool` exist and otherwise honestly return
+      `Unsupported` naming `xdotool`/`DISPLAY` (no fake automation).
+      The web composer gained a Web-Speech-API dictation mic button
+      (feature-detected; needs localhost or HTTPS); `voice.speak`
+      gained `flite` as a third local TTS backend.
       `shell.run`/PTY confinement remains approval policy + cwd confinement.)
 
 ## Phase 4 — Polish & release
@@ -214,9 +220,11 @@ Verified against the tree — not against the CLI strings:
       CI + tag release workflows exist (`.github/workflows/release.yml`
       publishes `primecortex-v<version>-<target>.tar.gz` for
       x86_64/aarch64 Linux, `THIRD_PARTY_LICENSES.html` and
-      `SHA256SUMS.txt`); `cargo deny` licenses/bans/sources are clean but
-      advisories are **known red** (rmcp 2.2.0 / rusqlite 0.32 MSRV pins
-      — see `deny.toml` OPEN note and `docs/MSRV-UPGRADE.md`). The `v0.1.0`
+      `SHA256SUMS.txt`); `cargo deny` is **green** (licenses/bans/
+      sources/advisories — the MSRV 1.89 upgrade moved rmcp/rusqlite
+      off the pinned advisories, see the `deny.toml` RESOLVED note and
+      `docs/MSRV-UPGRADE.md`; only chrono/chrono-tz *unmaintained*
+      ignores remain). The `v0.1.0`
       tag (`bdbc159`, 2026-12-10) predates wave 4: the assets published
       for it (x86_64 tar.gz sha256 `3de1073b…`, aarch64 `e093f668…`,
       re-verified 2026-12-10) do **not** contain PTY/CDP/MCP-HTTP/

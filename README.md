@@ -154,8 +154,8 @@ deliberate: tests and probes must never spend a real model call by accident.
 | `skills select "<prompt>"` | Active skills matching the prompt, with scores. |
 | `skills show <name>` | Print the skill document. |
 | `skills promote <name> --score E` | Promote to active only if `E` clears the gate (≥ 0.7 and beats any incumbent) — refused without a score. |
-| `voice status` | Offline STT/TTS configuration probe (`PRIMECORTEX_WHISPER_BIN`/`_MODEL`, TTS backend detection for `espeak-ng`/`espeak`/`piper` incl. found paths): prints what is set and present. Never calls a model. |
-| `voice speak "<text>" [--out PATH]` | Real TTS: synthesizes `text` to a WAV (default `speak.wav`, cwd-confined) via a local `espeak-ng`/`espeak` or `piper` binary; honest `Unsupported` (exit 1) without one. No network. |
+| `voice status` | Offline STT/TTS configuration probe (`PRIMECORTEX_WHISPER_BIN`/`_MODEL`, TTS backend detection for `espeak-ng`/`espeak`/`piper`/`flite` incl. found paths): prints what is set and present. Never calls a model. |
+| `voice speak "<text>" [--out PATH]` | Real TTS: synthesizes `text` to a WAV (default `speak.wav`, cwd-confined) via a local `espeak-ng`/`espeak`, `piper`, or `flite` binary; honest `Unsupported` (exit 1) without one. No network. |
 | `web [--port N] [--host ADDR] [--data-dir DIR] [--fake] [--self-refine N] [--delegation-depth N]` | HTTP server from the same binary: embedded web UI (session list, streaming chat, tool cards, approval buttons, `@`-mention picker, Personal Assistants, background counter, remote-control panel), `/api/sessions…` JSON API, delegation task cards and the OpenAI-compatible `/v1/models` + `/v1/chat/completions` (streaming SSE). Loopback-only by default; `PRIMECORTEX_WEB_TOKEN` gates `/api`+`/v1`. Plain HTTP — TLS belongs to a reverse proxy in front. Ctrl-C stops. |
 | `handoff send -m "<text>" [--session ID]` / `handoff list` / `handoff get <id>` | **Local** handoff (no cloud backend): queues a record in `handoffs.json` and spawns a detached daemon on this machine that continues it when the terminal closes; daemon heartbeat + results land back in the data-dir files that `list`/`get` read. |
 | `schedule list` / `schedule next` | Persisted cron jobs with next run; the next upcoming run overall. |
@@ -203,11 +203,11 @@ secret-looking environment variables and redact secrets in output.
 | `web.search` | — | SearXNG-compatible endpoint from `$PRIMECORTEX_WEB_SEARCH_URL` (`?format=json&q=…`), fetched through the same SSRF/DNS-pinning path. Without a configured endpoint it returns an honest `Unsupported` — never fabricated results. |
 | `browser.fetch` | — | Real JS rendering when `PRIMECORTEX_CHROMIUM` names a locally installed Chromium/Chrome binary: spawns it headless, drives it over CDP (loopback WebSocket), navigates and extracts rendered text + title; the browser is killed and reaped after every call (one page per call, no screenshots/interaction). Without the env var (or a missing binary) it returns an honest `Unsupported` naming the var — never a static fetch in disguise. The SSRF guard applies to the start URL; redirects inside the browser are the renderer's, not re-guarded (documented residual risk). |
 | `voice.transcribe` | — | Runs a locally configured `whisper.cpp` (`PRIMECORTEX_WHISPER_BIN` + `PRIMECORTEX_WHISPER_MODEL`, timeout default capped at 120 s) when both files exist; otherwise honest `Unsupported` naming what is missing. `primecortex voice status` probes the configuration incl. the real TTS backend detection. |
-| `voice.speak` | — | Real local TTS: `espeak-ng`/`espeak` in `PATH` first (explicit `PRIMECORTEX_TTS_ESPEAK_BIN` wins), then `piper` in `PATH` (explicit `PRIMECORTEX_TTS_PIPER_BIN` + required `PRIMECORTEX_TTS_PIPER_MODEL`); `PRIMECORTEX_TTS_VOICE` is the espeak voice label. Writes a WAV to the caller-given cwd-confined `output_path` (timeout default 60 s/max 300, output capped, WAV magic + 32 MiB verified). Without a backend binary on the machine it honestly returns `Unsupported` naming what was looked for — no network, no fabricated audio. Also as `primecortex voice speak "<text>" [--out PATH]`. |
+| `voice.speak` | — | Real local TTS: `espeak-ng`/`espeak` in `PATH` first (explicit `PRIMECORTEX_TTS_ESPEAK_BIN` wins), then `piper` in `PATH` (explicit `PRIMECORTEX_TTS_PIPER_BIN` + required `PRIMECORTEX_TTS_PIPER_MODEL`), then `flite` in `PATH` (explicit `PRIMECORTEX_TTS_FLITE_BIN` wins, `flite -t TEXT -o out.wav`); `PRIMECORTEX_TTS_VOICE` is the espeak voice label. Writes a WAV to the caller-given cwd-confined `output_path` (timeout default 60 s/max 300, output capped, WAV magic + 32 MiB verified). Without a backend binary on the machine it honestly returns `Unsupported` naming what was looked for — no network, no fabricated audio. Also as `primecortex voice speak "<text>" [--out PATH]`. |
 | `image.generate` | **yes** | Image generation **only** through an operator-configured command template (`PRIMECORTEX_IMAGE_CMD`, shell-free argv; `{prompt}`/`{output}` placeholders, prompt appended when none exists): the binary writes PNG/WebP/JPEG into the workspace cwd (timeout/output caps, magic bytes + 32 MiB verified). Without it: honest `Unsupported`, creates nothing — never a fabricated image. |
 | `vision.analyze` | — | Asks a configured OpenAI-compatible vision endpoint (`PRIMECORTEX_VISION_BASE_URL` + `_API_KEY` + `_MODEL`) about a local image (base64 data URL, chat-completions shape; magic bytes required, 16 MiB cap). Without a configured endpoint it honestly returns `Unsupported` and uploads nothing — use `image.read` for local header inspection instead. |
-| `computer.screenshot` | **yes** | Screenshot **only** through an operator-configured local tool (`PRIMECORTEX_SCREENSHOT_CMD`, shell-free argv template with `{output}`; PNG verified by magic bytes, 32 MiB cap). Without it: honest `Unsupported` naming the env var — captures nothing. |
-| `computer.click` / `computer.type` | **yes** | Honest hooks: this build ships **no** GUI-automation backend, so both always return `Unsupported` (they never pretend to click/type). No fake GUI automation, ever. |
+| `computer.screenshot` | **yes** | Real screenshot through a local tool: operator-configured `PRIMECORTEX_SCREENSHOT_CMD` first (shell-free argv template with `{output}`), otherwise auto-detected — `grim` under Wayland (`WAYLAND_DISPLAY` set), `scrot` under X11 (`DISPLAY` set), ImageMagick `import` under X11 (PNG verified by magic bytes, 32 MiB cap). Without any backend: honest `Unsupported` naming what is missing (env var, display, tool) — captures nothing. |
+| `computer.click` / `computer.type` | **yes** | Real GUI input through the local `xdotool` binary when `DISPLAY` is set and `xdotool` is in `PATH` (click: `xdotool mousemove X Y click BUTTON`, default button 1; type: `xdotool type --clearmodifiers -- TEXT`, 10000-char cap). Without that backend: honest `Unsupported` naming `xdotool`/`DISPLAY` — never a faked click/typing. Honest boundary: a real click/type drives the operator's actual desktop (focus window, possibly destructive buttons) — hence approval-gated; `mutates` stays `false` only in the sense that no workspace files change. |
 | `image.read` | — | Local image inspection: format/media type, pixel dimensions (header parse), byte size, capped base64 preview (default 64 KiB, max 1 MiB; 0 = none). The file stays local — no upload, no OCR/vision model. Non-images rejected by magic bytes; 16 MiB file cap. |
 | `diff.view` | — | Per-file read-only review diff (`path`, optional `staged`/`ref`) with additions/deletions counts; same argv-only `git diff` plumbing as `git.diff`. |
 | `code.exec` | **yes** | Snippet execution (python/sh/node) inside a **real probed OS sandbox**: operator launcher (`PRIMECORTEX_CODE_SANDBOX`), built-in Linux `unshare` namespaces (probed; EPERM hosts skip it honestly), built-in `bwrap` when present, or — only with `allow_net=true` — an rlimit fallback (CPU/file/process caps, temp CWD, scrubbed env; labelled `isolation: rlimit_fallback`). `allow_net=false` (default) requires a network-isolating backend; with none available: honest `Unsupported`, runs nothing — never faked. Approval-gated, timeout + output caps always apply. Residual risks: `docs/THREAT-MODEL.md`. |
@@ -252,7 +252,7 @@ uses `GET /models` where the provider supports it.
 | `PRIMECORTEX_WEB_SEARCH_URL` | unset → `web.search` returns `Unsupported` |
 | `PRIMECORTEX_CHROMIUM` | unset → `browser.fetch` returns `Unsupported` (no browser is downloaded or bundled) |
 | `PRIMECORTEX_WHISPER_BIN` / `PRIMECORTEX_WHISPER_MODEL` | unset → `voice.transcribe` returns `Unsupported`; `voice status` reports what is missing |
-| `PRIMECORTEX_TTS_ESPEAK_BIN` / `PRIMECORTEX_TTS_PIPER_BIN` / `PRIMECORTEX_TTS_PIPER_MODEL` / `PRIMECORTEX_TTS_VOICE` | unset → `PATH` lookup for `espeak-ng`/`espeak`/`piper`; no binary found → `voice.speak` honestly `Unsupported` |
+| `PRIMECORTEX_TTS_ESPEAK_BIN` / `PRIMECORTEX_TTS_PIPER_BIN` / `PRIMECORTEX_TTS_PIPER_MODEL` / `PRIMECORTEX_TTS_FLITE_BIN` / `PRIMECORTEX_TTS_VOICE` | unset → `PATH` lookup for `espeak-ng`/`espeak`/`piper`/`flite`; no binary found → `voice.speak` honestly `Unsupported` |
 | `PRIMECORTEX_IMAGE_CMD` | unset → `image.generate` returns `Unsupported` (command template with `{prompt}`/`{output}`) |
 | `PRIMECORTEX_VISION_BASE_URL` / `PRIMECORTEX_VISION_API_KEY` / `PRIMECORTEX_VISION_MODEL` | unset → `vision.analyze` returns `Unsupported` |
 | `PRIMECORTEX_WEB_TOKEN` | unset → `primecortex web` API open on its bind address (loopback by default, warning printed); set → Bearer/`X-PrimeCortex-Token` required for `/api`+`/v1` |
@@ -276,7 +276,9 @@ from `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN` +
 region from `AWS_REGION` or the route's `region`) implementations exist
 in the crate; the Bedrock transport is tested against synthetic
 event-stream fixtures and the official AWS SigV4 vectors only (no live
-AWS calls in tests). Full matrix: `docs/PROVIDER-MATRIX.md` (note: that matrix predates the Bedrock transport merge; the routing paragraph above is authoritative for wires).
+AWS calls in tests). Full matrix: `docs/PROVIDER-MATRIX.md` (updated to
+the same stand: the Bedrock wire exists in routing but has no live-AWS
+verification).
 
 ## Web UI + OpenAI-compatible API
 
@@ -428,23 +430,36 @@ is the live default there. Details:
 
 ## What does not exist (yet)
 
-No invented features: no vector memory, no OS sandbox for `shell.run`
+No invented features: no default-on vector memory (opt-in vector
+ranking via `--vector` + a configured embedder exists — see below), no
+OS sandbox for `shell.run`
 (policy/approval confinement only; the PTY shell is a real terminal but
 not a sandbox either), no browser download/bundling (`browser.fetch` needs
 a locally installed Chromium via `PRIMECORTEX_CHROMIUM`), no image
 generation or vision analysis without an operator-configured backend
 (`image.generate` needs `PRIMECORTEX_IMAGE_CMD`, `vision.analyze` needs
 `PRIMECORTEX_VISION_*` — both honest `Unsupported` otherwise), no TTS
-audio without a local `espeak`/`piper` binary (`voice.speak` is real when
-one is installed and honest `Unsupported` when none is), no voice
-dictation beyond the local whisper.cpp hook, no HTTPS inside the binary
-(the web UI is loopback/token-gated plain HTTP — a reverse proxy with TLS
-belongs in front; `serve` remains the ACP stdio server), no cloud
-relay/discovery for remote control (pairing + steer are loopback/token
-only) and no GUI automation (`computer.click`/`computer.type` are
-always honest `Unsupported`; `computer.screenshot` needs
-`PRIMECORTEX_SCREENSHOT_CMD`), no Bedrock transport, no model-assisted skill
-distillation, no cross-harness benchmark results.Benchmarks are logged honestly in `docs/BENCHMARKS.md` (measured so far:
+audio without a local `espeak`/`piper`/`flite` binary (`voice.speak` is
+real when one is installed and honest `Unsupported` when none is), no
+browser-side voice dictation beyond the Web Speech API mic button in
+the web composer (feature-detected, secure context required:
+localhost or HTTPS in front of the binary) and the local whisper.cpp
+hook (`voice.transcribe`), no HTTPS inside the binary (the web UI is
+loopback/token-gated plain HTTP — a reverse proxy with TLS belongs in
+front; `serve` remains the ACP stdio server), no cloud relay/discovery
+for remote control (pairing + steer are loopback/token only), no GUI
+automation without a real local backend (`computer.click`/
+`computer.type` run the real `xdotool` only when `DISPLAY` +
+`xdotool` exist and otherwise honestly return `Unsupported`;
+`computer.screenshot` runs the operator template or an auto-detected
+`grim`/`scrot`/`import`). Existing (since wave 6, contrary to older
+wording): the Amazon Bedrock Converse transport (`wire = "bedrock"`,
+SigV4-signed — tested against synthetic event-stream fixtures and the
+official AWS SigV4 test vectors only, **no live-AWS verification**) and
+model-assisted skill distillation (`extract_candidate_model_assisted`:
+a configured provider summarises the transcript into the skill draft,
+heuristic fallback, eval-gated promotion unchanged). No cross-harness
+benchmark results.Benchmarks are logged honestly in `docs/BENCHMARKS.md` (measured so far:
 debug-build median cold start 9 ms and release-build median cold start
 7 ms, each over 5 runs on a shared host, 2026-12-09 / 2026-12-10; release
 binary 17 285 984 bytes as built locally — see BENCHMARKS.md for method,
@@ -483,9 +498,10 @@ cargo test --workspace
 On Marco's homelab host, source the Dirigent build env first
 (`source /opt/data/projects/dirigent-env.sh`). Tests never call real models
 or the real network: fake provider and loopback fixtures only. Note:
-`cargo deny check` advisories are currently known-red (MSRV-pinned
-rmcp/rusqlite — see the OPEN note in `deny.toml`); that is documented, not
-hidden.
+`cargo deny check` is green (`deny.toml` RESOLVED note, 2026-12-10:
+the MSRV 1.89 upgrade moved rmcp/rusqlite off the pinned advisories —
+no new ignores); the remaining two ignores are chrono/chrono-tz
+*unmaintained* (no vulnerability), documented in `deny.toml`.
 
 License: Apache-2.0. See `LICENSE`. Docs: `docs/ARCHITECTURE.md`,
 `docs/ROADMAP.md`, `docs/BENCHMARKS.md`, `docs/dirigent-integration.md`,
