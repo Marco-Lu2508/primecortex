@@ -5,10 +5,18 @@
 //!   (active skills only).
 //! - [`lifecycle`]: candidate extraction from runs + promotion gate
 //!   (score >= threshold and a win over the incumbent active skill).
+//! - [`audit`]: heuristic prose-malware scan of skill bodies and
+//!   context files (deterministic patterns, no AV verdict).
 
+pub mod audit;
 pub mod format;
 pub mod lifecycle;
 pub mod registry;
+
+pub use audit::{
+    AUDIT_CONTEXT_FILES, AuditFinding, AuditSeverity, audit_document, audit_skill_file,
+    audit_skill_text, audit_text, audit_text_file, has_high,
+};
 
 pub use format::{SkillDocument, parse as parse_skill_md, render as render_skill_md};
 pub use lifecycle::{
