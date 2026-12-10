@@ -57,6 +57,9 @@ pub struct ResponsesProvider {
     client: Client,
     sleeper: Arc<dyn Sleeper>,
     jitter: Arc<dyn JitterSource>,
+    /// `PRIMECORTEX_PROMPT_CACHE_KEY` captured at construction (`None`
+    /// = no `prompt_cache_key` field is ever written).
+    prompt_cache_key: Option<String>,
 }
 
 impl ResponsesProvider {
@@ -83,6 +86,7 @@ impl ResponsesProvider {
             client,
             sleeper,
             jitter,
+            prompt_cache_key: super::prompt_cache_key_from_env(),
         }
     }
 
@@ -119,6 +123,17 @@ impl ResponsesProvider {
         }
         if let Some(max) = req.max_tokens {
             body["max_output_tokens"] = serde_json::json!(max);
+        }
+        // Structured outputs: the Responses API takes the format under
+        // `text.format`; pass the caller's value through verbatim.
+        if let Some(format) = &req.response_format {
+            body["text"] = serde_json::json!({ "format": format });
+        }
+        // Prompt caching: only when the operator opted in via
+        // PRIMECORTEX_PROMPT_CACHE_KEY at construction. Unset writes
+        // no field at all, keeping the body bit-identical.
+        if let Some(key) = &self.prompt_cache_key {
+            body["prompt_cache_key"] = serde_json::json!(key);
         }
         body
     }
@@ -546,6 +561,7 @@ mod tests {
             }],
             reasoning_effort: "max".into(),
             max_tokens: Some(99),
+            response_format: None,
         };
         let body = p.build_body(&req);
         assert_eq!(body["instructions"], serde_json::json!("SYS"));
@@ -553,6 +569,42 @@ mod tests {
         assert_eq!(body["reasoning"]["effort"], serde_json::json!("max"));
         assert_eq!(body["max_output_tokens"], serde_json::json!(99));
         assert_eq!(body["input"][0]["role"], serde_json::json!("user"));
+    }
+
+    #[test]
+    fn build_body_passes_response_format_as_text_format_and_cache_key() {
+        let mut p = ResponsesProvider::new(ResponsesConfig::default());
+        let format = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "strict": true,
+                "schema": {"type": "object", "required": ["x"]}
+            }
+        });
+        let req = CompletionRequest {
+            system: String::new(),
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            reasoning_effort: "max".into(),
+            max_tokens: None,
+            response_format: Some(format.clone()),
+        };
+        p.prompt_cache_key = None;
+        let body = p.build_body(&req);
+        assert_eq!(body["text"]["format"], format);
+        assert!(body.get("prompt_cache_key").is_none());
+        assert!(body.get("response_format").is_none());
+        p.prompt_cache_key = Some("route-a".to_owned());
+        let body = p.build_body(&req);
+        assert_eq!(body["text"]["format"], format);
+        assert_eq!(body["prompt_cache_key"], serde_json::json!("route-a"));
+        let bare = CompletionRequest {
+            response_format: None,
+            ..req
+        };
+        let body = p.build_body(&bare);
+        assert!(body.get("text").is_none());
     }
 
     #[test]

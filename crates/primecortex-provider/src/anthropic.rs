@@ -12,6 +12,14 @@
 //! headers, and `ProviderDetailed` on non-2xx. `max_tokens` is required by
 //! the Messages API, so an unset hint sends a documented default instead
 //! of omitting the field (which the API would reject).
+//!
+//! Prompt caching: with `PRIMECORTEX_PROMPT_CACHE=1` (captured at
+//! construction) the system block and the first tool definition carry
+//! `cache_control: {"type": "ephemeral"}`; unset writes no marker and the
+//! body stays bit-identical. `CompletionRequest::response_format` is
+//! **unsupported here and honestly ignored** — the Messages API has no
+//! such field (structured output travels via tool schemas); nothing is
+//! faked onto the wire.
 
 use super::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper, retry};
 use super::sse::{SseFrame, sse_frames};
@@ -62,6 +70,9 @@ pub struct AnthropicProvider {
     client: Client,
     sleeper: Arc<dyn Sleeper>,
     jitter: Arc<dyn JitterSource>,
+    /// `PRIMECORTEX_PROMPT_CACHE=1` captured at construction; `false`
+    /// writes no `cache_control` marker anywhere.
+    prompt_cache_enabled: bool,
 }
 
 impl AnthropicProvider {
@@ -88,6 +99,7 @@ impl AnthropicProvider {
             client,
             sleeper,
             jitter,
+            prompt_cache_enabled: super::prompt_cache_enabled_from_env(),
         }
     }
 
@@ -98,7 +110,7 @@ impl AnthropicProvider {
                 messages.push(wire);
             }
         }
-        let tools: Vec<serde_json::Value> = req
+        let mut tools: Vec<serde_json::Value> = req
             .tools
             .iter()
             .map(|t| {
@@ -109,6 +121,14 @@ impl AnthropicProvider {
                 })
             })
             .collect();
+        // Prompt caching (opt-in via PRIMECORTEX_PROMPT_CACHE=1): mark
+        // the first tool definition ephemeral — the stable prefix a
+        // cache breakpoint belongs on. Tools are otherwise untouched.
+        if self.prompt_cache_enabled
+            && let Some(first) = tools.first_mut()
+        {
+            first["cache_control"] = serde_json::json!({ "type": "ephemeral" });
+        }
         let mut body = serde_json::json!({
             "model": self.cfg.model,
             "messages": messages,
@@ -116,7 +136,19 @@ impl AnthropicProvider {
             "stream": true,
         });
         if !req.system.is_empty() {
-            body["system"] = serde_json::json!(req.system);
+            if self.prompt_cache_enabled {
+                // Block form is required to carry cache_control; the
+                // plain-string form is kept verbatim when caching is off.
+                body["system"] = serde_json::json!([
+                    {
+                        "type": "text",
+                        "text": req.system,
+                        "cache_control": { "type": "ephemeral" },
+                    }
+                ]);
+            } else {
+                body["system"] = serde_json::json!(req.system);
+            }
         }
         if !tools.is_empty() {
             body["tools"] = serde_json::json!(tools);
@@ -127,6 +159,8 @@ impl AnthropicProvider {
                 "budget_tokens": thinking_budget(&req.reasoning_effort),
             });
         }
+        // `req.response_format` is deliberately NOT sent: the Messages
+        // API has no such field (unsupported, ignored — see module docs).
         body
     }
 
@@ -646,6 +680,7 @@ mod tests {
             }],
             reasoning_effort: "max".into(),
             max_tokens: None,
+            response_format: None,
         };
         let body = p.build_body(&req);
         assert_eq!(body["system"], serde_json::json!("SYS"));
@@ -664,6 +699,50 @@ mod tests {
             serde_json::json!("t1")
         );
         assert_eq!(body["messages"][2]["role"], serde_json::json!("user"));
+    }
+
+    #[test]
+    fn build_body_cache_control_only_when_opted_in_and_format_ignored() {
+        let mut p = AnthropicProvider::new(AnthropicConfig::default());
+        let req = CompletionRequest {
+            system: "SYS".into(),
+            messages: vec![Message::user("hi")],
+            tools: vec![primecortex_types::ToolDefinition {
+                name: "fs.read".into(),
+                description: "read".into(),
+                parameters: serde_json::json!({"type": "object"}),
+                requires_approval: false,
+                mutates: false,
+            }],
+            reasoning_effort: "max".into(),
+            max_tokens: None,
+            response_format: Some(serde_json::json!({
+                "type": "json_schema",
+                "json_schema": {"name": "answer", "strict": true, "schema": {"type": "object"}}
+            })),
+        };
+        // Caching off: plain-string system, no cache_control anywhere,
+        // and response_format is unsupported here — never written.
+        p.prompt_cache_enabled = false;
+        let body = p.build_body(&req);
+        assert_eq!(body["system"], serde_json::json!("SYS"));
+        assert!(body["tools"][0].get("cache_control").is_none());
+        assert!(body.get("response_format").is_none());
+        // Caching on: ephemeral markers on the system block and the
+        // first tool definition; response_format still not faked.
+        p.prompt_cache_enabled = true;
+        let body = p.build_body(&req);
+        assert_eq!(body["system"][0]["type"], serde_json::json!("text"));
+        assert_eq!(body["system"][0]["text"], serde_json::json!("SYS"));
+        assert_eq!(
+            body["system"][0]["cache_control"]["type"],
+            serde_json::json!("ephemeral")
+        );
+        assert_eq!(
+            body["tools"][0]["cache_control"]["type"],
+            serde_json::json!("ephemeral")
+        );
+        assert!(body.get("response_format").is_none());
     }
 
     #[test]

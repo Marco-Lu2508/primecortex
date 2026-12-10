@@ -454,6 +454,7 @@ async fn summarize_with(
         tools: Vec::new(),
         reasoning_effort: "low".to_owned(),
         max_tokens: Some(1024),
+        response_format: None,
     };
     let mut stream = provider.stream(req).await?;
     let mut text = String::new();

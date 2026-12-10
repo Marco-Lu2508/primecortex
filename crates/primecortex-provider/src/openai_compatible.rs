@@ -54,6 +54,9 @@ pub struct OpenAiCompatibleProvider {
     client: Client,
     sleeper: Arc<dyn Sleeper>,
     jitter: Arc<dyn JitterSource>,
+    /// `PRIMECORTEX_PROMPT_CACHE_KEY` captured at construction (`None`
+    /// = no `prompt_cache_key` field is ever written).
+    prompt_cache_key: Option<String>,
 }
 
 impl OpenAiCompatibleProvider {
@@ -94,6 +97,7 @@ impl OpenAiCompatibleProvider {
             client,
             sleeper,
             jitter,
+            prompt_cache_key: super::prompt_cache_key_from_env(),
         }
     }
 
@@ -133,6 +137,17 @@ impl OpenAiCompatibleProvider {
         }
         if let Some(max) = req.max_tokens {
             body["max_tokens"] = serde_json::json!(max);
+        }
+        // Structured outputs: pass the caller's format through
+        // verbatim (a strict `json_schema` object is never reshaped).
+        if let Some(format) = &req.response_format {
+            body["response_format"] = format.clone();
+        }
+        // Prompt caching: only when the operator opted in via
+        // PRIMECORTEX_PROMPT_CACHE_KEY at construction. Unset writes
+        // no field at all, keeping the body bit-identical.
+        if let Some(key) = &self.prompt_cache_key {
+            body["prompt_cache_key"] = serde_json::json!(key);
         }
         body
     }
@@ -557,6 +572,44 @@ mod tests {
     }
 
     #[test]
+    fn build_body_passes_response_format_and_cache_key_verbatim() {
+        let mut p = test_provider("http://127.0.0.1:9/v1".to_owned());
+        let format = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "strict": true,
+                "schema": {"type": "object", "required": ["x"]}
+            }
+        });
+        let req = CompletionRequest {
+            system: String::new(),
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            reasoning_effort: "max".to_owned(),
+            max_tokens: None,
+            response_format: Some(format.clone()),
+        };
+        // Opt-ins off: no fields at all (bit-stable default body).
+        p.prompt_cache_key = None;
+        let body = p.build_body(&req);
+        assert_eq!(body["response_format"], format);
+        assert!(body.get("prompt_cache_key").is_none());
+        // Cache key on: written verbatim, format untouched.
+        p.prompt_cache_key = Some("route-a".to_owned());
+        let body = p.build_body(&req);
+        assert_eq!(body["response_format"], format);
+        assert_eq!(body["prompt_cache_key"], serde_json::json!("route-a"));
+        // No format requested: field stays absent.
+        let bare = CompletionRequest {
+            response_format: None,
+            ..req
+        };
+        let body = p.build_body(&bare);
+        assert!(body.get("response_format").is_none());
+    }
+
+    #[test]
     fn parses_models_body() {
         let body = serde_json::json!({
             "data": [
@@ -637,6 +690,7 @@ mod tests {
             tools: vec![],
             reasoning_effort: "max".to_owned(),
             max_tokens: None,
+            response_format: None,
         };
         let mut s = p.stream(req).await.expect("stream after retry");
         let mut events = Vec::new();
@@ -670,6 +724,7 @@ mod tests {
             tools: vec![],
             reasoning_effort: "max".to_owned(),
             max_tokens: None,
+            response_format: None,
         };
         let err = match p.stream(req).await {
             Ok(_) => panic!("401 must fail"),

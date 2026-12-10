@@ -129,6 +129,7 @@ pub async fn extract_candidate_model_assisted(
         tools: Vec::new(),
         reasoning_effort: "max".to_owned(),
         max_tokens: None,
+        response_format: None,
     };
     let distilled = match provider.stream(req).await {
         Ok(mut stream) => {

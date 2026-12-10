@@ -75,6 +75,7 @@ mod tests {
             tools: vec![],
             reasoning_effort: "max".to_owned(),
             max_tokens: None,
+            response_format: None,
         };
         let mut s = p.stream(req).await.expect("stream");
         let first = s.next().await.expect("event").expect("ok");

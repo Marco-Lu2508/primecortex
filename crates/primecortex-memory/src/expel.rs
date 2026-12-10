@@ -172,6 +172,7 @@ pub async fn extract_insight_from_pair(
                 tools: Vec::new(),
                 reasoning_effort: "max".to_owned(),
                 max_tokens: None,
+                response_format: None,
             };
             match provider.stream(req).await {
                 Ok(mut stream) => {

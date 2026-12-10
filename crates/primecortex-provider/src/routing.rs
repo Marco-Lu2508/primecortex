@@ -19,6 +19,7 @@
 use crate::anthropic::AnthropicProvider;
 use crate::bedrock::{BedrockConfig, BedrockProvider};
 use crate::fake::FakeProvider;
+use crate::gemini::{GeminiConfig, GeminiProvider};
 use crate::openai_compatible::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
 use crate::responses::{ResponsesConfig, ResponsesProvider};
 use crate::{Provider, retry::RetryConfig};
@@ -42,6 +43,12 @@ pub enum WireKind {
     /// (see `primecortex-provider::bedrock::BedrockConfig::from_env`);
     /// `api_key_env` is ignored for this wire.
     Bedrock,
+    /// Google Gemini (`POST /v1beta/models/{model}:streamGenerateContent?alt=sse`,
+    /// `x-goog-api-key` header). The key comes from `GEMINI_API_KEY`
+    /// (fallback `PRIMECORTEX_GEMINI_API_KEY`); a route's `api_key_env`
+    /// naming a *set* variable overrides those defaults, and a route
+    /// `base_url` overrides the default v1beta base.
+    Gemini,
     /// Deterministic offline fake (tests/evals only).
     Fake,
 }
@@ -55,6 +62,7 @@ impl WireKind {
             WireKind::Responses => "responses",
             WireKind::Messages => "messages",
             WireKind::Bedrock => "bedrock",
+            WireKind::Gemini => "gemini",
             WireKind::Fake => "fake",
         }
     }
@@ -455,6 +463,24 @@ impl ProviderRegistry {
                 cfg.retry = RetryConfig::default();
                 Arc::new(BedrockProvider::new(cfg))
             }
+            WireKind::Gemini => {
+                // Key/base from the GEMINI_* env defaults
+                // (GeminiConfig::from_env); a route-named env that
+                // actually holds a key wins, as does an explicit route
+                // base URL. Building touches no network; a missing key
+                // fails loudly at first use (GeminiProvider names the
+                // missing vars), same rule as Bedrock.
+                let mut cfg = GeminiConfig::from_env(route.model.clone());
+                if !api_key.is_empty() {
+                    cfg.api_key = api_key;
+                }
+                if !route.base_url.is_empty() {
+                    cfg.base_url = route.base_url.clone();
+                }
+                cfg.slug = route.slug.clone();
+                cfg.retry = RetryConfig::default();
+                Arc::new(GeminiProvider::new(cfg))
+            }
             WireKind::Fake => Arc::new(FakeProvider::text_only("ready")),
         };
         Ok(provider)
@@ -584,6 +610,7 @@ reasoning_effort = "low"
         assert_eq!(WireKind::Responses.as_str(), "responses");
         assert_eq!(WireKind::Messages.as_str(), "messages");
         assert_eq!(WireKind::Bedrock.as_str(), "bedrock");
+        assert_eq!(WireKind::Gemini.as_str(), "gemini");
         assert_eq!(WireKind::Fake.as_str(), "fake");
     }
 
@@ -599,5 +626,21 @@ reasoning_effort = "low"
         let p = reg.provider_for(ModelRole::Worker).expect("build");
         assert_eq!(p.slug(), "aws");
         assert_eq!(p.default_model(), "anthropic.claude-3-5:0");
+    }
+
+    #[test]
+    fn gemini_route_builds_provider_and_parses_wire_name() {
+        // No network, no real key: building must succeed (the key is
+        // only required at first use, like Bedrock).
+        let cfg = RoutingConfig::from_toml(
+            "[providers.g]\nslug=\"g\"\nwire=\"gemini\"\nmodel=\"gemini-2.0-flash\"\nbase_url=\"http://127.0.0.1:9/v1beta\"\napi_key_env=\"\"\n\n[roles.worker]\nprovider=\"g\"\n",
+        )
+        .expect("parse");
+        let resolved = cfg.resolve(ModelRole::Worker).expect("resolve");
+        assert_eq!(resolved.wire, WireKind::Gemini);
+        let reg = ProviderRegistry::new(cfg);
+        let p = reg.provider_for(ModelRole::Worker).expect("build");
+        assert_eq!(p.slug(), "g");
+        assert_eq!(p.default_model(), "gemini-2.0-flash");
     }
 }

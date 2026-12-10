@@ -312,6 +312,7 @@ pub async fn distill_lessons(
             tools: Vec::new(),
             reasoning_effort: "max".to_owned(),
             max_tokens: None,
+            response_format: None,
         };
         if let Ok(mut stream) = provider.stream(req).await {
             use futures::StreamExt as _;
