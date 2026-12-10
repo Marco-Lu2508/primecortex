@@ -28,11 +28,32 @@
 //! is empty but `messages` rows exist (pre-FTS databases). Query terms
 //! are double-quoted (same pattern as `primecortex-memory`'s
 //! `fts_match_query`) so user input can never inject FTS5 syntax.
+//!
+//! Append-only tool-effect ledger (`tool_effects`, additive table):
+//! for every dispatched tool whose definition sets `mutates`, the
+//! agent loop writes a `pending` row (one SQLite transaction, hash
+//! chained to the session's previous entry) BEFORE the tool runs,
+//! then finalizes it to `completed`/`failed` with the result hash
+//! after execution — the pending row is committed before the effect,
+//! so a crash mid-tool leaves a visible `pending` marker instead of
+//! silence about whether the effect ran. `effect_key` is the
+//! deterministic `session:turn:toolcall-index` (see `agent.rs`): a
+//! retry that regenerates a key already present is refused, never
+//! silently re-executed. Honest limits: one transaction per entry
+//! under the store mutex — no WAL/synchronous tuning is promised
+//! beyond SQLite defaults, and the hash chain is tamper-evidence
+//! (detects edits/corruption after the fact), not authenticity (it
+//! is not a signature). `fork` does not copy ledger rows: the child
+//! starts its own chain at the genesis hash. Only tools the agent
+//! actually dispatches are logged (denied/hook-blocked/not-approved
+//! and read-only tools never appear), and the log is only as honest
+//! as each tool's `mutates` flag.
 
 use primecortex_types::{
     ContentPart, Message, PrimeCortexError, Result, Role, Session, SessionId, SessionState,
 };
 use rusqlite::{Connection, params};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -68,6 +89,20 @@ CREATE TABLE IF NOT EXISTS reflections (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_reflections_session ON reflections (session_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS tool_effects (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    turn_index INTEGER NOT NULL,
+    effect_key TEXT NOT NULL UNIQUE,
+    tool TEXT NOT NULL,
+    args_hash TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'completed', 'failed')),
+    result_hash TEXT,
+    prev_hash TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tool_effects_session ON tool_effects (session_id, seq);
 CREATE VIRTUAL TABLE IF NOT EXISTS session_messages_fts
     USING fts5(session_id UNINDEXED, message_id UNINDEXED, role UNINDEXED, text);
 ";
@@ -147,6 +182,92 @@ pub struct SessionHit {
     pub snippet: String,
     /// Owning session's last-activity timestamp.
     pub updated_at: i64,
+}
+
+/// `prev_hash` of the first ledger entry of every session (64 zeros).
+pub const LEDGER_GENESIS_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+/// Ledger status written before a mutating tool is dispatched.
+pub const TOOL_EFFECT_PENDING: &str = "pending";
+/// Ledger status after a dispatched tool returned without error.
+pub const TOOL_EFFECT_COMPLETED: &str = "completed";
+/// Ledger status after a dispatched tool returned an error.
+pub const TOOL_EFFECT_FAILED: &str = "failed";
+
+/// SHA-256 hex digest of `text` — the ledger's hash primitive for
+/// argument/result fingerprints (see [`ledger_text_hash`] callers in
+/// `agent.rs`) and the chain hash itself.
+#[must_use]
+pub fn ledger_text_hash(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Chain hash of one ledger entry over its CURRENT fields:
+/// `sha256("pc-tool-effect-v1" ‖ prev ‖ session ‖ effect_key ‖ turn ‖
+/// tool ‖ args_hash ‖ status ‖ result_hash-or-empty)` with `\u{1f}`
+/// field separators. Finalizing an entry (pending → completed/failed)
+/// recomputes this hash in the same transaction, so editing any
+/// stored field after the fact breaks [`SessionStore::ledger_verify`].
+fn ledger_entry_hash(entry: &LedgerEntry) -> String {
+    let material = format!(
+        "pc-tool-effect-v1\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+        entry.prev_hash,
+        entry.session_id,
+        entry.effect_key,
+        entry.turn_index,
+        entry.tool,
+        entry.args_hash,
+        entry.status,
+        entry.result_hash.as_deref().unwrap_or("")
+    );
+    ledger_text_hash(&material)
+}
+
+/// One append-only tool-effect ledger row (see module docs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerEntry {
+    /// Global autoincrement position (chain order within a session).
+    pub seq: i64,
+    /// Owning session id (string form; rows may predate the session
+    /// row's first save — see [`SessionStore::ledger_begin`]).
+    pub session_id: String,
+    /// 1-based user-turn index within the session + 0-based mutating
+    /// tool-call index in the effect key derive the call's slot.
+    pub turn_index: i64,
+    /// Deterministic `session:turn:toolcall-index`, unique.
+    pub effect_key: String,
+    /// Tool name as dispatched.
+    pub tool: String,
+    /// SHA-256 hex of the canonical JSON arguments text.
+    pub args_hash: String,
+    /// `pending` | `completed` | `failed`.
+    pub status: String,
+    /// SHA-256 hex of the result content text (`None` while pending).
+    pub result_hash: Option<String>,
+    /// Previous entry's `hash` for this session (genesis for seq 1).
+    pub prev_hash: String,
+    /// Chain hash over the entry's current fields (see fn docs).
+    pub hash: String,
+    /// Unix seconds when the pending row was written.
+    pub created_at: i64,
+}
+
+/// Result of [`SessionStore::ledger_verify`]: the chain verdict plus
+/// the crash-suspect leftovers. A `pending` entry does NOT break the
+/// chain — it means the writer died (or completion failed) between
+/// dispatch and finalization, so whether that effect ran is unknown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerVerifyReport {
+    /// `true` when every entry's `prev_hash` links to its predecessor
+    /// and every `hash` recomputes from the stored fields.
+    pub chain_ok: bool,
+    /// Entries checked (whole session chain).
+    pub checked: usize,
+    /// First `seq` failing linkage or hash recomputation, if any.
+    pub broken_seq: Option<i64>,
+    /// `seq`s still `pending` (crash suspects), in chain order.
+    pub pending_seqs: Vec<i64>,
 }
 
 /// SQLite-backed session persistence.
@@ -568,6 +689,179 @@ impl SessionStore {
             .collect())
     }
 
+    /// Begin one tool effect: insert the `pending` ledger row in a
+    /// single transaction, chained to the session's previous entry.
+    /// Callers must write this BEFORE dispatching the mutating tool.
+    ///
+    /// Returns `(entry, true)` for a fresh row. When `effect_key`
+    /// already exists (a retry regenerating the deterministic key),
+    /// returns `(existing, false)` and writes nothing — the caller
+    /// must refuse to re-execute rather than guess the outcome.
+    /// The session row need not exist yet (the agent ledgers mid-turn,
+    /// before the sink's first save).
+    pub fn ledger_begin(
+        &self,
+        session_id: &str,
+        turn_index: i64,
+        effect_key: &str,
+        tool: &str,
+        args_hash: &str,
+    ) -> Result<(LedgerEntry, bool)> {
+        for (label, value) in [
+            ("session_id", session_id),
+            ("effect_key", effect_key),
+            ("tool", tool),
+            ("args_hash", args_hash),
+        ] {
+            if value.trim().is_empty() {
+                return Err(PrimeCortexError::InvalidInput(format!(
+                    "ledger_begin: {label} must not be empty"
+                )));
+            }
+        }
+        if turn_index < 0 {
+            return Err(PrimeCortexError::InvalidInput(
+                "ledger_begin: turn_index must be >= 0".to_owned(),
+            ));
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction().map_err(storage)?;
+        if let Some(existing) = ledger_entry_by_key(&tx, effect_key)? {
+            return Ok((existing, false));
+        }
+        let prev_hash: String = tx
+            .query_row(
+                "SELECT hash FROM tool_effects WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .unwrap_or_else(|_| LEDGER_GENESIS_HASH.to_owned());
+        let created_at = chrono::Utc::now().timestamp();
+        let mut entry = LedgerEntry {
+            seq: 0, // assigned by the INSERT below
+            session_id: session_id.to_owned(),
+            turn_index,
+            effect_key: effect_key.to_owned(),
+            tool: tool.to_owned(),
+            args_hash: args_hash.to_owned(),
+            status: TOOL_EFFECT_PENDING.to_owned(),
+            result_hash: None,
+            prev_hash,
+            hash: String::new(), // not part of its own hash material
+            created_at,
+        };
+        entry.hash = ledger_entry_hash(&entry);
+        tx.execute(
+            "INSERT INTO tool_effects (session_id, turn_index, effect_key, tool, args_hash, status, result_hash, prev_hash, hash, created_at)\
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9)",
+            params![
+                entry.session_id,
+                entry.turn_index,
+                entry.effect_key,
+                entry.tool,
+                entry.args_hash,
+                entry.status,
+                entry.prev_hash,
+                entry.hash,
+                entry.created_at
+            ],
+        )
+        .map_err(storage)?;
+        entry.seq = tx.last_insert_rowid();
+        tx.commit().map_err(storage)?;
+        Ok((entry, true))
+    }
+
+    /// Finalize one ledger entry after its tool ran: set `status`
+    /// (`completed` | `failed`) and `result_hash`, recomputing the
+    /// chain hash in the same transaction. Re-finalizing with the
+    /// identical outcome is idempotent; a conflicting outcome for an
+    /// already-final entry is an error, never a silent rewrite.
+    pub fn ledger_complete(
+        &self,
+        effect_key: &str,
+        status: &str,
+        result_hash: &str,
+    ) -> Result<LedgerEntry> {
+        if !matches!(status, TOOL_EFFECT_COMPLETED | TOOL_EFFECT_FAILED) {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "ledger_complete: status must be completed|failed, got {status:?}"
+            )));
+        }
+        if effect_key.trim().is_empty() || result_hash.trim().is_empty() {
+            return Err(PrimeCortexError::InvalidInput(
+                "ledger_complete: effect_key and result_hash must not be empty".to_owned(),
+            ));
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction().map_err(storage)?;
+        let mut entry = ledger_entry_by_key(&tx, effect_key)?
+            .ok_or_else(|| PrimeCortexError::NotFound(format!("tool effect {effect_key}")))?;
+        if entry.status == status && entry.result_hash.as_deref() == Some(result_hash) {
+            return Ok(entry); // identical re-finalization: idempotent no-op
+        }
+        if entry.status != TOOL_EFFECT_PENDING {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "tool effect {effect_key} already finalized as {} with a different outcome",
+                entry.status
+            )));
+        }
+        entry.status = status.to_owned();
+        entry.result_hash = Some(result_hash.to_owned());
+        entry.hash = ledger_entry_hash(&entry);
+        tx.execute(
+            "UPDATE tool_effects SET status = ?1, result_hash = ?2, hash = ?3 WHERE effect_key = ?4",
+            params![entry.status, entry.result_hash, entry.hash, entry.effect_key],
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+        Ok(entry)
+    }
+
+    /// Ledger entries of one session in chain order (oldest first),
+    /// capped at `limit` (`0` = empty). `NotFound` for unknown sessions.
+    pub fn ledger_entries(&self, session: SessionId, limit: usize) -> Result<Vec<LedgerEntry>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        load_session(&conn, session)?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit = i64::try_from(limit.min(100_000)).unwrap_or(100_000);
+        ledger_entries_locked(&conn, &session.to_string(), limit)
+    }
+
+    /// Verify one session's ledger: walk the whole chain checking
+    /// `prev_hash` linkage and recomputing every entry hash from its
+    /// stored fields, and collect still-`pending` seqs (crash
+    /// suspects — a pending row proves the intent was logged, not
+    /// whether the effect ran). `NotFound` for unknown sessions.
+    pub fn ledger_verify(&self, session: SessionId) -> Result<LedgerVerifyReport> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        load_session(&conn, session)?;
+        let entries = ledger_entries_locked(&conn, &session.to_string(), 100_000)?;
+        let mut report = LedgerVerifyReport {
+            chain_ok: true,
+            checked: entries.len(),
+            broken_seq: None,
+            pending_seqs: Vec::new(),
+        };
+        let mut expected_prev = LEDGER_GENESIS_HASH.to_owned();
+        for entry in &entries {
+            let recomputed = ledger_entry_hash(entry);
+            if report.broken_seq.is_none()
+                && (entry.prev_hash != expected_prev || recomputed != entry.hash)
+            {
+                report.broken_seq = Some(entry.seq);
+                report.chain_ok = false;
+            }
+            if entry.status == TOOL_EFFECT_PENDING {
+                report.pending_seqs.push(entry.seq);
+            }
+            expected_prev.clone_from(&entry.hash);
+        }
+        Ok(report)
+    }
+
     /// Delete a session and its transcript. `NotFound` when unknown.
     pub fn delete(&self, id: SessionId) -> Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -583,6 +877,11 @@ impl SessionStore {
         .map_err(storage)?;
         conn.execute(
             "DELETE FROM messages WHERE session_id = ?1",
+            params![id.to_string()],
+        )
+        .map_err(storage)?;
+        conn.execute(
+            "DELETE FROM tool_effects WHERE session_id = ?1",
             params![id.to_string()],
         )
         .map_err(storage)?;
@@ -799,6 +1098,57 @@ fn map_reflection_row(
         row.get(4)?,
         row.get(5)?,
     ))
+}
+
+const LEDGER_COLUMNS: &str = "seq, session_id, turn_index, effect_key, tool, args_hash, status, result_hash, prev_hash, hash, created_at";
+
+fn map_ledger_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LedgerEntry> {
+    Ok(LedgerEntry {
+        seq: row.get(0)?,
+        session_id: row.get(1)?,
+        turn_index: row.get(2)?,
+        effect_key: row.get(3)?,
+        tool: row.get(4)?,
+        args_hash: row.get(5)?,
+        status: row.get(6)?,
+        result_hash: row.get(7)?,
+        prev_hash: row.get(8)?,
+        hash: row.get(9)?,
+        created_at: row.get(10)?,
+    })
+}
+
+fn ledger_entry_by_key(conn: &Connection, effect_key: &str) -> Result<Option<LedgerEntry>> {
+    let found = conn.query_row(
+        &format!("SELECT {LEDGER_COLUMNS} FROM tool_effects WHERE effect_key = ?1"),
+        params![effect_key],
+        map_ledger_row,
+    );
+    match found {
+        Ok(entry) => Ok(Some(entry)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(storage(e)),
+    }
+}
+
+fn ledger_entries_locked(
+    conn: &Connection,
+    session_id: &str,
+    limit: i64,
+) -> Result<Vec<LedgerEntry>> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {LEDGER_COLUMNS} FROM tool_effects WHERE session_id = ?1 ORDER BY seq ASC LIMIT ?2"
+        ))
+        .map_err(storage)?;
+    let rows = stmt
+        .query_map(params![session_id, limit], map_ledger_row)
+        .map_err(storage)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(storage)?);
+    }
+    Ok(out)
 }
 
 fn storage(e: rusqlite::Error) -> PrimeCortexError {
@@ -1377,6 +1727,257 @@ mod fts_tests {
                 1
             );
         }
+        let _ = std::fs::remove_file(&dir);
+    }
+}
+
+#[cfg(test)]
+mod ledger_tests {
+    use super::*;
+
+    fn ledger_session() -> Session {
+        Session::new_draft("fake", "fake-model", "/tmp")
+    }
+
+    fn begin(
+        store: &SessionStore,
+        s: &Session,
+        turn: i64,
+        idx: i64,
+        tool: &str,
+    ) -> (LedgerEntry, bool) {
+        let key = format!("{}:{turn}:{idx}", s.id);
+        let args = ledger_text_hash(&format!(r#"{{"path":"{tool}-{idx}"}}"#));
+        store
+            .ledger_begin(&s.id.to_string(), turn, &key, tool, &args)
+            .expect("ledger_begin")
+    }
+
+    #[test]
+    fn chain_begin_complete_verify_ok_and_pending_visible() {
+        let store = SessionStore::in_memory().expect("store");
+        let s = ledger_session();
+        store.save(&s, &[Message::user("hi")]).expect("save");
+
+        // Empty chain verifies clean.
+        let report = store.ledger_verify(s.id).expect("verify empty");
+        assert!(report.chain_ok && report.checked == 0 && report.pending_seqs.is_empty());
+
+        let (e1, created) = begin(&store, &s, 1, 0, "fs.write");
+        assert!(created);
+        assert_eq!(e1.status, TOOL_EFFECT_PENDING);
+        assert_eq!(e1.prev_hash, LEDGER_GENESIS_HASH);
+        assert_eq!(e1.hash.len(), 64);
+        assert!(e1.hash.chars().all(|c| c.is_ascii_hexdigit()));
+
+        // Kill-9 simulation: writer dies after pending, before complete.
+        // Chain is intact but the entry must surface as pending.
+        let report = store.ledger_verify(s.id).expect("verify pending");
+        assert!(report.chain_ok, "pending does not break the chain");
+        assert_eq!(report.checked, 1);
+        assert_eq!(report.pending_seqs, vec![e1.seq]);
+
+        let done = store
+            .ledger_complete(
+                &e1.effect_key,
+                TOOL_EFFECT_COMPLETED,
+                &ledger_text_hash("ok-1"),
+            )
+            .expect("complete 1");
+        assert_ne!(done.hash, e1.hash, "finalization recomputes the hash");
+
+        let (e2, created) = begin(&store, &s, 1, 1, "fs.edit");
+        assert!(created);
+        assert_eq!(e2.prev_hash, done.hash, "chain links to finalized hash");
+        store
+            .ledger_complete(
+                &e2.effect_key,
+                TOOL_EFFECT_FAILED,
+                &ledger_text_hash("boom"),
+            )
+            .expect("complete 2");
+
+        let entries = store.ledger_entries(s.id, 10).expect("entries");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].seq, e1.seq);
+        assert_eq!(entries[1].prev_hash, entries[0].hash);
+        assert_eq!(entries[1].status, TOOL_EFFECT_FAILED);
+        assert!(entries[1].result_hash.is_some());
+
+        let report = store.ledger_verify(s.id).expect("verify final");
+        assert!(report.chain_ok && report.broken_seq.is_none());
+        assert!(report.pending_seqs.is_empty());
+
+        // Limit semantics: 0 = empty, cap keeps chain order.
+        assert!(store.ledger_entries(s.id, 0).expect("entries 0").is_empty());
+        assert_eq!(store.ledger_entries(s.id, 1).expect("entries 1").len(), 1);
+    }
+
+    #[test]
+    fn duplicate_begin_is_idempotent_refusal_and_complete_conflicts() {
+        let store = SessionStore::in_memory().expect("store");
+        let s = ledger_session();
+        store.save(&s, &[]).expect("save");
+        let (e1, created) = begin(&store, &s, 1, 0, "fs.write");
+        assert!(created);
+        // Retry regenerating the same deterministic key: existing row
+        // returned, nothing written (caller refuses re-execution).
+        let (again, created) = begin(&store, &s, 1, 0, "fs.write");
+        assert!(!created);
+        assert_eq!(again.seq, e1.seq);
+        assert_eq!(again.hash, e1.hash);
+        assert_eq!(
+            store.ledger_entries(s.id, 10).expect("entries").len(),
+            1,
+            "duplicate begin must not append"
+        );
+
+        let result = ledger_text_hash("ok-1");
+        store
+            .ledger_complete(&e1.effect_key, TOOL_EFFECT_COMPLETED, &result)
+            .expect("complete");
+        // Identical re-finalization is a no-op; a conflicting one errors.
+        let again = store
+            .ledger_complete(&e1.effect_key, TOOL_EFFECT_COMPLETED, &result)
+            .expect("idempotent complete");
+        assert_eq!(again.status, TOOL_EFFECT_COMPLETED);
+        assert!(
+            store
+                .ledger_complete(&e1.effect_key, TOOL_EFFECT_FAILED, &ledger_text_hash("x"))
+                .is_err(),
+            "conflicting finalization must error"
+        );
+        // Unknown key / bad status / bad input are loud errors.
+        assert!(
+            store
+                .ledger_complete("nope:1:0", TOOL_EFFECT_COMPLETED, &result)
+                .is_err()
+        );
+        assert!(
+            store
+                .ledger_complete(&e1.effect_key, "pending", &result)
+                .is_err()
+        );
+        assert!(
+            store
+                .ledger_begin(&s.id.to_string(), 1, "", "fs.write", &result)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn tampered_row_breaks_chain_at_its_seq() {
+        let store = SessionStore::in_memory().expect("store");
+        let s = ledger_session();
+        store.save(&s, &[]).expect("save");
+        let (e1, _) = begin(&store, &s, 1, 0, "fs.write");
+        store
+            .ledger_complete(
+                &e1.effect_key,
+                TOOL_EFFECT_COMPLETED,
+                &ledger_text_hash("ok"),
+            )
+            .expect("complete 1");
+        let (e2, _) = begin(&store, &s, 2, 0, "fs.edit");
+        store
+            .ledger_complete(
+                &e2.effect_key,
+                TOOL_EFFECT_COMPLETED,
+                &ledger_text_hash("ok2"),
+            )
+            .expect("complete 2");
+
+        // Naive edit of a stored field (tool name) breaks the hash
+        // recomputation at exactly that seq.
+        {
+            let conn = store.conn.lock().expect("lock");
+            conn.execute(
+                "UPDATE tool_effects SET tool = 'evil.tool' WHERE seq = ?1",
+                params![e1.seq],
+            )
+            .expect("tamper");
+        }
+        let report = store.ledger_verify(s.id).expect("verify tampered");
+        assert!(!report.chain_ok);
+        assert_eq!(report.broken_seq, Some(e1.seq));
+
+        // Status flip pending->completed without hash update also breaks.
+        let store2 = SessionStore::in_memory().expect("store2");
+        let s2 = ledger_session();
+        store2.save(&s2, &[]).expect("save2");
+        let (p1, _) = begin(&store2, &s2, 1, 0, "fs.write");
+        {
+            let conn = store2.conn.lock().expect("lock2");
+            conn.execute(
+                "UPDATE tool_effects SET status = 'completed', result_hash = 'forged' WHERE seq = ?1",
+                params![p1.seq],
+            )
+            .expect("forge");
+        }
+        let report = store2.ledger_verify(s2.id).expect("verify forged");
+        assert!(!report.chain_ok);
+        assert_eq!(report.broken_seq, Some(p1.seq));
+        assert!(
+            report.pending_seqs.is_empty(),
+            "forged row is no longer pending"
+        );
+    }
+
+    #[test]
+    fn verify_unknown_session_is_not_found_and_delete_clears_ledger() {
+        let store = SessionStore::in_memory().expect("store");
+        assert!(matches!(
+            store.ledger_verify(uuid::Uuid::new_v4()),
+            Err(PrimeCortexError::NotFound(_))
+        ));
+        assert!(matches!(
+            store.ledger_entries(uuid::Uuid::new_v4(), 10),
+            Err(PrimeCortexError::NotFound(_))
+        ));
+        let s = ledger_session();
+        store.save(&s, &[]).expect("save");
+        let (e1, _) = begin(&store, &s, 1, 0, "fs.write");
+        store.delete(s.id).expect("delete");
+        let conn = store.conn.lock().expect("lock");
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM tool_effects WHERE effect_key = ?1",
+                params![e1.effect_key],
+                |r| r.get(0),
+            )
+            .expect("count");
+        assert_eq!(count, 0, "session delete clears its ledger rows");
+    }
+
+    #[test]
+    fn ledger_survives_reopen_and_chains_continue() {
+        let dir = std::env::temp_dir().join(format!(
+            "pc-ledger-test-{}-{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let s = ledger_session();
+        {
+            let store = SessionStore::open(&dir).expect("open");
+            store.save(&s, &[Message::user("hi")]).expect("save");
+            let (e1, _) = begin(&store, &s, 1, 0, "fs.write");
+            store
+                .ledger_complete(
+                    &e1.effect_key,
+                    TOOL_EFFECT_COMPLETED,
+                    &ledger_text_hash("ok"),
+                )
+                .expect("complete");
+            // Second entry left pending across the reopen (crash sim).
+            let (_e2, _) = begin(&store, &s, 1, 1, "git.commit");
+        }
+        let store = SessionStore::open(&dir).expect("reopen");
+        let report = store.ledger_verify(s.id).expect("verify after reopen");
+        assert!(report.chain_ok);
+        assert_eq!(report.checked, 2);
+        assert_eq!(report.pending_seqs.len(), 1);
+        let entries = store.ledger_entries(s.id, 10).expect("entries");
+        assert_eq!(entries[1].prev_hash, entries[0].hash);
         let _ = std::fs::remove_file(&dir);
     }
 }
