@@ -84,6 +84,10 @@ async fn builtin_registry_covers_phase1_surface() {
         "git.status",
         "git.diff",
         "git.log",
+        "image.read",
+        "diff.view",
+        "code.exec",
+        "browser.fetch",
     ] {
         assert!(
             names.contains(&expected),
@@ -95,6 +99,24 @@ async fn builtin_registry_covers_phase1_surface() {
         .find(|d| d.name == "shell.run")
         .expect("shell def");
     assert!(shell.requires_approval, "shell.run must require approval");
+    let code_exec = defs
+        .iter()
+        .find(|d| d.name == "code.exec")
+        .expect("code.exec def");
+    assert!(
+        code_exec.requires_approval,
+        "code.exec must require approval"
+    );
+    let image = defs
+        .iter()
+        .find(|d| d.name == "image.read")
+        .expect("image.read def");
+    assert!(!image.requires_approval);
+    let diff_view = defs
+        .iter()
+        .find(|d| d.name == "diff.view")
+        .expect("diff.view def");
+    assert!(!diff_view.requires_approval);
     let read = defs.iter().find(|d| d.name == "fs.read").expect("read def");
     assert!(!read.requires_approval);
 }

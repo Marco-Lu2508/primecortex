@@ -32,7 +32,10 @@ use primecortex_provider::fake::FakeProvider;
 use primecortex_provider::openai_compatible::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
 use primecortex_provider::retry::RetryConfig;
 use primecortex_skills::{SkillRegistry, render_skill_md};
-use primecortex_tools::{ToolContext, ToolRegistry, builtin_registry, voice_status};
+use primecortex_tools::{
+    LoadedMcp, ToolContext, ToolRegistry, builtin_registry, load_mcp_into, mcp_config_path,
+    voice_status,
+};
 use primecortex_types::{
     MemoryEntry, MemoryKind, Message, PrimeCortexError, Session, SessionId, SkillStatus,
 };
@@ -92,6 +95,37 @@ fn pick_provider(model_override: Option<&str>, force_fake: bool) -> Arc<dyn Prov
 
 fn registry() -> Arc<ToolRegistry> {
     Arc::new(builtin_registry())
+}
+
+/// Load `<data_dir>/mcp.toml` servers into one registry together with
+/// the built-ins. Returns the registry plus the live handle that owns
+/// the MCP connections (must outlive every agent turn):
+/// - no config file → built-ins only, empty handle, no error;
+/// - config present but invalid → hard error from [`load_mcp_into`]
+///   propagated by the caller (see the `mcp tools` command path);
+/// - individual server connect failures are reported on stderr and
+///   recorded in the handle — they never abort the agent.
+async fn registry_with_mcp(data: &Path) -> anyhow::Result<(Arc<ToolRegistry>, LoadedMcp)> {
+    let mut reg = builtin_registry();
+    let loaded = load_mcp_into(data, &mut reg)
+        .await
+        .map_err(|e| anyhow::anyhow!("load MCP config {}: {e}", mcp_config_path(data).display()))?;
+    for (name, report) in &loaded.reports {
+        if !report.registered.is_empty() {
+            eprintln!(
+                "mcp: server {name} registered {} tool(s): {}",
+                report.registered.len(),
+                report.registered.join(", ")
+            );
+        }
+        for (tool, mode) in &report.skipped {
+            eprintln!("mcp: server {name} tool {tool} skipped (exposure {mode:?} not wired)");
+        }
+    }
+    for (name, error) in &loaded.failures {
+        eprintln!("mcp: server {name} failed to load: {error}");
+    }
+    Ok((Arc::new(reg), loaded))
 }
 
 fn agent_config(reasoning_override: Option<&str>) -> AgentConfig {
@@ -318,6 +352,7 @@ impl SessionSink for PersistingSink {
 
 fn build_agent(
     provider: Arc<dyn Provider>,
+    tools: Arc<ToolRegistry>,
     flags: &Flags,
     store: &Arc<SessionStore>,
     session: &Session,
@@ -326,13 +361,9 @@ fn build_agent(
         store: Arc::clone(store),
         session: session.clone(),
     });
-    Agent::new(
-        provider,
-        registry(),
-        agent_config(flags.reasoning.as_deref()),
-    )
-    .with_sink(sink)
-    .with_approver(approver_for(flags.approve_all, flags.deny_gated))
+    Agent::new(provider, tools, agent_config(flags.reasoning.as_deref()))
+        .with_sink(sink)
+        .with_approver(approver_for(flags.approve_all, flags.deny_gated))
 }
 
 fn print_turn(out: &primecortex_core::TurnOutcome) {
@@ -483,6 +514,10 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
     }
 
     let reasoning = agent_config(flags.reasoning.as_deref()).reasoning_effort;
+    // MCP tools are loaded once for the whole TUI session; `_mcp`
+    // owns the connections and must outlive every turn (see
+    // `registry_with_mcp`). The factory below clones this Arc.
+    let (tools_for_factory, _mcp) = registry_with_mcp(&dir).await?;
     let provider_for_factory = Arc::clone(&provider);
     let store_for_factory = Arc::clone(&store);
     let approve_all_flag = flags.approve_all;
@@ -498,9 +533,10 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
     let overrides_for_factory = Arc::clone(&live_overrides);
     let reasoning_for_factory = reasoning.clone();
     let fake_requested = flags.fake;
+    let tools_for_factory_clone = Arc::clone(&tools_for_factory);
     let agent_factory: primecortex_cli::tui::runtime::AgentFactory =
         Arc::new(move |session: Session, tx| {
-            let registry: Arc<ToolRegistry> = Arc::new(builtin_registry());
+            let registry: Arc<ToolRegistry> = Arc::clone(&tools_for_factory_clone);
             let (model_now, reasoning_now) = overrides_for_factory.lock().map_or_else(
                 |_| (session.model.clone(), reasoning_for_factory.clone()),
                 |g| g.clone(),
@@ -552,8 +588,9 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
         initial_session,
         initial_history,
     );
-    // Seed `/tools` listing + header labels from the real registry.
-    let tool_names: Vec<String> = builtin_registry()
+    // Seed `/tools` listing + header labels from the real registry
+    // (built-ins + any MCP tools loaded above).
+    let tool_names: Vec<String> = tools_for_factory
         .definitions()
         .into_iter()
         .map(|d| d.name)
@@ -654,9 +691,10 @@ async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
     let dir = data_dir(&flags);
     let store = open_session_store(&dir)?;
     let provider = pick_provider(flags.model.as_deref(), flags.fake);
+    let (tools, _mcp) = registry_with_mcp(&dir).await?;
     let cwd = cwd(&flags);
     let session = new_session(&provider, &cwd);
-    let agent = build_agent(provider, &flags, &store, &session);
+    let agent = build_agent(provider, tools, &flags, &store, &session);
     let ctx = ToolContext {
         cwd: cwd.clone(),
         session_id: session.id.to_string(),
@@ -716,7 +754,10 @@ async fn cmd_repl(args: &[String]) -> anyhow::Result<()> {
     );
     println!("Type a prompt and press Enter. Empty line or Ctrl-C exits.");
 
-    let agent = build_agent(provider, &flags, &store, &session);
+    // `_mcp` owns the MCP connections: it must stay alive for the
+    // whole repl session (dropping it closes the servers).
+    let (tools, _mcp) = registry_with_mcp(&dir).await?;
+    let agent = build_agent(provider.clone(), tools, &flags, &store, &session);
     let ctx = ToolContext {
         cwd,
         session_id: session.id.to_string(),
@@ -1033,6 +1074,88 @@ fn cmd_voice(args: &[String]) -> anyhow::Result<()> {
         }
         other => {
             eprintln!("unknown voice subcommand: {other}\nusage: primecortex voice status");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// `primecortex mcp tools|serve [--data-dir DIR] [--cwd DIR]`.
+///
+/// - `tools`: connect the servers configured in `<data_dir>/mcp.toml`,
+///   list their tools (plus the built-ins), exit. No config file →
+///   honest "no MCP servers configured" + built-in list, exit 0.
+/// - `serve`: expose PrimeCortex's own tools as an MCP server over
+///   stdio (stdout is the protocol wire; logs go to stderr). The
+///   serve-time `--cwd` roots tool execution; approval-gated tools
+///   are refused by the handler (see `mcp_bridge::serve`).
+async fn cmd_mcp(args: &[String]) -> anyhow::Result<()> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
+    let flags = parse_flags(rest)?;
+    let dir = data_dir(&flags);
+
+    match sub {
+        "tools" => {
+            let config_path = mcp_config_path(&dir);
+            if !config_path.exists() {
+                println!(
+                    "no MCP servers configured ({} does not exist yet)",
+                    config_path.display()
+                );
+                println!("built-in tools:");
+                for def in builtin_registry().definitions() {
+                    println!("  {} — {}", def.name, def.description);
+                }
+                return Ok(());
+            }
+            let (tools, loaded) = registry_with_mcp(&dir).await?;
+            println!("MCP config: {}", config_path.display());
+            if loaded.reports.is_empty() && loaded.failures.is_empty() {
+                println!("(config present but no servers configured)");
+            }
+            for (name, report) in &loaded.reports {
+                println!("server {name}:");
+                for tool in &report.registered {
+                    println!("  {tool} (direct)");
+                }
+                for (tool, mode) in &report.skipped {
+                    println!("  {tool} (skipped: exposure {mode:?} not wired)");
+                }
+                if report.registered.is_empty() && report.skipped.is_empty() {
+                    println!("  (no tools advertised)");
+                }
+            }
+            for (name, error) in &loaded.failures {
+                println!("server {name}: FAILED — {error}");
+            }
+            println!("built-in tools:");
+            for def in tools
+                .definitions()
+                .into_iter()
+                .filter(|d| !d.name.starts_with("mcp."))
+            {
+                println!("  {} — {}", def.name, def.description);
+            }
+            loaded.close().await?;
+            Ok(())
+        }
+        "serve" => {
+            let serve_cwd = cwd(&flags);
+            eprintln!(
+                "primecortex mcp serve: exposing {} built-in tools over stdio (cwd={serve_cwd})",
+                builtin_registry().definitions().len()
+            );
+            let server = primecortex_tools::mcp_bridge::PrimeCortexMcpServer::new(
+                Arc::new(builtin_registry()),
+                serve_cwd,
+            );
+            primecortex_tools::mcp_bridge::serve_stdio(server).await?;
+            Ok(())
+        }
+        other => {
+            eprintln!(
+                "unknown mcp subcommand: {other}\nusage: primecortex mcp tools|serve [--data-dir DIR] [--cwd DIR]"
+            );
             std::process::exit(2);
         }
     }
@@ -1397,11 +1520,12 @@ async fn cmd_schedule(args: &[String]) -> anyhow::Result<()> {
                     .map_err(|e| anyhow::anyhow!("--catch-up: {e}"))?,
                 None => primecortex_orchestrate::CatchUpPolicy::FireOnce,
             };
+            let (ticker_tools, _ticker_mcp) = registry_with_mcp(&dir).await?;
             primecortex_cli::run_schedule_ticker(
                 registry,
                 primecortex_cli::TickerConfig::new(
                     pick_provider(flags.model.as_deref(), flags.fake),
-                    std::sync::Arc::new(primecortex_tools::builtin_registry()),
+                    ticker_tools,
                     agent_config(flags.reasoning.as_deref()),
                     approver_for(flags.approve_all, flags.deny_gated),
                     cwd(&flags),
@@ -1434,6 +1558,7 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   models [--provider …] [--model M]\n\
   doctor [--online] [--data-dir DIR]\n\
   voice status   (STT/TTS configuration probe; no model calls)\n\
+  mcp tools|serve [--data-dir DIR] [--cwd DIR]   (list MCP servers from <data-dir>/mcp.toml, or expose tools as MCP server over stdio)\n\
   memory recall \"<query>\" [--limit N]|add [--kind fact|preference|lesson|procedure] \"<text>\"|lessons|list\n\
   skills list|select \"<prompt>\"|promote <name> --score E|show <name>\n\
   schedule list|next|add \"<label>\" \"<cron>\" \"<zone>\" \"<prompt>\"|run [--interval SECONDS] [--max-concurrent N] [--catch-up skip|once|catch-up] [--approve-all|--deny-gated] [--data-dir DIR] [--fake]\n\
@@ -1493,9 +1618,13 @@ async fn main() -> anyhow::Result<()> {
             );
             // Durable sessions: attach the data-dir session store so
             // session/load + resume replay history after a restart.
-            let store = open_session_store(&data_dir(&flags))?;
+            // MCP tools from <data-dir>/mcp.toml join the registry;
+            // `_mcp` owns the connections for the server's lifetime.
+            let data = data_dir(&flags);
+            let store = open_session_store(&data)?;
+            let (tools, _mcp) = registry_with_mcp(&data).await?;
             let server =
-                Arc::new(AcpServer::new(provider, registry(), cfg, cwd).with_session_store(store));
+                Arc::new(AcpServer::new(provider, tools, cfg, cwd).with_session_store(store));
             primecortex_acp::serve_stdio(server).await?;
         }
         "sessions" => {
@@ -1513,6 +1642,7 @@ async fn main() -> anyhow::Result<()> {
             cmd_doctor(args, online)?;
         }
         "voice" => cmd_voice(args)?,
+        "mcp" => cmd_mcp(args).await?,
         "memory" => cmd_memory(args)?,
         "skills" => cmd_skills(args)?,
         "schedule" => cmd_schedule(args).await?,

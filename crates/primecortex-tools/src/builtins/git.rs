@@ -178,38 +178,68 @@ impl Tool for GitDiffTool {
             .unwrap_or(false);
         let path_arg = checked_arg(optional_string(&arguments, "path")?, "path")?;
 
-        let (root, base) = workspace(&ctx.cwd)?;
-        let mut args: Vec<String> = vec!["diff".into()];
-        if cached {
-            args.push("--cached".into());
-        }
-        if let Some(r) = &reference {
-            args.push(r.clone());
-        }
-        if let Some(p) = &path_arg {
-            let confined = resolve_confined(&ctx.cwd, p)?;
-            let rel = confined
-                .strip_prefix(&base)
-                .map_err(|_| {
-                    PrimeCortexError::PermissionDenied(format!("path escapes workspace: {p}"))
-                })?
-                .to_path_buf();
-            args.push("--".into());
-            args.push(super::path::slash_path(&rel));
-        }
-        let (code, stdout, stderr) = run_git(&root, &args).await?;
-        if code != 0 {
-            return Err(PrimeCortexError::Tool(format!(
-                "git.diff failed (exit {code}): {}",
-                stderr.trim()
-            )));
-        }
+        let (stdout, _rel) = run_git_diff_for_path(
+            &ctx.cwd,
+            GitDiffCore {
+                path: path_arg.as_deref(),
+                staged: cached,
+                reference: reference.as_deref(),
+            },
+        )
+        .await?;
         let (diff, truncated) = truncate_middle(&stdout, MAX_TEXT_CHARS);
         Ok(ToolOutput::ok(serde_json::json!({
             "diff": diff,
             "truncated": truncated,
         })))
     }
+}
+
+/// Parameters for [`run_git_diff_for_path`] (shared by `git.diff` and
+/// the `diff.view` review tool so both keep identical argv safety).
+pub(crate) struct GitDiffCore<'a> {
+    /// Workspace-relative pathspec (`None` = whole tree).
+    pub path: Option<&'a str>,
+    /// Diff the index (`--cached`) instead of the working tree.
+    pub staged: bool,
+    /// Revision to diff against.
+    pub reference: Option<&'a str>,
+}
+
+/// Run `git diff` (argv-only, pathspec confined, leading-dash refs
+/// rejected by callers). Returns `(diff_text, display_path)` where
+/// `display_path` is the workspace-relative path or `"."` for the
+/// whole tree.
+pub(crate) async fn run_git_diff_for_path(
+    cwd: &str,
+    core: GitDiffCore<'_>,
+) -> Result<(String, String)> {
+    let (root, base) = workspace(cwd)?;
+    let mut args: Vec<String> = vec!["diff".into()];
+    if core.staged {
+        args.push("--cached".into());
+    }
+    if let Some(r) = core.reference {
+        args.push(r.to_owned());
+    }
+    let mut display = ".".to_owned();
+    if let Some(p) = core.path {
+        let confined = resolve_confined(cwd, p)?;
+        let rel = confined.strip_prefix(&base).map_err(|_| {
+            PrimeCortexError::PermissionDenied(format!("path escapes workspace: {p}"))
+        })?;
+        display = super::path::slash_path(rel);
+        args.push("--".into());
+        args.push(display.clone());
+    }
+    let (code, stdout, stderr) = run_git(&root, &args).await?;
+    if code != 0 {
+        return Err(PrimeCortexError::Tool(format!(
+            "git diff failed (exit {code}): {}",
+            stderr.trim()
+        )));
+    }
+    Ok((stdout, display))
 }
 
 /// `git.log` — recent commits, newest first (read-only).

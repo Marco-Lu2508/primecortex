@@ -5,9 +5,12 @@
 //! `git.log` — plus `web.fetch`, `web.search`, `browser.fetch` (real
 //! Chromium/CDP rendering when `PRIMECORTEX_CHROMIUM` is set, honest
 //! `Unsupported` otherwise), interactive PTY sessions
-//! (`shell.open`/`write`/`read`/`kill`) and `voice.transcribe`
-//! (local whisper.cpp, honest `Unsupported` when unconfigured). All
-//! registered by [`builtin_registry`] so callers wire them with one
+//! (`shell.open`/`write`/`read`/`kill`), `voice.transcribe`
+//! (local whisper.cpp, honest `Unsupported` when unconfigured),
+//! `image.read` (local image inspection + capped base64 preview),
+//! `diff.view` (per-file read-only diff review) and `code.exec`
+//! (honest `Unsupported` without a configured sandbox launcher).
+//! All registered by [`builtin_registry`] so callers wire them with one
 //! line. The registry contract lands in phase 1 so the core loop and
 //! evals have something real to drive.
 
@@ -16,10 +19,13 @@ pub mod mcp_bridge;
 pub mod registry;
 
 pub use builtins::{
-    BrowserFetchTool, EditFileTool, GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool,
-    GrepTool, ListDirTool, ReadFileTool, ShellKillTool, ShellOpenTool, ShellReadTool, ShellRunTool,
-    ShellWriteTool, VoiceStatus, VoiceTranscribeTool, WebFetchTool, WebSearchTool, WriteFileTool,
-    voice_status,
+    BrowserFetchTool, CodeExecTool, DiffViewTool, EditFileTool, GitCommitTool, GitDiffTool,
+    GitLogTool, GitStatusTool, GrepTool, ImageReadTool, ListDirTool, ReadFileTool, ShellKillTool,
+    ShellOpenTool, ShellReadTool, ShellRunTool, ShellWriteTool, VoiceStatus, VoiceTranscribeTool,
+    WebFetchTool, WebSearchTool, WriteFileTool, voice_status,
+};
+pub use mcp_bridge::{
+    LoadedMcp, McpConfig, McpServerConfig, load_mcp_config, load_mcp_into, mcp_config_path,
 };
 pub use registry::ToolRegistry;
 
@@ -27,7 +33,7 @@ pub use registry::ToolRegistry;
 /// `fs.read`, `fs.write`, `fs.edit`, `fs.ls`, `fs.grep`, `shell.run`,
 /// `git.status`, `git.diff`, `git.log`, `git.commit`, `web.fetch`,
 /// `web.search`, `browser.fetch`, `shell.open`/`write`/`read`/`kill`,
-/// `voice.transcribe`.
+/// `voice.transcribe`, `image.read`, `diff.view`, `code.exec`.
 #[must_use]
 pub fn builtin_registry() -> ToolRegistry {
     let mut registry = ToolRegistry::new();
@@ -44,10 +50,16 @@ pub fn builtin_registry() -> ToolRegistry {
     registry.register(std::sync::Arc::new(VoiceTranscribeTool));
     registry.register(std::sync::Arc::new(GitStatusTool));
     registry.register(std::sync::Arc::new(GitDiffTool));
+    registry.register(std::sync::Arc::new(DiffViewTool));
     registry.register(std::sync::Arc::new(GitLogTool));
     registry.register(std::sync::Arc::new(GitCommitTool));
     registry.register(std::sync::Arc::new(WebFetchTool));
     registry.register(std::sync::Arc::new(WebSearchTool));
+    registry.register(std::sync::Arc::new(ImageReadTool));
+    // code.exec is real only with an operator-configured sandbox
+    // launcher (PRIMECORTEX_CODE_SANDBOX); without it the tool returns
+    // an honest Unsupported and runs nothing — never a fake sandbox.
+    registry.register(std::sync::Arc::new(CodeExecTool));
     // browser.fetch is real when PRIMECORTEX_CHROMIUM names a local
     // Chromium binary (CDP rendering); without it the tool returns an
     // honest Unsupported naming the env var — never a fake fetch.

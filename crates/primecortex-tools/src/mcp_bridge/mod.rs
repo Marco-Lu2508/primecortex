@@ -1,6 +1,13 @@
 //! MCP integration: `rmcp` stdio client, server config (TOML), exposure
 //! modes, and a tool bridge into [`crate::ToolRegistry`].
 //!
+//! CLI wiring: [`load_mcp::load_mcp_into`] reads `<data_dir>/mcp.toml`
+//! (missing file = honestly empty, no error), connects every server
+//! (stdio spawn or streamable HTTP) and registers its direct-exposure
+//! tools as `mcp.<server>.<tool>`; [`load_mcp::LoadedMcp`] owns the
+//! clients for the session lifetime. `primecortex mcp serve` exposes
+//! PrimeCortex's own built-in tools as an MCP server over stdio.
+//!
 //! Test support: [`fake_server`] is an in-process `rmcp` server (real
 //! protocol over a duplex pipe, no subprocess, no network) used by the
 //! client tests; the `primecortex-mcp-fake` binary (same handler) backs
@@ -9,12 +16,18 @@
 pub mod client;
 pub mod config;
 pub mod fake_server;
+pub mod load_mcp;
+pub mod serve;
 
 pub use client::{
     McpClient, McpTool, RegisterReport, call_result_to_output, list_tools_once, to_tool_definition,
 };
 pub use config::{Exposure, McpConfig, McpServerConfig, McpTransport};
 pub use fake_server::FakeMcpServer;
+pub use load_mcp::{
+    LoadedMcp, load_mcp_config, load_mcp_config_into, load_mcp_into, mcp_config_path,
+};
+pub use serve::{PrimeCortexMcpServer, serve_stdio};
 
 #[cfg(test)]
 mod tests {

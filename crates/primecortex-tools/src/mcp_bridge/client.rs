@@ -195,6 +195,14 @@ impl McpClient {
                     adapted.push(Arc::new(McpTool {
                         exposed_name,
                         upstream_name: def.name.to_string(),
+                        description: def
+                            .description
+                            .as_ref()
+                            .map(|d| d.to_string())
+                            .unwrap_or_else(|| {
+                                format!("MCP tool {} from server {}", def.name, self.server.name)
+                            }),
+                        parameters: serde_json::Value::Object((*def.input_schema).clone()),
                         peer: self.peer().clone(),
                         timeout: Duration::from_secs(60),
                     }) as Arc<dyn Tool>);
@@ -290,6 +298,8 @@ pub fn call_result_to_output(result: &rmcp::model::CallToolResult) -> ToolOutput
 pub struct McpTool {
     exposed_name: String,
     upstream_name: String,
+    description: String,
+    parameters: serde_json::Value,
     peer: Peer<RoleClient>,
     timeout: Duration,
 }
@@ -313,8 +323,8 @@ impl Tool for McpTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: self.exposed_name.clone(),
-            description: format!("MCP tool {}", self.upstream_name),
-            parameters: serde_json::json!({ "type": "object" }),
+            description: self.description.clone(),
+            parameters: self.parameters.clone(),
             requires_approval: false,
         }
     }

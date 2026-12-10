@@ -6,15 +6,22 @@
 //! endpoint via `PRIMECORTEX_WEB_SEARCH_URL`), `browser.fetch` (real
 //! JS rendering via local headless Chromium/CDP, honest `Unsupported`
 //! without `PRIMECORTEX_CHROMIUM`), interactive PTY sessions
-//! (`shell.open`/`write`/`read`/`kill`) and `voice.transcribe`
-//! (local whisper.cpp, honest `Unsupported` when unconfigured).
+//! (`shell.open`/`write`/`read`/`kill`), `voice.transcribe`
+//! (local whisper.cpp, honest `Unsupported` when unconfigured),
+//! `image.read` (local image inspection + capped base64 preview),
+//! `diff.view` (per-file read-only diff review) and `code.exec`
+//! (sandbox-launcher-gated snippet execution, honest `Unsupported`
+//! without `PRIMECORTEX_CODE_SANDBOX`).
 
 pub(crate) mod browser_cdp;
+pub mod code_exec;
+pub mod diff_view;
 pub mod edit;
 pub mod fs;
 pub mod git;
 pub(crate) mod glob;
 pub(crate) mod grep_match;
+pub mod image;
 pub(crate) mod path;
 pub mod pty_shell;
 pub mod shell;
@@ -31,9 +38,12 @@ pub mod write;
 pub use shell::{is_secret_key, scrubbed_env};
 
 pub use browser_cdp::BrowserFetchTool;
+pub use code_exec::CodeExecTool;
+pub use diff_view::DiffViewTool;
 pub use edit::EditFileTool;
 pub use fs::{GrepTool, ListDirTool, ReadFileTool};
 pub use git::{GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool};
+pub use image::ImageReadTool;
 pub use pty_shell::{ShellKillTool, ShellOpenTool, ShellReadTool, ShellWriteTool};
 pub use shell::ShellRunTool;
 pub use voice::{VoiceStatus, VoiceTranscribeTool, voice_status};

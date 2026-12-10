@@ -705,3 +705,175 @@ fn tui_without_tty_exits_cleanly_with_hint() {
     );
     let _ = std::fs::remove_dir_all(&data);
 }
+
+/// `mcp tools` without a config: honestly empty (exit 0, names the
+/// missing file, still lists built-ins) — never an error.
+#[test]
+fn mcp_tools_without_config_is_honestly_empty() {
+    let data = temp_data("mcp-tools-empty");
+    let out = run(&data, &["mcp", "tools"]);
+    assert!(
+        out.status.success(),
+        "mcp tools (no config) failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("no MCP servers configured"), "got: {text}");
+    assert!(
+        text.contains("mcp.toml"),
+        "must name the config file: {text}"
+    );
+    assert!(text.contains("fs.read"), "built-ins listed: {text}");
+    assert!(text.contains("image.read"), "new built-ins listed: {text}");
+    assert!(text.contains("code.exec"), "new built-ins listed: {text}");
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// `mcp tools` with a config pointing at the fake stdio server binary
+/// (built by cargo test as a primecortex-tools bin in the same target
+/// dir): lists the fake's tools as mcp.fake.*.
+#[test]
+fn mcp_tools_lists_fake_stdio_server() {
+    // primecortex-mcp-fake sits next to this test binary's deps dir:
+    // <target>/debug/deps/<test> -> <target>/debug/primecortex-mcp-fake
+    let exe = std::env::current_exe().expect("test exe");
+    let debug_dir = exe
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("debug dir")
+        .to_path_buf();
+    let fake = debug_dir.join("primecortex-mcp-fake");
+    if !fake.exists() {
+        eprintln!("skipping: {} not built", fake.display());
+        return;
+    }
+    let data = temp_data("mcp-tools-fake");
+    let config = format!(
+        "[servers.fake]\nname = \"fake\"\ncommand = \"{}\"\nexposure = \"direct\"\n",
+        fake.to_string_lossy()
+    );
+    std::fs::write(data.join("mcp.toml"), config).expect("write mcp.toml");
+
+    let out = run(&data, &["mcp", "tools"]);
+    assert!(
+        out.status.success(),
+        "mcp tools failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("server fake:"), "got: {text}");
+    assert!(text.contains("mcp.fake.echo"), "got: {text}");
+    assert!(text.contains("mcp.fake.fail"), "got: {text}");
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// `mcp tools` with an invalid config: exit non-zero naming mcp.toml
+/// (fail loudly instead of silently running without MCP tools).
+#[test]
+fn mcp_tools_invalid_config_fails_loudly() {
+    let data = temp_data("mcp-tools-invalid");
+    std::fs::write(
+        data.join("mcp.toml"),
+        "[servers.x]\nname = \"WRONG\"\ncommand = \"x\"\n",
+    )
+    .expect("write mcp.toml");
+    let out = run(&data, &["mcp", "tools"]);
+    assert!(!out.status.success(), "invalid config must fail");
+    let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains("mcp.toml"), "must name the file: {text}");
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// `mcp serve` over stdio: initialize + tools/list through the real
+/// binary, then exit on EOF. stdout must carry only JSON-RPC.
+#[test]
+fn mcp_serve_answers_initialize_and_lists_tools() {
+    use std::io::{BufRead, BufReader, Write};
+    let data = temp_data("mcp-serve");
+    let mut child = Command::new(bin())
+        .env_remove("PRIMECORTEX_API_KEY")
+        .env_remove("PRIMECORTEX_DATA_DIR")
+        .env_remove("XDG_DATA_HOME")
+        .args(["mcp", "serve"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn mcp serve");
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    // Minimal MCP initialize handshake (protocol 2025-03-26).
+    writeln!(
+        stdin,
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{{}},\"clientInfo\":{{\"name\":\"pc-e2e\",\"version\":\"0.1.0\"}}}}}}"
+    )
+    .expect("write initialize");
+    stdin.flush().expect("flush");
+
+    let stdout_pipe = child.stdout.take().expect("stdout");
+    let mut reader = BufReader::new(stdout_pipe);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut init_answer = String::new();
+    let mut line = String::new();
+    while std::time::Instant::now() < deadline {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if line.contains("\"id\":1") {
+                    init_answer = line.clone();
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    assert!(
+        !init_answer.is_empty(),
+        "no initialize answer; last: {line:?}"
+    );
+    assert!(init_answer.contains("primecortex"), "got: {init_answer}");
+
+    // initialized notification, then tools/list.
+    writeln!(
+        stdin,
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}"
+    )
+    .expect("write initialized");
+    writeln!(
+        stdin,
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{{}}}}"
+    )
+    .expect("write tools/list");
+    stdin.flush().expect("flush");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut list_answer = String::new();
+    while std::time::Instant::now() < deadline {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if line.contains("\"id\":2") {
+                    list_answer = line.clone();
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    assert!(
+        !list_answer.is_empty(),
+        "no tools/list answer; last: {line:?}"
+    );
+    for tool in ["fs.read", "image.read", "diff.view", "code.exec"] {
+        assert!(
+            list_answer.contains(tool),
+            "missing {tool} in tools/list: {list_answer}"
+        );
+    }
+
+    drop(stdin);
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&data);
+}
