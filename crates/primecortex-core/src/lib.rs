@@ -16,7 +16,10 @@ pub use agent::{
     Agent, AgentConfig, Approver, AsyncApprover, SharedAsyncApprover, SharedTurnObserver,
     TurnObserver, TurnOutcome,
 };
-pub use compaction::compact;
+pub use compaction::{
+    CompactionConfig, CompactionMode, CompactionOutcome, Compactor, compact,
+    estimate_message_tokens, estimate_tokens,
+};
 pub use guardrails::{GuardrailDecision, Guardrails};
 pub use hooks::{HookNotifier, HookPipeline, HookVerdict, NoopHooks};
 pub use redact::{REDACTED, RedactingHook, redact_str, redact_value};

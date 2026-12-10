@@ -13,8 +13,8 @@ pub mod store;
 
 pub use graph::{Relation, RelationKind};
 pub use rank::{
-    RankWeights, RecallQuery, ScoreParts, ScoredEntry, decay_factor, effective_confidence,
-    fts_match_query, normalize_bm25, normalize_text, passes_tag_filter, recency_score, score_hit,
-    tag_overlap,
+    RankWeights, RecallQuery, ScoreParts, ScoredEntry, cosine_similarity, decay_factor,
+    effective_confidence, fts_match_query, normalize_bm25, normalize_text, passes_tag_filter,
+    recency_score, score_hit, score_hit_with_vector, tag_overlap,
 };
 pub use store::{DEDUP_BOOST, MemoryStore, REINFORCE_STEP};

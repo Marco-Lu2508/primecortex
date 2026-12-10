@@ -1,5 +1,15 @@
-//! SQLite-backed memory store: hybrid recall (FTS5 + recency + confidence),
-//! dedup-on-upsert, decay, tag filtering and the knowledge-graph edges.
+//! SQLite-backed memory store: hybrid recall (FTS5 + recency + confidence,
+//! optionally mixed with embedding cosine similarity), dedup-on-upsert,
+//! decay, tag filtering and the knowledge-graph edges.
+//!
+//! Embeddings: the optional `embedding_json` column holds one JSON float
+//! array per entry (`MemoryEntry::embedding`). It is populated by
+//! [`MemoryStore::backfill_embeddings`] (or directly via `upsert` with an
+//! embedding attached) and read by hybrid recall: when the query carries
+//! a vector and [`RankWeights::vector`] is positive, cosine similarity
+//! mixes into the score and strong vector hits surface even without an
+//! FTS match. Without a query vector (or a zero vector weight) recall is
+//! exactly the FTS/confidence/recency hybrid — unchanged.
 //!
 //! Storage notes:
 //! - `memory_entries` is the source of truth. `memory_fts` is an external-
@@ -14,11 +24,13 @@
 
 use crate::graph::{Relation, RelationKind};
 use crate::rank::{
-    RecallQuery, ScoredEntry, fts_match_query, normalize_bm25, normalize_text, passes_tag_filter,
-    score_hit, tag_overlap,
+    RecallQuery, ScoredEntry, cosine_similarity, fts_match_query, normalize_bm25, normalize_text,
+    passes_tag_filter, score_hit_with_vector, tag_overlap,
 };
+use primecortex_provider::embeddings::Embedder;
 use primecortex_types::{MemoryEntry, MemoryKind, PrimeCortexError, Result};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashSet;
 use std::path::Path;
 
 /// Confidence gained when a duplicate upsert merges into an existing entry.
@@ -27,6 +39,10 @@ pub const DEDUP_BOOST: f32 = 0.08;
 pub const REINFORCE_STEP: f32 = 0.05;
 /// Default candidate pool for hybrid recall before the caller's `limit` cut.
 const CANDIDATE_CAP: usize = 500;
+/// Minimum cosine for a vector-only hit (no FTS match) to surface in
+/// hybrid recall. Below this the entry stays out — a weak vector
+/// resemblance must not crowd out real text matches.
+const VECTOR_FLOOR: f32 = 0.35;
 
 /// Local-first memory store.
 pub struct MemoryStore {
@@ -42,7 +58,8 @@ CREATE TABLE IF NOT EXISTS memory_entries (
     tags_json TEXT NOT NULL DEFAULT '[]',
     confidence REAL NOT NULL,
     created_at INTEGER NOT NULL,
-    last_used_at INTEGER NOT NULL
+    last_used_at INTEGER NOT NULL,
+    embedding_json TEXT
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts
     USING fts5(id UNINDEXED, text, content='memory_entries', content_rowid='rowid');
@@ -98,6 +115,16 @@ impl MemoryStore {
         // only for this exact column).
         match self.conn.execute(
             "ALTER TABLE memory_entries ADD COLUMN normalized_text TEXT NOT NULL DEFAULT ''",
+            [],
+        ) {
+            Ok(_) => {}
+            Err(e) if e.to_string().contains("duplicate column") => {}
+            Err(e) => return Err(storage(e)),
+        }
+        // Optional embedding vector (added with the Embedder wave); NULL
+        // for every pre-existing row — backfill fills it lazily.
+        match self.conn.execute(
+            "ALTER TABLE memory_entries ADD COLUMN embedding_json TEXT",
             [],
         ) {
             Ok(_) => {}
@@ -303,20 +330,24 @@ impl MemoryStore {
     /// Returns the id of the row that now holds the entry.
     pub fn upsert(&self, entry: &MemoryEntry) -> Result<String> {
         let tags = serde_json::to_string(&entry.tags)?;
+        let embedding_json = match &entry.embedding {
+            Some(v) => Some(serde_json::to_string(v)?),
+            None => None,
+        };
         let norm = normalize_text(&entry.text);
         let kind = kind_str(entry.kind);
         if !norm.is_empty() {
-            let existing: Option<(String, f64, String)> = self
+            let existing: Option<(String, f64, String, Option<String>)> = self
                 .conn
                 .query_row(
-                    "SELECT id, confidence, tags_json FROM memory_entries
+                    "SELECT id, confidence, tags_json, embedding_json FROM memory_entries
                      WHERE kind = ?1 AND normalized_text = ?2 AND id <> ?3",
                     params![kind, norm, entry.id.to_string()],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()
                 .map_err(storage)?;
-            if let Some((keep_id, keep_conf, keep_tags_json)) = existing {
+            if let Some((keep_id, keep_conf, keep_tags_json, keep_embedding)) = existing {
                 let mut merged_tags: Vec<String> =
                     serde_json::from_str(&keep_tags_json).unwrap_or_default();
                 for t in &entry.tags {
@@ -326,16 +357,21 @@ impl MemoryStore {
                 }
                 let merged_tags_json = serde_json::to_string(&merged_tags)?;
                 let boosted = (keep_conf as f32).max(entry.confidence) + DEDUP_BOOST;
+                // Keep the survivor's vector unless the incoming entry
+                // actually carries one (a re-upsert without an embedding
+                // must not wipe a backfilled vector).
+                let merged_embedding = embedding_json.clone().or(keep_embedding);
                 self.conn
                     .execute(
                         "UPDATE memory_entries
-                         SET confidence = ?1, tags_json = ?2, last_used_at = ?3, text = ?4
-                         WHERE id = ?5",
+                         SET confidence = ?1, tags_json = ?2, last_used_at = ?3, text = ?4, embedding_json = ?5
+                         WHERE id = ?6",
                         params![
                             f64::from(boosted.min(1.0)),
                             merged_tags_json,
                             entry.last_used_at,
                             entry.text,
+                            merged_embedding,
                             keep_id,
                         ],
                     )
@@ -354,8 +390,8 @@ impl MemoryStore {
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO memory_entries
-                    (id, kind, text, normalized_text, tags_json, confidence, created_at, last_used_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    (id, kind, text, normalized_text, tags_json, confidence, created_at, last_used_at, embedding_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     entry.id.to_string(),
                     kind,
@@ -364,20 +400,31 @@ impl MemoryStore {
                     tags,
                     f64::from(entry.confidence),
                     entry.created_at,
-                    entry.last_used_at
+                    entry.last_used_at,
+                    embedding_json
                 ],
             )
             .map_err(storage)?;
         Ok(entry.id.to_string())
     }
 
-    /// Hybrid recall: FTS5 relevance + recency + confidence (+ tag overlap),
-    /// combined by [`RecallQuery`] weights and sorted by total score.
+    /// Hybrid recall: FTS5 relevance + recency + confidence (+ tag overlap
+    /// + optional embedding cosine), combined by [`RecallQuery`] weights
+    ///   and sorted by total score.
     ///
-    /// - Non-empty query: FTS5 MATCH candidates ranked by the hybrid score.
-    /// - Empty query: all entries ranked by score (text term neutral 1.0).
+    /// - Non-empty query: FTS5 MATCH candidates ranked by the hybrid
+    ///   score. With a query vector (`query.query_vector`) and a positive
+    ///   `weights.vector`, cosine similarity mixes in and strong
+    ///   vector-only hits (cosine >= [`VECTOR_FLOOR`]) that FTS missed are
+    ///   merged in (their text term is 0.0 — they ranked on vectors only).
+    /// - Empty query: all entries ranked by score (text term neutral 1.0);
+    ///   a query vector still mixes in when configured.
     /// - Tag filter: entries must carry at least one of `query.tags`.
+    ///   Applies to vector-only hits too.
     /// - `limit` caps the returned list (clamped to 1..=100).
+    ///
+    /// Without a query vector (or with `weights.vector == 0.0`) behavior
+    /// is exactly the pre-vector FTS hybrid.
     pub fn recall_scored(
         &self,
         query: &RecallQuery,
@@ -385,12 +432,13 @@ impl MemoryStore {
     ) -> Result<Vec<ScoredEntry<MemoryEntry>>> {
         let limit = limit.clamp(1, 100);
         let cap = i64::try_from(CANDIDATE_CAP.max(limit)).unwrap_or(500);
+        let vector_active = query.weights.vector > 0.0 && query.query_vector.is_some();
         let mut scored: Vec<ScoredEntry<MemoryEntry>> = match fts_match_query(&query.query) {
             Some(match_expr) => {
                 let mut stmt = self
                     .conn
                     .prepare(
-                        "SELECT e.id, e.kind, e.text, e.tags_json, e.confidence, e.created_at, e.last_used_at, bm25(memory_fts)
+                        "SELECT e.id, e.kind, e.text, e.tags_json, e.confidence, e.created_at, e.last_used_at, bm25(memory_fts), e.embedding_json
                          FROM memory_fts JOIN memory_entries e ON e.id = memory_fts.id
                          WHERE memory_fts MATCH ?1
                          ORDER BY bm25(memory_fts) ASC LIMIT ?2",
@@ -401,26 +449,31 @@ impl MemoryStore {
                     .map_err(storage)?;
                 let mut raw: Vec<(MemoryEntry, f64)> = Vec::new();
                 for r in rows {
-                    let (entry, bm) = r.map_err(storage)?;
-                    if passes_tag_filter(&entry.tags, &query.tags) {
-                        raw.push((entry, bm));
+                    let scored_row = r.map_err(storage)?;
+                    if passes_tag_filter(&scored_row.entry.tags, &query.tags) {
+                        // map_scored_row always sets bm25 = Some(..) for
+                        // FTS-path rows; the unwrap_or keeps this total.
+                        raw.push((scored_row.entry, scored_row.bm25.unwrap_or(0.0)));
                     }
                 }
                 let rels = normalize_bm25(&raw.iter().map(|(_, b)| *b).collect::<Vec<_>>());
                 raw.into_iter()
                     .zip(rels)
                     .map(|((entry, bm), rel)| {
-                        let score = score_hit(
+                        let cosine = entry_cosine(&entry, query);
+                        let score = score_hit_with_vector(
                             rel,
                             entry.confidence,
                             entry.last_used_at,
                             tag_overlap(&entry.tags, &query.tags),
                             query,
+                            cosine,
                         );
                         ScoredEntry {
                             entry,
                             score,
                             bm25: Some(bm),
+                            cosine,
                         }
                     })
                     .collect()
@@ -429,33 +482,41 @@ impl MemoryStore {
                 let mut stmt = self
                     .conn
                     .prepare(
-                        "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at
+                        "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at, embedding_json
                          FROM memory_entries ORDER BY last_used_at DESC LIMIT ?1",
                     )
                     .map_err(storage)?;
-                let rows = stmt.query_map(params![cap], map_row).map_err(storage)?;
+                let rows = stmt
+                    .query_map(params![cap], map_row_with_embedding)
+                    .map_err(storage)?;
                 let mut out = Vec::new();
                 for r in rows {
                     let entry = row_to_entry(r.map_err(storage)?)?;
                     if !passes_tag_filter(&entry.tags, &query.tags) {
                         continue;
                     }
-                    let score = score_hit(
+                    let cosine = entry_cosine(&entry, query);
+                    let score = score_hit_with_vector(
                         1.0,
                         entry.confidence,
                         entry.last_used_at,
                         tag_overlap(&entry.tags, &query.tags),
                         query,
+                        cosine,
                     );
                     out.push(ScoredEntry {
                         entry,
                         score,
                         bm25: None,
+                        cosine,
                     });
                 }
                 out
             }
         };
+        if vector_active {
+            self.merge_vector_only_hits(query, &mut scored)?;
+        }
         scored.sort_by(|a, b| {
             b.score
                 .total
@@ -476,6 +537,7 @@ impl MemoryStore {
 
     /// Compatibility wrapper: ranked entries only (no scores), using the
     /// default weights evaluated now. Kept so existing callers keep working.
+    /// No vector signal (weights.vector = 0.0): exactly the FTS hybrid.
     pub fn recall(&self, query: &str, limit: usize) -> Result<Vec<MemoryEntry>> {
         let now = chrono::Utc::now().timestamp();
         let q = RecallQuery::at(query, now);
@@ -484,6 +546,108 @@ impl MemoryStore {
             .into_iter()
             .map(|s| s.entry)
             .collect())
+    }
+
+    /// Merge entries that FTS did not return but whose embedding cosine
+    /// against the query vector clears [`VECTOR_FLOOR`]. Their text term
+    /// is 0.0 (no FTS match), so they rank below comparable text hits but
+    /// can still surface when the vocabulary differs from the query.
+    fn merge_vector_only_hits(
+        &self,
+        query: &RecallQuery,
+        scored: &mut Vec<ScoredEntry<MemoryEntry>>,
+    ) -> Result<()> {
+        let Some(query_vector) = &query.query_vector else {
+            return Ok(());
+        };
+        let seen: HashSet<String> = scored.iter().map(|s| s.entry.id.to_string()).collect();
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at, embedding_json
+                 FROM memory_entries
+                 WHERE embedding_json IS NOT NULL AND embedding_json <> ''",
+            )
+            .map_err(storage)?;
+        let rows = stmt
+            .query_map([], map_row_with_embedding)
+            .map_err(storage)?;
+        for r in rows {
+            let entry = row_to_entry(r.map_err(storage)?)?;
+            if seen.contains(&entry.id.to_string()) {
+                continue;
+            }
+            if !passes_tag_filter(&entry.tags, &query.tags) {
+                continue;
+            }
+            let Some(embed) = &entry.embedding else {
+                continue;
+            };
+            if embed.len() != query_vector.len() {
+                continue;
+            }
+            let cosine = cosine_similarity(embed, query_vector);
+            if cosine < VECTOR_FLOOR {
+                continue;
+            }
+            let score = score_hit_with_vector(
+                0.0,
+                entry.confidence,
+                entry.last_used_at,
+                tag_overlap(&entry.tags, &query.tags),
+                query,
+                Some(cosine),
+            );
+            scored.push(ScoredEntry {
+                entry,
+                score,
+                bm25: None,
+                cosine: Some(cosine),
+            });
+        }
+        Ok(())
+    }
+
+    /// Embed every entry that has no stored vector yet (and refresh
+    /// entries whose embedding dimension differs from the embedder's)
+    /// and persist the vectors. Returns how many rows were (re)embedded.
+    ///
+    /// Embedder failures abort the backfill with the provider error —
+    /// a loud failure beats silently writing partial vectors. Entries
+    /// already carrying a matching-dimension vector are left alone.
+    pub async fn backfill_embeddings(&self, embedder: &dyn Embedder) -> Result<usize> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, text, embedding_json FROM memory_entries ORDER BY rowid")
+            .map_err(storage)?;
+        let rows: Vec<(String, String, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(storage)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        drop(stmt);
+        let want_dim = embedder.dimension();
+        let mut done = 0usize;
+        for (id, text, embedding_json) in rows {
+            let current: Option<Vec<f32>> = embedding_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str(j).ok());
+            if let Some(vec) = &current
+                && (want_dim == 0 || vec.len() == want_dim)
+            {
+                continue;
+            }
+            let vector = embedder.embed(&text).await?;
+            let json = serde_json::to_string(&vector)?;
+            self.conn
+                .execute(
+                    "UPDATE memory_entries SET embedding_json = ?1 WHERE id = ?2",
+                    params![json, id],
+                )
+                .map_err(storage)?;
+            done += 1;
+        }
+        Ok(done)
     }
 
     /// Reinforce an entry after successful reuse (raises confidence, bumps time).
@@ -548,10 +712,10 @@ impl MemoryStore {
         let row = self
             .conn
             .query_row(
-                "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at
+                "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at, embedding_json
                  FROM memory_entries WHERE id = ?1",
                 params![id],
-                map_row,
+                map_row_with_embedding,
             )
             .optional()
             .map_err(storage)?;
@@ -656,9 +820,18 @@ fn storage(e: rusqlite::Error) -> PrimeCortexError {
     PrimeCortexError::Storage(e.to_string())
 }
 
-type MemoryRow = (String, String, String, String, f64, i64, i64);
+type MemoryRow = (
+    String,
+    String,
+    String,
+    String,
+    f64,
+    i64,
+    i64,
+    Option<String>,
+);
 
-fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRow> {
+fn map_row_with_embedding(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRow> {
     Ok((
         row.get(0)?,
         row.get(1)?,
@@ -667,10 +840,31 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRow> {
         row.get(4)?,
         row.get(5)?,
         row.get(6)?,
+        row.get(7)?,
     ))
 }
 
-fn map_scored_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(MemoryEntry, f64)> {
+fn parse_embedding_json(raw: &Option<String>) -> Option<Vec<f32>> {
+    let text = raw.as_deref()?;
+    if text.is_empty() {
+        return None;
+    }
+    serde_json::from_str(text).ok()
+}
+
+/// Cosine of `entry` against the query's vector, when both exist and the
+/// dimensions match; `None` otherwise (the vector term then scores 0.0
+/// and the entry is never a vector-only hit).
+fn entry_cosine(entry: &MemoryEntry, query: &RecallQuery) -> Option<f32> {
+    let embed = entry.embedding.as_ref()?;
+    let query_vector = query.query_vector.as_ref()?;
+    if embed.is_empty() || embed.len() != query_vector.len() {
+        return None;
+    }
+    Some(cosine_similarity(embed, query_vector))
+}
+
+fn map_scored_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScoredEntry<MemoryEntry>> {
     let id: String = row.get(0)?;
     let kind: String = row.get(1)?;
     let text: String = row.get(2)?;
@@ -679,6 +873,7 @@ fn map_scored_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(MemoryEntry, f64
     let created: i64 = row.get(5)?;
     let used: i64 = row.get(6)?;
     let bm25: f64 = row.get(7)?;
+    let embedding_json: Option<String> = row.get(8)?;
     let entry = MemoryEntry {
         id: id.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
         kind: kind_from_str(&kind),
@@ -687,8 +882,21 @@ fn map_scored_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(MemoryEntry, f64
         confidence: conf as f32,
         created_at: created,
         last_used_at: used,
+        embedding: parse_embedding_json(&embedding_json),
     };
-    Ok((entry, bm25))
+    Ok(ScoredEntry {
+        entry,
+        score: crate::rank::ScoreParts {
+            text: 0.0,
+            recency: 0.0,
+            confidence: 0.0,
+            tag: 0.0,
+            vector: 0.0,
+            total: 0.0,
+        },
+        bm25: Some(bm25),
+        cosine: None,
+    })
 }
 
 fn map_relation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Relation> {
@@ -705,7 +913,7 @@ fn map_relation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Relation> {
 }
 
 fn row_to_entry(
-    (id, kind, text, tags_json, conf, created, used): MemoryRow,
+    (id, kind, text, tags_json, conf, created, used, embedding_json): MemoryRow,
 ) -> Result<MemoryEntry> {
     Ok(MemoryEntry {
         id: id
@@ -717,6 +925,7 @@ fn row_to_entry(
         confidence: conf as f32,
         created_at: created,
         last_used_at: used,
+        embedding: parse_embedding_json(&embedding_json),
     })
 }
 
@@ -859,6 +1068,7 @@ mod tests {
             recency: 1.0,
             confidence: 0.0,
             tag: 0.0,
+            vector: 0.0,
         };
         let hits = store.recall_scored(&query, 2).expect("recall");
         assert_eq!(hits[0].entry.text, "database");
@@ -998,6 +1208,119 @@ mod tests {
                 .add_relation(&a_id, RelationKind::Supports, "nope", 0.5)
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn backfill_persists_embeddings_and_second_run_is_noop() {
+        use primecortex_provider::embeddings::FakeEmbedder;
+        let store = MemoryStore::in_memory().expect("store");
+        store
+            .upsert(&entry(
+                MemoryKind::Fact,
+                "database migration plan",
+                0.9,
+                NOW,
+            ))
+            .expect("a");
+        store
+            .upsert(&entry(
+                MemoryKind::Fact,
+                "gardening cooking notes",
+                0.9,
+                NOW,
+            ))
+            .expect("b");
+        let emb = FakeEmbedder::default();
+        let done = store.backfill_embeddings(&emb).await.expect("backfill");
+        assert_eq!(done, 2);
+        let hits = store.recall("", 10).expect("recall");
+        for h in &hits {
+            let v = h.embedding.as_ref().expect("embedding persisted");
+            assert_eq!(v.len(), 64);
+        }
+        // Idempotent: matching-dimension vectors are left alone.
+        let again = store
+            .backfill_embeddings(&emb)
+            .await
+            .expect("backfill again");
+        assert_eq!(again, 0);
+    }
+
+    #[tokio::test]
+    async fn vector_recall_surfaces_semantic_hit_fts_misses() {
+        use primecortex_provider::embeddings::FakeEmbedder;
+        let store = filler_store();
+        let emb = FakeEmbedder::default();
+        // Shares the query vocabulary (vector-close, but no exact query
+        // term "rollback" for FTS to match on its own).
+        let hit_text = "database migration plan deployment checklist";
+        store
+            .upsert(&entry(MemoryKind::Fact, hit_text, 0.9, NOW))
+            .expect("hit");
+        store
+            .upsert(&entry(
+                MemoryKind::Fact,
+                "gardening cooking travel music recipes",
+                0.9,
+                NOW,
+            ))
+            .expect("far");
+        let done = store.backfill_embeddings(&emb).await.expect("backfill");
+        assert!(done >= 2);
+
+        // FTS-only recall for "rollback" finds nothing (no entry contains it).
+        let fts = store.recall("rollback", 10).expect("fts recall");
+        assert!(fts.is_empty(), "FTS alone must miss: {fts:?}");
+
+        // With a query vector, the vocabulary-close entry surfaces.
+        let qv = emb.embed("database migration rollback").await.expect("qv");
+        let mut query = RecallQuery::at("rollback", NOW).with_query_vector(qv);
+        query.weights.vector = 0.5;
+        let hits = store.recall_scored(&query, 10).expect("hybrid recall");
+        assert!(
+            hits.iter().any(|h| h.entry.text == hit_text),
+            "vector hit must surface: {:?}",
+            hits.iter().map(|h| &h.entry.text).collect::<Vec<_>>()
+        );
+        let hit = hits
+            .iter()
+            .find(|h| h.entry.text == hit_text)
+            .expect("hit present");
+        assert!(hit.cosine.expect("cosine present") > 0.3);
+        assert!(
+            hit.score.vector > 0.5,
+            "vector term mapped: {}",
+            hit.score.vector
+        );
+
+        // Same query with vector weight 0.0 stays pure FTS: no hit.
+        let mut fts_only = RecallQuery::at("rollback", NOW);
+        fts_only.weights.vector = 0.0;
+        let hits = store.recall_scored(&fts_only, 10).expect("fts only");
+        assert!(hits.is_empty(), "vector weight 0 must keep pure FTS");
+    }
+
+    #[tokio::test]
+    async fn without_query_vector_recall_is_unchanged_fts() {
+        use primecortex_provider::embeddings::FakeEmbedder;
+        let store = filler_store();
+        store
+            .upsert(&entry(
+                MemoryKind::Fact,
+                "database migration rollback plan",
+                0.9,
+                NOW,
+            ))
+            .expect("a");
+        let emb = FakeEmbedder::default();
+        store.backfill_embeddings(&emb).await.expect("backfill");
+        // No query vector: embeddings present but ignored — same order
+        // as the FTS hybrid (fresh strong hit first).
+        let query = RecallQuery::at("database migration rollback", NOW);
+        let hits = store.recall_scored(&query, 3).expect("recall");
+        assert_eq!(hits[0].entry.text, "database migration rollback plan");
+        assert!(hits.iter().all(|h| h.cosine.is_none()));
+        assert!(hits.iter().all(|h| h.score.vector == 0.0));
     }
 
     #[test]

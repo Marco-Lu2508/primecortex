@@ -35,10 +35,16 @@ pub struct MemoryEntry {
     pub created_at: i64,
     /// Unix seconds of last reinforcement/use.
     pub last_used_at: i64,
+    /// Optional embedding vector (see `primecortex_provider::embeddings`).
+    /// `None` means "not embedded yet": hybrid recall then ranks this
+    /// entry by FTS/confidence/recency only. Stored as JSON floats in
+    /// the memory store's `embedding_json` column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<Vec<f32>>,
 }
 
 impl MemoryEntry {
-    /// A new entry with neutral confidence.
+    /// A new entry with neutral confidence (and no embedding yet).
     #[must_use]
     pub fn new(kind: MemoryKind, text: impl Into<String>) -> Self {
         let now = chrono::Utc::now().timestamp();
@@ -50,6 +56,7 @@ impl MemoryEntry {
             confidence: 0.5,
             created_at: now,
             last_used_at: now,
+            embedding: None,
         }
     }
 }
@@ -64,5 +71,20 @@ mod tests {
         assert_eq!(e.kind, MemoryKind::Lesson);
         assert_eq!(e.confidence, 0.5);
         assert!(e.tags.is_empty());
+        assert!(e.embedding.is_none(), "new entries start unembedded");
+    }
+
+    #[test]
+    fn embedding_round_trips_and_absent_field_defaults_to_none() {
+        let mut e = MemoryEntry::new(MemoryKind::Fact, "vector me");
+        e.embedding = Some(vec![0.5, -0.25, 1.0]);
+        let json = serde_json::to_string(&e).expect("serialize");
+        let back: MemoryEntry = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.embedding, Some(vec![0.5, -0.25, 1.0]));
+
+        // Old payloads without the field still parse (serde default).
+        let old = r#"{"id":"00000000-0000-0000-0000-000000000001","kind":"fact","text":"old","tags":[],"confidence":0.5,"created_at":1,"last_used_at":1}"#;
+        let parsed: MemoryEntry = serde_json::from_str(old).expect("old payload");
+        assert!(parsed.embedding.is_none());
     }
 }

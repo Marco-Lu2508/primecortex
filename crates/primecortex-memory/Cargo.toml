@@ -13,7 +13,12 @@ categories.workspace = true
 
 [dependencies]
 primecortex-types.workspace = true
+primecortex-provider.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 rusqlite.workspace = true # bundled SQLite store (workspace pin, see root Cargo.toml)
+async-trait.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

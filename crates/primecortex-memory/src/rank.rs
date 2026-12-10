@@ -14,6 +14,12 @@ pub struct RankWeights {
     pub confidence: f32,
     /// Weight of the tag-overlap term (filter tags present on the entry).
     pub tag: f32,
+    /// Weight of the embedding cosine-similarity term. `0.0` (default)
+    /// disables the vector term entirely: ranking stays exactly the
+    /// FTS/confidence/recency hybrid. When a query vector is present
+    /// and entries carry embeddings, a positive weight mixes vector
+    /// similarity in (entries without an embedding score 0.0 here).
+    pub vector: f32,
 }
 
 impl Default for RankWeights {
@@ -23,6 +29,7 @@ impl Default for RankWeights {
             recency: 0.25,
             confidence: 0.15,
             tag: 0.05,
+            vector: 0.0,
         }
     }
 }
@@ -43,6 +50,12 @@ pub struct RecallQuery {
     pub half_life_secs: i64,
     /// Reference time (unix seconds) the recency term is measured against.
     pub now: i64,
+    /// Optional embedding of `query` (produced by an `Embedder`, see
+    /// `primecortex-provider::embeddings`). `None` (default) keeps
+    /// recall purely FTS-based; `Some` mixes cosine similarity in when
+    /// [`RankWeights::vector`] is positive and also surfaces strong
+    /// vector hits that FTS missed.
+    pub query_vector: Option<Vec<f32>>,
 }
 
 impl RecallQuery {
@@ -55,7 +68,16 @@ impl RecallQuery {
             weights: RankWeights::default(),
             half_life_secs: 30 * 24 * 3600,
             now,
+            query_vector: None,
         }
+    }
+
+    /// Attach the query embedding (enables the vector term when the
+    /// weights opt in via [`RankWeights::vector`]).
+    #[must_use]
+    pub fn with_query_vector(mut self, vector: Vec<f32>) -> Self {
+        self.query_vector = Some(vector);
+        self
     }
 }
 
@@ -72,6 +94,10 @@ pub struct ScoreParts {
     pub confidence: f32,
     /// Fraction of filter tags the entry carries, in `[0, 1]` (0 without tags).
     pub tag: f32,
+    /// Embedding similarity in `[0, 1]`: cosine mapped from `[-1, 1]` via
+    /// `(c + 1) / 2`. `0.0` when the entry has no embedding, the query has
+    /// no vector, or the dimensions mismatch.
+    pub vector: f32,
     /// Weighted combination clamped to `[0, 1]`.
     pub total: f32,
 }
@@ -136,7 +162,8 @@ pub fn combine(parts: &ScoreParts, weights: &RankWeights) -> f32 {
     let total = weights.text * parts.text
         + weights.recency * parts.recency
         + weights.confidence * parts.confidence
-        + weights.tag * parts.tag;
+        + weights.tag * parts.tag
+        + weights.vector * parts.vector;
     total.clamp(0.0, 1.0)
 }
 
@@ -149,15 +176,57 @@ pub fn score_hit(
     tag: f32,
     query: &RecallQuery,
 ) -> ScoreParts {
+    score_hit_with_vector(text_rel, confidence, last_used_at, tag, query, None)
+}
+
+/// Like [`score_hit`] but with the entry's cosine similarity to the query
+/// vector (`None` = no vector signal, term stays 0.0). The raw cosine in
+/// `[-1, 1]` maps to `[0, 1]` via `(c + 1) / 2` so it composes with the
+/// other `[0, 1]` terms under [`combine`].
+#[must_use]
+pub fn score_hit_with_vector(
+    text_rel: f32,
+    confidence: f32,
+    last_used_at: i64,
+    tag: f32,
+    query: &RecallQuery,
+    cosine: Option<f32>,
+) -> ScoreParts {
+    let vector = cosine.map_or(0.0, |c| ((c.clamp(-1.0, 1.0) + 1.0) / 2.0).clamp(0.0, 1.0));
     let parts = ScoreParts {
         text: text_rel.clamp(0.0, 1.0),
         recency: recency_score(last_used_at, query.now, query.half_life_secs),
         confidence: confidence.clamp(0.0, 1.0),
         tag: tag.clamp(0.0, 1.0),
+        vector,
         total: 0.0,
     };
     let total = combine(&parts, &query.weights);
     ScoreParts { total, ..parts }
+}
+
+/// Cosine similarity in `[-1, 1]`; `0.0` for empty, mismatched-dimension
+/// or zero-norm inputs (never `NaN`). Pure mirror of
+/// `primecortex_provider::embeddings::cosine_similarity` — kept local so
+/// this crate stays free of the HTTP/provider dependency.
+#[must_use]
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let mut dot = 0f32;
+    let mut norm_a = 0f32;
+    let mut norm_b = 0f32;
+    for (x, y) in a.iter().zip(b.iter()) {
+        dot += x * y;
+        norm_a += x * x;
+        norm_b += y * y;
+    }
+    let denom = norm_a.sqrt() * norm_b.sqrt();
+    if denom <= f32::EPSILON {
+        return 0.0;
+    }
+    (dot / denom).clamp(-1.0, 1.0)
 }
 
 /// An entry plus its score, as returned by hybrid recall.
@@ -170,6 +239,10 @@ pub struct ScoredEntry<E> {
     /// Raw FTS bm25 (negative, more negative = better); `None` for
     /// empty-query recall where no text match happened.
     pub bm25: Option<f64>,
+    /// Raw cosine similarity to the query vector in `[-1, 1]`; `Some`
+    /// only when the query carried a vector and the entry has an
+    /// embedding of matching dimension.
+    pub cosine: Option<f32>,
 }
 
 impl<E> ScoredEntry<E> {
@@ -255,6 +328,7 @@ mod tests {
             weights,
             half_life_secs: 30 * DAY,
             now: NOW,
+            query_vector: None,
         }
     }
 
@@ -285,6 +359,7 @@ mod tests {
             recency: 0.5,
             confidence: 0.8,
             tag: 0.0,
+            vector: 0.0,
             total: 0.0,
         };
         let w = RankWeights::default();
@@ -295,6 +370,7 @@ mod tests {
             recency: 2.0,
             confidence: 2.0,
             tag: 2.0,
+            vector: 2.0,
         };
         assert_eq!(combine(&parts, &greedy), 1.0);
     }
@@ -349,6 +425,22 @@ mod tests {
         assert!(q.starts_with("\"a"));
         assert!(q.ends_with("\"secret\""));
         assert_eq!(q, "\"a \" OR \"OR\" OR \"secret\"");
+    }
+
+    #[test]
+    fn vector_term_maps_cosine_and_weights_in() {
+        let mut query = q(RankWeights::default());
+        query.weights.vector = 0.5;
+        let with = score_hit_with_vector(0.5, 0.5, NOW, 0.0, &query, Some(1.0));
+        let without = score_hit(0.5, 0.5, NOW, 0.0, &query);
+        assert!((with.vector - 1.0).abs() < 1e-6);
+        assert_eq!(without.vector, 0.0);
+        assert!(with.total > without.total);
+        // Opposite vector -> mapped 0.0, no boost.
+        let opposite = score_hit_with_vector(0.5, 0.5, NOW, 0.0, &query, Some(-1.0));
+        assert_eq!(opposite.vector, 0.0);
+        assert_eq!(cosine_similarity(&[1.0, 0.0], &[1.0]), 0.0);
+        assert_eq!(cosine_similarity(&[], &[]), 0.0);
     }
 
     #[test]
