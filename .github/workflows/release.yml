@@ -1,17 +1,15 @@
 name: Release
 
-# Tag-triggered release: Linux (x86_64/aarch64), Windows (x86_64 MSVC)
-# and macOS (aarch64 + x86_64) binaries, checksums for every asset and
-# a GitHub release. No container image job: the primecortex binary is
-# the product (Dirigent carries the image side).
+# Tag-triggered release: Linux (x86_64/aarch64) and Windows
+# (x86_64 MSVC) binaries, checksums for every asset and a GitHub
+# release. No container image job: the primecortex binary is the
+# product (Dirigent carries the image side).
 #
-# HONEST STATE (2026-12-10): the Linux matrix is the proven shape from
-# the v0.1.0 tag. The Windows/macOS entries below are NEW and their
-# first runs are UNVERIFIED — the package step handles the `.exe`
-# suffix and PowerShell tar where needed, but nobody has published
-# from this matrix yet. macOS Intel (x86_64) cross-builds on an ARM
-# macos-latest runner (macos-13 Intel runners are retired/requeued).
-# Verify on the first tag before trusting it.
+# HONEST STATE (2026-12-10): Linux is the proven shape from v0.1.0.
+# Windows is new in v0.3.0 (package step handles the `.exe` suffix
+# and PowerShell tar). macOS was tried in v0.3.0 and DROPPED: macOS
+# runners were never assigned in this environment (jobs queued then
+# cancelled) — re-add only when a macOS runner actually picks up.
 on:
   push:
     tags: ["v*"]
@@ -38,12 +36,6 @@ jobs:
           - target: x86_64-pc-windows-msvc
             runner: windows-2025
             os: windows
-          - target: aarch64-apple-darwin
-            runner: macos-latest
-            os: macos
-          - target: x86_64-apple-darwin
-            runner: macos-latest
-            os: macos
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
