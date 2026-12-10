@@ -516,3 +516,4 @@ no new ignores); the remaining two ignores are chrono/chrono-tz
 License: Apache-2.0. See `LICENSE`. Docs: `docs/ARCHITECTURE.md`,
 `docs/ROADMAP.md`, `docs/BENCHMARKS.md`, `docs/dirigent-integration.md`,
 `docs/PROVIDER-MATRIX.md`, `docs/THREAT-MODEL.md`, `docs/SKILL-FORMAT.md`.
+| `SSL_CERT_FILE` (standard) | Optional PEM CA bundle trusted in addition to bundled roots (for private CAs; rustls otherwise ignores it). Path is operator-configured, never hardcoded. |

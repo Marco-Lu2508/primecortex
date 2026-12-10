@@ -74,13 +74,14 @@ impl OpenAiCompatibleProvider {
         if let Some(timeout) = cfg.retry.request_timeout {
             builder = builder.timeout(timeout);
         }
-        // Private-CA support (Hermes `ssl_ca_cert` equivalent): when
-        // PRIMECORTEX_SSL_CA_CERT names a PEM bundle, trust it in
-        // addition to the system roots (rustls does not read
-        // SSL_CERT_FILE by itself). Unreadable/invalid files are
-        // ignored with the plain client — the request then fails
-        // honestly at TLS time instead of silently disabling checks.
-        if let Ok(ca) = std::env::var("PRIMECORTEX_SSL_CA_CERT")
+        // Supplemental CA bundle: when SSL_CERT_FILE names a PEM
+        // bundle, trust it in addition to the bundled roots (rustls
+        // does not read SSL_CERT_FILE by itself). This is the
+        // standard environment variable every operator knows; the
+        // path is never hardcoded. Unreadable/invalid files are
+        // ignored — the request then fails honestly at TLS time
+        // instead of silently disabling verification.
+        if let Ok(ca) = std::env::var("SSL_CERT_FILE")
             && !ca.trim().is_empty()
             && let Ok(pem) = std::fs::read(&ca)
             && let Ok(cert) = reqwest::Certificate::from_pem(&pem)
