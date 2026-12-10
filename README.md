@@ -151,7 +151,10 @@ variables and redacts secrets in output.
 | `git.commit` | **yes** | Stages listed `paths` (mutually exclusive with `all: true` → `git commit -a`), or commits what is already staged. Optional `expected_branch` guard; refuses detached HEAD; **never pushes**; reports branch + new sha. |
 | `web.fetch` | — | HTTP(S) GET → text (HTML reduced to text). SSRF-guarded: private/loopback/link-local refused unless `allow_private_localhost`. Redirects default 5 (max 20), body default 1 MiB (max 16 MiB), timeout default 20 s (max 120). |
 | `web.search` | — | SearXNG-compatible endpoint from `$PRIMECORTEX_WEB_SEARCH_URL` (`?format=json&q=…`). Without a configured endpoint it returns an honest `Unsupported` — never fabricated results. |
-| `browser.fetch` | — | Registered placeholder that **always returns `Unsupported`**: real browser automation (JS rendering) does not exist yet and is not faked by a static fetch. |
+| `browser.fetch` | — | Real headless-Chromium rendering (CDP) when the local binary is named by `PRIMECORTEX_CHROMIUM` (no download, nothing bundled). Without that env var it returns an honest `Unsupported` naming it — never a static fetch in disguise; use `web.fetch` for static pages. |
+| `image.read` | — | Local image inspection: format/media type, pixel dimensions (header parse), byte size, capped base64 preview (default 64 KiB, max 1 MiB; 0 = none). The file stays local — no upload, no OCR/vision model. Non-images rejected by magic bytes; 16 MiB file cap. |
+| `diff.view` | — | Per-file read-only review diff (`path`, optional `staged`/`ref`) with additions/deletions counts; same argv-only `git diff` plumbing as `git.diff`. |
+| `code.exec` | **yes** | Snippet execution (python/sh/node) **only** through an operator-configured sandbox launcher named by `PRIMECORTEX_CODE_SANDBOX` (temp workdir, scrubbed env, timeout, output caps; isolation itself is the launcher's job). Without it: honest `Unsupported`, runs nothing — never faked unsandboxed. |
 
 ### MCP
 
@@ -163,9 +166,14 @@ overrides). Tools of a server expose as `mcp.<server>.<tool>`. Only
 The release tarball includes `primecortex-mcp-fake`, a fixture MCP server
 used by the client tests.
 
-Honest wiring state: the MCP bridge is a library in `primecortex-tools` —
-the `primecortex` binary does **not** load an MCP config or register MCP
-tools into its agent yet.
+Honest wiring state: the `primecortex` binary loads
+`<data-dir>/mcp.toml` in `run`/`repl`/`tui`/`acp`/`schedule run`
+(missing file = no MCP tools, no error; invalid file = hard error;
+a server that fails to connect is reported and skipped).
+`primecortex mcp tools` connects the configured servers, prints
+their tools, and exits; `primecortex mcp serve` exposes
+PrimeCortex's own tools as an MCP server over stdio (approval-gated
+tools are refused there — MCP has no approval round-trip).
 
 ## Providers and routing
 
