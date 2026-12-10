@@ -1,0 +1,267 @@
+use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static N: AtomicU64 = AtomicU64::new(0);
+
+fn temp_cwd(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "pc-pty-{}-{tag}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir.canonicalize().expect("canonical temp dir")
+}
+
+fn ctx(cwd: &std::path::Path, session: &str) -> ToolContext {
+    ToolContext {
+        cwd: cwd.to_string_lossy().into_owned(),
+        session_id: session.to_owned(),
+    }
+}
+
+/// Poll `shell.read` until `needle` appears in the accumulated output
+/// (interactive shells echo input and print prompts asynchronously).
+async fn read_until(
+    tool: &ShellReadTool,
+    context: &ToolContext,
+    session: &str,
+    needle: &str,
+    budget_ms: u64,
+) -> String {
+    let mut acc = String::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(budget_ms);
+    while std::time::Instant::now() < deadline {
+        let out = tool
+            .run(
+                context,
+                serde_json::json!({"session": session, "wait_ms": 300}),
+            )
+            .await
+            .expect("shell.read must succeed");
+        if let Some(chunk) = out.content["output"].as_str() {
+            acc.push_str(chunk);
+        }
+        if acc.contains(needle) {
+            return acc;
+        }
+        if out.content["exited"].as_bool().unwrap_or(false) {
+            break;
+        }
+    }
+    acc
+}
+
+#[tokio::test]
+async fn interactive_echo_pwd_cd_and_exit() {
+    let dir = temp_cwd("flow");
+    std::fs::create_dir_all(dir.join("sub")).expect("fixture subdir");
+    let context = ctx(&dir, "pty-flow");
+    let open = ShellOpenTool;
+    let write = ShellWriteTool;
+    let read = ShellReadTool;
+    let kill = ShellKillTool;
+
+    let out = open
+        .run(&context, serde_json::json!({"session": "pty-flow"}))
+        .await
+        .expect("shell.open must succeed");
+    assert_eq!(out.content["session"], serde_json::json!("pty-flow"));
+    assert_eq!(out.content["cwd"], serde_json::json!("."));
+
+    // echo round-trips through the PTY (input echo + command output).
+    let out = write
+        .run(
+            &context,
+            serde_json::json!({"session": "pty-flow", "input": "echo hello-pty\n"}),
+        )
+        .await
+        .expect("shell.write echo");
+    assert_eq!(out.content["written_bytes"], serde_json::json!(15));
+    let seen = read_until(&read, &context, "pty-flow", "hello-pty", 5_000).await;
+    assert!(seen.contains("hello-pty"), "echo via PTY, got: {seen:?}");
+
+    // pwd shows the confined workspace; cd persists across writes.
+    write
+        .run(
+            &context,
+            serde_json::json!({"session": "pty-flow", "input": "pwd\n"}),
+        )
+        .await
+        .expect("write pwd");
+    let expected = dir.to_string_lossy().into_owned();
+    let seen = read_until(&read, &context, "pty-flow", &expected, 5_000).await;
+    assert!(seen.contains(&expected), "pwd in workspace, got: {seen:?}");
+
+    write
+        .run(
+            &context,
+            serde_json::json!({"session": "pty-flow", "input": "cd sub\n"}),
+        )
+        .await
+        .expect("write cd");
+    let _ = read_until(&read, &context, "pty-flow", "sub", 3_000).await;
+    write
+        .run(
+            &context,
+            serde_json::json!({"session": "pty-flow", "input": "pwd\n"}),
+        )
+        .await
+        .expect("write pwd2");
+    let sub_path = dir.join("sub").to_string_lossy().into_owned();
+    let seen = read_until(&read, &context, "pty-flow", &sub_path, 5_000).await;
+    assert!(seen.contains(&sub_path), "cd persisted, got: {seen:?}");
+
+    // exit ends the shell; read reports exited + exit code 0.
+    write
+        .run(
+            &context,
+            serde_json::json!({"session": "pty-flow", "input": "exit\n"}),
+        )
+        .await
+        .expect("write exit");
+    let mut exited = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && !exited {
+        let out = read
+            .run(
+                &context,
+                serde_json::json!({"session": "pty-flow", "wait_ms": 300}),
+            )
+            .await
+            .expect("read after exit");
+        exited = out.content["exited"].as_bool().unwrap_or(false);
+        if exited {
+            assert_eq!(out.content["exit_code"], serde_json::json!(0));
+        }
+    }
+    assert!(exited, "shell must report exited after `exit`");
+
+    // Writing to an exited session fails honestly.
+    let err = write
+        .run(
+            &context,
+            serde_json::json!({"session": "pty-flow", "input": "echo nope\n"}),
+        )
+        .await
+        .expect_err("write to exited shell must fail");
+    assert!(format!("{err}").contains("already exited"), "got: {err}");
+
+    // Kill removes the session; a second kill/read is NotFound.
+    let out = kill
+        .run(&context, serde_json::json!({"session": "pty-flow"}))
+        .await
+        .expect("kill exited session is fine (idempotent reap)");
+    assert_eq!(out.content["killed"], serde_json::json!(true));
+    let err = read
+        .run(&context, serde_json::json!({"session": "pty-flow"}))
+        .await
+        .expect_err("read after kill must fail");
+    assert!(matches!(err, PrimeCortexError::NotFound(_)), "got: {err:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn kill_terminates_live_shell_without_zombie() {
+    let dir = temp_cwd("kill");
+    let context = ctx(&dir, "pty-kill");
+    let open = ShellOpenTool;
+    let write = ShellWriteTool;
+    let read = ShellReadTool;
+    let kill = ShellKillTool;
+
+    open.run(&context, serde_json::json!({"session": "pty-kill"}))
+        .await
+        .expect("open");
+    write
+        .run(
+            &context,
+            serde_json::json!({"session": "pty-kill", "input": "sleep 60\n"}),
+        )
+        .await
+        .expect("write sleep");
+    let start = std::time::Instant::now();
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        kill.run(&context, serde_json::json!({"session": "pty-kill"})),
+    )
+    .await
+    .expect("kill must not hang")
+    .expect("kill live shell");
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(out.content["killed"], serde_json::json!(true));
+
+    // The session is gone (no zombie left to reap via the table).
+    let err = read
+        .run(&context, serde_json::json!({"session": "pty-kill"}))
+        .await
+        .expect_err("read after kill must fail");
+    assert!(matches!(err, PrimeCortexError::NotFound(_)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn open_confines_cwd_and_enforces_ownership() {
+    let dir = temp_cwd("confine");
+    std::fs::create_dir_all(dir.join("sub")).expect("fixture subdir");
+    let context = ctx(&dir, "pty-owner-a");
+    let open = ShellOpenTool;
+    let read = ShellReadTool;
+
+    // cwd escape at open time is refused.
+    let err = open
+        .run(
+            &context,
+            serde_json::json!({"session": "pty-confine", "cwd": "../outside"}),
+        )
+        .await
+        .expect_err("cwd escape at open must fail");
+    assert!(
+        matches!(err, PrimeCortexError::PermissionDenied(_)),
+        "got: {err:?}"
+    );
+
+    let out = open
+        .run(
+            &context,
+            serde_json::json!({"session": "pty-confine", "cwd": "sub"}),
+        )
+        .await
+        .expect("open in subdir");
+    assert_eq!(out.content["cwd"], serde_json::json!("sub"));
+
+    // A different agent session may not touch this PTY session.
+    let stranger = ctx(&dir, "pty-owner-b");
+    let err = read
+        .run(&stranger, serde_json::json!({"session": "pty-confine"}))
+        .await
+        .expect_err("foreign session read must be denied");
+    assert!(
+        matches!(err, PrimeCortexError::PermissionDenied(_)),
+        "got: {err:?}"
+    );
+
+    // Owner can still kill it (cleanup), then the key is gone.
+    let kill = ShellKillTool;
+    kill.run(&context, serde_json::json!({"session": "pty-confine"}))
+        .await
+        .expect("owner kill");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn definitions_gate_open_and_write_only() {
+    let open = ShellOpenTool.definition();
+    let write = ShellWriteTool.definition();
+    let read = ShellReadTool.definition();
+    let kill = ShellKillTool.definition();
+    assert_eq!(open.name, "shell.open");
+    assert!(open.requires_approval, "open executes code -> gated");
+    assert_eq!(write.name, "shell.write");
+    assert!(write.requires_approval, "write executes code -> gated");
+    assert_eq!(read.name, "shell.read");
+    assert!(!read.requires_approval);
+    assert_eq!(kill.name, "shell.kill");
+    assert!(!kill.requires_approval);
+}

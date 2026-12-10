@@ -58,7 +58,15 @@ bytes = "1"
 toml = "1.2.3"
 # Official MCP Rust SDK, stdio client (crates.io latest 3.13.0 checked 2026-12-09 needs
 # rustc 1.88; 2.2.0 is the newest line compatible with workspace MSRV 1.85 — raise both together)
-rmcp = { version = "=2.2.0", default-features = false, features = ["client", "server", "transport-child-process", "transport-async-rw", "transport-io"] }
+# Feature `transport-streamable-http-client-reqwest` adds the real streamable-HTTP client
+# transport (same 2.2.0 pin) used by `McpTransport::Http`; it pulls in rmcp's own reqwest 0.13.
+rmcp = { version = "=2.2.0", default-features = false, features = ["client", "server", "transport-child-process", "transport-async-rw", "transport-io", "transport-streamable-http-client-reqwest", "transport-streamable-http-server", "transport-streamable-http-server-session"] }
+# PTY for interactive shell sessions (shell.open/write/read/kill; crates.io 0.9.0 checked
+# 2026-12-09, edition 2018, no rust-version floor above MSRV 1.85 — pinned exactly).
+portable-pty = "=0.9.0"
+# WebSocket client for CDP (browser.fetch headless Chromium; crates.io latest 0.30.0 checked
+# 2026-12-09 has rust-version 1.85 == workspace MSRV — pinned exactly, raise both together).
+tokio-tungstenite = "=0.30.0"
 # IANA timezones for cron next-run (orchestrate scheduling; pinned 2026-12-09)
 chrono-tz = "0.10.4"
 # CancellationToken for wave/ACP cancel propagation (orchestrate)

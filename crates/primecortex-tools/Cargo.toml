@@ -16,12 +16,19 @@ primecortex-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 async-trait.workspace = true
+futures.workspace = true # CDP WebSocket stream/sink traits (browser_cdp)
 tokio.workspace = true
 regex = "1" # fs.grep pattern engine (already in the local registry cache)
 reqwest.workspace = true # web.fetch/web.search HTTP (workspace pin carries stream+json+rustls for size-capped chunk reads)
+reqwest-013 = { package = "reqwest", version = "=0.13.5", default-features = false, features = ["rustls"] } # alias: rmcp 2.2 streamable-HTTP client impl is for reqwest 0.13 (its feature enables __reqwest)
 toml.workspace = true # MCP server config parsing (mcp::config)
 rmcp.workspace = true # MCP stdio client + fake server for tests (mcp::)
 tokio-util.workspace = true # CancellationToken for the fake MCP server binary
+portable-pty.workspace = true # shell.open/write/read/kill PTY sessions (builtins::pty_shell)
+tokio-tungstenite.workspace = true # CDP WebSocket client for browser.fetch (builtins::browser_cdp)
+
+[dev-dependencies]
+axum = "=0.8.9" # test-only streamable-HTTP MCP fixture server (builtins/mcp http test); MSRV 1.80 <= 1.85
 
 [[bin]]
 name = "primecortex-mcp-fake"

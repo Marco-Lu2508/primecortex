@@ -13,13 +13,13 @@ pub mod fake_server;
 pub use client::{
     McpClient, McpTool, RegisterReport, call_result_to_output, list_tools_once, to_tool_definition,
 };
-pub use config::{Exposure, McpConfig, McpServerConfig};
+pub use config::{Exposure, McpConfig, McpServerConfig, McpTransport};
 pub use fake_server::FakeMcpServer;
 
 #[cfg(test)]
 mod tests {
     use super::client::{McpClient, call_result_to_output, to_tool_definition};
-    use super::config::{Exposure, McpServerConfig};
+    use super::config::{Exposure, McpServerConfig, McpTransport};
     use super::fake_server::fake_server_transport;
     use crate::registry::ToolRegistry;
     use crate::{Tool, ToolContext};
@@ -36,6 +36,7 @@ mod tests {
             command: "primecortex-mcp-fake".to_owned(),
             args: Vec::new(),
             env: HashMap::new(),
+            transport: McpTransport::Stdio,
             exposure,
             tools: HashMap::new(),
         }
@@ -175,6 +176,7 @@ mod tests {
             command: bin.to_string_lossy().into_owned(),
             args: Vec::new(),
             env: HashMap::new(),
+            transport: McpTransport::Stdio,
             exposure: Exposure::Direct,
             tools: HashMap::new(),
         };
@@ -190,6 +192,71 @@ mod tests {
         let out = call_result_to_output(&result);
         assert_eq!(out.content["text"], serde_json::json!("stdio works"));
         client.close().await.expect("close");
+    }
+
+    #[tokio::test]
+    async fn http_transport_round_trip_against_local_server() {
+        // Real streamable-HTTP MCP server (rmcp tower service + axum)
+        // on loopback, serving the same synthetic fake handler.
+        use super::config::McpTransport;
+        use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+        use rmcp::transport::streamable_http_server::{
+            StreamableHttpServerConfig, StreamableHttpService,
+        };
+        use std::sync::Arc;
+        use tokio_util::sync::CancellationToken;
+
+        let ct = CancellationToken::new();
+        let config = StreamableHttpServerConfig::default()
+            .with_stateful_mode(false)
+            .with_json_response(true)
+            .with_cancellation_token(ct.child_token());
+        let service: StreamableHttpService<super::fake_server::FakeMcpServer, LocalSessionManager> =
+            StreamableHttpService::new(
+                || Ok(super::fake_server::FakeMcpServer),
+                Arc::new(LocalSessionManager::default()),
+                config,
+            );
+        let router = axum::Router::new().nest_service("/mcp", service);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind http fixture");
+        let addr = listener.local_addr().expect("addr");
+        let server_ct = ct.clone();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async move { server_ct.cancelled_owned().await })
+                .await;
+        });
+
+        let server = McpServerConfig {
+            name: "httpfake".to_owned(),
+            command: String::new(),
+            transport: McpTransport::Http {
+                url: format!("http://{addr}/mcp"),
+                auth_header: None,
+            },
+            args: Vec::new(),
+            env: HashMap::new(),
+            exposure: Exposure::Direct,
+            tools: HashMap::new(),
+        };
+        let connected = McpClient::connect_http(server).await;
+        let result = async {
+            let client = connected?;
+            let raw = client.list_tools_raw().await?;
+            assert_eq!(raw.len(), 2, "http tools/list");
+            let call = client
+                .call_tool_raw("echo", serde_json::json!({ "text": "over http" }))
+                .await?;
+            let out = call_result_to_output(&call);
+            assert_eq!(out.content["text"], serde_json::json!("over http"));
+            client.close().await
+        }
+        .await;
+        ct.cancel();
+        let _ = server_task.await;
+        result.expect("http round trip must succeed");
     }
 
     #[allow(dead_code)]

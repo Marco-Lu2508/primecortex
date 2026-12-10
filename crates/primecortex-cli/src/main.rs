@@ -1,7 +1,7 @@
 //! `primecortex` binary: persistent daily-use CLI.
 //!
 //! Commands: `run`, `repl`/`chat`, `tui`, `sessions …`, `models`, `doctor`,
-//! `memory …`, `skills …`, `schedule …`, plus the existing
+//! `voice status`, `memory …`, `skills …`, `schedule …`, plus the existing
 //! `eval`/`bench`/`serve`/`acp`.
 //!
 //! Configuration via env (never flags, never logged):
@@ -32,7 +32,7 @@ use primecortex_provider::fake::FakeProvider;
 use primecortex_provider::openai_compatible::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
 use primecortex_provider::retry::RetryConfig;
 use primecortex_skills::{SkillRegistry, render_skill_md};
-use primecortex_tools::{ToolContext, ToolRegistry, builtin_registry};
+use primecortex_tools::{ToolContext, ToolRegistry, builtin_registry, voice_status};
 use primecortex_types::{
     MemoryEntry, MemoryKind, Message, PrimeCortexError, Session, SessionId, SkillStatus,
 };
@@ -1022,6 +1022,22 @@ fn cmd_doctor(args: &[String], online: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn cmd_voice(args: &[String]) -> anyhow::Result<()> {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    match sub {
+        "status" => {
+            // Configuration probe only: env presence + file existence.
+            // No model call, no audio read, so this is safe anywhere.
+            println!("{}", voice_status().render());
+            Ok(())
+        }
+        other => {
+            eprintln!("unknown voice subcommand: {other}\nusage: primecortex voice status");
+            std::process::exit(2);
+        }
+    }
+}
+
 fn kind_label(kind: MemoryKind) -> &'static str {
     match kind {
         MemoryKind::Fact => "fact",
@@ -1417,6 +1433,7 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   sessions list|show <id>|resume <id>|fork <id> [--at N]|delete <id>|export <id> [--format md|jsonl|transcript-json]|grep \"<query>\"\n\
   models [--provider …] [--model M]\n\
   doctor [--online] [--data-dir DIR]\n\
+  voice status   (STT/TTS configuration probe; no model calls)\n\
   memory recall \"<query>\" [--limit N]|add [--kind fact|preference|lesson|procedure] \"<text>\"|lessons|list\n\
   skills list|select \"<prompt>\"|promote <name> --score E|show <name>\n\
   schedule list|next|add \"<label>\" \"<cron>\" \"<zone>\" \"<prompt>\"|run [--interval SECONDS] [--max-concurrent N] [--catch-up skip|once|catch-up] [--approve-all|--deny-gated] [--data-dir DIR] [--fake]\n\
@@ -1495,6 +1512,7 @@ async fn main() -> anyhow::Result<()> {
             let online = args.iter().any(|a| a == "--online");
             cmd_doctor(args, online)?;
         }
+        "voice" => cmd_voice(args)?,
         "memory" => cmd_memory(args)?,
         "skills" => cmd_skills(args)?,
         "schedule" => cmd_schedule(args).await?,

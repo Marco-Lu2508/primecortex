@@ -334,23 +334,6 @@ async fn search_without_endpoint_is_honest_unsupported() {
     );
 }
 
-#[tokio::test]
-async fn browser_fetch_is_always_unsupported() {
-    let tool = BrowserFetchTool;
-    assert_eq!(tool.definition().name, "browser.fetch");
-    let err = tool
-        .run(
-            &ctx(),
-            serde_json::json!({"url": "https://example.invalid/"}),
-        )
-        .await
-        .expect_err("browser.fetch must never fake a result");
-    assert!(
-        matches!(err, PrimeCortexError::Unsupported(_)),
-        "got: {err:?}"
-    );
-}
-
 #[test]
 fn html_stripper_handles_blocks_entities_and_comments() {
     let text = html_to_text(

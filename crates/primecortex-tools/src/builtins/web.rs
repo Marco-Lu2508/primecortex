@@ -9,10 +9,9 @@
 //!   via the `PRIMECORTEX_WEB_SEARCH_URL` environment variable
 //!   (`?format=json&q=…`). Without a configured endpoint it returns
 //!   an honest `Unsupported` error — never fabricated results.
-//! - `browser.fetch`: registered but always `Unsupported`: real
-//!   browser automation (JS rendering) is planned for a later phase
-//!   and must not be faked by a static fetch. The registry keeps the
-//!   tool so UIs can hide/disable it based on the error kind.
+//! - `browser.fetch` lives in [`super::browser_cdp`]: real JS rendering
+//!   via a locally configured headless Chromium (CDP), honest
+//!   `Unsupported` without `PRIMECORTEX_CHROMIUM`.
 
 use super::path::{optional_bool, optional_usize, required_string, truncate_line, truncate_middle};
 use super::web_html::{extract_title, html_to_text, inline_text};
@@ -189,42 +188,6 @@ impl Tool for WebSearchTool {
             "query": query,
             "results": results,
         })))
-    }
-}
-
-/// `browser.fetch` — honest placeholder for the planned browser
-/// automation phase. Always `Unsupported`, never a static fetch in
-/// disguise: JS-rendered pages need a real browser engine.
-pub struct BrowserFetchTool;
-
-#[async_trait]
-impl Tool for BrowserFetchTool {
-    fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: "browser.fetch".to_owned(),
-            description: "Fetch a URL through a real browser (JavaScript rendering). \
-                 NOT YET IMPLEMENTED — always returns Unsupported; use web.fetch for \
-                 static pages. UIs should hide or disable this tool until browser \
-                 automation lands in a later phase."
-                .to_owned(),
-            parameters: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "url": {"type": "string", "description": "http(s) URL to render in a browser."}
-                },
-                "required": ["url"],
-                "additionalProperties": false
-            }),
-            requires_approval: false,
-        }
-    }
-
-    async fn run(&self, _ctx: &ToolContext, _arguments: serde_json::Value) -> Result<ToolOutput> {
-        Err(PrimeCortexError::Unsupported(
-            "browser.fetch is not implemented yet: browser automation (JS rendering) \
-             follows in a later phase; use web.fetch for static pages"
-                .to_owned(),
-        ))
     }
 }
 
