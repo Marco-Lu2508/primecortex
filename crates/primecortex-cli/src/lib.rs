@@ -374,6 +374,16 @@ impl PersistedJob {
         }
     }
 
+    #[must_use]
+    fn with_runs(mut self, runs: Vec<PersistedRun>) -> Self {
+        if let Some(last) = runs.last() {
+            self.last_run = Some(last.started_at.clone());
+            self.status = Some(last.outcome.clone());
+        }
+        self.runs = runs;
+        self
+    }
+
     fn from_job_with_runs(job: &Job, runs: &[primecortex_orchestrate::RunRecord]) -> Self {
         let mut row = Self::from_job(job);
         row.runs = runs.iter().map(PersistedRun::from_record).collect();
@@ -466,9 +476,15 @@ impl FileJobStore {
                 .map_err(|e| anyhow::anyhow!("parse {}: {e}", path.display()))?;
             for row in persisted {
                 let job = row_to_job(&row)?;
-                // Capture history before the row moves into the store.
-                let runs: Vec<primecortex_orchestrate::RunRecord> =
-                    row.runs.iter().map(|r| r.to_record(&job.id)).collect();
+                // Capture history before the row moves into the store;
+                // rotate oversized histories down to the bound on load.
+                let runs: Vec<primecortex_orchestrate::RunRecord> = rotate_runs(
+                    row.runs.clone(),
+                    primecortex_orchestrate::DEFAULT_MAX_RUNS_PER_JOB,
+                )
+                .iter()
+                .map(|r| r.to_record(&job.id))
+                .collect();
                 store
                     .inner
                     .insert(job)
@@ -492,7 +508,14 @@ impl FileJobStore {
         let mut jobs: Vec<PersistedJob> = Vec::with_capacity(listed.len());
         for job in &listed {
             let runs = self.inner.runs_for(&job.id).unwrap_or_default();
-            jobs.push(PersistedJob::from_job_with_runs(job, &runs));
+            // Rotation on persist as well: the file never carries more
+            // than the newest N runs per job, even if the inner store
+            // was loaded from an already-oversized schedule.json.
+            let runs = rotate_runs(
+                runs.iter().map(PersistedRun::from_record).collect(),
+                primecortex_orchestrate::DEFAULT_MAX_RUNS_PER_JOB,
+            );
+            jobs.push(PersistedJob::from_job_with_runs(job, &[]).with_runs(runs));
         }
         let text = serde_json::to_string_pretty(&jobs)
             .map_err(|e| primecortex_orchestrate::ScheduleError::Job(e.to_string()))?;
@@ -512,6 +535,18 @@ impl FileJobStore {
         })?;
         Ok(())
     }
+}
+
+/// Persisted slice window: keep only the newest `limit` runs of a job
+/// (oldest dropped). Applied on load and on every persist, so an
+/// already-oversized `schedule.json` shrinks back to the bound even
+/// without new runs.
+fn rotate_runs(mut runs: Vec<PersistedRun>, limit: usize) -> Vec<PersistedRun> {
+    let excess = runs.len().saturating_sub(limit);
+    if excess > 0 {
+        runs.drain(..excess);
+    }
+    runs
 }
 
 fn row_to_job(row: &PersistedJob) -> anyhow::Result<Job> {
@@ -639,18 +674,92 @@ pub struct TickerConfig {
     pub default_cwd: String,
     /// Tick interval: due window width and sleep between checks.
     pub interval: Duration,
+    /// Maximum number of due jobs firing concurrently per tick
+    /// (bounded parallelism: one hanging turn must not block the
+    /// rest). `0` means unlimited. Default 4.
+    pub max_concurrent: usize,
+    /// Catch-up behaviour for slots missed while the ticker was
+    /// down. Default [`primecortex_orchestrate::CatchUpPolicy::FireOnce`]
+    /// (skip missed by default, fire once for the missed stretch).
+    pub catch_up: primecortex_orchestrate::CatchUpPolicy,
+    /// Previous tick instant (catch-up window lower bound). `None`
+    /// behaves like "one tick ago". The ticker updates this every
+    /// tick; tests set it explicitly.
+    pub previous_tick: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-/// Run every job due at `now` in the window `(now - tick, now]` once,
-/// as an agent turn each, recording history per job.
+impl TickerConfig {
+    /// Sensible defaults around provider/tools/cwd (sequential-safe
+    /// concurrency is opted into by the caller via `max_concurrent`).
+    #[must_use]
+    pub fn new(
+        provider: Arc<dyn Provider>,
+        tools: Arc<ToolRegistry>,
+        cfg: primecortex_core::AgentConfig,
+        approver: primecortex_core::agent::Approver,
+        default_cwd: impl Into<String>,
+        interval: Duration,
+    ) -> Self {
+        Self {
+            provider,
+            tools,
+            cfg,
+            approver,
+            default_cwd: default_cwd.into(),
+            interval,
+            max_concurrent: DEFAULT_MAX_CONCURRENT_JOBS,
+            catch_up: primecortex_orchestrate::CatchUpPolicy::FireOnce,
+            previous_tick: None,
+        }
+    }
+
+    /// Effective concurrency limit (`0` = unlimited).
+    fn concurrency(&self) -> usize {
+        self.max_concurrent
+    }
+
+    /// Override the parallel firing bound (`None` keeps the default;
+    /// `Some(0)` means unlimited).
+    #[must_use]
+    pub fn with_concurrency(mut self, value: Option<usize>) -> Self {
+        if let Some(n) = value {
+            self.max_concurrent = n;
+        }
+        self
+    }
+
+    /// Override the catch-up policy for missed slots.
+    #[must_use]
+    pub fn with_catch_up(mut self, policy: primecortex_orchestrate::CatchUpPolicy) -> Self {
+        self.catch_up = policy;
+        self
+    }
+}
+
+/// Default bound on concurrently firing due jobs per tick.
+pub const DEFAULT_MAX_CONCURRENT_JOBS: usize = 4;
+
+/// Run every job due at `now` once, as an agent turn each, recording
+/// history per job — in parallel, bounded by
+/// [`TickerConfig::max_concurrent`] (0 = unlimited).
 ///
+/// - Due set comes from the catch-up policy: with
+///   [`CatchUpPolicy::FireOnce`](primecortex_orchestrate::CatchUpPolicy::FireOnce)
+///   (default) slots missed while the ticker was down fire once for
+///   the whole stretch; `SkipMissed` keeps the legacy
+///   `(now - tick, now]` window; `CatchUp` replays up to `max_burst`
+///   slots per job.
 /// - Each job gets a fresh agent with the caller's approver (the CLI
 ///   passes deny-by-default for `schedule run` without `--approve-all`).
 /// - `cwd` per job: the job's own `cwd` override, else `default_cwd`.
 /// - The turn's history is not persisted as a chat session; only the
 ///   run record (start/finish/outcome/summary/duration) is, via the
 ///   registry's store (schedule.json for the CLI).
-/// - A failing turn records `failed` and does not stop later jobs.
+/// - A failing or hanging turn records `failed` (hanging only when
+///   it eventually returns/errors) and never blocks the other due
+///   jobs: they run concurrently under the semaphore bound, and a
+///   record failure for one job does not stop the others from being
+///   recorded/reported.
 ///
 /// `now` is injected (fake-clock testable); production passes
 /// `chrono::Utc::now()`.
@@ -659,77 +768,148 @@ pub async fn run_due_once(
     cfg: &TickerConfig,
     now: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<Vec<FiredJob>> {
+    let since = cfg
+        .previous_tick
+        .unwrap_or_else(|| now - chrono::Duration::from_std(cfg.interval).unwrap_or_default());
     let due = registry
-        .due_jobs(now, cfg.interval)
+        .due_jobs_since(since, now, cfg.interval, cfg.catch_up)
         .await
         .map_err(|e| anyhow::anyhow!("due_jobs: {e}"))?;
-    let mut fired = Vec::new();
-    for job in due {
-        let started = chrono::Utc::now();
-        let started_at = started;
-        let job_cwd = job
-            .payload
-            .cwd
-            .clone()
-            .unwrap_or_else(|| cfg.default_cwd.clone());
-        let session =
-            Session::new_draft(cfg.provider.slug(), cfg.provider.default_model(), &job_cwd);
-        let agent = primecortex_core::Agent::new(
-            Arc::clone(&cfg.provider),
-            Arc::clone(&cfg.tools),
-            cfg.cfg.clone(),
-        )
-        .with_approver(Arc::clone(&cfg.approver));
-        let ctx = primecortex_tools::ToolContext {
-            cwd: job_cwd.clone(),
-            session_id: session.id.to_string(),
-        };
-        let mut history: Vec<Message> = Vec::new();
-        let (outcome_kind, summary) = match agent
-            .run_turn(&mut history, job.payload.prompt.clone(), &ctx)
-            .await
-        {
-            Ok(out) => {
-                let status = if out.cancelled {
-                    RunOutcomeKind::Cancelled
-                } else {
-                    RunOutcomeKind::Success
+    fire_jobs(registry, cfg, due).await
+}
+
+/// Fire `due` jobs concurrently (bounded), recording each run.
+/// Split out for tests that want direct control over the due set.
+pub async fn fire_jobs(
+    registry: &JobRegistry,
+    cfg: &TickerConfig,
+    due: Vec<primecortex_orchestrate::Job>,
+) -> anyhow::Result<Vec<FiredJob>> {
+    use futures::StreamExt as _;
+    let limit = cfg.concurrency();
+    let semaphore = if limit == 0 {
+        None
+    } else {
+        Some(Arc::new(tokio::sync::Semaphore::new(limit)))
+    };
+    // Scoped concurrency (no spawn): each future borrows `registry`
+    // and `cfg` from this scope; `buffer_unordered` bounds how many
+    // are polled at once, the semaphore additionally caps the number
+    // of turns actually in flight. A hanging turn occupies one slot
+    // only — the remaining jobs still fire and record.
+    let buffer = if limit == 0 { usize::MAX } else { limit.max(1) };
+    let stream = futures::stream::iter(due)
+        .map(|job| {
+            let semaphore = semaphore.clone();
+            async move {
+                let _permit = match &semaphore {
+                    Some(sem) => Some(
+                        sem.acquire()
+                            .await
+                            .map_err(|e| anyhow::anyhow!("schedule semaphore closed: {e}"))?,
+                    ),
+                    None => None,
                 };
-                let mut text = out.text.clone();
-                if text.is_empty() {
-                    text = format!("(no text; tools: {})", out.tools_run.join(", "));
-                }
-                (status, text)
+                fire_one_turn(registry, cfg, &job).await
             }
-            Err(e) => (RunOutcomeKind::Failed, e.to_string()),
-        };
-        let finished_at = chrono::Utc::now();
-        let duration_ms = u64::try_from(
-            finished_at
-                .signed_duration_since(started_at)
-                .num_milliseconds()
-                .max(0),
-        )
-        .unwrap_or(0);
-        let status = outcome_label(outcome_kind).to_owned();
-        registry
-            .record_run(RunRecord {
-                job_id: job.id.clone(),
-                started_at,
-                finished_at: Some(finished_at),
-                outcome: outcome_kind,
-                summary: summary.clone(),
-                duration_ms: Some(duration_ms),
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("record run for {}: {e}", job.id))?;
-        fired.push(FiredJob {
-            job_id: job.id.clone(),
-            text: summary,
-            status,
-        });
+        })
+        .buffer_unordered(buffer);
+    let results: Vec<anyhow::Result<FiredJob>> = stream.collect().await;
+    let mut fired = Vec::new();
+    let mut first_err: Option<anyhow::Error> = None;
+    for result in results {
+        match result {
+            Ok(fired_job) => fired.push(fired_job),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
     }
+    // A record failure for one job surfaces once, without losing the
+    // other jobs' results.
+    if let Some(err) = first_err {
+        if fired.is_empty() {
+            return Err(err);
+        }
+        eprintln!("schedule ticker: one due job failed to record: {err}");
+    }
+    // Stable order for logs/tests: by job id (parallel completion
+    // order is nondeterministic).
+    fired.sort_by(|a, b| a.job_id.cmp(&b.job_id));
     Ok(fired)
+}
+
+/// Fire one job's turn and record its run. A failing turn records
+/// `failed`; a record failure propagates as `Err` (the caller keeps
+/// the other jobs' results).
+async fn fire_one_turn(
+    registry: &JobRegistry,
+    cfg: &TickerConfig,
+    job: &primecortex_orchestrate::Job,
+) -> anyhow::Result<FiredJob> {
+    let started_at = chrono::Utc::now();
+    let job_cwd = job
+        .payload
+        .cwd
+        .clone()
+        .unwrap_or_else(|| cfg.default_cwd.clone());
+    let session = Session::new_draft(cfg.provider.slug(), cfg.provider.default_model(), &job_cwd);
+    let agent = primecortex_core::Agent::new(
+        Arc::clone(&cfg.provider),
+        Arc::clone(&cfg.tools),
+        cfg.cfg.clone(),
+    )
+    .with_approver(Arc::clone(&cfg.approver));
+    let ctx = primecortex_tools::ToolContext {
+        cwd: job_cwd.clone(),
+        session_id: session.id.to_string(),
+    };
+    let mut history: Vec<Message> = Vec::new();
+    let (outcome_kind, summary) = match agent
+        .run_turn(&mut history, job.payload.prompt.clone(), &ctx)
+        .await
+    {
+        Ok(out) => {
+            let status = if out.cancelled {
+                RunOutcomeKind::Cancelled
+            } else {
+                RunOutcomeKind::Success
+            };
+            let mut text = out.text.clone();
+            if text.is_empty() {
+                text = format!("(no text; tools: {})", out.tools_run.join(", "));
+            }
+            (status, text)
+        }
+        Err(e) => (RunOutcomeKind::Failed, e.to_string()),
+    };
+    let finished_at = chrono::Utc::now();
+    let duration_ms = u64::try_from(
+        finished_at
+            .signed_duration_since(started_at)
+            .num_milliseconds()
+            .max(0),
+    )
+    .unwrap_or(0);
+    let status = outcome_label(outcome_kind).to_owned();
+    registry
+        .record_run(RunRecord {
+            job_id: job.id.clone(),
+            started_at,
+            finished_at: Some(finished_at),
+            outcome: outcome_kind,
+            summary: summary.clone(),
+            duration_ms: Some(duration_ms),
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("record run for {}: {e}", job.id))?;
+    Ok(FiredJob {
+        job_id: job.id.clone(),
+        text: summary,
+        status,
+    })
 }
 
 /// Foreground ticker: check for due jobs every `interval`, fire them
@@ -780,6 +960,11 @@ where
                     }
                     Err(e) => eprintln!("schedule ticker: tick failed: {e}"),
                 }
+                // Advance the catch-up cursor only *after* firing:
+                // slots missed during this tick's work are handled by
+                // the configured policy on the next tick, but this
+                // tick's own window must not collapse to empty.
+                cfg.previous_tick = Some(now);
             }
         }
     }
@@ -964,14 +1149,14 @@ mod tests {
         let now = chrono::Utc::now();
         let fired = run_due_once(
             &reg,
-            &TickerConfig {
-                provider: Arc::new(FakeProvider::text_only("ready")),
-                tools: Arc::new(primecortex_tools::builtin_registry()),
-                cfg: primecortex_core::AgentConfig::default(),
-                approver: deny_all_approver(),
-                default_cwd: "/tmp".to_owned(),
-                interval: Duration::from_secs(30),
-            },
+            &TickerConfig::new(
+                Arc::new(FakeProvider::text_only("ready")),
+                Arc::new(primecortex_tools::builtin_registry()),
+                primecortex_core::AgentConfig::default(),
+                deny_all_approver(),
+                "/tmp",
+                Duration::from_secs(30),
+            ),
             now,
         )
         .await
@@ -987,6 +1172,215 @@ mod tests {
         assert_eq!(runs[0].outcome, RunOutcomeKind::Success);
         let text = std::fs::read_to_string(dir.join(SCHEDULE_FILE_NAME)).expect("read");
         assert!(text.contains("\"status\": \"success\""), "got: {text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Provider whose stream hangs until released (per-prompt gate):
+    /// proves a hanging turn holds only its own slot.
+    struct GatedProvider {
+        hang_gate: std::sync::Arc<tokio::sync::Notify>,
+        entered: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl primecortex_provider::Provider for GatedProvider {
+        fn slug(&self) -> &str {
+            "gated"
+        }
+        fn default_model(&self) -> &str {
+            "gated-model"
+        }
+        async fn stream(
+            &self,
+            req: primecortex_provider::CompletionRequest,
+        ) -> primecortex_types::Result<
+            std::pin::Pin<
+                Box<
+                    dyn futures::Stream<
+                            Item = primecortex_types::Result<primecortex_provider::ProviderEvent>,
+                        > + Send,
+                >,
+            >,
+        > {
+            let prompt = req
+                .messages
+                .last()
+                .and_then(|m| m.content.first())
+                .map(|p| match p {
+                    primecortex_types::ContentPart::Text { text } => text.clone(),
+                    _ => String::new(),
+                })
+                .unwrap_or_default();
+            self.entered
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if prompt.contains("hang") {
+                self.hang_gate.notified().await;
+            }
+            use primecortex_provider::ProviderEvent;
+            let events = vec![
+                Ok(ProviderEvent::TextDelta(format!("echo:{prompt}"))),
+                Ok(ProviderEvent::Done {
+                    finish_reason: "stop".to_owned(),
+                    prompt_tokens: Some(1),
+                    completion_tokens: Some(1),
+                }),
+            ];
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn hanging_turn_does_not_block_other_due_jobs() {
+        use primecortex_provider::fake::FakeProvider;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pc-cli-parallel-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let reg = Arc::new(open_job_registry(&dir).expect("registry"));
+        let hang_job = reg
+            .create(NewJob::new("hang", "* * * * * *", "UTC", "hang please"))
+            .await
+            .expect("create hang");
+        let fast_job = reg
+            .create(NewJob::new("fast", "* * * * * *", "UTC", "fast please"))
+            .await
+            .expect("create fast");
+        let _ = FakeProvider::text_only("unused");
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider: Arc<dyn primecortex_provider::Provider> = Arc::new(GatedProvider {
+            hang_gate: Arc::clone(&gate),
+            entered: Arc::clone(&entered),
+        });
+        let cfg = TickerConfig::new(
+            provider,
+            Arc::new(primecortex_tools::builtin_registry()),
+            primecortex_core::AgentConfig::default(),
+            deny_all_approver(),
+            "/tmp",
+            Duration::from_secs(30),
+        )
+        .with_concurrency(Some(4));
+
+        // Fire both due jobs; the hanging one must not stop the fast
+        // one from completing + recording while it is still gated.
+        let hang_id = hang_job.id.clone();
+        let fast_id = fast_job.id.clone();
+        let reg2 = Arc::clone(&reg);
+        let cfg2 = cfg.clone();
+        let fire = tokio::spawn(async move {
+            let due = vec![
+                reg2.get(&hang_id).await.expect("hang job"),
+                reg2.get(&fast_id).await.expect("fast job"),
+            ];
+            fire_jobs(&reg2, &cfg2, due).await
+        });
+
+        // Wait until both streams were entered (or fail loudly).
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while entered.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "both turns must start concurrently (entered={})",
+                entered.load(std::sync::atomic::Ordering::SeqCst)
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The fast job's run is recorded even though the hang job's
+        // turn is still blocked on the gate.
+        let poll_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let runs = reg.runs_for(&fast_job.id).await.expect("fast runs");
+            if !runs.is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < poll_deadline,
+                "fast job must complete while hang job is gated"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            reg.runs_for(&hang_job.id)
+                .await
+                .expect("hang runs")
+                .is_empty(),
+            "hanging turn must not have recorded yet"
+        );
+
+        // Release the gate: the tick then completes with both results.
+        gate.notify_waiters();
+        let fired = tokio::time::timeout(Duration::from_secs(10), fire)
+            .await
+            .expect("fire must finish after release")
+            .expect("join")
+            .expect("fire jobs");
+        assert_eq!(fired.len(), 2, "both jobs fired: {fired:?}");
+        assert_eq!(
+            reg.runs_for(&hang_job.id).await.expect("hang runs").len(),
+            1
+        );
+        assert_eq!(
+            reg.runs_for(&fast_job.id).await.expect("fast runs").len(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn schedule_json_rotates_run_history() {
+        use primecortex_orchestrate::DEFAULT_MAX_RUNS_PER_JOB;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pc-cli-rotate-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let reg = open_job_registry(&dir).expect("registry");
+        let job = reg
+            .create(NewJob::new("rot", "* * * * * *", "UTC", "p"))
+            .await
+            .expect("create");
+        let total = DEFAULT_MAX_RUNS_PER_JOB + 7;
+        for i in 0..total {
+            reg.record_run(RunRecord {
+                job_id: job.id.clone(),
+                started_at: chrono::Utc::now(),
+                finished_at: Some(chrono::Utc::now()),
+                outcome: RunOutcomeKind::Success,
+                summary: format!("run-{i}"),
+                duration_ms: Some(1),
+            })
+            .await
+            .expect("record");
+        }
+        // In-memory view rotated...
+        let runs = reg.runs_for(&job.id).await.expect("runs");
+        assert_eq!(runs.len(), DEFAULT_MAX_RUNS_PER_JOB);
+        assert_eq!(
+            runs[0].summary,
+            format!("run-{}", total - DEFAULT_MAX_RUNS_PER_JOB)
+        );
+        // ... and schedule.json on disk carries at most N entries.
+        let doc: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(SCHEDULE_FILE_NAME)).expect("read"),
+        )
+        .expect("json");
+        let jobs = doc.as_array().expect("jobs array");
+        let persisted_runs = jobs[0]["runs"].as_array().expect("runs array");
+        assert_eq!(persisted_runs.len(), DEFAULT_MAX_RUNS_PER_JOB);
+        // Reopen: still bounded.
+        let reg2 = open_job_registry(&dir).expect("reopen");
+        assert_eq!(
+            reg2.runs_for(&job.id).await.expect("runs").len(),
+            DEFAULT_MAX_RUNS_PER_JOB
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

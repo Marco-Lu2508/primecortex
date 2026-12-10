@@ -3,11 +3,21 @@
 //! Both `web.fetch` and `web.search` talk to the network only through
 //! this module, so the SSRF posture lives in exactly one place:
 //!
-//! - Only `http`/`https` URLs are accepted.
+//! - Only `http`/`https` URLs are accepted, and only on the scheme's
+//!   default port (80/443) unless `allow_private_localhost` is set —
+//!   a public hostname on an unusual port is refused outright, so a
+//!   hostile zone cannot point a lookup at an internal service port.
 //! - Unless the caller passes `allow_private_localhost` (tests only),
 //!   requests to private, loopback, link-local, multicast, broadcast
-//!   or otherwise non-global addresses are refused. The check runs
-//!   for the initial URL and for every redirect target.
+//!   or otherwise non-global addresses are refused.
+//! - DNS resolution is pinned: every hop's hostname is resolved
+//!   through a [`DnsResolver`] seam *before* connecting, **every**
+//!   resolved address must be global (one private address poisons the
+//!   whole answer), and the connection is then forced onto a checked
+//!   address via reqwest's `resolve_to_addrs`. Host header and TLS
+//!   SNI still carry the original hostname, so virtual hosting works.
+//!   A DNS-rebinding attacker therefore cannot race check-vs-connect:
+//!   there is no second lookup. Redirect hops repeat resolve + check.
 //! - Redirects are followed manually so each hop re-runs the SSRF
 //!   check: a public URL that redirects to an internal address is
 //!   refused the same way.
@@ -15,19 +25,20 @@
 //!   `max_bytes`; oversized bodies fail loudly instead of silently
 //!   truncating (the model must never see a cut-off page as complete).
 //!
-//! Residual risk (honest): for non-literal hostnames the guard checks
-//! the *literal* host (`localhost`, `.local`, trailing-dot variants)
-//! but it does **not** resolve the name and pin the connection to a
-//! vetted address. A hostname that resolves to a private IP — whether
-//! by DNS rebinding (TTL trickery between check and connect) or by a
-//! hostile zone — therefore still reaches internal services. Closing
-//! that hole needs resolve-then-connect pinning (``resolve_to_addrs``
-//! at the client level plus per-hop re-validation), which is tracked
-//! as follow-up work; until then `web.fetch` must not be exposed to
-//! untrusted prompts pointing at attacker-controlled hostnames.
+//! Residual risk (honest): pinning closes check-vs-connect rebinding
+//! for the addresses returned by the resolver used for the check.
+//! reqwest's `resolve_to_addrs` pins the address list per
+//! `(hostname, port)`; if a redirect chain revisits a hostname on a
+//! different port, each hop builds its own client, so pinning is
+//! per-hop exact. What remains out of scope: an attacker who controls
+//! a *public* server (it can serve anything — that is the fetch's
+//! purpose), and TOCTOU inside the resolver itself (caching layers
+//! between us and the authoritative server are the resolver's own
+//! policy, not ours).
 
 use primecortex_types::{PrimeCortexError, Result};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Env var configuring the SearXNG-compatible search endpoint for
@@ -41,6 +52,7 @@ const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 \
 
 /// One completed HTTP GET: final status, final (post-redirect) URL,
 /// content type and the already size-capped body.
+#[derive(Debug)]
 pub(crate) struct HttpResponse {
     /// HTTP status code of the final response.
     pub(crate) status: u16,
@@ -50,6 +62,43 @@ pub(crate) struct HttpResponse {
     pub(crate) content_type: Option<String>,
     /// Response body (at most `max_bytes` long).
     pub(crate) body: Vec<u8>,
+}
+
+/// DNS resolution seam for the SSRF guard.
+///
+/// Production uses [`SystemResolver`] (`tokio::net::lookup_host`);
+/// tests inject a fake that maps names to fixture addresses without
+/// touching public DNS. Implementations must return *all* addresses
+/// they know for `host` — the guard refuses the hop when any one of
+/// them is non-global, so a partial answer cannot smuggle a private
+/// address past the check.
+pub(crate) trait DnsResolver: Send + Sync {
+    /// Resolve `host` (no port, no brackets) to socket addresses on
+    /// `port`.
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<SocketAddr>>> + Send + 'a>>;
+}
+
+/// Production resolver: the OS resolver via tokio.
+pub(crate) struct SystemResolver;
+
+impl DnsResolver for SystemResolver {
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<SocketAddr>>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let addrs = tokio::net::lookup_host((host, port)).await.map_err(|e| {
+                PrimeCortexError::Tool(format!("web: DNS lookup for `{host}` failed: {e}"))
+            })?;
+            Ok(addrs.collect())
+        })
+    }
 }
 
 /// Fetch `url` with a GET request, following at most `max_redirects`
@@ -63,19 +112,40 @@ pub(crate) async fn fetch_capped(
     max_redirects: usize,
     allow_private: bool,
 ) -> Result<HttpResponse> {
+    fetch_with_resolver(
+        url,
+        timeout,
+        max_bytes,
+        max_redirects,
+        allow_private,
+        Arc::new(SystemResolver),
+    )
+    .await
+}
+
+/// Fetch with an explicit DNS resolver seam (tests inject fakes;
+/// production passes [`SystemResolver`] via [`fetch_capped`]).
+pub(crate) async fn fetch_with_resolver(
+    url: &str,
+    timeout: Duration,
+    max_bytes: usize,
+    max_redirects: usize,
+    allow_private: bool,
+    resolver: Arc<dyn DnsResolver>,
+) -> Result<HttpResponse> {
     let parsed = parse_http_url(url)?;
     guard_url(&parsed, allow_private)?;
-
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout)
-        .user_agent(USER_AGENT)
-        .build()
-        .map_err(|e| PrimeCortexError::Tool(format!("web: cannot build HTTP client: {e}")))?;
 
     let mut current = parsed;
     let mut redirects_followed = 0usize;
     loop {
+        // Resolve + validate BEFORE connecting, then pin the client
+        // to a checked address for exactly this hop/host/port. A
+        // fresh client per hop keeps the pin exact across redirects
+        // to the same hostname on a different port.
+        let pinned = pin_addresses(&current, allow_private, resolver.as_ref()).await?;
+        let client = build_pinned_client(timeout, &current, pinned.as_deref())?;
+
         let response = client.get(current.clone()).send().await.map_err(|e| {
             if e.is_timeout() {
                 PrimeCortexError::Tool(format!(
@@ -147,6 +217,117 @@ pub(crate) async fn fetch_capped(
     }
 }
 
+/// Effective port of a URL (scheme default when unspecified).
+fn effective_port(url: &reqwest::Url) -> Option<u16> {
+    url.port_or_known_default()
+}
+
+/// Whether `port` may be used for `host` under the port policy:
+/// default ports only, unless `allow_private` (local tests hit a
+/// fixture server on an ephemeral port).
+fn port_allowed(url: &reqwest::Url, allow_private: bool) -> bool {
+    if allow_private {
+        return true;
+    }
+    let default = match url.scheme() {
+        "http" => 80,
+        "https" => 443,
+        _ => return false,
+    };
+    effective_port(url) == Some(default)
+}
+
+/// Resolve `url`'s host through `resolver`, validate every address
+/// against the global-IP policy, and return the pin list for reqwest.
+///
+/// - Literal IP hosts parse directly (no resolver call).
+/// - With `allow_private`, answers are returned unvalidated (still
+///   resolved through the seam and pinned, so tests exercise the
+///   exact production path) — the caller opted into local behaviour.
+/// - Otherwise every resolved address must be global; an empty
+///   answer or any non-global address refuses the hop.
+async fn pin_addresses(
+    url: &reqwest::Url,
+    allow_private: bool,
+    resolver: &dyn DnsResolver,
+) -> Result<Option<Vec<SocketAddr>>> {
+    let host = url.host_str().unwrap_or_default();
+    let port = effective_port(url).ok_or_else(|| {
+        PrimeCortexError::InvalidInput(format!(
+            "web: cannot determine port for {}",
+            redact_credentials(url)
+        ))
+    })?;
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        // Literal IP: already guarded by `guard_url`; pin it so
+        // reqwest never re-resolves anything.
+        if !allow_private && !is_global_ip(ip) {
+            return Err(PrimeCortexError::PermissionDenied(format!(
+                "web: refusing to fetch non-public host `{host}` (SSRF guard)"
+            )));
+        }
+        return Ok(Some(vec![SocketAddr::new(ip, port)]));
+    }
+    let addrs = resolver.resolve(host, port).await?;
+    if !allow_private {
+        validate_resolved(host, &addrs)?;
+    }
+    Ok(Some(addrs))
+}
+
+/// Validate one DNS answer: non-empty and every address global.
+/// One private address poisons the whole answer — a rebinding zone
+/// must not be able to hide a loopback address behind a public one.
+pub(crate) fn validate_resolved(host: &str, addrs: &[SocketAddr]) -> Result<()> {
+    if addrs.is_empty() {
+        return Err(PrimeCortexError::Tool(format!(
+            "web: DNS lookup for `{host}` returned no addresses"
+        )));
+    }
+    for addr in addrs {
+        if !is_global_ip(addr.ip()) {
+            return Err(PrimeCortexError::PermissionDenied(format!(
+                "web: refusing to fetch `{host}`: it resolves to non-public address {} \
+                 (SSRF guard, DNS pinning)",
+                addr.ip()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Build the per-hop client, pinning `url`'s host to `pinned` when
+/// given. `resolve_to_addrs` (reqwest 0.12 spelling of the classic
+/// "resolve override") keeps the original hostname for the `Host`
+/// header and TLS SNI/certificate verification.
+fn build_pinned_client(
+    timeout: Duration,
+    url: &reqwest::Url,
+    pinned: Option<&[SocketAddr]>,
+) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .user_agent(USER_AGENT);
+    if let Some(addrs) = pinned {
+        let host = url.host_str().unwrap_or_default().to_owned();
+        let port = effective_port(url).ok_or_else(|| {
+            PrimeCortexError::InvalidInput(format!(
+                "web: cannot determine port for {}",
+                redact_credentials(url)
+            ))
+        })?;
+        let pinned: Vec<SocketAddr> = addrs
+            .iter()
+            .map(|addr| SocketAddr::new(addr.ip(), port))
+            .collect();
+        builder = builder.resolve_to_addrs(&host, &pinned);
+    }
+    builder
+        .build()
+        .map_err(|e| PrimeCortexError::Tool(format!("web: cannot build HTTP client: {e}")))
+}
+
 /// Parse `url`, requiring an `http`/`https` scheme and a host.
 pub(crate) fn parse_http_url(url: &str) -> Result<reqwest::Url> {
     let parsed = reqwest::Url::parse(url)
@@ -168,6 +349,11 @@ pub(crate) fn parse_http_url(url: &str) -> Result<reqwest::Url> {
 }
 
 /// SSRF guard: refuse non-global targets unless `allow_private`.
+///
+/// Checks, in order: literal-host classification (`localhost`,
+/// `.local`, non-global literal IPs), then the port policy (only
+/// 80/443 without the flag). [`pin_addresses`] additionally resolves
+/// and validates every DNS answer before connecting.
 pub(crate) fn guard_url(url: &reqwest::Url, allow_private: bool) -> Result<()> {
     if allow_private {
         return Ok(());
@@ -177,6 +363,14 @@ pub(crate) fn guard_url(url: &reqwest::Url, allow_private: bool) -> Result<()> {
         return Err(PrimeCortexError::PermissionDenied(format!(
             "web: refusing to fetch non-public host `{host}` (SSRF guard); \
              private/loopback addresses are denied by default"
+        )));
+    }
+    if !port_allowed(url, allow_private) {
+        return Err(PrimeCortexError::PermissionDenied(format!(
+            "web: refusing to fetch {} on non-standard port {} (SSRF guard); \
+             only ports 80/443 are allowed by default",
+            redact_credentials(url),
+            effective_port(url).map_or_else(|| "?".to_owned(), |p| p.to_string())
         )));
     }
     Ok(())

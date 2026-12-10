@@ -7,6 +7,15 @@
 //!
 //! Schema v1: `sessions(id, parent_id, title, state, provider, model, cwd,
 //! created_at, updated_at)` + `messages(session_id, seq, payload_json)`.
+//! Schema v2 (hardening): `sessions.wire_id` + the
+//! [`acp_sessions`](https://sqlite.org/lang_createtable.html) mapping
+//! table keyed by the ACP wire id, so the ACP server resolves
+//! wire-id → stored session with an indexed O(1) lookup instead of
+//! scanning the full session list per turn/load. The migration is
+//! idempotent (`ALTER TABLE … ADD COLUMN` is probed via
+//! `PRAGMA table_info`, tables via `IF NOT EXISTS`) and backfills
+//! legacy rows whose title carries the old `acp:<wire-id>\u{1f}…`
+//! marker, so pre-hardening databases keep working.
 //! Messages are stored as exact `Message` JSON and replayed in `seq`
 //! order. `resume` returns `(Session, Vec<Message>)`; `fork` copies the
 //! transcript up to an index into a new session (original untouched).
@@ -34,7 +43,62 @@ CREATE TABLE IF NOT EXISTS messages (
     payload_json TEXT NOT NULL,
     PRIMARY KEY (session_id, seq)
 );
+CREATE TABLE IF NOT EXISTS acp_sessions (
+    wire_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE
+);
 ";
+
+/// Idempotent v1 -> v2 migration: add the `wire_id` column when the
+/// legacy schema lacks it, then backfill `acp_sessions` from legacy
+/// title markers (`acp:<wire-id>\u{1f}…`).
+fn migrate(conn: &Connection) -> Result<()> {
+    let has_wire_id: bool = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(sessions)")
+            .map_err(storage)?;
+        let cols = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(storage)?;
+        let mut found = false;
+        for col in cols {
+            if col.map_err(storage)? == "wire_id" {
+                found = true;
+            }
+        }
+        found
+    };
+    if !has_wire_id {
+        conn.execute("ALTER TABLE sessions ADD COLUMN wire_id TEXT", [])
+            .map_err(storage)?;
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_wire_id ON sessions (wire_id)",
+        [],
+    )
+    .map_err(storage)?;
+    // Backfill: legacy ACP rows carry the wire id in the title marker.
+    // `substr`/`instr` keep this in SQL (no full scan in Rust).
+    conn.execute(
+        "INSERT OR IGNORE INTO acp_sessions (wire_id, session_id)
+         SELECT substr(title, 5, instr(substr(title, 5), char(31)) - 1), id
+         FROM sessions
+         WHERE title LIKE 'acp:%' || char(31) || '%'
+           AND wire_id IS NULL",
+        [],
+    )
+    .map_err(storage)?;
+    conn.execute(
+        "UPDATE sessions SET wire_id = (
+             SELECT wire_id FROM acp_sessions WHERE acp_sessions.session_id = sessions.id
+         )
+         WHERE wire_id IS NULL
+           AND EXISTS (SELECT 1 FROM acp_sessions WHERE acp_sessions.session_id = sessions.id)",
+        [],
+    )
+    .map_err(storage)?;
+    Ok(())
+}
 
 /// SQLite-backed session persistence.
 pub struct SessionStore {
@@ -50,6 +114,7 @@ impl SessionStore {
             .map_err(storage)?;
         conn.execute_batch(SCHEMA)
             .map_err(|e| PrimeCortexError::Storage(format!("schema: {e}")))?;
+        migrate(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -136,6 +201,75 @@ impl SessionStore {
     /// Resume = load (exists for call-site clarity: continue this session).
     pub fn resume(&self, id: SessionId) -> Result<(Session, Vec<Message>)> {
         self.load(id)
+    }
+
+    /// Indexed O(1) lookup of the stored session for an ACP wire id
+    /// (secondary index `acp_sessions` + `sessions.wire_id`).
+    ///
+    /// Returns `Ok(None)` when the wire id is unknown — the common
+    /// "fresh session, no history yet" case, distinct from a storage
+    /// failure. Legacy title-marker rows are backfilled by the
+    /// migration at open, so they resolve here too.
+    pub fn find_by_wire_id(&self, wire_id: &str) -> Result<Option<(Session, Vec<Message>)>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let found: std::result::Result<String, rusqlite::Error> = conn.query_row(
+            "SELECT session_id FROM acp_sessions WHERE wire_id = ?1",
+            params![wire_id],
+            |row| row.get(0),
+        );
+        let session_id = match found {
+            Ok(sid) => sid,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+            Err(e) => return Err(storage(e)),
+        };
+        let id = session_id
+            .parse::<SessionId>()
+            .map_err(|_| PrimeCortexError::Storage("corrupt acp_sessions.session_id".to_owned()))?;
+        let session = load_session(&conn, id)?;
+        let messages = load_messages(&conn, id)?;
+        Ok(Some((session, messages)))
+    }
+
+    /// Record (or re-point) the wire-id → session mapping and stamp
+    /// `sessions.wire_id` for the indexed column lookup.
+    pub fn set_wire_id(&self, wire_id: &str, session_id: SessionId) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO acp_sessions (wire_id, session_id) VALUES (?1, ?2)
+             ON CONFLICT(wire_id) DO UPDATE SET session_id = excluded.session_id",
+            params![wire_id, session_id.to_string()],
+        )
+        .map_err(storage)?;
+        conn.execute(
+            "UPDATE sessions SET wire_id = ?1 WHERE id = ?2",
+            params![wire_id, session_id.to_string()],
+        )
+        .map_err(storage)?;
+        Ok(())
+    }
+
+    /// Ensure a persisted (possibly empty) session row exists for
+    /// `wire_id`, creating + mapping a fresh draft session when none
+    /// is known. This is the `session/new` persistence marker: an
+    /// empty session survives a restart and `session/load` succeeds
+    /// on it (empty history) instead of failing with `-32602`.
+    ///
+    /// Idempotent: an existing mapping (even with a non-empty
+    /// transcript) is returned unchanged and never truncated.
+    pub fn ensure_wire_session(&self, wire_id: &str, template: &Session) -> Result<Session> {
+        if let Some((session, _)) = self.find_by_wire_id(wire_id)? {
+            return Ok(session);
+        }
+        let mut session = template.clone();
+        if wire_id.is_empty() {
+            return Err(PrimeCortexError::InvalidInput(
+                "wire_id must not be empty".to_owned(),
+            ));
+        }
+        session.title = Some(format!("acp:{wire_id}\u{1f}"));
+        self.save(&session, &[])?;
+        self.set_wire_id(wire_id, session.id)?;
+        Ok(session)
     }
 
     /// Fork: create a new session copying the parent's transcript up to
@@ -461,6 +595,93 @@ mod tests {
             let (_, back) = store.load(s.id).expect("load");
             assert_eq!(back, msgs);
         }
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn wire_id_index_roundtrip_and_empty_session() {
+        let store = SessionStore::in_memory().expect("store");
+        // Unknown wire id -> Ok(None), not an error.
+        assert!(store.find_by_wire_id("nope").expect("lookup").is_none());
+
+        // Empty marker session (session/new before any prompt).
+        let template = session();
+        let created = store
+            .ensure_wire_session("pc-empty", &template)
+            .expect("ensure");
+        let (back, msgs) = store
+            .find_by_wire_id("pc-empty")
+            .expect("lookup")
+            .expect("mapped");
+        assert_eq!(back.id, created.id);
+        assert!(msgs.is_empty(), "empty session has no transcript yet");
+
+        // Idempotent: second ensure returns the same row, no truncation.
+        store.save(&created, &[Message::user("hi")]).expect("save");
+        let again = store
+            .ensure_wire_session("pc-empty", &session())
+            .expect("ensure again");
+        assert_eq!(again.id, created.id);
+        let (_, msgs) = store.load(created.id).expect("load");
+        assert_eq!(msgs.len(), 1, "ensure must never truncate history");
+
+        // set_wire_id re-points the mapping (persist_turn path).
+        let other = session();
+        store.save(&other, &[]).expect("save other");
+        store.set_wire_id("pc-empty", other.id).expect("repoint");
+        let (back, _) = store
+            .find_by_wire_id("pc-empty")
+            .expect("lookup")
+            .expect("mapped");
+        assert_eq!(back.id, other.id);
+    }
+
+    #[test]
+    fn legacy_title_marker_is_backfilled_on_open() {
+        // Build a v1-shaped DB by hand (no wire_id column, no
+        // acp_sessions table) with a legacy ACP title marker, then
+        // reopen through SessionStore: migration must backfill.
+        let dir = std::env::temp_dir().join(format!(
+            "pc-session-legacy-{}-{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        {
+            let conn = Connection::open(&dir).expect("raw open");
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY, parent_id TEXT, title TEXT,
+                    state TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+                    cwd TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE messages (
+                    session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL, PRIMARY KEY (session_id, seq)
+                 );",
+            )
+            .expect("v1 schema");
+            let id = uuid::Uuid::new_v4().to_string();
+            conn.execute(
+                "INSERT INTO sessions VALUES (?1, NULL, ?2, 'idle', 'fake', 'm', '/tmp', 1, 1)",
+                params![id, "acp:pc-legacy\u{1f}hello"],
+            )
+            .expect("insert legacy row");
+        }
+        let store = SessionStore::open(&dir).expect("migrating open");
+        let (found, msgs) = store
+            .find_by_wire_id("pc-legacy")
+            .expect("lookup")
+            .expect("legacy row backfilled into the index");
+        assert_eq!(found.provider, "fake");
+        assert!(msgs.is_empty());
+        // Migration is idempotent: reopening again still works.
+        let store2 = SessionStore::open(&dir).expect("second open");
+        assert!(
+            store2
+                .find_by_wire_id("pc-legacy")
+                .expect("lookup")
+                .is_some()
+        );
         let _ = std::fs::remove_file(&dir);
     }
 }

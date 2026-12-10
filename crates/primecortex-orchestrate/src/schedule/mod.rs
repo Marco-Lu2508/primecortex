@@ -15,6 +15,6 @@ pub use cron::{CronSchedule, MAX_SEARCH_DAYS, next_run, parse_zone};
 pub use error::{ScheduleError, ScheduleResult};
 pub use heartbeat::{Heartbeat, MIN_HEARTBEAT_INTERVAL};
 pub use registry::{
-    InMemoryJobStore, Job, JobId, JobPayload, JobRegistry, JobState, JobStore, NewJob,
-    RunOutcomeKind, RunRecord,
+    CatchUpPolicy, DEFAULT_CATCH_UP_BURST, DEFAULT_MAX_RUNS_PER_JOB, InMemoryJobStore, Job, JobId,
+    JobPayload, JobRegistry, JobState, JobStore, NewJob, RunOutcomeKind, RunRecord,
 };
