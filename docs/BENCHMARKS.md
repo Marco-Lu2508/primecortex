@@ -27,7 +27,7 @@ Regression gate once a baseline exists: > 10 % worse = red
 
 ## Results
 
-Stand: 2026-12-09. Machine: shared Linux host (do not treat these as
+Stand: 2026-12-10. Machine: shared Linux host (do not treat these as
 reference-machine numbers until repeated on the reference machine).
 
 ### PrimeCortex (this repo)
@@ -35,10 +35,10 @@ reference-machine numbers until repeated on the reference machine).
 | Metric | Value | Status | Method / note |
 | --- | --- | --- | --- |
 | Offline eval mean (fake scenarios) | — | nicht gemessen (run `primecortex eval`) | Deterministic fake-provider scenarios; exit 0 at mean ≥ 0.5 gate in the CLI. Record the actual mean here after a run. |
-| Cold start (median of 5) | 9 ms | gemessen 2026-12-09 (debug) | `primecortex_eval::perf::measure_cold_start_median` (`primecortex repl`, EOF stdin) on the unoptimized debug binary (`cargo build -p primecortex-cli`, CARGO_PROFILE_DEV_DEBUG=0) — see Run log for all samples, date and environment. Budget < 100 ms. A release-profile number is still **nicht gemessen** (no release build in this wave). |
+| Cold start (median of 5) | 9 ms debug (2026-12-09) · **7 ms release (2026-12-10)** | gemessen | Debug: `measure_cold_start_median` on the unoptimized binary — see Run log pass 1/2. Release: `cargo build --release -p primecortex-cli --bin primecortex`, then `primecortex_eval::perf::measure_cold_start_median(binary, 5)` on `primecortex repl` with EOF stdin — samples 9, 8, 9, 8, 7 ms → median 7 ms (run log 2026-12-10, load ~8.1). Budget < 100 ms. Shared/loaded host: repeat on the reference machine before treating either number as a budget proof. |
 | Turn latency (fake, harness overhead) | — | nicht gemessen | `measure_latency`; excludes provider TTFT by construction. |
 | Tokens / task (live model) | — | nicht gemessen | Needs an opt-in live run (Ember worker route); fake tokens are nominal. |
-| Binary size (release, stripped) | — | nicht gemessen | CI artifact size once release builds exist. |
+| Binary size (release, as built locally) | **17 285 984 bytes** (2026-12-10) | gemessen | `cargo build --release -p primecortex-cli --bin primecortex` on this host, `stat` size of the resulting ELF (unstripped local build; no `[profile.release]` strip setting in the workspace). The published v0.1.0 tarballs are 6 777 210 bytes (x86_64) / 6 472 875 bytes (aarch64) **compressed** — not the same quantity. Budget < 25 MB. |
 | Idle RSS | — | nicht gemessen | After `primecortex repl` start, no session. Budget < 60 MB. |
 | Cache-hit rate (50-turn session) | — | nicht gemessen | From provider usage ledger (`cache_read_input_tokens`) on a live run. |
 
@@ -68,3 +68,4 @@ add a new row instead.
 | --- | --- | --- | --- |
 | 2026-12-09 | — | — | Template created; all values above honestly "nicht gemessen". First real rows land with the Phase-3 eval report. |
 | 2026-12-09 | shared Linux host (`Linux 6.8.0-151-generic`, rustc 1.100.1, load ~4.2-4.7, 14 cores) | `cargo build -p primecortex-cli --bin primecortex` (debug profile, `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_INCREMENTAL=0`), then a throwaway probe binary calling `primecortex_eval::perf::measure_cold_start` / `measure_cold_start_median(path, 5)` on `primecortex repl` with EOF stdin | Cold start, pass 1: samples 13, 8, 8, 10, 11 ms → **median 9 ms**. Pass 2 (warm page cache, same binary, same minute): 8, 8, 9, 9, 8 ms → median 8 ms. The table above cites pass 1. Debug profile only — **no release-profile number was measured** (release builds are out of scope for this wave); repeat on the reference machine before treating either pass as a budget proof. |
+| 2026-12-10 | shared Linux host (`Linux 6.8.0-151-generic`, rustc 1.100.1, load ~6.6–8.1, 14 cores) | `cargo build --release -p primecortex-cli --bin primecortex` (release profile), then a throwaway probe calling `primecortex_eval::perf::measure_cold_start` ×5 + `measure_cold_start_median(path, 5)` on `primecortex repl` with EOF stdin | Release cold start: samples 9, 8, 9, 8, 7 ms → **median 7 ms** (7.076 ms). A second identical probe run in the same minute: 10, 8, 7, 8, 8 ms → median 7 ms (7.354 ms). An independent Python spawn-and-close-stdin timing of the same binary gave median 6.4 ms (pass 1: 15.8, 6.3, 5.9, 6.4, 7.3 ms) and 6.9 ms warm — same order, cited table value is the `measure_cold_start_median` result (7 ms). Binary size: **17 285 984 bytes** (`stat`, ELF, sha256 `eed184b5…cc60de89ec3f08`), unstripped local release build. Host was loaded (load ~8) — repeat on the reference machine before treating this as a budget proof. |

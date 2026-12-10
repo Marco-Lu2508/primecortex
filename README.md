@@ -8,9 +8,12 @@ workspace. Muse Ember 1.1 via any OpenAI-compatible endpoint is the
 built-in live default; without an API key it runs on a deterministic fake
 provider, fully offline.
 
-> Status: **v0.1.0 tagged** (2026-12-10). APIs are unstable. See
-> `docs/ROADMAP.md` for what is done and what is deliberately still open —
-> this README claims nothing the tree does not contain.
+> Status: **v0.1.0 tagged** (2026-12-10, tag `bdbc159`); `main` has since
+> gained the wave-4 surface described below (PTY/CDP/MCP-HTTP, SSRF DNS
+> pinning, parallel scheduler, full TUI) — that surface is **not** in the
+> v0.1.0 release tarballs yet and ships with the next release. APIs are
+> unstable. See `docs/ROADMAP.md`; this README claims nothing the tree on
+> `main` does not contain.
 
 ## Install
 
@@ -92,7 +95,7 @@ deliberate: tests and probes must never spend a real model call by accident.
 | --- | --- |
 | `run "<prompt>"` | One turn, prints reply + tools run + usage + `session: <id>`, persists the session. |
 | `repl` / `chat [<session-id>]` | Line REPL; optional id resumes that session. Empty line or Ctrl-C exits. |
-| `tui [<session-id>]` | ratatui TUI: session list, streaming transcript, composer, keyboard approvals. Needs a TTY on stdin **and** stdout; without one it prints a hint and exits 0. |
+| `tui [<session-id>]` | ratatui TUI: session list, streaming transcript (markdown-light, dimmed collapsible thinking rows), auto-resizing multiline composer (Shift+Enter), slash commands (`/help /new /sessions /fork /delete /model /reasoning /tools /clear /quit`), mouse wheel/clicks, keyboard approvals. Needs a TTY on stdin **and** stdout; without one it prints a hint and exits 0. |
 | `acp` | ACP stdio server (newline-delimited JSON-RPC; stdout is the wire, logs go to stderr). |
 | `serve [--acp]` | Same ACP server; Dirigent launches `primecortex acp`, `serve --acp` is accepted too. |
 | `sessions list` | List persisted sessions (id, updated, provider, model, title). |
@@ -111,12 +114,14 @@ deliberate: tests and probes must never spend a real model call by accident.
 | `skills select "<prompt>"` | Active skills matching the prompt, with scores. |
 | `skills show <name>` | Print the skill document. |
 | `skills promote <name> --score E` | Promote to active only if `E` clears the gate (≥ 0.7 and beats any incumbent) — refused without a score. |
+| `voice status` | Offline STT/TTS configuration probe (`PRIMECORTEX_WHISPER_BIN`/`_MODEL`, `PRIMECORTEX_TTS_VOICE`): prints what is set and present. Never calls a model. |
 | `schedule list` / `schedule next` | Persisted cron jobs with next run; the next upcoming run overall. |
 | `schedule add "<label>" "<cron>" "<zone>" "<prompt>"` | Add a job (IANA zone, e.g. `Europe/Berlin`). |
-| `schedule run [--interval SECONDS]` | Foreground ticker (default 30 s): fires due jobs as agent turns, persists run history in `schedule.json`, Ctrl-C stops cleanly. Deny-by-default approvals unless `--approve-all`. |
+| `schedule run [--interval SECONDS] [--max-concurrent N] [--catch-up skip\|once\|catch-up]` | Foreground ticker (default 30 s): fires due jobs as agent turns **in parallel** (bounded, default 4 concurrent; `0` = unlimited), catch-up policy for slots missed while down (default: fire once for the stretch), persists run history in `schedule.json` (newest 20 runs per job), Ctrl-C stops cleanly. Deny-by-default approvals unless `--approve-all`. |
 | `eval` / `bench` | Run the built-in offline scenarios (`Scenario::builtin()`, currently the `text-turn` scenario) against the fake provider; exit 1 if the mean score is < 0.5. |
 
-Approval policy: gated tools (`shell.run`, `git.commit`) need approval.
+Approval policy: gated tools (`shell.run`, `shell.open`, `shell.write`,
+`git.commit`) need approval.
 `--approve-all` allows them, `--deny-gated` refuses them, otherwise a TTY
 prompts (`y`/`yes` only) and non-TTY stdin denies silently — headless-safe.
 
@@ -135,9 +140,9 @@ schedule.json            cron jobs + run history (last_run/status/runs)
 
 ## Tools
 
-All registered by `builtin_registry()` (13 tools). Paths are confined to the
-workspace cwd; `shell.run` additionally scrubs secret-looking environment
-variables and redacts secrets in output.
+All registered by `builtin_registry()` (18 tools). Paths are confined to the
+workspace cwd; `shell.run` and the PTY shell additionally scrub
+secret-looking environment variables and redact secrets in output.
 
 | Tool | Approval | Notes |
 | --- | --- | --- |
@@ -146,25 +151,31 @@ variables and redacts secrets in output.
 | `fs.edit` | — | Replace exactly one occurrence of `old_string`; fails on 0 or >1 hits. |
 | `fs.ls` | — | Recursive listing (hidden included, `.git` skipped). |
 | `fs.grep` | — | Recursive text search; `.gitignore`-aware coarsely, binary files skipped, `literal: true` for substrings. |
-| `shell.run` | **yes** | Foreground `sh -c` in a confined subdir, timeout default 30 s (max 600), output truncated (30 000 chars/stream). **No PTY and no OS sandbox**: the shell can still reference absolute paths — containment is approval policy, not kernel confinement. |
+| `shell.run` | **yes** | Foreground `sh -c` in a confined subdir, timeout default 30 s (max 600), output truncated (30 000 chars/stream). **No OS sandbox**: the shell can still reference absolute paths — containment is approval policy, not kernel confinement. |
+| `shell.open` / `shell.write` | **yes** | Interactive PTY sessions (`portable-pty`): a login-ish `/bin/sh` on a real pseudo-terminal, so prompts, line editing and `cd`/`pwd` state behave like a terminal. Sessions are keyed to the owning agent session, `cwd` confined, env scrubbed like `shell.run`, output ring-capped (200 000 chars). |
+| `shell.read` / `shell.kill` | — | Drain buffered PTY output (consuming) / kill the session's process group (SIGTERM, then SIGKILL after a grace period, reaped — no zombies). Reading/killing your own session is not gated. |
 | `git.status` / `git.diff` / `git.log` | — | Via the `git` CLI, argv-only (no shell). |
 | `git.commit` | **yes** | Stages listed `paths` (mutually exclusive with `all: true` → `git commit -a`), or commits what is already staged. Optional `expected_branch` guard; refuses detached HEAD; **never pushes**; reports branch + new sha. |
-| `web.fetch` | — | HTTP(S) GET → text (HTML reduced to text). SSRF-guarded: private/loopback/link-local refused unless `allow_private_localhost`. Redirects default 5 (max 20), body default 1 MiB (max 16 MiB), timeout default 20 s (max 120). |
-| `web.search` | — | SearXNG-compatible endpoint from `$PRIMECORTEX_WEB_SEARCH_URL` (`?format=json&q=…`). Without a configured endpoint it returns an honest `Unsupported` — never fabricated results. |
-| `browser.fetch` | — | Real headless-Chromium rendering (CDP) when the local binary is named by `PRIMECORTEX_CHROMIUM` (no download, nothing bundled). Without that env var it returns an honest `Unsupported` naming it — never a static fetch in disguise; use `web.fetch` for static pages. |
+| `web.fetch` | — | HTTP(S) GET → text (HTML reduced to text). SSRF-guarded **with DNS pinning**: each hop's hostname is resolved before connecting, every resolved address must be global (one private address poisons the answer), and the connection is forced onto a checked address (`resolve_to_addrs`, Host/SNI intact) — no check-vs-connect rebinding race. Private/loopback/link-local refused unless `allow_private_localhost` (tests only); only ports 80/443 without the flag. Redirects default 5 (max 20), body default 1 MiB (max 16 MiB), timeout default 20 s (max 120). |
+| `web.search` | — | SearXNG-compatible endpoint from `$PRIMECORTEX_WEB_SEARCH_URL` (`?format=json&q=…`), fetched through the same SSRF/DNS-pinning path. Without a configured endpoint it returns an honest `Unsupported` — never fabricated results. |
+| `browser.fetch` | — | Real JS rendering when `PRIMECORTEX_CHROMIUM` names a locally installed Chromium/Chrome binary: spawns it headless, drives it over CDP (loopback WebSocket), navigates and extracts rendered text + title; the browser is killed and reaped after every call (one page per call, no screenshots/interaction). Without the env var (or a missing binary) it returns an honest `Unsupported` naming the var — never a static fetch in disguise. The SSRF guard applies to the start URL; redirects inside the browser are the renderer's, not re-guarded (documented residual risk). |
+| `voice.transcribe` | — | Runs a locally configured `whisper.cpp` (`PRIMECORTEX_WHISPER_BIN` + `PRIMECORTEX_WHISPER_MODEL`, timeout default capped at 120 s) when both files exist; otherwise honest `Unsupported` naming what is missing. `primecortex voice status` probes the configuration (incl. `PRIMECORTEX_TTS_VOICE`, status only — no TTS backend is wired). |
 | `image.read` | — | Local image inspection: format/media type, pixel dimensions (header parse), byte size, capped base64 preview (default 64 KiB, max 1 MiB; 0 = none). The file stays local — no upload, no OCR/vision model. Non-images rejected by magic bytes; 16 MiB file cap. |
 | `diff.view` | — | Per-file read-only review diff (`path`, optional `staged`/`ref`) with additions/deletions counts; same argv-only `git diff` plumbing as `git.diff`. |
 | `code.exec` | **yes** | Snippet execution (python/sh/node) **only** through an operator-configured sandbox launcher named by `PRIMECORTEX_CODE_SANDBOX` (temp workdir, scrubbed env, timeout, output caps; isolation itself is the launcher's job). Without it: honest `Unsupported`, runs nothing — never faked unsandboxed. |
 
 ### MCP
 
-`primecortex-tools` ships an MCP stdio client (rmcp) with a TOML config
-(`[servers.<name>]` tables: `command`, `args`, `env`, `exposure`, per-tool
-overrides). Tools of a server expose as `mcp.<server>.<tool>`. Only
+`primecortex-tools` ships an MCP client (rmcp) over **stdio and streamable
+HTTP** with a TOML config (`[servers.<name>]` tables: either `command`/`args`/`env`
+(stdio) or a `[servers.<name>.transport]` table with `kind = "http"`, `url` and
+an optional bearer `auth_header`, plus `exposure` and per-tool overrides).
+Tools of a server expose as `mcp.<server>.<tool>`. Only
 `exposure = "direct"` registers tools today; `deferred`, `codemode` and
 `hidden` parse and validate but are refused honestly at registration time.
 The release tarball includes `primecortex-mcp-fake`, a fixture MCP server
-used by the client tests.
+used by the client tests; the HTTP transport is tested against a real
+loopback streamable-HTTP fixture server.
 
 Honest wiring state: the `primecortex` binary loads
 `<data-dir>/mcp.toml` in `run`/`repl`/`tui`/`acp`/`schedule run`
@@ -191,6 +202,8 @@ uses `GET /models` where the provider supports it.
 | `PRIMECORTEX_REASONING` | `max` |
 | `PRIMECORTEX_DATA_DIR` | see "Data directory" above |
 | `PRIMECORTEX_WEB_SEARCH_URL` | unset → `web.search` returns `Unsupported` |
+| `PRIMECORTEX_CHROMIUM` | unset → `browser.fetch` returns `Unsupported` (no browser is downloaded or bundled) |
+| `PRIMECORTEX_WHISPER_BIN` / `PRIMECORTEX_WHISPER_MODEL` | unset → `voice.transcribe` returns `Unsupported`; `voice status` reports what is missing |
 
 `--model` / `--reasoning` override per invocation. Keys are read from the
 environment only and never logged.
@@ -228,22 +241,34 @@ tools run locally in the session workspace. Details:
   incumbent (`skills promote --score`). Extraction from transcripts is a
   heuristic (`extract_candidate`), **not** model-assisted distillation yet.
 - **Scheduling**: persisted cron registry (IANA zones) plus the foreground
-  `schedule run` ticker that fires due jobs as agent turns and records
-  history. `Heartbeat` exists as library data/math only — no heartbeat
-  ticker fires it, and the CLI has no heartbeat command.
+  `schedule run` ticker: due jobs fire as agent turns **in parallel**
+  (bounded by `--max-concurrent`, default 4), slots missed while the
+  ticker was down follow the `--catch-up` policy (`once` by default), and
+  the newest 20 runs per job persist (`last_run`/`status`/`runs`).
+  `Heartbeat` exists as library data/math only — no heartbeat ticker
+  fires it, and the CLI has no heartbeat command.
 - **Subagents**: parallel wave execution (`run_wave`) exists in
   `primecortex-orchestrate` as a library; the CLI has no wave command yet.
+- **ACP sessions**: the wire-id → session mapping is a store column backed
+  by a secondary index (idempotent v1→v2 migration with legacy title-marker
+  backfill), so empty ACP sessions survive a restart and load/resume is a
+  lookup, not a title scan.
 
 ## What does not exist (yet)
 
 No invented features: no vector memory, no OS sandbox for `shell.run`
-(policy/approval confinement only, no PTY), no real browser automation
-(`browser.fetch` is `Unsupported`), no voice dictation/TTS, no web UI served
-by the binary (`serve` is the ACP stdio server), no Bedrock transport, no
-model-assisted skill distillation, no cross-harness benchmark results.
-Benchmarks are logged honestly in `docs/BENCHMARKS.md` (the one measured
-value today: debug-build median cold start 9 ms over 5 runs on a shared
-host, 2026-12-09 — no release-profile number yet).
+(policy/approval confinement only; the PTY shell is a real terminal but
+not a sandbox either), no browser download/bundling (`browser.fetch` needs
+a locally installed Chromium via `PRIMECORTEX_CHROMIUM`), no TTS backend
+(`PRIMECORTEX_TTS_VOICE` is status-only), no voice dictation beyond the
+local whisper.cpp hook, no web UI served by the binary (`serve` is the ACP
+stdio server), no Bedrock transport, no model-assisted skill
+distillation, no cross-harness benchmark results.
+Benchmarks are logged honestly in `docs/BENCHMARKS.md` (measured so far:
+debug-build median cold start 9 ms and release-build median cold start
+7 ms, each over 5 runs on a shared host, 2026-12-09 / 2026-12-10; release
+binary 17 285 984 bytes as built locally — see BENCHMARKS.md for method,
+load and caveats).
 
 ## Architecture
 
@@ -251,14 +276,14 @@ host, 2026-12-09 — no release-profile number yet).
 crates/
   primecortex-types       shared domain types (sessions, tools, memory, skills)
   primecortex-provider    Provider trait; OpenAI-compatible, Responses, Anthropic Messages, fake; retries; role routing
-  primecortex-tools       Tool trait + built-ins (fs, shell, git, web, browser placeholder) + MCP stdio client bridge
+  primecortex-tools       Tool trait + built-ins (fs, shell incl. PTY sessions, git, web fetch/search with SSRF DNS pinning, CDP browser.fetch, voice hook) + MCP stdio/streamable-HTTP client bridge
   primecortex-memory      SQLite store: FTS5 hybrid recall + knowledge-graph edges
   primecortex-skills      SKILL.md format, heuristic extraction, eval-gated promotion
   primecortex-core        Think-Act-Observe loop, compaction, guardrails, approvals, session store
   primecortex-orchestrate subagent waves (library), cron registry + heartbeats (library data)
   primecortex-acp         ACP stdio server for Dirigent
   primecortex-eval        offline eval scenarios, promotion/rank evals, perf measurement helpers
-  primecortex-cli         `primecortex` binary: run/repl/tui/acp/serve + sessions/models/doctor/memory/skills/schedule/eval/bench
+  primecortex-cli         `primecortex` binary: run/repl/tui/acp/serve + sessions/models/doctor/voice/memory/skills/schedule/eval/bench
 ```
 
 Principles: **eval-driven learning** (no skill ships without a measured

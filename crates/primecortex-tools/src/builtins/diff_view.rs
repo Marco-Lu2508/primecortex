@@ -45,12 +45,12 @@ impl Tool for DiffViewTool {
         let path_arg = optional_string(&arguments, "path")?;
         let staged = optional_bool(&arguments, "staged", false)?;
         let reference = optional_string(&arguments, "ref")?;
-        if let Some(r) = &reference {
-            if r.starts_with('-') {
-                return Err(PrimeCortexError::InvalidInput(format!(
-                    "argument `ref` must not start with '-': {r:?}"
-                )));
-            }
+        if let Some(r) = &reference
+            && r.starts_with('-')
+        {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "argument `ref` must not start with '-': {r:?}"
+            )));
         }
         let (diff, rel_path) = run_git_diff_for_path(
             &ctx.cwd,

@@ -4,9 +4,12 @@ Principle: every wave ends green (`fmt`, `clippy -D warnings`, `cargo test`)
 and demonstrable from the CLI. Builders run as parallel subagent waves;
 the lead integrates.
 
-Stand for the Phase 2/3 sections below: `main` @ `bdbc159` (2026-12-10),
-i.e. after the platform, runtime, TUI, web and release waves. Every claim
-here was checked against the tree, not against plan text.
+Stand for the Phase 2/3 sections below: `main` @ `60f5637` (2026-12-10),
+i.e. after the platform, runtime, TUI, web, release and wave-4 surfaces /
+hardening waves. **The `v0.1.0` tag (`bdbc159`) predates wave 4** — the
+PTY/CDP/MCP-HTTP/SSRF-pinning/TUI-v2/parallel-scheduler surface below is
+on `main` only and ships with the next release (v0.2.0). Every claim here
+was checked against the tree, not against plan text.
 
 ## Phase 0 — Scaffold (done)
 
@@ -20,8 +23,8 @@ here was checked against the tree, not against plan text.
 Verified against the tree — not against the CLI strings:
 
 - [x] `shell.run` (foreground, approval-gated, secret-env scrubbed; tool
-  output secret-redacted fail-closed in the core loop; **no PTY** — the
-  `sh -c` confinement is policy/approval, not an OS sandbox),
+  output secret-redacted fail-closed in the core loop; the `sh -c`
+  confinement is policy/approval, not an OS sandbox),
   `fs.write`/`fs.edit`, `git.status/diff/log`. (`git.commit` is **not**
   registered here; it belongs to the parallel runtime wave and is not
   claimed before it merges.)
@@ -70,6 +73,49 @@ Verified against the tree — not against the CLI strings:
   list/select/promote/show`, `schedule list/next/add/run`, plus
   `tui`, `acp`/`serve`, `eval`/`bench` (see README).
 
+## Phase 1.6 — Wave-4 surfaces & hardening (done on `main` @ `60f5637`, 2026-12-10; not in the `v0.1.0` tag)
+
+- [x] Full TUI (`0f24d84`): multiline composer (Shift+Enter, auto-resize
+  ≤ 6 rows, ↑/↓ history with draft restore), slash commands
+  (`/help /new /sessions /fork /delete /model /reasoning /tools /clear
+  /quit`, refused while a turn runs), markdown-light rendering
+  (bold/italic/code/fenced/headings), dimmed collapsible thinking rows
+  (`Ctrl-T`, via a non-breaking `on_thinking_delta` observer hook),
+  mouse wheel/clicks, theme tokens (basis only, no theme engine).
+- [x] PTY shell sessions (`f946052`): `shell.open/write/read/kill` via
+  `portable-pty` — real pseudo-terminal, owner-checked per agent
+  session, `cwd`-confined, env scrubbed like `shell.run`, ring-capped
+  output, group kill with reap. `open`/`write` approval-gated.
+- [x] Real `browser.fetch` via CDP (`f946052`): headless local Chromium
+  (`PRIMECORTEX_CHROMIUM`), navigate + rendered-text extraction, fresh
+  browser per call, killed/reaped. Honest `Unsupported` without the env
+  var. No screenshots/interaction; in-browser redirects are not
+  re-guarded (documented residual risk).
+- [x] Voice hooks (`f946052`): `voice.transcribe` over a locally
+  configured `whisper.cpp` (`PRIMECORTEX_WHISPER_BIN`/`_MODEL`) and the
+  `primecortex voice status` probe. TTS is status-only
+  (`PRIMECORTEX_TTS_VOICE`) — no TTS backend wired.
+- [x] MCP streamable-HTTP transport (`f946052`):
+  `McpTransport::Http { url, auth_header }` next to stdio (existing
+  configs unchanged), real rmcp client, loopback tower+axum fixture
+  round-trip test. The binary still does not load an MCP config (see
+  Phase 1.5) — transport exists in the library, wiring does not.
+- [x] SSRF DNS pinning (`b0c20ec`): every `web.fetch`/`web.search` hop
+  resolves through a `DnsResolver` seam before connecting; any
+  non-global answer poisons the hop; reqwest `resolve_to_addrs` pins
+  the checked addresses (Host/SNI intact); ports 80/443 only without
+  `allow_private_localhost`. Fake-resolver rebinding/mixed-answer tests.
+- [x] ACP wire-id index (`b0c20ec`): `wire_id` column + secondary index
+  in the session store (idempotent v1→v2 migration, legacy title-marker
+  backfill); empty ACP sessions survive a restart.
+- [x] Parallel scheduler (`b0c20ec`): `schedule run` fires due jobs
+  concurrently, bounded by `--max-concurrent` (default 4, `0` =
+  unlimited), `CatchUpPolicy` (`once` default / `skip` / `catch-up`
+  burst) for missed slots, run history rotated to the newest 20 per job.
+- [x] `docs/MSRV-UPGRADE.md`: exact 1.85→1.89 + rmcp 2.2→3.13 +
+  rusqlite 0.32→0.41 procedure. No pins changed yet — `cargo deny`
+  advisories stay honestly red until the upgrade lands.
+
 ## Phase 2 — Learning advantage
 
 - [ ] Hybrid memory recall (FTS + graph traversal + vector ranking), contradiction decay
@@ -88,22 +134,27 @@ Verified against the tree — not against the CLI strings:
 ## Phase 3 — Surface & autonomy
 
 - [~] TUI (ratatui) inside the binary; web UI served by the same binary.
-      (The ratatui TUI exists: `primecortex tui` with session list,
-      streaming transcript, composer and keyboard approvals; without a
-      TTY it prints a hint and exits 0. A web UI does **not** exist —
-      `serve` is the ACP stdio server, not an HTTP UI.)
+      (The ratatui TUI is full-featured since wave 4 (Phase 1.6):
+      `primecortex tui` with session list, streaming transcript,
+      markdown-light + thinking rows, multiline composer, slash
+      commands, mouse and keyboard approvals; without a TTY it prints a
+      hint and exits 0. A web UI does **not** exist — `serve` is the ACP
+      stdio server, not an HTTP UI.)
 - [~] Scheduling/cron, heartbeats, goal/autonomy dialogs, subagent-steer.
       (Persisted cron registry + `next_run_after` exist and the
-      foreground `schedule run` ticker fires due jobs as agent turns.
+      foreground `schedule run` ticker fires due jobs as agent turns —
+      in parallel, bounded, with catch-up policy since wave 4.
       `Heartbeat` is library data/math only — nothing fires it. Goal/
       autonomy dialogs and subagent-steer from the CLI do not exist;
       parallel waves exist as the `run_wave` library only.)
 - [ ] Browser tool surface, voice (dictation/TTS hooks), sandbox containers
-      (`web.fetch`/`web.search` exist — SSRF-guarded static fetch,
-      SearXNG search via `PRIMECORTEX_WEB_SEARCH_URL` — but **real
-      browser automation does not**: `browser.fetch` is registered and
-      always returns `Unsupported`. There is no voice code and no OS
-      sandbox in the tree; `shell.run` confinement is approval policy.)
+      (`web.fetch`/`web.search` exist — SSRF-guarded static fetch with
+      DNS pinning, SearXNG search via `PRIMECORTEX_WEB_SEARCH_URL` — and
+      real `browser.fetch` via local headless Chromium/CDP exists since
+      wave 4, honest `Unsupported` without `PRIMECORTEX_CHROMIUM`; the
+      `voice.transcribe` whisper.cpp hook + `voice status` probe exist,
+      TTS stays status-only. There is no OS sandbox in the tree;
+      `shell.run`/PTY confinement is approval policy + cwd confinement.)
 
 ## Phase 4 — Polish & release
 
@@ -113,10 +164,13 @@ Verified against the tree — not against the CLI strings:
       x86_64/aarch64 Linux, `THIRD_PARTY_LICENSES.html` and
       `SHA256SUMS.txt`); `cargo deny` licenses/bans/sources are clean but
       advisories are **known red** (rmcp 2.2.0 / rusqlite 0.32 MSRV pins
-      — see `deny.toml` OPEN note). The `v0.1.0` tag was cut on
-      2026-12-10 (`bdbc159`); a `primecortex-cli` crates.io publication
-      has **not** happened (`cargo install --path` from a checkout is the
-      source route today).
+      — see `deny.toml` OPEN note and `docs/MSRV-UPGRADE.md`). The `v0.1.0`
+      tag (`bdbc159`, 2026-12-10) predates wave 4: the assets published
+      for it (x86_64 tar.gz sha256 `3de1073b…`, aarch64 `e093f668…`,
+      re-verified 2026-12-10) do **not** contain PTY/CDP/MCP-HTTP/
+      SSRF-pinning/TUI-v2/parallel-scheduler — those ship with v0.2.0,
+      a `primecortex-cli` crates.io publication has **not** happened
+      (`cargo install --path` from a checkout is the source route today).
 - [ ] Docs: provider matrix, skill format, eval methodology, threat model.
       (Architecture, benchmarks and Dirigent integration docs exist;
       provider matrix / skill format / threat model do not.)
