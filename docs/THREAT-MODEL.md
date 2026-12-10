@@ -1,0 +1,153 @@
+# Threat model
+
+Stand: 2026-12-10, checked against the tree (plus the wave-6 sandbox
+work). This document states security properties as they are
+implemented, with honest residual risks. It is not a marketing claim:
+where isolation is policy-only, it says so.
+
+## Assets and actors
+
+- **Assets:** the operator's filesystem (workspace + home), API keys
+  and provider credentials in the environment, session/memory stores
+  in the data dir, MCP server credentials, and the integrity of tool
+  outputs fed back to the model.
+- **Actors:** the model (untrusted text that can request tools), tool
+  outputs / web content (untrusted input that can prompt-inject),
+  MCP servers (semi-trusted, operator-configured), and local users of
+  the same machine (out of scope beyond UID separation).
+
+## Controls (implemented, with the enforcing code)
+
+### Approval fail-closed
+
+- Tools marked `requires_approval` (`shell.run`, `shell.open/write`,
+  `git.commit`, `code.exec`, PTY writes) go through the guardrail +
+  approver seam (`primecortex-core::guardrails` +
+  `agent::AsyncApprover`/`Approver`). **No approver attached ⇒ deny**
+  (deny-by-default): the core loop refuses gated tools instead of
+  running them.
+- CLI: `approver_for()` (`crates/primecortex-cli/src/main.rs`) —
+  `--approve-all` allows all gated tools, `--deny-gated` denies, and
+  the default is an interactive terminal prompt on a TTY and silent
+  deny otherwise (headless-safe). `--autonomous` does **not** change
+  this: an autonomous run without `--approve-all` still denies gated
+  tools.
+- ACP: permission round-trips (`allow_once`/`reject_once`) through
+  the host (Dirigent); an absent/timeout answer is a rejection.
+
+### Env scrubbing + secret redaction
+
+- Children (`shell.run`, PTY, `code.exec`) receive a **scrubbed**
+  environment: `scrubbed_env()` (`primecortex-tools::builtins::shell`)
+  drops secret-looking keys (`*KEY*`, `*TOKEN*`, `*SECRET*`,
+  `*PASSWORD*`, `*PASSWD*`, `*CREDENTIAL*`, `*PRIVATE*`, `*AUTH*`,
+  `*SESSION*`, plus all `PRIMECORTEX_*`/`DIRIGENT_*` internals) so
+  `PRIMECORTEX_API_KEY` never reaches a child process. The same
+  `is_secret_key` definition is shared with redaction, so the two
+  policies cannot drift.
+- Tool outputs are **secret-redacted fail-closed** before they enter
+  conversation history (`primecortex-core::redact`:
+  `redact_str`/`redact_value`, applied by the loop even with default
+  no-op hooks — `agent.rs` test `tool_output_secrets_are_redacted_before_history`).
+  `PostToolUse` hook replacements are redacted too
+  (`RedactingHook`), so a hook cannot smuggle credentials back in.
+- Provider keys are read from env-named variables only (routing
+  configs name the variable, never hold the secret) and are never
+  logged (`pick_provider_for_role`/`live_config` keep keys out of
+  print paths; `doctor` reports presence, not values).
+
+### SSRF guard with DNS pinning
+
+- `web.fetch`/`web.search` resolve each hop's hostname **before**
+  connecting (`primecortex-tools::builtins::web_http::DnsResolver`
+  seam); **every** resolved address must be global — one
+  private/loopback/link-local answer poisons the whole hop — and the
+  connection is forced onto a checked address via reqwest
+  `resolve_to_addrs` (Host/SNI intact). There is no
+  check-vs-connect rebinding race.
+- Ports 80/443 only unless `allow_private_localhost` (tests only).
+  Redirects (default 5, max 20), body size (default 1 MiB, max
+  16 MiB) and timeout (default 20 s, max 120 s) are capped.
+- Residual risk (documented, unchanged): `browser.fetch` applies the
+  guard to the start URL only; redirects **inside** the browser
+  renderer are the renderer's, not re-guarded.
+
+### Sandbox (`code.exec`) — real isolation, honest limits
+
+`code.exec` resolves a backend in order (`code_exec.rs::resolve_backend`),
+probing the host at runtime; nothing runs without a probed backend:
+
+1. **Operator launcher** `PRIMECORTEX_CODE_SANDBOX` (must exist on disk;
+   a configured-but-missing path is a hard `Unsupported`, never a
+   silent downgrade to a weaker backend).
+2. **Built-in `unshare`** user+mount+pid+net namespaces — only when
+   `unshare -r -n true` probe succeeds. On the wave-6 dev host the
+   probe fails with EPERM (user namespaces restricted), so this
+   backend is honestly skipped there; on a host where it passes, the
+   snippet runs in a fresh network namespace (`--net` omitted only
+   with `allow_net=true`) and the loopback-listener test proves it
+   cannot connect.
+3. **Built-in `bwrap`** on `PATH` (`--ro-bind / /`, `--dev /dev`,
+   `--proc /proc`, `--unshare-net` unless `allow_net`, workdir bind).
+   `bwrap` is **not installed** on the dev host and is never installed
+   by this code; while absent the backend reports `Unsupported`.
+4. **Rlimit fallback** (only with `allow_net=true`): temp CWD +
+   scrubbed env + `libc` `setrlimit` (`RLIMIT_CPU`, `RLIMIT_FSIZE`,
+   `RLIMIT_NPROC` via raw FFI in `pre_exec`) + hard timeout +
+   process-group kill. Reported as `isolation: "rlimit_fallback"` —
+   never dressed up as full isolation.
+
+Every backend keeps: approval-gated execution, a fresh temp working
+directory per run (deleted afterwards), scrubbed env with
+`HOME`/`TMPDIR` pinned inside the workdir, a hard wall-clock timeout
+with process-group kill, and capped output (30 000 chars/stream).
+
+**Sandbox boundaries (honest):**
+
+- With `allow_net=false` (the default) the rlimit fallback is refused:
+  network denial requires a namespace/launcher backend. Without any
+  probed backend the tool returns honest `Unsupported` and runs
+  nothing (proven by the loopback-listener test on this host).
+- The fallback child still runs as the operator's UID: absolute-path
+  reads of that UID's files are **not** blocked, there is no seccomp
+  and no mount isolation. `allow_net=true` on the fallback is an
+  explicit, approval-gated risk downgrade.
+- Even unshare/bwrap backends are **not** a container/VM replacement
+  for hostile code (no seccomp profile, `/proc` stays the host view
+  under unshare). Treat `code.exec` as defence-in-depth, not proof of
+  safety for adversarial snippets.
+- `shell.run` and the PTY shell remain policy/approval-confined, not
+  OS-sandboxed (stated in README; unchanged by wave 6). A malicious
+  prompt that convinces the operator to approve `shell.run` can still
+  run arbitrary shell — approval is the control there.
+
+### Daemon / batch / wave surfaces (wave 6)
+
+- `primecortex daemon`: detached child via `setsid`, PID file in the
+  data dir, SIGTERM-then-SIGKILL stop. No socket, no IPC surface, no
+  systemd dependency. The daemon's heartbeat turns run with **no
+  approver attached** (gated tools denied). `daemon.pid` is trusted
+  as the stop target — anyone who can write the data dir can point it
+  at another PID; the data dir is operator-private by assumption.
+- `primecortex batch`: prompts come from a local file the operator
+  names; outputs are JSONL the operator routes. No network beyond the
+  configured provider.
+- Wave messaging (`primecortex-orchestrate::messaging`): in-process
+  bounded channels only; a full inbox drops with an honest
+  `InboxFull` result instead of blocking or unbounded growth.
+  Steering takes effect at turn boundaries (see `wave.rs` docs).
+
+## Out of scope / known gaps
+
+- Prompt injection via tool outputs/web content is mitigated by
+  approval + redaction + output caps, not eliminated: a model that
+  talks the operator into approving a dangerous tool call is the
+  operator's decision point. Guardrails cap steps and repeats
+  (`max_steps=25`, `max_repeats=3` defaults) but cannot judge intent.
+- MCP servers are operator-configured code with the operator's
+  privileges; `exposure = "direct"` tools run under the same approval
+  policy as built-ins, deferred/codemode/hidden exposures are refused
+  at registration time rather than half-wired.
+- No OS-level sandbox for `shell.run`/PTY (policy only), no seccomp
+  anywhere, no signed skill/model supply chain beyond crates.io
+  checksums in `cargo deny`/lockfile.

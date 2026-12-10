@@ -20,6 +20,7 @@ rust-version = "1.89"
 license = "Apache-2.0"
 repository = "https://github.com/Marco-Lu2508/primecortex"
 homepage = "https://github.com/Marco-Lu2508/primecortex"
+documentation = "https://github.com/Marco-Lu2508/primecortex#readme"
 authors = ["Marco Lutz"]
 description = "PrimeCortex: a 100% Rust agent harness that learns — faster and better than Hermes, Prime, Claude Code, Codex and pi."
 keywords = ["agent", "ai", "llm", "harness", "rust"]

@@ -153,8 +153,11 @@ Verified against the tree — not against the CLI strings:
       real `browser.fetch` via local headless Chromium/CDP exists since
       wave 4, honest `Unsupported` without `PRIMECORTEX_CHROMIUM`; the
       `voice.transcribe` whisper.cpp hook + `voice status` probe exist,
-      TTS stays status-only. There is no OS sandbox in the tree;
-      `shell.run`/PTY confinement is approval policy + cwd confinement.)
+      TTS stays status-only. `code.exec` gained a probed built-in sandbox
+      (wave 6: operator launcher → unshare namespaces → bwrap → rlimit
+      fallback with `allow_net=true`; honest `Unsupported` otherwise,
+      loopback-listener test). `shell.run`/PTY confinement remains
+      approval policy + cwd confinement.)
 
 ## Phase 4 — Polish & release
 
@@ -171,6 +174,7 @@ Verified against the tree — not against the CLI strings:
       SSRF-pinning/TUI-v2/parallel-scheduler — those ship with v0.2.0,
       a `primecortex-cli` crates.io publication has **not** happened
       (`cargo install --path` from a checkout is the source route today).
-- [ ] Docs: provider matrix, skill format, eval methodology, threat model.
-      (Architecture, benchmarks and Dirigent integration docs exist;
-      provider matrix / skill format / threat model do not.)
+- [x] Docs: provider matrix, skill format, threat model (wave 6:
+      `docs/PROVIDER-MATRIX.md`, `docs/SKILL-FORMAT.md`,
+      `docs/THREAT-MODEL.md` — checked against the tree, honest limits
+      included). Eval methodology remains `docs/BENCHMARKS.md`.

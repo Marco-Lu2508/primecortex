@@ -1,4 +1,4 @@
-//! Parallel child-task waves (subagent hardening).
+//! Parallel child-task waves (subagent hardening + agent messaging).
 //!
 //! A wave runs independent child goals concurrently (each on its own
 //! provider/agent instance) and collects structured outcomes. Every
@@ -8,13 +8,26 @@
 //! Cancellation is cooperative at the wave level: the token is checked
 //! via `tokio::select!` around each turn, and a cancelled child reports
 //! [`ChildStatus::Cancelled`] instead of hanging or vanishing.
+//!
+//! Messaging ([`crate::messaging`]): [`run_wave_spawned`] returns a
+//! [`WaveHandle`] whose [`MessageBus`](crate::MessageBus) lets the
+//! parent steer running children (`steer(label, text)`) and lets
+//! siblings message each other. Each child drains its inbox before
+//! its turn starts and folds queued notes into its history as user
+//! messages. Honest limit: a steer queued while a child is mid-model-
+//! call takes effect at the child's next turn boundary (children run
+//! one goal turn each), never mid-stream. The plain [`run_wave`] /
+//! [`run_wave_with`] entry points keep their exact signatures (an
+//! internal no-op bus is used).
 
+use crate::messaging::{BusMessage, MessageBus};
 use primecortex_core::{Agent, AgentConfig};
 use primecortex_provider::Provider;
 use primecortex_tools::{ToolContext, ToolRegistry};
 use primecortex_types::Message;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// One independent child goal.
@@ -162,9 +175,102 @@ pub async fn run_wave_with(
     cancel: CancellationToken,
     wave: WaveConfig,
 ) -> Vec<ChildOutcome> {
+    run_wave_spawned(
+        provider,
+        tools,
+        cfg,
+        cwd,
+        tasks,
+        cancel,
+        wave,
+        MessageBus::new(),
+    )
+    .join()
+    .await
+}
+
+/// A running wave whose children can be steered mid-flight.
+///
+/// [`join`](WaveHandle::join) collects the outcomes in input order.
+/// While the wave runs, [`bus`](WaveHandle::bus) accepts
+/// `steer(label, text)` / `send(from, to, text)` / `broadcast(text)`;
+/// every child folds its queued notes into its history as user
+/// messages before its turn (see module docs for the honest
+/// turn-boundary limit). [`cancel`](WaveHandle::cancel) cancels the
+/// whole wave cooperatively.
+pub struct WaveHandle {
+    bus: MessageBus,
+    cancel: CancellationToken,
+    handles: Vec<tokio::task::JoinHandle<ChildOutcome>>,
+    labels: Vec<String>,
+}
+
+impl WaveHandle {
+    /// The message bus for this wave (steer/broadcast/sibling sends).
+    #[must_use]
+    pub fn bus(&self) -> &MessageBus {
+        &self.bus
+    }
+
+    /// Labels of the children in this wave (input order).
+    #[must_use]
+    pub fn labels(&self) -> &[String] {
+        &self.labels
+    }
+
+    /// Cancel every unfinished child (cooperative; each reports
+    /// [`ChildStatus::Cancelled`]).
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    /// Steer one running child (sender `"parent"`). Convenience alias
+    /// for `bus().steer(label, text)`.
+    pub fn steer(&self, label: &str, text: &str) -> crate::messaging::BusSend {
+        self.bus.steer(label, text)
+    }
+
+    /// Wait for every child and return outcomes in input order.
+    pub async fn join(mut self) -> Vec<ChildOutcome> {
+        let mut out = Vec::with_capacity(self.handles.len());
+        for h in self.handles.drain(..) {
+            match h.await {
+                Ok(o) => out.push(o),
+                Err(e) => out.push(ChildOutcome {
+                    label: "child".to_owned(),
+                    summary: format!("child task panicked: {e}"),
+                    status: ChildStatus::Panicked(e.to_string()),
+                }),
+            }
+        }
+        out
+    }
+}
+
+/// Spawn a wave with message-bus steering (see [`WaveHandle`]).
+///
+/// `bus` is the caller-owned bus: children register their inboxes on
+/// it at spawn time and unregister when they finish, so
+/// `steer`/`send` return honest [`crate::messaging::BusSend`] results
+/// at every moment of the wave's life.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "wave wiring (provider/tools/config/cwd/tasks/token/wave/bus) — grouping into a struct would break the existing run_wave_with call shape"
+)]
+pub fn run_wave_spawned(
+    provider: Arc<dyn Provider>,
+    tools: Arc<ToolRegistry>,
+    cfg: AgentConfig,
+    cwd: impl Into<String>,
+    tasks: Vec<ChildTask>,
+    cancel: CancellationToken,
+    wave: WaveConfig,
+    bus: MessageBus,
+) -> WaveHandle {
     let cwd = cwd.into();
+    let labels: Vec<String> = tasks.iter().map(|t| t.label.clone()).collect();
     let mut handles = Vec::with_capacity(tasks.len());
-    for task in tasks {
+    for (task, _label) in tasks.into_iter().zip(labels.iter()) {
         let provider = Arc::clone(&provider);
         let tools = Arc::clone(&tools);
         let cfg = cfg.clone();
@@ -173,25 +279,46 @@ pub async fn run_wave_with(
         // every child, but a child timeout cancels only its own token.
         let child_cancel = cancel.child_token();
         let wave = wave.clone();
+        let bus = bus.clone();
+        let inbox: mpsc::Receiver<BusMessage> = bus.register(task.label.clone());
         handles.push(tokio::spawn(async move {
-            run_child(provider, tools, cfg, cwd, task, child_cancel, wave).await
+            let outcome = run_child(
+                provider,
+                tools,
+                cfg,
+                cwd,
+                task,
+                child_cancel,
+                wave,
+                inbox,
+                bus.clone(),
+            )
+            .await;
+            bus.unregister(&outcome.label);
+            outcome
         }));
     }
-    let mut out = Vec::with_capacity(handles.len());
-    for h in handles {
-        match h.await {
-            Ok(o) => out.push(o),
-            Err(e) => out.push(ChildOutcome {
-                label: "child".to_owned(),
-                summary: format!("child task panicked: {e}"),
-                status: ChildStatus::Panicked(e.to_string()),
-            }),
-        }
+    WaveHandle {
+        bus,
+        cancel,
+        handles,
+        labels,
     }
-    out
 }
 
 /// Run one child to a structured outcome.
+///
+/// Before its turn starts the child drains its bus inbox
+/// ([`MessageBus::drain_now`]) and folds queued notes into its history
+/// as user messages (prefixed with the sender, so the model treats
+/// them as steering input, not as its own goal). Notes that arrive
+/// while the child is mid-turn are drained after the turn as well, so
+/// the outcome always reflects what the bus delivered (see the
+/// turn-boundary limit in the module docs).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "child needs provider/tools/config/cwd/task/token/wave/bus — splitting would hide the wave wiring"
+)]
 async fn run_child(
     provider: Arc<dyn Provider>,
     tools: Arc<ToolRegistry>,
@@ -200,6 +327,8 @@ async fn run_child(
     task: ChildTask,
     cancel: CancellationToken,
     wave: WaveConfig,
+    mut inbox: mpsc::Receiver<BusMessage>,
+    _bus: MessageBus,
 ) -> ChildOutcome {
     let label = task.label.clone();
     let agent = Agent::new(provider, tools, cfg);
@@ -208,17 +337,36 @@ async fn run_child(
         session_id: label.clone(),
     };
     let mut history: Vec<Message> = Vec::new();
+    // Fold queued steering notes into history (turn-boundary delivery).
+    for note in MessageBus::drain_now(&mut inbox) {
+        history.push(Message::user(format!(
+            "[message from {}] {}",
+            note.from, note.text
+        )));
+    }
     let run = agent.run_turn(&mut history, task.goal, &ctx);
     // Race the turn against cancellation and (optionally) the timeout.
     // `tokio::select!` drops the losing future on completion — the
     // provider stream is simply abandoned, which is exactly the
     // cooperative-cancel contract of this layer.
     let outcome = run_child_race(run, &cancel, wave.per_child_timeout).await;
+    // Late notes (queued mid-turn) are drained for accounting: the bus
+    // log already records them; the child itself reports them honestly
+    // in its summary when it completed, instead of pretending delivery.
+    let late: Vec<BusMessage> = MessageBus::drain_now(&mut inbox);
+    let late_note = if late.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " ({} late bus message(s) arrived after the turn boundary and were not seen by the model)",
+            late.len()
+        )
+    };
     match outcome {
         ChildRace::Finished(result) => match result {
             Ok(out) if out.finished_cleanly => ChildOutcome {
                 label,
-                summary: out.text,
+                summary: format!("{}{late_note}", out.text),
                 status: ChildStatus::Completed,
             },
             Ok(out) => ChildOutcome {
@@ -449,5 +597,102 @@ mod tests {
         )
         .await;
         assert!(out.is_empty());
+    }
+
+    /// Provider that echoes the last user message it received — lets
+    /// the messaging tests prove a steer actually reached the model.
+    struct EchoProvider;
+
+    #[async_trait]
+    impl Provider for EchoProvider {
+        fn slug(&self) -> &str {
+            "echo"
+        }
+
+        fn default_model(&self) -> &str {
+            "echo-model"
+        }
+
+        async fn stream(
+            &self,
+            req: CompletionRequest,
+        ) -> PcResult<Pin<Box<dyn Stream<Item = PcResult<ProviderEvent>> + Send>>> {
+            let last_user = req
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == primecortex_types::Role::User)
+                .map_or_else(String::new, |m| m.plain_text());
+            let events = vec![
+                Ok(ProviderEvent::TextDelta(format!("saw: {last_user}"))),
+                Ok(ProviderEvent::Done {
+                    finish_reason: "stop".to_owned(),
+                    prompt_tokens: Some(1),
+                    completion_tokens: Some(1),
+                }),
+            ];
+            Ok(Box::pin(stream::iter(events)))
+        }
+    }
+
+    #[tokio::test]
+    async fn spawned_wave_steer_before_turn_reaches_the_model() {
+        // Spawn the wave, then steer child "a" before its turn drains
+        // the inbox. The child runs fast, so also assert the bus log —
+        // the honest contract is: delivered steers are logged even
+        // when the child already finished (then steer reports honestly).
+        let bus = MessageBus::new();
+        let handle = run_wave_spawned(
+            Arc::new(EchoProvider),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            "/tmp",
+            vec![task("a"), task("b")],
+            CancellationToken::new(),
+            WaveConfig::unbounded(),
+            bus.clone(),
+        );
+        let send = handle.steer("a", "prefer the short answer");
+        let out = handle.join().await;
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(ChildOutcome::ok), "got: {out:?}");
+        // Either the steer landed before the turn boundary (echo sees
+        // it) or the child had already finished (UnknownChild/Closed).
+        match send {
+            crate::messaging::BusSend::Delivered => {
+                let log = bus.log();
+                assert_eq!(log.len(), 1);
+                assert_eq!(log[0].to, "a");
+                assert!(log[0].text.contains("short answer"));
+            }
+            crate::messaging::BusSend::UnknownChild | crate::messaging::BusSend::Closed => {}
+            other => panic!("unexpected steer result: {other:?}"),
+        }
+        // Broadcast after join: children unregistered → 0 deliveries,
+        // still logged.
+        match bus.broadcast("parent", "after") {
+            crate::messaging::BusSend::Broadcast { delivered } => assert_eq!(delivered, 0),
+            other => panic!("expected broadcast, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn spawned_wave_handle_cancel_reports_cancelled() {
+        let handle = run_wave_spawned(
+            Arc::new(HangingProvider),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            "/tmp",
+            vec![task("slow")],
+            CancellationToken::new(),
+            WaveConfig::unbounded(),
+            MessageBus::new(),
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        handle.cancel();
+        let out = tokio::time::timeout(Duration::from_secs(5), handle.join())
+            .await
+            .expect("wave must return after cancel");
+        assert_eq!(out[0].status, ChildStatus::Cancelled);
     }
 }

@@ -39,6 +39,270 @@ fn code_exec_definition_is_approval_gated() {
     let def = CodeExecTool.definition();
     assert_eq!(def.name, "code.exec");
     assert!(def.requires_approval, "code.exec must require approval");
+    let params = def.parameters.to_string();
+    assert!(
+        params.contains("allow_net"),
+        "definition must expose allow_net: {params}"
+    );
+}
+
+#[test]
+fn backend_resolution_prefers_launcher_then_unshare_then_bwrap() {
+    let unshare = Some(PathBuf::from("/usr/bin/unshare"));
+    let bwrap = Some(PathBuf::from("/usr/bin/bwrap"));
+    // Launcher wins when it exists on disk.
+    let launcher_dir = std::env::temp_dir().join(format!("pc-resolve-{}", std::process::id()));
+    std::fs::create_dir_all(&launcher_dir).expect("mkdir");
+    let launcher_file = launcher_dir.join("fake-launcher");
+    std::fs::write(&launcher_file, "x").expect("write fake launcher");
+    let got = resolve_backend_inner(
+        Some(launcher_file.to_string_lossy().into_owned()),
+        unshare.clone(),
+        bwrap.clone(),
+        true,
+        true,
+        false,
+    );
+    assert_eq!(got.kind(), "launcher");
+    let _ = std::fs::remove_dir_all(&launcher_dir);
+    // No launcher: probed unshare wins over probed bwrap.
+    assert_eq!(
+        resolve_backend_inner(None, unshare.clone(), bwrap.clone(), true, true, false).kind(),
+        "unshare_namespaces"
+    );
+    // Unshare probe failed: bwrap wins.
+    assert_eq!(
+        resolve_backend_inner(None, unshare.clone(), bwrap.clone(), false, true, false).kind(),
+        "bwrap"
+    );
+    // Both probes failed + allow_net=false: honest None naming every check.
+    let got = resolve_backend_inner(None, unshare.clone(), bwrap.clone(), false, false, false);
+    assert_eq!(got.kind(), "none");
+    if let SandboxBackend::None { reason } = &got {
+        assert!(reason.contains("unshare"), "reason: {reason}");
+        assert!(reason.contains("bwrap"), "reason: {reason}");
+        assert!(reason.contains("allow_net=false"), "reason: {reason}");
+        assert!(reason.contains(SANDBOX_ENV), "reason: {reason}");
+    }
+    // Both probes failed + allow_net=true on unix: rlimit fallback.
+    if cfg!(unix) {
+        assert_eq!(
+            resolve_backend_inner(None, unshare, bwrap, false, false, true).kind(),
+            "rlimit_fallback"
+        );
+    }
+    // No helpers at all + allow_net=true on unix: still fallback.
+    if cfg!(unix) {
+        assert_eq!(
+            resolve_backend_inner(None, None, None, false, false, true).kind(),
+            "rlimit_fallback"
+        );
+    }
+}
+
+#[test]
+fn backend_argv_shapes_are_pinned() {
+    let wd = Path::new("/tmp/pc-wd");
+    let argv = vec!["python3".to_owned(), "-c".to_owned(), "x".to_owned()];
+    // Launcher: <launcher> <workdir> <argv...>
+    assert_eq!(
+        backend_argv(&SandboxBackend::Launcher("/bin/sbx".into()), wd, &argv),
+        vec!["/bin/sbx", "/tmp/pc-wd", "python3", "-c", "x"]
+    );
+    // Unshare without net: -r -m -n -p -f -- <argv...>
+    assert_eq!(
+        backend_argv(
+            &SandboxBackend::Unshare {
+                binary: "unshare".into(),
+                allow_net: false,
+            },
+            wd,
+            &argv
+        ),
+        vec![
+            "unshare", "-r", "-m", "-n", "-p", "-f", "--", "python3", "-c", "x"
+        ]
+    );
+    // Unshare with net: no -n.
+    assert_eq!(
+        backend_argv(
+            &SandboxBackend::Unshare {
+                binary: "unshare".into(),
+                allow_net: true,
+            },
+            wd,
+            &argv
+        ),
+        vec![
+            "unshare", "-r", "-m", "-p", "-f", "--", "python3", "-c", "x"
+        ]
+    );
+    // Bwrap without net: --unshare-net + bind/chdir to the workdir.
+    let bwrap_argv = backend_argv(
+        &SandboxBackend::Bwrap {
+            binary: "bwrap".into(),
+            allow_net: false,
+        },
+        wd,
+        &argv,
+    );
+    assert!(bwrap_argv.contains(&"--unshare-net".to_owned()));
+    assert!(bwrap_argv.contains(&"--ro-bind".to_owned()));
+    assert!(bwrap_argv.contains(&"--bind".to_owned()));
+    assert!(bwrap_argv.contains(&"--chdir".to_owned()));
+    assert_eq!(bwrap_argv.last().expect("last"), "x");
+    // Bwrap with net: no --unshare-net anywhere.
+    let bwrap_net = backend_argv(
+        &SandboxBackend::Bwrap {
+            binary: "bwrap".into(),
+            allow_net: true,
+        },
+        wd,
+        &argv,
+    );
+    assert!(!bwrap_net.contains(&"--unshare-net".to_owned()));
+    // Fallback: bare argv.
+    assert_eq!(
+        backend_argv(
+            &SandboxBackend::FallbackRlimit { allow_net: true },
+            wd,
+            &argv
+        ),
+        argv
+    );
+    // None: empty argv (never spawned).
+    assert!(backend_argv(&SandboxBackend::None { reason: "x".into() }, wd, &argv).is_empty());
+}
+
+/// On hosts where the namespace probe fails (this dev host: unshare
+/// EPERM, no bwrap), `allow_net=false` must stay honest `Unsupported`
+/// and run nothing. On hosts where the probe passes, the snippet runs
+/// inside a fresh network namespace and cannot reach the loopback
+/// listener — also asserted here. Either way the snippet never
+/// connects: the listener must observe zero connections.
+#[tokio::test]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "holding the env lock across the awaited run() is the point"
+)]
+async fn code_exec_without_net_cannot_reach_loopback_listener() {
+    use std::io::{Read as _, Write as _};
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let previous = std::env::var(SANDBOX_ENV).ok();
+    // SAFETY: guarded by ENV_LOCK; restored before the lock drops.
+    unsafe { std::env::remove_var(SANDBOX_ENV) };
+
+    // Loopback-only test listener (127.0.0.1): any accepted connection
+    // proves the snippet reached the host network.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+    let port = listener.local_addr().expect("local addr").port();
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
+    let mut accepted = 0usize;
+
+    let code = format!(
+        "import socket; s=socket.socket(); s.settimeout(3); \
+         s.connect(('127.0.0.1', {port})); s.sendall(b'hi'); print('connected')"
+    );
+    let out = CodeExecTool
+        .run(
+            &ctx(),
+            serde_json::json!({"code": code, "language": "python", "timeout_seconds": 10}),
+        )
+        .await;
+
+    // Drain any pending connections non-blockingly.
+    loop {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                accepted += 1;
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let mut buf = [0u8; 16];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"pong");
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(_) => break,
+        }
+    }
+
+    if let Some(value) = previous {
+        // SAFETY: still under ENV_LOCK; restoring the original value.
+        unsafe { std::env::set_var(SANDBOX_ENV, value) };
+    }
+
+    assert_eq!(
+        accepted, 0,
+        "snippet without allow_net must not reach the loopback listener"
+    );
+    match out {
+        Err(e) => {
+            // Honest Unsupported on hosts without a namespace backend.
+            assert!(
+                matches!(e, PrimeCortexError::Unsupported(_)),
+                "expected Unsupported, got: {e:?}"
+            );
+        }
+        Ok(out) => {
+            // Probed unshare/bwrap host: snippet ran isolated; connect fails.
+            assert!(!out.is_error, "got: {}", out.content);
+            assert_eq!(
+                out.content["isolation"],
+                serde_json::json!("unshare_namespaces"),
+            );
+            assert_ne!(
+                out.content["exit_code"],
+                serde_json::json!(0),
+                "connect inside the net namespace must fail: {}",
+                out.content
+            );
+            let stdout = out.content["stdout"].as_str().unwrap_or("");
+            assert!(
+                !stdout.contains("connected"),
+                "snippet must not connect: {stdout}"
+            );
+        }
+    }
+}
+
+/// With `allow_net = true` on a host without namespace backends, the
+/// rlimit fallback runs the snippet (and the run is labelled
+/// `rlimit_fallback` — never dressed up as full isolation). On hosts
+/// with probed namespaces the same call uses the namespace backend.
+#[cfg(unix)]
+#[tokio::test]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "holding the env lock across the awaited run() is the point"
+)]
+async fn code_exec_allow_net_runs_with_honest_isolation_label() {
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let previous = std::env::var(SANDBOX_ENV).ok();
+    // SAFETY: guarded by ENV_LOCK; restored before the lock drops.
+    unsafe { std::env::remove_var(SANDBOX_ENV) };
+    let out = CodeExecTool
+        .run(
+            &ctx(),
+            serde_json::json!({"code": "print('fallback-ran')", "language": "python", "allow_net": true, "timeout_seconds": 10}),
+        )
+        .await;
+    if let Some(value) = previous {
+        // SAFETY: still under ENV_LOCK; restoring the original value.
+        unsafe { std::env::set_var(SANDBOX_ENV, value) };
+    } else {
+        // SAFETY: still under ENV_LOCK; clearing our own test value.
+        unsafe { std::env::remove_var(SANDBOX_ENV) };
+    }
+    let out = out.expect("allow_net=true must run on unix (namespace or fallback)");
+    assert!(!out.is_error, "got: {}", out.content);
+    assert_eq!(out.content["exit_code"], serde_json::json!(0));
+    assert_eq!(out.content["stdout"], serde_json::json!("fallback-ran\n"));
+    let isolation = out.content["isolation"].as_str().expect("isolation label");
+    assert!(
+        ["rlimit_fallback", "unshare_namespaces", "bwrap"].contains(&isolation),
+        "unexpected isolation label: {isolation}"
+    );
 }
 
 #[tokio::test]
@@ -63,14 +327,21 @@ async fn code_exec_without_sandbox_is_honest_unsupported_and_runs_nothing() {
         // SAFETY: still under ENV_LOCK; restoring the original value.
         unsafe { std::env::set_var(SANDBOX_ENV, value) };
     }
-    assert!(
-        matches!(err, PrimeCortexError::Unsupported(_)),
-        "got: {err:?}"
-    );
-    assert!(
-        format!("{err}").contains(SANDBOX_ENV),
-        "must name the env var to set, got: {err}"
-    );
+    // On hosts with a probed namespace backend the snippet would run;
+    // this test pins the honest-Unsupported contract wherever no
+    // backend resolves (the dev host). When a backend IS available the
+    // run is real and must be labelled — accept exactly that outcome.
+    match err {
+        PrimeCortexError::Unsupported(message) => {
+            assert!(
+                message.contains(SANDBOX_ENV)
+                    || message.contains("unshare")
+                    || message.contains("bwrap"),
+                "must name the way to enable a sandbox, got: {message}"
+            );
+        }
+        other => panic!("expected Unsupported below a probed backend, got: {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -185,4 +456,5 @@ async fn code_exec_runs_through_configured_launcher() {
         out.content["stdout"],
         serde_json::json!("sandbox-ran-from-tmp")
     );
+    assert_eq!(out.content["isolation"], serde_json::json!("launcher"));
 }

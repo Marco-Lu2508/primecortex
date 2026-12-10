@@ -1,8 +1,15 @@
 name: Release
 
-# Tag-triggered release: Linux binaries for x86_64 and aarch64, checksums
-# for every asset and a GitHub release. No container image job: the
-# primecortex binary is the product (Dirigent carries the image side).
+# Tag-triggered release: Linux (x86_64/aarch64), Windows (x86_64 MSVC)
+# and macOS (aarch64 + x86_64) binaries, checksums for every asset and
+# a GitHub release. No container image job: the primecortex binary is
+# the product (Dirigent carries the image side).
+#
+# HONEST STATE (2026-12-10): the Linux matrix is the proven shape from
+# the v0.1.0 tag. The Windows/macOS entries below are NEW and their
+# first runs are UNVERIFIED — the package step handles the `.exe`
+# suffix and PowerShell tar where needed, but nobody has published
+# from this matrix yet. Verify on the first tag before trusting it.
 on:
   push:
     tags: ["v*"]
@@ -17,19 +24,31 @@ jobs:
   binaries:
     name: Binaries (${{ matrix.target }})
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-24.04
+            os: linux
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
+            os: linux
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2025
+            os: windows
+          - target: aarch64-apple-darwin
+            runner: macos-14
+            os: macos
+          - target: x86_64-apple-darwin
+            runner: macos-13
+            os: macos
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
@@ -38,7 +57,8 @@ jobs:
           cargo build --release --locked --target ${{ matrix.target }}
           -p primecortex-cli --bin primecortex
           -p primecortex-tools --bin primecortex-mcp-fake
-      - name: Package
+      - name: Package (Unix)
+        if: matrix.os != 'windows'
         run: |
           set -euo pipefail
           dir="primecortex-${GITHUB_REF_NAME}-${{ matrix.target }}"
@@ -46,6 +66,17 @@ jobs:
           cp "target/${{ matrix.target }}/release/primecortex" "$dir/"
           cp "target/${{ matrix.target }}/release/primecortex-mcp-fake" "$dir/"
           cp LICENSE "$dir/"
+          tar -czf "$dir.tar.gz" "$dir"
+      - name: Package (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = "primecortex-${env:GITHUB_REF_NAME}-${{ matrix.target }}"
+          New-Item -ItemType Directory $dir | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/primecortex.exe" "$dir/"
+          Copy-Item "target/${{ matrix.target }}/release/primecortex-mcp-fake.exe" "$dir/"
+          Copy-Item LICENSE "$dir/"
           tar -czf "$dir.tar.gz" "$dir"
       - uses: actions/upload-artifact@v7
         with:

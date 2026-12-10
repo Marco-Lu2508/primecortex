@@ -48,3 +48,23 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests
         run: cargo test --workspace
+
+  msrv:
+    name: MSRV check (1.89)
+    runs-on: ubuntu-latest
+    # MSRV guard: the workspace declares rust-version = "1.89" (root
+    # Cargo.toml). This job proves the tree still builds on exactly
+    # that toolchain. HONEST LIMITS: it runs `cargo check` (not the
+    # full test suite) on the MSRV toolchain, and it does NOT prove
+    # runtime behaviour on old compilers — it pins the build floor.
+    # First run of this job is unverified against a live runner.
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.89"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-1.89
+      - name: Check on MSRV toolchain
+        run: cargo check --workspace --all-targets --locked

@@ -320,6 +320,24 @@ struct Flags {
     max_context_tokens: Option<usize>,
     /// Newest messages kept verbatim by compaction (`--keep-recent`).
     keep_recent: Option<usize>,
+    /// Bounded autonomous mode (`--autonomous`): `run` then iterates
+    /// over the multi-line prompt's goals instead of one turn; `repl`
+    /// caps turns/tokens/time. See [`flags_autonomous_budget`].
+    autonomous: bool,
+    /// `--max-turns N` (autonomous/batch turn budget).
+    max_turns: Option<usize>,
+    /// `--max-tokens N` (autonomous token budget).
+    max_tokens: Option<u64>,
+    /// `--max-seconds N` (autonomous wall-clock budget / daemon tick).
+    max_seconds: Option<u64>,
+    /// `--gate-cmd CMD` (autonomous quality gate; exit 0 = passed).
+    gate_cmd: Option<String>,
+    /// `--output FILE` (batch JSONL destination; `-` = stdout).
+    output: Option<String>,
+    /// `--heartbeat "id|prompt|seconds"` (daemon start; repeatable).
+    heartbeat: Vec<String>,
+    /// `--harness` (wave: force the spawned-wave path with bus display).
+    harness: bool,
 }
 
 fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
@@ -409,6 +427,34 @@ fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
             "--fake" => flags.fake = true,
             "--online" => flags.online = true,
             "--save" => flags.save = true,
+            "--autonomous" => flags.autonomous = true,
+            "--harness" => flags.harness = true,
+            "--max-turns" => {
+                i += 1;
+                flags.max_turns = args.get(i).and_then(|v| v.parse().ok());
+            }
+            "--max-tokens" => {
+                i += 1;
+                flags.max_tokens = args.get(i).and_then(|v| v.parse().ok());
+            }
+            "--max-seconds" => {
+                i += 1;
+                flags.max_seconds = args.get(i).and_then(|v| v.parse().ok());
+            }
+            "--gate-cmd" => {
+                i += 1;
+                flags.gate_cmd = args.get(i).cloned();
+            }
+            "--output" => {
+                i += 1;
+                flags.output = args.get(i).cloned();
+            }
+            "--heartbeat" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    flags.heartbeat.push(v.clone());
+                }
+            }
             other => {
                 if let Some(v) = other.strip_prefix("--cwd=") {
                     flags.cwd = Some(v.to_owned());
@@ -446,6 +492,18 @@ fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
                     flags.max_context_tokens = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--keep-recent=") {
                     flags.keep_recent = v.parse().ok();
+                } else if let Some(v) = other.strip_prefix("--max-turns=") {
+                    flags.max_turns = v.parse().ok();
+                } else if let Some(v) = other.strip_prefix("--max-tokens=") {
+                    flags.max_tokens = v.parse().ok();
+                } else if let Some(v) = other.strip_prefix("--max-seconds=") {
+                    flags.max_seconds = v.parse().ok();
+                } else if let Some(v) = other.strip_prefix("--gate-cmd=") {
+                    flags.gate_cmd = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--output=") {
+                    flags.output = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--heartbeat=") {
+                    flags.heartbeat.push(v.to_owned());
                 } else if other == "--" {
                     // everything after is positional
                     flags.positional.extend_from_slice(&args[i + 1..]);
@@ -496,6 +554,73 @@ fn cwd(flags: &Flags) -> String {
         std::env::current_dir()
             .map_or_else(|_| ".".to_owned(), |p| p.to_string_lossy().into_owned())
     })
+}
+
+/// Autonomous budget from flags (`--max-turns`/`--max-tokens`/
+/// `--max-seconds`); unset dimensions stay unbounded. Defaults when
+/// `--autonomous` is set without explicit caps: turns unbounded,
+/// tokens unbounded, time unbounded — the gate still decides success
+/// honestly (a budget is a LIMIT, never a success claim).
+fn flags_autonomous_budget(flags: &Flags) -> primecortex_orchestrate::AutonomousBudget {
+    primecortex_orchestrate::AutonomousBudget {
+        max_turns: flags.max_turns,
+        max_tokens: flags.max_tokens,
+        max_duration: flags.max_seconds.map(std::time::Duration::from_secs),
+    }
+}
+
+/// Print one autonomous outcome (stop kind + budget accounting + gate
+/// verdict). The gate line is the only success evidence; the budget
+/// lines are limits.
+fn print_autonomous(out: &primecortex_orchestrate::AutonomousOutcome) {
+    println!(
+        "[autonomous: stop={} turns={} tokens={} elapsed={}s]",
+        out.stop.kind(),
+        out.turns_run,
+        out.total_tokens,
+        out.elapsed.as_secs()
+    );
+    match &out.stop {
+        primecortex_orchestrate::AutonomousStop::BudgetExhausted { dimension, detail } => {
+            println!(
+                "[autonomous: budget exhausted ({dimension}): {detail} — a limit, not a result]"
+            );
+        }
+        primecortex_orchestrate::AutonomousStop::IncompleteTurn { turn } => {
+            println!("[autonomous: turn {turn} ended without a clean stop]");
+        }
+        primecortex_orchestrate::AutonomousStop::FailedTurn { turn, error } => {
+            println!("[autonomous: turn {turn} failed: {error}]");
+        }
+        primecortex_orchestrate::AutonomousStop::Completed => {}
+    }
+    match &out.gate {
+        primecortex_orchestrate::GateOutcome::NotConfigured => {
+            println!("[gate: not configured — no success evidence beyond a clean finish]");
+        }
+        primecortex_orchestrate::GateOutcome::Passed {
+            command,
+            output_tail,
+        } => {
+            println!("[gate: PASSED ({command})]");
+            if !output_tail.trim().is_empty() {
+                println!("{}", output_tail.trim_end());
+            }
+        }
+        primecortex_orchestrate::GateOutcome::Failed {
+            command,
+            exit_code,
+            output_tail,
+        } => {
+            println!(
+                "[gate: FAILED ({command}, exit {})]",
+                exit_code.map_or_else(|| "signal/spawn".to_owned(), |c| c.to_string())
+            );
+            if !output_tail.trim().is_empty() {
+                println!("{}", output_tail.trim_end());
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -895,11 +1020,11 @@ async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
     if flags.positional.is_empty() {
         eprintln!(
-            "usage: primecortex run [--cwd DIR] [--model M] [--reasoning E] [--approve-all|--deny-gated] [--data-dir DIR] \"<prompt>\""
+            "usage: primecortex run [--cwd DIR] [--model M] [--reasoning E] [--approve-all|--deny-gated] [--data-dir DIR] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD] \"<prompt>\""
         );
         std::process::exit(2);
     }
-    let prompt = flags.positional.join(" ");
+    let prompt = flags.positional.join("\n");
     let dir = data_dir(&flags);
     let store = open_session_store(&dir)?;
     let provider = pick_provider_for_role(flags.model.as_deref(), flags.fake, flags_role(&flags));
@@ -912,6 +1037,46 @@ async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
         session_id: session.id.to_string(),
     };
     let mut history: Vec<Message> = Vec::new();
+    if flags.autonomous {
+        // Bounded autonomous mode: each non-empty line of the prompt
+        // is one goal turn (same conversation). Budgets are LIMITS;
+        // only --gate-cmd exit 0 evidences success.
+        let goals: Vec<String> = prompt
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        if goals.is_empty() {
+            eprintln!("run --autonomous: prompt has no goals (empty lines only)");
+            std::process::exit(2);
+        }
+        let out = primecortex_orchestrate::run_autonomous(
+            &agent,
+            &mut history,
+            goals,
+            &ctx,
+            flags_autonomous_budget(&flags),
+            flags.gate_cmd.clone(),
+        )
+        .await;
+        if !out.last_text.is_empty() {
+            println!("{}", out.last_text);
+        }
+        print_autonomous(&out);
+        println!("session: {}", session.id);
+        // Exit codes stay honest: budget stop / failed gate are not
+        // success. Completed without a gate still exits 0 (the run
+        // itself finished cleanly; the gate line above says so).
+        let gate_failed = matches!(
+            out.gate,
+            primecortex_orchestrate::GateOutcome::Failed { .. }
+        );
+        if !out.completed() || gate_failed {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     match agent.run_turn(&mut history, prompt, &ctx).await {
         Ok(out) => {
             print_turn(&out);
@@ -965,6 +1130,21 @@ async fn cmd_repl(args: &[String]) -> anyhow::Result<()> {
         dir.display()
     );
     println!("Type a prompt and press Enter. Empty line or Ctrl-C exits.");
+    let auto_budget = flags.autonomous.then(|| flags_autonomous_budget(&flags));
+    if auto_budget.is_some() {
+        println!(
+            "[autonomous budgets: turns={} tokens={} seconds={} — limits, not success]",
+            flags
+                .max_turns
+                .map_or_else(|| "unbounded".to_owned(), |v| v.to_string()),
+            flags
+                .max_tokens
+                .map_or_else(|| "unbounded".to_owned(), |v| v.to_string()),
+            flags
+                .max_seconds
+                .map_or_else(|| "unbounded".to_owned(), |v| v.to_string()),
+        );
+    }
 
     // `_mcp` owns the MCP connections: it must stay alive for the
     // whole repl session (dropping it closes the servers).
@@ -975,6 +1155,9 @@ async fn cmd_repl(args: &[String]) -> anyhow::Result<()> {
         session_id: session.id.to_string(),
     };
     let mut line = String::new();
+    let mut auto_turns = 0usize;
+    let mut auto_tokens: u64 = 0;
+    let auto_start = std::time::Instant::now();
     loop {
         line.clear();
         print!("> ");
@@ -987,10 +1170,48 @@ async fn cmd_repl(args: &[String]) -> anyhow::Result<()> {
         if text.is_empty() {
             break;
         }
+        // Bounded autonomous budgets (checked BEFORE the turn; a stop
+        // here is a LIMIT report, never a success claim).
+        if let Some(budget) = &auto_budget {
+            if budget.max_turns.is_some_and(|max| auto_turns >= max) {
+                println!(
+                    "[autonomous: turn budget {} exhausted — repl stopped (a limit, not a result)]",
+                    budget.max_turns.expect("checked is_some")
+                );
+                break;
+            }
+            if budget.max_tokens.is_some_and(|max| auto_tokens >= max) {
+                println!(
+                    "[autonomous: token budget {} exhausted at {} reported tokens — repl stopped (a limit, not a result)]",
+                    budget.max_tokens.expect("checked is_some"),
+                    auto_tokens
+                );
+                break;
+            }
+            if budget
+                .max_duration
+                .is_some_and(|max| auto_start.elapsed() >= max)
+            {
+                println!(
+                    "[autonomous: time budget {}s exhausted — repl stopped (a limit, not a result)]",
+                    budget.max_duration.expect("checked is_some").as_secs()
+                );
+                break;
+            }
+        }
         match agent.run_turn(&mut history, text.to_owned(), &ctx).await {
-            Ok(out) => print_turn(&out),
+            Ok(out) => {
+                auto_turns += 1;
+                auto_tokens = auto_tokens.saturating_add(out.usage.total());
+                print_turn(&out);
+            }
             Err(e) => eprintln!("error: {e}"),
         }
+    }
+    if auto_budget.is_some() {
+        println!(
+            "[autonomous: session ended after {auto_turns} turn(s), {auto_tokens} reported tokens (budgets are limits; use --gate-cmd with `run` for success evidence)]"
+        );
     }
     Ok(())
 }
@@ -1875,8 +2096,496 @@ async fn cmd_schedule(args: &[String]) -> anyhow::Result<()> {
 // main
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// wave / batch / daemon commands (wave 6: messaging, batch, daemon)
+// ---------------------------------------------------------------------------
+
+/// One batch record (ShareGPT-shaped JSONL): the prompt that ran, the
+/// full message history (user prompt + assistant reply + tool results),
+/// and the structured outcome. Written one JSON object per line.
+#[derive(Debug, Clone, serde::Serialize)]
+struct BatchRecord {
+    /// Index of the prompt in the input file (0-based, input order).
+    index: usize,
+    /// The prompt line that ran.
+    prompt: String,
+    /// ShareGPT-shaped messages: `[{role, content}, …]` (tool results
+    /// use role `tool` with their JSON payload as text).
+    messages: Vec<BatchMessage>,
+    /// Structured outcome of this task.
+    outcome: BatchOutcome,
+}
+
+/// One ShareGPT message entry.
+#[derive(Debug, Clone, serde::Serialize)]
+struct BatchMessage {
+    /// `user`, `assistant`, or `tool`.
+    role: String,
+    /// Message text (tool payloads are stringified JSON).
+    content: String,
+}
+
+/// Structured per-task outcome for batch records.
+#[derive(Debug, Clone, serde::Serialize)]
+struct BatchOutcome {
+    /// True when the turn finished cleanly.
+    completed: bool,
+    /// `completed|incomplete|failed`.
+    status: String,
+    /// Final assistant text (or the error text).
+    summary: String,
+    /// Tool calls executed during the turn.
+    tools_run: Vec<String>,
+    /// Provider-reported prompt tokens.
+    prompt_tokens: u64,
+    /// Provider-reported completion tokens.
+    completion_tokens: u64,
+    /// Provider-reported total tokens.
+    total_tokens: u64,
+    /// Wall-clock milliseconds for this task.
+    millis: u64,
+}
+
+/// Parse a batch prompt file: one task per line, blank lines and
+/// `#`-comment lines skipped. Returns the prompts in file order.
+fn parse_batch_prompts(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+/// Build the ShareGPT-shaped message list for one batch task history.
+fn batch_messages(history: &[Message]) -> Vec<BatchMessage> {
+    let mut out = Vec::with_capacity(history.len());
+    for m in history {
+        let role = match m.role {
+            primecortex_types::Role::System => "system",
+            primecortex_types::Role::User => "user",
+            primecortex_types::Role::Assistant => "assistant",
+            primecortex_types::Role::Tool => "tool",
+        };
+        let mut text = String::new();
+        for part in &m.content {
+            match part {
+                primecortex_types::ContentPart::Text { text: t } => text.push_str(t),
+                primecortex_types::ContentPart::ToolResult { content, .. } => {
+                    text.push_str(&serde_json::to_string(content).unwrap_or_default());
+                }
+                primecortex_types::ContentPart::ToolCall {
+                    name, arguments, ..
+                } => {
+                    text.push_str(&format!("{name}({arguments})"));
+                }
+                primecortex_types::ContentPart::Thinking { text: t } => text.push_str(t),
+            }
+        }
+        out.push(BatchMessage {
+            role: role.to_owned(),
+            content: text,
+        });
+    }
+    out
+}
+
+/// `primecortex batch <prompts-file> [--output FILE|-] [--max-concurrent N] [--fake] [--data-dir DIR]`
+///
+/// Runs one prompt per line (blank/`#` lines skipped) in parallel with
+/// bounded concurrency (default 4, `0` = unlimited) and writes one
+/// structured JSONL record per task (ShareGPT-shaped messages +
+/// outcome). `--output -` (default when omitted) writes to stdout.
+/// Exit code: 0 when every task completed, 1 otherwise.
+async fn cmd_batch(args: &[String]) -> anyhow::Result<()> {
+    let flags = parse_flags(args)?;
+    let Some(file) = flags.positional.first() else {
+        eprintln!(
+            "usage: primecortex batch <prompts-file> [--output FILE|-] [--max-concurrent N] [--fake] [--data-dir DIR]"
+        );
+        std::process::exit(2);
+    };
+    let text = std::fs::read_to_string(file)
+        .map_err(|e| anyhow::anyhow!("batch: read prompts file {file}: {e}"))?;
+    let prompts = parse_batch_prompts(&text);
+    if prompts.is_empty() {
+        eprintln!("batch: no prompts in {file} (one task per line, blank/# lines skipped)");
+        std::process::exit(2);
+    }
+    let dir = data_dir(&flags);
+    let provider = pick_provider_for_role(flags.model.as_deref(), flags.fake, flags_role(&flags));
+    let (tools, _mcp) = registry_with_mcp(&dir).await?;
+    let cfg = agent_config(flags.reasoning.as_deref());
+    let cwd = cwd(&flags);
+    let concurrency = flags.max_concurrent.unwrap_or(4);
+    let records = run_batch_tasks(provider, tools, cfg, cwd, prompts, concurrency).await;
+
+    let mut jsonl = String::new();
+    let mut all_completed = true;
+    for record in &records {
+        if !record.outcome.completed {
+            all_completed = false;
+        }
+        let line = serde_json::to_string(record).expect("batch record serializes");
+        jsonl.push_str(&line);
+        jsonl.push('\n');
+    }
+    match flags.output.as_deref() {
+        None | Some("-") => print!("{jsonl}"),
+        Some(path) => {
+            std::fs::write(path, &jsonl)
+                .map_err(|e| anyhow::anyhow!("batch: write output {path}: {e}"))?;
+            eprintln!("batch: wrote {} record(s) to {path}", records.len());
+        }
+    }
+    if !all_completed {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// Internal work item for `run_batch_tasks` (index + prompt).
+struct BatchTaskItem {
+    index: usize,
+    prompt: String,
+}
+
+/// Run batch tasks with bounded concurrency; records in input order.
+async fn run_batch_tasks(
+    provider: Arc<dyn Provider>,
+    tools: Arc<ToolRegistry>,
+    cfg: AgentConfig,
+    cwd: String,
+    prompts: Vec<String>,
+    concurrency: usize,
+) -> Vec<BatchRecord> {
+    let total = prompts.len();
+    let items: Vec<BatchTaskItem> = prompts
+        .into_iter()
+        .enumerate()
+        .map(|(index, prompt)| BatchTaskItem { index, prompt })
+        .collect();
+    // Bounded concurrency via a semaphore; unlimited when 0.
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(if concurrency == 0 {
+        usize::MAX
+    } else {
+        concurrency
+    }));
+    let mut handles = Vec::with_capacity(total);
+    for task in items {
+        let provider = Arc::clone(&provider);
+        let tools = Arc::clone(&tools);
+        let cfg = cfg.clone();
+        let cwd = cwd.clone();
+        let semaphore = Arc::clone(&semaphore);
+        handles.push(tokio::spawn(async move {
+            let _permit = semaphore.acquire().await.expect("semaphore open");
+            run_one_batch_task(provider, tools, cfg, cwd, task).await
+        }));
+    }
+    let mut records = Vec::with_capacity(total);
+    for handle in handles {
+        match handle.await {
+            Ok(record) => records.push(record),
+            Err(e) => records.push(BatchRecord {
+                index: records.len(),
+                prompt: String::new(),
+                messages: Vec::new(),
+                outcome: BatchOutcome {
+                    completed: false,
+                    status: "failed".to_owned(),
+                    summary: format!("batch task panicked: {e}"),
+                    tools_run: Vec::new(),
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    total_tokens: 0,
+                    millis: 0,
+                },
+            }),
+        }
+    }
+    // Handles complete out of order under concurrency; restore input order.
+    records.sort_by_key(|r| r.index);
+    records
+}
+
+/// Run one batch task to a structured record.
+async fn run_one_batch_task(
+    provider: Arc<dyn Provider>,
+    tools: Arc<ToolRegistry>,
+    cfg: AgentConfig,
+    cwd: String,
+    task: BatchTaskItem,
+) -> BatchRecord {
+    let started = std::time::Instant::now();
+    let agent = Agent::new(provider, tools, cfg);
+    let ctx = ToolContext {
+        cwd,
+        session_id: format!("batch-{}", task.index),
+    };
+    let mut history: Vec<Message> = Vec::new();
+    let outcome = agent
+        .run_turn(&mut history, task.prompt.clone(), &ctx)
+        .await;
+    let millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let structured = match outcome {
+        Ok(out) => BatchOutcome {
+            completed: out.finished_cleanly,
+            status: if out.finished_cleanly {
+                "completed"
+            } else {
+                "incomplete"
+            }
+            .to_owned(),
+            summary: out.text,
+            tools_run: out.tools_run,
+            prompt_tokens: out.usage.prompt_tokens,
+            completion_tokens: out.usage.completion_tokens,
+            total_tokens: out.usage.total(),
+            millis,
+        },
+        Err(e) => BatchOutcome {
+            completed: false,
+            status: "failed".to_owned(),
+            summary: e.to_string(),
+            tools_run: Vec::new(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            total_tokens: 0,
+            millis,
+        },
+    };
+    BatchRecord {
+        index: task.index,
+        prompt: task.prompt,
+        messages: batch_messages(&history),
+        outcome: structured,
+    }
+}
+
+/// `primecortex wave <label=goal> [<label=goal> …] [--fake] [--data-dir DIR]`
+///
+/// Runs the child goals concurrently on the spawned-wave path (message
+/// bus attached) and prints one outcome line per child plus the bus
+/// transcript. Steering from the CLI is available to library callers
+/// via `WaveHandle::steer`; the CLI shows the bus log so sibling/parent
+/// messages are visible, never hidden.
+async fn cmd_wave(args: &[String]) -> anyhow::Result<()> {
+    let flags = parse_flags(args)?;
+    if flags.positional.is_empty() {
+        eprintln!(
+            "usage: primecortex wave <label=goal> [<label=goal> …] [--fake] [--data-dir DIR] [--cwd DIR]"
+        );
+        std::process::exit(2);
+    }
+    let mut tasks = Vec::new();
+    for (i, spec) in flags.positional.iter().enumerate() {
+        match spec.split_once('=') {
+            Some((label, goal)) if !label.trim().is_empty() && !goal.trim().is_empty() => {
+                tasks.push(primecortex_orchestrate::ChildTask {
+                    label: label.trim().to_owned(),
+                    goal: goal.trim().to_owned(),
+                });
+            }
+            _ => {
+                eprintln!(
+                    "wave: argument {spec:?} is not <label=goal> (position {})",
+                    i + 1
+                );
+                std::process::exit(2);
+            }
+        }
+    }
+    let dir = data_dir(&flags);
+    let provider = pick_provider_for_role(flags.model.as_deref(), flags.fake, flags_role(&flags));
+    let (tools, _mcp) = registry_with_mcp(&dir).await?;
+    let bus = primecortex_orchestrate::MessageBus::new();
+    let handle = primecortex_orchestrate::run_wave_spawned(
+        provider,
+        tools,
+        agent_config(flags.reasoning.as_deref()),
+        cwd(&flags),
+        tasks,
+        tokio_util::sync::CancellationToken::new(),
+        primecortex_orchestrate::WaveConfig::unbounded(),
+        bus.clone(),
+    );
+    println!(
+        "wave: {} child(ren) running: {}",
+        handle.labels().len(),
+        handle.labels().join(", ")
+    );
+    let outcomes = handle.join().await;
+    let mut all_ok = true;
+    for outcome in &outcomes {
+        if !outcome.ok() {
+            all_ok = false;
+        }
+        println!(
+            "{}: [{}] {}",
+            outcome.label,
+            outcome.status.kind(),
+            outcome.summary.replace('\n', " ")
+        );
+    }
+    let log = bus.log();
+    if log.is_empty() {
+        println!("wave: bus transcript empty (no inter-agent messages this run)");
+    } else {
+        println!("wave: bus transcript ({} message(s)):", log.len());
+        for msg in &log {
+            println!("  #{} {} -> {}: {}", msg.seq, msg.from, msg.to, msg.text);
+        }
+    }
+    if !all_ok {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// `primecortex daemon start|status|stop|attach [--data-dir DIR] [--interval SECONDS] [--heartbeat \"id|prompt|seconds\"]`
+///
+/// - `start`: detach a `daemon run` child (own log + PID file in the
+///   data dir, no systemd). `--heartbeat` specs are appended to the
+///   daemon heartbeats file before spawning.
+/// - `status`: PID liveness probe + log/heartbeat inventory.
+/// - `stop`: SIGTERM (then SIGKILL after grace) to the recorded PID.
+/// - `attach`: follow the daemon log until interrupted (Ctrl-C) —
+///   log following, not a bidirectional terminal.
+/// - `run` (internal): the detached keep-alive loop body.
+async fn cmd_daemon(args: &[String]) -> anyhow::Result<()> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
+    let flags = parse_flags(rest)?;
+    let dir = data_dir(&flags);
+    let paths = primecortex_orchestrate::DaemonPaths::new(dir.clone());
+    match sub {
+        "start" => {
+            // Append operator heartbeats first (validated strictly).
+            if !flags.heartbeat.is_empty() {
+                let mut all = primecortex_orchestrate::load_heartbeats(&paths).unwrap_or_default();
+                for spec in &flags.heartbeat {
+                    let hb = primecortex_orchestrate::parse_heartbeat_spec(spec).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "daemon start: bad --heartbeat {spec:?} (expected \"id|prompt|seconds\")"
+                        )
+                    })?;
+                    all.push(hb);
+                }
+                primecortex_orchestrate::save_heartbeats(&paths, &all)
+                    .map_err(|e| anyhow::anyhow!("daemon start: save heartbeats: {e}"))?;
+            }
+            let status = primecortex_orchestrate::daemon_status(&paths);
+            if status.alive {
+                println!(
+                    "daemon already running (pid {}) — stop it first to restart",
+                    status.pid.expect("alive implies pid")
+                );
+                return Ok(());
+            }
+            let interval = flags.interval.unwrap_or(5);
+            if interval == 0 {
+                anyhow::bail!("daemon start: --interval must be >= 1 second");
+            }
+            let pid = primecortex_orchestrate::spawn_daemon(&paths, interval)
+                .map_err(|e| anyhow::anyhow!("daemon start: spawn failed: {e}"))?;
+            println!(
+                "daemon started (pid {pid}, log {}, pid-file {})",
+                paths.log_file().display(),
+                paths.pid_file().display()
+            );
+            Ok(())
+        }
+        "status" => {
+            let st = primecortex_orchestrate::daemon_status(&paths);
+            if let Some(pid) = st.pid {
+                if st.alive {
+                    println!("daemon: running (pid {pid})");
+                } else {
+                    println!(
+                        "daemon: stale pid file (pid {pid} not alive) — run `primecortex daemon stop` to clean up"
+                    );
+                }
+            } else {
+                println!(
+                    "daemon: not running (no pid file at {})",
+                    paths.pid_file().display()
+                );
+            }
+            println!(
+                "  log: {} (exists: {})",
+                st.log_file.display(),
+                st.log_exists
+            );
+            println!("  heartbeats: {}", st.heartbeats);
+            Ok(())
+        }
+        "stop" => match primecortex_orchestrate::stop_daemon(&paths) {
+            Ok(Some(pid)) => {
+                println!("daemon stopped (pid {pid})");
+                Ok(())
+            }
+            Ok(None) => {
+                println!("daemon: not running (nothing to stop)");
+                Ok(())
+            }
+            Err(e) => anyhow::bail!("daemon stop: {e}"),
+        },
+        "attach" => {
+            let st = primecortex_orchestrate::daemon_status(&paths);
+            match st.pid {
+                Some(pid) if st.alive => println!(
+                    "[daemon attach: pid {pid}, following {}; Ctrl-C detaches]",
+                    st.log_file.display()
+                ),
+                Some(pid) => println!(
+                    "[daemon attach: pid {pid} is stale; showing the log tail anyway (Ctrl-C detaches)]"
+                ),
+                None => println!(
+                    "[daemon attach: no daemon pid file; showing the log (Ctrl-C detaches)]"
+                ),
+            }
+            let mut offset: u64 = 0;
+            loop {
+                let (lines, next) =
+                    primecortex_orchestrate::follow_log_once(&paths.log_file(), offset)
+                        .map_err(|e| anyhow::anyhow!("daemon attach: read log: {e}"))?;
+                offset = next;
+                for line in &lines {
+                    println!("{line}");
+                }
+                use std::io::Write;
+                std::io::stdout().flush().ok();
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        }
+        "run" => {
+            let interval_secs = flags.interval.unwrap_or(5).max(1);
+            let provider =
+                pick_provider_for_role(flags.model.as_deref(), flags.fake, flags_role(&flags));
+            let (tools, _mcp) = registry_with_mcp(&dir).await?;
+            primecortex_orchestrate::run_daemon_loop(
+                paths,
+                std::time::Duration::from_secs(interval_secs),
+                provider,
+                tools,
+                agent_config(flags.reasoning.as_deref()),
+                cwd(&flags),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("daemon run: {e}"))?;
+            Ok(())
+        }
+        other => {
+            eprintln!(
+                "unknown daemon subcommand: {other}\nusage: primecortex daemon start|status|stop|attach [--data-dir DIR] [--interval SECONDS] [--heartbeat \"id|prompt|seconds\"]"
+            );
+            std::process::exit(2);
+        }
+    }
+}
+
 const USAGE: &str = "usage: primecortex <command> [options]\n\
-  run \"<prompt>\" [--cwd DIR] [--model M] [--reasoning E] [--role R] [--config FILE] [--max-context-tokens N] [--keep-recent N] [--approve-all|--deny-gated] [--data-dir DIR]\n\
+  run \"<prompt>\" [--cwd DIR] [--model M] [--reasoning E] [--role R] [--config FILE] [--max-context-tokens N] [--keep-recent N] [--approve-all|--deny-gated] [--data-dir DIR] [--fake] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD]\n\
   repl|chat [<session-id>] [--cwd DIR] [--model M] [--role R] [--config FILE] [--max-context-tokens N] [--data-dir DIR]   (alias: sessions resume <id>)\
   tui [<session-id>] [--cwd DIR] [--model M] [--role R] [--config FILE] [--max-context-tokens N] [--data-dir DIR] [--approve-all|--deny-gated] [--fake]   (needs a TTY)\n\
   sessions list|show <id>|resume <id>|fork <id> [--at N]|delete <id>|export <id> [--format md|jsonl|transcript-json]|grep \"<query>\"\n\
@@ -1887,6 +2596,9 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   memory recall \"<query>\" [--limit N]|add [--kind fact|preference|lesson|procedure] \"<text>\"|lessons|list\n\
   skills list|select \"<prompt>\"|promote <name> --score E|show <name>\n\
   schedule list|next|add \"<label>\" \"<cron>\" \"<zone>\" \"<prompt>\"|run [--interval SECONDS] [--max-concurrent N] [--catch-up skip|once|catch-up] [--approve-all|--deny-gated] [--data-dir DIR] [--fake]\n\
+    wave <label=goal> [<label=goal> …] [--fake] [--cwd DIR] [--data-dir DIR]   (parallel subagents; bus transcript printed)\n\
+  batch <prompts-file> [--output FILE|-] [--max-concurrent N] [--fake] [--cwd DIR] [--data-dir DIR]   (one prompt per line → JSONL)\n\
+  daemon start|status|stop|attach [--data-dir DIR] [--interval SECONDS] [--heartbeat \"id|prompt|seconds\"]   (detached keep-alive; no systemd)\n\
   eval|bench|serve [--acp] [...flags]|acp [...flags]   (ACP stdio server; Dirigent launches `serve --acp`)\n\
 Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_PROVIDER, PRIMECORTEX_REASONING, PRIMECORTEX_DATA_DIR, PRIMECORTEX_CONFIG, PRIMECORTEX_ROLE, PRIMECORTEX_MAX_CONTEXT_TOKENS, PRIMECORTEX_KEEP_RECENT, PRIMECORTEX_EMBEDDER, PRIMECORTEX_EMBEDDING_MODEL";
 
@@ -1974,6 +2686,9 @@ async fn main() -> anyhow::Result<()> {
         "memory" => cmd_memory_async(args).await?,
         "skills" => cmd_skills(args)?,
         "schedule" => cmd_schedule(args).await?,
+        "wave" => cmd_wave(args).await?,
+        "batch" => cmd_batch(args).await?,
+        "daemon" => cmd_daemon(args).await?,
         "--help" | "-h" | "help" => println!("{USAGE}"),
         other => {
             eprintln!("unknown command: {other}\n{USAGE}");

@@ -1162,3 +1162,290 @@ fn mcp_serve_answers_initialize_and_lists_tools() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&data);
 }
+
+// Wave 6 end-to-end coverage against the real binary (fake provider,
+// fresh temp data dir, loopback stdio only — never a live model).
+
+/// `batch`: one prompt per line → structured JSONL records with
+/// ShareGPT-shaped messages + outcomes, in input order.
+#[test]
+fn batch_writes_structured_jsonl_records() {
+    let data = temp_data("batch");
+    let prompts = data.join("prompts.txt");
+    std::fs::write(
+        &prompts,
+        "# a comment line\nerste Aufgabe\n\nzweite Aufgabe\n",
+    )
+    .expect("write prompts");
+    let out_file = data.join("out.jsonl");
+
+    let out = run(
+        &data,
+        &[
+            "batch",
+            prompts.to_str().expect("utf8"),
+            "--fake",
+            "--output",
+            out_file.to_str().expect("utf8"),
+            "--max-concurrent",
+            "2",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "batch failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let jsonl = std::fs::read_to_string(&out_file).expect("read batch output");
+    let lines: Vec<&str> = jsonl.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 2, "one record per prompt: {jsonl}");
+    let first: serde_json::Value = serde_json::from_str(lines[0]).expect("record 1 json");
+    let second: serde_json::Value = serde_json::from_str(lines[1]).expect("record 2 json");
+    assert_eq!(first["index"], serde_json::json!(0));
+    assert_eq!(first["prompt"], serde_json::json!("erste Aufgabe"));
+    assert_eq!(second["prompt"], serde_json::json!("zweite Aufgabe"));
+    // ShareGPT-shaped messages: user prompt + assistant reply present.
+    let messages = first["messages"].as_array().expect("messages array");
+    assert!(messages.len() >= 2, "messages: {messages:?}");
+    assert_eq!(messages[0]["role"], serde_json::json!("user"));
+    assert_eq!(messages[0]["content"], serde_json::json!("erste Aufgabe"));
+    assert_eq!(messages[1]["role"], serde_json::json!("assistant"));
+    assert_eq!(messages[1]["content"], serde_json::json!("ready"));
+    // Structured outcome.
+    assert_eq!(first["outcome"]["completed"], serde_json::json!(true));
+    assert_eq!(first["outcome"]["status"], serde_json::json!("completed"));
+    assert_eq!(first["outcome"]["summary"], serde_json::json!("ready"));
+
+    // Stdout mode (`--output -`): JSONL on stdout.
+    let out = run(
+        &data,
+        &[
+            "batch",
+            prompts.to_str().expect("utf8"),
+            "--fake",
+            "--output",
+            "-",
+            "--max-concurrent",
+            "1",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "batch stdout failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("\"prompt\":\"erste Aufgabe\""), "got: {text}");
+
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// `wave`: parallel children print labelled outcomes + the bus
+/// transcript section (empty transcript is stated honestly).
+#[test]
+fn wave_runs_children_and_prints_outcomes() {
+    let data = temp_data("wave");
+    let out = run(
+        &data,
+        &[
+            "wave",
+            "a=erste Teilaufgabe",
+            "b=zweite Teilaufgabe",
+            "--fake",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "wave failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("wave:"), "wave header missing: {text}");
+    assert!(text.contains("a: [completed]"), "child a outcome: {text}");
+    assert!(text.contains("b: [completed]"), "child b outcome: {text}");
+    assert!(text.contains("ready"), "fake reply expected: {text}");
+    assert!(
+        text.contains("bus transcript"),
+        "bus transcript section missing: {text}"
+    );
+
+    // Bad spec is a usage error (exit 2), never a silent run.
+    let out = run(&data, &["wave", "kein-gleichzeichen", "--fake"]);
+    assert_eq!(out.status.code(), Some(2), "bad wave spec must exit 2");
+
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// `run --autonomous`: multi-line prompt = multiple goal turns under
+/// budgets; the gate verdict is printed, and a failing gate exits 1.
+/// A budget stop is reported as a limit (exit 1), never as success.
+#[test]
+fn run_autonomous_budgets_and_gate_are_honest() {
+    let data = temp_data("autonomous");
+
+    // Two goals, gate passes → exit 0, gate PASSED line.
+    let out = run(
+        &data,
+        &[
+            "run",
+            "--fake",
+            "--autonomous",
+            "--gate-cmd",
+            "true",
+            "erstes Ziel\nzweites Ziel",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "autonomous run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("stop=completed"), "stop line: {text}");
+    assert!(text.contains("turns=2"), "turn count: {text}");
+    assert!(text.contains("[gate: PASSED"), "gate verdict: {text}");
+
+    // Failing gate → exit 1, gate FAILED line (completion ≠ success).
+    let out = run(
+        &data,
+        &[
+            "run",
+            "--fake",
+            "--autonomous",
+            "--gate-cmd",
+            "exit 3",
+            "ein Ziel",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "failing gate must exit 1");
+    let text = stdout(&out);
+    assert!(text.contains("[gate: FAILED"), "gate verdict: {text}");
+
+    // Turn budget exhausted → exit 1 with an honest limit line; the
+    // gate never runs on a budget stop.
+    let out = run(
+        &data,
+        &[
+            "run",
+            "--fake",
+            "--autonomous",
+            "--max-turns",
+            "1",
+            "--gate-cmd",
+            "true",
+            "Ziel eins\nZiel zwei",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "budget stop must exit 1");
+    let text = stdout(&out);
+    assert!(text.contains("budget_exhausted"), "budget line: {text}");
+    assert!(
+        text.contains("a limit, not a result"),
+        "honesty line: {text}"
+    );
+    assert!(
+        !text.contains("[gate: PASSED"),
+        "a limit must never read as a pass: {text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// `daemon`: start (detached child + pid file + log), status, stop.
+/// The daemon child is reaped via `daemon stop` (SIGTERM) — the test
+/// never leaves a stray process behind.
+#[test]
+fn daemon_start_status_stop_round_trip() {
+    let data = temp_data("daemon");
+
+    // status before start: not running.
+    let out = run(&data, &["daemon", "status"]);
+    assert!(
+        out.status.success(),
+        "daemon status: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout(&out).contains("not running"),
+        "status before start: {}",
+        stdout(&out)
+    );
+
+    // stop before start: honest no-op success.
+    let out = run(&data, &["daemon", "stop"]);
+    assert!(
+        out.status.success(),
+        "daemon stop (none): {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout(&out).contains("not running"));
+
+    // start with a heartbeat spec → detached child, pid file, log.
+    let out = run(
+        &data,
+        &[
+            "daemon",
+            "start",
+            "--interval",
+            "1",
+            "--heartbeat",
+            "probe|ping|3600",
+            "--fake",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "daemon start failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("daemon started"), "start line: {text}");
+    // The detached child writes its pid file asynchronously; allow a
+    // short settle window (the process is real, just not instant).
+    let mut pid_seen = false;
+    for _ in 0..50 {
+        if data.join("daemon.pid").exists() {
+            pid_seen = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(pid_seen, "pid file written by the daemon child");
+    let pid_text = std::fs::read_to_string(data.join("daemon.pid")).expect("read pid file");
+    let pid: u32 = pid_text.trim().parse().expect("pid parses");
+
+    // status now reports the live child.
+    let out = run(&data, &["daemon", "status"]);
+    assert!(out.status.success());
+    let text = stdout(&out);
+    assert!(text.contains("running"), "status while running: {text}");
+    assert!(text.contains(&pid.to_string()), "status shows pid: {text}");
+
+    // Starting again is an honest no-op (already running).
+    let out = run(&data, &["daemon", "start", "--fake"]);
+    assert!(out.status.success());
+    assert!(stdout(&out).contains("already running"));
+
+    // stop → SIGTERM; pid file cleaned; process gone.
+    let out = run(&data, &["daemon", "stop"]);
+    assert!(
+        out.status.success(),
+        "daemon stop: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout(&out).contains("stopped"),
+        "stop line: {}",
+        stdout(&out)
+    );
+    assert!(
+        !data.join("daemon.pid").exists(),
+        "pid file removed by stop"
+    );
+
+    // status after stop: not running again.
+    let out = run(&data, &["daemon", "status"]);
+    assert!(stdout(&out).contains("not running"));
+
+    let _ = std::fs::remove_dir_all(&data);
+}

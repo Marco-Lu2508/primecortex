@@ -162,7 +162,7 @@ secret-looking environment variables and redact secrets in output.
 | `voice.transcribe` | — | Runs a locally configured `whisper.cpp` (`PRIMECORTEX_WHISPER_BIN` + `PRIMECORTEX_WHISPER_MODEL`, timeout default capped at 120 s) when both files exist; otherwise honest `Unsupported` naming what is missing. `primecortex voice status` probes the configuration (incl. `PRIMECORTEX_TTS_VOICE`, status only — no TTS backend is wired). |
 | `image.read` | — | Local image inspection: format/media type, pixel dimensions (header parse), byte size, capped base64 preview (default 64 KiB, max 1 MiB; 0 = none). The file stays local — no upload, no OCR/vision model. Non-images rejected by magic bytes; 16 MiB file cap. |
 | `diff.view` | — | Per-file read-only review diff (`path`, optional `staged`/`ref`) with additions/deletions counts; same argv-only `git diff` plumbing as `git.diff`. |
-| `code.exec` | **yes** | Snippet execution (python/sh/node) **only** through an operator-configured sandbox launcher named by `PRIMECORTEX_CODE_SANDBOX` (temp workdir, scrubbed env, timeout, output caps; isolation itself is the launcher's job). Without it: honest `Unsupported`, runs nothing — never faked unsandboxed. |
+| `code.exec` | **yes** | Snippet execution (python/sh/node) inside a **real probed OS sandbox**: operator launcher (`PRIMECORTEX_CODE_SANDBOX`), built-in Linux `unshare` namespaces (probed; EPERM hosts skip it honestly), built-in `bwrap` when present, or — only with `allow_net=true` — an rlimit fallback (CPU/file/process caps, temp CWD, scrubbed env; labelled `isolation: rlimit_fallback`). `allow_net=false` (default) requires a network-isolating backend; with none available: honest `Unsupported`, runs nothing — never faked. Approval-gated, timeout + output caps always apply. Residual risks: `docs/THREAT-MODEL.md`. |
 
 ### MCP
 
@@ -214,9 +214,10 @@ provider routes (wires: `chat_completions`, `responses`, `messages`,
 `fake`) with ordered fallbacks, parsed from TOML. Unconfigured roles resolve
 to the worker route (Muse Ember 1.1, reasoning `max`). Native Anthropic
 Messages and OpenAI Responses provider implementations also exist in the
-crate. Honest wiring state: the binary does not yet load a routing config —
-it uses the single env-resolved endpoint above. There is no Bedrock
-transport.
+crate. The binary loads a routing config when present (`--config` /
+`$PRIMECORTEX_CONFIG`) and builds per-role providers from it; without one
+it uses the single env-resolved endpoint above. Full matrix:
+`docs/PROVIDER-MATRIX.md`. There is no Bedrock transport.
 
 ## Dirigent (ACP)
 
@@ -245,10 +246,20 @@ tools run locally in the session workspace. Details:
   (bounded by `--max-concurrent`, default 4), slots missed while the
   ticker was down follow the `--catch-up` policy (`once` by default), and
   the newest 20 runs per job persist (`last_run`/`status`/`runs`).
-  `Heartbeat` exists as library data/math only — no heartbeat ticker
-  fires it, and the CLI has no heartbeat command.
-- **Subagents**: parallel wave execution (`run_wave`) exists in
-  `primecortex-orchestrate` as a library; the CLI has no wave command yet.
+  `primecortex daemon start|status|stop|attach` keeps heartbeats firing
+  in a detached process (PID file + log follow, no systemd); heartbeat
+  definitions live in `<data-dir>/daemon-heartbeats.json`.
+- **Subagents**: parallel waves run from the CLI (`primecortex wave
+  a=<goal> b=<goal>`); children are steerable mid-flight through the
+  in-process message bus (`primecortex-orchestrate::messaging`,
+  turn-boundary delivery) and the bus transcript is printed.
+- **Autonomous mode**: `primecortex run --autonomous` (and budget caps
+  in `repl`) bounds multi-turn runs by turns/tokens/time; `--gate-cmd`
+  exit 0 is the only success evidence — a budget is a limit, never a
+  result (`primecortex-orchestrate::autonomous`).
+- **Batch**: `primecortex batch <prompts-file>` runs one prompt per
+  line with bounded concurrency and writes structured JSONL records
+  (ShareGPT-shaped messages + outcome per task).
 - **ACP sessions**: the wire-id → session mapping is a store column backed
   by a secondary index (idempotent v1→v2 migration with legacy title-marker
   backfill), so empty ACP sessions survive a restart and load/resume is a
@@ -308,4 +319,5 @@ rmcp/rusqlite — see the OPEN note in `deny.toml`); that is documented, not
 hidden.
 
 License: Apache-2.0. See `LICENSE`. Docs: `docs/ARCHITECTURE.md`,
-`docs/ROADMAP.md`, `docs/BENCHMARKS.md`, `docs/dirigent-integration.md`.
+`docs/ROADMAP.md`, `docs/BENCHMARKS.md`, `docs/dirigent-integration.md`,
+`docs/PROVIDER-MATRIX.md`, `docs/THREAT-MODEL.md`, `docs/SKILL-FORMAT.md`.
