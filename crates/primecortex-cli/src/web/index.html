@@ -33,6 +33,27 @@
   button:disabled { opacity: .5; cursor: default; }
   button.secondary { background: #2a2e35; }
   .err { color: #ff8a80; }
+  #background { font-size: 12px; color: #8a919c; padding: 0 12px 8px; }
+  .task-card { border: 1px solid #2a2e35; border-radius: 8px; padding: 8px 10px; background: #191c21; max-width: 760px; align-self: flex-start; font-size: 13px; }
+  .task-card .tstatus { color: #8a919c; }
+  .refine { border-left: 3px solid #6b5518; padding: 6px 10px; background: #1e2127; max-width: 760px; align-self: flex-start; font-size: 13px; white-space: pre-wrap; }
+  #mention-picker { border-top: 1px solid #2a2e35; padding: 8px 12px; display: none; }
+  #mention-picker.open { display: block; }
+  #mention-picker .tabs { display: flex; gap: 6px; margin-bottom: 6px; flex-wrap: wrap; }
+  #mention-picker .tabs button { padding: 4px 10px; font-size: 12px; }
+  #mention-picker .tabs button.active { background: #2f6fed; }
+  #mention-picker ul { list-style: none; margin: 0; padding: 0; max-height: 160px; overflow-y: auto; }
+  #mention-picker li { padding: 5px 8px; border-radius: 6px; cursor: pointer; font-size: 13px; }
+  #mention-picker li:hover { background: #262b33; }
+  #mention-picker li .hint { color: #8a919c; }
+  #remote-panel { border-top: 1px solid #2a2e35; padding: 10px 12px; font-size: 13px; }
+  #remote-panel input { width: 100%; background: #1e2127; color: #e6e8eb; border: 1px solid #2a2e35; border-radius: 6px; padding: 6px 8px; margin: 2px 0 8px; }
+  #pairing-code { font-size: 22px; letter-spacing: 4px; font-weight: 700; }
+  .steer-card { border-left: 3px solid #2f6fed; padding: 6px 10px; background: #1e2127; max-width: 760px; align-self: flex-start; font-size: 13px; white-space: pre-wrap; }
+  #assistants-panel { border-top: 1px solid #2a2e35; padding: 10px 12px; font-size: 13px; }
+  #assistants-panel input, #assistants-panel textarea { width: 100%; background: #1e2127; color: #e6e8eb; border: 1px solid #2a2e35; border-radius: 6px; padding: 6px 8px; margin: 2px 0 8px; }
+  #assistants-panel .row { display: flex; gap: 8px; }
+  #assistants-panel .row > * { flex: 1; }
 </style>
 </head>
 <body>
@@ -43,9 +64,37 @@
       <button id="new-session" type="button">New</button>
     </header>
     <ul id="sessions"></ul>
+    <div id="background">background: 0</div>
+    <div id="assistants-panel">
+      <strong>Personal Assistants</strong>
+      <ul id="assistants-list" style="list-style:none;margin:8px 0;padding:0"></ul>
+      <input id="as-name" placeholder="name (for @assistant:name)">
+      <input id="as-agent" placeholder="agent id (e.g. primecortex)">
+      <input id="as-options" placeholder="options (reasoning=high, optional)">
+      <textarea id="as-instructions" placeholder="Standing instructions" rows="2"></textarea>
+      <button id="as-save" type="button">Save assistant</button>
+    </div>
+    <div id="remote-panel">
+      <strong>Remote control (local)</strong>
+      <div>Pair a second device/tab on this machine: start pairing here, enter the one-time code there. No cloud — loopback/token only.</div>
+      <button id="pair-start" type="button">Start pairing</button>
+      <div id="pairing-code" hidden></div>
+      <input id="pair-label" placeholder="device label (optional)">
+      <input id="pair-code-input" placeholder="pairing code from the other device">
+      <button id="pair-complete" type="button">Complete pairing</button>
+      <div id="pair-credential" hidden></div>
+      <ul id="devices-list" style="list-style:none;margin:8px 0;padding:0"></ul>
+      <button id="remote-watch" type="button">Watch live transcript</button>
+      <input id="steer-text" placeholder="Steer message for the current session">
+      <button id="steer-send" type="button">Send steer</button>
+    </div>
   </aside>
   <main>
     <div id="transcript"></div>
+    <div id="mention-picker">
+      <div class="tabs" id="mention-tabs"></div>
+      <ul id="mention-items"></ul>
+    </div>
     <form id="composer">
       <textarea id="prompt" placeholder="Message PrimeCortex…" rows="1" required></textarea>
       <button type="submit" id="send">Send</button>
@@ -212,6 +261,12 @@ $("composer").addEventListener("submit", async (ev) => {
           addToolCard(payload.tool, null, true, payload.is_error);
         } else if (event === "approval_requested") {
           await askApproval(payload);
+        } else if (event === "self_refine_feedback") {
+          addRefineCard(payload);
+        } else if (event === "delegation_updated") {
+          addTaskCard(payload);
+        } else if (event === "remote_steer") {
+          addSteerCard(payload);
         } else if (event === "error") {
           addMsg("system", "Error: " + (payload.error || "unknown"));
         } else if (event === "done") {
@@ -258,6 +313,321 @@ async function askApproval(payload) {
   transcript.appendChild(box);
   transcript.scrollTop = transcript.scrollHeight;
 }
+
+const taskCards = new Map();
+function addTaskCard(payload) {
+  let card = taskCards.get(payload.id);
+  if (!card) {
+    card = document.createElement("div");
+    card.className = "task-card";
+    transcript.appendChild(card);
+    if (payload.id) taskCards.set(payload.id, card);
+  }
+  card.innerHTML = "";
+  const head = document.createElement("div");
+  const name = document.createElement("span");
+  name.className = "tname";
+  name.textContent = "@" + (payload.agent_id || "agent");
+  const status = document.createElement("span");
+  status.className = "tstatus";
+  status.textContent = " — " + (payload.status || "running");
+  head.appendChild(name);
+  head.appendChild(status);
+  card.appendChild(head);
+  if (payload.result) {
+    const r = document.createElement("div");
+    r.textContent = payload.result;
+    card.appendChild(r);
+  }
+  if (payload.error) {
+    const e = document.createElement("div");
+    e.className = "err";
+    e.textContent = payload.error;
+    card.appendChild(e);
+  }
+  transcript.scrollTop = transcript.scrollHeight;
+}
+
+function addRefineCard(payload) {
+  const d = document.createElement("div");
+  d.className = "refine";
+  d.textContent = "self-refine round " + payload.round + (payload.continue ? " (continue)" : " (final)") + ": " + (payload.feedback || "");
+  transcript.appendChild(d);
+  transcript.scrollTop = transcript.scrollHeight;
+}
+
+// --- @-mention picker (Agents / Assistants / Files / Sessions / Commits) ---
+const MENTION_TABS = ["agents", "assistants", "files", "sessions", "commits"];
+let mentionData = null;
+let mentionTab = "agents";
+const picker = $("mention-picker");
+const promptEl = $("prompt");
+
+async function loadMentions() {
+  try {
+    const res = await fetch("/api/mentions");
+    if (res.ok) mentionData = await res.json();
+  } catch (e) { /* picker stays unavailable, typing still works */ }
+  renderMentionTabs();
+  renderMentionItems();
+}
+
+function renderMentionTabs() {
+  const tabs = $("mention-tabs");
+  tabs.innerHTML = "";
+  for (const tab of MENTION_TABS) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = tab;
+    if (tab === mentionTab) b.className = "active";
+    b.onclick = () => { mentionTab = tab; renderMentionTabs(); renderMentionItems(); };
+    tabs.appendChild(b);
+  }
+}
+
+function mentionValue(item) {
+  if (mentionTab === "agents") return "@agent:" + item.id;
+  if (mentionTab === "assistants") return "@assistant:" + item.name;
+  if (mentionTab === "files") return "@file:" + item;
+  if (mentionTab === "sessions") return "@session:" + item.id;
+  return "@commit:" + (item.sha || "");
+}
+
+function mentionLabel(item) {
+  if (mentionTab === "agents") return item.label + " (" + item.id + ")" + (item.installed ? "" : " — not installed");
+  if (mentionTab === "assistants") return item.name + " → " + item.agent_id;
+  if (mentionTab === "files") return String(item);
+  if (mentionTab === "sessions") return (item.title || "(untitled)") + " (" + item.id + ")";
+  return (item.sha || "") + " " + (item.subject || "");
+}
+
+function renderMentionItems() {
+  const ul = $("mention-items");
+  ul.innerHTML = "";
+  const items = mentionData && mentionData.tabs ? (mentionData.tabs[mentionTab] || []) : [];
+  for (const item of items) {
+    const li = document.createElement("li");
+    li.textContent = mentionLabel(item);
+    li.onclick = () => insertMention(mentionValue(item));
+    ul.appendChild(li);
+  }
+  if (!items.length) {
+    const li = document.createElement("li");
+    li.className = "hint";
+    li.textContent = "nothing here";
+    ul.appendChild(li);
+  }
+}
+
+function insertMention(value) {
+  const start = promptEl.selectionStart || promptEl.value.length;
+  const before = promptEl.value.slice(0, start);
+  const at = before.lastIndexOf("@");
+  const head = at >= 0 ? before.slice(0, at) : before;
+  promptEl.value = head + value + " " + promptEl.value.slice(start);
+  promptEl.focus();
+  picker.classList.remove("open");
+}
+
+promptEl.addEventListener("input", () => {
+  const before = promptEl.value.slice(0, promptEl.selectionStart || promptEl.value.length);
+  const show = before.includes("@") && !before.slice(before.lastIndexOf("@")).includes(" ");
+  picker.classList.toggle("open", show);
+  if (show && !mentionData) loadMentions();
+});
+promptEl.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape") picker.classList.remove("open");
+});
+
+// --- Personal Assistants ---
+async function loadAssistants() {
+  const ul = $("assistants-list");
+  ul.innerHTML = "";
+  try {
+    const res = await fetch("/api/assistants");
+    if (!res.ok) return;
+    const data = await res.json();
+    for (const a of data.assistants || []) {
+      const li = document.createElement("li");
+      li.textContent = "@assistant:" + a.name + " → " + a.agent_id;
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "secondary";
+      del.textContent = "delete";
+      del.onclick = async () => {
+        await fetch("/api/assistants/" + encodeURIComponent(a.name), { method: "DELETE" });
+        await loadAssistants();
+      };
+      li.appendChild(document.createTextNode(" "));
+      li.appendChild(del);
+      ul.appendChild(li);
+    }
+  } catch (e) { /* assistants panel is best-effort */ }
+}
+
+$("as-save").addEventListener("click", async () => {
+  const name = $("as-name").value.trim();
+  const agent = $("as-agent").value.trim();
+  if (!name || !agent) { addMsg("system", "Assistant needs a name and an agent id."); return; }
+  const rawOptions = $("as-options").value.trim();
+  const options = {};
+  if (rawOptions) {
+    for (const pair of rawOptions.split(",")) {
+      const eq = pair.indexOf("=");
+      if (eq > 0) options[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim();
+    }
+  }
+  const res = await fetch("/api/assistants", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name: name,
+      agent_id: agent,
+      options: options,
+      standing_instructions: $("as-instructions").value,
+    }),
+  });
+  if (res.ok) {
+    $("as-name").value = ""; $("as-agent").value = ""; $("as-options").value = ""; $("as-instructions").value = "";
+    await loadAssistants();
+    await loadMentions();
+  } else {
+    addMsg("system", "Could not save assistant (HTTP " + res.status + ")");
+  }
+});
+
+// --- background-work counter (poll) ---
+async function pollBackground() {
+  try {
+    const res = await fetch("/api/background");
+    if (res.ok) {
+      const b = await res.json();
+      $("background").textContent = "background: " + b.total + " (" + b.running_delegations + " delegations, " + b.running_turns + " turns)";
+    }
+  } catch (e) { /* keep last value */ }
+}
+setInterval(pollBackground, 1500);
+
+// --- Remote control (local variant): pairing, devices, live watch, steer ---
+function addSteerCard(payload) {
+  const d = document.createElement("div");
+  d.className = "steer-card";
+  d.textContent = "steer from " + (payload.from || "browser") + ": " + (payload.text || "");
+  transcript.appendChild(d);
+  transcript.scrollTop = transcript.scrollHeight;
+}
+
+let watchSource = null;
+function watchRemote() {
+  if (!currentId) { addMsg("system", "Open a session first, then watch its live transcript."); return; }
+  if (watchSource) { watchSource.close(); watchSource = null; }
+  watchSource = new EventSource("/api/sessions/" + encodeURIComponent(currentId) + "/remote-stream");
+  watchSource.addEventListener("text_delta", (ev) => {
+    try { const p = JSON.parse(ev.data); addMsg("assistant", p.text || ""); } catch (e) {}
+  });
+  watchSource.addEventListener("tool_started", (ev) => {
+    try { const p = JSON.parse(ev.data); addToolCard(p.tool, p.arguments); } catch (e) {}
+  });
+  watchSource.addEventListener("tool_finished", (ev) => {
+    try { const p = JSON.parse(ev.data); addToolCard(p.tool, null, true, p.is_error); } catch (e) {}
+  });
+  watchSource.addEventListener("remote_steer", (ev) => {
+    try { addSteerCard(JSON.parse(ev.data)); } catch (e) {}
+  });
+  addMsg("system", "Watching live transcript of session " + currentId + " (remote-stream).");
+}
+
+async function loadDevices() {
+  const ul = $("devices-list");
+  ul.innerHTML = "";
+  try {
+    const res = await fetch("/api/remote/devices");
+    if (!res.ok) return;
+    const data = await res.json();
+    for (const d of data.devices || []) {
+      const li = document.createElement("li");
+      li.textContent = d.label + " · paired " + new Date(d.paired_at * 1000).toLocaleString();
+      const revoke = document.createElement("button");
+      revoke.type = "button";
+      revoke.className = "secondary";
+      revoke.textContent = "revoke";
+      revoke.onclick = async () => {
+        await fetch("/api/remote/devices/" + encodeURIComponent(d.id), { method: "DELETE" });
+        await loadDevices();
+      };
+      li.appendChild(document.createTextNode(" "));
+      li.appendChild(revoke);
+      ul.appendChild(li);
+    }
+  } catch (e) { /* device list is best-effort */ }
+}
+
+$("pair-start").addEventListener("click", async () => {
+  const label = $("pair-label").value.trim();
+  const res = await fetch("/api/remote/pair/start", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ label: label || undefined }),
+  });
+  if (!res.ok) { addMsg("system", "Could not start pairing (HTTP " + res.status + ")"); return; }
+  const data = await res.json();
+  const box = $("pairing-code");
+  box.hidden = false;
+  box.textContent = data.pairing_code;
+  addMsg("system", "Pairing code shown above — enter it on the second device (expires when you start pairing again).");
+});
+
+$("pair-complete").addEventListener("click", async () => {
+  const code = $("pair-code-input").value.trim();
+  const label = $("pair-label").value.trim();
+  if (!code) { addMsg("system", "Enter the one-time pairing code first."); return; }
+  const res = await fetch("/api/remote/pair/complete", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code: code, label: label || undefined }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    addMsg("system", "Pairing refused (HTTP " + res.status + "): " + (data.error || "unknown"));
+    return;
+  }
+  const box = $("pair-credential");
+  box.hidden = false;
+  box.textContent = "device credential: " + data.credential + " (shown once — store it on this device)";
+  try { localStorage.setItem("pc-device-credential", data.credential); } catch (e) {}
+  $("pairing-code").hidden = true;
+  $("pair-code-input").value = "";
+  await loadDevices();
+});
+
+$("remote-watch").addEventListener("click", watchRemote);
+
+$("steer-send").addEventListener("click", async () => {
+  if (!currentId) { addMsg("system", "Open a session first, then steer it."); return; }
+  const text = $("steer-text").value.trim();
+  if (!text) return;
+  const headers = { "Content-Type": "application/json" };
+  let cred = null;
+  try { cred = localStorage.getItem("pc-device-credential"); } catch (e) {}
+  if (cred) headers["X-PrimeCortex-Device"] = cred;
+  const res = await fetch("/api/sessions/" + encodeURIComponent(currentId) + "/steer", {
+    method: "POST",
+    headers: headers,
+    body: JSON.stringify({ text: text }),
+  });
+  if (res.ok) {
+    $("steer-text").value = "";
+    addSteerCard({ from: "browser", text: text });
+  } else {
+    addMsg("system", "Steer refused (HTTP " + res.status + ")");
+  }
+});
+
+loadSessions();
+loadAssistants();
+loadMentions();
+pollBackground();
+loadDevices();
 </script>
 </body>
 </html>

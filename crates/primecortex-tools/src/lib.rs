@@ -19,11 +19,11 @@ pub mod mcp_bridge;
 pub mod registry;
 
 pub use builtins::{
-    BrowserFetchTool, CodeExecTool, DiffViewTool, EditFileTool, GitCommitTool, GitDiffTool,
-    GitLogTool, GitStatusTool, GrepTool, ImageGenerateTool, ImageReadTool, ListDirTool,
-    ReadFileTool, ShellKillTool, ShellOpenTool, ShellReadTool, ShellRunTool, ShellWriteTool,
-    VisionAnalyzeTool, VoiceSpeakTool, VoiceStatus, VoiceTranscribeTool, WebFetchTool,
-    WebSearchTool, WriteFileTool, voice_status,
+    BrowserFetchTool, CodeExecTool, ComputerClickTool, ComputerScreenshotTool, ComputerTypeTool,
+    DiffViewTool, EditFileTool, GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool, GrepTool,
+    ImageGenerateTool, ImageReadTool, ListDirTool, ReadFileTool, ShellKillTool, ShellOpenTool,
+    ShellReadTool, ShellRunTool, ShellWriteTool, VisionAnalyzeTool, VoiceSpeakTool, VoiceStatus,
+    VoiceTranscribeTool, WebFetchTool, WebSearchTool, WriteFileTool, voice_status,
 };
 pub use mcp_bridge::{
     LoadedMcp, McpConfig, McpServerConfig, load_mcp_config, load_mcp_into, mcp_config_path,
@@ -67,6 +67,13 @@ pub fn builtin_registry() -> ToolRegistry {
     // Unsupported — never fabricated media or analysis.
     registry.register(std::sync::Arc::new(ImageGenerateTool));
     registry.register(std::sync::Arc::new(VisionAnalyzeTool));
+    // computer.* are honest hooks: screenshot is real only with a
+    // configured local tool (PRIMECORTEX_SCREENSHOT_CMD); click/type
+    // always return Unsupported naming the missing GUI backend —
+    // PrimeCortex fakes no GUI automation.
+    registry.register(std::sync::Arc::new(ComputerScreenshotTool));
+    registry.register(std::sync::Arc::new(ComputerClickTool));
+    registry.register(std::sync::Arc::new(ComputerTypeTool));
     // code.exec is real only with an operator-configured sandbox
     // launcher (PRIMECORTEX_CODE_SANDBOX); without it the tool returns
     // an honest Unsupported and runs nothing — never a fake sandbox.

@@ -153,8 +153,23 @@ Verified against the tree — not against the CLI strings:
       foreground `schedule run` ticker fires due jobs as agent turns —
       in parallel, bounded, with catch-up policy since wave 4.
       `Heartbeat` is library data/math only — nothing fires it. Goal/
-      autonomy dialogs and subagent-steer from the CLI do not exist;
-      parallel waves exist as the `run_wave` library only.)
+      autonomy dialogs from the CLI do not exist. Since wave 6.5 the
+      web UI has real subagent-steer: `@agent:`/`@assistant:` mentions
+      are non-blocking handoffs with visible task cards (self
+      in-process, foreign agents over real ACP stdio, uninstalled
+      agents refused honestly), Personal Assistants (agent + options
+      + standing instructions, persisted), a live background counter,
+      and a **local** `primecortex handoff` daemon continuation
+      (`send`/`list`/`get` — no cloud backend). Self-Refine
+      (`--self-refine N`, Hermes FEEDBACK→REFINE at the same model,
+      cap 8, stop marker in feedback) landed in the core the same
+      wave. Remote control (wave 6.6, local variant): one-time-code
+      pairing, revocable device credentials, live-transcript SSE and
+      steer messages over loopback/token — no cloud relay, no
+      discovery; `computer.screenshot` runs only via a configured
+      `PRIMECORTEX_SCREENSHOT_CMD`, `computer.click`/`computer.type`
+      are always honest `Unsupported` (no GUI backend, no fake
+      automation).)
 - [~] Browser tool surface, voice (dictation/TTS), image tools, sandbox containers
       (`web.fetch`/`web.search` exist — SSRF-guarded static fetch with
       DNS pinning, SearXNG search via `PRIMECORTEX_WEB_SEARCH_URL` — and

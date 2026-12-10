@@ -93,7 +93,7 @@ deliberate: tests and probes must never spend a real model call by accident.
 
 | Command | What it does |
 | --- | --- |
-| `run "<prompt>"` | One turn, prints reply + tools run + usage + `session: <id>`, persists the session. |
+| `run "<prompt>"` | One turn, prints reply + tools run + usage + `session: <id>`, persists the session. `--self-refine N` (0..=8, env `PRIMECORTEX_SELF_REFINE`) runs Hermes-style FEEDBACK→REFINE rounds at the same model after a clean finish. |
 | `repl` / `chat [<session-id>]` | Line REPL; optional id resumes that session. Empty line or Ctrl-C exits. |
 | `tui [<session-id>]` | ratatui TUI: session list, streaming transcript (markdown-light, dimmed collapsible thinking rows), auto-resizing multiline composer (Shift+Enter), slash commands (`/help /new /sessions /fork /delete /model /reasoning /tools /clear /quit`), mouse wheel/clicks, keyboard approvals. Needs a TTY on stdin **and** stdout; without one it prints a hint and exits 0. |
 | `acp` | ACP stdio server (newline-delimited JSON-RPC; stdout is the wire, logs go to stderr). |
@@ -116,7 +116,8 @@ deliberate: tests and probes must never spend a real model call by accident.
 | `skills promote <name> --score E` | Promote to active only if `E` clears the gate (≥ 0.7 and beats any incumbent) — refused without a score. |
 | `voice status` | Offline STT/TTS configuration probe (`PRIMECORTEX_WHISPER_BIN`/`_MODEL`, TTS backend detection for `espeak-ng`/`espeak`/`piper` incl. found paths): prints what is set and present. Never calls a model. |
 | `voice speak "<text>" [--out PATH]` | Real TTS: synthesizes `text` to a WAV (default `speak.wav`, cwd-confined) via a local `espeak-ng`/`espeak` or `piper` binary; honest `Unsupported` (exit 1) without one. No network. |
-| `web [--port N] [--host ADDR] [--data-dir DIR] [--fake]` | HTTP server from the same binary: embedded web UI (session list, streaming chat, tool cards, approval buttons), `/api/sessions…` JSON API and the OpenAI-compatible `/v1/models` + `/v1/chat/completions` (streaming SSE). Loopback-only by default; `PRIMECORTEX_WEB_TOKEN` gates `/api`+`/v1`. Plain HTTP — TLS belongs to a reverse proxy in front. Ctrl-C stops. |
+| `web [--port N] [--host ADDR] [--data-dir DIR] [--fake] [--self-refine N] [--delegation-depth N]` | HTTP server from the same binary: embedded web UI (session list, streaming chat, tool cards, approval buttons, `@`-mention picker, Personal Assistants, background counter, remote-control panel), `/api/sessions…` JSON API, delegation task cards and the OpenAI-compatible `/v1/models` + `/v1/chat/completions` (streaming SSE). Loopback-only by default; `PRIMECORTEX_WEB_TOKEN` gates `/api`+`/v1`. Plain HTTP — TLS belongs to a reverse proxy in front. Ctrl-C stops. |
+| `handoff send -m "<text>" [--session ID]` / `handoff list` / `handoff get <id>` | **Local** handoff (no cloud backend): queues a record in `handoffs.json` and spawns a detached daemon on this machine that continues it when the terminal closes; daemon heartbeat + results land back in the data-dir files that `list`/`get` read. |
 | `schedule list` / `schedule next` | Persisted cron jobs with next run; the next upcoming run overall. |
 | `schedule add "<label>" "<cron>" "<zone>" "<prompt>"` | Add a job (IANA zone, e.g. `Europe/Berlin`). |
 | `schedule run [--interval SECONDS] [--max-concurrent N] [--catch-up skip\|once\|catch-up]` | Foreground ticker (default 30 s): fires due jobs as agent turns **in parallel** (bounded, default 4 concurrent; `0` = unlimited), catch-up policy for slots missed while down (default: fire once for the stretch), persists run history in `schedule.json` (newest 20 runs per job), Ctrl-C stops cleanly. Deny-by-default approvals unless `--approve-all`. |
@@ -142,7 +143,7 @@ schedule.json            cron jobs + run history (last_run/status/runs)
 
 ## Tools
 
-All registered by `builtin_registry()` (21 tools). Paths are confined to the
+All registered by `builtin_registry()` (24 tools). Paths are confined to the
 workspace cwd; `shell.run` and the PTY shell additionally scrub
 secret-looking environment variables and redact secrets in output.
 
@@ -165,6 +166,8 @@ secret-looking environment variables and redact secrets in output.
 | `voice.speak` | — | Real local TTS: `espeak-ng`/`espeak` in `PATH` first (explicit `PRIMECORTEX_TTS_ESPEAK_BIN` wins), then `piper` in `PATH` (explicit `PRIMECORTEX_TTS_PIPER_BIN` + required `PRIMECORTEX_TTS_PIPER_MODEL`); `PRIMECORTEX_TTS_VOICE` is the espeak voice label. Writes a WAV to the caller-given cwd-confined `output_path` (timeout default 60 s/max 300, output capped, WAV magic + 32 MiB verified). Without a backend binary on the machine it honestly returns `Unsupported` naming what was looked for — no network, no fabricated audio. Also as `primecortex voice speak "<text>" [--out PATH]`. |
 | `image.generate` | **yes** | Image generation **only** through an operator-configured command template (`PRIMECORTEX_IMAGE_CMD`, shell-free argv; `{prompt}`/`{output}` placeholders, prompt appended when none exists): the binary writes PNG/WebP/JPEG into the workspace cwd (timeout/output caps, magic bytes + 32 MiB verified). Without it: honest `Unsupported`, creates nothing — never a fabricated image. |
 | `vision.analyze` | — | Asks a configured OpenAI-compatible vision endpoint (`PRIMECORTEX_VISION_BASE_URL` + `_API_KEY` + `_MODEL`) about a local image (base64 data URL, chat-completions shape; magic bytes required, 16 MiB cap). Without a configured endpoint it honestly returns `Unsupported` and uploads nothing — use `image.read` for local header inspection instead. |
+| `computer.screenshot` | **yes** | Screenshot **only** through an operator-configured local tool (`PRIMECORTEX_SCREENSHOT_CMD`, shell-free argv template with `{output}`; PNG verified by magic bytes, 32 MiB cap). Without it: honest `Unsupported` naming the env var — captures nothing. |
+| `computer.click` / `computer.type` | **yes** | Honest hooks: this build ships **no** GUI-automation backend, so both always return `Unsupported` (they never pretend to click/type). No fake GUI automation, ever. |
 | `image.read` | — | Local image inspection: format/media type, pixel dimensions (header parse), byte size, capped base64 preview (default 64 KiB, max 1 MiB; 0 = none). The file stays local — no upload, no OCR/vision model. Non-images rejected by magic bytes; 16 MiB file cap. |
 | `diff.view` | — | Per-file read-only review diff (`path`, optional `staged`/`ref`) with additions/deletions counts; same argv-only `git diff` plumbing as `git.diff`. |
 | `code.exec` | **yes** | Snippet execution (python/sh/node) **only** through an operator-configured sandbox launcher named by `PRIMECORTEX_CODE_SANDBOX` (temp workdir, scrubbed env, timeout, output caps; isolation itself is the launcher's job). Without it: honest `Unsupported`, runs nothing — never faked unsandboxed. |
@@ -239,8 +242,45 @@ frontend build, no npm:
   create/delete. `/health` is the unauthenticated probe.
 - **JSON API**: `GET/POST /api/sessions`, `GET/DELETE /api/sessions/:id`,
   `POST /api/sessions/:id/chat` (SSE: `text_delta`, `tool_started`,
-  `tool_finished`, `approval_requested`, `done`, `error`),
+  `tool_finished`, `approval_requested`, `self_refine_feedback`,
+  `delegation_updated`, `remote_steer`, `done`, `error`),
   `POST /api/sessions/:id/approve`.
+- **@-mentions + delegation** (Codeg-parity): typing `@` in the composer
+  opens a picker with Agents / Assistants / Files / Sessions / Commits.
+  `@agent:<id>` / `@assistant:<name>` are **non-blocking handoffs** —
+  the task card appears in the timeline immediately (handle returned,
+  result collected later via `delegation_updated` SSE frames or
+  `GET /api/delegations/{id}` polling). Self (`primecortex`) delegates
+  in-process; foreign agents over real ACP stdio; uninstalled agents
+  are refused honestly (`422`, "not installed") — never silently
+  rerouted. Depth is capped (`--delegation-depth` / env, 1..=8, default 1).
+- **Personal Assistants**: reusable entries (name + target agent +
+  default options + standing instructions, persisted in
+  `assistants.json`) creatable in the UI (`POST /api/assistants`) and
+  mentionable as `@assistant:<name>`; delegation prepends their
+  standing instructions.
+- **Background counter**: the sidebar shows running delegations +
+  in-flight turns (`GET /api/background`).
+- **Remote control (local variant, no cloud)**: the primary browser
+  starts a one-time pairing (`POST /api/remote/pair/start` shows a
+  6-digit code); a second device/tab completes pairing
+  (`/pair/complete`) and receives a long-lived credential shown
+  **once** (hidden in `GET /api/remote/devices`, revocable with
+  `DELETE /api/remote/devices/{id}`). Devices watch the live
+  transcript over SSE (`GET /api/sessions/{id}/remote-stream`:
+  history replay, then live events) and steer the session
+  (`POST /api/sessions/{id}/steer`, queued as a system note into the
+  next turn and broadcast live). A valid device credential passes
+  the token gate; revoked/unknown credentials get `401`. Everything
+  is loopback/token — there is no cloud relay and no discovery.
+- **Local handoff**: `primecortex handoff send -m "…"` queues work for
+  a detached daemon **on this machine** (see Commands) — honestly
+  not a cloud backend.
+- **Self-Refine**: `--self-refine N` (also `PRIMECORTEX_SELF_REFINE`,
+  on `run`/`repl`/`web`) lets the same model review its answer and
+  refine it up to N rounds (cap 8); the loop stops when the feedback
+  contains "no further changes needed". Feedback rounds stream as
+  `self_refine_feedback` SSE events and stay in the transcript.
 - **OpenAI-compatible**: `GET /v1/models` and
   `POST /v1/chat/completions` (both `stream: true` SSE with
   `data: [DONE]` and plain JSON) — so Open WebUI / LibreChat /
@@ -305,7 +345,11 @@ audio without a local `espeak`/`piper` binary (`voice.speak` is real when
 one is installed and honest `Unsupported` when none is), no voice
 dictation beyond the local whisper.cpp hook, no HTTPS inside the binary
 (the web UI is loopback/token-gated plain HTTP — a reverse proxy with TLS
-belongs in front; `serve` remains the ACP stdio server), no Bedrock transport, no model-assisted skill
+belongs in front; `serve` remains the ACP stdio server), no cloud
+relay/discovery for remote control (pairing + steer are loopback/token
+only) and no GUI automation (`computer.click`/`computer.type` are
+always honest `Unsupported`; `computer.screenshot` needs
+`PRIMECORTEX_SCREENSHOT_CMD`), no Bedrock transport, no model-assisted skill
 distillation, no cross-harness benchmark results.
 Benchmarks are logged honestly in `docs/BENCHMARKS.md` (measured so far:
 debug-build median cold start 9 ms and release-build median cold start

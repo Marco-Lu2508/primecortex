@@ -17,6 +17,7 @@
 
 pub(crate) mod browser_cdp;
 pub mod code_exec;
+pub(crate) mod computer;
 pub mod diff_view;
 pub mod edit;
 pub mod fs;
@@ -42,6 +43,7 @@ pub use shell::{is_secret_key, scrubbed_env};
 
 pub use browser_cdp::BrowserFetchTool;
 pub use code_exec::CodeExecTool;
+pub use computer::{ComputerClickTool, ComputerScreenshotTool, ComputerTypeTool};
 pub use diff_view::DiffViewTool;
 pub use edit::EditFileTool;
 pub use fs::{GrepTool, ListDirTool, ReadFileTool};

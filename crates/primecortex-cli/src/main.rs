@@ -264,10 +264,26 @@ fn agent_config(reasoning_override: Option<&str>) -> AgentConfig {
         .map(str::to_owned)
         .or_else(|| env_nonempty("PRIMECORTEX_REASONING"))
         .unwrap_or_else(|| "max".to_owned());
+    // Self-Refine rounds: PRIMECORTEX_SELF_REFINE env (flag overrides
+    // are layered by callers via with_self_refine).
+    let self_refine_rounds = env_nonempty("PRIMECORTEX_SELF_REFINE")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(primecortex_core::MAX_SELF_REFINE_ROUNDS);
     AgentConfig {
         reasoning_effort: reasoning,
+        self_refine_rounds,
         ..AgentConfig::default()
     }
+}
+
+/// Layer the `--self-refine N` flag onto an [`AgentConfig`]
+/// (clamped to the core hard cap).
+fn with_self_refine(mut cfg: AgentConfig, rounds: Option<usize>) -> AgentConfig {
+    if let Some(n) = rounds {
+        cfg.self_refine_rounds = n.min(primecortex_core::MAX_SELF_REFINE_ROUNDS);
+    }
+    cfg
 }
 
 /// Approval policy for one invocation: `--approve-all` allows gated
@@ -318,6 +334,10 @@ struct Flags {
     port: Option<u16>,
     /// Web server bind host (`--host`, `primecortex web`).
     host: Option<String>,
+    /// Self-Refine rounds (`--self-refine N`, core option; clamped 0..=8).
+    self_refine: Option<usize>,
+    /// Delegation depth cap (`--delegation-depth N` for `web`, 1..=8).
+    delegation_depth: Option<u8>,
     /// Voice output path (`--out`, `voice speak`).
     out: Option<String>,
     /// Routing config TOML path (`--config` / `$PRIMECORTEX_CONFIG`).
@@ -409,6 +429,14 @@ fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
                 i += 1;
                 flags.out = args.get(i).cloned();
             }
+            "--self-refine" => {
+                i += 1;
+                flags.self_refine = args.get(i).and_then(|v| v.parse().ok());
+            }
+            "--delegation-depth" => {
+                i += 1;
+                flags.delegation_depth = args.get(i).and_then(|v| v.parse().ok());
+            }
             "--config" => {
                 i += 1;
                 flags.config = args.get(i).map(PathBuf::from);
@@ -464,6 +492,10 @@ fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
                     flags.host = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--out=") {
                     flags.out = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--self-refine=") {
+                    flags.self_refine = v.parse().ok();
+                } else if let Some(v) = other.strip_prefix("--delegation-depth=") {
+                    flags.delegation_depth = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--config=") {
                     flags.config = Some(PathBuf::from(v));
                 } else if let Some(v) = other.strip_prefix("--max-context-tokens=") {
@@ -573,9 +605,13 @@ fn build_agent(
         store: Arc::clone(store),
         session: session.clone(),
     });
-    let agent = Agent::new(provider, tools, agent_config(flags.reasoning.as_deref()))
-        .with_sink(sink)
-        .with_approver(approver_for(flags.approve_all, flags.deny_gated));
+    let agent = Agent::new(
+        provider,
+        tools,
+        with_self_refine(agent_config(flags.reasoning.as_deref()), flags.self_refine),
+    )
+    .with_sink(sink)
+    .with_approver(approver_for(flags.approve_all, flags.deny_gated));
     // Compaction service (token budget) attaches here so run/repl share
     // it; TUI/ACP attach the same way at their construction sites.
     match build_compactor(flags) {
@@ -1442,22 +1478,38 @@ async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
     let (tools, _mcp) = registry_with_mcp(&dir).await?;
     let workdir = cwd(&flags);
     let token = primecortex_cli::web::web_token_from_env();
+    let web_cfg = with_self_refine(agent_config(flags.reasoning.as_deref()), flags.self_refine);
+    let remote_hub = Arc::new(primecortex_cli::web::RemoteHub::new());
     let runner = Arc::new(
         primecortex_cli::web::AgentTurnRunner::new(
             Arc::clone(&provider),
-            tools,
-            agent_config(flags.reasoning.as_deref()),
+            tools.clone(),
+            web_cfg.clone(),
         )
-        .with_store(Arc::clone(&store)),
+        .with_store(Arc::clone(&store))
+        .with_remote(remote_hub.clone()),
     );
-    let state = Arc::new(primecortex_cli::web::WebState::new(
-        store,
-        runner,
-        provider.slug().to_owned(),
-        provider.default_model().to_owned(),
-        token.clone(),
-        workdir.clone(),
-    ));
+    let assistants: Arc<primecortex_orchestrate::AssistantStore> = Arc::new(
+        primecortex_orchestrate::open_assistant_store(&dir)
+            .map_err(|e| anyhow::anyhow!("open assistants store: {e}"))?,
+    );
+    let depth = flags
+        .delegation_depth
+        .unwrap_or_else(primecortex_cli::web::delegation_depth_from_env);
+    let state = Arc::new(
+        primecortex_cli::web::WebState::new(
+            store,
+            runner,
+            provider.slug().to_owned(),
+            provider.default_model().to_owned(),
+            token.clone(),
+            workdir.clone(),
+        )
+        .with_delegation_runtime(Arc::clone(&provider), tools, web_cfg)
+        .with_assistants(assistants)
+        .with_delegation_depth(depth)
+        .with_remote_hub(remote_hub),
+    );
     let port = flags.port.unwrap_or(8765);
     let host = flags.host.clone().unwrap_or_else(|| "127.0.0.1".to_owned());
     let addr: std::net::SocketAddr = format!("{host}:{port}")
@@ -1488,6 +1540,230 @@ async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(())
+}
+
+/// `primecortex handoff send -m TEXT [--session ID] [--data-dir DIR]`
+/// / `list` / `get <id>` / `daemon` (local detached continuation).
+///
+/// Honest scope: this is a **local** handoff to a detached daemon
+/// process on this machine — there is no cloud backend. `send`
+/// queues the record and spawns the daemon detached (own session);
+/// the daemon continues queued records and writes heartbeats +
+/// results back to the data-dir files that `list`/`get` read.
+async fn cmd_handoff(args: &[String]) -> anyhow::Result<()> {
+    use primecortex_orchestrate::{DaemonStatus, HandoffStore};
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
+    // `-m`/`--message` and `--session` are parsed by hand here (the
+    // shared flag parser has no short flags).
+    let mut message: Option<String> = None;
+    let mut session_id: Option<String> = None;
+    let id_arg: Option<String> = None;
+    let mut tail: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "-m" | "--message" => {
+                i += 1;
+                message = rest.get(i).cloned();
+            }
+            "--session" => {
+                i += 1;
+                session_id = rest.get(i).cloned();
+            }
+            other => {
+                if let Some(v) = other.strip_prefix("--message=") {
+                    message = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--session=") {
+                    session_id = Some(v.to_owned());
+                } else if other.starts_with('-') {
+                    tail.push(other.to_owned());
+                } else if id_arg.is_none() {
+                    // positional after subcommand: for `get` it is the
+                    // handoff id; keep it in tail for flag parsing.
+                    tail.push(other.to_owned());
+                } else {
+                    tail.push(other.to_owned());
+                }
+            }
+        }
+        i += 1;
+    }
+    let flags = parse_flags(&tail)?;
+    let dir = data_dir(&flags);
+    ensure_dir(&dir)?;
+    let store = HandoffStore::open(&dir).map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    match sub {
+        "send" => {
+            let text = message
+                .clone()
+                .or_else(|| {
+                    if flags.positional.is_empty() {
+                        None
+                    } else {
+                        Some(flags.positional.join(" "))
+                    }
+                })
+                .unwrap_or_default();
+            if text.trim().is_empty() {
+                eprintln!(
+                    "usage: primecortex handoff send -m \"<text>\" [--session ID] [--data-dir DIR]"
+                );
+                std::process::exit(2);
+            }
+            let record = store
+                .queue(session_id, text)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let daemon_pid = primecortex_orchestrate::spawn_daemon_detached(&dir);
+            println!(
+                "handoff queued: {} (local daemon pid: {})",
+                record.id,
+                daemon_pid.map_or_else(|| "none spawned".to_owned(), |p| p.to_string())
+            );
+            println!(
+                "note: local handoff only — no cloud backend; the detached daemon on this machine continues it."
+            );
+            Ok(())
+        }
+        "list" => {
+            let records = store.list();
+            let daemon = store.daemon_status();
+            match &daemon {
+                Some(d) => println!(
+                    "local handoff daemon: pid {} state {} updated {} handled {}",
+                    d.pid, d.state, d.updated_at, d.handled
+                ),
+                None => println!("local handoff daemon: none recorded (no daemon heartbeat yet)"),
+            }
+            if records.is_empty() {
+                println!("no handoffs yet (data: {})", dir.display());
+                return Ok(());
+            }
+            for r in &records {
+                println!(
+                    "{}  [{}]  session={}  {}",
+                    r.id,
+                    r.status,
+                    r.session_id.as_deref().unwrap_or("-"),
+                    r.message.chars().take(80).collect::<String>()
+                );
+            }
+            Ok(())
+        }
+        "get" => {
+            let id = flags
+                .positional
+                .first()
+                .cloned()
+                .or_else(|| id_arg.clone())
+                .ok_or_else(|| anyhow::anyhow!("usage: primecortex handoff get <id>"))?;
+            match store.get(&id) {
+                Some(r) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&r.to_json()).unwrap_or_default()
+                    );
+                    Ok(())
+                }
+                None => {
+                    eprintln!("handoff {id} not found");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "daemon" => {
+            // Detached continuation loop: poll for queued records,
+            // continue each as one agent turn (fake/live per env,
+            // deny-by-default approvals), record result, heartbeat.
+            let workdir = cwd(&flags);
+            let provider =
+                pick_provider_for_role(flags.model.as_deref(), flags.fake, flags_role(&flags));
+            let (tools, _mcp) = registry_with_mcp(&dir).await?;
+            let cfg = with_self_refine(agent_config(flags.reasoning.as_deref()), flags.self_refine);
+            let pid = std::process::id();
+            let mut handled = 0usize;
+            eprintln!(
+                "primecortex handoff daemon: pid {pid} watching {} (local only, no cloud)",
+                dir.display()
+            );
+            loop {
+                let heartbeat = DaemonStatus {
+                    pid,
+                    state: "running".to_owned(),
+                    updated_at: chrono::Utc::now().timestamp(),
+                    handled,
+                };
+                let _ = store.write_heartbeat(&heartbeat);
+                match store.next_queued() {
+                    Some(record) => {
+                        let _ = store.update(&record.id, "running", Some(pid), None, None);
+                        let session = record
+                            .session_id
+                            .clone()
+                            .and_then(|s| s.parse::<SessionId>().ok())
+                            .map(|id| Session {
+                                id,
+                                title: None,
+                                state: primecortex_types::SessionState::Running,
+                                provider: provider.slug().to_owned(),
+                                model: provider.default_model().to_owned(),
+                                cwd: workdir.clone(),
+                                created_at: chrono::Utc::now().timestamp(),
+                                updated_at: chrono::Utc::now().timestamp(),
+                            })
+                            .unwrap_or_else(|| {
+                                Session::new_draft(
+                                    provider.slug(),
+                                    provider.default_model(),
+                                    &workdir,
+                                )
+                            });
+                        let agent =
+                            Agent::new(Arc::clone(&provider), Arc::clone(&tools), cfg.clone());
+                        let ctx = ToolContext {
+                            cwd: workdir.clone(),
+                            session_id: session.id.to_string(),
+                        };
+                        let mut history: Vec<Message> = Vec::new();
+                        match agent
+                            .run_turn(&mut history, record.message.clone(), &ctx)
+                            .await
+                        {
+                            Ok(out) => {
+                                let _ = store.update(
+                                    &record.id,
+                                    "done",
+                                    Some(pid),
+                                    Some(out.text),
+                                    None,
+                                );
+                            }
+                            Err(e) => {
+                                let _ = store.update(
+                                    &record.id,
+                                    "failed",
+                                    Some(pid),
+                                    None,
+                                    Some(e.to_string()),
+                                );
+                            }
+                        }
+                        handled += 1;
+                    }
+                    None => {
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
+                }
+            }
+        }
+        other => {
+            eprintln!(
+                "unknown handoff subcommand: {other}\nusage: primecortex handoff send -m \"<text>\" [--session ID]|list|get <id>|daemon [--data-dir DIR]"
+            );
+            std::process::exit(2);
+        }
+    }
 }
 
 /// `primecortex mcp tools|serve [--data-dir DIR] [--cwd DIR]`.
@@ -2106,6 +2382,7 @@ async fn main() -> anyhow::Result<()> {
         }
         "voice" => cmd_voice(args).await?,
         "web" => cmd_web(args).await?,
+        "handoff" => cmd_handoff(args).await?,
         "mcp" => cmd_mcp(args).await?,
         "memory" => cmd_memory_async(args).await?,
         "skills" => cmd_skills(args)?,
