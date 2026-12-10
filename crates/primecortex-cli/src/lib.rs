@@ -17,6 +17,9 @@ use std::sync::Arc;
 /// Interactive terminal UI (`primecortex tui`): pure state machine,
 /// thin ratatui rendering, async runtime wiring. See `tui::state`.
 pub mod tui;
+/// Web surface (`primecortex web`): axum server with embedded UI,
+/// session/chat SSE API and `/v1/*` OpenAI-compatible endpoints.
+pub mod web;
 
 /// File name of the SQLite session database inside the data dir.
 pub const SESSION_DB_NAME: &str = "primecortex.chat.db";

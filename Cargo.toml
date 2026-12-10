@@ -89,3 +89,8 @@ ratatui = "0.30"
 # Terminal input backend for ratatui 0.30 (its crossterm ^0.29 dependency line).
 # `event-stream` enables the async EventStream the TUI loop polls.
 crossterm = { version = "0.29", features = ["event-stream"] }
+# HTTP server for `primecortex web` (axum 0.8.9, previously test-only in
+# primecortex-tools for the streamable-HTTP MCP fixture; promoted to a
+# workspace pin now that the binary itself serves the web UI). MSRV 1.80
+# <= workspace 1.89 — pinned exactly, raise together with the workspace.
+axum = "=0.8.9"

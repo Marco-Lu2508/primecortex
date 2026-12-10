@@ -1,6 +1,7 @@
 use super::*;
 use crate::ToolContext;
 use primecortex_types::PrimeCortexError;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -12,11 +13,30 @@ fn ctx() -> ToolContext {
     }
 }
 
+/// Voice env vars these tests touch (TTS bins + whisper), cleared
+/// under the lock and restored afterwards. `PATH` is deliberately
+/// NOT in this list anymore: mutating the process-global `PATH`
+/// races with parallel tests that spawn `git` (they failed with
+/// "No such file or directory" when a voice test emptied `PATH`).
+/// Backend selection in tests goes through the injectable seams
+/// (`detect_tts_backend_with`, `VoiceSpeakTool::with_backend` /
+/// `without_backend`) instead.
+const VOICE_ENV_NAMES: &[&str] = &[
+    WHISPER_BIN_ENV,
+    WHISPER_MODEL_ENV,
+    TTS_ENV,
+    TTS_ESPEAK_BIN_ENV,
+    TTS_PIPER_BIN_ENV,
+    TTS_PIPER_MODEL_ENV,
+];
+
 /// Remove all voice env vars while held; returns previous values.
 fn clear_voice_env() -> Vec<(&'static str, Option<String>)> {
-    let names = [WHISPER_BIN_ENV, WHISPER_MODEL_ENV, TTS_ENV];
-    let previous: Vec<_> = names.iter().map(|n| (*n, std::env::var(n).ok())).collect();
-    for name in names {
+    let previous: Vec<_> = VOICE_ENV_NAMES
+        .iter()
+        .map(|n| (*n, std::env::var(n).ok()))
+        .collect();
+    for name in VOICE_ENV_NAMES {
         // SAFETY: caller holds ENV_LOCK; restored before it drops.
         unsafe { std::env::remove_var(name) };
     }
@@ -41,7 +61,7 @@ fn restore_voice_env(previous: Vec<(&'static str, Option<String>)>) {
     reason = "holding the env lock across the awaited run() is the point"
 )]
 async fn transcribe_without_backend_is_honest_unsupported() {
-    let _guard = ENV_LOCK.lock().expect("env lock");
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let previous = clear_voice_env();
     let tool = VoiceTranscribeTool;
     let err = tool
@@ -59,9 +79,14 @@ async fn transcribe_without_backend_is_honest_unsupported() {
     assert!(message.contains(WHISPER_BIN_ENV), "got: {message}");
     assert!(message.contains(WHISPER_MODEL_ENV), "got: {message}");
     assert!(!status.stt_ready());
-    assert!(!status.any_configured());
+    // A real espeak/piper may exist on the host; only the STT side
+    // and the verdict wording depend on env state alone. The stub
+    // env is cleared, so detection walks the real PATH — assert the
+    // invariant that holds either way: tts_ready mirrors whether a
+    // backend was detected, and the render mentions it honestly.
+    assert_eq!(status.tts_ready(), status.tts_backend.is_some());
     assert!(
-        rendered.contains("no voice backend configured"),
+        rendered.contains("voice.transcribe") || rendered.contains("voice backends"),
         "got: {rendered}"
     );
     assert_eq!(tool.definition().name, "voice.transcribe");
@@ -74,13 +99,14 @@ async fn transcribe_without_backend_is_honest_unsupported() {
     reason = "test holds the env lock for its whole body"
 )]
 fn status_reports_present_and_missing_files_honestly() {
-    let _guard = ENV_LOCK.lock().expect("env lock");
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let previous = clear_voice_env();
     // Fixture "present" files: this test file itself + a missing path.
     let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/builtins/voice.rs");
     let present = here.to_string_lossy().into_owned();
     let missing = "/definitely/missing/primecortex-whisper-test.bin".to_owned();
-    // SAFETY: ENV_LOCK held; restored below.
+    // SAFETY: ENV_LOCK held; restored below. PATH is untouched:
+    // detection on the real PATH may or may not find a backend.
     unsafe {
         std::env::set_var(WHISPER_BIN_ENV, &present);
         std::env::set_var(WHISPER_MODEL_ENV, &missing);
@@ -100,5 +126,157 @@ fn status_reports_present_and_missing_files_honestly() {
     assert!(rendered.contains("fixture-voice"), "got: {rendered}");
     let json = status.to_json();
     assert_eq!(json["stt_ready"], serde_json::json!(false));
-    assert_eq!(json["tts_backend_wired"], serde_json::json!(false));
+    // tts_ready/tts_backend must mirror the detection result, never
+    // a hardcoded false (a host with espeak installed reports it).
+    assert_eq!(json["tts_ready"], serde_json::json!(status.tts_ready()));
+    if status.tts_ready() {
+        assert!(json["tts_backend"].is_object(), "got: {json}");
+        assert!(rendered.contains("ready ("), "got: {rendered}");
+    } else {
+        assert_eq!(json["tts_backend"], serde_json::json!(null));
+        assert!(rendered.contains("not found"), "got: {rendered}");
+    }
+    // The injectable core with an empty PATH detects nothing,
+    // without touching the process-global PATH.
+    assert_eq!(detect_tts_backend_with(Some("")), None);
+    assert_eq!(detect_tts_backend_with(None), None);
+}
+
+#[tokio::test]
+async fn speak_without_backend_is_honest_unsupported() {
+    // Forced-none seam: no PATH mutation, race-free against the
+    // parallel git-spawning tests.
+    let tool = VoiceSpeakTool::without_backend();
+    let err = tool
+        .run(
+            &ctx(),
+            serde_json::json!({"text": "hallo", "output_path": "x.wav"}),
+        )
+        .await
+        .expect_err("speak with no backend must be Unsupported, never faked");
+    assert!(
+        matches!(err, PrimeCortexError::Unsupported(_)),
+        "got: {err:?}"
+    );
+    let message = format!("{err}");
+    assert!(message.contains("espeak"), "got: {message}");
+    assert!(message.contains("piper"), "got: {message}");
+    assert_eq!(tool.definition().name, "voice.speak");
+    assert!(!tool.definition().requires_approval);
+}
+
+#[test]
+fn speak_argv_tables_are_pinned() {
+    let wav = Path::new("/tmp/out.wav");
+    let espeak = TtsBackend::Espeak {
+        bin: "/usr/bin/espeak-ng".to_owned(),
+    };
+    let argv = speak_argv(&espeak, wav, "Hallo Welt");
+    assert_eq!(
+        argv,
+        vec!["/usr/bin/espeak-ng", "-w", "/tmp/out.wav", "Hallo Welt"]
+    );
+    let piper = TtsBackend::Piper {
+        bin: "/usr/bin/piper".to_owned(),
+        model: "/models/de.onnx".to_owned(),
+    };
+    let argv = speak_argv(&piper, wav, "Hallo Welt");
+    assert_eq!(
+        argv,
+        vec![
+            "/usr/bin/piper",
+            "--model",
+            "/models/de.onnx",
+            "--output-file",
+            "/tmp/out.wav"
+        ]
+    );
+    assert!(looks_like_wav(b"RIFF....WAVEfmt "));
+    assert!(!looks_like_wav(b"NOTAWAV........"));
+}
+
+#[cfg(unix)]
+fn make_stub_espeak(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    // Stub that mimics the espeak `-w <out>` contract: writes a tiny
+    // valid-looking WAV (RIFF header) to the argument after `-w`.
+    let stub = dir.join("espeak-ng");
+    let script = "#!/bin/sh\nout=\"\"\nprev=\"\"\nfor a in \"$@\"; do if [ \"$prev\" = \"-w\" ]; then out=\"$a\"; fi; prev=\"$a\"; done\nprintf 'RIFF\\0\\0\\0\\0WAVEfmt%28s' '' > \"$out\"\n";
+    std::fs::write(&stub, script).expect("write stub");
+    let mut perms = std::fs::metadata(&stub).expect("stub meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&stub, perms).expect("chmod stub");
+    stub
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("pc-voice-{tag}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    dir.canonicalize().expect("canonical")
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn speak_with_stub_backend_writes_a_wav() {
+    // Forced-backend seam: never depends on a real TTS binary and
+    // never mutates PATH.
+    let dir = temp_dir("speak");
+    let stub = make_stub_espeak(&dir);
+    let backend = TtsBackend::Espeak {
+        bin: stub.to_string_lossy().into_owned(),
+    };
+    let tool = VoiceSpeakTool::with_backend(backend.clone());
+    let ctx2 = ToolContext {
+        cwd: dir.to_string_lossy().into_owned(),
+        session_id: "voice-speak-stub".into(),
+    };
+    let out = tool
+        .run(
+            &ctx2,
+            serde_json::json!({"text": "Hallo aus dem Test", "output_path": "out.wav"}),
+        )
+        .await
+        .expect("stub espeak must synthesize");
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(out.content["backend"], serde_json::json!("espeak"));
+    assert_eq!(out.content["wav_magic_ok"], serde_json::json!(true));
+    assert!(out.content["bytes"].as_u64().unwrap_or(0) > 0);
+    let wav_path = dir.join("out.wav");
+    assert!(wav_path.is_file(), "WAV must exist at {wav_path:?}");
+    let head = std::fs::read(&wav_path).expect("read wav");
+    assert!(looks_like_wav(&head), "stub WAV must carry the RIFF header");
+    // Detection core finds the stub on an injected PATH.
+    let detected = detect_tts_backend_with(Some(dir.to_string_lossy().as_ref()));
+    assert_eq!(detected, Some(backend));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn speak_rejects_output_path_escape() {
+    let dir = temp_dir("escape");
+    let stub = make_stub_espeak(&dir);
+    let tool = VoiceSpeakTool::with_backend(TtsBackend::Espeak {
+        bin: stub.to_string_lossy().into_owned(),
+    });
+    let ctx2 = ToolContext {
+        cwd: dir.to_string_lossy().into_owned(),
+        session_id: "voice-escape".into(),
+    };
+    let err = tool
+        .run(
+            &ctx2,
+            serde_json::json!({"text": "x", "output_path": "../escape.wav"}),
+        )
+        .await
+        .expect_err("cwd escape must be refused");
+    assert!(
+        matches!(err, PrimeCortexError::PermissionDenied(_)),
+        "got: {err:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

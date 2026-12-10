@@ -1840,6 +1840,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "chrono",
  "crossterm",
  "futures",
@@ -1853,6 +1854,7 @@ dependencies = [
  "primecortex-tools",
  "primecortex-types",
  "ratatui",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tokio",
@@ -1930,6 +1932,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "uuid",
 ]
 
 [[package]]

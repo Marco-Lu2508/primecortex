@@ -19,8 +19,8 @@ pub mod session_store;
 pub mod sink;
 
 pub use agent::{
-    Agent, AgentConfig, Approver, AsyncApprover, SharedAsyncApprover, SharedTurnObserver,
-    TurnObserver, TurnOutcome,
+    Agent, AgentConfig, Approver, AsyncApprover, MAX_SELF_REFINE_ROUNDS, SharedAsyncApprover,
+    SharedTurnObserver, TurnObserver, TurnOutcome, self_refine_continues,
 };
 pub use checkpoint::{
     CHECKPOINT_ROOT, CheckpointEntry, CheckpointManifest, CheckpointStore, MANIFEST_NAME,

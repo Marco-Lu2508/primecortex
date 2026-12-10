@@ -7,7 +7,8 @@
 //! `Unsupported` otherwise), interactive PTY sessions
 //! (`shell.open`/`write`/`read`/`kill`), `voice.transcribe`
 //! (local whisper.cpp, honest `Unsupported` when unconfigured),
-//! `image.read` (local image inspection + capped base64 preview),
+//! `voice.speak` (local espeak/piper TTS, honest `Unsupported` without
+//! a backend), `image.read` (local image inspection + capped base64 preview),
 //! `diff.view` (per-file read-only diff review), `code.exec`
 //! (probed built-in sandbox execution) and `programmatic`
 //! (RLM-style persistent python3 REPL — no sandbox promises).
@@ -20,9 +21,10 @@ pub mod mcp_bridge;
 pub mod registry;
 
 pub use builtins::{
-    BrowserFetchTool, CodeExecTool, DiffViewTool, EditFileTool, GitCommitTool, GitDiffTool,
-    GitLogTool, GitStatusTool, GrepTool, ImageReadTool, ListDirTool, ProgrammaticTool,
-    ReadFileTool, ShellKillTool, ShellOpenTool, ShellReadTool, ShellRunTool, ShellWriteTool,
+    BrowserFetchTool, CodeExecTool, ComputerClickTool, ComputerScreenshotTool, ComputerTypeTool,
+    DiffViewTool, EditFileTool, GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool, GrepTool,
+    ImageGenerateTool, ImageReadTool, ListDirTool, ProgrammaticTool, ReadFileTool, ShellKillTool,
+    ShellOpenTool, ShellReadTool, ShellRunTool, ShellWriteTool, VisionAnalyzeTool, VoiceSpeakTool,
     VoiceStatus, VoiceTranscribeTool, WebFetchTool, WebSearchTool, WriteFileTool, voice_status,
 };
 pub use mcp_bridge::{
@@ -34,8 +36,9 @@ pub use registry::ToolRegistry;
 /// `fs.read`, `fs.write`, `fs.edit`, `fs.ls`, `fs.grep`, `shell.run`,
 /// `git.status`, `git.diff`, `git.log`, `git.commit`, `web.fetch`,
 /// `web.search`, `browser.fetch`, `shell.open`/`write`/`read`/`kill`,
-/// `voice.transcribe`, `image.read`, `diff.view`, `code.exec`,
-/// `programmatic`.
+/// `voice.transcribe`, `voice.speak`, `image.read`, `diff.view`,
+/// `code.exec`, `programmatic`, `image.generate`, `vision.analyze`,
+/// `computer.screenshot`/`click`/`type`.
 #[must_use]
 pub fn builtin_registry() -> ToolRegistry {
     let mut registry = ToolRegistry::new();
@@ -50,6 +53,10 @@ pub fn builtin_registry() -> ToolRegistry {
     registry.register(std::sync::Arc::new(ShellReadTool));
     registry.register(std::sync::Arc::new(ShellKillTool));
     registry.register(std::sync::Arc::new(VoiceTranscribeTool));
+    // voice.speak is real when a local TTS binary (espeak/piper) is
+    // installed; without one it returns an honest Unsupported naming
+    // what was looked for — never fabricated audio.
+    registry.register(std::sync::Arc::new(VoiceSpeakTool::new()));
     registry.register(std::sync::Arc::new(GitStatusTool));
     registry.register(std::sync::Arc::new(GitDiffTool));
     registry.register(std::sync::Arc::new(DiffViewTool));
@@ -58,6 +65,19 @@ pub fn builtin_registry() -> ToolRegistry {
     registry.register(std::sync::Arc::new(WebFetchTool));
     registry.register(std::sync::Arc::new(WebSearchTool));
     registry.register(std::sync::Arc::new(ImageReadTool));
+    // image.generate / vision.analyze are real only with an
+    // operator-configured backend (PRIMECORTEX_IMAGE_CMD /
+    // PRIMECORTEX_VISION_*); without one they return an honest
+    // Unsupported — never fabricated media or analysis.
+    registry.register(std::sync::Arc::new(ImageGenerateTool));
+    registry.register(std::sync::Arc::new(VisionAnalyzeTool));
+    // computer.* are honest hooks: screenshot is real only with a
+    // configured local tool (PRIMECORTEX_SCREENSHOT_CMD); click/type
+    // always return Unsupported naming the missing GUI backend —
+    // PrimeCortex fakes no GUI automation.
+    registry.register(std::sync::Arc::new(ComputerScreenshotTool));
+    registry.register(std::sync::Arc::new(ComputerClickTool));
+    registry.register(std::sync::Arc::new(ComputerTypeTool));
     // code.exec resolves a PROBED sandbox backend (operator launcher,
     // unshare namespaces, bwrap, or the rlimit fallback with
     // allow_net=true); without one it returns an honest Unsupported

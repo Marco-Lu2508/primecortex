@@ -10,20 +10,42 @@
 //! [`autonomous`] bounds multi-turn runs by turns/tokens/time with an
 //! optional quality gate; [`daemon`] keeps heartbeats/sessions alive
 //! in a detached process (PID file + log follow, no systemd).
+//! [`delegation`] adds non-blocking handoffs to other ACP agents /
+//! Personal Assistants (`@agent:`/`@assistant:`), [`catalog`] probes
+//! installed agent binaries, [`handoff`] detaches a session to a local
+//! daemon process, and [`assistants`] stores reusable assistant specs.
 
+pub mod assistants;
 pub mod autonomous;
+pub mod catalog;
 pub mod daemon;
+pub mod delegation;
+pub mod handoff;
 pub mod messaging;
 pub mod schedule;
 pub mod wave;
 
+pub use assistants::{
+    ASSISTANTS_FILE_NAME, AssistantStore, PersonalAssistant, assistants_path, open_assistant_store,
+};
 pub use autonomous::{
     AutonomousBudget, AutonomousOutcome, AutonomousStop, GateOutcome, run_autonomous,
+};
+pub use catalog::{
+    AcpProbe, AgentEntry, AgentLaunch, CatalogResult, PRIMECORTEX_BIN_ENV, catalog_entry,
+    not_installed_error, probe_acp, probe_catalog, probe_catalog_with,
 };
 pub use daemon::{
     DAEMON_HEARTBEATS_FILE, DAEMON_LOG_FILE, DAEMON_PID_FILE, DaemonHeartbeat, DaemonPaths,
     DaemonStatus, daemon_status, follow_log_once, load_heartbeats, parse_heartbeat_spec, pid_alive,
     read_pid, run_daemon_loop, save_heartbeats, spawn_daemon, stop_daemon,
+};
+pub use delegation::{
+    DEFAULT_DELEGATION_DEPTH, Delegation, DelegationContext, DelegationHub, DelegationStatus,
+    MAX_DELEGATION_DEPTH, handoff,
+};
+pub use handoff::{
+    DAEMON_STATUS_FILE_NAME, HandoffRecord, HandoffStore, daemon_binary, spawn_daemon_detached,
 };
 pub use messaging::{BusMessage, BusSend, INBOX_CAPACITY, MessageBus};
 pub use schedule::{

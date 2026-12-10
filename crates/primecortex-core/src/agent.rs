@@ -75,6 +75,13 @@ pub struct AgentConfig {
     /// Playbook rendered into the system prompt at turn start
     /// (ACE). `Some(entries)` renders the section; `None` = none.
     pub playbook: Option<Vec<primecortex_memory::PlaybookEntry>>,
+    /// Self-Refine iterations (Hermes-style FEEDBACK→REFINE at the
+    /// same model): after a cleanly finished turn the model reviews
+    /// its own answer; if the feedback says "continue" it refines
+    /// the answer, up to this many extra rounds. `0` = off (default).
+    /// Hard-capped at [`MAX_SELF_REFINE_ROUNDS`]; see
+    /// [`Agent::run_turn_cancellable`].
+    pub self_refine_rounds: usize,
 }
 
 impl std::fmt::Debug for AgentConfig {
@@ -91,6 +98,7 @@ impl std::fmt::Debug for AgentConfig {
             .field("reflections", &self.reflections.is_some())
             .field("reflector_provider", &self.reflector_provider.is_some())
             .field("playbook", &self.playbook.as_ref().map(Vec::len))
+            .field("self_refine_rounds", &self.self_refine_rounds)
             .finish()
     }
 }
@@ -109,6 +117,7 @@ impl Default for AgentConfig {
             reflections: None,
             reflector_provider: None,
             playbook: None,
+            self_refine_rounds: 0,
         }
     }
 }
@@ -150,6 +159,26 @@ pub trait TurnObserver: Send + Sync {
     /// One streamed thinking/reasoning delta arrived. Default no-op so
     /// existing hosts (ACP) are unaffected; the TUI opts in for display.
     fn on_thinking_delta(&self, _delta: &str) {}
+    /// One Self-Refine feedback arrived (round is 1-based). Default
+    /// no-op; the web UI shows it in the transcript. `continue_` is
+    /// the parsed stop-condition verdict.
+    fn on_self_refine_feedback(&self, _round: usize, _feedback: &str, _continue_: bool) {}
+}
+
+/// Hard cap on Self-Refine rounds per turn (`--self-refine N` is
+/// clamped to this; keeps a misconfigured loop from burning budget).
+pub const MAX_SELF_REFINE_ROUNDS: usize = 8;
+
+/// Stop-condition marker: feedback containing this (case-insensitive)
+/// means the answer is final — no further refine round runs.
+const SELF_REFINE_STOP_MARKER: &str = "no further changes needed";
+
+/// Whether Self-Refine feedback asks for another round. Absence of
+/// the stop marker means "continue" (Hermes convention: the loop
+/// stops on an explicit final verdict, not on silence).
+#[must_use]
+pub fn self_refine_continues(feedback: &str) -> bool {
+    !feedback.to_lowercase().contains(SELF_REFINE_STOP_MARKER)
 }
 
 /// Shared observer handle.
@@ -173,6 +202,9 @@ pub struct TurnOutcome {
     /// token fired. `finished_cleanly` is `false` in that case; hosts
     /// map this to ACP `stopReason: "cancelled"`.
     pub cancelled: bool,
+    /// Self-Refine rounds actually run after the initial answer
+    /// (`0` when disabled or when the first feedback was final).
+    pub self_refine_rounds: usize,
 }
 
 impl TurnOutcome {
@@ -345,6 +377,7 @@ impl Agent {
                     finished_cleanly: false,
                     usage: usage.usage(),
                     cancelled: true,
+                    self_refine_rounds: 0,
                 });
             }
             // MemGPT paging first (explicit, reversible): swap oldest
@@ -441,6 +474,7 @@ impl Agent {
                         finished_cleanly: false,
                         usage: usage.usage(),
                         cancelled: true,
+                        self_refine_rounds: 0,
                     });
                 }
             };
@@ -538,10 +572,67 @@ impl Agent {
                     finished_cleanly: false,
                     usage: usage.usage(),
                     cancelled: true,
+                    self_refine_rounds: 0,
                 });
             }
 
             if calls.is_empty() {
+                let finished_cleanly = finish_reason == "stop" || finish_reason.is_empty();
+                // Self-Refine (Hermes FEEDBACK→REFINE): the same model
+                // reviews its own answer and either declares it final
+                // (stop marker in the feedback) or refines it. Each
+                // round appends feedback + refined answer to the
+                // history so the transcript stays honest and resumable.
+                // Only clean finishes refine; tool turns never do.
+                let mut refined_text = turn_text.clone();
+                let mut refine_rounds = 0usize;
+                let refine_budget = self.cfg.self_refine_rounds.min(MAX_SELF_REFINE_ROUNDS);
+                if finished_cleanly && refine_budget > 0 && !cancel.is_cancelled() {
+                    for round in 1..=refine_budget {
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        let feedback_prompt = format!(
+                            "Review your previous answer for correctness, clarity and \
+                             completeness. Reply with concise feedback only. If the answer \
+                             is final, end with exactly: {SELF_REFINE_STOP_MARKER}."
+                        );
+                        history.push(Message::user(feedback_prompt));
+                        let feedback = match self.collect_model_text(history, ctx, &cancel).await {
+                            Ok(Some(text)) => text,
+                            Ok(None) => break, // cancelled mid-feedback
+                            Err(e) => return Err(e),
+                        };
+                        let continue_ = self_refine_continues(&feedback);
+                        if let Some(observer) = &self.observer {
+                            observer.on_self_refine_feedback(round, &feedback, continue_);
+                        }
+                        history.push(Message {
+                            role: Role::Assistant,
+                            content: vec![ContentPart::Text { text: feedback }],
+                        });
+                        if !continue_ {
+                            break;
+                        }
+                        history.push(Message::user(
+                            "Refine your previous answer using that feedback. Reply with \
+                             the improved answer only.",
+                        ));
+                        let refined = match self.collect_model_text(history, ctx, &cancel).await {
+                            Ok(Some(text)) => text,
+                            Ok(None) => break,
+                            Err(e) => return Err(e),
+                        };
+                        history.push(Message {
+                            role: Role::Assistant,
+                            content: vec![ContentPart::Text {
+                                text: refined.clone(),
+                            }],
+                        });
+                        refined_text = refined;
+                        refine_rounds = round;
+                    }
+                }
                 let steps = step + 1;
                 self.notify_sink(history, ctx, steps)?;
                 self.reflect_after_turn(
@@ -552,12 +643,17 @@ impl Agent {
                 )
                 .await;
                 return Ok(TurnOutcome {
-                    text: all_text,
+                    text: if refine_rounds > 0 {
+                        refined_text
+                    } else {
+                        all_text
+                    },
                     tools_run,
                     steps,
-                    finished_cleanly: finish_reason == "stop" || finish_reason.is_empty(),
+                    finished_cleanly,
                     usage: usage.usage(),
-                    cancelled: false,
+                    cancelled: cancel.is_cancelled(),
+                    self_refine_rounds: refine_rounds,
                 });
             }
 
@@ -587,6 +683,7 @@ impl Agent {
                         finished_cleanly: false,
                         usage: usage.usage(),
                         cancelled: true,
+                        self_refine_rounds: 0,
                     });
                 }
                 let sig = (call.name.clone(), call.arguments.to_string());
@@ -656,6 +753,7 @@ impl Agent {
                                 finished_cleanly: false,
                                 usage: usage.usage(),
                                 cancelled: true,
+                                self_refine_rounds: 0,
                             });
                         }
                         if approved {
@@ -713,6 +811,7 @@ impl Agent {
                         finished_cleanly: false,
                         usage: usage.usage(),
                         cancelled: true,
+                        self_refine_rounds: 0,
                     });
                 }
                 tools_run.push(call.name.clone());
@@ -745,6 +844,7 @@ impl Agent {
             finished_cleanly: false,
             usage: usage.usage(),
             cancelled: cancel.is_cancelled(),
+            self_refine_rounds: 0,
         })
     }
 
@@ -796,6 +896,63 @@ impl Agent {
                 call.name
             );
         }
+    }
+
+    /// Collect one model reply as joined text (no tools, no history
+    /// mutation) for Self-Refine feedback/refine rounds. Returns
+    /// `Ok(None)` when the cancel token fired mid-stream. Observer
+    /// text deltas still stream live.
+    async fn collect_model_text(
+        &self,
+        history: &[Message],
+        ctx: &ToolContext,
+        cancel: &CancellationToken,
+    ) -> Result<Option<String>> {
+        let req = CompletionRequest {
+            system: self.cfg.system.clone(),
+            messages: history.to_vec(),
+            tools: Vec::new(),
+            reasoning_effort: self.cfg.reasoning_effort.clone(),
+            max_tokens: None,
+        };
+        let mut stream = match tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            opened = self.provider.stream(req) => Some(opened),
+        } {
+            Some(Ok(s)) => s,
+            Some(Err(e)) => {
+                self.hooks.on_error(&e);
+                return Err(e);
+            }
+            None => return Ok(None),
+        };
+        let mut text = String::new();
+        while let Some(event) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            next = stream.next() => next,
+        } {
+            match event? {
+                ProviderEvent::TextDelta(t) => {
+                    if let Some(observer) = &self.observer {
+                        observer.on_text_delta(&t);
+                    }
+                    text.push_str(&t);
+                }
+                ProviderEvent::ThinkingDelta(t) => {
+                    if let Some(observer) = &self.observer {
+                        observer.on_thinking_delta(&t);
+                    }
+                }
+                ProviderEvent::ToolCall(_) | ProviderEvent::Done { .. } => {}
+            }
+        }
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let _ = ctx;
+        Ok(Some(text))
     }
 
     /// Dispatch one tool call with observer notifications, honouring
@@ -1842,5 +1999,159 @@ mod tests {
             turn2_system.contains("## Reflections from earlier turns"),
             "reflection section header: {turn2_system}"
         );
+    }
+
+    /// Scripted provider for Self-Refine tests: answers by call
+    /// index — initial answer, then alternating feedback/refined
+    /// replies from the script. Deterministic, no network.
+    struct ScriptedProvider {
+        replies: Vec<String>,
+        next: std::sync::atomic::AtomicUsize,
+    }
+    impl ScriptedProvider {
+        fn new(replies: Vec<&str>) -> Self {
+            Self {
+                replies: replies.into_iter().map(ToOwned::to_owned).collect(),
+                next: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+    #[async_trait]
+    impl Provider for ScriptedProvider {
+        fn slug(&self) -> &str {
+            "scripted"
+        }
+        fn default_model(&self) -> &str {
+            "scripted-model"
+        }
+        async fn stream(
+            &self,
+            _req: CompletionRequest,
+        ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>>
+        {
+            let idx = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let text = self.replies.get(idx).cloned().unwrap_or_default();
+            let mut events = Vec::new();
+            if !text.is_empty() {
+                events.push(Ok(ProviderEvent::TextDelta(text)));
+            }
+            events.push(Ok(ProviderEvent::Done {
+                finish_reason: "stop".to_owned(),
+                prompt_tokens: Some(1),
+                completion_tokens: Some(1),
+            }));
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    struct RefineRecorder {
+        feedback: std::sync::Mutex<Vec<(usize, String, bool)>>,
+    }
+    impl TurnObserver for RefineRecorder {
+        fn on_text_delta(&self, _delta: &str) {}
+        fn on_tool_started(&self, _tool: &str, _arguments: &serde_json::Value) {}
+        fn on_tool_finished(&self, _tool: &str, _is_error: bool) {}
+        fn on_self_refine_feedback(&self, round: usize, feedback: &str, continue_: bool) {
+            self.feedback.lock().expect("recorder lock").push((
+                round,
+                feedback.to_owned(),
+                continue_,
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn self_refine_feedback_drives_visible_second_iteration() {
+        // Call 1: initial answer. Call 2: feedback WITHOUT the stop
+        // marker (=> continue). Call 3: refined answer. Call 4:
+        // feedback WITH the stop marker (=> final).
+        let provider = ScriptedProvider::new(vec![
+            "draft answer",
+            "feedback: too vague, add the missing detail",
+            "refined answer with the missing detail",
+            "feedback: solid now. no further changes needed",
+        ]);
+        let recorder = Arc::new(RefineRecorder {
+            feedback: std::sync::Mutex::new(Vec::new()),
+        });
+        let cfg = AgentConfig {
+            self_refine_rounds: 3,
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(Arc::new(provider), registry(), cfg).with_observer(recorder.clone());
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-refine".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "go", &ctx)
+            .await
+            .expect("turn");
+        assert_eq!(out.text, "refined answer with the missing detail");
+        assert_eq!(out.self_refine_rounds, 1, "exactly one refine round ran");
+        assert!(out.finished_cleanly);
+        let seen = recorder.feedback.lock().expect("lock").clone();
+        assert_eq!(seen.len(), 2, "two feedback rounds observed: {seen:?}");
+        assert_eq!(seen[0].0, 1);
+        assert!(seen[0].2, "first feedback must continue the loop");
+        assert_eq!(seen[1].0, 2);
+        assert!(!seen[1].2, "stop marker must end the loop");
+        // History keeps the whole loop visible and resumable.
+        let joined = history
+            .iter()
+            .map(|m| m.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("draft answer"), "{joined}");
+        assert!(joined.contains("feedback: too vague"), "{joined}");
+        assert!(
+            joined.contains("refined answer with the missing detail"),
+            "{joined}"
+        );
+    }
+
+    #[tokio::test]
+    async fn self_refine_disabled_by_default_and_stop_marker_ends_immediately() {
+        // Default config: zero refine rounds even with a script.
+        let provider = ScriptedProvider::new(vec!["only answer"]);
+        let agent = Agent::new(Arc::new(provider), registry(), AgentConfig::default());
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-norefine".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "go", &ctx)
+            .await
+            .expect("turn");
+        assert_eq!(out.text, "only answer");
+        assert_eq!(out.self_refine_rounds, 0);
+        assert_eq!(history.len(), 2);
+
+        // Enabled but first feedback is final: one feedback call, no
+        // refine round, answer unchanged.
+        let provider =
+            ScriptedProvider::new(vec!["answer v1", "looks good. no further changes needed"]);
+        let cfg = AgentConfig {
+            self_refine_rounds: 2,
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(Arc::new(provider), registry(), cfg);
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "go", &ctx)
+            .await
+            .expect("turn");
+        assert_eq!(out.text, "answer v1");
+        assert_eq!(out.self_refine_rounds, 0);
+    }
+
+    #[test]
+    fn self_refine_continue_verdict_parsing() {
+        assert!(self_refine_continues("needs more detail"));
+        assert!(!self_refine_continues("done. No Further Changes Needed."));
+        assert!(!self_refine_continues("final: no further changes needed"));
+        assert!(self_refine_continues(""));
     }
 }

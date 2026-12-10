@@ -95,8 +95,9 @@ Verified against the tree — not against the CLI strings:
   re-guarded (documented residual risk).
 - [x] Voice hooks (`f946052`): `voice.transcribe` over a locally
   configured `whisper.cpp` (`PRIMECORTEX_WHISPER_BIN`/`_MODEL`) and the
-  `primecortex voice status` probe. TTS is status-only
-  (`PRIMECORTEX_TTS_VOICE`) — no TTS backend wired.
+  `primecortex voice status` probe. (TTS was status-only there; wave 6
+  wires real `voice.speak` over local `espeak`/`piper` binaries — see
+  Phase 3.)
 - [x] MCP streamable-HTTP transport (`f946052`):
   `McpTransport::Http { url, auth_header }` next to stdio (existing
   configs unchanged), real rmcp client, loopback tower+axum fixture
@@ -157,32 +158,55 @@ Verified against the tree — not against the CLI strings:
 
 ## Phase 3 — Surface & autonomy
 
-- [~] TUI (ratatui) inside the binary; web UI served by the same binary.
+- [x] TUI (ratatui) inside the binary; web UI served by the same binary.
       (The ratatui TUI is full-featured since wave 4 (Phase 1.6):
       `primecortex tui` with session list, streaming transcript,
       markdown-light + thinking rows, multiline composer, slash
       commands, mouse and keyboard approvals; without a TTY it prints a
-      hint and exits 0. A web UI does **not** exist — `serve` is the ACP
-      stdio server, not an HTTP UI.)
+        hint and exits 0. The web UI exists since wave 6:
+        `primecortex web` (axum, embedded single-file frontend) serves the
+        session list from the store, SSE-streamed chat with tool cards and
+        approval buttons, session create/delete, plus the
+        OpenAI-compatible `/v1/models` + `/v1/chat/completions` for
+        Open WebUI/LibreChat/LobeChat. Honest limits: loopback-only by
+        default, optional `PRIMECORTEX_WEB_TOKEN` gate, **no HTTPS in the
+        binary** — a reverse proxy with TLS belongs in front; `serve` remains
+        the ACP stdio server.)
 - [x] Scheduling/cron, heartbeats, goal/autonomy dialogs, subagent-steer.
       (`schedule run --heartbeat SECONDS` fires the heartbeat in the ticker;
       `primecortex goal` persists a durable goal + runs a goal-prefixed
-      turn (`goal show`/`clear`); `primecortex wave --agents N` runs
-      `run_wave_with` with Ctrl-C cancellation and JSON outcomes.
-      Filesystem checkpoints before mutating dispatches + `rollback`,
-      session-start context files (SOUL first), `@`-reference expansion
-      and `/personality` presets landed in the same wave.)
-- [ ] Browser tool surface, voice (dictation/TTS hooks), sandbox containers
+      turn (`goal show`/`clear`); `primecortex wave "<prompt>" --agents N` runs
+      `run_wave_with` with Ctrl-C cancellation and JSON outcomes, and the
+      labelled `wave a=<goal> b=<goal>` form runs the spawned/message-bus
+      path (bus transcript printed). Filesystem checkpoints before mutating
+      dispatches + `rollback`, session-start context files (SOUL first),
+      `@`-reference expansion and `/personality` presets landed in the same
+      wave. Since wave 6.5 the web UI adds real subagent-steer: `@agent:`/
+      `@assistant:` mentions are non-blocking handoffs with visible task
+      cards (self in-process, foreign agents over real ACP stdio,
+      uninstalled agents refused honestly), Personal Assistants (agent +
+      options + standing instructions, persisted), a live background
+      counter, a **local** `primecortex handoff` daemon continuation
+      (no cloud backend), Self-Refine (`--self-refine N`, cap 8) and local
+      remote control (one-time-code pairing, revocable device credentials,
+      live-transcript SSE and steer over loopback/token; wave 6.6).)
+- [~] Browser tool surface, voice (dictation/TTS), image tools, sandbox containers
       (`web.fetch`/`web.search` exist — SSRF-guarded static fetch with
       DNS pinning, SearXNG search via `PRIMECORTEX_WEB_SEARCH_URL` — and
       real `browser.fetch` via local headless Chromium/CDP exists since
       wave 4, honest `Unsupported` without `PRIMECORTEX_CHROMIUM`; the
-      `voice.transcribe` whisper.cpp hook + `voice status` probe exist,
-      TTS stays status-only. `code.exec` gained a probed built-in sandbox
-      (wave 6: operator launcher → unshare namespaces → bwrap → rlimit
-      fallback with `allow_net=true`; honest `Unsupported` otherwise,
-      loopback-listener test). `shell.run`/PTY confinement remains
-      approval policy + cwd confinement.)
+      `voice.transcribe` whisper.cpp hook + `voice status` probe exist and
+      real `voice.speak` TTS runs over a local `espeak-ng`/`espeak`/`piper`
+      binary (honest `Unsupported` without one); `image.generate` runs an
+      operator-configured `PRIMECORTEX_IMAGE_CMD` template and
+      `vision.analyze` a configured `PRIMECORTEX_VISION_*` endpoint (both
+      honest `Unsupported` otherwise). `code.exec` gained a probed built-in
+      sandbox (wave 6: operator launcher → unshare namespaces → bwrap →
+      rlimit fallback with `allow_net=true`; honest `Unsupported`
+      otherwise, loopback-listener test). `computer.screenshot` needs
+      `PRIMECORTEX_SCREENSHOT_CMD`; `computer.click`/`computer.type` are
+      always honest `Unsupported` (no GUI backend, no fake automation).
+      `shell.run`/PTY confinement remains approval policy + cwd confinement.)
 
 ## Phase 4 — Polish & release
 

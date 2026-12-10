@@ -1,15 +1,20 @@
-//! Voice hooks (`voice.transcribe`) and the shared `voice status` probe.
+//! Voice hooks (`voice.transcribe`, `voice.speak`) and the shared
+//! `voice status` probe.
 //!
-//! Honest scope: this module only *checks configuration* — it never
-//! calls a model and never fabricates a transcript. Transcription runs
-//! a locally configured `whisper.cpp` binary
-//! (`PRIMECORTEX_WHISPER_BIN`, optional `PRIMECORTEX_WHISPER_MODEL`)
-//! when both are set and exist; otherwise the tool returns
-//! `Unsupported` naming exactly what is missing. TTS has no local
-//! backend wired yet, so its status is reported as configured-or-not
-//! only (env presence), never synthesized.
+//! Honest scope: transcription runs a locally configured
+//! `whisper.cpp` binary (`PRIMECORTEX_WHISPER_BIN`,
+//! `PRIMECORTEX_WHISPER_MODEL`) when both are set and exist;
+//! otherwise the tool returns `Unsupported` naming exactly what is
+//! missing. Speech synthesis (`voice.speak`) runs a locally
+//! installed TTS binary found in this order — `espeak-ng`/`espeak`
+//! in `PATH`, then `piper` in `PATH` (with a model file from
+//! `PRIMECORTEX_TTS_PIPER_MODEL`) — or honestly `Unsupported` when
+//! no backend exists on the machine. Explicit bin overrides
+//! (`PRIMECORTEX_TTS_ESPEAK_BIN`, `PRIMECORTEX_TTS_PIPER_BIN`) win
+//! over `PATH` lookup. No network is ever used and no transcript
+//! or audio is ever fabricated.
 
-use super::path::{optional_string, required_string};
+use super::path::{optional_string, optional_usize, required_string, truncate_middle};
 use crate::{Tool, ToolContext};
 use async_trait::async_trait;
 use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
@@ -20,10 +25,26 @@ use std::time::Duration;
 pub(crate) const WHISPER_BIN_ENV: &str = "PRIMECORTEX_WHISPER_BIN";
 /// Env var naming the whisper model file (`.bin`, e.g. `ggml-base.en.bin`).
 pub(crate) const WHISPER_MODEL_ENV: &str = "PRIMECORTEX_WHISPER_MODEL";
-/// Env var naming a configured TTS voice/engine label (status only).
+/// Env var naming a configured TTS voice label (status only).
 pub(crate) const TTS_ENV: &str = "PRIMECORTEX_TTS_VOICE";
+/// Env var naming an explicit espeak(-ng) binary (wins over `PATH`).
+pub(crate) const TTS_ESPEAK_BIN_ENV: &str = "PRIMECORTEX_TTS_ESPEAK_BIN";
+/// Env var naming an explicit piper binary (wins over `PATH`).
+pub(crate) const TTS_PIPER_BIN_ENV: &str = "PRIMECORTEX_TTS_PIPER_BIN";
+/// Env var naming the piper model file (`.onnx`, required for piper).
+pub(crate) const TTS_PIPER_MODEL_ENV: &str = "PRIMECORTEX_TTS_PIPER_MODEL";
 /// Hard cap on one transcription run (seconds).
 const TRANSCRIBE_TIMEOUT_SECS: u64 = 120;
+/// Default per-synthesis timeout (seconds).
+const SPEAK_DEFAULT_TIMEOUT_SECS: u64 = 60;
+/// Hard cap on the synthesis timeout (seconds).
+const SPEAK_MAX_TIMEOUT_SECS: u64 = 300;
+/// Output cap per stream (characters), same order as `shell.run`.
+const SPEAK_MAX_OUTPUT_CHARS: usize = 30_000;
+/// Hard cap on the spoken text (characters).
+const SPEAK_MAX_TEXT_CHARS: usize = 10_000;
+/// Hard cap on the produced WAV file (bytes).
+const SPEAK_MAX_WAV_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Snapshot of the voice configuration (pure probe, no model calls).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,8 +57,10 @@ pub struct VoiceStatus {
     pub whisper_model: Option<String>,
     /// Whether that model file exists on disk.
     pub whisper_model_exists: bool,
-    /// Configured TTS voice label (status only; no backend wired).
+    /// Configured TTS voice label (status only).
     pub tts_voice: Option<String>,
+    /// Resolved TTS backend when one is present on this machine.
+    pub tts_backend: Option<TtsBackend>,
 }
 
 impl VoiceStatus {
@@ -47,10 +70,17 @@ impl VoiceStatus {
         self.whisper_bin_exists && self.whisper_model_exists
     }
 
-    /// Whether any voice backend is configured (STT ready or TTS set).
+    /// Whether any voice backend is configured (STT ready, TTS label
+    /// set, or a TTS binary actually found on this machine).
     #[must_use]
     pub fn any_configured(&self) -> bool {
-        self.stt_ready() || self.tts_voice.is_some()
+        self.stt_ready() || self.tts_voice.is_some() || self.tts_backend.is_some()
+    }
+
+    /// Whether speech synthesis can actually run right now.
+    #[must_use]
+    pub fn tts_ready(&self) -> bool {
+        self.tts_backend.is_some()
     }
 
     /// Human-readable one-block summary for `primecortex voice status`.
@@ -66,10 +96,25 @@ impl VoiceStatus {
         } else {
             "not ready"
         };
+        let tts = match &self.tts_backend {
+            Some(b) => format!("ready ({})", b.describe()),
+            None => "not found (install espeak-ng/espeak or piper, or set PRIMECORTEX_TTS_ESPEAK_BIN/PIPER_BIN)".to_owned(),
+        };
+        let verdict = if self.stt_ready() && self.tts_ready() {
+            "voice.transcribe and voice.speak can both run against local binaries"
+        } else if self.stt_ready() {
+            "voice.transcribe can run; voice.speak stays Unsupported until a TTS binary is found"
+        } else if self.tts_ready() {
+            "voice.speak can run; voice.transcribe stays Unsupported until STT is ready"
+        } else if self.any_configured() {
+            "partial configuration; voice backends stay Unsupported until ready"
+        } else {
+            "no voice backend configured; voice.transcribe/voice.speak return Unsupported"
+        };
         format!(
             "voice status (configuration check only — no model calls)\n\
-             stt:      {stt}\n  {}\n  {}\n  tts:      {} (status only; no TTS backend wired)\n\
-             verdict:  {}",
+             stt:      {stt}\n  {}\n  {}\n  tts:      {tts}\n  tts_voice: {}\n\
+             verdict:  {verdict}",
             line("whisper_bin  ", &self.whisper_bin, self.whisper_bin_exists),
             line(
                 "whisper_model",
@@ -79,19 +124,16 @@ impl VoiceStatus {
             self.tts_voice
                 .as_deref()
                 .unwrap_or("not set (.env: PRIMECORTEX_TTS_VOICE)"),
-            if self.stt_ready() {
-                "voice.transcribe can run against the local binary"
-            } else if self.any_configured() {
-                "partial configuration; voice.transcribe stays Unsupported until STT is ready"
-            } else {
-                "no voice backend configured; voice.transcribe returns Unsupported"
-            }
         )
     }
 
     /// JSON shape for tool output / scripting.
     #[must_use]
     pub fn to_json(&self) -> serde_json::Value {
+        let tts = self
+            .tts_backend
+            .as_ref()
+            .map_or_else(|| serde_json::json!(null), |b| b.to_json());
         serde_json::json!({
             "stt_ready": self.stt_ready(),
             "whisper_bin": self.whisper_bin,
@@ -99,8 +141,70 @@ impl VoiceStatus {
             "whisper_model": self.whisper_model,
             "whisper_model_exists": self.whisper_model_exists,
             "tts_voice": self.tts_voice,
-            "tts_backend_wired": false,
+            "tts_ready": self.tts_ready(),
+            "tts_backend": tts,
         })
+    }
+}
+
+/// A resolved local TTS backend (found on this machine).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TtsBackend {
+    /// `espeak-ng`/`espeak` binary (explicit env path or `PATH` hit).
+    Espeak {
+        /// Binary path/name that was found.
+        bin: String,
+    },
+    /// `piper` binary with its model file.
+    Piper {
+        /// Binary path/name that was found.
+        bin: String,
+        /// Piper model path (`PRIMECORTEX_TTS_PIPER_MODEL`).
+        model: String,
+    },
+}
+
+impl TtsBackend {
+    /// Stable backend label.
+    #[must_use]
+    pub fn kind_label(&self) -> &'static str {
+        match self {
+            Self::Espeak { .. } => "espeak",
+            Self::Piper { .. } => "piper",
+        }
+    }
+
+    /// The binary that will be spawned.
+    #[must_use]
+    pub fn bin(&self) -> &str {
+        match self {
+            Self::Espeak { bin } | Self::Piper { bin, .. } => bin,
+        }
+    }
+
+    /// One-line human description (kind + path).
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Espeak { bin } => format!("espeak at {bin}"),
+            Self::Piper { bin, model } => format!("piper at {bin} (model {model})"),
+        }
+    }
+
+    /// JSON shape for `voice status` / tool output.
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            Self::Espeak { bin } => serde_json::json!({
+                "kind": "espeak",
+                "bin": bin,
+            }),
+            Self::Piper { bin, model } => serde_json::json!({
+                "kind": "piper",
+                "bin": bin,
+                "model": model,
+            }),
+        }
     }
 }
 
@@ -116,7 +220,113 @@ pub fn voice_status() -> VoiceStatus {
         whisper_model_exists: model.as_deref().is_some_and(|p| Path::new(p).exists()),
         whisper_model: model,
         tts_voice: env_nonempty(TTS_ENV),
+        tts_backend: detect_tts_backend(),
     }
+}
+
+/// Find an executable named `name` on `path_var` (the `PATH` value
+/// to search); returns its full path when found, `None` otherwise.
+/// Pure scanning — no process is spawned and nothing is downloaded.
+/// Taking the PATH as a parameter (instead of reading the process
+/// env) keeps backend resolution testable without mutating the
+/// global `PATH`, which parallel tests in this binary rely on
+/// (e.g. `git` spawning).
+fn find_on_path_in(name: &str, path_var: &std::ffi::OsStr) -> Option<String> {
+    for dir in std::env::split_paths(path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(&candidate)
+                    && meta.permissions().mode() & 0o111 != 0
+                {
+                    return Some(candidate.to_string_lossy().into_owned());
+                }
+                continue;
+            }
+            #[cfg(not(unix))]
+            {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Resolve the local TTS backend in the documented order:
+/// `espeak(-ng)` first (explicit env bin wins, else `PATH`), then
+/// `piper` (explicit env bin or `PATH`, plus the required model
+/// file). `None` = no backend on this machine — callers surface an
+/// honest `Unsupported`, never a fake synthesis.
+#[must_use]
+pub fn detect_tts_backend() -> Option<TtsBackend> {
+    detect_tts_backend_with(std::env::var("PATH").ok().as_deref())
+}
+
+/// Injectable detection core (tests pass an explicit PATH instead of
+/// mutating the process-global one).
+#[must_use]
+pub fn detect_tts_backend_with(path_var: Option<&str>) -> Option<TtsBackend> {
+    if let Some(explicit) = env_nonempty(TTS_ESPEAK_BIN_ENV)
+        && Path::new(&explicit).is_file()
+    {
+        return Some(TtsBackend::Espeak { bin: explicit });
+    }
+    // Explicit-but-missing env bin: fall through to PATH lookup
+    // rather than pretending it is usable.
+    for name in ["espeak-ng", "espeak"] {
+        if let Some(bin) = path_var.and_then(|p| find_on_path_in(name, p.as_ref())) {
+            return Some(TtsBackend::Espeak { bin });
+        }
+    }
+    let piper_bin = env_nonempty(TTS_PIPER_BIN_ENV)
+        .filter(|p| Path::new(p).is_file())
+        .or_else(|| path_var.and_then(|p| find_on_path_in("piper", p.as_ref())));
+    if let Some(bin) = piper_bin
+        && let Some(model) = env_nonempty(TTS_PIPER_MODEL_ENV)
+        && Path::new(&model).is_file()
+    {
+        return Some(TtsBackend::Piper { bin, model });
+    }
+    None
+}
+
+/// Argv for one synthesis run (pure; unit-tested so the backend
+/// dispatch tables are pinned without any TTS binary installed).
+///
+/// - espeak: `<bin> -w <wav> [voice…] <text>` — text as a single
+///   argv element (no shell, so quotes/metacharacters are inert).
+/// - piper: argv `[--model <m> --output-file <wav>]` with the text
+///   on stdin, which is piper's real interface.
+pub(crate) fn speak_argv(backend: &TtsBackend, wav_path: &Path, text: &str) -> Vec<String> {
+    match backend {
+        TtsBackend::Espeak { bin } => {
+            let mut argv = vec![
+                bin.clone(),
+                "-w".to_owned(),
+                wav_path.to_string_lossy().into_owned(),
+            ];
+            if let Some(voice) = env_nonempty(TTS_ENV) {
+                argv.push("-v".to_owned());
+                argv.push(voice);
+            }
+            argv.push(text.to_owned());
+            argv
+        }
+        TtsBackend::Piper { bin, model } => vec![
+            bin.clone(),
+            "--model".to_owned(),
+            model.clone(),
+            "--output-file".to_owned(),
+            wav_path.to_string_lossy().into_owned(),
+        ],
+    }
+}
+
+/// Whether `bytes` start like a WAV file (`RIFF`….`WAVE`).
+fn looks_like_wav(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE"
 }
 
 fn env_nonempty(name: &str) -> Option<String> {
@@ -251,6 +461,281 @@ impl Tool for VoiceTranscribeTool {
             "text": text.trim(),
         })))
     }
+}
+
+/// `voice.speak` — synthesize speech to a WAV file with a locally
+/// installed TTS binary (`espeak-ng`/`espeak` in `PATH`, then
+/// `piper`), or honestly `Unsupported` when no backend exists.
+/// The output path is cwd-confined; no network is used.
+///
+/// The unit struct is the production tool (env/PATH detection).
+/// `with_backend` pins an explicit backend for tests so they never
+/// mutate the process-global `PATH` (parallel tests spawn `git`).
+pub struct VoiceSpeakTool {
+    forced_backend: Option<TtsBackend>,
+    /// Test seam: force the honest `Unsupported` path.
+    force_none: bool,
+}
+
+impl Default for VoiceSpeakTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VoiceSpeakTool {
+    /// Production tool: resolve the backend from env/`PATH` per run.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            forced_backend: None,
+            force_none: false,
+        }
+    }
+
+    /// Test seam: always use `backend` (e.g. a stub binary in a temp
+    /// dir) instead of environment detection.
+    #[must_use]
+    pub fn with_backend(backend: TtsBackend) -> Self {
+        Self {
+            forced_backend: Some(backend),
+            force_none: false,
+        }
+    }
+
+    /// Force "no backend" for tests (honest-`Unsupported` path
+    /// without touching `PATH`).
+    #[must_use]
+    pub fn without_backend() -> Self {
+        Self {
+            forced_backend: None,
+            force_none: true,
+        }
+    }
+
+    /// Backend for this run: forced none → `None`; forced backend →
+    /// it; otherwise fresh environment detection.
+    fn backend(&self) -> Option<TtsBackend> {
+        if self.force_none {
+            return None;
+        }
+        self.forced_backend.clone().or_else(detect_tts_backend)
+    }
+}
+
+#[async_trait]
+impl Tool for VoiceSpeakTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "voice.speak".to_owned(),
+            description: "Synthesize speech from text into a WAV file using a locally \
+                 installed TTS binary (espeak-ng/espeak first, then piper with \
+                 PRIMECORTEX_TTS_PIPER_MODEL; explicit PRIMECORTEX_TTS_ESPEAK_BIN / \
+                 PRIMECORTEX_TTS_PIPER_BIN win over PATH). Without a local backend \
+                 this honestly returns Unsupported — audio is never fabricated and \
+                 no network is used. The WAV path is confined to the workspace."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "Text to speak (max 10000 characters)."},
+                    "output_path": {"type": "string", "description": "WAV output path inside the workspace, e.g. speak.wav."},
+                    "voice": {"type": "string", "description": "Voice label passed through to the backend (optional; default from PRIMECORTEX_TTS_VOICE)."},
+                    "timeout_seconds": {"type": "integer", "description": "Timeout in seconds (default 60, max 300)."}
+                },
+                "required": ["text", "output_path"],
+                "additionalProperties": false
+            }),
+            requires_approval: false,
+            mutates: false,
+        }
+    }
+
+    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let text = required_string(&arguments, "text")?;
+        if text.trim().is_empty() {
+            return Err(PrimeCortexError::InvalidInput(
+                "voice.speak `text` must not be empty".to_owned(),
+            ));
+        }
+        if text.chars().count() > SPEAK_MAX_TEXT_CHARS {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "voice.speak `text` exceeds the {SPEAK_MAX_TEXT_CHARS}-character cap"
+            )));
+        }
+        let output_arg = required_string(&arguments, "output_path")?;
+        let voice = optional_string(&arguments, "voice")?;
+        let timeout_secs = optional_usize(&arguments, "timeout_seconds")?
+            .unwrap_or(SPEAK_DEFAULT_TIMEOUT_SECS as usize)
+            .clamp(1, SPEAK_MAX_TIMEOUT_SECS as usize) as u64;
+
+        let backend = self.backend().ok_or_else(|| {
+            PrimeCortexError::Unsupported(
+                "voice.speak has no local TTS backend on this machine: looked for \
+                 espeak-ng/espeak in PATH (or PRIMECORTEX_TTS_ESPEAK_BIN), then piper \
+                 in PATH (or PRIMECORTEX_TTS_PIPER_BIN) with PRIMECORTEX_TTS_PIPER_MODEL; \
+                 none was found — install one of them (see `primecortex voice status`)"
+                    .to_owned(),
+            )
+        })?;
+
+        let wav_path = super::path::resolve_confined(&ctx.cwd, &output_arg)?;
+        if let Some(parent) = wav_path.parent() {
+            tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                PrimeCortexError::Tool(format!("voice.speak: create output dir: {e}"))
+            })?;
+        }
+        let _ = tokio::fs::remove_file(&wav_path).await;
+
+        let argv = speak_argv(&backend, &wav_path, &text);
+        let mut command = tokio::process::Command::new(&argv[0]);
+        command
+            .args(&argv[1..])
+            .stdin(if matches!(backend, TtsBackend::Piper { .. }) {
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::null()
+            })
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .env_clear();
+        for (key, value) in super::scrubbed_env() {
+            command.env(key, value);
+        }
+        if let Some(v) = &voice {
+            // Piper takes its voice from the model file; the label is
+            // carried in the result honesty-wise but not passed as argv.
+            command.env("PRIMECORTEX_TTS_VOICE", v);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY (process-group): `pre_exec` only calls `setpgid`,
+            // which is async-signal-safe; no Rust object state is touched.
+            unsafe {
+                command.as_std_mut().pre_exec(|| {
+                    if libc_setpgid() != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let mut child = command.spawn().map_err(|e| {
+            PrimeCortexError::Tool(format!(
+                "voice.speak: cannot run {} binary {:?}: {e}",
+                backend.kind_label(),
+                backend.bin()
+            ))
+        })?;
+        let pid = child.id().map(|v| v as i32);
+        if matches!(backend, TtsBackend::Piper { .. })
+            && let Some(mut stdin) = child.stdin.take()
+        {
+            use tokio::io::AsyncWriteExt as _;
+            stdin
+                .write_all(format!("{text}\n").as_bytes())
+                .await
+                .map_err(|e| {
+                    PrimeCortexError::Tool(format!("voice.speak: write text to piper: {e}"))
+                })?;
+        }
+        let output = match tokio::time::timeout(
+            Duration::from_secs(timeout_secs),
+            child.wait_with_output(),
+        )
+        .await
+        {
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => {
+                return Err(PrimeCortexError::Tool(format!(
+                    "voice.speak: backend failed: {e}"
+                )));
+            }
+            Err(_) => {
+                kill_process_tree(pid.unwrap_or(-1));
+                let _ = tokio::fs::remove_file(&wav_path).await;
+                return Ok(ToolOutput::ok(serde_json::json!({
+                    "backend": backend.kind_label(),
+                    "bin": backend.bin(),
+                    "timed_out": true,
+                    "bytes": 0,
+                    "text_chars": text.chars().count(),
+                    "stderr": format!("synthesis timed out after {timeout_secs}s and was killed"),
+                    "truncated": false,
+                })));
+            }
+        };
+        let stdout_text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
+        let (stdout_cut_text, stdout_cut) = truncate_middle(&stdout_text, SPEAK_MAX_OUTPUT_CHARS);
+        let (stderr_cut_text, stderr_cut) = truncate_middle(&stderr_text, SPEAK_MAX_OUTPUT_CHARS);
+        if !output.status.success() {
+            let _ = tokio::fs::remove_file(&wav_path).await;
+            return Err(PrimeCortexError::Tool(format!(
+                "voice.speak: {} exited with {}: {}",
+                backend.kind_label(),
+                output.status,
+                stderr_cut_text.trim()
+            )));
+        }
+        let meta = tokio::fs::metadata(&wav_path).await.map_err(|e| {
+            PrimeCortexError::Tool(format!(
+                "voice.speak: backend exited 0 but wrote no WAV at {}: {e}",
+                wav_path.display()
+            ))
+        })?;
+        if meta.len() > SPEAK_MAX_WAV_BYTES {
+            let _ = tokio::fs::remove_file(&wav_path).await;
+            return Err(PrimeCortexError::Tool(format!(
+                "voice.speak: WAV is {} bytes, over the {SPEAK_MAX_WAV_BYTES}-byte cap; removed",
+                meta.len()
+            )));
+        }
+        let head = tokio::fs::read(&wav_path).await.unwrap_or_default();
+        let wav_ok = looks_like_wav(&head);
+        let base = Path::new(&ctx.cwd)
+            .canonicalize()
+            .map_err(|e| PrimeCortexError::Storage(e.to_string()))?;
+        Ok(ToolOutput::ok(serde_json::json!({
+            "backend": backend.kind_label(),
+            "bin": backend.bin(),
+            "output_path": super::path::relative_display(&base, &wav_path),
+            "bytes": meta.len(),
+            "wav_magic_ok": wav_ok,
+            "text_chars": text.chars().count(),
+            "timed_out": false,
+            "stdout": stdout_cut_text,
+            "stderr": stderr_cut_text,
+            "truncated": stdout_cut || stderr_cut,
+        })))
+    }
+}
+
+#[cfg(unix)]
+fn libc_setpgid() -> i32 {
+    unsafe extern "C" {
+        fn setpgid(pid: i32, pgid: i32) -> i32;
+    }
+    // SAFETY: plain FFI call with constant args; no Rust state touched.
+    unsafe { setpgid(0, 0) }
+}
+
+#[cfg(unix)]
+fn kill_process_tree(pid: i32) {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: FFI kill with constant signal numbers; ESRCH tolerated.
+    unsafe {
+        let _ = kill(-pid, 9);
+        let _ = kill(pid, 9);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_tree(pid: i32) {
+    let _ = pid;
 }
 
 #[cfg(test)]

@@ -1,0 +1,2105 @@
+//! `primecortex web` — the real HTTP surface served by the same
+//! binary: a small honest web UI plus an OpenAI-compatible API
+//! (`/v1/chat/completions`, `/v1/models`) so Open WebUI / LibreChat /
+//! LobeChat can talk to PrimeCortex.
+//!
+//! Security posture (stated, not hidden):
+//! - The server binds loopback (`127.0.0.1`) by default; `--host`
+//!   can widen it, which the CLI warns about loudly.
+//! - When `PRIMECORTEX_WEB_TOKEN` is set, every `/api/*` and
+//!   `/v1/*` request must carry it as `Authorization: Bearer <token>`
+//!   or `X-PrimeCortex-Token`. `/health` stays open (probe) and the
+//!   static HTML shell is served ungated so the browser can load —
+//!   the API behind it is what is gated. Without a token the API is
+//!   open to whoever can reach the bind address: loopback-only is
+//!   the containment, and the startup banner says so.
+//! - There is **no HTTPS in this binary**. Put a reverse proxy with
+//!   TLS in front for anything beyond loopback.
+//!
+//! Turn execution is delegated to a [`TurnRunner`] seam: the CLI
+//! wires the real provider/tool registry; tests wire the fake
+//! provider. Approvals for gated tools arrive over the SSE event
+//! `approval_requested` and are answered via
+//! `POST /api/sessions/:id/approve` (the browser buttons).
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Path as AxPath, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Json, Response};
+use axum::routing::{delete, get, post};
+use futures::StreamExt;
+use primecortex_core::{
+    Agent, AsyncApprover, SessionSink, SessionStore, TurnObserver, TurnOutcome,
+};
+use primecortex_orchestrate::{AssistantStore, DelegationHub, PersonalAssistant, probe_catalog};
+use primecortex_provider::Provider;
+use primecortex_tools::{ToolContext, ToolRegistry};
+use primecortex_types::{
+    ContentPart, Message, PrimeCortexError, Role, Session, SessionId, SessionState,
+};
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{Mutex, mpsc, oneshot};
+
+/// Env var holding the optional web API bearer token.
+pub const WEB_TOKEN_ENV: &str = "PRIMECORTEX_WEB_TOKEN";
+
+/// Embedded single-file frontend (no build toolchain).
+const INDEX_HTML: &str = include_str!("index.html");
+
+/// Hard cap on one chat turn inside the web server (seconds).
+const TURN_TIMEOUT_SECS: u64 = 600;
+
+/// Env var for the delegation depth cap (`1..=8`, default 1).
+pub const WEB_DELEGATION_DEPTH_ENV: &str = "PRIMECORTEX_WEB_DELEGATION_DEPTH";
+
+/// Delegation depth from env (clamped 1..=8; default 1).
+#[must_use]
+pub fn delegation_depth_from_env() -> u8 {
+    let parsed = std::env::var(WEB_DELEGATION_DEPTH_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u8>().ok())
+        .unwrap_or(primecortex_orchestrate::DEFAULT_DELEGATION_DEPTH);
+    primecortex_orchestrate::DelegationContext::clamp_depth(parsed)
+}
+
+// ---------------------------------------------------------------------------
+// Remote control (local variant, wave 6.6): paired devices over SSE
+// ---------------------------------------------------------------------------
+
+/// One paired remote device (second tab / phone on loopback).
+/// Pairing is by a one-time code shown in the primary browser;
+/// the device then holds a long-lived credential that can be
+/// revoked server-side. There is no cloud and no discovery:
+/// everything is loopback/token.
+#[derive(Debug, Clone)]
+pub struct RemoteDevice {
+    /// Stable device id.
+    pub id: String,
+    /// Human label (user-supplied at pairing, defaulted).
+    pub label: String,
+    /// Long-lived device credential (shown once at pairing).
+    pub credential: String,
+    /// Unix seconds when paired.
+    pub paired_at: i64,
+    /// Whether this device may send steer messages (paired = true;
+    /// the primary browser session is always allowed).
+    pub can_steer: bool,
+}
+
+/// Registry of paired devices + live SSE subscribers per session.
+#[derive(Default)]
+pub struct RemoteHub {
+    devices: Mutex<HashMap<String, RemoteDevice>>,
+    /// Live transcript subscribers: session id -> sender clones.
+    subscribers: Mutex<HashMap<SessionId, Vec<mpsc::Sender<TurnUiEvent>>>>,
+    /// Steer inbox per session: messages queued for the running
+    /// turn (consumed at the next step boundary by the runner
+    /// wrapper; when no turn runs they persist as the next prompt).
+    steer_inbox: Mutex<HashMap<SessionId, Vec<SteerMessage>>>,
+}
+
+/// One steer message from a paired device (or the primary tab).
+#[derive(Debug, Clone)]
+pub struct SteerMessage {
+    /// Sending device label (or `browser` for the primary tab).
+    pub from: String,
+    /// Message text.
+    pub text: String,
+    /// Unix seconds when sent.
+    pub at: i64,
+}
+
+impl RemoteHub {
+    /// New empty hub.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Generate a fresh one-time pairing code (6 digits, shown in
+    /// the primary browser; the second device enters it once).
+    #[must_use]
+    pub fn new_pairing_code() -> String {
+        let n = uuid::Uuid::new_v4().as_u128() % 1_000_000;
+        format!("{n:06}")
+    }
+
+    /// Pair a device with a one-time code. The caller (primary
+    /// browser flow) must have shown the code first; this function
+    /// only records the pairing once the code matches the pending
+    /// code registered via [`Self::begin_pairing`].
+    pub async fn pair(&self, pending_code: &str, label: Option<String>) -> Option<RemoteDevice> {
+        // Code check happens in the handler (single pending code);
+        // here we only mint the credential + record.
+        let _ = pending_code;
+        let device = RemoteDevice {
+            id: format!("dev-{}", uuid::Uuid::new_v4()),
+            label: label
+                .filter(|l| !l.trim().is_empty())
+                .unwrap_or_else(|| "remote device".to_owned()),
+            credential: format!("pcdev-{}", uuid::Uuid::new_v4()),
+            paired_at: chrono::Utc::now().timestamp(),
+            can_steer: true,
+        };
+        self.devices
+            .lock()
+            .await
+            .insert(device.id.clone(), device.clone());
+        Some(device)
+    }
+
+    /// All paired devices (credentials redacted for listing).
+    pub async fn list(&self) -> Vec<serde_json::Value> {
+        let map = self.devices.lock().await;
+        map.values()
+            .map(|d| {
+                serde_json::json!({
+                    "id": d.id,
+                    "label": d.label,
+                    "paired_at": d.paired_at,
+                    "can_steer": d.can_steer,
+                    "credential": "[hidden — shown once at pairing]",
+                })
+            })
+            .collect()
+    }
+
+    /// Revoke a device (credential stops working immediately).
+    pub async fn revoke(&self, id: &str) -> bool {
+        self.devices.lock().await.remove(id).is_some()
+    }
+
+    /// Whether `credential` belongs to a live paired device.
+    pub async fn credential_valid(&self, credential: &str) -> bool {
+        let map = self.devices.lock().await;
+        map.values().any(|d| d.credential == credential)
+    }
+
+    /// Subscribe to live transcript events of one session.
+    pub async fn subscribe(&self, session_id: SessionId, tx: mpsc::Sender<TurnUiEvent>) {
+        self.subscribers
+            .lock()
+            .await
+            .entry(session_id)
+            .or_default()
+            .push(tx);
+    }
+
+    /// Non-blocking fan-out for synchronous observer callbacks
+    /// (called from the agent loop; never awaits): try_lock the
+    /// subscriber map and try_send to each live channel.
+    pub fn broadcast_blocking(&self, session_id: SessionId, event: TurnUiEvent) {
+        if let Ok(mut map) = self.subscribers.try_lock()
+            && let Some(senders) = map.get_mut(&session_id)
+        {
+            senders.retain(|tx| tx.try_send(event.clone()).is_ok());
+        }
+    }
+
+    /// Fan one event out to all live subscribers of a session
+    /// (best-effort: full/dead channels are dropped).
+    pub async fn broadcast(&self, session_id: SessionId, event: TurnUiEvent) {
+        let mut map = self.subscribers.lock().await;
+        if let Some(senders) = map.get_mut(&session_id) {
+            senders.retain(|tx| tx.try_send(event.clone()).is_ok());
+        }
+    }
+
+    /// Queue a steer message for a session.
+    pub async fn queue_steer(&self, session_id: SessionId, msg: SteerMessage) {
+        self.steer_inbox
+            .lock()
+            .await
+            .entry(session_id)
+            .or_default()
+            .push(msg);
+    }
+
+    /// Drain queued steer messages for a session.
+    pub async fn drain_steer(&self, session_id: SessionId) -> Vec<SteerMessage> {
+        self.steer_inbox
+            .lock()
+            .await
+            .remove(&session_id)
+            .unwrap_or_default()
+    }
+
+    /// Pending pairing code cell (one at a time, handler-owned via
+    /// [`WebState::pending_pairing_code`]).
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Turn runner seam
+// ---------------------------------------------------------------------------
+
+/// Runs one user turn against a session history and streams the
+/// observable events (text deltas, tool boundaries, approval asks)
+/// to `tx`. The production implementation drives the real
+/// [`Agent`]; tests drive the fake provider through the same code.
+pub trait TurnRunner: Send + Sync {
+    /// Run one turn; returns the outcome (text, tools, usage).
+    /// `persist` distinguishes real web sessions (sink writes the
+    /// store) from the stateless OpenAI surface (never persists
+    /// under its ephemeral correlation id).
+    #[allow(clippy::too_many_arguments)]
+    fn run_turn<'a>(
+        &'a self,
+        session_id: SessionId,
+        history: &'a mut Vec<Message>,
+        text: String,
+        events: mpsc::Sender<TurnUiEvent>,
+        approvals: Arc<ApprovalHub>,
+        cwd: &'a str,
+        persist: bool,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<TurnOutcome, String>> + Send + 'a>>;
+}
+
+/// One UI-visible turn event (serialized as an SSE frame).
+#[derive(Debug, Clone)]
+pub enum TurnUiEvent {
+    /// Assistant text delta from the provider.
+    TextDelta(String),
+    /// A tool call started (approved/allowed).
+    ToolStarted {
+        /// Tool name.
+        tool: String,
+        /// JSON arguments (compact display string is produced by JS).
+        arguments: serde_json::Value,
+    },
+    /// A tool call finished.
+    ToolFinished {
+        /// Tool name.
+        tool: String,
+        /// Whether the tool reported failure.
+        is_error: bool,
+    },
+    /// A gated tool waits for the user's answer.
+    ApprovalRequested {
+        /// Approval correlation id (answered via `/approve`).
+        approval_id: String,
+        /// Tool name being gated.
+        tool: String,
+        /// JSON arguments awaiting approval.
+        arguments: serde_json::Value,
+    },
+    /// The turn finished cleanly (or cancelled): final summary frame.
+    Done {
+        /// Full assistant text of the turn.
+        text: String,
+        /// Tool names run, in order.
+        tools_run: Vec<String>,
+        /// Model/tool rounds consumed.
+        steps: usize,
+        /// Whether the model stopped cleanly.
+        finished_cleanly: bool,
+        /// Whether the turn was cancelled.
+        cancelled: bool,
+        /// Prompt tokens reported by the provider.
+        prompt_tokens: u64,
+        /// Completion tokens reported by the provider.
+        completion_tokens: u64,
+    },
+    /// The turn failed (provider/transport error).
+    Error {
+        /// Human-readable error text (never credentials).
+        message: String,
+    },
+    /// One Self-Refine feedback round (Hermes-style) arrived.
+    SelfRefineFeedback {
+        /// Refine round index (1-based).
+        round: usize,
+        /// Feedback text from the model.
+        feedback: String,
+        /// Parsed verdict: continue refining?
+        continue_: bool,
+    },
+    /// A paired remote device steered the session (live on SSE).
+    RemoteSteer {
+        /// Sending device label.
+        from: String,
+        /// Steer text.
+        text: String,
+    },
+    /// A delegation task card appeared/updated in the timeline.
+    DelegationUpdated {
+        /// Delegation handle id.
+        id: String,
+        /// Target agent id.
+        agent_id: String,
+        /// Lifecycle label (`running`/`completed`/`failed`/`cancelled`).
+        status: String,
+        /// Worker result text, when finished.
+        result: Option<String>,
+        /// Failure reason, when failed.
+        error: Option<String>,
+    },
+}
+
+/// Agent-backed [`TurnRunner`]: builds one [`Agent`] per turn with
+/// the SSE observer + approval hub wired in, plus an optional
+/// persistence sink bound to the session (title derived from the
+/// first user message, same rule as the CLI repl sink).
+pub struct AgentTurnRunner {
+    provider: Arc<dyn Provider>,
+    tools: Arc<ToolRegistry>,
+    /// Agent configuration (system prompt, reasoning, guardrails).
+    pub cfg: primecortex_core::AgentConfig,
+    /// Optional session store for persistence (`None` = ephemeral).
+    pub store: Option<Arc<SessionStore>>,
+    /// Optional remote hub for live fan-out to paired devices.
+    pub remote: Option<Arc<RemoteHub>>,
+}
+
+impl AgentTurnRunner {
+    /// Build a runner without persistence (tests, ephemeral mode).
+    #[must_use]
+    pub fn new(
+        provider: Arc<dyn Provider>,
+        tools: Arc<ToolRegistry>,
+        cfg: primecortex_core::AgentConfig,
+    ) -> Self {
+        Self {
+            provider,
+            tools,
+            cfg,
+            store: None,
+            remote: None,
+        }
+    }
+
+    /// Attach the remote hub so turn events fan out to paired
+    /// devices subscribed on this session (live transcript).
+    #[must_use]
+    pub fn with_remote(mut self, remote: Arc<RemoteHub>) -> Self {
+        self.remote = Some(remote);
+        self
+    }
+
+    /// Attach a session store so web turns persist (production).
+    #[must_use]
+    pub fn with_store(mut self, store: Arc<SessionStore>) -> Self {
+        self.store = Some(store);
+        self
+    }
+}
+
+struct SseObserver {
+    tx: mpsc::Sender<TurnUiEvent>,
+    /// Optional remote hub + session for live fan-out (None = local only).
+    remote: Option<(Arc<RemoteHub>, SessionId)>,
+}
+
+impl TurnObserver for SseObserver {
+    fn on_text_delta(&self, delta: &str) {
+        let ev = TurnUiEvent::TextDelta(delta.to_owned());
+        let _ = self.tx.try_send(ev.clone());
+        if let Some((hub, sid)) = &self.remote {
+            hub.broadcast_blocking(*sid, ev);
+        }
+    }
+
+    fn on_tool_started(&self, tool: &str, arguments: &serde_json::Value) {
+        let ev = TurnUiEvent::ToolStarted {
+            tool: tool.to_owned(),
+            arguments: arguments.clone(),
+        };
+        let _ = self.tx.try_send(ev.clone());
+        if let Some((hub, sid)) = &self.remote {
+            hub.broadcast_blocking(*sid, ev);
+        }
+    }
+
+    fn on_tool_finished(&self, tool: &str, is_error: bool) {
+        let ev = TurnUiEvent::ToolFinished {
+            tool: tool.to_owned(),
+            is_error,
+        };
+        let _ = self.tx.try_send(ev.clone());
+        if let Some((hub, sid)) = &self.remote {
+            hub.broadcast_blocking(*sid, ev);
+        }
+    }
+
+    fn on_self_refine_feedback(&self, round: usize, feedback: &str, continue_: bool) {
+        let ev = TurnUiEvent::SelfRefineFeedback {
+            round,
+            feedback: feedback.to_owned(),
+            continue_,
+        };
+        let _ = self.tx.try_send(ev.clone());
+        if let Some((hub, sid)) = &self.remote {
+            hub.broadcast_blocking(*sid, ev);
+        }
+    }
+}
+
+/// Approval hub: gated-tool asks park here until the browser (or a
+/// test) answers via `POST /api/sessions/:id/approve`.
+#[derive(Default)]
+pub struct ApprovalHub {
+    pending: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+}
+
+impl ApprovalHub {
+    /// Register a pending approval and return its id + receiver.
+    /// The responder is dropped (deny) when nobody answers.
+    fn register(&self, tool: &str) -> (String, oneshot::Receiver<bool>) {
+        let id = format!("{}-{}", tool, uuid::Uuid::new_v4());
+        let (tx, rx) = oneshot::channel();
+        // try_lock-free path: register() is called from the approver
+        // future which already holds no lock; blocking is fine here
+        // because the map is only ever held for insert/remove.
+        if let Ok(mut map) = self.pending.try_lock() {
+            map.insert(id.clone(), tx);
+        }
+        (id, rx)
+    }
+
+    /// Answer a pending approval. `false` when unknown/expired.
+    pub fn answer(&self, approval_id: &str, approved: bool) -> bool {
+        let sender = match self.pending.try_lock() {
+            Ok(mut map) => map.remove(approval_id),
+            Err(_) => None,
+        };
+        match sender {
+            Some(tx) => tx.send(approved).is_ok(),
+            None => false,
+        }
+    }
+}
+
+struct HubApprover {
+    hub: Arc<ApprovalHub>,
+    events: mpsc::Sender<TurnUiEvent>,
+}
+
+#[async_trait::async_trait]
+impl AsyncApprover for HubApprover {
+    async fn approve(&self, _session_id: &str, tool: &str, arguments: &serde_json::Value) -> bool {
+        let (id, rx) = self.hub.register(tool);
+        let _ = self
+            .events
+            .send(TurnUiEvent::ApprovalRequested {
+                approval_id: id,
+                tool: tool.to_owned(),
+                arguments: arguments.clone(),
+            })
+            .await;
+        rx.await.unwrap_or(false)
+    }
+}
+
+impl TurnRunner for AgentTurnRunner {
+    #[allow(clippy::too_many_arguments)]
+    fn run_turn<'a>(
+        &'a self,
+        session_id: SessionId,
+        history: &'a mut Vec<Message>,
+        text: String,
+        events: mpsc::Sender<TurnUiEvent>,
+        approvals: Arc<ApprovalHub>,
+        cwd: &'a str,
+        persist: bool,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<TurnOutcome, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut agent = Agent::new(
+                Arc::clone(&self.provider),
+                Arc::clone(&self.tools),
+                self.cfg.clone(),
+            );
+            if persist && let Some(store) = &self.store {
+                let session = Session {
+                    id: session_id,
+                    title: None,
+                    state: SessionState::Running,
+                    provider: self.provider.slug().to_owned(),
+                    model: self.provider.default_model().to_owned(),
+                    cwd: cwd.to_owned(),
+                    created_at: i64::MIN,
+                    updated_at: i64::MIN,
+                    goal: None,
+                };
+                agent = agent.with_sink(Arc::new(WebPersistSink {
+                    store: Arc::clone(store),
+                    session,
+                }));
+            }
+            let observer: primecortex_core::SharedTurnObserver = Arc::new(SseObserver {
+                tx: events.clone(),
+                remote: self.remote.clone().map(|h| (h, session_id)),
+            });
+            let approver: primecortex_core::SharedAsyncApprover = Arc::new(HubApprover {
+                hub: approvals,
+                events,
+            });
+            let agent = agent.with_observer(observer).with_async_approver(approver);
+            let ctx = ToolContext {
+                cwd: cwd.to_owned(),
+                session_id: session_id.to_string(),
+            };
+            agent
+                .run_turn(history, text, &ctx)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
+struct WebPersistSink {
+    store: Arc<SessionStore>,
+    session: Session,
+}
+
+impl SessionSink for WebPersistSink {
+    fn on_turn(
+        &self,
+        _session_id: SessionId,
+        history: &[Message],
+        _steps: usize,
+    ) -> primecortex_types::Result<()> {
+        let mut s = self.session.clone();
+        if s.title.is_none()
+            && let Some(first) = history.iter().find(|m| m.role == Role::User)
+        {
+            let title: String = first.plain_text().chars().take(80).collect();
+            if !title.is_empty() {
+                s.title = Some(title);
+            }
+        }
+        // Preserve the stored row's timestamps when they exist;
+        // new_draft-style zeroes are refreshed by the store's save.
+        if let Ok((existing, _)) = self.store.load(s.id) {
+            s.created_at = existing.created_at;
+            if s.title.is_none() {
+                s.title = existing.title;
+            }
+        } else {
+            s.created_at = chrono::Utc::now().timestamp();
+        }
+        s.updated_at = chrono::Utc::now().timestamp();
+        s.state = SessionState::Idle;
+        self.store.save(&s, history)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server state + router
+// ---------------------------------------------------------------------------
+
+/// Shared server state.
+pub struct WebState {
+    /// Session store (list/load/create/delete + turn persistence).
+    pub store: Arc<SessionStore>,
+    /// Turn runner (real agent in production, fake in tests).
+    pub runner: Arc<dyn TurnRunner>,
+    /// Provider slug/model for new sessions + `/v1/models`.
+    pub provider_slug: String,
+    /// Default model id for new sessions + `/v1/models`.
+    pub model: String,
+    /// Optional bearer token (`PRIMECORTEX_WEB_TOKEN`).
+    pub token: Option<String>,
+    /// Workspace cwd the agent tools run in.
+    pub cwd: String,
+    /// In-flight approval responders, per approval id.
+    pub approvals: Arc<ApprovalHub>,
+    /// Per-session turn locks (one turn per session at a time).
+    locks: Mutex<HashMap<SessionId, Arc<Mutex<()>>>>,
+    /// Delegation registry (task cards + background counter).
+    pub delegations: Arc<DelegationHub>,
+    /// Personal-assistant store (`assistants.json` in the data dir).
+    pub assistants: Arc<AssistantStore>,
+    /// Configured delegation depth cap (1..=8).
+    pub delegation_depth: u8,
+    /// Self provider for in-process delegation turns.
+    pub provider: Option<Arc<dyn Provider>>,
+    /// Tool registry for in-process delegation turns.
+    pub tools: Option<Arc<ToolRegistry>>,
+    /// Agent config for in-process delegation turns.
+    pub agent_cfg: primecortex_core::AgentConfig,
+    /// Sessions with a turn currently running (background counter).
+    pub running_turns: Arc<Mutex<std::collections::HashSet<SessionId>>>,
+    /// Remote-control hub (paired devices, SSE subscribers, steer).
+    pub remote: Arc<RemoteHub>,
+    /// Pending one-time pairing code shown in the primary browser
+    /// (single-use; replaced on each `POST /api/remote/pair/start`).
+    pub pending_pairing_code: Arc<Mutex<Option<String>>>,
+}
+
+impl WebState {
+    /// Build state from parts (token resolved from env by caller).
+    #[must_use]
+    pub fn new(
+        store: Arc<SessionStore>,
+        runner: Arc<dyn TurnRunner>,
+        provider_slug: impl Into<String>,
+        model: impl Into<String>,
+        token: Option<String>,
+        cwd: impl Into<String>,
+    ) -> Self {
+        Self {
+            store,
+            runner,
+            provider_slug: provider_slug.into(),
+            model: model.into(),
+            token,
+            cwd: cwd.into(),
+            approvals: Arc::new(ApprovalHub::default()),
+            locks: Mutex::new(HashMap::new()),
+            delegations: Arc::new(DelegationHub::new()),
+            assistants: Arc::new(AssistantStore::in_memory()),
+            delegation_depth: primecortex_orchestrate::DEFAULT_DELEGATION_DEPTH,
+            provider: None,
+            tools: None,
+            agent_cfg: primecortex_core::AgentConfig::default(),
+            running_turns: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            remote: Arc::new(RemoteHub::new()),
+            pending_pairing_code: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Attach the self runtime for in-process delegation (CLI wiring;
+    /// tests use [`WebState::new`] + [`AgentTurnRunner`] directly).
+    #[must_use]
+    pub fn with_delegation_runtime(
+        mut self,
+        provider: Arc<dyn Provider>,
+        tools: Arc<ToolRegistry>,
+        cfg: primecortex_core::AgentConfig,
+    ) -> Self {
+        self.provider = Some(provider);
+        self.tools = Some(tools);
+        self.agent_cfg = cfg;
+        self
+    }
+
+    /// Attach a persistent assistant store (data-dir backed).
+    #[must_use]
+    pub fn with_assistants(mut self, store: Arc<AssistantStore>) -> Self {
+        self.assistants = store;
+        self
+    }
+
+    /// Share a [`RemoteHub`] with the turn runner (CLI wiring:
+    /// one hub serves observer fan-out + device routes).
+    #[must_use]
+    pub fn with_remote_hub(mut self, hub: Arc<RemoteHub>) -> Self {
+        self.remote = hub;
+        self
+    }
+
+    /// Set the delegation depth cap (clamped 1..=8).
+    #[must_use]
+    pub fn with_delegation_depth(mut self, depth: u8) -> Self {
+        self.delegation_depth = primecortex_orchestrate::DelegationContext::clamp_depth(depth);
+        self
+    }
+
+    /// Background-work snapshot for the UI counter: running
+    /// delegations + sessions with a turn in flight.
+    pub async fn background_counts(&self) -> (usize, usize) {
+        let delegations = self.delegations.running_count().await;
+        let turns = self.running_turns.lock().await.len();
+        (delegations, turns)
+    }
+
+    async fn turn_lock(&self, id: SessionId) -> Arc<Mutex<()>> {
+        let mut map = self.locks.lock().await;
+        map.entry(id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+}
+
+/// Token from `PRIMECORTEX_WEB_TOKEN` (empty = unset).
+#[must_use]
+pub fn web_token_from_env() -> Option<String> {
+    std::env::var(WEB_TOKEN_ENV)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+}
+
+/// Bearer-token gate for `/api/*` and `/v1/*`. Open when no token is
+/// configured (loopback containment is the documented posture);
+/// constant-time-ish compare is unnecessary for a local token but
+/// the check is exact-match on the full header value.
+async fn token_gate(
+    State(state): State<Arc<WebState>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    // A live paired-device credential also passes (second device
+    // steers/streams without the global token; pairing itself is
+    // token-gated when a token is set, loopback otherwise).
+    if let Some(cred) = device_credential(req.headers())
+        && state.remote.credential_valid(&cred).await
+    {
+        return next.run(req).await;
+    }
+    let Some(expected) = &state.token else {
+        return next.run(req).await;
+    };
+    if token_matches(req.headers(), expected) {
+        next.run(req).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "unauthorized: set PRIMECORTEX_WEB_TOKEN or send it as Bearer/X-PrimeCortex-Token"})),
+        )
+            .into_response()
+    }
+}
+
+fn token_matches(headers: &HeaderMap, expected: &str) -> bool {
+    let bearer_ok = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.strip_prefix("Bearer ")
+                .is_some_and(|t| t.trim() == expected)
+        });
+    let header_ok = headers
+        .get("x-primecortex-token")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == expected);
+    bearer_ok || header_ok
+}
+
+/// Build the full router (UI + API + OpenAI-compat).
+pub fn router(state: Arc<WebState>) -> Router {
+    let api = Router::new()
+        .route("/api/sessions", get(list_sessions).post(create_session))
+        .route(
+            "/api/sessions/{id}",
+            get(get_session).delete(delete_session),
+        )
+        .route("/api/sessions/{id}/chat", post(chat))
+        .route("/api/sessions/{id}/approve", post(approve))
+        .route("/api/agents", get(list_agents))
+        .route("/api/mentions", get(list_mentions))
+        .route(
+            "/api/delegations",
+            get(list_delegations).post(create_delegation),
+        )
+        .route(
+            "/api/delegations/{id}",
+            get(get_delegation).delete(cancel_delegation),
+        )
+        .route(
+            "/api/assistants",
+            get(list_assistants).post(upsert_assistant),
+        )
+        .route("/api/assistants/{name}", delete(delete_assistant))
+        .route("/api/background", get(background_status))
+        .route("/api/remote/pair/start", post(pair_start))
+        .route("/api/remote/pair/complete", post(pair_complete))
+        .route("/api/remote/devices", get(list_devices))
+        .route("/api/remote/devices/{id}", delete(revoke_device))
+        .route("/api/sessions/{id}/remote-stream", get(remote_stream))
+        .route("/api/sessions/{id}/steer", post(steer_session))
+        .route("/v1/models", get(openai_models))
+        .route("/v1/chat/completions", post(openai_chat_completions))
+        .layer(middleware::from_fn_with_state(state.clone(), token_gate));
+    Router::new()
+        .route("/health", get(health))
+        .route("/", get(index))
+        .merge(api)
+        .with_state(state)
+}
+
+/// Bind + serve until the process is killed (production path).
+pub async fn serve(state: Arc<WebState>, addr: SocketAddr) -> Result<(), String> {
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("bind {addr}: {e}"))?;
+    axum::serve(listener, router(state))
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+        .map_err(|e| format!("serve: {e}"))
+}
+
+// ---------------------------------------------------------------------------
+// Handlers: health / index / sessions
+// ---------------------------------------------------------------------------
+
+async fn health(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "ok": true,
+        "provider": state.provider_slug,
+        "model": state.model,
+        "token_required": state.token.is_some(),
+        "auth": if state.token.is_some() { "token (Bearer or X-PrimeCortex-Token)" } else { "none (loopback only — set PRIMECORTEX_WEB_TOKEN)" },
+    }))
+}
+
+async fn index() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        INDEX_HTML,
+    )
+        .into_response()
+}
+
+fn session_json(s: &Session) -> serde_json::Value {
+    serde_json::json!({
+        "id": s.id.to_string(),
+        "title": s.title,
+        "state": serde_json::to_value(s.state).unwrap_or(serde_json::Value::Null),
+        "provider": s.provider,
+        "model": s.model,
+        "cwd": s.cwd,
+        "created_at": s.created_at,
+        "updated_at": s.updated_at,
+    })
+}
+
+async fn list_sessions(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let sessions = state
+        .store
+        .list()
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "sessions": sessions.iter().map(session_json).collect::<Vec<_>>(),
+    })))
+}
+
+async fn create_session(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let session = Session::new_draft(
+        state.provider_slug.clone(),
+        state.model.clone(),
+        state.cwd.clone(),
+    );
+    state
+        .store
+        .save(&session, &[])
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    Ok(Json(serde_json::json!({"session": session_json(&session)})))
+}
+
+fn parse_id(text: &str) -> Result<SessionId, (StatusCode, Json<serde_json::Value>)> {
+    text.parse::<SessionId>()
+        .map_err(|_| err_json(StatusCode::BAD_REQUEST, "invalid session id"))
+}
+
+async fn get_session(
+    State(state): State<Arc<WebState>>,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let id = parse_id(&id)?;
+    let (session, messages) = state.store.load(id).map_err(|e| store_err(&e))?;
+    Ok(Json(serde_json::json!({
+        "session": session_json(&session),
+        "messages": messages,
+    })))
+}
+
+async fn delete_session(
+    State(state): State<Arc<WebState>>,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let id = parse_id(&id)?;
+    state.store.delete(id).map_err(|e| store_err(&e))?;
+    Ok(Json(serde_json::json!({"deleted": id.to_string()})))
+}
+
+fn store_err(e: &PrimeCortexError) -> (StatusCode, Json<serde_json::Value>) {
+    let code = match e {
+        PrimeCortexError::NotFound(_) => StatusCode::NOT_FOUND,
+        // Honest "target not available here" (uninstalled agent,
+        // no backend): semantically 422, never a bare 500.
+        PrimeCortexError::Unsupported(_) => StatusCode::UNPROCESSABLE_ENTITY,
+        PrimeCortexError::InvalidInput(_) => StatusCode::BAD_REQUEST,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    err_json(code, &e.to_string())
+}
+
+fn err_json(code: StatusCode, message: &str) -> (StatusCode, Json<serde_json::Value>) {
+    (code, Json(serde_json::json!({"error": message})))
+}
+
+// ---------------------------------------------------------------------------
+// Remote control (local variant): pairing, device list, live SSE
+// transcript subscription, steer messages (wave 6.6)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct PairStartBody {
+    #[serde(default)]
+    label: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PairCompleteBody {
+    code: String,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+/// `POST /api/remote/pair/start` — the primary browser asks for a
+/// one-time pairing code to show (and the second device will enter
+/// it). Single pending code at a time; starting again replaces it.
+async fn pair_start(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<PairStartBody>,
+) -> Json<serde_json::Value> {
+    let _ = &body.label;
+    let code = RemoteHub::new_pairing_code();
+    *state.pending_pairing_code.lock().await = Some(code.clone());
+    Json(serde_json::json!({
+        "pairing_code": code,
+        "label": body.label,
+        "hint": "enter this code on the second device (POST /api/remote/pair/complete)",
+    }))
+}
+
+/// `POST /api/remote/pair/complete` — second device exchanges the
+/// one-time code for a long-lived device credential (shown once).
+/// Wrong/expired codes are refused; the code is single-use.
+async fn pair_complete(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<PairCompleteBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let mut pending = state.pending_pairing_code.lock().await;
+    let Some(expected) = pending.as_deref() else {
+        return Err(err_json(
+            StatusCode::GONE,
+            "no pairing in progress (start one in the primary browser first)",
+        ));
+    };
+    if body.code.trim() != expected {
+        return Err(err_json(StatusCode::UNAUTHORIZED, "invalid pairing code"));
+    }
+    *pending = None;
+    drop(pending);
+    let device = state
+        .remote
+        .pair(&body.code, body.label.clone())
+        .await
+        .ok_or_else(|| err_json(StatusCode::INTERNAL_SERVER_ERROR, "pairing failed"))?;
+    Ok(Json(serde_json::json!({
+        "device_id": device.id,
+        "label": device.label,
+        "credential": device.credential,
+        "paired_at": device.paired_at,
+        "note": "store this credential on the device; it is shown only here and can be revoked in the device list",
+    })))
+}
+
+/// `GET /api/remote/devices` — paired devices (credentials hidden).
+async fn list_devices(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "devices": state.remote.list().await,
+    }))
+}
+
+/// `DELETE /api/remote/devices/{id}` — revoke a paired device.
+async fn revoke_device(
+    State(state): State<Arc<WebState>>,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if state.remote.revoke(&id).await {
+        Ok(Json(serde_json::json!({"revoked": id})))
+    } else {
+        Err(err_json(StatusCode::NOT_FOUND, "unknown device id"))
+    }
+}
+
+/// Device credential from `X-PrimeCortex-Device` (or Bearer fallback
+/// when the global token is unset — the gate already ran).
+fn device_credential(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-primecortex-device")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_owned())
+}
+
+/// `GET /api/sessions/{id}/remote-stream` — live transcript SSE for
+/// a second device/tab: replays the stored history first, then
+/// streams live turn events (text, tools, approvals, steers,
+/// delegations) as they happen. Token-gated like the rest of /api;
+/// a paired-device credential is accepted additionally.
+async fn remote_stream(
+    State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
+    AxPath(id_text): AxPath<String>,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    let id = parse_id(&id_text)?;
+    let (session, messages) = state.store.load(id).map_err(|e| store_err(&e))?;
+    // Authorization: global token gate already passed (when set).
+    // A device credential, when presented, must be live.
+    if let Some(cred) = device_credential(&headers)
+        && !state.remote.credential_valid(&cred).await
+        && state.token.is_none()
+    {
+        return Err(err_json(
+            StatusCode::UNAUTHORIZED,
+            "invalid or revoked device credential",
+        ));
+    }
+    let (tx, rx) = mpsc::channel::<TurnUiEvent>(128);
+    state.remote.subscribe(id, tx.clone()).await;
+    // Replay stored history as text_delta/tool frames first.
+    for m in &messages {
+        for part in &m.content {
+            let ev = match part {
+                ContentPart::Text { text } => Some(TurnUiEvent::TextDelta(text.clone())),
+                ContentPart::ToolCall {
+                    name, arguments, ..
+                } => Some(TurnUiEvent::ToolStarted {
+                    tool: name.clone(),
+                    arguments: arguments.clone(),
+                }),
+                ContentPart::ToolResult { name, is_error, .. } => Some(TurnUiEvent::ToolFinished {
+                    tool: name.clone(),
+                    is_error: *is_error,
+                }),
+                ContentPart::Thinking { text } => {
+                    Some(TurnUiEvent::TextDelta(format!("(thinking) {text}")))
+                }
+            };
+            if let Some(ev) = ev {
+                let _ = tx.try_send(ev);
+            }
+        }
+    }
+    let _ = &session;
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        let event = rx.recv().await?;
+        Some((Ok::<_, std::convert::Infallible>(sse_frame(&event)), rx))
+    });
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("X-Accel-Buffering", "no")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| Response::new(Body::empty())))
+}
+
+#[derive(Deserialize)]
+struct SteerBody {
+    text: String,
+    #[serde(default)]
+    from: Option<String>,
+}
+
+/// `POST /api/sessions/{id}/steer` — a paired device (or the primary
+/// tab) steers the running session: queued for the next step
+/// boundary and broadcast live to all transcript subscribers.
+async fn steer_session(
+    State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
+    AxPath(id_text): AxPath<String>,
+    Json(body): Json<SteerBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let id = parse_id(&id_text)?;
+    // Session must exist (honest 404, no phantom steer inbox growth
+    // beyond a bounded map entry for real sessions).
+    let _ = state.store.load(id).map_err(|e| store_err(&e))?;
+    if body.text.trim().is_empty() {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            "steer text must not be empty",
+        ));
+    }
+    let from = body
+        .from
+        .clone()
+        .filter(|f| !f.trim().is_empty())
+        .unwrap_or_else(|| {
+            if device_credential(&headers).is_some() {
+                "paired device".to_owned()
+            } else {
+                "browser".to_owned()
+            }
+        });
+    if let Some(cred) = device_credential(&headers)
+        && !state.remote.credential_valid(&cred).await
+        && state.token.is_none()
+    {
+        return Err(err_json(
+            StatusCode::UNAUTHORIZED,
+            "invalid or revoked device credential",
+        ));
+    }
+    let msg = SteerMessage {
+        from: from.clone(),
+        text: body.text.clone(),
+        at: chrono::Utc::now().timestamp(),
+    };
+    state.remote.queue_steer(id, msg.clone()).await;
+    state
+        .remote
+        .broadcast(
+            id,
+            TurnUiEvent::RemoteSteer {
+                from,
+                text: body.text,
+            },
+        )
+        .await;
+    Ok(Json(
+        serde_json::json!({"queued": true, "session_id": id.to_string()}),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Mentions, agents, delegations, assistants, background counter
+// (Codeg-parity wave 6.5: non-blocking handoffs as task cards)
+// ---------------------------------------------------------------------------
+
+/// One parsed `@`-mention target in a chat text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mention {
+    /// `@agent:<id>` — delegate to a catalog agent.
+    Agent(String),
+    /// `@assistant:<name>` — delegate via a Personal Assistant.
+    Assistant(String),
+    /// `@file:<path>` — plain reference, stays in the lead's text.
+    File(String),
+    /// `@session:<uuid>` — plain reference to another session.
+    Session(String),
+}
+
+/// Parse `@agent:` / `@assistant:` / `@file:` / `@session:` mentions.
+/// `@file:`/`@session:` are references (kept in the lead prompt);
+/// `@agent:`/`@assistant:` are delegation handoffs (see [`chat`]).
+/// Pure + unit-tested; never fabricates a target.
+#[must_use]
+pub fn parse_mentions(text: &str) -> Vec<Mention> {
+    let mut out = Vec::new();
+    for token in text.split_whitespace() {
+        let Some(rest) = token.strip_prefix('@') else {
+            continue;
+        };
+        let Some((kind, value)) = rest.split_once(':') else {
+            continue;
+        };
+        let value = value.trim_matches(|c: char| {
+            !c.is_alphanumeric() && c != '_' && c != '-' && c != '.' && c != '/'
+        });
+        if value.is_empty() {
+            continue;
+        }
+        match kind {
+            "agent" => out.push(Mention::Agent(value.to_owned())),
+            "assistant" => out.push(Mention::Assistant(value.to_owned())),
+            "file" => out.push(Mention::File(value.to_owned())),
+            "session" => out.push(Mention::Session(value.to_owned())),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `GET /api/agents` — probed catalog (installed + found path).
+async fn list_agents() -> Json<serde_json::Value> {
+    let catalog = probe_catalog();
+    Json(serde_json::json!({
+        "agents": catalog.iter().map(|e| e.to_json()).collect::<Vec<_>>(),
+    }))
+}
+
+/// `GET /api/mentions` — the 5 Codeg mention tabs as data (Agents,
+/// Assistants, Files, Sessions, Commits). Files come from the
+/// workspace top-level listing (cwd-confined by construction: only
+/// names under the server cwd, `.git` skipped); Commits from
+/// `git log` when the cwd is a git worktree (honest empty otherwise).
+async fn list_mentions(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+    let agents = probe_catalog();
+    let assistants = state.assistants.list();
+    let sessions = state.store.list().unwrap_or_default();
+    let files = list_workspace_files(&state.cwd);
+    let commits = list_recent_commits(&state.cwd);
+    Json(serde_json::json!({
+        "tabs": {
+            "agents": agents.iter().map(|e| e.to_json()).collect::<Vec<_>>(),
+            "assistants": assistants.iter().map(|a| a.to_json()).collect::<Vec<_>>(),
+            "files": files,
+            "sessions": sessions.iter().map(|s| serde_json::json!({
+                "id": s.id.to_string(),
+                "title": s.title,
+                "provider": s.provider,
+                "model": s.model,
+            })).collect::<Vec<_>>(),
+            "commits": commits,
+        },
+    }))
+}
+
+/// Top-level workspace file names (references for `@file:` mentions).
+fn list_workspace_files(cwd: &str) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(cwd) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name == ".git" { None } else { Some(name) }
+        })
+        .collect();
+    names.sort();
+    names.truncate(200);
+    names
+}
+
+/// Recent commit subjects via `git log` (argv-only, read-only).
+/// Empty when `git` or the worktree is absent — never faked.
+fn list_recent_commits(cwd: &str) -> Vec<serde_json::Value> {
+    let output = std::process::Command::new("git")
+        .args(["-C", cwd, "log", "--oneline", "-20"])
+        .stdin(std::process::Stdio::null())
+        .output();
+    let Ok(output) = output else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (sha, subject) = line.split_once(' ')?;
+            Some(serde_json::json!({"sha": sha, "subject": subject}))
+        })
+        .collect()
+}
+
+/// `GET /api/delegations` — all task cards, newest first.
+async fn list_delegations(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+    let all = state.delegations.list().await;
+    Json(serde_json::json!({
+        "delegations": all.iter().map(|d| d.to_json()).collect::<Vec<_>>(),
+    }))
+}
+
+/// `GET /api/delegations/{id}` — one task card (poll target).
+async fn get_delegation(
+    State(state): State<Arc<WebState>>,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    match state.delegations.get(&id).await {
+        Some(d) => Ok(Json(d.to_json())),
+        None => Err(err_json(StatusCode::NOT_FOUND, "unknown delegation id")),
+    }
+}
+
+/// `DELETE /api/delegations/{id}` — cancel a running task card.
+async fn cancel_delegation(
+    State(state): State<Arc<WebState>>,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if state.delegations.cancel(&id).await {
+        Ok(Json(serde_json::json!({"cancelled": true, "id": id})))
+    } else {
+        Err(err_json(
+            StatusCode::NOT_FOUND,
+            "unknown or already-finished delegation id",
+        ))
+    }
+}
+
+#[derive(Deserialize)]
+struct DelegationBody {
+    session_id: String,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    assistant: Option<String>,
+    task: String,
+    #[serde(default)]
+    depth: Option<u8>,
+}
+
+/// `POST /api/delegations` — non-blocking handoff. Returns the
+/// running task card immediately (the worker runs spawned); the UI
+/// polls `GET /api/delegations/{id}` or follows `delegation_updated`
+/// SSE frames. Unknown/uninstalled agents are refused honestly.
+async fn create_delegation(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<DelegationBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if body.task.trim().is_empty() {
+        return Err(err_json(StatusCode::BAD_REQUEST, "task must not be empty"));
+    }
+    let (agent_id, assistant) =
+        if let Some(name) = body.assistant.as_deref().filter(|n| !n.trim().is_empty()) {
+            match state.assistants.get(name) {
+                Some(a) => (a.agent_id.clone(), Some(a)),
+                None => {
+                    return Err(err_json(
+                        StatusCode::NOT_FOUND,
+                        &format!("unknown assistant {name:?} (see GET /api/assistants)"),
+                    ));
+                }
+            }
+        } else if let Some(agent) = body.agent.as_deref().filter(|a| !a.trim().is_empty()) {
+            (agent.to_owned(), None)
+        } else {
+            return Err(err_json(
+                StatusCode::BAD_REQUEST,
+                "delegation requires `agent` or `assistant`",
+            ));
+        };
+    let depth = body.depth.unwrap_or(state.delegation_depth);
+    let delegation = delegation_context(&state, assistant)
+        .await
+        .map_err(|e| store_err(&e))?;
+    let created = primecortex_orchestrate::handoff(
+        &delegation,
+        &body.session_id,
+        &agent_id,
+        &body.task,
+        depth,
+    )
+    .await
+    .map_err(|e| store_err(&e))?;
+    Ok(Json(serde_json::json!({"delegation": created.to_json()})))
+}
+
+/// Build the orchestrate delegation context from web state.
+async fn delegation_context(
+    state: &Arc<WebState>,
+    assistant: Option<PersonalAssistant>,
+) -> Result<primecortex_orchestrate::DelegationContext, PrimeCortexError> {
+    let (Some(provider), Some(tools)) = (&state.provider, &state.tools) else {
+        return Err(PrimeCortexError::Unsupported(
+            "delegation runtime is not wired on this server (no provider/tools attached)"
+                .to_owned(),
+        ));
+    };
+    Ok(primecortex_orchestrate::DelegationContext {
+        hub: state.delegations.clone(),
+        catalog: probe_catalog(),
+        provider: provider.clone(),
+        tools: tools.clone(),
+        cfg: state.agent_cfg.clone(),
+        cwd: state.cwd.clone(),
+        max_depth: state.delegation_depth,
+        assistant,
+    })
+}
+
+/// `GET /api/assistants` — Personal Assistants.
+async fn list_assistants(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "assistants": state.assistants.list().iter().map(|a| a.to_json()).collect::<Vec<_>>(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct AssistantBody {
+    name: String,
+    agent_id: String,
+    #[serde(default)]
+    options: Option<HashMap<String, String>>,
+    #[serde(default)]
+    standing_instructions: Option<String>,
+}
+
+/// `POST /api/assistants` — create/replace a Personal Assistant.
+async fn upsert_assistant(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<AssistantBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let assistant = PersonalAssistant {
+        name: body.name,
+        agent_id: body.agent_id,
+        options: body.options.unwrap_or_default(),
+        standing_instructions: body.standing_instructions.unwrap_or_default(),
+    };
+    state
+        .assistants
+        .upsert(assistant.clone())
+        .map_err(|e| store_err(&e))?;
+    Ok(Json(serde_json::json!({"assistant": assistant.to_json()})))
+}
+
+/// `DELETE /api/assistants/{name}` — remove one assistant.
+async fn delete_assistant(
+    State(state): State<Arc<WebState>>,
+    AxPath(name): AxPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    state.assistants.delete(&name).map_err(|e| store_err(&e))?;
+    Ok(Json(serde_json::json!({"deleted": name})))
+}
+
+/// `GET /api/background` — live background-work counter for the UI.
+async fn background_status(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+    let (delegations, turns) = state.background_counts().await;
+    Json(serde_json::json!({
+        "running_delegations": delegations,
+        "running_turns": turns,
+        "total": delegations + turns,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Chat (SSE) + approval answer
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct ChatBody {
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct ApproveBody {
+    approval_id: String,
+    approved: bool,
+}
+
+async fn approve(
+    State(state): State<Arc<WebState>>,
+    AxPath(_id): AxPath<String>,
+    Json(body): Json<ApproveBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let answered = state.approvals.answer(&body.approval_id, body.approved);
+    if answered {
+        Ok(Json(serde_json::json!({"answered": true})))
+    } else {
+        Err(err_json(
+            StatusCode::NOT_FOUND,
+            "unknown or already-answered approval_id",
+        ))
+    }
+}
+
+/// SSE frame for one UI event: `event: <kind>\ndata: <json>\n\n`.
+fn sse_frame(event: &TurnUiEvent) -> String {
+    let (name, payload) = match event {
+        TurnUiEvent::TextDelta(t) => ("text_delta", serde_json::json!({"text": t})),
+        TurnUiEvent::ToolStarted { tool, arguments } => (
+            "tool_started",
+            serde_json::json!({"tool": tool, "arguments": arguments}),
+        ),
+        TurnUiEvent::ToolFinished { tool, is_error } => (
+            "tool_finished",
+            serde_json::json!({"tool": tool, "is_error": is_error}),
+        ),
+        TurnUiEvent::ApprovalRequested {
+            approval_id,
+            tool,
+            arguments,
+        } => (
+            "approval_requested",
+            serde_json::json!({
+                "approval_id": approval_id,
+                "tool": tool,
+                "arguments": arguments,
+            }),
+        ),
+        TurnUiEvent::Done {
+            text,
+            tools_run,
+            steps,
+            finished_cleanly,
+            cancelled,
+            prompt_tokens,
+            completion_tokens,
+        } => (
+            "done",
+            serde_json::json!({
+                "text": text,
+                "tools_run": tools_run,
+                "steps": steps,
+                "finished_cleanly": finished_cleanly,
+                "cancelled": cancelled,
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                },
+            }),
+        ),
+        TurnUiEvent::Error { message } => ("error", serde_json::json!({"error": message})),
+        TurnUiEvent::SelfRefineFeedback {
+            round,
+            feedback,
+            continue_,
+        } => (
+            "self_refine_feedback",
+            serde_json::json!({
+                "round": round,
+                "feedback": feedback,
+                "continue": continue_,
+            }),
+        ),
+        TurnUiEvent::RemoteSteer { from, text } => (
+            "remote_steer",
+            serde_json::json!({"from": from, "text": text}),
+        ),
+        TurnUiEvent::DelegationUpdated {
+            id,
+            agent_id,
+            status,
+            result,
+            error,
+        } => (
+            "delegation_updated",
+            serde_json::json!({
+                "id": id,
+                "agent_id": agent_id,
+                "status": status,
+                "result": result,
+                "error": error,
+            }),
+        ),
+    };
+    format!("event: {name}\ndata: {payload}\n\n")
+}
+
+async fn chat(
+    State(state): State<Arc<WebState>>,
+    AxPath(id_text): AxPath<String>,
+    Json(body): Json<ChatBody>,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    let id = parse_id(&id_text)?;
+    let (_session, mut history) = state.store.load(id).map_err(|e| store_err(&e))?;
+    // Steer messages queued by paired devices (or this tab) while no
+    // turn ran land here as a system note ahead of the new prompt —
+    // honest, visible in the transcript, never silently dropped.
+    let pending_steers = state.remote.drain_steer(id).await;
+    for steer in &pending_steers {
+        history.push(Message::system(format!(
+            "[steer from {}] {}",
+            steer.from, steer.text
+        )));
+    }
+    if body.text.trim().is_empty() {
+        return Err(err_json(StatusCode::BAD_REQUEST, "text must not be empty"));
+    }
+    let lock = state.turn_lock(id).await;
+    // SSE stream: run the turn in a spawned task feeding a channel;
+    // the response streams frames as they arrive.
+    let (tx, rx) = mpsc::channel::<TurnUiEvent>(64);
+    let runner = state.runner.clone();
+    let approvals = state.approvals.clone();
+    let cwd = state.cwd.clone();
+    let text = body.text;
+
+    // Mentions (Codeg-parity): `@agent:`/`@assistant:` are
+    // non-blocking handoffs — the task card appears in the timeline
+    // immediately and its result streams back as
+    // `delegation_updated` frames on this same SSE stream (the
+    // watcher task below polls the hub). `@file:`/`@session:` stay
+    // plain references in the lead's prompt text.
+    let mentions = parse_mentions(&text);
+    let mut delegation_ids: Vec<String> = Vec::new();
+    for mention in &mentions {
+        let (agent_ref, assistant) = match mention {
+            Mention::Agent(id) => (id.clone(), None),
+            Mention::Assistant(name) => match state.assistants.get(name) {
+                Some(a) => (a.agent_id.clone(), Some(a)),
+                None => (name.clone(), None),
+            },
+            Mention::File(_) | Mention::Session(_) => continue,
+        };
+        let task_text = text.clone();
+        match delegation_context(&state, assistant).await {
+            Ok(ctx) => {
+                match primecortex_orchestrate::handoff(
+                    &ctx,
+                    &id.to_string(),
+                    &agent_ref,
+                    &task_text,
+                    state.delegation_depth,
+                )
+                .await
+                {
+                    Ok(created) => {
+                        let _ = tx
+                            .send(TurnUiEvent::DelegationUpdated {
+                                id: created.id.clone(),
+                                agent_id: created.agent_id.clone(),
+                                status: created.status.label().to_owned(),
+                                result: None,
+                                error: None,
+                            })
+                            .await;
+                        delegation_ids.push(created.id);
+                    }
+                    Err(e) => {
+                        let _ = tx
+                            .send(TurnUiEvent::DelegationUpdated {
+                                id: String::new(),
+                                agent_id: agent_ref,
+                                status: "failed".to_owned(),
+                                result: None,
+                                error: Some(e.to_string()),
+                            })
+                            .await;
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = tx
+                    .send(TurnUiEvent::Error {
+                        message: e.to_string(),
+                    })
+                    .await;
+            }
+        }
+    }
+    // Watch delegated tasks: forward every status change as a card
+    // update until they finish (bounded poll, hub is in-memory).
+    if !delegation_ids.is_empty() {
+        let watch_tx = tx.clone();
+        let hub = state.delegations.clone();
+        tokio::spawn(async move {
+            let mut seen: HashMap<String, String> = HashMap::new();
+            let watch_deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+            loop {
+                let mut all_done = true;
+                for did in &delegation_ids {
+                    if let Some(d) = hub.get(did).await {
+                        let label = d.status.label().to_owned();
+                        if seen.get(did) != Some(&label) {
+                            seen.insert(did.clone(), label.clone());
+                            let _ = watch_tx
+                                .send(TurnUiEvent::DelegationUpdated {
+                                    id: d.id.clone(),
+                                    agent_id: d.agent_id.clone(),
+                                    status: label,
+                                    result: d.result.clone(),
+                                    error: d.error.clone(),
+                                })
+                                .await;
+                        }
+                        if d.status == primecortex_orchestrate::DelegationStatus::Running {
+                            all_done = false;
+                        }
+                    }
+                }
+                if all_done || tokio::time::Instant::now() > watch_deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+    }
+
+    let running = state.running_turns.clone();
+    tokio::spawn(async move {
+        let _guard = lock.lock().await;
+        running.lock().await.insert(id);
+        let result = runner
+            .run_turn(id, &mut history, text, tx.clone(), approvals, &cwd, true)
+            .await;
+        running.lock().await.remove(&id);
+        match result {
+            Ok(outcome) => {
+                let _ = tx
+                    .send(TurnUiEvent::Done {
+                        text: outcome.text,
+                        tools_run: outcome.tools_run,
+                        steps: outcome.steps,
+                        finished_cleanly: outcome.finished_cleanly,
+                        cancelled: outcome.cancelled,
+                        prompt_tokens: outcome.usage.prompt_tokens,
+                        completion_tokens: outcome.usage.completion_tokens,
+                    })
+                    .await;
+            }
+            Err(e) => {
+                let _ = tx.send(TurnUiEvent::Error { message: e }).await;
+            }
+        }
+    });
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        let event = rx.recv().await?;
+        Some((Ok::<_, std::convert::Infallible>(sse_frame(&event)), rx))
+    });
+    let body = Body::from_stream(stream);
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("X-Accel-Buffering", "no")
+        .body(body)
+        .unwrap_or_else(|_| Response::new(Body::empty())))
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI-compatible API (/v1/models, /v1/chat/completions)
+// ---------------------------------------------------------------------------
+
+async fn openai_models(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "object": "list",
+        "data": [{
+            "id": state.model,
+            "object": "model",
+            "created": 0,
+            "owned_by": state.provider_slug,
+        }],
+    }))
+}
+
+#[derive(Deserialize)]
+struct OpenAiMessage {
+    role: String,
+    #[serde(default)]
+    content: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+struct OpenAiChatBody {
+    #[serde(default)]
+    model: Option<String>,
+    messages: Vec<OpenAiMessage>,
+    #[serde(default)]
+    stream: Option<bool>,
+}
+
+fn message_text(content: &serde_json::Value) -> String {
+    match content {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(serde_json::Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn openai_to_history(messages: &[OpenAiMessage]) -> (Vec<Message>, String) {
+    let mut history: Vec<Message> = Vec::new();
+    let mut last_user = String::new();
+    for m in messages {
+        let text = message_text(&m.content);
+        match m.role.as_str() {
+            "system" => history.push(Message::system(text)),
+            "assistant" => history.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentPart::Text { text }],
+            }),
+            _ => {
+                last_user = text.clone();
+                history.push(Message::user(text));
+            }
+        }
+    }
+    (history, last_user)
+}
+
+fn chunk_json(model: &str, delta: serde_json::Value, finish: Option<&str>) -> serde_json::Value {
+    serde_json::json!({
+        "id": "chatcmpl-primecortex",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": delta,
+            "finish_reason": finish,
+        }],
+    })
+}
+
+async fn openai_chat_completions(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<OpenAiChatBody>,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    if body.messages.is_empty() {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            "messages must not be empty",
+        ));
+    }
+    let model = body
+        .model
+        .clone()
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| state.model.clone());
+    let (mut history, last_user) = openai_to_history(&body.messages);
+    if last_user.trim().is_empty() && history.is_empty() {
+        return Err(err_json(StatusCode::BAD_REQUEST, "no user message"));
+    }
+    // The OpenAI surface is stateless per request: run the turn on
+    // the supplied history (minus the trailing user message, which
+    // run_turn appends itself) against an ephemeral session id.
+    let prompt = history
+        .pop()
+        .map(|m| m.plain_text())
+        .unwrap_or_else(|| last_user.clone());
+    let session_id = SessionId::default();
+    // Note: SessionId::default() is the nil UUID — used only as a
+    // correlation label here; nothing persists under it because the
+    // runner's sink is store-bound only for real web sessions. To
+    // keep the OpenAI surface strictly stateless the runner runs
+    // without a sink for these turns (see below).
+    let (tx, rx) = mpsc::channel::<TurnUiEvent>(64);
+    let runner = state.runner.clone();
+    let approvals = state.approvals.clone();
+    let cwd = state.cwd.clone();
+    let stream_flag = body.stream.unwrap_or(false);
+    let model_for_stream = model.clone();
+    tokio::spawn(async move {
+        let mut hist = history;
+        let result = runner
+            .run_turn(
+                session_id,
+                &mut hist,
+                prompt,
+                tx.clone(),
+                approvals,
+                &cwd,
+                false,
+            )
+            .await;
+        match result {
+            Ok(outcome) => {
+                let _ = tx
+                    .send(TurnUiEvent::Done {
+                        text: outcome.text,
+                        tools_run: outcome.tools_run,
+                        steps: outcome.steps,
+                        finished_cleanly: outcome.finished_cleanly,
+                        cancelled: outcome.cancelled,
+                        prompt_tokens: outcome.usage.prompt_tokens,
+                        completion_tokens: outcome.usage.completion_tokens,
+                    })
+                    .await;
+            }
+            Err(e) => {
+                let _ = tx.send(TurnUiEvent::Error { message: e }).await;
+            }
+        }
+    });
+    if stream_flag {
+        let stream = futures::stream::unfold(
+            (rx, model_for_stream),
+            |(mut rx, model)| async move {
+                let event = rx.recv().await?;
+                let frame = match &event {
+                    TurnUiEvent::Done {
+                        prompt_tokens,
+                        completion_tokens,
+                        ..
+                    } => {
+                        let mut v = chunk_json(&model, serde_json::json!({}), Some("stop"));
+                        v["usage"] = serde_json::json!({
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "total_tokens": prompt_tokens + completion_tokens,
+                        });
+                        format!("data: {v}\n\n")
+                    }
+                    TurnUiEvent::Error { message } => {
+                        let c = chunk_json(
+                            &model,
+                            serde_json::json!({"content": format!("[error: {message}]")}),
+                            Some("stop"),
+                        );
+                        format!("data: {c}\n\n")
+                    }
+                    TurnUiEvent::TextDelta(t) => {
+                        let c = chunk_json(&model, serde_json::json!({"content": t}), None);
+                        format!("data: {c}\n\n")
+                    }
+                    TurnUiEvent::SelfRefineFeedback { feedback, .. } => {
+                        let c = chunk_json(
+                            &model,
+                            serde_json::json!({"content": format!("[self-refine feedback: {feedback}]")}),
+                            None,
+                        );
+                        format!("data: {c}\n\n")
+                    }
+                    TurnUiEvent::DelegationUpdated {
+                        agent_id, status, ..
+                    } => {
+                        let c = chunk_json(
+                            &model,
+                            serde_json::json!({"content": format!("[delegation {agent_id} {status}]")}),
+                            None,
+                        );
+                        format!("data: {c}\n\n")
+                    }
+                    TurnUiEvent::RemoteSteer { from, text } => {
+                        let c = chunk_json(
+                            &model,
+                            serde_json::json!({"content": format!("[steer from {from}: {text}]")}),
+                            None,
+                        );
+                        format!("data: {c}\n\n")
+                    }
+                    TurnUiEvent::ToolStarted { tool, .. } => {
+                        let c = chunk_json(
+                            &model,
+                            serde_json::json!({"content": format!("[tool {tool} started]")}),
+                            None,
+                        );
+                        format!("data: {c}\n\n")
+                    }
+                    TurnUiEvent::ToolFinished { tool, is_error } => {
+                        let c = chunk_json(
+                            &model,
+                            serde_json::json!({"content": format!("[tool {tool} finished error={is_error}]")}),
+                            None,
+                        );
+                        format!("data: {c}\n\n")
+                    }
+                    TurnUiEvent::ApprovalRequested { tool, .. } => {
+                        // OpenAI clients cannot answer approvals; deny is
+                        // impossible here (the turn already parked) — the
+                        // frame is informational; the approver times out
+                        // via client disconnect. Honest note in content.
+                        let c = chunk_json(
+                            &model,
+                            serde_json::json!({"content": format!("[approval requested for {tool}; use the web UI to answer]")}),
+                            None,
+                        );
+                        format!("data: {c}\n\n")
+                    }
+                };
+                Some((Ok::<_, std::convert::Infallible>(frame), (rx, model)))
+            },
+        );
+        let body_stream =
+            futures::stream::once(async move { Ok::<_, std::convert::Infallible>(String::new()) })
+                .chain(stream)
+                .chain(futures::stream::once(async {
+                    Ok::<_, std::convert::Infallible>("data: [DONE]\n\n".to_owned())
+                }));
+        Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .header(header::CACHE_CONTROL, "no-cache")
+            .header("X-Accel-Buffering", "no")
+            .body(Body::from_stream(body_stream))
+            .unwrap_or_else(|_| Response::new(Body::empty())))
+    } else {
+        // Non-streaming: drain the channel into one completion.
+        let mut full = String::new();
+        let mut usage =
+            serde_json::json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0});
+        let mut rx = rx;
+        while let Some(event) = rx.recv().await {
+            match event {
+                TurnUiEvent::TextDelta(t) => {
+                    full.push_str(&t);
+                }
+                TurnUiEvent::Done {
+                    prompt_tokens,
+                    completion_tokens,
+                    ..
+                } => {
+                    usage = serde_json::json!({
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": prompt_tokens + completion_tokens,
+                    });
+                }
+                TurnUiEvent::Error { message } => {
+                    return Err(err_json(StatusCode::BAD_GATEWAY, &message));
+                }
+                TurnUiEvent::ToolStarted { tool, .. } => {
+                    full.push_str(&format!("[tool {tool} started]\n"));
+                }
+                TurnUiEvent::ToolFinished { tool, is_error } => {
+                    full.push_str(&format!("[tool {tool} finished error={is_error}]\n"));
+                }
+                TurnUiEvent::ApprovalRequested { tool, .. } => {
+                    full.push_str(&format!(
+                        "[approval requested for {tool}; use the web UI to answer]\n"
+                    ));
+                }
+                TurnUiEvent::SelfRefineFeedback { feedback, .. } => {
+                    full.push_str(&format!("[self-refine feedback: {feedback}]\n"));
+                }
+                TurnUiEvent::RemoteSteer { from, text } => {
+                    full.push_str(&format!("[steer from {from}: {text}]\n"));
+                }
+                TurnUiEvent::DelegationUpdated {
+                    agent_id, status, ..
+                } => {
+                    full.push_str(&format!("[delegation {agent_id} {status}]\n"));
+                }
+            }
+        }
+        let total = usage
+            .get("prompt_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+            + usage
+                .get("completion_tokens")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+        usage["total_tokens"] = serde_json::json!(total);
+        Ok(Json(serde_json::json!({
+            "id": "chatcmpl-primecortex",
+            "object": "chat.completion",
+            "created": 0,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": full},
+                "finish_reason": "stop",
+            }],
+            "usage": usage,
+        }))
+        .into_response())
+    }
+}
+
+/// One-shot turn timeout guard for tests/callers that want it.
+#[must_use]
+pub fn turn_timeout() -> Duration {
+    Duration::from_secs(TURN_TIMEOUT_SECS)
+}
+
+/// Provider streaming convenience used by tests that drive the
+/// runner directly (keeps the `ProviderEvent` import honest).
+#[cfg(test)]
+async fn collect_text(provider: &dyn Provider) -> String {
+    use primecortex_provider::{CompletionRequest, ProviderEvent};
+    let req = CompletionRequest {
+        system: String::new(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        reasoning_effort: "max".to_owned(),
+        max_tokens: None,
+    };
+    let mut stream = match provider.stream(req).await {
+        Ok(s) => s,
+        Err(_) => return String::new(),
+    };
+    let mut out = String::new();
+    while let Some(event) = stream.next().await {
+        if let Ok(ProviderEvent::TextDelta(t)) = event {
+            out.push_str(&t);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fake_provider_collects_text() {
+        let p = primecortex_provider::fake::FakeProvider::text_only("ready");
+        assert_eq!(collect_text(&p).await, "ready");
+    }
+}
