@@ -16,4 +16,4 @@ primecortex-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite.workspace = true # bundled SQLite store (workspace pin, see root Cargo.toml)

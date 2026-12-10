@@ -776,11 +776,11 @@ impl TuiState {
                     if let TranscriptLine::Tool {
                         name: n, status: s, ..
                     } = line
+                        && *n == name
+                        && s == "running"
                     {
-                        if *n == name && s == "running" {
-                            *s = status.to_owned();
-                            break;
-                        }
+                        *s = status.to_owned();
+                        break;
                     }
                 }
                 self.scroll = 0;
@@ -962,12 +962,12 @@ pub fn messages_to_lines(messages: &[Message]) -> Vec<TranscriptLine> {
                             if let TranscriptLine::Tool {
                                 name: n, status: s, ..
                             } = line
+                                && *n == *name
+                                && s == "ok"
                             {
-                                if *n == *name && s == "ok" {
-                                    *s = status.to_owned();
-                                    paired = true;
-                                    break;
-                                }
+                                *s = status.to_owned();
+                                paired = true;
+                                break;
                             }
                         }
                         if !paired {

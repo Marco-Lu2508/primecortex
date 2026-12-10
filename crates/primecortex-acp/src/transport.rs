@@ -249,12 +249,11 @@ mod tests {
                 Ok(Ok(n)) => {
                     collected.push_str(&String::from_utf8_lossy(&buf[..n]));
                     for line in collected.lines() {
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                            if v.get("method").and_then(|m| m.as_str())
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line)
+                            && v.get("method").and_then(|m| m.as_str())
                                 == Some("session/request_permission")
-                            {
-                                perm_id = v.get("id").and_then(|i| i.as_str()).map(str::to_owned);
-                            }
+                        {
+                            perm_id = v.get("id").and_then(|i| i.as_str()).map(str::to_owned);
                         }
                     }
                 }

@@ -58,12 +58,11 @@ pub(crate) fn page_ws_url(list: &serde_json::Value) -> Option<String> {
         let url = entry
             .get("webSocketDebuggerUrl")
             .and_then(serde_json::Value::as_str);
-        if kind == Some("page") {
-            if let Some(url) = url {
-                if !url.trim().is_empty() {
-                    return Some(url.to_owned());
-                }
-            }
+        if kind == Some("page")
+            && let Some(url) = url
+            && !url.trim().is_empty()
+        {
+            return Some(url.to_owned());
         }
     }
     None
@@ -209,14 +208,12 @@ async fn discover_page(port: u16, budget: Duration) -> Result<String> {
         .map_err(|e| PrimeCortexError::Tool(format!("browser.fetch: http client: {e}")))?;
     loop {
         let url = format!("http://127.0.0.1:{port}/json/list");
-        if let Ok(resp) = client.get(&url).send().await {
-            if resp.status().is_success() {
-                if let Ok(list) = resp.json::<serde_json::Value>().await {
-                    if let Some(ws) = page_ws_url(&list) {
-                        return Ok(ws);
-                    }
-                }
-            }
+        if let Ok(resp) = client.get(&url).send().await
+            && resp.status().is_success()
+            && let Ok(list) = resp.json::<serde_json::Value>().await
+            && let Some(ws) = page_ws_url(&list)
+        {
+            return Ok(ws);
         }
         if std::time::Instant::now() >= deadline {
             return Err(PrimeCortexError::Tool(
@@ -315,12 +312,12 @@ async fn render_over_cdp(port: u16, target: &str, budget: Duration) -> Result<Re
         .await
         .map_err(|e| PrimeCortexError::Tool(format!("browser.fetch: score send: {e}")))?;
     let nav = await_id(&mut socket, nav_id, budget).await?;
-    if let Some(err_text) = nav.get("errorText").and_then(serde_json::Value::as_str) {
-        if !err_text.is_empty() {
-            return Err(PrimeCortexError::Tool(format!(
-                "browser.fetch: navigation failed: {err_text}"
-            )));
-        }
+    if let Some(err_text) = nav.get("errorText").and_then(serde_json::Value::as_str)
+        && !err_text.is_empty()
+    {
+        return Err(PrimeCortexError::Tool(format!(
+            "browser.fetch: navigation failed: {err_text}"
+        )));
     }
     wait_for_load(&mut socket, Duration::from_secs(10)).await;
 

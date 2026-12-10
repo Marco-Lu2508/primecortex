@@ -18,15 +18,15 @@ yanked = "deny"
 # curve25519-dalek advisory RUSTSEC-2026-0620 that Dirigent ignores does
 # not apply here; chrono/chrono-tz are flagged unmaintained only.)
 #
-# OPEN, 2026-12-09: `cargo deny check` currently FAILS on three advisories
-# that trace to the deliberate MSRV pins in the root Cargo.toml (workspace
-# MSRV 1.85): RUSTSEC-2026-0457 and RUSTSEC-2026-0462 (rmcp 2.2.0; fixed in
-# rmcp 3.7.0 / 3.9.0, which need rustc >= 1.88) and RUSTSEC-2026-0459
-# (libsqlite3-sys bundled SQLite < 3.54.0 via rusqlite 0.32; fixed with
-# rusqlite 0.41, which needs rustc >= 1.89). These are vulnerabilities, not
-# licence disputes, so they are NOT ignored here: the CI `deny` job stays
-# red until MSRV is raised and both crates move. That is the honest state;
-# a green deny job bought with ignores would hide real findings.
+# RESOLVED, 2026-12-10 (MSRV 1.89 wave): the three advisories that used to
+# trace to the deliberate MSRV pins in the root Cargo.toml (workspace MSRV
+# 1.85) are gone with the upgrade — no ignores were added for them:
+# RUSTSEC-2026-0457 / RUSTSEC-2026-0462 (rmcp 2.2.0; fixed in rmcp 3.7.0 /
+# 3.9.0, needed rustc >= 1.88) and RUSTSEC-2026-0459 (libsqlite3-sys bundled
+# SQLite < 3.54.0 via rusqlite 0.32; fixed with rusqlite 0.41, which needs
+# rustc >= 1.89). Workspace MSRV is now 1.89; rmcp is on 3.13, rusqlite on
+# 0.41. `cargo deny check` is green on these again — see
+# docs/MSRV-UPGRADE.md.
 ignore = [
     # chrono and chrono-tz are reported as unmaintained, without a
     # vulnerability. They are used for timestamps and cron next-run

@@ -73,10 +73,10 @@ struct PtySession {
 impl PtySession {
     /// Poll the child (non-blocking): record exit status when it ends.
     fn poll_exit(&mut self) -> Option<ExitRecord> {
-        if let Ok(slot) = self.exit.lock() {
-            if let Some(exit) = &*slot {
-                return Some(exit.clone());
-            }
+        if let Ok(slot) = self.exit.lock()
+            && let Some(exit) = &*slot
+        {
+            return Some(exit.clone());
         }
         let child = self.child.as_mut()?;
         match child.try_wait() {
@@ -104,12 +104,12 @@ impl PtySession {
             let _ = self.killer.kill();
             wait_reaped(&mut self.child, Duration::from_secs(2));
         }
-        if let Some(child) = self.child.as_mut() {
-            if let Ok(status) = child.wait() {
-                let record = (status.exit_code(), status.signal().map(str::to_owned));
-                if let Ok(mut slot) = self.exit.lock() {
-                    *slot = Some(record);
-                }
+        if let Some(child) = self.child.as_mut()
+            && let Ok(status) = child.wait()
+        {
+            let record = (status.exit_code(), status.signal().map(str::to_owned));
+            if let Ok(mut slot) = self.exit.lock() {
+                *slot = Some(record);
             }
         }
         if let Ok(mut flag) = self.eof.lock() {

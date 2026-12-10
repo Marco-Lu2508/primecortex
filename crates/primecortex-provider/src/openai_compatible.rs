@@ -271,15 +271,14 @@ fn parse_chunk(
     if let Some(reasoning) = choice
         .pointer("/delta/reasoning_content")
         .and_then(|x| x.as_str())
+        && !reasoning.is_empty()
     {
-        if !reasoning.is_empty() {
-            events.push(Ok(ProviderEvent::ThinkingDelta(reasoning.to_owned())));
-        }
+        events.push(Ok(ProviderEvent::ThinkingDelta(reasoning.to_owned())));
     }
-    if let Some(text) = choice.pointer("/delta/content").and_then(|x| x.as_str()) {
-        if !text.is_empty() {
-            events.push(Ok(ProviderEvent::TextDelta(text.to_owned())));
-        }
+    if let Some(text) = choice.pointer("/delta/content").and_then(|x| x.as_str())
+        && !text.is_empty()
+    {
+        events.push(Ok(ProviderEvent::TextDelta(text.to_owned())));
     }
     if let Some(calls) = choice
         .pointer("/delta/tool_calls")

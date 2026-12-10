@@ -82,10 +82,8 @@ fn live_provider(cfg: &LiveConfig) -> Arc<dyn Provider> {
 /// Provider for agent commands: live when a key exists, fake otherwise.
 /// `--fake` forces the fake (tests must never call a live model).
 fn pick_provider(model_override: Option<&str>, force_fake: bool) -> Arc<dyn Provider> {
-    if !force_fake {
-        if let Some(cfg) = live_config(model_override) {
-            return live_provider(&cfg);
-        }
+    if !force_fake && let Some(cfg) = live_config(model_override) {
+        return live_provider(&cfg);
     }
     Arc::new(FakeProvider::text_only("ready"))
 }
@@ -298,16 +296,15 @@ impl SessionSink for PersistingSink {
         _steps: usize,
     ) -> primecortex_types::Result<()> {
         let mut s = self.session.clone();
-        if s.title.is_none() {
-            if let Some(first) = history
+        if s.title.is_none()
+            && let Some(first) = history
                 .iter()
                 .find(|m| m.role == primecortex_types::Role::User)
-            {
-                let text = first.plain_text();
-                let title: String = text.chars().take(80).collect();
-                if !title.is_empty() {
-                    s.title = Some(title);
-                }
+        {
+            let text = first.plain_text();
+            let title: String = text.chars().take(80).collect();
+            if !title.is_empty() {
+                s.title = Some(title);
             }
         }
         s.updated_at = chrono::Utc::now().timestamp();
@@ -467,17 +464,17 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
     // (same convention as `repl`).
     let mut initial_session: Option<Session> = None;
     let mut initial_history: Vec<Message> = Vec::new();
-    if let Some(id_text) = flags.positional.first() {
-        if let Ok(id) = id_text.parse::<SessionId>() {
-            match store.resume(id) {
-                Ok((session, messages)) => {
-                    initial_session = Some(session);
-                    initial_history = messages;
-                }
-                Err(e) => {
-                    eprintln!("error: could not resume {id_text}: {e}");
-                    std::process::exit(1);
-                }
+    if let Some(id_text) = flags.positional.first()
+        && let Ok(id) = id_text.parse::<SessionId>()
+    {
+        match store.resume(id) {
+            Ok((session, messages)) => {
+                initial_session = Some(session);
+                initial_history = messages;
+            }
+            Err(e) => {
+                eprintln!("error: could not resume {id_text}: {e}");
+                std::process::exit(1);
             }
         }
     }
@@ -685,22 +682,22 @@ async fn cmd_repl(args: &[String]) -> anyhow::Result<()> {
     // Optional resume target: first positional may be a session id.
     let mut session = new_session(&provider, &cwd);
     let mut history: Vec<Message> = Vec::new();
-    if let Some(id_text) = flags.positional.first() {
-        if let Ok(id) = id_text.parse::<SessionId>() {
-            match store.resume(id) {
-                Ok((loaded, restored)) => {
-                    session = loaded;
-                    history = restored;
-                    println!(
-                        "resumed session {} ({} messages)",
-                        session.id,
-                        history.len()
-                    );
-                }
-                Err(e) => {
-                    eprintln!("error: could not resume {id_text}: {e}");
-                    std::process::exit(1);
-                }
+    if let Some(id_text) = flags.positional.first()
+        && let Ok(id) = id_text.parse::<SessionId>()
+    {
+        match store.resume(id) {
+            Ok((loaded, restored)) => {
+                session = loaded;
+                history = restored;
+                println!(
+                    "resumed session {} ({} messages)",
+                    session.id,
+                    history.len()
+                );
+            }
+            Err(e) => {
+                eprintln!("error: could not resume {id_text}: {e}");
+                std::process::exit(1);
             }
         }
     }

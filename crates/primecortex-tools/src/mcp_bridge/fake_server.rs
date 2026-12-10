@@ -5,8 +5,8 @@
 
 use rmcp::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ContentBlock, ErrorCode, ListToolsResult,
-    PaginatedRequestParams, ServerCapabilities, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorCode,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::async_rw::AsyncRwTransport;
@@ -62,7 +62,7 @@ impl ServerHandler for FakeMcpServer {
         &self,
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, rmcp::model::ErrorData> {
+    ) -> Result<CallToolResponse, rmcp::model::ErrorData> {
         match request.name.as_ref() {
             "echo" => {
                 let text = request
@@ -72,11 +72,13 @@ impl ServerHandler for FakeMcpServer {
                     .and_then(|v| v.as_str())
                     .unwrap_or_default()
                     .to_owned();
-                Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+                Ok(CallToolResponse::Complete(CallToolResult::success(vec![
+                    ContentBlock::text(text),
+                ])))
             }
-            "fail" => Ok(CallToolResult::error(vec![ContentBlock::text(
-                "synthetic failure from fake server",
-            )])),
+            "fail" => Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                ContentBlock::text("synthetic failure from fake server"),
+            ]))),
             other => Err(rmcp::model::ErrorData::new(
                 ErrorCode::METHOD_NOT_FOUND,
                 format!("unknown tool: {other}"),
@@ -85,11 +87,10 @@ impl ServerHandler for FakeMcpServer {
         }
     }
 
-    fn get_info(&self) -> rmcp::model::ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         #[allow(clippy::field_reassign_with_default)]
         {
-            let mut info =
-                rmcp::model::ServerInfo::new(ServerCapabilities::builder().enable_tools().build());
+            let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
             info.server_info = rmcp::model::Implementation::new("primecortex-fake-mcp", "0.1.0");
             info
         }

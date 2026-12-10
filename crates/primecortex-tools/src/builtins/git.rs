@@ -361,12 +361,12 @@ impl Tool for GitCommitTool {
                 "git.commit refused on a detached HEAD (no branch)".to_owned(),
             ));
         }
-        if let Some(expected) = &expected_branch {
-            if branch != *expected {
-                return Err(PrimeCortexError::PermissionDenied(format!(
-                    "git.commit refused: branch check failed (expected {expected:?}, on {branch:?})"
-                )));
-            }
+        if let Some(expected) = &expected_branch
+            && branch != *expected
+        {
+            return Err(PrimeCortexError::PermissionDenied(format!(
+                "git.commit refused: branch check failed (expected {expected:?}, on {branch:?})"
+            )));
         }
 
         // Stage explicit paths (confined, argv-only, `--` separator so a
