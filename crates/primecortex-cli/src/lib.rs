@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Telegram surface (`primecortex telegram`): long-poll gateway with
+/// a mandatory chat-id allowlist, one agent turn per allowed message.
+pub mod telegram;
 /// Interactive terminal UI (`primecortex tui`): pure state machine,
 /// thin ratatui rendering, async runtime wiring. See `tui::state`.
 pub mod tui;

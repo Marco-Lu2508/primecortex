@@ -11,6 +11,7 @@
 //!   PRIMECORTEX_PROVIDER (default openrouter; use lutzrouter with your router URL)
 //!   PRIMECORTEX_REASONING (default max)
 //!   PRIMECORTEX_DATA_DIR (session/memory/skills/schedule storage root)
+//!   PRIMECORTEX_TELEGRAM_BOT_TOKEN / _ALLOWED_CHAT_IDS / _API_BASE (`telegram` gateway only)
 //!
 //! Without an API key the binary uses the deterministic fake provider
 //! so every command works offline in tests.
@@ -1981,6 +1982,67 @@ async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(())
+}
+
+/// `primecortex telegram [--fake] [--data-dir DIR] [--cwd DIR] [--model M] [--approve-all|--deny-gated]`.
+///
+/// Real Bot API gateway by long-polling (`getUpdates`): every
+/// allowed text message runs as one agent turn through the same
+/// central builders as `run`/`repl` (`build_agent`, tool registry
+/// incl. MCP, session store) and the answer goes back chunked via
+/// `sendMessage`. The bot token comes **only** from
+/// `$PRIMECORTEX_TELEGRAM_BOT_TOKEN` (never a flag/file/log) and the
+/// chat-id allowlist `$PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS` is
+/// mandatory — empty/unset/unparseable refuses to start. The API
+/// base (`$PRIMECORTEX_TELEGRAM_API_BASE`, default
+/// `https://api.telegram.org`) points at a loopback mock in tests.
+/// No webhook, no inline buttons — plain text long-poll only.
+async fn cmd_telegram(args: &[String]) -> anyhow::Result<()> {
+    let flags = parse_flags(args)?;
+    // Gate first, before any store/provider setup: no allowlist, no
+    // start (no silent open mode). Token next, also env-only.
+    let allowlist = primecortex_cli::telegram::parse_allowlist(
+        env_nonempty("PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS").as_deref(),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let token =
+        primecortex_cli::telegram::bot_token_from_env().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let api_base = primecortex_cli::telegram::api_base_from_env();
+    let dir = data_dir(&flags);
+    let store = open_session_store(&dir)?;
+    let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
+    let (tools, _mcp) = registry_with_mcp(&dir).await?;
+    let workdir = cwd(&flags);
+    let slug = provider.slug().to_owned();
+    let model = provider.default_model().to_owned();
+
+    // The agent factory is the central `build_agent` (same approver,
+    // learning layer, compactor and sink as run/repl) specialised on
+    // the chat's current session; `/new` rebuilds against a fresh
+    // session because the driver drops the dead slot.
+    let provider_for_build = Arc::clone(&provider);
+    let tools_for_build = Arc::clone(&tools);
+    let store_for_build = Arc::clone(&store);
+    let build = move |session: Session| -> Agent {
+        build_agent(
+            Arc::clone(&provider_for_build),
+            Arc::clone(&tools_for_build),
+            &flags,
+            &store_for_build,
+            &session,
+        )
+    };
+    let workdir_for_new = workdir.clone();
+    let new_session =
+        move || Session::new_draft(slug.clone(), model.clone(), workdir_for_new.clone());
+    let driver = Arc::new(primecortex_cli::telegram::AgentDriver::new(
+        build,
+        new_session,
+        workdir,
+    ));
+    let client = primecortex_cli::telegram::TelegramClient::new(api_base, token);
+    let cfg = primecortex_cli::telegram::GatewayConfig::new(allowlist, dir);
+    primecortex_cli::telegram::run_gateway(cfg, client, driver).await
 }
 
 /// `primecortex handoff send -m TEXT [--session ID] [--data-dir DIR]`
@@ -4148,7 +4210,8 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   wave \"<prompt>\" [--agents N] [--cwd DIR] [--data-dir DIR] [--fake]   (parallel subagent wave, JSON outcomes; Ctrl-C cancels)\n\
   rollback [--session ID] [--latest|<checkpoint-id>] [--cwd DIR]   (list/restore filesystem checkpoints)\n\
   eval|bench|serve [--acp] [...flags]|acp [...flags]   (ACP stdio server; Dirigent launches `serve --acp`)\n\
-Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_PROVIDER, PRIMECORTEX_REASONING, PRIMECORTEX_DATA_DIR, PRIMECORTEX_CONFIG, PRIMECORTEX_ROLE, PRIMECORTEX_MAX_CONTEXT_TOKENS, PRIMECORTEX_KEEP_RECENT, PRIMECORTEX_EMBEDDER, PRIMECORTEX_EMBEDDING_MODEL, PRIMECORTEX_PERSONALITY, PRIMECORTEX_PERSONALITY_FILE, PRIMECORTEX_LEARNING (0=off), PRIMECORTEX_PAGE_BUDGET, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION";
+  telegram [--fake] [--data-dir DIR] [--cwd DIR] [--model M] [--approve-all|--deny-gated]   (Telegram bot gateway: long-poll getUpdates, mandatory PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS allowlist, token only from PRIMECORTEX_TELEGRAM_BOT_TOKEN; Ctrl-C stops)\n\
+Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_PROVIDER, PRIMECORTEX_REASONING, PRIMECORTEX_DATA_DIR, PRIMECORTEX_CONFIG, PRIMECORTEX_ROLE, PRIMECORTEX_MAX_CONTEXT_TOKENS, PRIMECORTEX_KEEP_RECENT, PRIMECORTEX_EMBEDDER, PRIMECORTEX_EMBEDDING_MODEL, PRIMECORTEX_PERSONALITY, PRIMECORTEX_PERSONALITY_FILE, PRIMECORTEX_LEARNING (0=off), PRIMECORTEX_PAGE_BUDGET, PRIMECORTEX_TELEGRAM_BOT_TOKEN, PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS, PRIMECORTEX_TELEGRAM_API_BASE, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -4248,6 +4311,7 @@ async fn main() -> anyhow::Result<()> {
         }
         "voice" => cmd_voice(args).await?,
         "web" => cmd_web(args).await?,
+        "telegram" => cmd_telegram(args).await?,
         "handoff" => cmd_handoff(args).await?,
         "mcp" => cmd_mcp(args).await?,
         "memory" => cmd_memory_async(args).await?,
