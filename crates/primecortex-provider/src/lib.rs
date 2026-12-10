@@ -18,11 +18,15 @@ pub mod anthropic;
 pub mod bedrock;
 pub mod embeddings;
 pub mod fake;
+pub mod gemini;
 pub mod openai_compatible;
+pub mod probe;
 pub mod responses;
 pub mod retry;
 pub mod routing;
 pub mod sse;
+
+pub use probe::{OllamaModelInfo, probe_ollama, probe_openai_models};
 
 use async_trait::async_trait;
 use futures::stream::Stream;
@@ -73,6 +77,44 @@ pub struct CompletionRequest {
     pub reasoning_effort: String,
     /// Max output tokens hint.
     pub max_tokens: Option<u32>,
+    /// Structured-output format to request, when set.
+    ///
+    /// Passed through verbatim (never reshaped) on wires that know the
+    /// field: `response_format` on the OpenAI-compatible chat wire and
+    /// `text.format` on the Responses wire — a strict `json_schema`
+    /// object travels unchanged. `None` (the default everywhere today)
+    /// writes no field at all, keeping bodies bit-identical.
+    ///
+    /// Wires without a native equivalent honestly ignore the value:
+    /// the Anthropic Messages API has no `response_format` field
+    /// (structured output there goes through tool schemas), and the
+    /// Bedrock/Gemini/Fake transports do not send one either. Ignoring
+    /// is documented, never faked — see `docs/PROVIDER-MATRIX.md`.
+    pub response_format: Option<serde_json::Value>,
+}
+
+/// `PRIMECORTEX_PROMPT_CACHE_KEY` value for the OpenAI-compatible and
+/// Responses wires, when set (trimmed, non-empty).
+///
+/// Read once at provider construction (same env-at-build pattern as
+/// `SSL_CERT_FILE` in the OpenAI-compatible transport); the key is a
+/// cache-routing hint, not a credential, and is never logged.
+fn prompt_cache_key_from_env() -> Option<String> {
+    cache_key_from(std::env::var("PRIMECORTEX_PROMPT_CACHE_KEY").ok())
+}
+
+/// Whether `PRIMECORTEX_PROMPT_CACHE=1` opts the Anthropic wire into
+/// `cache_control: ephemeral` markers. Read once at construction.
+fn prompt_cache_enabled_from_env() -> bool {
+    cache_enabled_from(std::env::var("PRIMECORTEX_PROMPT_CACHE").ok().as_deref())
+}
+
+fn cache_key_from(value: Option<String>) -> Option<String> {
+    value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
+fn cache_enabled_from(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
 }
 
 /// Aggregated token usage across one or more turns.
@@ -198,6 +240,21 @@ pub trait Provider: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_env_helpers_require_explicit_opt_in() {
+        assert_eq!(cache_key_from(None), None);
+        assert_eq!(cache_key_from(Some(String::new())), None);
+        assert_eq!(cache_key_from(Some("  ".to_owned())), None);
+        assert_eq!(
+            cache_key_from(Some("route-a".to_owned())),
+            Some("route-a".to_owned())
+        );
+        assert!(!cache_enabled_from(None));
+        assert!(!cache_enabled_from(Some("0")));
+        assert!(!cache_enabled_from(Some("true")));
+        assert!(cache_enabled_from(Some("1")));
+    }
 
     #[test]
     fn usage_aggregates_done_events() {

@@ -1,0 +1,749 @@
+//! Google Gemini transport (`POST /v1beta/models/{model}:streamGenerateContent?alt=sse`).
+//!
+//! Same [`Provider`] trait, Gemini wire: `contents` with `user`/`model`
+//! roles, function calls as `functionCall` parts (tool results back as
+//! `functionResponse` parts), a top-level `systemInstruction`, and
+//! SSE `data:` frames carrying one `candidates` chunk each. Auth is the
+//! `x-goog-api-key` header. Text parts map to
+//! [`ProviderEvent::TextDelta`], `thought` parts to
+//! [`ProviderEvent::ThinkingDelta`], function-call parts to assembled
+//! [`ProviderEvent::ToolCall`]s, and a chunk's `finishReason` to
+//! [`ProviderEvent::Done`] with usage from `usageMetadata`.
+//!
+//! Hardening mirrors the other transports: initial-request retry for
+//! 429/5xx only, per-request timeouts, and `ProviderDetailed` on
+//! non-2xx. Honest boundaries (see `docs/PROVIDER-MATRIX.md`): this
+//! wire is **fixture-tested only — no live verification has happened**;
+//! `CompletionRequest::response_format` and prompt-cache env settings
+//! are not sent (Gemini has no wire field mapping here; structured
+//! output would travel as `generationConfig.responseMimeType`/schema,
+//! which this transport deliberately does not invent), and
+//! `reasoning_effort` is not translated to a thinking budget. Function
+//! calls are emitted per streamed `functionCall` part; a server that
+//! splits one call's arguments across chunks would surface multiple
+//! partial calls rather than a merged one.
+
+use super::bedrock::percent_encode_path_segment;
+use super::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper, retry};
+use super::sse::{SseFrame, sse_frames};
+use super::{CompletionRequest, Provider, ProviderEvent, ToolCallRequest};
+use async_trait::async_trait;
+use futures::stream::{self, Stream, StreamExt};
+use primecortex_types::{ContentPart, Message, PrimeCortexError, Result, Role};
+use reqwest::{Client, StatusCode};
+use std::pin::Pin;
+use std::sync::Arc;
+
+/// Default Gemini API base (v1beta is where `streamGenerateContent` lives).
+pub const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
+/// Default model when a config names none.
+pub const DEFAULT_MODEL: &str = "gemini-2.0-flash";
+
+/// Config for a Gemini endpoint.
+#[derive(Debug, Clone)]
+pub struct GeminiConfig {
+    /// Base URL without trailing slash
+    /// (default [`DEFAULT_BASE_URL`]).
+    pub base_url: String,
+    /// API key sent as `x-goog-api-key` (from env; never logged).
+    pub api_key: String,
+    /// Model id in the URL path (`models/{model}:streamGenerateContent`).
+    pub model: String,
+    /// Provider slug for telemetry.
+    pub slug: String,
+    /// Retry + timeout policy.
+    pub retry: RetryConfig,
+}
+
+impl Default for GeminiConfig {
+    fn default() -> Self {
+        Self {
+            base_url: DEFAULT_BASE_URL.to_owned(),
+            api_key: String::new(),
+            model: DEFAULT_MODEL.to_owned(),
+            slug: "gemini".to_owned(),
+            retry: RetryConfig::default(),
+        }
+    }
+}
+
+impl GeminiConfig {
+    /// Build from the environment: key from `GEMINI_API_KEY`, falling
+    /// back to `PRIMECORTEX_GEMINI_API_KEY`; base URL from
+    /// `GEMINI_BASE_URL` when set. Missing keys stay empty here; the
+    /// provider fails loudly at first use naming the missing vars
+    /// instead of sending a keyless request (same rule as Bedrock).
+    #[must_use]
+    pub fn from_env(model: impl Into<String>) -> Self {
+        let api_key = api_key_from(
+            env_nonempty("GEMINI_API_KEY"),
+            env_nonempty("PRIMECORTEX_GEMINI_API_KEY"),
+        );
+        Self {
+            base_url: env_nonempty("GEMINI_BASE_URL")
+                .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned()),
+            api_key,
+            model: model.into(),
+            ..Self::default()
+        }
+    }
+
+    /// The `streamGenerateContent` SSE URL for this config.
+    #[must_use]
+    pub fn endpoint_url(&self) -> String {
+        format!(
+            "{}/models/{}:streamGenerateContent?alt=sse",
+            self.base_url.trim_end_matches('/'),
+            percent_encode_path_segment(&self.model)
+        )
+    }
+}
+
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// `GEMINI_API_KEY` wins over the `PRIMECORTEX_`-prefixed fallback;
+/// empty when neither is set.
+fn api_key_from(primary: Option<String>, fallback: Option<String>) -> String {
+    primary.or(fallback).unwrap_or_default()
+}
+
+/// Streaming Gemini provider.
+pub struct GeminiProvider {
+    cfg: GeminiConfig,
+    client: Client,
+    sleeper: Arc<dyn Sleeper>,
+    jitter: Arc<dyn JitterSource>,
+}
+
+impl GeminiProvider {
+    /// Build a provider from config (tokio sleeper + clock jitter).
+    #[must_use]
+    pub fn new(cfg: GeminiConfig) -> Self {
+        Self::with_seams(cfg, Arc::new(TokioSleeper), Arc::new(ClockJitter))
+    }
+
+    /// Build with injected sleeper/jitter seams (tests: no real sleeps).
+    #[must_use]
+    pub fn with_seams(
+        cfg: GeminiConfig,
+        sleeper: Arc<dyn Sleeper>,
+        jitter: Arc<dyn JitterSource>,
+    ) -> Self {
+        let mut builder = Client::builder();
+        if let Some(timeout) = cfg.retry.request_timeout {
+            builder = builder.timeout(timeout);
+        }
+        // Supplemental CA bundle via SSL_CERT_FILE, as on the
+        // OpenAI-compatible wire (rustls does not read it by itself).
+        if let Ok(ca) = std::env::var("SSL_CERT_FILE")
+            && !ca.trim().is_empty()
+            && let Ok(pem) = std::fs::read(&ca)
+            && let Ok(cert) = reqwest::Certificate::from_pem(&pem)
+        {
+            builder = builder.add_root_certificate(cert);
+        }
+        let client = builder.build().unwrap_or_else(|_| Client::new());
+        Self {
+            cfg,
+            client,
+            sleeper,
+            jitter,
+        }
+    }
+
+    fn build_body(&self, req: &CompletionRequest) -> serde_json::Value {
+        let mut contents: Vec<serde_json::Value> = Vec::new();
+        let mut system_text = req.system.clone();
+        for m in &req.messages {
+            if m.role == Role::System {
+                for part in &m.content {
+                    if let ContentPart::Text { text } = part {
+                        if !system_text.is_empty() {
+                            system_text.push('\n');
+                        }
+                        system_text.push_str(text);
+                    }
+                }
+                continue;
+            }
+            if let Some(wire) = message_to_wire(m) {
+                contents.push(wire);
+            }
+        }
+        let mut body = serde_json::json!({ "contents": contents });
+        if !system_text.is_empty() {
+            body["systemInstruction"] = serde_json::json!({
+                "parts": [{ "text": system_text }],
+            });
+        }
+        if !req.tools.is_empty() {
+            let decls: Vec<serde_json::Value> = req
+                .tools
+                .iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters,
+                    })
+                })
+                .collect();
+            body["tools"] = serde_json::json!([{ "functionDeclarations": decls }]);
+        }
+        if let Some(max) = req.max_tokens {
+            body["generationConfig"] = serde_json::json!({ "maxOutputTokens": max });
+        }
+        // Honest omissions (documented in the module docs):
+        // `response_format`, prompt-cache env settings and
+        // `reasoning_effort` have no field sent on this wire.
+        body
+    }
+
+    async fn post_once(&self, url: &str, body: &serde_json::Value) -> Result<reqwest::Response> {
+        let mut send = self.client.post(url);
+        if !self.cfg.api_key.is_empty() {
+            send = send.header("x-goog-api-key", &self.cfg.api_key);
+        }
+        let send = send.json(body).send();
+        let resp = match self.cfg.retry.request_timeout {
+            Some(timeout) => match tokio::time::timeout(timeout, send).await {
+                Ok(r) => r,
+                Err(_) => {
+                    return Err(PrimeCortexError::ProviderDetailed {
+                        status: None,
+                        message: format!("request timed out after {timeout:?}"),
+                    });
+                }
+            },
+            None => send.await,
+        }
+        .map_err(|e| PrimeCortexError::ProviderDetailed {
+            status: e.status().map(|s| s.as_u16()),
+            message: format!("request failed: {e}"),
+        })?;
+        if resp.status().is_success() {
+            Ok(resp)
+        } else {
+            Err(status_error(resp).await)
+        }
+    }
+}
+
+/// Map a non-2xx response to `ProviderDetailed` (status + body excerpt).
+async fn status_error(resp: reqwest::Response) -> PrimeCortexError {
+    let status: StatusCode = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    PrimeCortexError::ProviderDetailed {
+        status: Some(status.as_u16()),
+        message: format!(
+            "provider returned {status}: {}",
+            text.chars().take(300).collect::<String>()
+        ),
+    }
+}
+
+/// Gemini `args`/tool-result payloads must be JSON objects (Struct);
+/// a non-object value is wrapped rather than sent malformed.
+fn object_or_wrapped(value: &serde_json::Value) -> serde_json::Value {
+    if value.is_object() {
+        value.clone()
+    } else {
+        serde_json::json!({ "value": value })
+    }
+}
+
+/// Map one internal message to a Gemini `contents` entry. Assistant
+/// turns are role `model`; tool results become `user` turns carrying
+/// `functionResponse` parts. Thinking parts are dropped (Gemini
+/// thought signatures do not round-trip through this internal model,
+/// same choice as the Responses wire).
+fn message_to_wire(m: &Message) -> Option<serde_json::Value> {
+    let role = match m.role {
+        Role::User | Role::Tool => "user",
+        Role::Assistant => "model",
+        Role::System => return None,
+    };
+    let mut parts: Vec<serde_json::Value> = Vec::new();
+    for part in &m.content {
+        match part {
+            ContentPart::Text { text } => {
+                parts.push(serde_json::json!({ "text": text }));
+            }
+            ContentPart::ToolCall {
+                name, arguments, ..
+            } => {
+                parts.push(serde_json::json!({
+                    "functionCall": {
+                        "name": name,
+                        "args": object_or_wrapped(arguments),
+                    },
+                }));
+            }
+            ContentPart::ToolResult {
+                tool_call_id,
+                name,
+                content,
+                ..
+            } => {
+                let fn_name = if name.is_empty() { tool_call_id } else { name };
+                parts.push(serde_json::json!({
+                    "functionResponse": {
+                        "name": fn_name,
+                        "response": object_or_wrapped(content),
+                    },
+                }));
+            }
+            ContentPart::Thinking { .. } => {}
+        }
+    }
+    if parts.is_empty() {
+        parts.push(serde_json::json!({ "text": "" }));
+    }
+    Some(serde_json::json!({ "role": role, "parts": parts }))
+}
+
+/// Streaming state: synthesized function-call ids (Gemini parts may
+/// carry no `id`), and whether `Done` already fired.
+#[derive(Debug, Default)]
+struct GeminiState {
+    next_call_id: u64,
+    done_sent: bool,
+}
+
+/// Map one SSE chunk payload into provider events.
+fn parse_chunk(payload: &serde_json::Value, state: &mut GeminiState) -> Vec<Result<ProviderEvent>> {
+    if let Some(err) = payload.get("error") {
+        let status = err
+            .get("code")
+            .and_then(|c| c.as_u64())
+            .map(|n| u16::try_from(n).unwrap_or(u16::MAX));
+        let message = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("stream error");
+        return vec![Err(PrimeCortexError::ProviderDetailed {
+            status,
+            message: format!("gemini stream error: {message}"),
+        })];
+    }
+    let mut events = Vec::new();
+    let candidate = payload
+        .get("candidates")
+        .and_then(|c| c.as_array())
+        .and_then(|cs| cs.first());
+    if let Some(parts) = candidate
+        .and_then(|c| c.get("content"))
+        .and_then(|ct| ct.get("parts"))
+        .and_then(|p| p.as_array())
+    {
+        for part in parts {
+            if let Some(call) = part.get("functionCall") {
+                let id = match call.get("id").and_then(|i| i.as_str()) {
+                    Some(id) if !id.is_empty() => id.to_owned(),
+                    _ => {
+                        state.next_call_id += 1;
+                        format!("gemini-call-{}", state.next_call_id)
+                    }
+                };
+                let name = call
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                let arguments = call.get("args").cloned().unwrap_or(serde_json::Value::Null);
+                if !name.is_empty() {
+                    events.push(Ok(ProviderEvent::ToolCall(ToolCallRequest {
+                        id,
+                        name,
+                        arguments,
+                    })));
+                }
+                continue;
+            }
+            let Some(text) = part.get("text").and_then(|t| t.as_str()) else {
+                continue;
+            };
+            if text.is_empty() {
+                continue;
+            }
+            if part.get("thought").and_then(|t| t.as_bool()) == Some(true) {
+                events.push(Ok(ProviderEvent::ThinkingDelta(text.to_owned())));
+            } else {
+                events.push(Ok(ProviderEvent::TextDelta(text.to_owned())));
+            }
+        }
+    }
+    if !state.done_sent
+        && let Some(finish) = candidate
+            .and_then(|c| c.get("finishReason"))
+            .and_then(|f| f.as_str())
+    {
+        state.done_sent = true;
+        let usage = payload.get("usageMetadata");
+        events.push(Ok(ProviderEvent::Done {
+            finish_reason: finish.to_owned(),
+            prompt_tokens: usage_u32(usage, "promptTokenCount"),
+            completion_tokens: usage_u32(usage, "candidatesTokenCount"),
+        }));
+    }
+    events
+}
+
+fn usage_u32(usage: Option<&serde_json::Value>, key: &str) -> Option<u32> {
+    usage
+        .and_then(|u| u.get(key))
+        .and_then(|v| v.as_u64())
+        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+fn events_stream(
+    frames: impl Stream<Item = std::result::Result<SseFrame, String>> + Send + 'static,
+) -> Pin<Box<dyn Stream<Item = Result<ProviderEvent>> + Send>> {
+    Box::pin(stream::unfold(
+        (
+            Box::pin(frames),
+            GeminiState::default(),
+            Vec::<Result<ProviderEvent>>::new(),
+        ),
+        |(mut inner, mut state, mut pending)| async move {
+            loop {
+                if !pending.is_empty() {
+                    let ev = pending.remove(0);
+                    return Some((ev, (inner, state, pending)));
+                }
+                match inner.next().await {
+                    Some(Ok(frame)) => {
+                        if !frame.data.trim().is_empty()
+                            && frame.data.trim() != "[DONE]"
+                            && let Ok(value) =
+                                serde_json::from_str::<serde_json::Value>(&frame.data)
+                        {
+                            pending.extend(parse_chunk(&value, &mut state));
+                        }
+                    }
+                    Some(Err(e)) => {
+                        return Some((
+                            Err(PrimeCortexError::ProviderDetailed {
+                                status: None,
+                                message: e,
+                            }),
+                            (inner, state, pending),
+                        ));
+                    }
+                    None => {
+                        if pending.is_empty() {
+                            return None;
+                        }
+                    }
+                }
+            }
+        },
+    ))
+}
+
+#[async_trait]
+impl Provider for GeminiProvider {
+    fn slug(&self) -> &str {
+        &self.cfg.slug
+    }
+
+    fn default_model(&self) -> &str {
+        &self.cfg.model
+    }
+
+    async fn stream(
+        &self,
+        req: CompletionRequest,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<ProviderEvent>> + Send>>> {
+        if self.cfg.api_key.is_empty() {
+            return Err(PrimeCortexError::Provider(
+                "gemini api key missing: set GEMINI_API_KEY or PRIMECORTEX_GEMINI_API_KEY"
+                    .to_owned(),
+            ));
+        }
+        let url = self.cfg.endpoint_url();
+        let body = self.build_body(&req);
+        let resp = retry(&self.cfg.retry, &self.sleeper, &self.jitter, |_attempt| {
+            let body = body.clone();
+            let url = url.clone();
+            async move { self.post_once(&url, &body).await }
+        })
+        .await?;
+        Ok(events_stream(sse_frames(resp.bytes_stream())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::retry::{RetryConfig, Sleeper};
+    use std::sync::Mutex;
+    use std::time::Duration as StdDuration;
+
+    struct NoopSleeper;
+    #[async_trait::async_trait]
+    impl Sleeper for NoopSleeper {
+        async fn sleep(&self, _dur: StdDuration) {}
+    }
+
+    struct FixedJitter(f64);
+    impl JitterSource for FixedJitter {
+        fn next01(&self) -> f64 {
+            self.0
+        }
+    }
+
+    fn test_provider(base_url: String) -> GeminiProvider {
+        let retry_cfg = RetryConfig {
+            max_attempts: 3,
+            base_delay: StdDuration::from_millis(1),
+            request_timeout: Some(StdDuration::from_secs(5)),
+            ..RetryConfig::default()
+        };
+        GeminiProvider::with_seams(
+            GeminiConfig {
+                base_url,
+                api_key: "test-key".to_owned(),
+                model: "gemini-test-model".to_owned(),
+                slug: "gemini-test".to_owned(),
+                retry: retry_cfg,
+            },
+            Arc::new(NoopSleeper),
+            Arc::new(FixedJitter(0.5)),
+        )
+    }
+
+    fn sample_req() -> CompletionRequest {
+        CompletionRequest {
+            system: "SYS".into(),
+            messages: vec![
+                Message::user("hi"),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentPart::ToolCall {
+                        id: "t1".into(),
+                        name: "fs.read".into(),
+                        arguments: serde_json::json!({"path": "a.txt"}),
+                    }],
+                },
+                Message {
+                    role: Role::Tool,
+                    content: vec![ContentPart::ToolResult {
+                        tool_call_id: "t1".into(),
+                        name: "fs.read".into(),
+                        content: serde_json::json!("contents"),
+                        is_error: false,
+                    }],
+                },
+            ],
+            tools: vec![primecortex_types::ToolDefinition {
+                name: "fs.read".into(),
+                description: "read".into(),
+                parameters: serde_json::json!({"type": "object"}),
+                requires_approval: false,
+                mutates: false,
+            }],
+            reasoning_effort: "max".into(),
+            max_tokens: Some(42),
+            response_format: None,
+        }
+    }
+
+    #[test]
+    fn api_key_fallback_order() {
+        assert_eq!(
+            api_key_from(Some("primary".into()), Some("fallback".into())),
+            "primary"
+        );
+        assert_eq!(api_key_from(None, Some("fallback".into())), "fallback");
+        assert_eq!(api_key_from(None, None), "");
+    }
+
+    #[test]
+    fn endpoint_url_is_stream_generate_content_sse() {
+        let cfg = GeminiConfig {
+            model: "gemini-2.0-flash".into(),
+            ..GeminiConfig::default()
+        };
+        assert_eq!(
+            cfg.endpoint_url(),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:streamGenerateContent?alt=sse"
+        );
+    }
+
+    #[test]
+    fn build_body_uses_gemini_shape() {
+        let p = test_provider("http://127.0.0.1:9/v1beta".into());
+        let body = p.build_body(&sample_req());
+        assert_eq!(
+            body["systemInstruction"]["parts"][0]["text"],
+            serde_json::json!("SYS")
+        );
+        assert_eq!(body["contents"][0]["role"], serde_json::json!("user"));
+        assert_eq!(body["contents"][1]["role"], serde_json::json!("model"));
+        assert_eq!(
+            body["contents"][1]["parts"][0]["functionCall"]["name"],
+            serde_json::json!("fs.read")
+        );
+        assert_eq!(
+            body["contents"][1]["parts"][0]["functionCall"]["args"]["path"],
+            serde_json::json!("a.txt")
+        );
+        assert_eq!(body["contents"][2]["role"], serde_json::json!("user"));
+        assert_eq!(
+            body["contents"][2]["parts"][0]["functionResponse"]["name"],
+            serde_json::json!("fs.read")
+        );
+        // Non-object tool result is wrapped into a Struct.
+        assert_eq!(
+            body["contents"][2]["parts"][0]["functionResponse"]["response"]["value"],
+            serde_json::json!("contents")
+        );
+        assert_eq!(
+            body["tools"][0]["functionDeclarations"][0]["name"],
+            serde_json::json!("fs.read")
+        );
+        assert_eq!(
+            body["generationConfig"]["maxOutputTokens"],
+            serde_json::json!(42)
+        );
+    }
+
+    #[test]
+    fn parses_text_thought_tool_and_done_chunks() {
+        let mut st = GeminiState::default();
+        let mut out = Vec::new();
+        for src in [
+            r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"plan "}]}}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"hel"}]}}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"fs.read","args":{"path":"a.txt"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":7}}"#,
+        ] {
+            let v: serde_json::Value = serde_json::from_str(src).expect("json");
+            out.extend(parse_chunk(&v, &mut st));
+        }
+        assert!(
+            out.iter()
+                .any(|e| matches!(e, Ok(ProviderEvent::ThinkingDelta(t)) if t == "plan "))
+        );
+        assert!(
+            out.iter()
+                .any(|e| matches!(e, Ok(ProviderEvent::TextDelta(t)) if t == "hel"))
+        );
+        let tool = out.iter().find_map(|e| match e {
+            Ok(ProviderEvent::ToolCall(c)) => Some(c.clone()),
+            _ => None,
+        });
+        let tool = tool.expect("tool call");
+        assert_eq!(tool.id, "gemini-call-1");
+        assert_eq!(tool.name, "fs.read");
+        assert_eq!(tool.arguments["path"], serde_json::json!("a.txt"));
+        assert!(out.iter().any(|e| matches!(
+            e,
+            Ok(ProviderEvent::Done { finish_reason, prompt_tokens: Some(11), completion_tokens: Some(7) })
+            if finish_reason == "STOP"
+        )));
+    }
+
+    #[test]
+    fn error_chunk_surfaces_as_provider_error() {
+        let mut st = GeminiState::default();
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"error":{"code":429,"message":"quota","status":"RESOURCE_EXHAUSTED"}}"#,
+        )
+        .expect("json");
+        let evts = parse_chunk(&v, &mut st);
+        assert_eq!(evts.len(), 1);
+        assert!(matches!(
+            &evts[0],
+            Err(PrimeCortexError::ProviderDetailed { status: Some(429), message }) if message.contains("quota")
+        ));
+    }
+
+    /// Loopback fixture: captures the request line + headers, answers
+    /// with a synthetic Gemini SSE body. 127.0.0.1 only, no live call.
+    async fn serve_gemini_fixture(captured: Arc<Mutex<Vec<String>>>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let captured = Arc::clone(&captured);
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 16384];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    captured.lock().expect("lock").push(text);
+                    let body = concat!(
+                        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}]}\n\n",
+                        "data: {\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":2}}\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}/v1beta")
+    }
+
+    #[tokio::test]
+    async fn streams_loopback_fixture_with_api_key_header() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let base = serve_gemini_fixture(Arc::clone(&captured)).await;
+        let p = test_provider(base);
+        let mut s = p.stream(sample_req()).await.expect("stream");
+        let mut events = Vec::new();
+        while let Some(ev) = s.next().await {
+            events.push(ev.expect("event"));
+        }
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ProviderEvent::TextDelta(t) if t == "hi"))
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ProviderEvent::Done { finish_reason, prompt_tokens: Some(3), completion_tokens: Some(2) }
+            if finish_reason == "STOP"
+        )));
+        let seen = captured.lock().expect("lock");
+        assert_eq!(seen.len(), 1);
+        let head = seen[0].to_lowercase();
+        assert!(
+            head.contains("gemini-test-model:streamgeneratecontent?alt=sse"),
+            "request line must carry the SSE endpoint: {}",
+            &seen[0][..seen[0].len().min(200)]
+        );
+        assert!(
+            head.contains("x-goog-api-key: test-key"),
+            "auth header sent"
+        );
+        assert!(seen[0].contains("\"systemInstruction\""), "system on wire");
+    }
+
+    #[tokio::test]
+    async fn missing_key_fails_loudly_without_network() {
+        let cfg = GeminiConfig {
+            api_key: String::new(),
+            ..GeminiConfig::default()
+        };
+        let p = GeminiProvider::new(cfg);
+        let err = match p.stream(sample_req()).await {
+            Ok(_) => panic!("missing key must fail"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(&err, PrimeCortexError::Provider(m) if m.contains("GEMINI_API_KEY")),
+            "got {err:?}"
+        );
+    }
+}

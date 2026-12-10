@@ -242,6 +242,7 @@ impl Reflector {
             tools: Vec::new(),
             reasoning_effort: "max".to_owned(),
             max_tokens: None,
+            response_format: None,
         };
         let text = match self.provider.stream(req).await {
             Ok(mut stream) => {
@@ -320,6 +321,7 @@ impl Reflector {
             tools: Vec::new(),
             reasoning_effort: "max".to_owned(),
             max_tokens: None,
+            response_format: None,
         };
         let text = match self.provider.stream(req).await {
             Ok(mut stream) => {

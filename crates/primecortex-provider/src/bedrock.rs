@@ -1474,6 +1474,7 @@ mod tests {
             }],
             reasoning_effort: "max".into(),
             max_tokens: None,
+            response_format: None,
         };
         let body = p.build_body(&req);
         assert_eq!(body["system"][0]["text"], serde_json::json!("SYS"));
@@ -1612,6 +1613,7 @@ mod tests {
             tools: vec![],
             reasoning_effort: "max".to_owned(),
             max_tokens: None,
+            response_format: None,
         };
         let mut s = provider.stream(req).await.expect("stream");
         let mut events = Vec::new();
@@ -1663,6 +1665,7 @@ mod tests {
             tools: vec![],
             reasoning_effort: "max".to_owned(),
             max_tokens: None,
+            response_format: None,
         };
         let err = match provider.stream(req).await {
             Ok(_) => panic!("must fail without credentials"),

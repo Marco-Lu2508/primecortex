@@ -2079,6 +2079,7 @@ async fn collect_text(provider: &dyn Provider) -> String {
         tools: Vec::new(),
         reasoning_effort: "max".to_owned(),
         max_tokens: None,
+        response_format: None,
     };
     let mut stream = match provider.stream(req).await {
         Ok(s) => s,

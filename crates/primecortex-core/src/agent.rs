@@ -494,6 +494,7 @@ impl Agent {
                 },
                 reasoning_effort: self.cfg.reasoning_effort.clone(),
                 max_tokens: None,
+                response_format: None,
             };
             let mut stream = match tokio::select! {
                 biased;
@@ -1022,6 +1023,7 @@ impl Agent {
             tools: Vec::new(),
             reasoning_effort: self.cfg.reasoning_effort.clone(),
             max_tokens: None,
+            response_format: None,
         };
         let mut stream = match tokio::select! {
             biased;
