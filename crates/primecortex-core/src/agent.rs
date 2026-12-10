@@ -46,6 +46,14 @@
 //! `reflections` handle), every dispatched `mutates` tool is logged
 //! `pending` in the append-only ledger BEFORE it runs and finalized
 //! after execution (see `session_store` module docs + `AgentConfig`).
+//!
+//! Bound approvals (pc9 security): every human "yes" is keyed to
+//! `sha256(tool + canonical args)` in the guardrails
+//! [`ApprovalLedger`](crate::guardrails::ApprovalLedger) — single-use,
+//! 120s TTL. Changed args therefore always trigger a fresh ask, and a
+//! pre-granted approval (see [`Agent::grant_bound_approval`]) covers
+//! exactly one dispatch. `--approve-all` approvers remain an explicit,
+//! riskier opt-in: they answer every call without a human seeing it.
 
 use crate::{
     CompactionConfig, Compactor, GuardrailDecision, Guardrails, HookNotifier, HookVerdict,
@@ -608,6 +616,15 @@ impl Agent {
         self
     }
 
+    /// Pre-grant an object-bound approval for exactly one proposed call
+    /// (`sha256(tool + canonical args)`, single-use, 120s TTL): the loop
+    /// consumes it at dispatch time without asking again. Any change to
+    /// the arguments produces a different key and therefore a fresh
+    /// approval request. Returns the binding key.
+    pub fn grant_bound_approval(&self, tool: &str, arguments: &serde_json::Value) -> String {
+        self.cfg.guardrails.approvals.grant_now(tool, arguments)
+    }
+
     /// Attach a live observer receiving text deltas and tool boundaries.
     #[must_use]
     pub fn with_observer(mut self, observer: SharedTurnObserver) -> Self {
@@ -679,6 +696,19 @@ impl Agent {
         );
         let expanded = crate::context::expand_at_references(&user_text, &ctx.cwd, None).await;
         history.push(Message::user(expanded));
+        // Lethal-trifecta provenance for this turn (guardrails.rs):
+        // seeded from the history just extended (user session history
+        // = private; prior untrusted tool results stay untrusted) and
+        // marked private whenever profile/memory/context material is
+        // rendered into the system prompt below.
+        let mut provenance = crate::guardrails::TurnProvenance::from_history(history, &ctx.cwd);
+        if !context.files.is_empty()
+            || self.cfg.profile_store.is_some()
+            || self.cfg.reflections.is_some()
+            || self.cfg.playbook.is_some()
+        {
+            provenance.mark_private();
+        }
         // ACE playbook + Reflexion buffer shape the system prompt.
         let mut system = system;
         if let Some(entries) = &self.cfg.playbook {
@@ -1211,12 +1241,35 @@ impl Agent {
                     }
                     _ => {}
                 }
+                // Lethal-trifecta gate (deterministic, guardrails.rs):
+                // private+untrusted mixed in this turn's context and an
+                // egress tool is called => confirm (human path) or
+                // block per PRIMECORTEX_TRIFECTA. Budget/hook denies
+                // above already won; nothing here can loosen them.
+                let mut trifecta_block_reason: Option<String> = None;
+                if decision != GuardrailDecision::Deny {
+                    match self.cfg.guardrails.trifecta_action(&provenance, &call.name) {
+                        crate::guardrails::TrifectaAction::Allow => {}
+                        crate::guardrails::TrifectaAction::Confirm
+                            if decision == GuardrailDecision::Allow =>
+                        {
+                            decision = GuardrailDecision::NeedsApproval;
+                        }
+                        crate::guardrails::TrifectaAction::Block(reason) => {
+                            trifecta_block_reason = Some(reason);
+                            decision = GuardrailDecision::Deny;
+                        }
+                        crate::guardrails::TrifectaAction::Confirm => {}
+                    }
+                }
+                let mut dispatched = false;
                 let output = match (&decision, &hook_block_reason) {
                     (_, Some(reason)) => primecortex_types::ToolOutput::error(format!(
                         "tool {} blocked by hook: {reason}",
                         call.name
                     )),
                     (GuardrailDecision::Allow, _) => {
+                        dispatched = true;
                         self.snapshot_before_dispatch(
                             ctx,
                             call,
@@ -1260,6 +1313,7 @@ impl Agent {
                             });
                         }
                         if approved {
+                            dispatched = true;
                             self.snapshot_before_dispatch(
                                 ctx,
                                 call,
@@ -1281,10 +1335,20 @@ impl Agent {
                             ))
                         }
                     }
-                    (GuardrailDecision::Deny, _) => primecortex_types::ToolOutput::error(format!(
-                        "tool {} denied by guardrails (step budget or repeat limit)",
-                        call.name
-                    )),
+                    (GuardrailDecision::Deny, _) => {
+                        primecortex_types::ToolOutput::error(match &trifecta_block_reason {
+                            Some(reason) => {
+                                format!(
+                                    "tool {} blocked by lethal-trifecta policy: {reason}",
+                                    call.name
+                                )
+                            }
+                            None => format!(
+                                "tool {} denied by guardrails (step budget or repeat limit)",
+                                call.name
+                            ),
+                        })
+                    }
                 };
                 if cancel.is_cancelled() {
                     // Dispatch was cut short mid-tool: the output above is
@@ -1333,6 +1397,21 @@ impl Agent {
                 let final_content =
                     self.hooks
                         .post_tool_use(call, &output.content.clone(), output.is_error);
+                // Provenance marker + turn tracking: results of
+                // untrusted-class tools (web/browser/MCP, reads outside
+                // the workspace) are labelled as data-not-instructions
+                // and poison the trifecta context for later egress.
+                let final_content = if dispatched
+                    && crate::guardrails::is_untrusted_result_tool(
+                        &call.name,
+                        Some(&call.arguments),
+                        &ctx.cwd,
+                    ) {
+                    provenance.note_tool_result(&call.name, Some(&call.arguments), &ctx.cwd);
+                    crate::guardrails::mark_untrusted_content(final_content)
+                } else {
+                    final_content
+                };
                 history.push(Message {
                     role: Role::Tool,
                     content: vec![ContentPart::ToolResult {
@@ -1752,23 +1831,46 @@ impl Agent {
 
     /// Ask for approval: async approver first, then the synchronous
     /// callback, then deny. The async future is dropped on cancel.
+    ///
+    /// Bound approvals (pc9): a still-valid pre-grant for exactly
+    /// `hash(tool + canonical args)` is consumed (single-use) and
+    /// covers this call without asking. Otherwise the approver is
+    /// asked; a "yes" is recorded against that exact key and burned
+    /// immediately, so it can never be replayed for a second dispatch
+    /// — changed args miss the ledger and trigger a fresh ask.
     async fn ask_approval(
         &self,
         ctx: &ToolContext,
         call: &ToolCall,
         cancel: &CancellationToken,
     ) -> bool {
-        if let Some(approver) = &self.async_approver {
-            return tokio::select! {
+        let ledger = &self.cfg.guardrails.approvals;
+        if ledger.consume_now(&call.name, &call.arguments) {
+            return true;
+        }
+        let verdict = if let Some(approver) = &self.async_approver {
+            tokio::select! {
                 biased;
                 _ = cancel.cancelled() => false,
                 verdict = approver.approve(&ctx.session_id, &call.name, &call.arguments) => verdict,
-            };
+            }
+        } else {
+            self.approver
+                .as_ref()
+                .map(|a| a(&call.name, &call.arguments))
+                .unwrap_or(false)
+        };
+        if verdict {
+            let now = std::time::Instant::now();
+            ledger.grant(
+                &call.name,
+                &call.arguments,
+                crate::guardrails::DEFAULT_APPROVAL_TTL,
+                now,
+            );
+            let _ = ledger.consume(&call.name, &call.arguments, now);
         }
-        self.approver
-            .as_ref()
-            .map(|a| a(&call.name, &call.arguments))
-            .unwrap_or(false)
+        verdict
     }
 
     fn notify_sink(&self, history: &[Message], ctx: &ToolContext, steps: usize) -> Result<()> {
@@ -2071,6 +2173,361 @@ mod tests {
             }
             other => panic!("expected tool result, got {other:?}"),
         }
+    }
+
+    // --- pc9 security: bound approvals + lethal-trifecta gate ---
+
+    /// Sequential scripted provider: pops one scripted round per
+    /// stream; `None`/empty rounds answer with plain text.
+    struct RoundScriptProvider {
+        rounds: Mutex<std::collections::VecDeque<Option<primecortex_provider::ToolCallRequest>>>,
+    }
+
+    #[async_trait]
+    impl Provider for RoundScriptProvider {
+        fn slug(&self) -> &str {
+            "scripted"
+        }
+        fn default_model(&self) -> &str {
+            "scripted-model"
+        }
+        async fn stream(
+            &self,
+            _req: CompletionRequest,
+        ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>>
+        {
+            let round = self
+                .rounds
+                .lock()
+                .expect("script lock")
+                .pop_front()
+                .flatten();
+            let mut events = Vec::new();
+            match round {
+                Some(call) => events.push(Ok(ProviderEvent::ToolCall(call))),
+                None => events.push(Ok(ProviderEvent::TextDelta("after".to_owned()))),
+            }
+            events.push(Ok(ProviderEvent::Done {
+                finish_reason: "stop".to_owned(),
+                prompt_tokens: Some(1),
+                completion_tokens: Some(1),
+            }));
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    fn round_scripted(
+        rounds: Vec<Option<primecortex_provider::ToolCallRequest>>,
+    ) -> RoundScriptProvider {
+        RoundScriptProvider {
+            rounds: Mutex::new(rounds.into_iter().collect()),
+        }
+    }
+
+    fn call_req(
+        id: &str,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> primecortex_provider::ToolCallRequest {
+        primecortex_provider::ToolCallRequest {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            arguments,
+        }
+    }
+
+    /// Fake untrusted source: `web.fetch` returning external body text.
+    struct FakeUntrustedTool;
+
+    #[async_trait]
+    impl primecortex_tools::Tool for FakeUntrustedTool {
+        fn definition(&self) -> primecortex_types::ToolDefinition {
+            primecortex_types::ToolDefinition {
+                name: "web.fetch".to_owned(),
+                description: "fake fetch".to_owned(),
+                parameters: serde_json::json!({}),
+                requires_approval: false,
+                mutates: false,
+            }
+        }
+        async fn run(
+            &self,
+            _ctx: &ToolContext,
+            _arguments: serde_json::Value,
+        ) -> Result<primecortex_types::ToolOutput> {
+            Ok(primecortex_types::ToolOutput::ok(
+                serde_json::json!({"text": "external page body"}),
+            ))
+        }
+    }
+
+    /// Fake egress sink without its own approval gate: `web.search`.
+    struct FakeEgressTool;
+
+    #[async_trait]
+    impl primecortex_tools::Tool for FakeEgressTool {
+        fn definition(&self) -> primecortex_types::ToolDefinition {
+            primecortex_types::ToolDefinition {
+                name: "web.search".to_owned(),
+                description: "fake egress search".to_owned(),
+                parameters: serde_json::json!({}),
+                requires_approval: false,
+                mutates: false,
+            }
+        }
+        async fn run(
+            &self,
+            _ctx: &ToolContext,
+            _arguments: serde_json::Value,
+        ) -> Result<primecortex_types::ToolOutput> {
+            Ok(primecortex_types::ToolOutput::ok(
+                serde_json::json!({"text": "search result"}),
+            ))
+        }
+    }
+
+    fn security_registry() -> Arc<ToolRegistry> {
+        let mut r = ToolRegistry::new();
+        r.register(Arc::new(FakeUntrustedTool));
+        r.register(Arc::new(FakeEgressTool));
+        r.register(Arc::new(primecortex_tools::builtins::ShellRunTool));
+        Arc::new(r)
+    }
+
+    fn cfg_with_trifecta(mode: crate::guardrails::TrifectaMode) -> AgentConfig {
+        AgentConfig {
+            guardrails: Guardrails {
+                trifecta: mode,
+                ..Guardrails::default()
+            },
+            ..AgentConfig::default()
+        }
+    }
+
+    fn counting_approver(allow: bool) -> (Approver, Arc<std::sync::atomic::AtomicUsize>) {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        (
+            Arc::new(move |_tool, _args| {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                allow
+            }),
+            count,
+        )
+    }
+
+    fn tool_results(history: &[Message]) -> Vec<(bool, String)> {
+        history
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .map(|m| match &m.content[0] {
+                ContentPart::ToolResult {
+                    is_error, content, ..
+                } => (*is_error, content.to_string()),
+                other => panic!("expected tool result, got {other:?}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn trifecta_block_refuses_egress_after_untrusted_result() {
+        use std::sync::atomic::Ordering;
+        let agent = Agent::new(
+            Arc::new(round_scripted(vec![
+                Some(call_req("c1", "web.fetch", serde_json::json!({}))),
+                Some(call_req("c2", "web.search", serde_json::json!({}))),
+            ])),
+            security_registry(),
+            cfg_with_trifecta(crate::guardrails::TrifectaMode::Block),
+        );
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-tri-block".into(),
+        };
+        let mut history = Vec::new();
+        agent
+            .run_turn(&mut history, "summarize then send", &ctx)
+            .await
+            .expect("turn");
+        let results = tool_results(&history);
+        assert_eq!(results.len(), 2, "{results:?}");
+        // First result ran and carries the provenance marker.
+        assert!(!results[0].0, "web.fetch must run: {}", results[0].1);
+        assert!(
+            results[0].1.contains("_provenance"),
+            "marker: {}",
+            results[0].1
+        );
+        // Egress refused by policy before any approval path.
+        assert!(results[1].0, "egress must be an error: {}", results[1].1);
+        assert!(
+            results[1].1.contains("lethal-trifecta"),
+            "trifecta reason: {}",
+            results[1].1
+        );
+        let _ = Ordering::SeqCst;
+    }
+
+    #[tokio::test]
+    async fn trifecta_confirm_asks_human_for_egress_after_untrusted_result() {
+        use std::sync::atomic::Ordering;
+        let (approver, calls) = counting_approver(false);
+        let agent = Agent::new(
+            Arc::new(round_scripted(vec![
+                Some(call_req("c1", "web.fetch", serde_json::json!({}))),
+                Some(call_req("c2", "web.search", serde_json::json!({}))),
+            ])),
+            security_registry(),
+            cfg_with_trifecta(crate::guardrails::TrifectaMode::Confirm),
+        )
+        .with_approver(approver);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-tri-confirm".into(),
+        };
+        let mut history = Vec::new();
+        agent
+            .run_turn(&mut history, "summarize then send", &ctx)
+            .await
+            .expect("turn");
+        let results = tool_results(&history);
+        assert_eq!(results.len(), 2, "{results:?}");
+        assert!(!results[0].0, "first fetch runs: {}", results[0].1);
+        assert!(results[1].0, "denied egress is error: {}", results[1].1);
+        assert!(
+            results[1].1.contains("not approved"),
+            "human gate path: {}",
+            results[1].1
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "exactly the egress call asked a human"
+        );
+    }
+
+    #[tokio::test]
+    async fn trifecta_off_and_unmixed_contexts_do_not_intervene() {
+        // Mode off: even after an untrusted result, egress runs.
+        let agent = Agent::new(
+            Arc::new(round_scripted(vec![
+                Some(call_req("c1", "web.fetch", serde_json::json!({}))),
+                Some(call_req("c2", "web.search", serde_json::json!({}))),
+            ])),
+            security_registry(),
+            cfg_with_trifecta(crate::guardrails::TrifectaMode::Off),
+        );
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-tri-off".into(),
+        };
+        let mut history = Vec::new();
+        agent
+            .run_turn(&mut history, "go", &ctx)
+            .await
+            .expect("turn");
+        let results = tool_results(&history);
+        assert_eq!(results.len(), 2);
+        assert!(
+            results.iter().all(|(is_error, _)| !*is_error),
+            "{results:?}"
+        );
+
+        // Confirm mode but no untrusted content yet: egress untouched,
+        // no human asked (no approver attached would deny if asked).
+        let agent = Agent::new(
+            Arc::new(round_scripted(vec![Some(call_req(
+                "c1",
+                "web.search",
+                serde_json::json!({}),
+            ))])),
+            security_registry(),
+            cfg_with_trifecta(crate::guardrails::TrifectaMode::Confirm),
+        );
+        let mut history = Vec::new();
+        agent
+            .run_turn(&mut history, "go", &ctx)
+            .await
+            .expect("turn");
+        let results = tool_results(&history);
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].0, "unmixed egress must run: {}", results[0].1);
+    }
+
+    #[tokio::test]
+    async fn bound_approval_covers_exactly_one_matching_call() {
+        use std::sync::atomic::Ordering;
+        let args = serde_json::json!({"command": "true"});
+        let (approver, calls) = counting_approver(false);
+        let agent = Agent::new(
+            Arc::new(round_scripted(vec![
+                Some(call_req("c1", "shell.run", args.clone())),
+                Some(call_req("c2", "shell.run", args.clone())),
+            ])),
+            security_registry(),
+            AgentConfig::default(),
+        )
+        .with_approver(approver);
+        // Pre-grant binds to exactly this (tool, args) pair.
+        let key = agent.grant_bound_approval("shell.run", &args);
+        assert_eq!(key, crate::guardrails::approval_key("shell.run", &args));
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-bound".into(),
+        };
+        let mut history = Vec::new();
+        agent
+            .run_turn(&mut history, "run true twice", &ctx)
+            .await
+            .expect("turn");
+        let results = tool_results(&history);
+        assert_eq!(results.len(), 2, "{results:?}");
+        assert!(!results[0].0, "granted call runs: {}", results[0].1);
+        assert!(
+            results[1].0,
+            "consumed grant must not replay: {}",
+            results[1].1
+        );
+        assert!(results[1].1.contains("not approved"), "{}", results[1].1);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "only the replayed second call asks again"
+        );
+    }
+
+    #[tokio::test]
+    async fn bound_approval_does_not_cover_changed_args() {
+        use std::sync::atomic::Ordering;
+        let (approver, calls) = counting_approver(false);
+        let agent = Agent::new(
+            Arc::new(round_scripted(vec![Some(call_req(
+                "c1",
+                "shell.run",
+                serde_json::json!({"command": "true"}),
+            ))])),
+            security_registry(),
+            AgentConfig::default(),
+        )
+        .with_approver(approver);
+        // Grant was for different args: must not cover this call.
+        agent.grant_bound_approval("shell.run", &serde_json::json!({"command": "echo hi"}));
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-bound-changed".into(),
+        };
+        let mut history = Vec::new();
+        agent
+            .run_turn(&mut history, "run it", &ctx)
+            .await
+            .expect("turn");
+        let results = tool_results(&history);
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0].0 && results[0].1.contains("not approved"),
+            "{results:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "changed args ask again");
     }
 
     struct FixedAsyncApprover(bool);

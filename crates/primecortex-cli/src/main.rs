@@ -12,6 +12,7 @@
 //!   PRIMECORTEX_REASONING (default max)
 //!   PRIMECORTEX_DATA_DIR (session/memory/skills/schedule storage root)
 //!   PRIMECORTEX_TELEGRAM_BOT_TOKEN / _ALLOWED_CHAT_IDS / _API_BASE (`telegram` gateway only)
+//!   PRIMECORTEX_TRIFECTA (off|confirm|block; lethal-trifecta egress policy, default confirm)
 //!
 //! Without an API key the binary uses the deterministic fake provider
 //! so every command works offline in tests.
@@ -531,6 +532,11 @@ fn with_self_refine(mut cfg: AgentConfig, rounds: Option<usize>) -> AgentConfig 
 /// Approval policy for one invocation: `--approve-all` allows gated
 /// tools, `--deny-gated` denies, otherwise interactive terminal prompt
 /// when stdin is a TTY and silent deny elsewhere (headless-safe).
+///
+/// WARNING: `--approve-all` is the riskier mode — every gated call runs
+/// with no human ever seeing its arguments. It stays an explicit
+/// opt-in only; without it, approvals are bound per (tool, args),
+/// single-use, with a 120s TTL (see primecortex-core guardrails).
 fn approver_for(approve_all: bool, deny_gated: bool) -> primecortex_core::agent::Approver {
     if approve_all {
         approve_all_approver()
@@ -640,6 +646,9 @@ struct Flags {
     /// `$PRIMECORTEX_PROFILE`, else `rich`). Raw string here;
     /// validated by [`profile_or_exit2`] on agent-building commands.
     profile: Option<String>,
+    /// Include cwd context files in `skills audit` (`--context`:
+    /// AGENTS.md/SOUL.md/CLAUDE.md when present).
+    context: bool,
 }
 
 fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
@@ -779,6 +788,7 @@ fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
             "--save" => flags.save = true,
             "--autonomous" => flags.autonomous = true,
             "--harness" => flags.harness = true,
+            "--context" => flags.context = true,
             "--max-turns" => {
                 i += 1;
                 flags.max_turns = args.get(i).and_then(|v| v.parse().ok());
@@ -3524,9 +3534,120 @@ async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
             );
             Ok(())
         }
+        "audit" => {
+            // Usage: skills audit [<name>|all] [--context]
+            // Heuristic prose-malware scan (primecortex-skills::audit):
+            // SKILL.md bodies for one named skill or all installed
+            // skills, plus cwd AGENTS.md/SOUL.md/CLAUDE.md with
+            // --context. Exit 1 when any high finding exists, else 0.
+            // This is a pattern linter, NOT an antivirus verdict.
+            let target = flags
+                .positional
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "all".to_owned());
+            let root = skills_dir(&dir);
+            let mut files: Vec<PathBuf> = Vec::new();
+            if target == "all" {
+                if root.is_dir() {
+                    let mut entries: Vec<PathBuf> = Vec::new();
+                    let read = std::fs::read_dir(&root)
+                        .map_err(|e| anyhow::anyhow!("read skills dir {}: {e}", root.display()))?;
+                    for entry in read {
+                        entries.push(entry?.path());
+                    }
+                    entries.sort();
+                    for path in entries {
+                        if path.is_dir() {
+                            let candidate = path.join("SKILL.md");
+                            if candidate.is_file() {
+                                files.push(candidate);
+                            }
+                        } else if path.extension().is_some_and(|x| x == "md") {
+                            files.push(path);
+                        }
+                    }
+                }
+            } else {
+                if target.trim().is_empty()
+                    || target.contains('/')
+                    || target.contains('\\')
+                    || target == "."
+                    || target == ".."
+                {
+                    eprintln!("invalid skill name {target:?} (no path separators)");
+                    std::process::exit(2);
+                }
+                let folder = root.join(&target).join("SKILL.md");
+                let flat = root.join(format!("{target}.md"));
+                if folder.is_file() {
+                    files.push(folder);
+                } else if flat.is_file() {
+                    files.push(flat);
+                } else {
+                    eprintln!("skill {target:?} not found under {}", root.display());
+                    std::process::exit(1);
+                }
+            }
+            let mut findings: Vec<primecortex_skills::AuditFinding> = Vec::new();
+            for file in &files {
+                findings.extend(
+                    primecortex_skills::audit_skill_file(file)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?,
+                );
+            }
+            let mut scanned = files.len();
+            if flags.context {
+                let workdir = PathBuf::from(cwd(&flags));
+                for name in primecortex_skills::AUDIT_CONTEXT_FILES {
+                    let candidate = workdir.join(name);
+                    if candidate.is_file() {
+                        scanned += 1;
+                        findings.extend(
+                            primecortex_skills::audit_text_file(&candidate)
+                                .map_err(|e| anyhow::anyhow!("{e}"))?,
+                        );
+                    }
+                }
+            }
+            println!(
+                "skills audit: heuristic prose-malware scan \
+                 (pattern linter, not an antivirus verdict)"
+            );
+            for finding in &findings {
+                println!(
+                    "{}:{}: [{}] {}: {}",
+                    finding.file,
+                    finding.line,
+                    finding.severity.as_str(),
+                    finding.pattern,
+                    finding.excerpt
+                );
+            }
+            let high = findings
+                .iter()
+                .filter(|f| f.severity == primecortex_skills::AuditSeverity::High)
+                .count();
+            let medium = findings
+                .iter()
+                .filter(|f| f.severity == primecortex_skills::AuditSeverity::Medium)
+                .count();
+            let low = findings
+                .iter()
+                .filter(|f| f.severity == primecortex_skills::AuditSeverity::Low)
+                .count();
+            println!(
+                "scanned {scanned} file(s); findings: {} (high: {high}, medium: {medium}, low: {low})",
+                findings.len()
+            );
+            if high > 0 {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         other => {
             eprintln!(
-                "unknown skills subcommand: {other}\nusage: primecortex skills list|select \"<prompt>\"|promote <name> --score E|show <name>|extract <name> [--text TEXT|--file PATH]"
+                "unknown skills subcommand: {other}\nusage: primecortex skills list|select \"<prompt>\"|promote <name> --score E|show <name>|extract <name> [--text TEXT|--file PATH]|audit [<name>|all] [--context]"
             );
             std::process::exit(2);
         }
@@ -4875,7 +4996,7 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   memory recall \"<query>\" [--limit N]|add [--kind fact|preference|lesson|procedure|insight] \"<text>\"|lessons|list|reflect [--force]|insight add|edit|upvote|downvote <id>\n\
   reflect list [--session ID]|show <n>   (episodic reflection buffer, newest first; positional = session id or --session)\n\
   playbook list|show <id>|prune|curate   (ACE evolving playbook: heading/bullet/helpful/harmful; curate = curator cycle over fresh lessons)\n\
-  skills list|select \"<prompt>\"|promote <name> --score E|show <name>|extract <name> [--text TEXT|--file PATH] (extract writes one inactive candidate)\n\
+  skills list|select \"<prompt>\"|promote <name> --score E|show <name>|extract <name> [--text TEXT|--file PATH]|audit [<name>|all] [--context] (extract writes one inactive candidate; audit = heuristic prose-malware scan, exit 1 on high finding)\n\
   schedule list|next|add \"<label>\" \"<cron>\" \"<zone>\" \"<prompt>\"|run [--interval SECONDS] [--max-concurrent N] [--catch-up skip|once|catch-up] [--heartbeat SECONDS] [--approve-all|--deny-gated] [--data-dir DIR] [--fake]\n\
     wave <label=goal> [<label=goal> …] [--fake] [--cwd DIR] [--data-dir DIR]   (parallel subagents; bus transcript printed)\n\
   batch <prompts-file> [--output FILE|-] [--max-concurrent N] [--fake] [--cwd DIR] [--data-dir DIR]   (one prompt per line → JSONL)\n\
@@ -4888,7 +5009,7 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   rollback [--session ID] [--latest|<checkpoint-id>] [--cwd DIR]   (list/restore filesystem checkpoints)\n\
   eval|bench [--external] [--probe-only]|serve [--acp] [...flags]|acp [...flags]   (ACP stdio server; Dirigent launches `serve --acp`; bench --probe-only reports installed/not-installed per harness and exits 0)\n\
   telegram [--fake] [--data-dir DIR] [--cwd DIR] [--model M] [--approve-all|--deny-gated]   (Telegram bot gateway: long-poll getUpdates, mandatory PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS allowlist, token only from PRIMECORTEX_TELEGRAM_BOT_TOKEN; Ctrl-C stops)\n\
-Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_PROVIDER, PRIMECORTEX_REASONING, PRIMECORTEX_DATA_DIR, PRIMECORTEX_CONFIG, PRIMECORTEX_ROLE, PRIMECORTEX_MAX_CONTEXT_TOKENS, PRIMECORTEX_KEEP_RECENT, PRIMECORTEX_EMBEDDER, PRIMECORTEX_EMBEDDING_MODEL, PRIMECORTEX_PERSONALITY, PRIMECORTEX_PERSONALITY_FILE, PRIMECORTEX_LEARNING (0=off), PRIMECORTEX_EFFECT_LEDGER (0=off), PRIMECORTEX_PAGE_BUDGET, PRIMECORTEX_PROFILE (rich|minimal|bash-only), PRIMECORTEX_TELEGRAM_BOT_TOKEN, PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS, PRIMECORTEX_TELEGRAM_API_BASE, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION";
+Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_PROVIDER, PRIMECORTEX_REASONING, PRIMECORTEX_DATA_DIR, PRIMECORTEX_CONFIG, PRIMECORTEX_ROLE, PRIMECORTEX_MAX_CONTEXT_TOKENS, PRIMECORTEX_KEEP_RECENT, PRIMECORTEX_EMBEDDER, PRIMECORTEX_EMBEDDING_MODEL, PRIMECORTEX_PERSONALITY, PRIMECORTEX_PERSONALITY_FILE, PRIMECORTEX_LEARNING (0=off), PRIMECORTEX_EFFECT_LEDGER (0=off), PRIMECORTEX_PAGE_BUDGET, PRIMECORTEX_PROFILE (rich|minimal|bash-only), PRIMECORTEX_TELEGRAM_BOT_TOKEN, PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS, PRIMECORTEX_TELEGRAM_API_BASE, PRIMECORTEX_TRIFECTA=off|confirm|block (lethal-trifecta egress policy; --approve-all is explicit riskier opt-in), AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION";
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
