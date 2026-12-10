@@ -17,7 +17,11 @@ pub mod promotion;
 pub mod rank_eval;
 pub mod scenario;
 
-pub use bench::{BenchReport, ScenarioScore, run_scenarios};
+pub use bench::{
+    AgentDisclosure, ArtifactBenchOpts, ArtifactBenchReport, ArtifactRun, BenchReport,
+    CheatDisclosure, ElicitationBudget, HarnessProfile, ScenarioScore, SplitSummary,
+    run_artifact_scenarios, run_scenarios,
+};
 pub use cross_bench::{
     BenchScenario, ExternalHarness, FakeBenchRow, HarnessOutcome, run_external_scenario,
     run_fake_bench, which_binary,
@@ -33,4 +37,8 @@ pub use rank_eval::{
     FIXTURE_NOW, RankExpectation, RankOutcome, fixture_entries, rank_expectations, run_rank_eval,
     run_rank_eval_on,
 };
-pub use scenario::Scenario;
+pub use scenario::{
+    ArtifactCheck, ArtifactScenario, CheckResult, FakeScript, FakeToolCall, FixtureFile, Scenario,
+    Split, TraceInfo, collect_glob_matches, evaluate_check, fingerprint, glob_match,
+    max_consecutive_repeat, safe_join, walk_relative_files,
+};

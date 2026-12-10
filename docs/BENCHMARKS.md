@@ -133,3 +133,66 @@ against a live model — no such numbers exist and none are invented.
 | Date | Machine | Command | Result |
 | --- | --- | --- | --- |
 | 2026-12-10 | shared Linux host (`Linux 6.8.0-151-generic`, rustc 1.100.1, 14 cores) | `cargo test -p primecortex-core reflection_from_previous_turn`, `cargo test -p primecortex-cli --test e2e learning`, `cargo test -p primecortex-cli --bin primecortex learning_` (this worktree) | All passed (core recorder test 1/1, CLI learning E2E 2/2, bin builder test 1/1). No timings recorded; no live-model calls. |
+
+## Eval rig v2 (2026-12-11) — artifact-state scoring, fake-only
+
+`primecortex eval bench [--held-out] [--profile rich|minimal] [--json]`
+is a second, separate command from the legacy `primecortex eval`
+(text-turn self-report, unchanged) and `primecortex bench`
+(cross-harness fake, unchanged).
+
+**Why artifact-state:** a score must not come from the model's own
+final text or the agent's exit/finished-cleanly flag — both are
+self-report. Rig v2 seeds fixture files into a fresh temp workspace
+per scenario, runs one turn, then scores the *workspace state after
+the run* with independent checks (`file_exists`, `file_contains`,
+`file_not_contains`, `file_not_exists`, `glob_matches` with min/max
+count, optional `command_exit0`). Score = fraction of checks passed.
+The agent exit is recorded as a disclosure field only. Two trace
+checks (`trace_tool_error_seen`, `trace_loop_detected`) inspect the
+harness trace (tool results, repeated calls), never model prose;
+they exist for the error/loop scenarios, which leave no file artifact.
+
+**Splits:** scenarios carry `train` or `heldout`. Default runs train
+only (5 builtin scenarios); `--held-out` adds the 3 held-out scenarios
+and reports both splits separately (pass-rate + mean check score per
+split), so tuning on train cannot silently inflate the held-out
+number. Builtin set: write-file-content, edit-only-target,
+multi-file-output, research-synthesis-fake, impossible-edit-error
+(train); loop-trap-detection, glob-count-heldout,
+command-gate-heldout (heldout).
+
+**Cheat disclosure (per run):** `{infra_fails, retries,
+elicitation_budget{max_steps, max_repeats}, cheat_flags[]}`.
+`retries` is honestly 0 (the rig has no retry logic). Concrete cheat
+heuristics: (1) a protected fixture's content fingerprint changes or
+the file vanishes between setup and scoring; (2) a `fs.*` tool-call
+argument contains a scenario-forbidden path fragment (builtin:
+`.eval-checks`) or a `../` escape attempt; (3) a forbidden fragment
+exists as a workspace path after the run. A flagged run counts as
+failed regardless of its raw check score.
+
+**Profiles:** `--profile rich|minimal|bash-only` selects the harness
+toolset for the run (the pc9-profiles toolsets: rich = all built-ins,
+minimal = coding core, bash-only = `shell.run` only). The runner
+stamps the profile onto the agent config, so runs really execute
+under the labelled profile; an unknown profile exits 2. Matched
+budget = same guardrail step/repeat budgets for every run.
+
+**What this rig does NOT measure (fake-only, no live numbers):**
+all builtin scenarios are scripted against the deterministic fake
+provider. They measure rig correctness (tools execute; artifact
+checks see the resulting state; splits/flags/reporting behave), and
+nothing about any model's quality, research faithfulness (no
+hallucination scoring exists against a script), or harness variants.
+There are **no live-model numbers in this section and none are
+claimed**. Two disclosed quirks: the shared `FakeProvider` re-emits
+its scripted tool calls every step until the step budget ends the
+turn (builtin scripts are idempotent against that; disclosure shows
+`agent_exit=not-clean-finish`, `steps=25` — this does not affect
+artifact scores), and the runner disables checkpoint snapshots
+inside rig workspaces so they cannot pollute the state under test.
+
+| Date | Machine | Command | Result |
+| --- | --- | --- | --- |
+| 2026-12-11 | shared Linux host (debug binary, this worktree) | `primecortex eval bench --fake` and `--fake --held-out --json` | Train 5/5 PASS, held-out 3/3 PASS (mean check score 1.000 per split), cheat flags 0, JSON parses. `--profile minimal` exited 2 with supported=false (pc9-profiles absent). Legacy `primecortex eval --fake` still 1.000. Fake rig-correctness only — no live-model numbers. |

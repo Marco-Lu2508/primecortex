@@ -5020,6 +5020,132 @@ async fn cmd_refine(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `primecortex eval bench [--held-out] [--profile rich|minimal|bash-only]
+/// [--json] [--fake]` — artifact-state bench rig v2.
+///
+/// Scores post-run workspace state in a fresh temp dir per scenario
+/// (never model text, never the agent exit). Builtin scenarios are
+/// fake-scripted: this measures rig correctness, not model quality,
+/// and no live model is called on this path. Exit codes: 0 = every
+/// included run passed; 1 = some run failed (incl. cheat flags);
+/// 2 = unsupported profile (results were produced under the rich
+/// config and must not be cited as that profile's numbers).
+async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
+    // Bench-specific flags are peeled off here (not via `Flags`) so the
+    // legacy `eval`/`bench` flag surface stays untouched.
+    let mut include_held_out = false;
+    let mut json = false;
+    let mut profile_name = "rich".to_owned();
+    let mut rest: Vec<String> = Vec::new();
+    let mut i = 1; // args[0] == "bench"
+    while i < args.len() {
+        match args[i].as_str() {
+            "--held-out" => include_held_out = true,
+            "--json" => json = true,
+            "--profile" => {
+                i += 1;
+                profile_name = args.get(i).cloned().unwrap_or_default();
+            }
+            other => {
+                if let Some(v) = other.strip_prefix("--profile=") {
+                    profile_name = v.to_owned();
+                } else {
+                    rest.push(other.to_owned());
+                }
+            }
+        }
+        i += 1;
+    }
+    let Some(profile) = primecortex_eval::HarnessProfile::parse(&profile_name) else {
+        eprintln!("unknown --profile {profile_name:?} (expected rich|minimal|bash-only)");
+        std::process::exit(2);
+    };
+    let flags = parse_flags(&rest)?;
+    // Base provider is the deterministic fake; scenarios carrying a
+    // fake script override it per run inside the rig. Either way this
+    // command calls no live model (see BENCHMARKS.md, rig v2 section).
+    let provider = Arc::new(FakeProvider::text_only("ready"));
+    let cfg = flags_agent_config(&flags);
+    let opts = primecortex_eval::ArtifactBenchOpts {
+        include_held_out,
+        profile,
+    };
+    let report = primecortex_eval::run_artifact_scenarios(
+        provider,
+        registry(),
+        cfg,
+        &primecortex_eval::ArtifactScenario::builtin_v2(),
+        &opts,
+    )
+    .await;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report.to_json()).map_err(|e| anyhow::anyhow!("{e}"))?
+        );
+    } else {
+        println!(
+            "eval bench (artifact-state rig v2; builtin scenarios fake-scripted — \
+             rig correctness only, no live model)"
+        );
+        println!(
+            "profile: {} {}",
+            report.profile,
+            if report.profile_supported {
+                "(supported)"
+            } else {
+                "(UNSUPPORTED — see note)"
+            }
+        );
+        if let Some(note) = &report.profile_note {
+            eprintln!("profile note: {note}");
+        }
+        for run in &report.runs {
+            println!(
+                "{} [{}]: score={:.3} checks={}/{} {} ({} ms) agent_exit={}{}",
+                run.name,
+                run.split,
+                run.check_score,
+                run.checks_passed,
+                run.checks_total,
+                if run.passed { "PASS" } else { "FAIL" },
+                run.millis,
+                run.agent.exit,
+                if run.disclosure.cheat_flags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" cheat_flags={:?}", run.disclosure.cheat_flags)
+                },
+            );
+        }
+        println!(
+            "train: runs={} passed={} pass_rate={:.3} mean_check_score={:.3}",
+            report.train.runs,
+            report.train.passed,
+            report.train.pass_rate,
+            report.train.mean_check_score
+        );
+        if let Some(held) = &report.held_out {
+            println!(
+                "held_out: runs={} passed={} pass_rate={:.3} mean_check_score={:.3}",
+                held.runs, held.passed, held.pass_rate, held.mean_check_score
+            );
+        }
+        println!(
+            "mean_check_score: {:.3}  cheat_flags: {}",
+            report.mean_check_score, report.cheat_flags_total
+        );
+    }
+    if !report.profile_supported {
+        std::process::exit(2);
+    }
+    if report.runs.iter().any(|r| !r.passed) {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 const USAGE: &str = "usage: primecortex <command> [options]\n\
   run \"<prompt>\" [--cwd DIR] [--model M] [--reasoning E] [--role R] [--config FILE] [--profile rich|minimal|bash-only] [--max-context-tokens N] [--keep-recent N] [--approve-all|--deny-gated] [--data-dir DIR] [--fake] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD]\n\
   repl|chat [<session-id>] [--cwd DIR] [--model M] [--role R] [--config FILE] [--profile rich|minimal|bash-only] [--max-context-tokens N] [--data-dir DIR]   (alias: sessions resume <id>)\
@@ -5044,6 +5170,7 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   wave \"<prompt>\" [--agents N] [--cwd DIR] [--data-dir DIR] [--fake] [--profile rich|minimal|bash-only]   (parallel subagent wave, JSON outcomes; Ctrl-C cancels)\n\
   rollback [--session ID] [--latest|<checkpoint-id>] [--cwd DIR]   (list/restore filesystem checkpoints)\n\
   eval|bench [--external] [--probe-only]|serve [--acp] [...flags]|acp [...flags]   (ACP stdio server; Dirigent launches `serve --acp`; bench --probe-only reports installed/not-installed per harness and exits 0)\n\
+  eval bench [--held-out] [--profile rich|minimal|bash-only] [--json] [--fake]   (artifact-state bench rig v2: fresh temp workspace per scenario, file-state checks only; default train split only, --held-out adds heldout reported separately; profiles filter the scenario toolset; unknown profile exits 2)\n\
   telegram [--fake] [--data-dir DIR] [--cwd DIR] [--model M] [--approve-all|--deny-gated]   (Telegram bot gateway: long-poll getUpdates, mandatory PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS allowlist, token only from PRIMECORTEX_TELEGRAM_BOT_TOKEN; Ctrl-C stops)\n\
 Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_PROVIDER, PRIMECORTEX_REASONING, PRIMECORTEX_DATA_DIR, PRIMECORTEX_CONFIG, PRIMECORTEX_ROLE, PRIMECORTEX_MAX_CONTEXT_TOKENS, PRIMECORTEX_KEEP_RECENT, PRIMECORTEX_EMBEDDER, PRIMECORTEX_EMBEDDING_MODEL, PRIMECORTEX_PERSONALITY, PRIMECORTEX_PERSONALITY_FILE, PRIMECORTEX_LEARNING (0=off), PRIMECORTEX_EFFECT_LEDGER (0=off), PRIMECORTEX_PAGE_BUDGET, PRIMECORTEX_PROFILE (rich|minimal|bash-only), PRIMECORTEX_TELEGRAM_BOT_TOKEN, PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS, PRIMECORTEX_TELEGRAM_API_BASE, PRIMECORTEX_TRIFECTA=off|confirm|block (lethal-trifecta egress policy; --approve-all is explicit riskier opt-in), AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION";
 #[tokio::main]
@@ -5065,36 +5192,45 @@ async fn main() -> anyhow::Result<()> {
         "repl" | "chat" => cmd_repl(args).await?,
         "tui" => cmd_tui(args).await?,
         "eval" => {
-            let flags = parse_flags(args)?;
-            // Stable --profile semantics for eval callers: a known
-            // profile filters the scenario toolset below; an unknown
-            // value prints the unsupported message (with the list)
-            // and exits 2 — no panic, no silent rich fallback.
-            let profile = profile_or_exit2(&flags);
-            let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
-            let mut cfg = agent_config(flags.reasoning.as_deref());
-            cfg.profile = profile;
-            // Eval stays bit-stable by default; the learning layer
-            // joins only with an explicit paging budget (reflections
-            // off in eval — scores must not depend on run history).
-            if !learning_disabled()
-                && let Some(budget) = flags.page_budget.filter(|b| *b > 0).or_else(|| {
-                    env_nonempty("PRIMECORTEX_PAGE_BUDGET")
-                        .and_then(|v| v.parse::<usize>().ok().filter(|b| *b > 0))
-                })
-            {
-                cfg.paging_budget = Some(budget);
+            // `primecortex eval bench ...` is the artifact-state rig v2
+            // (separate command path below); bare `primecortex eval`
+            // keeps the legacy text-turn behaviour (with --profile).
+            let is_bench = args.first().map(String::as_str) == Some("bench");
+            if is_bench {
+                cmd_eval_bench(args).await?;
             }
-            let cwd = cwd(&flags);
-            let scenarios = Scenario::builtin();
-            let eval_tools = Arc::new(profiled_registry(&registry(), profile));
-            let report = run_scenarios(provider, eval_tools, cfg, cwd, &scenarios).await;
-            for s in &report.scores {
-                println!("{}: score={:.3} ({} ms)", s.name, s.score, s.millis);
-            }
-            println!("mean: {:.3}", report.mean);
-            if report.mean < 0.5 {
-                std::process::exit(1);
+            if !is_bench {
+                let flags = parse_flags(args)?;
+                // Stable --profile semantics for eval callers: a known
+                // profile filters the scenario toolset below; an unknown
+                // value prints the unsupported message (with the list)
+                // and exits 2 — no panic, no silent rich fallback.
+                let profile = profile_or_exit2(&flags);
+                let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
+                let mut cfg = agent_config(flags.reasoning.as_deref());
+                cfg.profile = profile;
+                // Eval stays bit-stable by default; the learning layer
+                // joins only with an explicit paging budget (reflections
+                // off in eval — scores must not depend on run history).
+                if !learning_disabled()
+                    && let Some(budget) = flags.page_budget.filter(|b| *b > 0).or_else(|| {
+                        env_nonempty("PRIMECORTEX_PAGE_BUDGET")
+                            .and_then(|v| v.parse::<usize>().ok().filter(|b| *b > 0))
+                    })
+                {
+                    cfg.paging_budget = Some(budget);
+                }
+                let cwd = cwd(&flags);
+                let scenarios = Scenario::builtin();
+                let eval_tools = Arc::new(profiled_registry(&registry(), profile));
+                let report = run_scenarios(provider, eval_tools, cfg, cwd, &scenarios).await;
+                for s in &report.scores {
+                    println!("{}: score={:.3} ({} ms)", s.name, s.score, s.millis);
+                }
+                println!("mean: {:.3}", report.mean);
+                if report.mean < 0.5 {
+                    std::process::exit(1);
+                }
             }
         }
         "serve" | "acp" => {
@@ -5397,5 +5533,91 @@ mod learning_builder_tests {
             ..Flags::default()
         });
         assert_eq!(cfg.profile, HarnessProfile::Minimal);
+    }
+}
+
+#[cfg(test)]
+mod eval_bench_tests {
+    //! CLI E2E for `primecortex eval bench` (artifact rig v2): spawns
+    //! the real binary with `--fake` only — no keys, no live calls.
+
+    fn bin() -> std::path::PathBuf {
+        // Compile-time location when cargo provides it (integration
+        // tests); otherwise walk up from this test binary to the
+        // `debug` dir cargo built the real binary into. Note the bin
+        // unit-test exe lives under `debug/build/<pkg>/<hash>/out/`,
+        // so a fixed two-parents hop does NOT land next to the binary.
+        if let Some(p) = option_env!("CARGO_BIN_EXE_primecortex") {
+            return std::path::PathBuf::from(p);
+        }
+        let exe = std::env::current_exe().expect("test exe");
+        for ancestor in exe.ancestors() {
+            if ancestor.file_name().is_some_and(|n| n == "debug") {
+                return ancestor.join("primecortex");
+            }
+        }
+        panic!("no debug dir above test exe {}", exe.display());
+    }
+
+    fn run_eval_bench(args: &[&str]) -> std::process::Output {
+        let mut cmd = std::process::Command::new(bin());
+        cmd.env_remove("PRIMECORTEX_API_KEY")
+            .env_remove("PRIMECORTEX_DATA_DIR")
+            .env_remove("PRIMECORTEX_CONFIG")
+            .args(["eval", "bench", "--fake", "--data-dir"])
+            .arg(std::env::temp_dir().join("pc-eval-bench-e2e-data"))
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        cmd.output().expect("spawn primecortex eval bench")
+    }
+
+    #[test]
+    fn eval_bench_fake_train_passes_and_json_parses() {
+        let out = run_eval_bench(&["--json"]);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "eval bench --json must exit 0, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(text.trim()).expect("stdout must be parseable JSON");
+        assert_eq!(parsed["rig"], "artifact-state-v2");
+        assert_eq!(parsed["provider_mode"], "fake-scripted");
+        assert_eq!(parsed["train"]["runs"], 5);
+        assert_eq!(parsed["train"]["passed"], 5);
+        assert!(parsed["held_out"].is_null(), "held_out absent by default");
+        assert_eq!(parsed["cheat_flags_total"], 0);
+    }
+
+    #[test]
+    fn eval_bench_held_out_adds_split_and_minimal_runs() {
+        let out = run_eval_bench(&["--held-out", "--json"]);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "held-out run must exit 0 on the fake set, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_str(text.trim()).expect("parseable JSON");
+        assert_eq!(parsed["held_out"]["runs"], 3);
+        assert_eq!(parsed["held_out"]["passed"], 3);
+
+        // minimal is a real profile since pc9-profiles merged: the
+        // fake train scenarios run under the minimal toolset and pass.
+        let out = run_eval_bench(&["--profile", "minimal", "--json"]);
+        assert!(
+            out.status.success(),
+            "minimal bench run must exit 0 on the fake set, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        let parsed: serde_json::Value =
+            serde_json::from_str(text.trim()).expect("json still printed");
+        assert_eq!(parsed["profile"], "minimal");
+        assert_eq!(parsed["profile_supported"], true);
+        assert_eq!(parsed["train"]["passed"], 5);
     }
 }
