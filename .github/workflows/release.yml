@@ -9,7 +9,9 @@ name: Release
 # the v0.1.0 tag. The Windows/macOS entries below are NEW and their
 # first runs are UNVERIFIED — the package step handles the `.exe`
 # suffix and PowerShell tar where needed, but nobody has published
-# from this matrix yet. Verify on the first tag before trusting it.
+# from this matrix yet. macOS Intel (x86_64) cross-builds on an ARM
+# macos-latest runner (macos-13 Intel runners are retired/requeued).
+# Verify on the first tag before trusting it.
 on:
   push:
     tags: ["v*"]
@@ -37,10 +39,10 @@ jobs:
             runner: windows-2025
             os: windows
           - target: aarch64-apple-darwin
-            runner: macos-14
+            runner: macos-latest
             os: macos
           - target: x86_64-apple-darwin
-            runner: macos-13
+            runner: macos-latest
             os: macos
     runs-on: ${{ matrix.runner }}
     steps:
