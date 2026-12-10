@@ -1269,9 +1269,13 @@ fn wave_runs_children_and_prints_outcomes() {
         "bus transcript section missing: {text}"
     );
 
-    // Bad spec is a usage error (exit 2), never a silent run.
+    // The one-prompt form treats a bare positional as a prompt (core
+    // wave semantics); the labelled form is forced with `--harness`,
+    // where a bad spec is a usage error (exit 2), never a silent run.
     let out = run(&data, &["wave", "kein-gleichzeichen", "--fake"]);
-    assert_eq!(out.status.code(), Some(2), "bad wave spec must exit 2");
+    assert!(out.status.success(), "bare wave prompt must run: {}", String::from_utf8_lossy(&out.stderr));
+    let out = run(&data, &["wave", "kein-gleichzeichen", "--harness", "--fake"]);
+    assert_eq!(out.status.code(), Some(2), "bad labelled wave spec must exit 2");
 
     let _ = std::fs::remove_dir_all(&data);
 }
