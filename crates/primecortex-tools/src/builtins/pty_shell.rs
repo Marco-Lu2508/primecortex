@@ -1,0 +1,571 @@
+//! Interactive PTY shell sessions (`shell.open`/`write`/`read`/`kill`).
+//!
+//! - Real PTY via `portable-pty` (workspace pin carries the MSRV note): a
+//!   login-ish `/bin/sh` (resp. `cmd` on Windows) runs attached to a
+//!   pseudo-terminal, so line editing, prompts and `pwd`/`cd` state behave
+//!   like a terminal instead of `shell.run`'s one-shot pipe.
+//! - `shell.open` and `shell.write` require approval (they execute code);
+//!   `shell.read`/`shell.kill` do not — reading/killing your own session
+//!   is not an escalation. All four are registered in `builtin_registry`.
+//! - Sessions are keyed by the owning agent `session_id`; a session can
+//!   only be read/written/killed from its owning session. Output is
+//!   buffered (ring capped at [`MAX_BUFFER_CHARS`]), consumed destructively
+//!   by `shell.read`, and secret-redacted like every tool output at the
+//!   agent loop (plus a local cap so a chatty process cannot flood memory).
+//! - The child environment is scrubbed exactly like `shell.run`
+//!   ([`super::shell::scrubbed_env`]) and `cwd` is confined to the
+//!   workspace ([`super::path::resolve_confined`]).
+//! - Cleanup: `shell.kill` kills the process group (SIGTERM, then SIGKILL
+//!   after a grace period on Unix) and reaps the child via a blocking
+//!   `wait` on a helper thread, so no zombie is left behind. Dropping the
+//!   registry (process exit) likewise kills every live session.
+
+use super::path::{
+    optional_string, optional_usize, relative_display, required_string, resolve_confined,
+    truncate_middle,
+};
+use super::shell::{is_secret_key, scrubbed_env};
+use crate::{Tool, ToolContext};
+use async_trait::async_trait;
+use portable_pty::{ChildKiller, CommandBuilder, NativePtySystem, PtySize, PtySystem};
+use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Hard cap on buffered (unread) output per session, in characters.
+const MAX_BUFFER_CHARS: usize = 200_000;
+/// Default `shell.read` wait budget when no output is pending (milliseconds).
+const DEFAULT_READ_WAIT_MS: u64 = 500;
+/// Hard cap on `shell.read` wait budget (milliseconds).
+const MAX_READ_WAIT_MS: u64 = 30_000;
+/// Grace period between SIGTERM and SIGKILL on `shell.kill` (Unix).
+const KILL_GRACE: Duration = Duration::from_millis(500);
+
+/// Reaped-child record: `(exit_code, signal_name)`.
+type ExitRecord = (u32, Option<String>);
+/// Shared exit-status slot (reader thread + tools poll it).
+type ExitSlot = Arc<Mutex<Option<ExitRecord>>>;
+/// The spawned PTY child process.
+type PtyChild = Box<dyn portable_pty::Child + Send + Sync>;
+
+/// One live PTY session. The reader thread owns the master reader and
+/// appends into `buffer`; the writer is behind a mutex so `shell.write`
+/// from any task can write without a dedicated thread.
+struct PtySession {
+    /// Owning agent session (access control).
+    owner: String,
+    /// Workspace-relative cwd display.
+    cwd_display: String,
+    /// Child pid (Unix process-group id == pid for a session leader).
+    pid: Option<u32>,
+    writer: Box<dyn Write + Send>,
+    killer: Box<dyn ChildKiller + Send + Sync>,
+    child: Option<PtyChild>,
+    buffer: Arc<Mutex<String>>,
+    /// Set by the reader thread on EOF; also set on kill before reaping.
+    eof: Arc<Mutex<bool>>,
+    /// Exit status once reaped (`exit_code` + `signal` text).
+    exit: ExitSlot,
+}
+
+impl PtySession {
+    /// Poll the child (non-blocking): record exit status when it ends.
+    fn poll_exit(&mut self) -> Option<ExitRecord> {
+        if let Ok(slot) = self.exit.lock() {
+            if let Some(exit) = &*slot {
+                return Some(exit.clone());
+            }
+        }
+        let child = self.child.as_mut()?;
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let record = (status.exit_code(), status.signal().map(str::to_owned));
+                if let Ok(mut slot) = self.exit.lock() {
+                    *slot = Some(record.clone());
+                }
+                Some(record)
+            }
+            Ok(None) => None,
+            Err(_) => None,
+        }
+    }
+
+    /// Kill the process group (Unix: SIGTERM, grace, SIGKILL) and reap.
+    /// Idempotent: a session that already exited is only reaped.
+    fn terminate(&mut self) {
+        if self.poll_exit().is_some() {
+            return;
+        }
+        kill_group(self.pid, true);
+        if !wait_reaped(&mut self.child, KILL_GRACE) {
+            kill_group(self.pid, false);
+            let _ = self.killer.kill();
+            wait_reaped(&mut self.child, Duration::from_secs(2));
+        }
+        if let Some(child) = self.child.as_mut() {
+            if let Ok(status) = child.wait() {
+                let record = (status.exit_code(), status.signal().map(str::to_owned));
+                if let Ok(mut slot) = self.exit.lock() {
+                    *slot = Some(record);
+                }
+            }
+        }
+        if let Ok(mut flag) = self.eof.lock() {
+            *flag = true;
+        }
+    }
+}
+
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        // Never leak a live shell (or a zombie) when the registry dies.
+        self.terminate();
+    }
+}
+
+/// Wait up to `budget` for the child to exit (polling `try_wait`).
+fn wait_reaped(child: &mut Option<PtyChild>, budget: Duration) -> bool {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        let done = match child.as_mut() {
+            Some(c) => matches!(c.try_wait(), Ok(Some(_))),
+            None => true,
+        };
+        if done || std::time::Instant::now() >= deadline {
+            return done;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Signal the child's process group (Unix) or the child itself.
+fn kill_group(pid: Option<u32>, graceful: bool) {
+    #[cfg(unix)]
+    {
+        let Some(pid) = pid else { return };
+        let sig = if graceful { 15 } else { 9 }; // SIGTERM, then SIGKILL
+        // SAFETY: plain FFI kill with constant args; ESRCH tolerated.
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        unsafe {
+            let _ = kill(-(pid as i32), sig);
+            let _ = kill(pid as i32, sig);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, graceful);
+    }
+}
+
+/// Spawn the platform shell on a fresh PTY inside `workdir`.
+fn spawn_shell(workdir: &std::path::Path) -> Result<PtySession> {
+    let pty_system = NativePtySystem::default();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|e| PrimeCortexError::Tool(format!("shell.open: openpty failed: {e}")))?;
+
+    let mut cmd = platform_shell();
+    cmd.env_clear();
+    for (key, value) in scrubbed_env() {
+        if !is_secret_key(&key) {
+            cmd.env(key, value);
+        }
+    }
+    // A dumb-but-stable terminal identity keeps prompts parseable and
+    // avoids full-screen escape storms in the buffered output.
+    cmd.env("TERM", "dumb");
+    cmd.env("PS1", "$ ");
+    cmd.cwd(workdir);
+
+    let child = pair
+        .slave
+        .spawn_command(cmd)
+        .map_err(|e| PrimeCortexError::Tool(format!("shell.open: spawn failed: {e}")))?;
+    drop(pair.slave);
+    let pid = child.process_id();
+    let killer = child.clone_killer();
+    let mut reader = pair
+        .master
+        .try_clone_reader()
+        .map_err(|e| PrimeCortexError::Tool(format!("shell.open: reader failed: {e}")))?;
+    let writer = pair
+        .master
+        .take_writer()
+        .map_err(|e| PrimeCortexError::Tool(format!("shell.open: writer failed: {e}")))?;
+    // `pair.master` (and its fd) is dropped here; reader/writer keep the
+    // slave side alive through the child. The reader thread must outlive
+    // the session: it ends on EOF when the child exits or is killed.
+
+    let buffer = Arc::new(Mutex::new(String::new()));
+    let eof = Arc::new(Mutex::new(false));
+    {
+        let buffer = Arc::clone(&buffer);
+        let eof = Arc::clone(&eof);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&chunk[..n]).into_owned();
+                        if let Ok(mut buf) = buffer.lock() {
+                            buf.push_str(&text);
+                            if buf.chars().count() > MAX_BUFFER_CHARS {
+                                let excess = buf.chars().count() - MAX_BUFFER_CHARS;
+                                let cut: String = buf.chars().skip(excess).collect();
+                                *buf = cut;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if let Ok(mut flag) = eof.lock() {
+                *flag = true;
+            }
+        });
+    }
+
+    Ok(PtySession {
+        owner: String::new(),
+        cwd_display: String::new(),
+        pid,
+        writer,
+        killer,
+        child: Some(child),
+        buffer,
+        eof,
+        exit: Arc::new(Mutex::new(None)),
+    })
+}
+
+/// Platform shell as a PTY command (`/bin/sh` resp. `cmd`).
+fn platform_shell() -> CommandBuilder {
+    #[cfg(windows)]
+    {
+        CommandBuilder::new("cmd")
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-i");
+        cmd
+    }
+}
+
+/// Live-session table shared by all four tools (one static registry,
+/// keyed by session id). Sessions die with `shell.kill` or process exit.
+static SESSIONS: Mutex<Option<HashMap<String, PtySession>>> = Mutex::new(None);
+
+fn with_sessions<R>(f: impl FnOnce(&mut HashMap<String, PtySession>) -> Result<R>) -> Result<R> {
+    let mut guard = SESSIONS
+        .lock()
+        .map_err(|_| PrimeCortexError::Tool("shell session table poisoned".to_owned()))?;
+    f(guard.get_or_insert_with(HashMap::new))
+}
+
+/// Resolve the session id argument, defaulting to the owning agent session.
+fn session_key(ctx: &ToolContext, arguments: &serde_json::Value) -> Result<String> {
+    match optional_string(arguments, "session")? {
+        Some(id) if !id.trim().is_empty() => Ok(id.trim().to_owned()),
+        _ => Ok(ctx.session_id.clone()),
+    }
+}
+
+/// Look up a session owned by `ctx` (ownership is enforced here).
+fn owned<'a>(
+    table: &'a mut HashMap<String, PtySession>,
+    ctx: &ToolContext,
+    key: &str,
+) -> Result<&'a mut PtySession> {
+    let session = table.get_mut(key).ok_or_else(|| {
+        PrimeCortexError::NotFound(format!(
+            "shell session {key:?} not found (open one with shell.open first)"
+        ))
+    })?;
+    if session.owner != ctx.session_id {
+        return Err(PrimeCortexError::PermissionDenied(format!(
+            "shell session {key:?} belongs to a different agent session"
+        )));
+    }
+    Ok(session)
+}
+
+/// `shell.open` — start an interactive PTY shell session.
+pub struct ShellOpenTool;
+
+#[async_trait]
+impl Tool for ShellOpenTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "shell.open".to_owned(),
+            description: "Open an interactive shell session on a real PTY (persistent cwd/env). \
+                 Requires approval. Returns a session id for shell.write/shell.read/shell.kill. \
+                 Secret-looking env vars are scrubbed; cwd is confined to the workspace."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "cwd": {"type": "string", "description": "Subdirectory to start in (default: workspace root)."},
+                    "session": {"type": "string", "description": "Session id (default: the agent session id)."}
+                },
+                "additionalProperties": false
+            }),
+            requires_approval: true,
+        }
+    }
+
+    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let key = session_key(ctx, &arguments)?;
+        let cwd_arg = optional_string(&arguments, "cwd")?;
+        let workdir = match &cwd_arg {
+            Some(sub) => resolve_confined(&ctx.cwd, sub)?,
+            None => resolve_confined(&ctx.cwd, ".")?,
+        };
+        let base = std::path::Path::new(&ctx.cwd)
+            .canonicalize()
+            .map_err(|e| PrimeCortexError::Storage(e.to_string()))?;
+        let display = relative_display(&base, &workdir);
+        let owner = ctx.session_id.clone();
+        // Spawn off the async runtime: PTY setup is blocking.
+        let spawned = tokio::task::spawn_blocking(move || spawn_shell(&workdir)).await;
+        let mut session = match spawned {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err(e),
+            Err(join) => {
+                return Err(PrimeCortexError::Tool(format!(
+                    "shell.open: spawn task failed: {join}"
+                )));
+            }
+        };
+        session.owner = owner;
+        session.cwd_display = display.clone();
+        let pid = session.pid;
+        with_sessions(|table| {
+            // Re-opening replaces the old shell; its Drop terminates it.
+            let _old = table.insert(key.clone(), session);
+            Ok(())
+        })?;
+        Ok(ToolOutput::ok(serde_json::json!({
+            "session": key,
+            "cwd": display,
+            "pid": pid,
+            "note": "interactive PTY shell started; use shell.write to send input and shell.read to collect output",
+        })))
+    }
+}
+
+/// `shell.write` — send input to a PTY session.
+pub struct ShellWriteTool;
+
+#[async_trait]
+impl Tool for ShellWriteTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "shell.write".to_owned(),
+            description: "Write input to an interactive PTY shell session (e.g. \
+                 \"echo hi\\n\" or \"exit\\n\"). Requires approval: input executes in the shell."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string", "description": "Session id from shell.open (default: the agent session id)."},
+                    "input": {"type": "string", "description": "Text to send to the shell stdin."}
+                },
+                "required": ["input"],
+                "additionalProperties": false
+            }),
+            requires_approval: true,
+        }
+    }
+
+    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let key = session_key(ctx, &arguments)?;
+        let input = required_string(&arguments, "input")?;
+        with_sessions(|table| {
+            let session = owned(table, ctx, &key)?;
+            let exited = session.eof.lock().map(|f| *f).unwrap_or(false);
+            if exited || session.poll_exit().is_some() {
+                return Err(PrimeCortexError::Tool(format!(
+                    "shell session {key:?} has already exited"
+                )));
+            }
+            session
+                .writer
+                .write_all(input.as_bytes())
+                .and_then(|()| session.writer.flush())
+                .map_err(|e| {
+                    PrimeCortexError::Tool(format!("shell.write to {key:?} failed: {e}"))
+                })?;
+            Ok(ToolOutput::ok(serde_json::json!({
+                "session": key,
+                "written_bytes": input.len(),
+            })))
+        })
+    }
+}
+
+/// `shell.read` — collect buffered output from a PTY session.
+pub struct ShellReadTool;
+
+#[async_trait]
+impl Tool for ShellReadTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "shell.read".to_owned(),
+            description: "Read buffered output from an interactive PTY shell session \
+                 (consumes it). Waits briefly for output when idle. Does not require \
+                 approval (reading your own session)."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string", "description": "Session id from shell.open (default: the agent session id)."},
+                    "wait_ms": {"type": "integer", "description": "How long to wait for output when idle, ms (default 500, max 30000)."},
+                    "max_chars": {"type": "integer", "description": "Maximum characters to return (default output cap)."}
+                },
+                "additionalProperties": false
+            }),
+            requires_approval: false,
+        }
+    }
+
+    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let key = session_key(ctx, &arguments)?;
+        let wait_ms = optional_usize(&arguments, "wait_ms")?
+            .unwrap_or(DEFAULT_READ_WAIT_MS as usize)
+            .min(MAX_READ_WAIT_MS as usize) as u64;
+        let max_chars = optional_usize(&arguments, "max_chars")?
+            .unwrap_or(30_000)
+            .clamp(1, MAX_BUFFER_CHARS);
+
+        // Clone the shared handles so the wait poll does not hold the
+        // session-table lock while sleeping.
+        let (buffer, eof, exit_slot) = with_sessions(|table| {
+            let session = owned(table, ctx, &key)?;
+            Ok((
+                Arc::clone(&session.buffer),
+                Arc::clone(&session.eof),
+                Arc::clone(&session.exit),
+            ))
+        })?;
+
+        let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
+        loop {
+            let pending = buffer.lock().map(|buf| buf.chars().count()).unwrap_or(0);
+            let done = eof.lock().map(|f| *f).unwrap_or(false);
+            if pending > 0 || done || std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let raw = {
+            let mut buf = buffer
+                .lock()
+                .map_err(|_| PrimeCortexError::Tool("shell.read: buffer poisoned".to_owned()))?;
+            std::mem::take(&mut *buf)
+        };
+        let (output, truncated) = truncate_middle(&raw, max_chars);
+        let exit = exit_slot
+            .lock()
+            .map(|slot| slot.clone())
+            .unwrap_or(None)
+            .or_else(|| {
+                with_sessions(|table| {
+                    let session = owned(table, ctx, &key)?;
+                    Ok(session.poll_exit())
+                })
+                .unwrap_or(None)
+            });
+        let exited = eof.lock().map(|f| *f).unwrap_or(false) || exit.is_some();
+        let cwd_display = with_sessions(|table| {
+            let session = owned(table, ctx, &key)?;
+            Ok(session.cwd_display.clone())
+        })
+        .unwrap_or_default();
+        Ok(ToolOutput::ok(serde_json::json!({
+            "session": key,
+            "cwd": cwd_display,
+            "output": output,
+            "truncated": truncated,
+            "exited": exited,
+            "exit_code": exit.as_ref().map(|(code, _)| *code),
+            "exit_signal": exit.as_ref().and_then(|(_, sig)| sig.clone()),
+        })))
+    }
+}
+
+/// `shell.kill` — terminate a PTY session (process group + reap).
+pub struct ShellKillTool;
+
+#[async_trait]
+impl Tool for ShellKillTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "shell.kill".to_owned(),
+            description: "Terminate an interactive PTY shell session: kills its process \
+                 group and reaps the child (no zombies). Does not require approval \
+                 (your own session)."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string", "description": "Session id from shell.open (default: the agent session id)."}
+                },
+                "additionalProperties": false
+            }),
+            requires_approval: false,
+        }
+    }
+
+    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let key = session_key(ctx, &arguments)?;
+        let mut removed = with_sessions(|table| {
+            let _session = owned(table, ctx, &key)?;
+            // Remove first so concurrent reads fail fast with NotFound;
+            // terminate() reaps outside the lock (blocking join).
+            Ok(table.remove(&key))
+        })?
+        .ok_or_else(|| {
+            PrimeCortexError::NotFound(format!(
+                "shell session {key:?} not found (open one with shell.open first)"
+            ))
+        })?;
+        // Blocking group-kill + reap off the async runtime.
+        let joined = tokio::task::spawn_blocking(move || {
+            removed.terminate();
+            let exit = removed.exit.lock().map(|slot| slot.clone()).unwrap_or(None);
+            drop(removed);
+            exit
+        })
+        .await;
+        let exit = match joined {
+            Ok(exit) => exit,
+            Err(join) => {
+                return Err(PrimeCortexError::Tool(format!(
+                    "shell.kill: reap task failed: {join}"
+                )));
+            }
+        };
+        Ok(ToolOutput::ok(serde_json::json!({
+            "session": key,
+            "killed": true,
+            "exit_code": exit.as_ref().map(|(code, _)| *code),
+            "exit_signal": exit.as_ref().and_then(|(_, sig)| sig.clone()),
+        })))
+    }
+}
+
+#[cfg(test)]
+#[path = "pty_shell_tests.rs"]
+mod tests;

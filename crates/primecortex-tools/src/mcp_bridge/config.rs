@@ -45,13 +45,59 @@ impl Exposure {
     }
 }
 
+/// How to reach an MCP server: a spawned stdio child or a remote
+/// streamable-HTTP endpoint. Serde shape (externally tagged, snake_case):
+/// `transport = "stdio"` (default) or
+/// `[servers.x.transport] kind = "http"` + `url = "http://…"`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum McpTransport {
+    /// Spawn `command` and speak over its stdio pipes (default).
+    #[default]
+    Stdio,
+    /// Streamable-HTTP endpoint (real `rmcp` transport, see
+    /// `McpClient::connect_http`). `auth_header` is a bearer token
+    /// value (without the `Bearer ` prefix); prefer `$VAR` expansion
+    /// via config conventions for secrets — values here are sent
+    /// verbatim, so keep them out of committed configs.
+    Http {
+        /// Full endpoint URL, e.g. `http://127.0.0.1:8000/mcp`.
+        url: String,
+        /// Optional bearer token sent as `Authorization: Bearer …`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_header: Option<String>,
+    },
+}
+
+impl McpTransport {
+    /// Whether this variant can connect today (both can).
+    #[must_use]
+    pub const fn is_supported(&self) -> bool {
+        true
+    }
+
+    /// Stable lowercase name for configs and diagnostics.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            McpTransport::Stdio => "stdio",
+            McpTransport::Http { .. } => "http",
+        }
+    }
+}
+
 /// One stdio MCP server: command + args + extra env.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct McpServerConfig {
     /// Server name (tool-name prefix: `mcp.<server>.<tool>`).
     pub name: String,
-    /// Executable to spawn (resolved on PATH by the client transport).
+    /// Executable to spawn (stdio only; resolved on PATH by the client
+    /// transport). Empty for HTTP servers.
+    #[serde(default)]
     pub command: String,
+    /// Transport for this server (stdio by default).
+    #[serde(default)]
+    pub transport: McpTransport,
     /// Arguments for the command.
     #[serde(default)]
     pub args: Vec<String>,
@@ -107,10 +153,21 @@ impl McpConfig {
                     server.name
                 )));
             }
-            if server.command.is_empty() {
-                return Err(PrimeCortexError::InvalidInput(format!(
-                    "mcp server {key:?} has an empty command"
-                )));
+            match &server.transport {
+                McpTransport::Stdio => {
+                    if server.command.is_empty() {
+                        return Err(PrimeCortexError::InvalidInput(format!(
+                            "mcp server {key:?} has an empty command"
+                        )));
+                    }
+                }
+                McpTransport::Http { url, .. } => {
+                    if !(url.starts_with("http://") || url.starts_with("https://")) {
+                        return Err(PrimeCortexError::InvalidInput(format!(
+                            "mcp server {key:?} http transport needs an http(s) url, got {url:?}"
+                        )));
+                    }
+                }
             }
         }
         Ok(())
@@ -179,6 +236,39 @@ secret_tool = "hidden"
         assert!(!Exposure::Deferred.is_supported());
         assert!(!Exposure::Codemode.is_supported());
         assert!(!Exposure::Hidden.is_supported());
+    }
+
+    #[test]
+    fn http_transport_parses_and_validates() {
+        let cfg = McpConfig::from_toml(
+            "[servers.remote]\nname=\"remote\"\n[servers.remote.transport]\nkind=\"http\"\nurl=\"http://127.0.0.1:8000/mcp\"\n",
+        )
+        .expect("http config must parse");
+        let remote = cfg.servers.get("remote").expect("remote");
+        assert_eq!(remote.transport.as_str(), "http");
+        assert!(remote.transport.is_supported());
+        assert!(matches!(
+            &remote.transport,
+            McpTransport::Http { url, .. } if url == "http://127.0.0.1:8000/mcp"
+        ));
+        // Default (no transport key) stays stdio.
+        let stdio_cfg = McpConfig::from_toml(SAMPLE).expect("stdio sample");
+        assert_eq!(
+            stdio_cfg
+                .servers
+                .get("echo")
+                .expect("echo")
+                .transport
+                .as_str(),
+            "stdio"
+        );
+        // Bad http url is rejected at validation, honestly.
+        let bad =
+            "[servers.r]\nname=\"r\"\n[servers.r.transport]\nkind=\"http\"\nurl=\"ftp://x/mcp\"\n";
+        assert!(matches!(
+            McpConfig::from_toml(bad),
+            Err(PrimeCortexError::InvalidInput(_))
+        ));
     }
 
     #[test]

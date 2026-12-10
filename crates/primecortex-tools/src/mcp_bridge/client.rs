@@ -11,13 +11,16 @@
 //!
 //! `rmcp` is pinned to 2.2.0: crates.io latest (3.13.0) requires
 //! rustc 1.88 while this workspace's MSRV is 1.85 (checked 2026-12-09);
-//! raise both together. Stdio only for now — streamable HTTP is a
-//! follow-up behind the same [`McpClient`] surface.
+//! raise both together. Both transports are real: stdio
+//! ([`McpClient::connect_stdio`]) and streamable HTTP over reqwest
+//! ([`McpClient::connect_http`], feature
+//! `transport-streamable-http-client-reqwest`); [`McpClient::connect`]
+//! dispatches on [`McpServerConfig::transport`].
 
 use super::super::builtins::scrubbed_env;
 use super::super::registry::ToolRegistry;
 use super::super::{Tool, ToolContext};
-use super::config::{Exposure, McpConfig, McpServerConfig};
+use super::config::{Exposure, McpConfig, McpServerConfig, McpTransport};
 use async_trait::async_trait;
 use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
 use rmcp::model::{
@@ -26,6 +29,9 @@ use rmcp::model::{
 };
 use rmcp::service::{Peer, RoleClient, RunningService};
 use rmcp::transport::TokioChildProcess;
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -84,6 +90,47 @@ impl McpClient {
             .await
             .map_err(|e| {
                 PrimeCortexError::Tool(format!("mcp {}: initialize failed: {e}", server.name))
+            })?;
+        Ok(Self { service, server })
+    }
+
+    /// Connect using `server.transport` (stdio or streamable HTTP).
+    pub async fn connect(server: McpServerConfig) -> Result<Self> {
+        match &server.transport {
+            McpTransport::Stdio => Self::connect_stdio(server).await,
+            McpTransport::Http { .. } => Self::connect_http(server).await,
+        }
+    }
+
+    /// Connect to a streamable-HTTP MCP endpoint (`transport.url`),
+    /// run the initialize handshake, return the client. The endpoint
+    /// URL is taken from the config as-is (trusted local config);
+    /// `auth_header` becomes `Authorization: Bearer …` when set.
+    pub async fn connect_http(server: McpServerConfig) -> Result<Self> {
+        let McpTransport::Http { url, auth_header } = &server.transport else {
+            return Self::connect_stdio(server).await;
+        };
+        let mut config = StreamableHttpClientTransportConfig::with_uri(url.clone());
+        if let Some(token) = auth_header {
+            if !token.is_empty() {
+                config = config.auth_header(token.clone());
+            }
+        }
+        let transport = StreamableHttpClientTransport::<reqwest_013::Client>::with_client(
+            reqwest_013::Client::new(),
+            config,
+        );
+        let client_info = InitializeRequestParams::new(
+            ClientCapabilities::default(),
+            Implementation::new("primecortex", env!("CARGO_PKG_VERSION")),
+        );
+        let service = rmcp::serve_client(client_info, transport)
+            .await
+            .map_err(|e| {
+                PrimeCortexError::Tool(format!(
+                    "mcp {}: http initialize failed for {url}: {e}",
+                    server.name
+                ))
             })?;
         Ok(Self { service, server })
     }
