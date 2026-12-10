@@ -23,6 +23,24 @@
 //! Token accounting is an estimate ([`estimate_tokens`]: chars/4, the
 //! usual rough heuristic) — providers report exact usage only per turn,
 //! and compaction must decide *before* the next model call.
+//!
+//! **Bookmarks (compaction hardening):** before anything is folded,
+//! [`extract_bookmarks`] pulls safety/rule sections out of the history
+//! — explicit `<!-- bookmark -->` sections first, then sections under
+//! bookmark-shaped headers (safety/security/rules, system prompt,
+//! profile preferences, SOUL/context files, …), then (fallback) whole
+//! leading system messages. The outcome carries them in
+//! [`CompactionOutcome::bookmarks`] and every compaction path
+//! (summarized, truncation fallback, legacy [`compact`]) re-inserts
+//! bookmarks that are not already verbatim in the kept head as their
+//! own `[bookmark]` system messages at a fixed position (right after
+//! the head, before the summary) — never summarized, never paraphrased.
+//! Caps: [`MAX_BOOKMARKS`] bookmarks of [`MAX_BOOKMARK_CHARS`] chars
+//! each; beyond the caps the earliest bookmarks win and the rest rely
+//! on the summary (documented loss, not a silent invention). The
+//! heuristic is intentionally conservative — unmarked prose is NOT a
+//! bookmark — so a safety sentence with no marker/header can still be
+//! folded; callers that need a guarantee mark sections explicitly.
 
 use futures::StreamExt;
 use primecortex_provider::routing::{ModelRole, ProviderRegistry};
@@ -135,6 +153,188 @@ pub struct CompactionOutcome {
     pub tokens_after: usize,
     /// Provider error detail when `mode` is the fallback (never a secret).
     pub fallback_reason: Option<String>,
+    /// Verbatim safety/rule sections extracted from the *input*
+    /// history before folding ([`extract_bookmarks`], capped at
+    /// [`MAX_BOOKMARKS`] × [`MAX_BOOKMARK_CHARS`]). Populated on every
+    /// path (including `None`): bookmarks already inside the kept head
+    /// are not duplicated into `history`, but are still listed here so
+    /// hosts can refill/audit them.
+    pub bookmarks: Vec<String>,
+}
+
+/// Maximum number of bookmarks carried through one compaction.
+pub const MAX_BOOKMARKS: usize = 3;
+/// Maximum chars per bookmark (char-boundary truncated; the first
+/// [`MAX_BOOKMARK_CHARS`] chars of an over-long section survive
+/// verbatim, the rest relies on the summary).
+pub const MAX_BOOKMARK_CHARS: usize = 2_000;
+/// Explicit in-message bookmark marker: the text from this marker to
+/// the next marker (or end of the message) is one bookmark, verbatim.
+pub const BOOKMARK_MARKER: &str = "<!-- bookmark -->";
+
+/// Header keywords (lowercase substrings) that make a section a
+/// bookmark candidate: safety/security rules, system-prompt and
+/// instruction blocks, profile preferences, SOUL/context sections.
+const BOOKMARK_HEADER_KEYWORDS: &[&str] = &[
+    "safety",
+    "security",
+    "guardrail",
+    "policy",
+    "policies",
+    "rules",
+    "system prompt",
+    "instructions",
+    "preferences",
+    "profile",
+    "soul",
+    "context files",
+    "constraint",
+];
+
+/// Fixed prefix of a re-inserted bookmark message (own message, never
+/// merged into the summary).
+const BOOKMARK_MESSAGE_PREFIX: &str = "[bookmark]\n";
+
+fn push_bookmark(out: &mut Vec<String>, raw: &str) {
+    if out.len() >= MAX_BOOKMARKS {
+        return;
+    }
+    let trimmed = raw.trim_end();
+    if trimmed.trim().is_empty() {
+        return;
+    }
+    let capped: String = trimmed.chars().take(MAX_BOOKMARK_CHARS).collect();
+    if !out.contains(&capped) {
+        out.push(capped);
+    }
+}
+
+/// Sections starting at an explicit [`BOOKMARK_MARKER`] (marker
+/// included verbatim, up to the next marker or end of message).
+fn explicit_bookmark_sections(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find(BOOKMARK_MARKER) {
+        let seg = &rest[pos..];
+        let end = seg[BOOKMARK_MARKER.len()..]
+            .find(BOOKMARK_MARKER)
+            .map_or(seg.len(), |i| i + BOOKMARK_MARKER.len());
+        out.push(seg[..end].trim_end().to_owned());
+        if end >= seg.len() {
+            break;
+        }
+        rest = &seg[end..];
+    }
+    out
+}
+
+fn is_section_header(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with('#') || (t.starts_with('[') && t.contains(']'))
+}
+
+fn is_bookmark_colon_header(line: &str) -> bool {
+    let t = line.trim();
+    t.ends_with(':') && t.chars().count() <= 80 && !t.to_ascii_lowercase().contains("http")
+}
+
+/// Whether `line` opens a bookmark section: a markdown/bracket header
+/// or a short `Keyword:` line carrying a bookmark keyword.
+fn is_bookmark_header(line: &str) -> bool {
+    if !is_section_header(line) && !is_bookmark_colon_header(line) {
+        return false;
+    }
+    let lower = line.to_ascii_lowercase();
+    BOOKMARK_HEADER_KEYWORDS.iter().any(|k| lower.contains(k))
+}
+
+/// Sections (header line included, verbatim) under bookmark headers;
+/// a section ends at the next markdown/bracket header.
+fn headed_bookmark_sections(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current: Option<String> = None;
+    for line in text.lines() {
+        if is_section_header(line) || is_bookmark_colon_header(line) {
+            if let Some(sec) = current.take() {
+                let sec = sec.trim_end().to_owned();
+                if !sec.is_empty() {
+                    out.push(sec);
+                }
+            }
+            if is_bookmark_header(line) {
+                current = Some(line.to_owned());
+            }
+            continue;
+        }
+        if let Some(sec) = &mut current {
+            sec.push('\n');
+            sec.push_str(line);
+        }
+    }
+    if let Some(sec) = current {
+        let sec = sec.trim_end().to_owned();
+        if !sec.is_empty() {
+            out.push(sec);
+        }
+    }
+    out
+}
+
+/// Extract bookmark sections from `history` before compaction.
+///
+/// Priority (document order inside each class, caps applied in this
+/// order): explicit [`BOOKMARK_MARKER`] sections, then sections under
+/// bookmark-shaped headers ([`is_bookmark_header`]), then — fallback
+/// for system messages with neither — the whole system message. At
+/// most [`MAX_BOOKMARKS`] entries of at most [`MAX_BOOKMARK_CHARS`]
+/// chars; duplicates (exact, after capping) are dropped. A message
+/// carrying an explicit marker contributes only its marked sections.
+#[must_use]
+pub fn extract_bookmarks(history: &[Message]) -> Vec<String> {
+    let mut explicit = Vec::new();
+    let mut headed = Vec::new();
+    let mut whole_system = Vec::new();
+    for m in history {
+        let text = m.plain_text();
+        if text.trim().is_empty() {
+            continue;
+        }
+        let marked = explicit_bookmark_sections(&text);
+        if !marked.is_empty() {
+            explicit.extend(marked);
+            continue;
+        }
+        let sections = headed_bookmark_sections(&text);
+        if !sections.is_empty() {
+            headed.extend(sections);
+        } else if m.role == Role::System {
+            whole_system.push(text);
+        }
+    }
+    let mut out = Vec::new();
+    for candidate in explicit.iter().chain(&headed).chain(&whole_system) {
+        push_bookmark(&mut out, candidate);
+        if out.len() >= MAX_BOOKMARKS {
+            break;
+        }
+    }
+    out
+}
+
+/// Bookmark messages to re-insert for `bookmarks`: every bookmark not
+/// already contained verbatim in the kept `head` becomes its own
+/// `[bookmark]` system message (fixed position: callers splice these
+/// right after the head, before any summary).
+fn bookmarks_to_insert(bookmarks: &[String], head: &[Message]) -> Vec<Message> {
+    let head_texts: Vec<String> = head.iter().map(Message::plain_text).collect();
+    bookmarks
+        .iter()
+        .filter(|b| {
+            let needle = b.trim();
+            !needle.is_empty() && !head_texts.iter().any(|h| h.contains(needle))
+        })
+        .map(|b| Message::system(format!("{BOOKMARK_MESSAGE_PREFIX}{b}")))
+        .collect()
 }
 
 /// Compact `history` to roughly `target_messages`, keeping the first
@@ -144,6 +344,12 @@ pub struct CompactionOutcome {
 /// Pure truncation layer: the "summary" quotes the middle verbatim
 /// (each message capped so the summary itself cannot blow up). Used by
 /// the hook path.
+///
+/// Bookmarks: sections from [`extract_bookmarks`] that are not already
+/// verbatim in the kept head are re-inserted as their own `[bookmark]`
+/// messages right after the head (before the summary). With bookmarks
+/// the result can exceed `target_messages` by at most
+/// [`MAX_BOOKMARKS`] — safety sections outrank the size target.
 #[must_use]
 pub fn compact(history: Vec<Message>, target_messages: usize) -> Vec<Message> {
     if history.len() <= target_messages || target_messages < 3 {
@@ -167,6 +373,7 @@ pub fn compact(history: Vec<Message>, target_messages: usize) -> Vec<Message> {
         }
     }
     let mut out: Vec<Message> = head.to_vec();
+    out.extend(bookmarks_to_insert(&extract_bookmarks(&history), head));
     out.push(Message::system(summary.trim_end().to_owned()));
     out.extend(tail.iter().cloned());
     out
@@ -285,6 +492,16 @@ impl Compactor {
         self.compact_inner(history, None).await
     }
 
+    /// Explicit bookmark-carrying compaction: identical to
+    /// [`Compactor::compact_if_needed`] (bookmarks are extracted and
+    /// re-inserted on every path — see the module docs), named so
+    /// hosts that refill/audit [`CompactionOutcome::bookmarks`] can
+    /// state the contract at the call site. Existing callers keep
+    /// compiling unchanged.
+    pub async fn compact_with_bookmarks(&self, history: Vec<Message>) -> CompactionOutcome {
+        self.compact_inner(history, None).await
+    }
+
     /// Like [`Compactor::compact_if_needed`] but honours a cancellation
     /// token while the summarizer streams (the agent loop passes its
     /// turn token). A cancelled summarization degrades to the
@@ -304,12 +521,14 @@ impl Compactor {
         cancel: Option<&CancellationToken>,
     ) -> CompactionOutcome {
         let tokens_before = estimate_tokens(&history);
+        let bookmarks = extract_bookmarks(&history);
         let unchanged = |history: Vec<Message>| CompactionOutcome {
             tokens_after: tokens_before,
             history,
             mode: CompactionMode::None,
             tokens_before,
             fallback_reason: None,
+            bookmarks: bookmarks.clone(),
         };
         if !self.cfg.enabled() || tokens_before <= self.cfg.max_context_tokens {
             return unchanged(history);
@@ -318,13 +537,16 @@ impl Compactor {
         if middle.is_empty() {
             return unchanged(history);
         }
+        let bookmark_msgs = bookmarks_to_insert(&bookmarks, &head);
         let transcript = render_transcript(&middle);
         if transcript.trim().is_empty() {
             return fallback_outcome(
                 head,
+                bookmark_msgs,
                 &middle,
                 tail,
                 tokens_before,
+                bookmarks,
                 "middle turns carry no text to summarize".to_owned(),
             );
         }
@@ -332,6 +554,7 @@ impl Compactor {
             Ok(Some(summary)) => {
                 let summary = cap_summary(&summary, self.cfg.max_summary_chars);
                 let mut out = head;
+                out.extend(bookmark_msgs);
                 out.push(Message::system(format!("{SUMMARY_PREFIX}{summary}")));
                 out.extend(tail);
                 let tokens_after = estimate_tokens(&out);
@@ -341,20 +564,25 @@ impl Compactor {
                     tokens_before,
                     tokens_after,
                     fallback_reason: None,
+                    bookmarks,
                 }
             }
             Ok(None) => fallback_outcome(
                 head,
+                bookmark_msgs,
                 &middle,
                 tail,
                 tokens_before,
+                bookmarks,
                 "compactor returned an empty summary".to_owned(),
             ),
             Err(e) => fallback_outcome(
                 head,
+                bookmark_msgs,
                 &middle,
                 tail,
                 tokens_before,
+                bookmarks,
                 format!("compactor unavailable ({e}); truncated instead"),
             ),
         }
@@ -397,14 +625,18 @@ impl Compactor {
     }
 }
 
-/// Truncation fallback: head + one capped quoted summary + newest tail,
-/// verbatim. Guaranteed to keep every tail turn (no silent loss) and,
-/// for a non-trivial middle, to shrink the estimated token count.
+/// Truncation fallback: head + bookmark messages + one capped quoted
+/// summary + newest tail, verbatim. Guaranteed to keep every tail turn
+/// (no silent loss) and, for a non-trivial middle, to shrink the
+/// estimated token count. Bookmarks ride along verbatim exactly like
+/// on the summarized path (fixed position after the head).
 fn fallback_outcome(
     head: Vec<Message>,
+    bookmark_msgs: Vec<Message>,
     middle: &[Message],
     tail: Vec<Message>,
     tokens_before: usize,
+    bookmarks: Vec<String>,
     reason: String,
 ) -> CompactionOutcome {
     let mut summary = String::from("[context compacted]\n");
@@ -420,6 +652,7 @@ fn fallback_outcome(
         }
     }
     let mut out = head;
+    out.extend(bookmark_msgs);
     out.push(Message::system(summary.trim_end().to_owned()));
     out.extend(tail);
     let tokens_after = estimate_tokens(&out);
@@ -429,6 +662,7 @@ fn fallback_outcome(
         tokens_before,
         tokens_after,
         fallback_reason: Some(reason),
+        bookmarks,
     }
 }
 
@@ -735,6 +969,154 @@ mod tests {
         assert_eq!(cap_summary("abcdef", 3), "abc");
         assert_eq!(cap_summary("abcdef", 0), "");
         assert_eq!(cap_summary("abc", 10), "abc");
+    }
+
+    const SAFETY_SENTENCE: &str =
+        "SAFETY-SENTENCE-42: never delete backups without explicit confirmation.";
+
+    fn history_with_safety_in_middle() -> Vec<Message> {
+        let mut history = long_history(10, 30);
+        history.insert(
+            5,
+            Message::user(format!(
+                "please note the rules below\n## Safety rules\n{SAFETY_SENTENCE}\nand keep this verbatim"
+            )),
+        );
+        history
+    }
+
+    #[tokio::test]
+    async fn safety_bookmark_survives_summarized_compaction_verbatim() {
+        let compactor = Compactor::with_providers(
+            vec![Arc::new(FakeProvider::text_only("a lossy summary"))],
+            CompactionConfig::with_budget(200, 4),
+        );
+        let out = compactor
+            .compact_with_bookmarks(history_with_safety_in_middle())
+            .await;
+        assert_eq!(out.mode, CompactionMode::Summarized, "{out:?}");
+        // Outcome carries the verbatim section.
+        assert!(
+            out.bookmarks.iter().any(|b| b.contains(SAFETY_SENTENCE)),
+            "bookmarks: {:?}",
+            out.bookmarks
+        );
+        // The exact safety sentence is in the output history, in its
+        // own never-summarized [bookmark] message (not the summary).
+        let bookmark_msgs: Vec<&Message> = out
+            .history
+            .iter()
+            .filter(|m| m.plain_text().starts_with("[bookmark]"))
+            .collect();
+        assert_eq!(bookmark_msgs.len(), 1, "{:?}", out.history.len());
+        assert!(
+            bookmark_msgs[0].plain_text().contains(SAFETY_SENTENCE),
+            "verbatim safety sentence must survive: {}",
+            bookmark_msgs[0].plain_text()
+        );
+        // Fixed position: head + bookmark + summary + tail(4).
+        assert_eq!(
+            out.history.len(),
+            1 + 1 + 1 + 4,
+            "got {}",
+            out.history.len()
+        );
+        assert!(out.history[1].plain_text().starts_with("[bookmark]"));
+        assert!(out.history[2].plain_text().contains("compacted summary"));
+    }
+
+    #[tokio::test]
+    async fn safety_bookmark_survives_truncation_fallback_verbatim() {
+        let compactor = Compactor::with_providers(
+            vec![Arc::new(FailProvider)],
+            CompactionConfig::with_budget(200, 4),
+        );
+        let out = compactor
+            .compact_if_needed(history_with_safety_in_middle())
+            .await;
+        assert_eq!(out.mode, CompactionMode::TruncatedFallback, "{out:?}");
+        assert!(
+            out.history
+                .iter()
+                .any(|m| m.plain_text().starts_with("[bookmark]")
+                    && m.plain_text().contains(SAFETY_SENTENCE)),
+            "fallback must also keep the bookmark verbatim: {:?}",
+            out.history
+                .iter()
+                .map(|m| m.plain_text())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn extract_bookmarks_marker_headers_and_system_fallback() {
+        // Explicit marker wins and is kept verbatim (marker included).
+        let history = vec![
+            Message::system("Du bist PrimeCortex."),
+            Message::user("hi\n<!-- bookmark --> ALWAYS-CITE-SOURCES-7: cite every claim."),
+            Message::user("## User profile preferences\n- prefers terse answers"),
+        ];
+        let bookmarks = extract_bookmarks(&history);
+        assert!(
+            bookmarks
+                .iter()
+                .any(|b| b.contains("ALWAYS-CITE-SOURCES-7")),
+            "{bookmarks:?}"
+        );
+        assert!(
+            bookmarks
+                .iter()
+                .any(|b| b.contains("prefers terse answers")),
+            "{bookmarks:?}"
+        );
+        // No marker/header in a system message: whole message is the
+        // (fallback) bookmark.
+        let history = vec![Message::system("just a system line")];
+        assert_eq!(
+            extract_bookmarks(&history),
+            vec!["just a system line".to_owned()]
+        );
+        // Plain prose without marker/header is not a bookmark.
+        let history = vec![Message::user("no rules here, just chat")];
+        assert!(extract_bookmarks(&history).is_empty());
+    }
+
+    #[test]
+    fn bookmark_caps_max_three_and_max_chars() {
+        let mut history = Vec::new();
+        for i in 0..5 {
+            history.push(Message::user(format!(
+                "## Safety rules {i}\nrule number {i} must hold"
+            )));
+        }
+        let bookmarks = extract_bookmarks(&history);
+        assert_eq!(bookmarks.len(), MAX_BOOKMARKS, "{bookmarks:?}");
+        assert!(bookmarks[0].contains("rule number 0"));
+        // Over-long section: capped at MAX_BOOKMARK_CHARS chars.
+        let long = "x".repeat(3_000);
+        let history = vec![Message::user(format!("## Safety rules\n{long}"))];
+        let bookmarks = extract_bookmarks(&history);
+        assert_eq!(bookmarks.len(), 1);
+        assert_eq!(bookmarks[0].chars().count(), MAX_BOOKMARK_CHARS);
+        assert!(bookmarks[0].starts_with("## Safety rules"));
+    }
+
+    #[test]
+    fn legacy_compact_reinserts_bookmarks_after_head() {
+        let mut history: Vec<Message> = (0..20)
+            .map(|i| Message::user(format!("turn {i}")))
+            .collect();
+        history.insert(
+            3,
+            Message::user(format!("## Safety rules\n{SAFETY_SENTENCE}")),
+        );
+        let out = compact(history, 6);
+        assert!(
+            out.iter().any(|m| m.plain_text().starts_with("[bookmark]")
+                && m.plain_text().contains(SAFETY_SENTENCE)),
+            "legacy compact must keep the bookmark verbatim: {:?}",
+            out.iter().map(|m| m.plain_text()).collect::<Vec<_>>()
+        );
     }
 
     #[test]

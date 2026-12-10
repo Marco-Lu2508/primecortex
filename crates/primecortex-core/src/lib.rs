@@ -28,8 +28,9 @@ pub use checkpoint::{
     affected_paths,
 };
 pub use compaction::{
-    CompactionConfig, CompactionMode, CompactionOutcome, Compactor, compact,
-    estimate_message_tokens, estimate_tokens,
+    BOOKMARK_MARKER, CompactionConfig, CompactionMode, CompactionOutcome, Compactor,
+    MAX_BOOKMARK_CHARS, MAX_BOOKMARKS, compact, estimate_message_tokens, estimate_tokens,
+    extract_bookmarks,
 };
 pub use context::{
     CONTEXT_FILE_NAMES, ContextFile, PERSONALITY_DEFAULT, PERSONALITY_FILE_ENV, SessionContext,
@@ -55,8 +56,9 @@ pub use profile::{
 };
 pub use redact::{REDACTED, RedactingHook, redact_str, redact_value};
 pub use refine::{
-    ProposedEdit, RefineOutcome, RefinePhase, Refiner, plan_refine_edit, prompt_with_harness_notes,
-    reflector_agent,
+    FrozenTextTurnScorer, ProposedEdit, REFINE_GATE_ENV_VAR, REFINE_GATE_EPSILON,
+    REFINE_GATE_REJECT_REASON, RefineGateVerdict, RefineOutcome, RefinePhase, RefineScorer,
+    Refiner, plan_refine_edit, prompt_with_harness_notes, reflector_agent,
 };
 pub use reflect::{
     MAX_REFLECTION_CHARS, MAX_REFLECTIONS_IN_PROMPT, REFLECTION_IMPORTANCE_THRESHOLD, Reflection,

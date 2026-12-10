@@ -4603,7 +4603,12 @@ fn cmd_harness(args: &[String]) -> anyhow::Result<()> {
 /// printed; the audit log records the apply. Without a parseable
 /// proposal the command exits 1 honestly (nothing applied).
 async fn cmd_refine(args: &[String]) -> anyhow::Result<()> {
-    let flags = parse_flags(args)?;
+    // `--no-gate` is scoped to this command (scanned here, not via the
+    // shared Flags parser): skip the held-out gate on apply. The env
+    // opt-out PRIMECORTEX_REFINE_GATE=0 is honoured by core as well.
+    let no_gate = args.iter().any(|a| a == "--no-gate");
+    let filtered: Vec<String> = args.iter().filter(|a| *a != "--no-gate").cloned().collect();
+    let flags = parse_flags(&filtered)?;
     let dir = data_dir(&flags);
     let harness = primecortex_core::HarnessState::open(&dir)
         .map_err(|e| anyhow::anyhow!("refine: open harness: {e}"))?;
@@ -4617,6 +4622,10 @@ async fn cmd_refine(args: &[String]) -> anyhow::Result<()> {
     };
     let mut history: Vec<primecortex_types::Message> = Vec::new();
     let mut refiner = primecortex_core::Refiner::new();
+    if no_gate {
+        refiner.set_gate_enabled(false);
+        println!("[refine:gate] held-out gate disabled (--no-gate)");
+    }
     let focus = flags
         .focus
         .clone()
@@ -4644,11 +4653,29 @@ async fn cmd_refine(args: &[String]) -> anyhow::Result<()> {
     let applied = refiner
         .apply_pending(&harness)
         .map_err(|e| anyhow::anyhow!("refine apply: {e}"))?;
+    if let Some(verdict) = &applied.gate {
+        println!(
+            "[refine:gate] {} baseline {:.2} candidate {:.2} epsilon {:.2}",
+            if verdict.accepted {
+                "passed"
+            } else {
+                "REJECTED"
+            },
+            verdict.baseline,
+            verdict.candidate,
+            verdict.epsilon
+        );
+    }
     println!(
         "[refine:apply] {} (audit: {})",
         applied.detail,
         applied.audit_id.as_deref().unwrap_or("(none)")
     );
+    if !applied.applied {
+        // Gate reject: a proposal existed but was refused — exit 1
+        // honestly (net harness state unchanged, reject audited).
+        std::process::exit(1);
+    }
     Ok(())
 }
 
@@ -4670,7 +4697,7 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   batch <prompts-file> [--output FILE|-] [--max-concurrent N] [--fake] [--cwd DIR] [--data-dir DIR]   (one prompt per line → JSONL)\n\
   daemon start|status|stop|attach [--data-dir DIR] [--interval SECONDS] [--daemon-heartbeat \"id|prompt|seconds\"]   (detached keep-alive; no systemd)\n\
   harness list|show <kind> [key]|rollback <audit-id>|audit [--data-dir DIR]   (continual harness CRUD; base prompt immutable)\n\
-  refine [--focus TEXT] [--fake] [--cwd DIR] [--data-dir DIR]   (two-phase harness refinement: plan + apply)\n\
+  refine [--focus TEXT] [--no-gate] [--fake] [--cwd DIR] [--data-dir DIR]   (two-phase harness refinement: plan + held-out-gated apply; PRIMECORTEX_REFINE_GATE=0 disables the gate)\n\
   schedule list|next|add \"<label>\" \"<cron>\" \"<zone>\" \"<prompt>\"|run [--interval SECONDS] [--max-concurrent N] [--catch-up skip|once|catch-up] [--heartbeat SECONDS] [--approve-all|--deny-gated] [--data-dir DIR] [--fake]\n\
   goal \"<text>\" [--session ID]|goal show [--session ID]|goal clear [--session ID]   (durable autonomy goal + goal turn)\n\
   wave \"<prompt>\" [--agents N] [--cwd DIR] [--data-dir DIR] [--fake]   (parallel subagent wave, JSON outcomes; Ctrl-C cancels)\n\

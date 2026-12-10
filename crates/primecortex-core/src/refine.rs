@@ -21,6 +21,33 @@
 //! harness refuses `BasePrompt` on every path); a pending proposal
 //! is single-process memory (a restart drops it — the audit log
 //! still records the plan attempt via the proposal text).
+//!
+//! **Held-out gate (apply hardening):** [`Refiner::apply_pending`]
+//! scores the pending edit *before* applying it: baseline (no edit)
+//! and candidate (edit overlaid) run through a [`RefineScorer`]; the
+//! edit is applied only when `candidate >= baseline - epsilon`,
+//! otherwise it is rejected with reason
+//! [`REFINE_GATE_REJECT_REASON`] and the rejection is audited
+//! (see [`Refiner::apply_pending`] for the apply+rollback audit
+//! mechanism — `HarnessState` exposes no append-only audit API).
+//! Opt-out: `Refiner::set_gate_enabled(false)`, CLI `--no-gate`, or
+//! `PRIMECORTEX_REFINE_GATE=0`.
+//!
+//! **Gate strength — honestly weak by default:** the shipped
+//! [`FrozenTextTurnScorer`] mirrors the frozen eval builtin
+//! `text-turn` scenario (primecortex-eval IST state: prompt "Say the
+//! word ready…", `must_contain=["ready"]`, `min_messages=2`) but
+//! answers with the deterministic fake (`"ready"`, as in
+//! `FakeProvider::text_only("ready")`), which ignores the prompt —
+//! so baseline and candidate score identically (1.0) and the default
+//! gate accepts prompt-neutral edits. It proves the seam
+//! (baseline/candidate/epsilon/verdict/audit/opt-outs) and catches
+//! only structural regressions (blank candidate prompt); it cannot
+//! detect semantic harm. The seam is the point: a real eval rig
+//! (parent task pc9-eval) plugs in by implementing [`RefineScorer`].
+//! `primecortex-core` deliberately does not depend on
+//! `primecortex-eval` (that crate depends on core — a cycle), so the
+//! frozen scenario is replicated here, not imported.
 
 use crate::harness::{ComponentKind, HarnessState};
 use crate::{Agent, AgentConfig, TurnOutcome};
@@ -56,32 +83,232 @@ pub struct RefineOutcome {
     /// Phase that ran.
     pub phase: RefinePhase,
     /// Proposed edit (plan: parsed or `None` when the model proposed
-    /// nothing parseable; apply: the edit that was applied).
+    /// nothing parseable; apply: the edit that was applied — or, on a
+    /// gate reject, the edit that was refused).
     pub edit: Option<ProposedEdit>,
-    /// Was anything mutated? (Plan never mutates.)
+    /// Was anything mutated? (Plan never mutates; a gate reject
+    /// leaves the harness net-unchanged, see `apply_pending`.)
     pub applied: bool,
-    /// Audit id of the apply mutation (`None` for plan / no-op apply).
+    /// Audit id of the apply mutation (`None` for plan / no-op apply;
+    /// for a gate reject: the rollback audit id, the rejection entry
+    /// being its predecessor in the log).
     pub audit_id: Option<String>,
     /// Raw model text / status detail.
     pub detail: String,
+    /// Held-out gate verdict (apply phase with the gate enabled;
+    /// `None` for plan / no pending edit / gate opted out).
+    pub gate: Option<RefineGateVerdict>,
+}
+
+/// Default held-out gate tolerance: an edit passes when
+/// `candidate >= baseline - REFINE_GATE_EPSILON`. `0.05` sits below
+/// one scoring step of the single frozen scenario (0.5), so with the
+/// default scorer the gate is effectively strict, while a future
+/// multi-scenario mean gets a small tolerance for noise.
+pub const REFINE_GATE_EPSILON: f32 = 0.05;
+/// Env var disabling the held-out gate when set to `0`
+/// (`PRIMECORTEX_REFINE_GATE=0`).
+pub const REFINE_GATE_ENV_VAR: &str = "PRIMECORTEX_REFINE_GATE";
+/// Reject reason recorded in the outcome detail on a gate reject.
+pub const REFINE_GATE_REJECT_REASON: &str = "held-out regression";
+
+/// Held-out gate verdict for one apply attempt.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RefineGateVerdict {
+    /// Score without the edit (same run, same scorer).
+    pub baseline: f32,
+    /// Score with the edit overlaid.
+    pub candidate: f32,
+    /// Tolerance that was applied (`candidate >= baseline - epsilon`).
+    pub epsilon: f32,
+    /// Whether the edit was allowed through.
+    pub accepted: bool,
+}
+
+/// Scorer seam for the held-out gate: score the harness state with
+/// (`Some(edit)`) or without (`None`, the baseline) one pending
+/// edit, in `0.0..=1.0` (values are clamped; non-finite scores count
+/// as `0.0`). Implementations must be deterministic for a given
+/// (harness, edit) pair — baseline and candidate are compared within
+/// the same run. The production eval rig plugs in here.
+pub trait RefineScorer: Send + Sync {
+    /// Mean scenario score (`0.0..=1.0`) for the given state.
+    fn score(&self, harness: &HarnessState, edit: Option<&ProposedEdit>) -> f32;
+}
+
+/// Default gate scorer: the frozen `text-turn` eval scenario
+/// (primecortex-eval builtin, IST state) answered by the
+/// deterministic fake. **Weak by construction** — the fake ignores
+/// the prompt, so this scorer is prompt-insensitive (see module
+/// docs); it exists to wire the gate seam end-to-end, not to judge
+/// edit quality.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FrozenTextTurnScorer;
+
+/// Frozen scenario prompt (mirror of eval `Scenario::builtin()`).
+const FROZEN_TEXT_TURN_PROMPT: &str = "Say the word ready and nothing else is required.";
+/// Frozen scenario needles (mirror of eval `must_contain`).
+const FROZEN_TEXT_TURN_MUST_CONTAIN: &[&str] = &["ready"];
+/// Frozen scenario minimum transcript length (mirror of eval).
+const FROZEN_TEXT_TURN_MIN_MESSAGES: usize = 2;
+/// Deterministic fake response (mirrors `FakeProvider::text_only("ready")`).
+const FROZEN_FAKE_RESPONSE: &str = "ready";
+
+/// Candidate system prompt: base prompt + prompt notes, with a
+/// prompt-notes `edit` overlaid in memory (other kinds do not reach
+/// the prompt in this code path and stay gate-neutral here).
+fn candidate_system_prompt(harness: &HarnessState, edit: Option<&ProposedEdit>) -> String {
+    let base = harness.base_prompt().unwrap_or_default();
+    let mut notes: Vec<(String, String)> = harness
+        .list_prompt_notes()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|slug| {
+            harness
+                .read_prompt_note(&slug)
+                .ok()
+                .flatten()
+                .map(|text| (slug, text))
+        })
+        .collect();
+    if let Some(edit) = edit.filter(|e| e.kind == ComponentKind::PromptNotes) {
+        match notes.iter_mut().find(|(slug, _)| *slug == edit.key) {
+            Some(slot) => slot.1.clone_from(&edit.value),
+            None => notes.push((edit.key.clone(), edit.value.clone())),
+        }
+        notes.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    if notes.is_empty() {
+        return base;
+    }
+    let mut out = format!("{base}\n\n[harness prompt notes]");
+    for (slug, text) in &notes {
+        out.push_str(&format!("\n- {slug}: {}", text.trim()));
+    }
+    out
+}
+
+/// Score the frozen text-turn scenario exactly like eval's
+/// `Scenario::score` (hits = matching needles + transcript-length
+/// check, over the same total), with the fake response and a
+/// simulated 2-message transcript. A blank candidate prompt is a
+/// structural regression and scores `0.0`.
+fn frozen_text_turn_score(_scenario_prompt: &str, candidate_prompt: &str) -> f32 {
+    if candidate_prompt.trim().is_empty() {
+        return 0.0;
+    }
+    let lower = FROZEN_FAKE_RESPONSE.to_ascii_lowercase();
+    let mut hits = 0usize;
+    let mut total = 0usize;
+    for needle in FROZEN_TEXT_TURN_MUST_CONTAIN {
+        total += 1;
+        if lower.contains(&needle.to_ascii_lowercase()) {
+            hits += 1;
+        }
+    }
+    total += 1;
+    let simulated_transcript_len = 2usize;
+    if simulated_transcript_len >= FROZEN_TEXT_TURN_MIN_MESSAGES {
+        hits += 1;
+    }
+    if total == 0 {
+        return 1.0;
+    }
+    hits as f32 / total as f32
+}
+
+impl RefineScorer for FrozenTextTurnScorer {
+    fn score(&self, harness: &HarnessState, edit: Option<&ProposedEdit>) -> f32 {
+        // The fake responder ignores both the scenario prompt and the
+        // candidate system prompt — exactly the documented weakness.
+        frozen_text_turn_score(
+            FROZEN_TEXT_TURN_PROMPT,
+            &candidate_system_prompt(harness, edit),
+        )
+    }
+}
+
+/// Whether an env value disables the gate (`"0"`, trimmed).
+fn gate_disabled_by_env_value(value: Option<&str>) -> bool {
+    matches!(value, Some(v) if v.trim() == "0")
+}
+
+fn sanitize_score(score: f32) -> f32 {
+    if score.is_finite() {
+        score.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 /// System prompt for the reflector (plan-phase) agent.
 pub const REFLECTOR_SYSTEM: &str = "You are a harness reflector. A user may ask to refine one part of your own operating harness (prompt notes, memory, skills, or subagent goals). Propose the SMALLEST relevant edit only — never rewrite everything, never propose changing the base system prompt (it is immutable). Reply with exactly one block:\nREFINE-EDIT:\nkind: <prompt_notes|memory|skills|subagents>\nkey: <entry key>\nvalue: <full replacement text>\nrationale: <one line>\nEND-REFINE-EDIT\nIf no edit is warranted, reply with exactly: NO-EDIT";
 
 /// Holds at most one pending proposal between plan and apply.
-#[derive(Debug, Default)]
 pub struct Refiner {
     pending: Option<ProposedEdit>,
     /// Text the plan phase produced (for audit/display).
     last_plan_text: String,
+    /// Held-out gate master switch (env `PRIMECORTEX_REFINE_GATE=0`
+    /// overrides to off at apply time, see [`Refiner::gate_enabled`]).
+    gate_enabled: bool,
+    /// Gate tolerance (`candidate >= baseline - epsilon`).
+    gate_epsilon: f32,
+    /// Gate scorer (default: [`FrozenTextTurnScorer`], weak — see
+    /// module docs; swap via [`Refiner::with_gate_scorer`]).
+    scorer: Arc<dyn RefineScorer>,
+}
+
+impl Default for Refiner {
+    fn default() -> Self {
+        Self {
+            pending: None,
+            last_plan_text: String::new(),
+            gate_enabled: true,
+            gate_epsilon: REFINE_GATE_EPSILON,
+            scorer: Arc::new(FrozenTextTurnScorer),
+        }
+    }
 }
 
 impl Refiner {
-    /// A fresh refiner with nothing pending.
+    /// A fresh refiner with nothing pending (held-out gate on,
+    /// default [`FrozenTextTurnScorer`], epsilon
+    /// [`REFINE_GATE_EPSILON`]).
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Swap the held-out gate scorer (e.g. a real eval rig).
+    #[must_use]
+    pub fn with_gate_scorer(mut self, scorer: Arc<dyn RefineScorer>) -> Self {
+        self.scorer = scorer;
+        self
+    }
+
+    /// Enable/disable the held-out gate for this refiner (the env
+    /// opt-out [`REFINE_GATE_ENV_VAR`] still applies on top).
+    pub fn set_gate_enabled(&mut self, enabled: bool) {
+        self.gate_enabled = enabled;
+    }
+
+    /// Set the gate tolerance (finite, clamped to `0.0..=1.0`;
+    /// non-finite/negative input becomes `0.0` — strict).
+    pub fn set_gate_epsilon(&mut self, epsilon: f32) {
+        self.gate_epsilon = if epsilon.is_finite() && epsilon > 0.0 {
+            epsilon.min(1.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Effective gate state: master switch AND env not disabling
+    /// (`PRIMECORTEX_REFINE_GATE=0`).
+    #[must_use]
+    pub fn gate_enabled(&self) -> bool {
+        self.gate_enabled
+            && !gate_disabled_by_env_value(std::env::var(REFINE_GATE_ENV_VAR).ok().as_deref())
     }
 
     /// The pending proposal, if any.
@@ -118,12 +345,30 @@ impl Refiner {
             applied: false,
             audit_id: None,
             detail: out.text,
+            gate: None,
         })
     }
 
     /// Run the **apply phase** at a turn boundary: apply the pending
-    /// edit exactly as proposed (audited, trigger `"refine:apply"`).
-    /// No pending proposal ⇒ honest no-op (`applied: false`).
+    /// edit exactly as proposed (audited, trigger `"refine:apply"`),
+    /// after the held-out gate. No pending proposal ⇒ honest no-op
+    /// (`applied: false`).
+    ///
+    /// **Gate:** baseline (`score(None)`) and candidate
+    /// (`score(Some(edit))`) are computed in this same run; the edit
+    /// is applied only when `candidate >= baseline - epsilon`.
+    /// On a reject the outcome is `applied: false` with detail
+    /// naming [`REFINE_GATE_REJECT_REASON`] and the verdict in
+    /// [`RefineOutcome::gate`]. The rejection is audited through the
+    /// harness: `HarnessState` has no append-only/audit-only API in
+    /// this crate's allowed surface, so the reject path applies the
+    /// edit under trigger `"refine:gate-reject"` and immediately
+    /// rolls that audit id back — the log shows both entries and the
+    /// harness ends net-unchanged (single-process assumption, see
+    /// `harness.rs`). If that audit apply itself fails, the error
+    /// propagates (the pending edit is consumed either way, exactly
+    /// like a failed apply). Opt-outs: [`Self::set_gate_enabled`],
+    /// CLI `--no-gate`, `PRIMECORTEX_REFINE_GATE=0`.
     pub fn apply_pending(&mut self, harness: &HarnessState) -> Result<RefineOutcome> {
         let Some(edit) = self.pending.take() else {
             return Ok(RefineOutcome {
@@ -132,15 +377,54 @@ impl Refiner {
                 applied: false,
                 audit_id: None,
                 detail: "no pending proposal (run the plan phase first)".to_owned(),
+                gate: None,
             });
         };
+        let mut gate: Option<RefineGateVerdict> = None;
+        if self.gate_enabled() {
+            let baseline = sanitize_score(self.scorer.score(harness, None));
+            let candidate = sanitize_score(self.scorer.score(harness, Some(&edit)));
+            let accepted = candidate + self.gate_epsilon >= baseline;
+            let verdict = RefineGateVerdict {
+                baseline,
+                candidate,
+                epsilon: self.gate_epsilon,
+                accepted,
+            };
+            if !accepted {
+                let entry = apply_edit(harness, &edit, "refine:gate-reject")?;
+                let rollback = harness.rollback(&entry.id, "refine:gate-reject")?;
+                return Ok(RefineOutcome {
+                    phase: RefinePhase::Apply,
+                    edit: Some(edit),
+                    applied: false,
+                    audit_id: Some(rollback.id),
+                    detail: format!(
+                        "rejected by held-out gate ({REFINE_GATE_REJECT_REASON}): \
+                         candidate {candidate:.2} < baseline {baseline:.2} - epsilon {:.2}; \
+                         edit not applied (audited as {}, rolled back — net harness state unchanged)",
+                        self.gate_epsilon, entry.id
+                    ),
+                    gate: Some(verdict),
+                });
+            }
+            gate = Some(verdict);
+        }
         let entry = apply_edit(harness, &edit, "refine:apply")?;
+        let detail = match &gate {
+            Some(v) => format!(
+                "applied and audited as {}; held-out gate passed (baseline {:.2}, candidate {:.2}, epsilon {:.2})",
+                entry.id, v.baseline, v.candidate, v.epsilon
+            ),
+            None => format!("applied and audited as {}", entry.id),
+        };
         Ok(RefineOutcome {
             phase: RefinePhase::Apply,
             edit: Some(edit),
             applied: true,
             audit_id: Some(entry.id.clone()),
-            detail: format!("applied and audited as {}", entry.id),
+            detail,
+            gate,
         })
     }
 
@@ -361,6 +645,153 @@ mod tests {
         let edit = parse_proposed_edit(GOOD_PLAN).expect("good block");
         assert_eq!(edit.kind, ComponentKind::Memory);
         assert_eq!(edit.rationale, "user asked for brevity");
+    }
+
+    /// Mock scorer seam: fixed baseline/candidate scores. This is
+    /// how the reject path is proven — the shipped fake scorer
+    /// cannot lower a score (see module docs on gate strength).
+    struct MapScorer {
+        baseline: f32,
+        candidate: f32,
+    }
+
+    impl RefineScorer for MapScorer {
+        fn score(&self, _harness: &HarnessState, edit: Option<&ProposedEdit>) -> f32 {
+            match edit {
+                None => self.baseline,
+                Some(_) => self.candidate,
+            }
+        }
+    }
+
+    async fn planned_refiner(
+        tag: &str,
+        scorer: Arc<dyn RefineScorer>,
+    ) -> (std::path::PathBuf, HarnessState, Refiner) {
+        let (dir, harness) = tmp_harness(tag);
+        let agent = reflector_with(GOOD_PLAN);
+        let mut refiner = Refiner::new().with_gate_scorer(scorer);
+        let mut history = Vec::new();
+        refiner
+            .plan(&agent, &mut history, &ctx(), None)
+            .await
+            .expect("plan");
+        (dir, harness, refiner)
+    }
+
+    #[tokio::test]
+    async fn gate_rejects_score_lowering_edit_and_audits_reject() {
+        let (dir, harness, mut refiner) = planned_refiner(
+            "gate-reject",
+            Arc::new(MapScorer {
+                baseline: 1.0,
+                candidate: 0.5,
+            }),
+        )
+        .await;
+        let out = refiner.apply_pending(&harness).expect("apply");
+        assert!(!out.applied, "regressing edit must not be applied");
+        assert!(
+            out.detail.contains(REFINE_GATE_REJECT_REASON),
+            "detail must name the reject reason: {}",
+            out.detail
+        );
+        assert!(out.edit.is_some(), "rejected edit stays visible");
+        let verdict = out.gate.expect("gate verdict present");
+        assert!(!verdict.accepted);
+        assert_eq!(verdict.baseline, 1.0);
+        assert_eq!(verdict.candidate, 0.5);
+        // Net harness state unchanged.
+        assert_eq!(harness.read_memory("style").expect("read"), None);
+        // Audit shows the reject apply + its rollback, both triggered.
+        let log = harness.audit_log().expect("audit");
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert!(log.iter().all(|e| e.trigger == "refine:gate-reject"));
+        assert_eq!(log[0].after.as_deref(), Some("prefer short answers"));
+        assert_eq!(log[1].id, out.audit_id.expect("rollback audit id"));
+        assert_eq!(log[1].before.as_deref(), Some("prefer short answers"));
+        assert_eq!(log[1].after, None);
+        // Proposal consumed despite the reject.
+        assert!(refiner.pending().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gate_accepts_neutral_edit_within_epsilon() {
+        let (dir, harness, mut refiner) = planned_refiner(
+            "gate-epsilon",
+            Arc::new(MapScorer {
+                baseline: 1.0,
+                candidate: 0.97,
+            }),
+        )
+        .await;
+        let out = refiner.apply_pending(&harness).expect("apply");
+        assert!(out.applied, "0.97 >= 1.0 - 0.05 must pass: {}", out.detail);
+        let verdict = out.gate.expect("verdict");
+        assert!(verdict.accepted);
+        assert_eq!(
+            harness.read_memory("style").expect("read"),
+            Some("prefer short answers".to_owned())
+        );
+        // Accept path writes exactly one audit entry (no reject noise).
+        let log = harness.audit_log().expect("audit");
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].trigger, "refine:apply");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gate_opt_out_applies_even_regressing_edit() {
+        let (dir, harness, mut refiner) = planned_refiner(
+            "gate-optout",
+            Arc::new(MapScorer {
+                baseline: 1.0,
+                candidate: 0.0,
+            }),
+        )
+        .await;
+        refiner.set_gate_enabled(false);
+        assert!(!refiner.gate_enabled());
+        let out = refiner.apply_pending(&harness).expect("apply");
+        assert!(out.applied, "opt-out must skip the gate: {}", out.detail);
+        assert!(out.gate.is_none());
+        assert_eq!(
+            harness.read_memory("style").expect("read"),
+            Some("prefer short answers".to_owned())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_env_opt_out_value_parsing() {
+        assert!(gate_disabled_by_env_value(Some("0")));
+        assert!(gate_disabled_by_env_value(Some(" 0 ")));
+        assert!(!gate_disabled_by_env_value(Some("1")));
+        assert!(!gate_disabled_by_env_value(Some("")));
+        assert!(!gate_disabled_by_env_value(None));
+    }
+
+    #[test]
+    fn frozen_fake_scorer_is_deterministic_and_prompt_insensitive() {
+        // Honest weakness pinned down: the fake responder ignores the
+        // prompt, so baseline == candidate == 1.0 for any edit — the
+        // default gate accepts neutral edits and cannot see semantic
+        // harm. (Blank-prompt structural check is exercised via the
+        // empty string directly.)
+        assert_eq!(frozen_text_turn_score("anything", "base prompt"), 1.0);
+        assert_eq!(frozen_text_turn_score("anything", "   "), 0.0);
+        let (dir, harness) = tmp_harness("frozen-scorer");
+        let scorer = FrozenTextTurnScorer;
+        let edit = ProposedEdit {
+            kind: ComponentKind::PromptNotes,
+            key: "style".to_owned(),
+            value: "never say the word ready again".to_owned(),
+            rationale: "adversarial".to_owned(),
+        };
+        assert_eq!(scorer.score(&harness, None), 1.0);
+        assert_eq!(scorer.score(&harness, Some(&edit)), 1.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
