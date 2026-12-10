@@ -1935,7 +1935,7 @@ async fn cmd_models(args: &[String]) -> anyhow::Result<()> {
     }
 }
 
-fn cmd_doctor(args: &[String], online: bool) -> anyhow::Result<()> {
+async fn cmd_doctor(args: &[String], online: bool) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
     let dir = data_dir(&flags);
     let base = env_nonempty("PRIMECORTEX_BASE_URL")
@@ -2046,10 +2046,41 @@ fn cmd_doctor(args: &[String], online: bool) -> anyhow::Result<()> {
     );
 
     if key_set && online {
-        println!(
-            "  online:    requested — pass --online explicitly with a key; performing NO model call here (use `primecortex models` to probe the endpoint)"
-        );
-        println!("  verdict:   config looks complete; endpoint not probed by doctor");
+        // Explicit --online: endpoint probe only (GET /models or the
+        // Ollama tags API) — never a model/completion call. A failed
+        // probe is a diagnostic line; doctor still exits 0.
+        let api_key = env_nonempty("PRIMECORTEX_API_KEY").unwrap_or_default();
+        if slug == "ollama" {
+            let trimmed = base.trim_end_matches('/');
+            let ollama_base = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+            match primecortex_provider::probe_ollama(ollama_base).await {
+                Ok(models) => {
+                    println!("  online:    probe ok — {} ollama model(s)", models.len());
+                    for m in &models {
+                        println!("             {} [{}]", m.name, m.capabilities.join(", "));
+                    }
+                    println!("  verdict:   config complete; endpoint reachable");
+                }
+                Err(e) => {
+                    println!("  online:    probe failed — endpoint unreachable ({e})");
+                    println!("  verdict:   config set, but endpoint probe failed");
+                }
+            }
+        } else {
+            match primecortex_provider::probe_openai_models(&base, &api_key).await {
+                Ok(ids) => {
+                    println!(
+                        "  online:    probe ok — GET /models returned {} model(s)",
+                        ids.len()
+                    );
+                    println!("  verdict:   config complete; endpoint reachable");
+                }
+                Err(e) => {
+                    println!("  online:    probe failed — endpoint unreachable ({e})");
+                    println!("  verdict:   config set, but endpoint probe failed");
+                }
+            }
+        }
     } else if key_set {
         println!("  online:    skipped (pass --online to allow an endpoint probe via `models`)");
         println!("  verdict:   config complete for live mode (offline check only)");
@@ -2737,11 +2768,11 @@ async fn cmd_memory_async(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "link" => {
-            // `memory link <from-id> <supports|contradicts|supersedes|derived_from> <to-id> [--weight W]`
+            // `memory link <from-id> <supports|contradicts|supersedes|derived_from|extends> <to-id> [--weight W]`
             let pos = &flags.positional;
             if pos.len() < 3 {
                 eprintln!(
-                    "usage: primecortex memory link <from-id> <supports|contradicts|supersedes|derived_from> <to-id> [--weight W]"
+                    "usage: primecortex memory link <from-id> <supports|contradicts|supersedes|derived_from|extends> <to-id> [--weight W]"
                 );
                 std::process::exit(2);
             }
@@ -2763,7 +2794,7 @@ async fn cmd_memory_async(args: &[String]) -> anyhow::Result<()> {
             let pos = &flags.positional;
             if pos.len() < 3 {
                 eprintln!(
-                    "usage: primecortex memory unlink <from-id> <supports|contradicts|supersedes|derived_from> <to-id>"
+                    "usage: primecortex memory unlink <from-id> <supports|contradicts|supersedes|derived_from|extends> <to-id>"
                 );
                 std::process::exit(2);
             }
@@ -4741,7 +4772,7 @@ async fn main() -> anyhow::Result<()> {
         "models" => cmd_models(args).await?,
         "doctor" => {
             let online = args.iter().any(|a| a == "--online");
-            cmd_doctor(args, online)?;
+            cmd_doctor(args, online).await?;
         }
         "voice" => cmd_voice(args).await?,
         "web" => cmd_web(args).await?,

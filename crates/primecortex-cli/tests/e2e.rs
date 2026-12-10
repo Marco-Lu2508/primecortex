@@ -282,8 +282,9 @@ fn doctor_offline_checks_config_without_model_calls() {
     assert!(text.contains("offline/fake mode ready"));
     assert!(text.contains("no model calls"));
 
-    // With a key: still offline-verdict, still no network call (doctor
-    // never probes; --online only changes the explanatory line).
+    // With a key + --online: doctor probes GET /models only (loopback
+    // port 9 refuses fast) and reports the failure as a diagnostic —
+    // still no model call, still exit 0.
     let out = Command::new(bin())
         .env("PRIMECORTEX_API_KEY", "test-key-not-real")
         .env("PRIMECORTEX_BASE_URL", "http://127.0.0.1:9/v1")
@@ -301,7 +302,8 @@ fn doctor_offline_checks_config_without_model_calls() {
     );
     let text = stdout(&out);
     assert!(text.contains("set (hidden)"), "got: {text}");
-    assert!(text.contains("config looks complete"), "got: {text}");
+    assert!(text.contains("probe failed"), "got: {text}");
+    assert!(text.contains("endpoint probe failed"), "got: {text}");
 
     let _ = std::fs::remove_dir_all(&data);
 }

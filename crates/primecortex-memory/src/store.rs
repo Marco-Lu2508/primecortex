@@ -2442,12 +2442,11 @@ mod v2_tests {
         }
         let mut off = RecallQuery::at("deploy Alpha server", NOW);
         off.weights.graph = 0.0;
+        off.weights.entity = 0.0;
+        off.weights.utility = 0.0;
         let base = store.recall_scored(&off, 10).expect("base recall");
         let base_a = base.iter().find(|h| h.entry.id == a.id).expect("a present");
-        assert_eq!(
-            base_a.score.entity, 0.0,
-            "default weight 0.0: no entity term"
-        );
+        assert_eq!(base_a.score.entity, 0.0, "zero weight: no entity term");
         assert!(
             !base.iter().any(|h| h.entry.id == c.id),
             "c has no text floor"
@@ -2455,6 +2454,7 @@ mod v2_tests {
 
         let mut on = RecallQuery::at("deploy Alpha server", NOW);
         on.weights.graph = 0.0;
+        on.weights.utility = 0.0;
         on.weights.entity = 0.5;
         let boosted = store.recall_scored(&on, 10).expect("boosted recall");
         let hit_a = boosted
@@ -2489,9 +2489,11 @@ mod v2_tests {
         store.upsert(&x).expect("x");
         store.upsert(&y).expect("y");
 
-        // Default utility weight 0.0: learned Q must not move the total.
+        // Zero utility weight: learned Q must not move the total.
         let mut off = RecallQuery::at("utility report", NOW);
         off.weights.graph = 0.0;
+        off.weights.utility = 0.0;
+        off.weights.entity = 0.0;
         let base = store.recall_scored(&off, 10).expect("base");
         let bx = base.iter().find(|h| h.entry.id == x.id).expect("x");
         let by = base.iter().find(|h| h.entry.id == y.id).expect("y");

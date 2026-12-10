@@ -577,6 +577,11 @@ impl SessionStore {
         )
         .map_err(storage)?;
         conn.execute(
+            "DELETE FROM acp_sessions WHERE session_id = ?1",
+            params![id.to_string()],
+        )
+        .map_err(storage)?;
+        conn.execute(
             "DELETE FROM messages WHERE session_id = ?1",
             params![id.to_string()],
         )

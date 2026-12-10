@@ -5,9 +5,11 @@
 /// Tunable weights for the hybrid score. Weights are not required to sum to
 /// 1.0; the combined score is clamped to `[0, 1]` in [`score_hit`].
 ///
-/// Behaviour-neutral defaults: `entity`, `utility` and `sigmoid_bm25` are
-/// opt-in (`0.0` / `false`) and `fusion` defaults to the weighted sum, so a
-/// default-configured recall ranks exactly as before.
+/// Production defaults: `entity` (0.5) and `utility` (0.25) are active —
+/// entries without entity links get a 0.0 entity term and unscored
+/// entries share the neutral utility 0.5, so both terms only ever
+/// separate entries that carry links/scores. `sigmoid_bm25` stays
+/// opt-in and `fusion` defaults to the weighted sum.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RankWeights {
     /// Weight of the normalized text-relevance term (FTS5 bm25, best hit = 1.0).
@@ -33,13 +35,13 @@ pub struct RankWeights {
     /// Weight of the entity-boost term (Mem0-style): an entry linked to
     /// a query entity (`entity:<name>` tags materialised as
     /// `memory_entity_links`) gets [`entity_boost`] added in proportion.
-    /// Default `0.0` disables it entirely (the term contributes exactly
-    /// `0.0`); a positive weight only lifts entries that already passed
+    /// Default `0.5` (active); `0.0` disables it entirely (the term
+    /// contributes exactly `0.0`). A positive weight only lifts entries that already passed
     /// the text/vector floors of the recall that produced them.
     pub entity: f32,
     /// Weight of the MemRL utility term: the entry's learned `q_utility`
     /// (neutral `0.5` when never scored) blended into the total.
-    /// Default `0.0` disables it entirely.
+    /// Default `0.25` (active); `0.0` disables it entirely.
     pub utility: f32,
     /// How component rankings fuse into the final order. Default
     /// [`FusionMode::WeightedSum`] keeps the historical weighted-sum
@@ -73,8 +75,8 @@ impl Default for RankWeights {
             tag: 0.05,
             vector: 0.0,
             graph: 0.15,
-            entity: 0.0,
-            utility: 0.0,
+            entity: 0.5,
+            utility: 0.25,
             fusion: FusionMode::WeightedSum,
             sigmoid_bm25: false,
         }
@@ -983,10 +985,14 @@ mod tests {
         // 11 linked entities: 0.5 / (1 + 0.001 * 10^2) = 0.5 / 1.1.
         assert!((entity_boost(1.0, 11) - 0.5 / 1.1).abs() < 1e-6);
 
-        let query = q(RankWeights::default());
+        let query = q(RankWeights {
+            entity: 0.0,
+            utility: 0.0,
+            ..RankWeights::default()
+        });
         let base = score_hit(0.5, 0.5, NOW, 0.0, &query);
-        // Default weights (entity/utility 0.0): rescoring must not move
-        // the total at all.
+        // Zero entity/utility weights: rescoring must not move the
+        // total at all (production defaults 0.5/0.25 blend actively).
         let neutral = rescore_with_entity_utility(base, 0.5, 1.0, &query.weights);
         assert!((neutral.total - base.total).abs() < 1e-9);
         // Positive weights blend the new terms in proportion.
