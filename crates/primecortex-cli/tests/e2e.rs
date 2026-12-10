@@ -125,14 +125,11 @@ fn sessions_fork_export_grep_delete() {
     assert!(out.status.success());
     assert!(stdout(&out).contains("messages: 2"));
 
-    // grep over transcripts finds the prompt word.
+    // grep over transcripts finds the prompt word (FTS5 path:
+    // snippet carries [..] highlight markers around the match).
     let out = run(&data, &["sessions", "grep", "zenith"]);
     assert!(out.status.success());
-    assert!(
-        stdout(&out).contains("exportiere mich bitte zenith"),
-        "got: {}",
-        stdout(&out)
-    );
+    assert!(stdout(&out).contains("[zenith]"), "got: {}", stdout(&out));
 
     // fork at message 0 (user only)
     let out = run(&data, &["sessions", "fork", &session_id, "--at", "0"]);
@@ -188,6 +185,85 @@ fn sessions_fork_export_grep_delete() {
         "deleted child still listed: {listed}"
     );
     assert!(listed.contains(&session_id));
+
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// sessions tree (parent/child indentation, --max-depth) and
+/// sessions grep over the FTS5 index (highlight markers, --role).
+#[test]
+fn sessions_tree_and_fts_grep() {
+    let data = temp_data("sessions-tree");
+
+    let out = run(&data, &["run", "--fake", "merke dir zenithbaum"]);
+    assert!(out.status.success());
+    let text = stdout(&out);
+    let session_id = text
+        .lines()
+        .find(|l| l.starts_with("session: "))
+        .expect("session line")["session: ".len()..]
+        .trim()
+        .to_owned();
+
+    // Fork creates a child session (parent_id set by the store).
+    let out = run(&data, &["sessions", "fork", &session_id, "--at", "0"]);
+    assert!(out.status.success());
+    let child_id = stdout(&out)
+        .split("->")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .expect("child id in fork output")
+        .to_owned();
+
+    // tree: parent at depth 0, child indented below it.
+    let out = run(&data, &["sessions", "tree"]);
+    assert!(out.status.success());
+    let tree = stdout(&out);
+    let parent_line = tree
+        .lines()
+        .find(|l| l.contains(&session_id))
+        .expect("parent line in tree");
+    let child_line = tree
+        .lines()
+        .find(|l| l.contains(&child_id))
+        .expect("child line in tree");
+    assert!(
+        !parent_line.starts_with(' '),
+        "root must not be indented: {parent_line:?}"
+    );
+    assert!(
+        child_line.starts_with("  ") && !child_line.starts_with("    "),
+        "child must be indented one level: {child_line:?}"
+    );
+
+    // --max-depth 0: roots only, child hidden.
+    let out = run(&data, &["sessions", "tree", "--max-depth", "0"]);
+    assert!(out.status.success());
+    let shallow = stdout(&out);
+    assert!(shallow.contains(&session_id));
+    assert!(!shallow.contains(&child_id), "got: {shallow}");
+
+    // grep via FTS5: highlighted snippet; --role filters by message role.
+    let out = run(&data, &["sessions", "grep", "zenithbaum"]);
+    assert!(out.status.success());
+    assert!(
+        stdout(&out).contains("[zenithbaum]"),
+        "got: {}",
+        stdout(&out)
+    );
+    let out = run(&data, &["sessions", "grep", "zenithbaum", "--role", "user"]);
+    assert!(out.status.success());
+    assert!(stdout(&out).contains("[zenithbaum]"));
+    let out = run(
+        &data,
+        &["sessions", "grep", "zenithbaum", "--role", "assistant"],
+    );
+    assert!(out.status.success());
+    assert!(
+        stdout(&out).contains("no matches"),
+        "assistant role must not match the user prompt, got: {}",
+        stdout(&out)
+    );
 
     let _ = std::fs::remove_dir_all(&data);
 }

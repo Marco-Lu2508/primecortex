@@ -63,5 +63,5 @@ pub use reflect::{
     ReflectionTrigger, Reflector, importance_sum_recent, recent_reflections_for_prompt,
     reflection_due, render_reflections, turn_outcome_label,
 };
-pub use session_store::SessionStore;
+pub use session_store::{SessionHit, SessionStore};
 pub use sink::{SessionSink, StoreSink};
