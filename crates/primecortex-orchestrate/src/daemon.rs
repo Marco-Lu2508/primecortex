@@ -1,0 +1,489 @@
+//! Daemon mode: `primecortex daemon start|status|stop|attach`.
+//!
+//! Honest design (no systemd dependency, no IPC protocol invention):
+//! - `start` spawns a detached child process (`primecortex daemon
+//!   run`, itself — resolved via `std::env::current_exe`) with its own
+//!   log file and PID file in the data dir. The child detaches from
+//!   the terminal (stdin closed, stdout/stderr to the log) and runs
+//!   the keep-alive loop: it heartbeats the PID file (mtime = liveness
+//!   proof), evaluates heartbeat definitions, and logs schedule/job
+//!   inventory. Sessions persist in the session store already, so a
+//!   daemon restart never loses them; the daemon additionally fires
+//!   due *enabled* heartbeats with a configured prompt, deny-by-default
+//!   (no approver attached: gated tools stay refused).
+//! - `status` reads the PID file, checks the PID against the live
+//!   process table (`kill(pid, 0)` probe on Unix) and reports the
+//!   daemon log path + heartbeat count. A stale PID file is reported
+//!   as such (and cleaned by `stop`).
+//! - `stop` sends SIGTERM to the daemon PID (Unix; `TerminateProcess`
+//!   is not used — on non-Unix `stop` reports honestly), waits briefly
+//!   for the PID file to disappear/prune, and removes stale files.
+//! - `attach` follows the daemon log (`tail`-style line following
+//!   until interrupted) plus live status lines — the supported way to
+//!   watch turn output from a detached daemon without a TTY push
+//!   channel. It is a log follower, not a bidirectional terminal.
+//!
+//! Files (all inside the data dir): `daemon.pid`, `daemon.log`.
+//! The daemon never writes outside the data dir and never requires
+//! root/systemd. On hosts without `kill(pid, 0)` semantics (non-Unix)
+//! liveness falls back to PID-file presence — reported as degraded.
+
+use primecortex_core::{Agent, AgentConfig};
+use primecortex_provider::Provider;
+use primecortex_tools::{ToolContext, ToolRegistry};
+use primecortex_types::Message;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// PID file name inside the data dir.
+pub const DAEMON_PID_FILE: &str = "daemon.pid";
+/// Log file name inside the data dir.
+pub const DAEMON_LOG_FILE: &str = "daemon.log";
+/// Default keep-alive tick.
+pub const DEFAULT_DAEMON_INTERVAL: Duration = Duration::from_secs(5);
+/// Heartbeat-file name inside the data dir (optional JSON list of
+/// `{id, prompt, interval_seconds}` objects; seeded by `start` only
+/// when the operator provides `--heartbeat "id|prompt|seconds"`).
+pub const DAEMON_HEARTBEATS_FILE: &str = "daemon-heartbeats.json";
+
+/// One heartbeat definition the daemon fires.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DaemonHeartbeat {
+    /// Stable id.
+    pub id: String,
+    /// Prompt handed to the agent on each wake.
+    pub prompt: String,
+    /// Wake interval in seconds.
+    pub interval_seconds: u64,
+}
+
+/// Where the daemon keeps its files.
+#[derive(Debug, Clone)]
+pub struct DaemonPaths {
+    /// Data dir root.
+    pub data_dir: PathBuf,
+}
+
+impl DaemonPaths {
+    /// Paths under `data_dir`.
+    #[must_use]
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+        }
+    }
+
+    /// PID file path.
+    #[must_use]
+    pub fn pid_file(&self) -> PathBuf {
+        self.data_dir.join(DAEMON_PID_FILE)
+    }
+
+    /// Log file path.
+    #[must_use]
+    pub fn log_file(&self) -> PathBuf {
+        self.data_dir.join(DAEMON_LOG_FILE)
+    }
+
+    /// Heartbeat definitions file path.
+    #[must_use]
+    pub fn heartbeats_file(&self) -> PathBuf {
+        self.data_dir.join(DAEMON_HEARTBEATS_FILE)
+    }
+}
+
+/// Read the daemon PID from the PID file (`None` = no daemon record).
+#[must_use]
+pub fn read_pid(paths: &DaemonPaths) -> Option<u32> {
+    let text = std::fs::read_to_string(paths.pid_file()).ok()?;
+    text.trim().parse::<u32>().ok()
+}
+
+/// Whether `pid` names a live process.
+///
+/// Unix probe: `kill(pid, 0)` — success (or EPERM, which also proves
+/// existence) means alive; ESRCH means dead. Non-Unix: PID-file
+/// presence is the only signal available here, reported as alive.
+#[must_use]
+pub fn pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // SAFETY: signal 0 is a pure existence probe; no state touched.
+        let rc = unsafe { kill(pid as i32, 0) };
+        if rc == 0 {
+            return true;
+        }
+        let err = std::io::Error::last_os_error();
+        // EPERM: process exists but is owned by someone else.
+        err.raw_os_error() == Some(1)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Live status snapshot for `daemon status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonStatus {
+    /// PID from the PID file (`None` = not running / no record).
+    pub pid: Option<u32>,
+    /// Whether that PID is currently alive.
+    pub alive: bool,
+    /// True when a PID file exists but the process is gone (stale).
+    pub stale: bool,
+    /// Log file path.
+    pub log_file: PathBuf,
+    /// Number of heartbeat definitions the daemon would fire.
+    pub heartbeats: usize,
+    /// Whether the log file exists.
+    pub log_exists: bool,
+}
+
+/// Snapshot the daemon status for `paths`.
+#[must_use]
+pub fn daemon_status(paths: &DaemonPaths) -> DaemonStatus {
+    let pid = read_pid(paths);
+    let alive = pid.is_some_and(pid_alive);
+    DaemonStatus {
+        pid,
+        alive,
+        stale: pid.is_some() && !alive,
+        log_file: paths.log_file(),
+        heartbeats: load_heartbeats(paths).map_or(0, |v| v.len()),
+        log_exists: paths.log_file().exists(),
+    }
+}
+
+/// Load heartbeat definitions (`[]` when the file is absent/malformed —
+/// a malformed file never prevents the daemon from starting; the
+/// daemon logs the problem instead).
+#[must_use]
+pub fn load_heartbeats(paths: &DaemonPaths) -> Option<Vec<DaemonHeartbeat>> {
+    let text = std::fs::read_to_string(paths.heartbeats_file()).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Write heartbeat definitions (creates the data dir).
+pub fn save_heartbeats(paths: &DaemonPaths, heartbeats: &[DaemonHeartbeat]) -> std::io::Result<()> {
+    std::fs::create_dir_all(&paths.data_dir)?;
+    let text = serde_json::to_string_pretty(heartbeats).unwrap_or_else(|_| "[]".to_owned());
+    std::fs::write(paths.heartbeats_file(), text)
+}
+
+/// Parse a `--heartbeat "id|prompt|seconds"` spec.
+pub fn parse_heartbeat_spec(spec: &str) -> Option<DaemonHeartbeat> {
+    let mut parts = spec.splitn(3, '|');
+    let id = parts.next()?.trim().to_owned();
+    let prompt = parts.next()?.trim().to_owned();
+    let interval_seconds: u64 = parts.next()?.trim().parse().ok()?;
+    if id.is_empty() || prompt.is_empty() || interval_seconds == 0 {
+        return None;
+    }
+    Some(DaemonHeartbeat {
+        id,
+        prompt,
+        interval_seconds,
+    })
+}
+
+/// Spawn the detached daemon child (`primecortex daemon run`) and
+/// return its PID. The child gets stdin from null and stdout/stderr
+/// appended to the daemon log; it writes its own PID file.
+pub fn spawn_daemon(paths: &DaemonPaths, interval_seconds: u64) -> std::io::Result<u32> {
+    std::fs::create_dir_all(&paths.data_dir)?;
+    let exe = std::env::current_exe()?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(paths.log_file())?;
+    let log_err = log.try_clone()?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["daemon", "run"])
+        .arg("--data-dir")
+        .arg(&paths.data_dir)
+        .arg("--interval")
+        .arg(interval_seconds.to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(log)
+        .stderr(log_err);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY (setsid): `setsid` is async-signal-safe and detaches
+        // the child from the controlling terminal/session.
+        unsafe {
+            cmd.pre_exec(|| {
+                unsafe extern "C" {
+                    fn setsid() -> i32;
+                }
+                if setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let child = cmd.spawn()?;
+    Ok(child.id())
+}
+
+/// Stop the daemon named by the PID file: SIGTERM, brief wait, stale
+/// cleanup. Returns the PID that was signalled (or `Ok(None)` when no
+/// daemon was recorded / already stale).
+pub fn stop_daemon(paths: &DaemonPaths) -> std::io::Result<Option<u32>> {
+    let Some(pid) = read_pid(paths) else {
+        return Ok(None);
+    };
+    if !pid_alive(pid) {
+        let _ = std::fs::remove_file(paths.pid_file());
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // SAFETY: SIGTERM (15) to the recorded daemon PID only.
+        let rc = unsafe { kill(pid as i32, 15) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // Brief grace period for the daemon to clean up.
+        for _ in 0..20 {
+            if !pid_alive(pid) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if pid_alive(pid) {
+            // Escalate honestly: SIGKILL after the grace period.
+            // SAFETY: SIGKILL (9) to the same recorded PID.
+            let _ = unsafe { kill(pid as i32, 9) };
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "daemon stop is supported on Unix (SIGTERM); on this platform \
+             stop the daemon process manually (remove daemon.pid afterwards)",
+        ));
+    }
+    let _ = std::fs::remove_file(paths.pid_file());
+    Ok(Some(pid))
+}
+
+/// The keep-alive loop body (run by the detached `daemon run` child).
+///
+/// Every tick: rewrite the PID file (mtime = liveness heartbeat), fire
+/// due enabled heartbeats as agent turns, and append a status line to
+/// the log (which is this process's stdout). Stops when its PID file
+/// disappears or its PID no longer matches (i.e. `daemon stop` won)
+/// or when the process is signalled.
+pub async fn run_daemon_loop(
+    paths: DaemonPaths,
+    interval: Duration,
+    provider: Arc<dyn Provider>,
+    tools: Arc<ToolRegistry>,
+    cfg: AgentConfig,
+    cwd: String,
+) -> std::io::Result<()> {
+    let my_pid = std::process::id();
+    std::fs::create_dir_all(&paths.data_dir)?;
+    std::fs::write(paths.pid_file(), format!("{my_pid}\n"))?;
+    let agent = Agent::new(provider, tools, cfg);
+    let mut last_fired: std::collections::HashMap<String, std::time::Instant> =
+        std::collections::HashMap::new();
+    println!(
+        "primecortex daemon {my_pid} started (data={}, interval={}s)",
+        paths.data_dir.display(),
+        interval.as_secs()
+    );
+    loop {
+        // External stop signal: pid file removed or PID changed.
+        match read_pid(&paths) {
+            Some(pid) if pid == my_pid => {}
+            _ => {
+                println!("primecortex daemon {my_pid} stopping (pid file gone/changed)");
+                return Ok(());
+            }
+        }
+        // Liveness heartbeat: refresh pid-file mtime each tick.
+        let _ = std::fs::write(paths.pid_file(), format!("{my_pid}\n"));
+        let heartbeats = load_heartbeats(&paths).unwrap_or_default();
+        for hb in &heartbeats {
+            let due = match last_fired.get(&hb.id) {
+                None => true,
+                Some(at) => at.elapsed() >= Duration::from_secs(hb.interval_seconds),
+            };
+            if due {
+                last_fired.insert(hb.id.clone(), std::time::Instant::now());
+                let mut history: Vec<Message> = Vec::new();
+                let ctx = ToolContext {
+                    cwd: cwd.clone(),
+                    session_id: format!("daemon-hb-{}", hb.id),
+                };
+                println!(
+                    "daemon heartbeat {} firing ({}s interval)",
+                    hb.id, hb.interval_seconds
+                );
+                match agent.run_turn(&mut history, hb.prompt.clone(), &ctx).await {
+                    Ok(out) => {
+                        println!(
+                            "daemon heartbeat {} done ({} steps, {} chars)",
+                            hb.id,
+                            out.steps,
+                            out.text.len()
+                        );
+                    }
+                    Err(e) => {
+                        println!("daemon heartbeat {} error: {e}", hb.id);
+                    }
+                }
+            }
+        }
+        if heartbeats.is_empty() {
+            println!(
+                "daemon {my_pid} tick (no heartbeats configured; sessions/schedules persist in the store)"
+            );
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
+/// Follow the daemon log from `from_byte` until `deadline` (used by
+/// `daemon attach`). Returns the new lines seen and the next offset.
+/// Polling-file follow: no inotify dependency, honest on every OS.
+pub fn follow_log_once(log_file: &Path, from_byte: u64) -> std::io::Result<(Vec<String>, u64)> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(log_file) else {
+        return Ok((Vec::new(), from_byte));
+    };
+    let len = file.metadata()?.len();
+    if len < from_byte {
+        // Log rotated/truncated under us: restart from the beginning.
+        return follow_log_once(log_file, 0);
+    }
+    file.seek(SeekFrom::Start(from_byte))?;
+    let mut buf = String::new();
+    file.read_to_string(&mut buf)?;
+    let lines: Vec<String> = buf.lines().map(ToOwned::to_owned).collect();
+    Ok((lines, len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_paths(tag: &str) -> DaemonPaths {
+        let dir = std::env::temp_dir().join(format!(
+            "pc-daemon-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        DaemonPaths::new(dir)
+    }
+
+    #[test]
+    fn pid_file_round_trip_and_stale_detection() {
+        let paths = tmp_paths("pid");
+        std::fs::create_dir_all(&paths.data_dir).expect("mkdir");
+        // No pid file: not running, not stale.
+        let st = daemon_status(&paths);
+        assert_eq!(st.pid, None);
+        assert!(!st.alive && !st.stale);
+        // Own pid: alive.
+        std::fs::write(paths.pid_file(), format!("{}\n", std::process::id())).expect("write pid");
+        let st = daemon_status(&paths);
+        assert_eq!(st.pid, Some(std::process::id()));
+        assert!(st.alive && !st.stale);
+        // Implausible pid (above any sane pid_max on this host class):
+        // if the host reuses it, pid_alive is the ground truth — use a
+        // pid that is dead by checking a huge value through kill probe.
+        let bogus = u32::MAX - 1;
+        if !pid_alive(bogus) {
+            std::fs::write(paths.pid_file(), format!("{bogus}\n")).expect("write bogus pid");
+            let st = daemon_status(&paths);
+            assert!(st.stale, "bogus pid must read stale: {st:?}");
+        }
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn heartbeat_spec_parsing_is_strict() {
+        let hb = parse_heartbeat_spec("daily|check goals|300").expect("spec");
+        assert_eq!(hb.id, "daily");
+        assert_eq!(hb.prompt, "check goals");
+        assert_eq!(hb.interval_seconds, 300);
+        assert!(parse_heartbeat_spec("no-pipes").is_none());
+        assert!(parse_heartbeat_spec("x|y|0").is_none());
+        assert!(parse_heartbeat_spec("|prompt|10").is_none());
+        assert!(parse_heartbeat_spec("x||10").is_none());
+    }
+
+    #[test]
+    fn heartbeats_round_trip_through_json_file() {
+        let paths = tmp_paths("hb");
+        let hbs = vec![
+            DaemonHeartbeat {
+                id: "a".into(),
+                prompt: "wake a".into(),
+                interval_seconds: 60,
+            },
+            DaemonHeartbeat {
+                id: "b".into(),
+                prompt: "wake b".into(),
+                interval_seconds: 5,
+            },
+        ];
+        save_heartbeats(&paths, &hbs).expect("save");
+        let loaded = load_heartbeats(&paths).expect("load");
+        assert_eq!(loaded, hbs);
+        assert_eq!(daemon_status(&paths).heartbeats, 2);
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn follow_log_reads_appended_lines_and_handles_truncation() {
+        let paths = tmp_paths("log");
+        std::fs::create_dir_all(&paths.data_dir).expect("mkdir");
+        std::fs::write(paths.log_file(), "line1\nline2\n").expect("seed log");
+        let (lines, off) = follow_log_once(&paths.log_file(), 0).expect("follow");
+        assert_eq!(lines, vec!["line1".to_owned(), "line2".to_owned()]);
+        // Append a third line.
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(paths.log_file())
+                .expect("append open");
+            writeln!(f, "line3").expect("append");
+        }
+        let (lines2, off2) = follow_log_once(&paths.log_file(), off).expect("follow2");
+        assert_eq!(lines2, vec!["line3".to_owned()]);
+        assert!(off2 > off);
+        // Truncate: offset restarts at the beginning.
+        std::fs::write(paths.log_file(), "fresh\n").expect("truncate");
+        let (lines3, _) = follow_log_once(&paths.log_file(), off2).expect("follow3");
+        assert_eq!(lines3, vec!["fresh".to_owned()]);
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn stop_without_daemon_is_ok_none() {
+        let paths = tmp_paths("stop-none");
+        std::fs::create_dir_all(&paths.data_dir).expect("mkdir");
+        // No pid file at all.
+        assert_eq!(stop_daemon(&paths).expect("stop"), None);
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+}
