@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PrimeCortex</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, sans-serif; background: #14161a; color: #e6e8eb; }
+  .layout { display: flex; height: 100vh; }
+  aside { width: 280px; border-right: 1px solid #2a2e35; display: flex; flex-direction: column; }
+  aside header { padding: 12px; border-bottom: 1px solid #2a2e35; display: flex; gap: 8px; align-items: center; }
+  aside header h1 { font-size: 15px; margin: 0; flex: 1; }
+  #sessions { list-style: none; margin: 0; padding: 8px; overflow-y: auto; flex: 1; }
+  #sessions li { padding: 8px; border-radius: 6px; cursor: pointer; display: flex; gap: 6px; align-items: center; }
+  #sessions li:hover { background: #1e2127; }
+  #sessions li.active { background: #262b33; }
+  #sessions .title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #sessions .del { background: none; border: 0; color: #8a919c; cursor: pointer; }
+  main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  #transcript { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+  .msg { max-width: 760px; padding: 10px 12px; border-radius: 8px; white-space: pre-wrap; word-break: break-word; }
+  .msg.user { background: #22304a; align-self: flex-end; }
+  .msg.assistant { background: #1e2127; align-self: flex-start; }
+  .msg.system { background: #2a2118; align-self: center; font-size: 13px; }
+  .tool-card { border: 1px solid #2a2e35; border-radius: 8px; padding: 8px 10px; background: #191c21; max-width: 760px; align-self: flex-start; font-size: 13px; }
+  .tool-card .tname { font-weight: 600; }
+  .approval { border: 1px solid #6b5518; background: #2b240f; border-radius: 8px; padding: 10px; max-width: 760px; align-self: center; }
+  form#composer { display: flex; gap: 8px; padding: 12px; border-top: 1px solid #2a2e35; }
+  form#composer textarea { flex: 1; background: #1e2127; color: #e6e8eb; border: 1px solid #2a2e35; border-radius: 8px; padding: 10px; resize: vertical; min-height: 42px; }
+  button { background: #2f6fed; color: #fff; border: 0; border-radius: 8px; padding: 8px 14px; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  button.secondary { background: #2a2e35; }
+  .err { color: #ff8a80; }
+</style>
+</head>
+<body>
+<div class="layout">
+  <aside>
+    <header>
+      <h1>PrimeCortex</h1>
+      <button id="new-session" type="button">New</button>
+    </header>
+    <ul id="sessions"></ul>
+  </aside>
+  <main>
+    <div id="transcript"></div>
+    <form id="composer">
+      <textarea id="prompt" placeholder="Message PrimeCortex…" rows="1" required></textarea>
+      <button type="submit" id="send">Send</button>
+    </form>
+  </main>
+</div>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const transcript = $("transcript");
+const sessionsEl = $("sessions");
+let currentId = null;
+let busy = false;
+
+function addMsg(role, text) {
+  const d = document.createElement("div");
+  d.className = "msg " + role;
+  d.textContent = text;
+  transcript.appendChild(d);
+  transcript.scrollTop = transcript.scrollHeight;
+  return d;
+}
+
+function addToolCard(name, args, done, isError) {
+  const d = document.createElement("div");
+  d.className = "tool-card";
+  const t = document.createElement("span");
+  t.className = "tname";
+  t.textContent = name;
+  d.appendChild(t);
+  if (args) {
+    const a = document.createElement("span");
+    a.textContent = " " + (typeof args === "string" ? args : JSON.stringify(args));
+    d.appendChild(a);
+  }
+  if (done !== undefined) {
+    const s = document.createElement("span");
+    s.textContent = isError ? " (error)" : " (done)";
+    d.appendChild(s);
+  }
+  transcript.appendChild(d);
+  transcript.scrollTop = transcript.scrollHeight;
+  return d;
+}
+
+async function loadSessions(selectId) {
+  const res = await fetch("/api/sessions");
+  if (!res.ok) { addMsg("system", "Could not list sessions (HTTP " + res.status + ")"); return; }
+  const data = await res.json();
+  sessionsEl.innerHTML = "";
+  for (const s of data.sessions) {
+    const li = document.createElement("li");
+    if (s.id === currentId) li.className = "active";
+    const title = document.createElement("span");
+    title.className = "title";
+    title.textContent = s.title || "(untitled)";
+    title.title = s.id + " · " + s.provider + " · " + s.model;
+    title.onclick = () => openSession(s.id);
+    const del = document.createElement("button");
+    del.className = "del";
+    del.type = "button";
+    del.textContent = "×";
+    del.title = "Delete session";
+    del.onclick = async (ev) => {
+      ev.stopPropagation();
+      const r = await fetch("/api/sessions/" + encodeURIComponent(s.id), { method: "DELETE" });
+      if (r.ok) {
+        if (currentId === s.id) { currentId = null; transcript.innerHTML = ""; }
+        await loadSessions();
+      }
+    };
+    li.appendChild(title);
+    li.appendChild(del);
+    sessionsEl.appendChild(li);
+  }
+  if (selectId) { currentId = selectId; }
+}
+
+async function openSession(id) {
+  currentId = id;
+  transcript.innerHTML = "";
+  const res = await fetch("/api/sessions/" + encodeURIComponent(id));
+  if (!res.ok) { addMsg("system", "Could not open session (HTTP " + res.status + ")"); return; }
+  const data = await res.json();
+  for (const m of data.messages) {
+    const role = m.role === "user" ? "user" : m.role === "assistant" ? "assistant" : "system";
+    for (const part of m.content) {
+      if (part.type === "text") addMsg(role, part.text);
+      else if (part.type === "tool_call") addToolCard(part.name, part.arguments);
+      else if (part.type === "tool_result") addToolCard(part.name, part.content, true, part.is_error);
+      else if (part.type === "thinking") addMsg("system", part.text);
+    }
+  }
+  await loadSessions();
+}
+
+$("new-session").addEventListener("click", async () => {
+  const res = await fetch("/api/sessions", { method: "POST" });
+  if (!res.ok) { addMsg("system", "Could not create a session (HTTP " + res.status + ")"); return; }
+  const data = await res.json();
+  transcript.innerHTML = "";
+  await openSession(data.session.id);
+});
+
+$("composer").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  if (busy) return;
+  const prompt = $("prompt").value.trim();
+  if (!prompt) return;
+  if (!currentId) {
+    const res = await fetch("/api/sessions", { method: "POST" });
+    if (!res.ok) { addMsg("system", "Could not create a session (HTTP " + res.status + ")"); return; }
+    const data = await res.json();
+    currentId = data.session.id;
+    await loadSessions();
+  }
+  $("prompt").value = "";
+  addMsg("user", prompt);
+  busy = true;
+  $("send").disabled = true;
+  let assistantEl = null;
+  let assistantText = "";
+  const ensureAssistant = () => {
+    if (!assistantEl) assistantEl = addMsg("assistant", "");
+    return assistantEl;
+  };
+  try {
+    const res = await fetch("/api/sessions/" + encodeURIComponent(currentId) + "/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: prompt }),
+    });
+    if (!res.ok || !res.body) {
+      addMsg("system", "Chat failed (HTTP " + res.status + ")");
+      return;
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buffer.indexOf("\n\n")) >= 0) {
+        const frame = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 2);
+        let event = "message";
+        let data = "";
+        for (const line of frame.split("\n")) {
+          if (line.startsWith("event:")) event = line.slice(6).trim();
+          else if (line.startsWith("data:")) data += line.slice(5).trim();
+        }
+        if (!data) continue;
+        let payload;
+        try { payload = JSON.parse(data); } catch (e) { continue; }
+        if (event === "text_delta") {
+          assistantText += payload.text || "";
+          ensureAssistant().textContent = assistantText;
+          transcript.scrollTop = transcript.scrollHeight;
+        } else if (event === "tool_started") {
+          addToolCard(payload.tool, payload.arguments, false);
+        } else if (event === "tool_finished") {
+          addToolCard(payload.tool, null, true, payload.is_error);
+        } else if (event === "approval_requested") {
+          await askApproval(payload);
+        } else if (event === "error") {
+          addMsg("system", "Error: " + (payload.error || "unknown"));
+        } else if (event === "done") {
+          await loadSessions();
+        }
+      }
+    }
+  } catch (e) {
+    addMsg("system", "Connection error: " + e);
+  } finally {
+    busy = false;
+    $("send").disabled = false;
+  }
+});
+
+async function askApproval(payload) {
+  const box = document.createElement("div");
+  box.className = "approval";
+  const label = document.createElement("div");
+  label.textContent = "Approval needed: " + payload.tool + " " + JSON.stringify(payload.arguments || {});
+  const yes = document.createElement("button");
+  yes.type = "button";
+  yes.textContent = "Approve (y)";
+  const no = document.createElement("button");
+  no.type = "button";
+  no.className = "secondary";
+  no.textContent = "Deny (n)";
+  const answer = async (approved) => {
+    yes.disabled = true; no.disabled = true;
+    label.textContent = (approved ? "Approved: " : "Denied: ") + payload.tool;
+    await fetch("/api/sessions/" + encodeURIComponent(currentId) + "/approve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ approval_id: payload.approval_id, approved: approved }),
+    });
+  };
+  yes.onclick = () => answer(true);
+  no.onclick = () => answer(false);
+  box.appendChild(label);
+  box.appendChild(document.createTextNode(" "));
+  box.appendChild(yes);
+  box.appendChild(document.createTextNode(" "));
+  box.appendChild(no);
+  transcript.appendChild(box);
+  transcript.scrollTop = transcript.scrollHeight;
+}
+</script>
+</body>
+</html>

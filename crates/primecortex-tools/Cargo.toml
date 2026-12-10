@@ -28,7 +28,7 @@ portable-pty.workspace = true # shell.open/write/read/kill PTY sessions (builtin
 tokio-tungstenite.workspace = true # CDP WebSocket client for browser.fetch (builtins::browser_cdp)
 
 [dev-dependencies]
-axum = "=0.8.9" # test-only streamable-HTTP MCP fixture server (builtins/mcp http test); MSRV 1.80 <= 1.85
+axum.workspace = true # test-only streamable-HTTP MCP fixture server (mcp_bridge http test); workspace pin (see root Cargo.toml)
 
 [[bin]]
 name = "primecortex-mcp-fake"

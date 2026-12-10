@@ -114,7 +114,9 @@ deliberate: tests and probes must never spend a real model call by accident.
 | `skills select "<prompt>"` | Active skills matching the prompt, with scores. |
 | `skills show <name>` | Print the skill document. |
 | `skills promote <name> --score E` | Promote to active only if `E` clears the gate (≥ 0.7 and beats any incumbent) — refused without a score. |
-| `voice status` | Offline STT/TTS configuration probe (`PRIMECORTEX_WHISPER_BIN`/`_MODEL`, `PRIMECORTEX_TTS_VOICE`): prints what is set and present. Never calls a model. |
+| `voice status` | Offline STT/TTS configuration probe (`PRIMECORTEX_WHISPER_BIN`/`_MODEL`, TTS backend detection for `espeak-ng`/`espeak`/`piper` incl. found paths): prints what is set and present. Never calls a model. |
+| `voice speak "<text>" [--out PATH]` | Real TTS: synthesizes `text` to a WAV (default `speak.wav`, cwd-confined) via a local `espeak-ng`/`espeak` or `piper` binary; honest `Unsupported` (exit 1) without one. No network. |
+| `web [--port N] [--host ADDR] [--data-dir DIR] [--fake]` | HTTP server from the same binary: embedded web UI (session list, streaming chat, tool cards, approval buttons), `/api/sessions…` JSON API and the OpenAI-compatible `/v1/models` + `/v1/chat/completions` (streaming SSE). Loopback-only by default; `PRIMECORTEX_WEB_TOKEN` gates `/api`+`/v1`. Plain HTTP — TLS belongs to a reverse proxy in front. Ctrl-C stops. |
 | `schedule list` / `schedule next` | Persisted cron jobs with next run; the next upcoming run overall. |
 | `schedule add "<label>" "<cron>" "<zone>" "<prompt>"` | Add a job (IANA zone, e.g. `Europe/Berlin`). |
 | `schedule run [--interval SECONDS] [--max-concurrent N] [--catch-up skip\|once\|catch-up]` | Foreground ticker (default 30 s): fires due jobs as agent turns **in parallel** (bounded, default 4 concurrent; `0` = unlimited), catch-up policy for slots missed while down (default: fire once for the stretch), persists run history in `schedule.json` (newest 20 runs per job), Ctrl-C stops cleanly. Deny-by-default approvals unless `--approve-all`. |
@@ -140,7 +142,7 @@ schedule.json            cron jobs + run history (last_run/status/runs)
 
 ## Tools
 
-All registered by `builtin_registry()` (18 tools). Paths are confined to the
+All registered by `builtin_registry()` (21 tools). Paths are confined to the
 workspace cwd; `shell.run` and the PTY shell additionally scrub
 secret-looking environment variables and redact secrets in output.
 
@@ -159,7 +161,10 @@ secret-looking environment variables and redact secrets in output.
 | `web.fetch` | — | HTTP(S) GET → text (HTML reduced to text). SSRF-guarded **with DNS pinning**: each hop's hostname is resolved before connecting, every resolved address must be global (one private address poisons the answer), and the connection is forced onto a checked address (`resolve_to_addrs`, Host/SNI intact) — no check-vs-connect rebinding race. Private/loopback/link-local refused unless `allow_private_localhost` (tests only); only ports 80/443 without the flag. Redirects default 5 (max 20), body default 1 MiB (max 16 MiB), timeout default 20 s (max 120). |
 | `web.search` | — | SearXNG-compatible endpoint from `$PRIMECORTEX_WEB_SEARCH_URL` (`?format=json&q=…`), fetched through the same SSRF/DNS-pinning path. Without a configured endpoint it returns an honest `Unsupported` — never fabricated results. |
 | `browser.fetch` | — | Real JS rendering when `PRIMECORTEX_CHROMIUM` names a locally installed Chromium/Chrome binary: spawns it headless, drives it over CDP (loopback WebSocket), navigates and extracts rendered text + title; the browser is killed and reaped after every call (one page per call, no screenshots/interaction). Without the env var (or a missing binary) it returns an honest `Unsupported` naming the var — never a static fetch in disguise. The SSRF guard applies to the start URL; redirects inside the browser are the renderer's, not re-guarded (documented residual risk). |
-| `voice.transcribe` | — | Runs a locally configured `whisper.cpp` (`PRIMECORTEX_WHISPER_BIN` + `PRIMECORTEX_WHISPER_MODEL`, timeout default capped at 120 s) when both files exist; otherwise honest `Unsupported` naming what is missing. `primecortex voice status` probes the configuration (incl. `PRIMECORTEX_TTS_VOICE`, status only — no TTS backend is wired). |
+| `voice.transcribe` | — | Runs a locally configured `whisper.cpp` (`PRIMECORTEX_WHISPER_BIN` + `PRIMECORTEX_WHISPER_MODEL`, timeout default capped at 120 s) when both files exist; otherwise honest `Unsupported` naming what is missing. `primecortex voice status` probes the configuration incl. the real TTS backend detection. |
+| `voice.speak` | — | Real local TTS: `espeak-ng`/`espeak` in `PATH` first (explicit `PRIMECORTEX_TTS_ESPEAK_BIN` wins), then `piper` in `PATH` (explicit `PRIMECORTEX_TTS_PIPER_BIN` + required `PRIMECORTEX_TTS_PIPER_MODEL`); `PRIMECORTEX_TTS_VOICE` is the espeak voice label. Writes a WAV to the caller-given cwd-confined `output_path` (timeout default 60 s/max 300, output capped, WAV magic + 32 MiB verified). Without a backend binary on the machine it honestly returns `Unsupported` naming what was looked for — no network, no fabricated audio. Also as `primecortex voice speak "<text>" [--out PATH]`. |
+| `image.generate` | **yes** | Image generation **only** through an operator-configured command template (`PRIMECORTEX_IMAGE_CMD`, shell-free argv; `{prompt}`/`{output}` placeholders, prompt appended when none exists): the binary writes PNG/WebP/JPEG into the workspace cwd (timeout/output caps, magic bytes + 32 MiB verified). Without it: honest `Unsupported`, creates nothing — never a fabricated image. |
+| `vision.analyze` | — | Asks a configured OpenAI-compatible vision endpoint (`PRIMECORTEX_VISION_BASE_URL` + `_API_KEY` + `_MODEL`) about a local image (base64 data URL, chat-completions shape; magic bytes required, 16 MiB cap). Without a configured endpoint it honestly returns `Unsupported` and uploads nothing — use `image.read` for local header inspection instead. |
 | `image.read` | — | Local image inspection: format/media type, pixel dimensions (header parse), byte size, capped base64 preview (default 64 KiB, max 1 MiB; 0 = none). The file stays local — no upload, no OCR/vision model. Non-images rejected by magic bytes; 16 MiB file cap. |
 | `diff.view` | — | Per-file read-only review diff (`path`, optional `staged`/`ref`) with additions/deletions counts; same argv-only `git diff` plumbing as `git.diff`. |
 | `code.exec` | **yes** | Snippet execution (python/sh/node) **only** through an operator-configured sandbox launcher named by `PRIMECORTEX_CODE_SANDBOX` (temp workdir, scrubbed env, timeout, output caps; isolation itself is the launcher's job). Without it: honest `Unsupported`, runs nothing — never faked unsandboxed. |
@@ -204,6 +209,10 @@ uses `GET /models` where the provider supports it.
 | `PRIMECORTEX_WEB_SEARCH_URL` | unset → `web.search` returns `Unsupported` |
 | `PRIMECORTEX_CHROMIUM` | unset → `browser.fetch` returns `Unsupported` (no browser is downloaded or bundled) |
 | `PRIMECORTEX_WHISPER_BIN` / `PRIMECORTEX_WHISPER_MODEL` | unset → `voice.transcribe` returns `Unsupported`; `voice status` reports what is missing |
+| `PRIMECORTEX_TTS_ESPEAK_BIN` / `PRIMECORTEX_TTS_PIPER_BIN` / `PRIMECORTEX_TTS_PIPER_MODEL` / `PRIMECORTEX_TTS_VOICE` | unset → `PATH` lookup for `espeak-ng`/`espeak`/`piper`; no binary found → `voice.speak` honestly `Unsupported` |
+| `PRIMECORTEX_IMAGE_CMD` | unset → `image.generate` returns `Unsupported` (command template with `{prompt}`/`{output}`) |
+| `PRIMECORTEX_VISION_BASE_URL` / `PRIMECORTEX_VISION_API_KEY` / `PRIMECORTEX_VISION_MODEL` | unset → `vision.analyze` returns `Unsupported` |
+| `PRIMECORTEX_WEB_TOKEN` | unset → `primecortex web` API open on its bind address (loopback by default, warning printed); set → Bearer/`X-PrimeCortex-Token` required for `/api`+`/v1` |
 
 `--model` / `--reasoning` override per invocation. Keys are read from the
 environment only and never logged.
@@ -217,6 +226,35 @@ Messages and OpenAI Responses provider implementations also exist in the
 crate. Honest wiring state: the binary does not yet load a routing config —
 it uses the single env-resolved endpoint above. There is no Bedrock
 transport.
+
+## Web UI + OpenAI-compatible API
+
+`primecortex web [--port N] [--host ADDR] [--data-dir DIR] [--fake]`
+(default `127.0.0.1:8765`) serves from the same binary — no separate
+frontend build, no npm:
+
+- **Web UI** at `/`: session list from the SQLite store, chat view with
+  SSE streaming, tool cards, approval buttons for gated tools
+  (`shell.run` etc. park the turn until you answer), session
+  create/delete. `/health` is the unauthenticated probe.
+- **JSON API**: `GET/POST /api/sessions`, `GET/DELETE /api/sessions/:id`,
+  `POST /api/sessions/:id/chat` (SSE: `text_delta`, `tool_started`,
+  `tool_finished`, `approval_requested`, `done`, `error`),
+  `POST /api/sessions/:id/approve`.
+- **OpenAI-compatible**: `GET /v1/models` and
+  `POST /v1/chat/completions` (both `stream: true` SSE with
+  `data: [DONE]` and plain JSON) — so Open WebUI / LibreChat /
+  LobeChat can point at `http://127.0.0.1:8765/v1`. The `/v1` surface
+  is stateless per request and persists nothing; OpenAI clients
+  cannot answer tool approvals (gated tools park the turn — answer
+  them in the web UI, or the turn waits).
+
+Honest limits: **no HTTPS in the binary** (plain HTTP only — put a
+reverse proxy with TLS in front for anything beyond loopback),
+loopback-only by default (a non-loopback `--host` warns loudly), and
+without `PRIMECORTEX_WEB_TOKEN` the API is open to whoever can reach
+the bind address — the token gates `/api`+`/v1` with `Authorization:
+Bearer …` or `X-PrimeCortex-Token` when set.
 
 ## Dirigent (ACP)
 
@@ -259,10 +297,15 @@ tools run locally in the session workspace. Details:
 No invented features: no vector memory, no OS sandbox for `shell.run`
 (policy/approval confinement only; the PTY shell is a real terminal but
 not a sandbox either), no browser download/bundling (`browser.fetch` needs
-a locally installed Chromium via `PRIMECORTEX_CHROMIUM`), no TTS backend
-(`PRIMECORTEX_TTS_VOICE` is status-only), no voice dictation beyond the
-local whisper.cpp hook, no web UI served by the binary (`serve` is the ACP
-stdio server), no Bedrock transport, no model-assisted skill
+a locally installed Chromium via `PRIMECORTEX_CHROMIUM`), no image
+generation or vision analysis without an operator-configured backend
+(`image.generate` needs `PRIMECORTEX_IMAGE_CMD`, `vision.analyze` needs
+`PRIMECORTEX_VISION_*` — both honest `Unsupported` otherwise), no TTS
+audio without a local `espeak`/`piper` binary (`voice.speak` is real when
+one is installed and honest `Unsupported` when none is), no voice
+dictation beyond the local whisper.cpp hook, no HTTPS inside the binary
+(the web UI is loopback/token-gated plain HTTP — a reverse proxy with TLS
+belongs in front; `serve` remains the ACP stdio server), no Bedrock transport, no model-assisted skill
 distillation, no cross-harness benchmark results.
 Benchmarks are logged honestly in `docs/BENCHMARKS.md` (measured so far:
 debug-build median cold start 9 ms and release-build median cold start
@@ -283,7 +326,7 @@ crates/
   primecortex-orchestrate subagent waves (library), cron registry + heartbeats (library data)
   primecortex-acp         ACP stdio server for Dirigent
   primecortex-eval        offline eval scenarios, promotion/rank evals, perf measurement helpers
-  primecortex-cli         `primecortex` binary: run/repl/tui/acp/serve + sessions/models/doctor/voice/memory/skills/schedule/eval/bench
+  primecortex-cli         `primecortex` binary: run/repl/tui/web/acp/serve + sessions/models/doctor/voice/memory/skills/schedule/eval/bench
 ```
 
 Principles: **eval-driven learning** (no skill ships without a measured

@@ -38,3 +38,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 chrono.workspace = true
 uuid.workspace = true
+axum.workspace = true # `primecortex web` HTTP server (same binary; workspace pin)
+
+[dev-dependencies]
+reqwest.workspace = true # real HTTP fetches against the loopback web server in tests

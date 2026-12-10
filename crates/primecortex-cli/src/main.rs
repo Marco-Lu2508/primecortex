@@ -34,8 +34,8 @@ use primecortex_provider::retry::RetryConfig;
 use primecortex_provider::routing::{ModelRole, ProviderRegistry, RoleRoute, RoutingConfig};
 use primecortex_skills::{SkillRegistry, render_skill_md};
 use primecortex_tools::{
-    LoadedMcp, ToolContext, ToolRegistry, builtin_registry, load_mcp_into, mcp_config_path,
-    voice_status,
+    LoadedMcp, Tool, ToolContext, ToolRegistry, VoiceSpeakTool, builtin_registry, load_mcp_into,
+    mcp_config_path, voice_status,
 };
 use primecortex_types::{
     MemoryEntry, MemoryKind, Message, PrimeCortexError, Session, SessionId, SkillStatus,
@@ -309,11 +309,17 @@ struct Flags {
     max_concurrent: Option<usize>,
     catch_up: Option<String>,
     acp: bool,
+    /// Routing role for this invocation (`--role worker|planner|...`).
+    role: Option<String>,
     /// Vector recall for `memory recall` (`--vector`): mix cosine
     /// similarity into the hybrid score via the configured embedder.
     vector: bool,
-    /// Routing role for this invocation (`--role worker|planner|...`).
-    role: Option<String>,
+    /// Web server port (`--port`, `primecortex web`).
+    port: Option<u16>,
+    /// Web server bind host (`--host`, `primecortex web`).
+    host: Option<String>,
+    /// Voice output path (`--out`, `voice speak`).
+    out: Option<String>,
     /// Routing config TOML path (`--config` / `$PRIMECORTEX_CONFIG`).
     config: Option<PathBuf>,
     /// Compaction token budget (`--max-context-tokens`).
@@ -391,6 +397,18 @@ fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
                 i += 1;
                 flags.role = args.get(i).cloned();
             }
+            "--port" => {
+                i += 1;
+                flags.port = args.get(i).and_then(|v| v.parse().ok());
+            }
+            "--host" => {
+                i += 1;
+                flags.host = args.get(i).cloned();
+            }
+            "--out" => {
+                i += 1;
+                flags.out = args.get(i).cloned();
+            }
             "--config" => {
                 i += 1;
                 flags.config = args.get(i).map(PathBuf::from);
@@ -440,6 +458,12 @@ fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
                     flags.catch_up = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--role=") {
                     flags.role = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--port=") {
+                    flags.port = v.parse().ok();
+                } else if let Some(v) = other.strip_prefix("--host=") {
+                    flags.host = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--out=") {
+                    flags.out = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--config=") {
                     flags.config = Some(PathBuf::from(v));
                 } else if let Some(v) = other.strip_prefix("--max-context-tokens=") {
@@ -1339,20 +1363,131 @@ fn cmd_doctor(args: &[String], online: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn cmd_voice(args: &[String]) -> anyhow::Result<()> {
+async fn cmd_voice(args: &[String]) -> anyhow::Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("status");
     match sub {
         "status" => {
-            // Configuration probe only: env presence + file existence.
-            // No model call, no audio read, so this is safe anywhere.
+            // Configuration probe only: env presence + file existence
+            // + real TTS backend detection. No model call, no audio
+            // read, so this is safe anywhere.
             println!("{}", voice_status().render());
             Ok(())
         }
+        "speak" => {
+            // `primecortex voice speak "<text>" [--out PATH] [--cwd DIR]`
+            let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
+            let flags = parse_flags(rest)?;
+            let text = flags.positional.join(" ");
+            if text.trim().is_empty() {
+                eprintln!("usage: primecortex voice speak \"<text>\" [--out PATH] [--cwd DIR]");
+                std::process::exit(2);
+            }
+            let output_path = flags.out.clone().unwrap_or_else(|| "speak.wav".to_owned());
+            let workdir = cwd(&flags);
+            let tool = VoiceSpeakTool::new();
+            let ctx = ToolContext {
+                cwd: workdir.clone(),
+                session_id: "voice-speak-cli".to_owned(),
+            };
+            match tool
+                .run(
+                    &ctx,
+                    serde_json::json!({"text": text, "output_path": output_path}),
+                )
+                .await
+            {
+                Ok(out) => {
+                    println!(
+                        "voice.speak: backend={} bin={} bytes={} path={} wav_magic_ok={}",
+                        out.content["backend"],
+                        out.content["bin"],
+                        out.content["bytes"],
+                        out.content["output_path"],
+                        out.content["wav_magic_ok"]
+                    );
+                    Ok(())
+                }
+                Err(PrimeCortexError::Unsupported(msg)) => {
+                    eprintln!("voice.speak unsupported: {msg}");
+                    std::process::exit(1);
+                }
+                Err(e) => {
+                    eprintln!("voice.speak error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         other => {
-            eprintln!("unknown voice subcommand: {other}\nusage: primecortex voice status");
+            eprintln!(
+                "unknown voice subcommand: {other}\nusage: primecortex voice status|voice speak \"<text>\" [--out PATH]"
+            );
             std::process::exit(2);
         }
     }
+}
+
+/// `primecortex web [--port N] [--host ADDR] [--data-dir DIR] [--cwd DIR] [--fake]`.
+///
+/// Serves the embedded web UI plus the session/chat SSE API and the
+/// OpenAI-compatible `/v1/*` endpoints from this binary. Binds
+/// `127.0.0.1` by default; a non-loopback `--host` warns loudly.
+/// `PRIMECORTEX_WEB_TOKEN` gates `/api/*` and `/v1/*` when set.
+/// There is no HTTPS in the binary — a reverse proxy belongs in
+/// front for anything beyond loopback.
+async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
+    let flags = parse_flags(args)?;
+    let dir = data_dir(&flags);
+    let store = open_session_store(&dir)?;
+    let provider = pick_provider_for_role(flags.model.as_deref(), flags.fake, flags_role(&flags));
+    let (tools, _mcp) = registry_with_mcp(&dir).await?;
+    let workdir = cwd(&flags);
+    let token = primecortex_cli::web::web_token_from_env();
+    let runner = Arc::new(
+        primecortex_cli::web::AgentTurnRunner::new(
+            Arc::clone(&provider),
+            tools,
+            agent_config(flags.reasoning.as_deref()),
+        )
+        .with_store(Arc::clone(&store)),
+    );
+    let state = Arc::new(primecortex_cli::web::WebState::new(
+        store,
+        runner,
+        provider.slug().to_owned(),
+        provider.default_model().to_owned(),
+        token.clone(),
+        workdir.clone(),
+    ));
+    let port = flags.port.unwrap_or(8765);
+    let host = flags.host.clone().unwrap_or_else(|| "127.0.0.1".to_owned());
+    let addr: std::net::SocketAddr = format!("{host}:{port}")
+        .parse()
+        .map_err(|e| anyhow::anyhow!("bad --host/--port {host}:{port}: {e}"))?;
+    if !addr.ip().is_loopback() {
+        eprintln!(
+            "WARNING: primecortex web binds {addr} (NOT loopback). Anyone who can reach it can use the agent \
+             (gated tools via the approval flow). Set PRIMECORTEX_WEB_TOKEN and/or put a TLS reverse proxy in front — \
+             this binary serves plain HTTP only."
+        );
+    }
+    if token.is_none() {
+        eprintln!(
+            "WARNING: PRIMECORTEX_WEB_TOKEN is not set — the web API is open to anyone who can reach {addr} \
+             (loopback containment only). Set the token env var to gate /api and /v1 with a Bearer token."
+        );
+    } else {
+        eprintln!("primecortex web: token gate on (PRIMECORTEX_WEB_TOKEN set)");
+    }
+    eprintln!(
+        "primecortex web serving http://{addr}/ (provider={}, model={}, data-dir={}) — Ctrl-C to stop",
+        provider.slug(),
+        provider.default_model(),
+        dir.display()
+    );
+    primecortex_cli::web::serve(state, addr)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(())
 }
 
 /// `primecortex mcp tools|serve [--data-dir DIR] [--cwd DIR]`.
@@ -1969,7 +2104,8 @@ async fn main() -> anyhow::Result<()> {
             let online = args.iter().any(|a| a == "--online");
             cmd_doctor(args, online)?;
         }
-        "voice" => cmd_voice(args)?,
+        "voice" => cmd_voice(args).await?,
+        "web" => cmd_web(args).await?,
         "mcp" => cmd_mcp(args).await?,
         "memory" => cmd_memory_async(args).await?,
         "skills" => cmd_skills(args)?,

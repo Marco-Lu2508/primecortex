@@ -8,6 +8,8 @@
 //! without `PRIMECORTEX_CHROMIUM`), interactive PTY sessions
 //! (`shell.open`/`write`/`read`/`kill`), `voice.transcribe`
 //! (local whisper.cpp, honest `Unsupported` when unconfigured),
+//! `voice.speak` (local espeak/piper TTS, honest `Unsupported`
+//! without a backend binary),
 //! `image.read` (local image inspection + capped base64 preview),
 //! `diff.view` (per-file read-only diff review) and `code.exec`
 //! (sandbox-launcher-gated snippet execution, honest `Unsupported`
@@ -22,6 +24,7 @@ pub mod git;
 pub(crate) mod glob;
 pub(crate) mod grep_match;
 pub mod image;
+pub(crate) mod media;
 pub(crate) mod path;
 pub mod pty_shell;
 pub mod shell;
@@ -44,8 +47,12 @@ pub use edit::EditFileTool;
 pub use fs::{GrepTool, ListDirTool, ReadFileTool};
 pub use git::{GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool};
 pub use image::ImageReadTool;
+pub use media::{ImageGenerateTool, VisionAnalyzeTool};
 pub use pty_shell::{ShellKillTool, ShellOpenTool, ShellReadTool, ShellWriteTool};
 pub use shell::ShellRunTool;
-pub use voice::{VoiceStatus, VoiceTranscribeTool, voice_status};
+pub use voice::{
+    TtsBackend, VoiceSpeakTool, VoiceStatus, VoiceTranscribeTool, detect_tts_backend,
+    detect_tts_backend_with, voice_status,
+};
 pub use web::{WebFetchTool, WebSearchTool};
 pub use write::WriteFileTool;

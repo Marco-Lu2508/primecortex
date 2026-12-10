@@ -20,9 +20,10 @@ pub mod registry;
 
 pub use builtins::{
     BrowserFetchTool, CodeExecTool, DiffViewTool, EditFileTool, GitCommitTool, GitDiffTool,
-    GitLogTool, GitStatusTool, GrepTool, ImageReadTool, ListDirTool, ReadFileTool, ShellKillTool,
-    ShellOpenTool, ShellReadTool, ShellRunTool, ShellWriteTool, VoiceStatus, VoiceTranscribeTool,
-    WebFetchTool, WebSearchTool, WriteFileTool, voice_status,
+    GitLogTool, GitStatusTool, GrepTool, ImageGenerateTool, ImageReadTool, ListDirTool,
+    ReadFileTool, ShellKillTool, ShellOpenTool, ShellReadTool, ShellRunTool, ShellWriteTool,
+    VisionAnalyzeTool, VoiceSpeakTool, VoiceStatus, VoiceTranscribeTool, WebFetchTool,
+    WebSearchTool, WriteFileTool, voice_status,
 };
 pub use mcp_bridge::{
     LoadedMcp, McpConfig, McpServerConfig, load_mcp_config, load_mcp_into, mcp_config_path,
@@ -48,6 +49,10 @@ pub fn builtin_registry() -> ToolRegistry {
     registry.register(std::sync::Arc::new(ShellReadTool));
     registry.register(std::sync::Arc::new(ShellKillTool));
     registry.register(std::sync::Arc::new(VoiceTranscribeTool));
+    // voice.speak is real when a local TTS binary (espeak/piper) is
+    // installed; without one it returns an honest Unsupported naming
+    // what was looked for — never fabricated audio.
+    registry.register(std::sync::Arc::new(VoiceSpeakTool::new()));
     registry.register(std::sync::Arc::new(GitStatusTool));
     registry.register(std::sync::Arc::new(GitDiffTool));
     registry.register(std::sync::Arc::new(DiffViewTool));
@@ -56,6 +61,12 @@ pub fn builtin_registry() -> ToolRegistry {
     registry.register(std::sync::Arc::new(WebFetchTool));
     registry.register(std::sync::Arc::new(WebSearchTool));
     registry.register(std::sync::Arc::new(ImageReadTool));
+    // image.generate / vision.analyze are real only with an
+    // operator-configured backend (PRIMECORTEX_IMAGE_CMD /
+    // PRIMECORTEX_VISION_*); without one they return an honest
+    // Unsupported — never fabricated media or analysis.
+    registry.register(std::sync::Arc::new(ImageGenerateTool));
+    registry.register(std::sync::Arc::new(VisionAnalyzeTool));
     // code.exec is real only with an operator-configured sandbox
     // launcher (PRIMECORTEX_CODE_SANDBOX); without it the tool returns
     // an honest Unsupported and runs nothing — never a fake sandbox.
