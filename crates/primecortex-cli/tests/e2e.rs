@@ -705,3 +705,289 @@ fn tui_without_tty_exits_cleanly_with_hint() {
     );
     let _ = std::fs::remove_dir_all(&data);
 }
+
+/// Routing: `--config` with a fake wire drives `run` through the
+/// registry (worker route = fake), `--role` selects the route, and an
+/// unknown role is a loud error — never a silent guess.
+#[test]
+fn routing_config_drives_run_and_role_flag() {
+    let data = temp_data("routing");
+    let cfg_path = data.join("routing.toml");
+    std::fs::write(
+        &cfg_path,
+        "[providers.fake]\nslug = \"fake\"\nwire = \"fake\"\nmodel = \"fake-model\"\napi_key_env = \"\"\n\n[roles.worker]\nprovider = \"fake\"\n\n[roles.planner]\nprovider = \"fake\"\n",
+    )
+    .expect("routing config");
+
+    let out = run(
+        &data,
+        &[
+            "run",
+            "--fake",
+            "--config",
+            cfg_path.to_str().expect("utf8"),
+            "routing probe",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout(&out).contains("ready"));
+
+    // Planner role resolves through the same registry path.
+    let out = run(
+        &data,
+        &[
+            "run",
+            "--fake",
+            "--config",
+            cfg_path.to_str().expect("utf8"),
+            "--role",
+            "planner",
+            "planner probe",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Unknown role: loud usage error, no turn.
+    let out = run(&data, &["run", "--fake", "--role", "judge", "nope"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("unknown --role"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // doctor shows the resolved routes offline (no model call).
+    let out = run(
+        &data,
+        &["doctor", "--config", cfg_path.to_str().expect("utf8")],
+    );
+    assert!(out.status.success());
+    let text = stdout(&out);
+    assert!(text.contains("route[worker"), "got: {text}");
+    assert!(text.contains("route[compactor"), "got: {text}");
+    assert!(text.contains("fake-model"), "got: {text}");
+
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// Compaction wiring: `--max-context-tokens` attaches the Compactor
+/// service; a tiny budget over a long session still completes the turn
+/// (summary or fail-safe truncation, never an error) and the newest
+/// turn survives in the persisted transcript.
+#[test]
+fn compaction_budget_completes_turn_and_keeps_newest() {
+    let data = temp_data("compact");
+
+    // Seed a long session directly through the store.
+    {
+        let store = SessionStore::open(data.join("primecortex.chat.db")).expect("store");
+        let session = primecortex_types::Session::new_draft("fake", "fake-model", "/tmp");
+        let filler = "wort ".repeat(60);
+        let mut messages = vec![primecortex_types::Message::system("Du bist PrimeCortex.")];
+        for i in 0..12 {
+            messages.push(primecortex_types::Message::user(format!(
+                "turn {i} {filler}"
+            )));
+            messages.push(primecortex_types::Message {
+                role: primecortex_types::Role::Assistant,
+                content: vec![primecortex_types::ContentPart::Text {
+                    text: format!("antwort {i} {filler}"),
+                }],
+            });
+        }
+        store.save(&session, &messages).expect("seed");
+        std::fs::write(data.join("session-id.txt"), session.id.to_string()).expect("id file");
+    }
+    let session_id = std::fs::read_to_string(data.join("session-id.txt")).expect("read id");
+
+    let out = run(
+        &data,
+        &[
+            "repl",
+            "--fake",
+            "--max-context-tokens",
+            "150",
+            "--keep-recent",
+            "4",
+            &session_id,
+        ],
+    );
+    // repl exits on stdin EOF (piped, empty) — the turn itself only
+    // runs interactively, so assert clean exit; the service-level
+    // summary path is unit-tested in primecortex-core. To exercise a
+    // real turn, drive stdin with one prompt line.
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut cmd = Command::new(bin());
+    cmd.env_remove("PRIMECORTEX_API_KEY")
+        .env_remove("PRIMECORTEX_DATA_DIR")
+        .env_remove("XDG_DATA_HOME")
+        .args([
+            "repl",
+            "--fake",
+            "--max-context-tokens",
+            "150",
+            "--keep-recent",
+            "4",
+            &session_id,
+            "--data-dir",
+            data.to_str().expect("utf8"),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn repl");
+    {
+        use std::io::Write;
+        let stdin = child.stdin.as_mut().expect("stdin");
+        writeln!(stdin, "letzter turn bitte").expect("write prompt");
+    }
+    let out = child.wait_with_output().expect("repl output");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains("ready"), "fake turn answer missing: {text}");
+    assert!(
+        text.contains("resumed session"),
+        "resume line missing: {text}"
+    );
+
+    // Persisted transcript: newest prompt survived compaction.
+    let store = SessionStore::open(data.join("primecortex.chat.db")).expect("reopen");
+    let (_, messages) = store
+        .load(session_id.trim().parse().expect("id"))
+        .expect("load");
+    let joined = messages
+        .iter()
+        .map(|m| m.plain_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined.contains("letzter turn bitte"),
+        "newest turn lost: {joined}"
+    );
+    assert!(joined.contains("ready"), "turn answer lost: {joined}");
+
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// Memory vectors: `memory embed` with the offline fake embedder
+/// backfills vectors; `recall --vector` then surfaces a
+/// vocabulary-close entry that pure FTS misses. Without an embedder,
+/// recall stays pure FTS (no error).
+#[test]
+fn memory_embed_and_vector_recall_round_trip() {
+    let data = temp_data("memvec");
+
+    let out = run(
+        &data,
+        &[
+            "memory",
+            "add",
+            "database migration plan deployment checklist",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = run(&data, &["memory", "add", "gardening cooking travel music"]);
+    assert!(out.status.success());
+
+    // Pure FTS baseline: "database" term matches the migration entry.
+    let out = run(&data, &["memory", "recall", "database rollback"]);
+    assert!(out.status.success());
+    assert!(
+        stdout(&out).contains("database migration plan deployment checklist"),
+        "{}",
+        stdout(&out)
+    );
+
+    // --vector without an embedder configured: honest warning, same FTS result.
+    let out = run(
+        &data,
+        &["memory", "recall", "database rollback", "--vector"],
+    );
+    assert!(out.status.success());
+    assert!(
+        stdout(&out).contains("database migration plan deployment checklist"),
+        "{}",
+        stdout(&out)
+    );
+
+    // Backfill with the deterministic fake embedder (offline).
+    let mut cmd = Command::new(bin());
+    cmd.env_remove("PRIMECORTEX_API_KEY")
+        .env_remove("PRIMECORTEX_DATA_DIR")
+        .env_remove("XDG_DATA_HOME")
+        .env("PRIMECORTEX_EMBEDDER", "fake")
+        .args([
+            "memory",
+            "embed",
+            "--data-dir",
+            data.to_str().expect("utf8"),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let out = cmd.output().expect("spawn embed");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout(&out).contains("embedded 2 entries"),
+        "{}",
+        stdout(&out)
+    );
+
+    // Vector recall surfaces the vocabulary-close entry.
+    let mut cmd = Command::new(bin());
+    cmd.env_remove("PRIMECORTEX_API_KEY")
+        .env_remove("PRIMECORTEX_DATA_DIR")
+        .env_remove("XDG_DATA_HOME")
+        .env("PRIMECORTEX_EMBEDDER", "fake")
+        .args([
+            "memory",
+            "recall",
+            "database rollback",
+            "--vector",
+            "--data-dir",
+            data.to_str().expect("utf8"),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let out = cmd.output().expect("spawn vector recall");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(
+        text.contains("database migration plan deployment checklist"),
+        "vector hit missing: {text}"
+    );
+    assert!(
+        !text.contains("gardening"),
+        "far entry must not rank: {text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&data);
+}

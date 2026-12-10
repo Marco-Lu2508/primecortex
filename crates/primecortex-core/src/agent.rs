@@ -15,7 +15,10 @@
 //! When both are set the async one wins; when neither is set a gated tool
 //! is denied (deny-by-default).
 
-use crate::{GuardrailDecision, Guardrails, HookNotifier, HookVerdict, SessionSink};
+use crate::{
+    CompactionConfig, Compactor, GuardrailDecision, Guardrails, HookNotifier, HookVerdict,
+    SessionSink,
+};
 use async_trait::async_trait;
 use futures::StreamExt;
 use primecortex_provider::{CompletionRequest, Provider, ProviderEvent, Usage, UsageAccounting};
@@ -35,6 +38,11 @@ pub struct AgentConfig {
     pub reasoning_effort: String,
     /// Guardrail policy.
     pub guardrails: Guardrails,
+    /// Service compaction (real summaries over a token budget). Default
+    /// disabled (`max_context_tokens = 0`): only the hook-driven legacy
+    /// `pre_compact` path applies unless a [`Compactor`] is attached
+    /// via [`Agent::with_compactor`].
+    pub compaction: CompactionConfig,
 }
 
 impl Default for AgentConfig {
@@ -43,6 +51,7 @@ impl Default for AgentConfig {
             system: "You are PrimeCortex, a fast Rust agent that learns. Use tools when they help; verify with real output.".to_owned(),
             reasoning_effort: "max".to_owned(),
             guardrails: Guardrails::default(),
+            compaction: CompactionConfig::default(),
         }
     }
 }
@@ -132,6 +141,7 @@ pub struct Agent {
     observer: Option<SharedTurnObserver>,
     sink: Option<Arc<dyn SessionSink>>,
     hooks: HookNotifier,
+    compactor: Option<Arc<Compactor>>,
     cfg: AgentConfig,
 }
 
@@ -147,6 +157,7 @@ impl Agent {
             observer: None,
             sink: None,
             hooks: HookNotifier::noop(),
+            compactor: None,
             cfg,
         }
     }
@@ -187,6 +198,18 @@ impl Agent {
     #[must_use]
     pub fn with_hooks(mut self, hooks: Arc<dyn crate::HookPipeline>) -> Self {
         self.hooks = HookNotifier::new(hooks);
+        self
+    }
+
+    /// Attach the compaction service (real summaries via the Compactor
+    /// role). When attached, over-budget histories are summarized
+    /// before each model call (see [`Compactor`]); the hook-driven
+    /// legacy `pre_compact` path still runs afterwards for any
+    /// remaining message-count pressure. Without one, behavior is
+    /// unchanged (legacy truncation only, when a hook asks).
+    #[must_use]
+    pub fn with_compactor(mut self, compactor: Arc<Compactor>) -> Self {
+        self.compactor = Some(compactor);
         self
     }
 
@@ -240,6 +263,20 @@ impl Agent {
                     usage: usage.usage(),
                     cancelled: true,
                 });
+            }
+            // Service compaction first (real summary over the token
+            // budget, fail-safe truncation inside the Compactor), then
+            // the hook-driven legacy path for message-count pressure.
+            // Both are pre-model-call hooks; post_compact observes each.
+            if let Some(compactor) = &self.compactor {
+                if compactor.config().over_budget(history) {
+                    let before = history.len();
+                    let outcome = compactor
+                        .compact_if_needed_cancellable(std::mem::take(history), &cancel)
+                        .await;
+                    *history = outcome.history;
+                    self.hooks.post_compact(before, history.len());
+                }
             }
             // Optional hook-driven compaction before each model call.
             if let Some(target) = self.hooks.pre_compact(history.len()) {
@@ -1259,6 +1296,62 @@ mod tests {
             .await
             .expect("turn");
         assert!(history.len() <= 6, "compacted history: {}", history.len());
+    }
+
+    #[tokio::test]
+    async fn compactor_service_summarizes_before_model_call() {
+        use crate::{CompactionConfig, Compactor};
+        // Two distinct fakes share nothing: the worker fake answers the
+        // turn, the compactor fake summarizes. The history the agent
+        // sends onward must carry the real summary, not a truncation.
+        let compactor = Arc::new(Compactor::with_providers(
+            vec![Arc::new(FakeProvider::text_only(
+                "compacted facts: turn topics 0..7",
+            ))],
+            CompactionConfig::with_budget(200, 4),
+        ));
+        let agent = Agent::new(
+            Arc::new(FakeProvider::text_only("done")),
+            registry(),
+            AgentConfig::default(),
+        )
+        .with_compactor(compactor);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-compact-svc".into(),
+        };
+        let filler = "wort ".repeat(30);
+        let mut history = vec![Message::system("Du bist PrimeCortex.")];
+        for i in 0..10 {
+            history.push(Message::user(format!("turn {i} {filler}")));
+            history.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentPart::Text {
+                    text: format!("antwort {i} {filler}"),
+                }],
+            });
+        }
+        let out = agent
+            .run_turn(&mut history, "go", &ctx)
+            .await
+            .expect("turn");
+        assert_eq!(out.text, "done");
+        let joined = history
+            .iter()
+            .map(|m| m.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("compacted summary of earlier conversation"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("compacted facts: turn topics 0..7"),
+            "{joined}"
+        );
+        // Newest user turn + this turn's reply survive verbatim.
+        assert!(joined.contains("turn 9"), "{joined}");
+        assert!(joined.contains("done"), "{joined}");
     }
 
     struct BlockModel;

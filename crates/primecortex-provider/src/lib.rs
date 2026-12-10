@@ -10,8 +10,12 @@
 //! model listing via [`Provider::list_models`] (OpenAI-compatible
 //! `GET /models` for the HTTP provider; `Unsupported` where a provider
 //! cannot list).
+//!
+//! Embeddings live in [`embeddings`] (`Embedder` trait + deterministic
+//! `FakeEmbedder` + OpenAI-compatible client) for hybrid memory recall.
 
 pub mod anthropic;
+pub mod embeddings;
 pub mod fake;
 pub mod openai_compatible;
 pub mod responses;

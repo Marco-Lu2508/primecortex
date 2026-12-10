@@ -397,6 +397,31 @@ impl AcpServer {
         cfg: AgentConfig,
         cwd: impl Into<String>,
     ) -> Self {
+        Self::build(provider, tools, cfg, cwd, None)
+    }
+
+    /// Like [`AcpServer::new`] but with the compaction service attached
+    /// to the shared agent: over-budget histories are summarized (via
+    /// the Compactor role) before each model call, fail-safe truncated
+    /// otherwise. [`AcpServer::new`] stays the no-compactor default.
+    #[must_use]
+    pub fn new_with_compactor(
+        provider: Arc<dyn Provider>,
+        tools: Arc<ToolRegistry>,
+        cfg: AgentConfig,
+        cwd: impl Into<String>,
+        compactor: Arc<primecortex_core::Compactor>,
+    ) -> Self {
+        Self::build(provider, tools, cfg, cwd, Some(compactor))
+    }
+
+    fn build(
+        provider: Arc<dyn Provider>,
+        tools: Arc<ToolRegistry>,
+        cfg: AgentConfig,
+        cwd: impl Into<String>,
+        compactor: Option<Arc<primecortex_core::Compactor>>,
+    ) -> Self {
         let state = Arc::new(BridgeState {
             permissions: StdMutex::new(Arc::new(DenyAllPermissions)),
             events: StdMutex::new(None),
@@ -420,6 +445,10 @@ impl AcpServer {
                 state: Arc::clone(&state),
             }))
             .with_observer(Arc::new(observer));
+        let agent = match compactor {
+            Some(compactor) => agent.with_compactor(compactor),
+            None => agent,
+        };
         Self {
             agent: Arc::new(agent),
             cwd: cwd.into(),

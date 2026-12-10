@@ -1393,11 +1393,14 @@ dependencies = [
 name = "primecortex-memory"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
+ "primecortex-provider",
  "primecortex-types",
  "rusqlite",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
