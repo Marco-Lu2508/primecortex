@@ -19,10 +19,12 @@ pub use expel::{
 
 pub use graph::{Relation, RelationKind};
 pub use rank::{
-    RankWeights, RecallQuery, ScoreParts, ScoredEntry, contradiction_decay_factor,
-    cosine_similarity, decay_factor, effective_confidence, fts_match_query, is_negating_token,
-    normalize_bm25, normalize_text, passes_tag_filter, recency_score, rescore_with_graph,
-    score_hit, score_hit_with_vector, tag_overlap, text_polarity, texts_contradict,
+    FusionMode, RankWeights, RecallQuery, ScoreParts, ScoredEntry, contradiction_decay_factor,
+    cosine_similarity, decay_factor, effective_confidence, entity_boost, entity_match_weight,
+    entry_entity_links, extract_query_entities, fts_match_query, is_negating_token, normalize_bm25,
+    normalize_bm25_sigmoid, normalize_text, passes_tag_filter, recency_score,
+    rescore_with_entity_utility, rescore_with_graph, rrf_fuse, score_hit, score_hit_with_vector,
+    sigmoid_bm25_params, tag_overlap, text_polarity, texts_contradict, utility_update,
 };
 pub use store::{DEDUP_BOOST, MemoryStore, REINFORCE_STEP};
 
