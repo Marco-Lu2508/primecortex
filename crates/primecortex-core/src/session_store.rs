@@ -47,6 +47,16 @@ CREATE TABLE IF NOT EXISTS acp_sessions (
     wire_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS reflections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    trigger TEXT NOT NULL,
+    trigger_json TEXT NOT NULL DEFAULT '{}',
+    text TEXT NOT NULL,
+    evidence_json TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reflections_session ON reflections (session_id, created_at DESC);
 ";
 
 /// Idempotent v1 -> v2 migration: add the `wire_id` column when the
@@ -121,6 +131,11 @@ impl SessionStore {
         conn.execute_batch(SCHEMA)
             .map_err(|e| PrimeCortexError::Storage(format!("schema: {e}")))?;
         migrate(&conn)?;
+        // Additive migration for pre-trigger_json databases (idempotent).
+        let _ = conn.execute(
+            "ALTER TABLE reflections ADD COLUMN trigger_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        );
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -330,6 +345,80 @@ impl SessionStore {
         Ok(session.goal)
     }
 
+    /// Persist one reflection (Reflexion buffer).
+    pub fn add_reflection(&self, reflection: &crate::reflect::Reflection) -> Result<i64> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let evidence = serde_json::to_string(&reflection.evidence_ids)?;
+        conn.execute(
+            "INSERT INTO reflections (session_id, trigger, trigger_json, text, evidence_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                reflection.session_id,
+                reflection.trigger.label(),
+                reflection.trigger.to_json(),
+                reflection.text,
+                evidence,
+                reflection.created_at,
+            ],
+        )
+        .map_err(storage)?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// List reflections of one session (or all when `session_id` is
+    /// empty), newest first, capped at `limit`.
+    pub fn list_reflections(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::reflect::Reflection>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
+        let rows: Vec<(String, String, String, String, String, i64)> = {
+            let mut stmt = if session_id.is_empty() {
+                conn.prepare(
+                    "SELECT session_id, trigger, trigger_json, text, evidence_json, created_at FROM reflections
+                     ORDER BY created_at DESC, id DESC LIMIT ?1",
+                )
+                .map_err(storage)?
+            } else {
+                conn.prepare(
+                    "SELECT session_id, trigger, trigger_json, text, evidence_json, created_at FROM reflections
+                     WHERE session_id = ?1 ORDER BY created_at DESC, id DESC LIMIT ?2",
+                )
+                .map_err(storage)?
+            };
+            let mapped = if session_id.is_empty() {
+                stmt.query_map(params![limit], map_reflection_row)
+            } else {
+                stmt.query_map(params![session_id, limit], map_reflection_row)
+            };
+            let rows = mapped.map_err(storage)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(storage)?);
+            }
+            out
+        };
+        Ok(rows
+            .into_iter()
+            .map(
+                |(sid, trigger, trigger_json, text, evidence_json, created_at)| {
+                    crate::reflect::Reflection {
+                        session_id: sid,
+                        trigger: crate::reflect::ReflectionTrigger::from_json(
+                            &trigger_json,
+                            &trigger,
+                        ),
+                        text,
+                        evidence_ids: serde_json::from_str(&evidence_json).unwrap_or_default(),
+                        created_at,
+                    }
+                },
+            )
+            .collect())
+    }
+
     /// Delete a session and its transcript. `NotFound` when unknown.
     pub fn delete(&self, id: SessionId) -> Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -396,6 +485,19 @@ impl SessionStore {
         }
         Ok(())
     }
+}
+
+fn map_reflection_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(String, String, String, String, String, i64)> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+    ))
 }
 
 fn storage(e: rusqlite::Error) -> PrimeCortexError {

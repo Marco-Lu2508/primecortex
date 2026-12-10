@@ -23,6 +23,8 @@ pub struct SkillRegistry {
     docs: BTreeMap<String, SkillDocument>,
 }
 
+/// Optional embedding inputs for hybrid top-N retrieval: a query
+/// vector plus per-skill vectors keyed by skill name.
 impl SkillRegistry {
     /// An empty registry.
     #[must_use]
@@ -152,6 +154,97 @@ impl SkillRegistry {
         self.skill(&top.0)
     }
 
+    /// Top-N retrieval for turn start (Voyager): the N highest-scoring
+    /// active skills for `prompt` in `cwd`, each EXPANDED (a composed
+    /// skill contributes itself plus all its base skills, deduplicated,
+    /// order-preserving). Default `n = 5`. Scoring is keyword/FTS-style
+    /// (deterministic, offline); when the caller supplies an embedding
+    /// hook via [`SkillRegistry::top_skills_hybrid`] it blends cosine
+    /// similarity in (oracle-style: embedder optional in production).
+    ///
+    /// Honest note: without an embedder this is keyword retrieval —
+    /// same scoring as [`SkillRegistry::select_for_project`], just
+    /// capped and composition-expanded. The embedding path is honest
+    /// too: it only re-ranks with cosine when vectors are present.
+    #[must_use]
+    pub fn top_skills(&self, prompt: &str, cwd: Option<&str>, n: usize) -> Vec<Skill> {
+        self.top_skills_hybrid(prompt, cwd, n, None)
+    }
+
+    /// Like [`SkillRegistry::top_skills`] but with an optional
+    /// embedding scorer: `embed(prompt)` / per-skill vectors supplied
+    /// by the caller blend cosine similarity (weight 0.5) into the
+    /// keyword score. `None` = pure keyword ranking (identical to
+    /// `top_skills`). Vectors are keyed by skill name.
+    #[must_use]
+    #[allow(clippy::type_complexity)]
+    pub fn top_skills_hybrid(
+        &self,
+        prompt: &str,
+        cwd: Option<&str>,
+        n: usize,
+        embeddings: Option<(&[f32], &BTreeMap<String, Vec<f32>>)>,
+    ) -> Vec<Skill> {
+        let mut scored = self.scores_for_project(prompt, cwd);
+        if let Some((query_vec, vectors)) = embeddings {
+            for (name, score) in scored.iter_mut() {
+                if let Some(vec) = vectors.get(name) {
+                    let cos = cosine_similarity(query_vec, vec);
+                    *score += 0.5 * cos.max(0.0);
+                }
+            }
+            scored.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+        }
+        let top: Vec<String> = scored
+            .into_iter()
+            .filter(|(_, s)| *s > 0.0)
+            .take(n.max(1))
+            .map(|(name, _)| name)
+            .collect();
+        self.expand_compositions(&top)
+    }
+
+    /// Expand skill names into the full injection list: each name in
+    /// order, followed by its base skills (from `composition`),
+    /// recursively, deduplicated (first occurrence wins). Unknown or
+    /// non-active base skills are skipped (a composition can never
+    /// smuggle a candidate past the eval gate).
+    #[must_use]
+    pub fn expand_compositions(&self, names: &[String]) -> Vec<Skill> {
+        let mut out: Vec<Skill> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        fn visit(
+            reg: &SkillRegistry,
+            name: &str,
+            out: &mut Vec<Skill>,
+            seen: &mut Vec<String>,
+            depth: usize,
+        ) {
+            if depth > 8 || seen.iter().any(|s| s == name) {
+                return;
+            }
+            let Some(doc) = reg.docs.get(name) else {
+                return;
+            };
+            if doc.status != SkillStatus::Active {
+                return;
+            }
+            seen.push(name.to_owned());
+            out.push(doc.to_skill());
+            for base in &doc.composition {
+                visit(reg, base, out, seen, depth + 1);
+            }
+        }
+        for name in names {
+            visit(self, name, &mut out, &mut seen, 0);
+        }
+        out
+    }
+
     /// Raw keyword scores for all active skills (including zero scores),
     /// sorted by score descending then name ascending.
     #[must_use]
@@ -225,6 +318,28 @@ pub fn tokenize(prompt: &str) -> Vec<String> {
         .collect()
 }
 
+/// Cosine similarity (0.0 for empty/zero vectors; mismatched lengths
+/// compare over the shorter prefix — honest, deterministic).
+#[must_use]
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let mut dot = 0f32;
+    let mut na = 0f32;
+    let mut nb = 0f32;
+    for i in 0..n {
+        dot += a[i] * b[i];
+        na += a[i] * a[i];
+        nb += b[i] * b[i];
+    }
+    if na <= 0.0 || nb <= 0.0 {
+        return 0.0;
+    }
+    dot / (na.sqrt() * nb.sqrt())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,6 +355,7 @@ mod tests {
             status,
             eval_score: None,
             scope: None,
+            composition: Vec::new(),
             instructions: format!("Instructions for {name}"),
             extra: BTreeMap::new(),
         }
@@ -368,6 +484,7 @@ mod scope_tests {
             status,
             eval_score: None,
             scope: scope.map(str::to_owned),
+            composition: Vec::new(),
             instructions: format!("Instructions for {name}"),
             extra: BTreeMap::new(),
         }
@@ -421,5 +538,91 @@ mod scope_tests {
         assert!(!skill_applies_to(&doc, "/elsewhere"));
         let global = scoped_doc("g", None, SkillStatus::Active);
         assert!(skill_applies_to(&global, "/anywhere"));
+    }
+    fn vdoc(name: &str, desc: &str, hints: &[&str], status: SkillStatus) -> SkillDocument {
+        SkillDocument {
+            name: name.into(),
+            description: desc.into(),
+            when_to_use: hints.iter().map(|s| (*s).to_owned()).collect(),
+            version: 1,
+            status,
+            eval_score: None,
+            scope: None,
+            composition: Vec::new(),
+            instructions: format!("Instructions for {name}"),
+            extra: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn composition_injects_all_base_skills() {
+        let mut reg = SkillRegistry::new();
+        reg.insert(vdoc(
+            "git-base",
+            "git workflow base",
+            &["git"],
+            SkillStatus::Active,
+        ));
+        reg.insert(vdoc(
+            "test-base",
+            "testing base",
+            &["test"],
+            SkillStatus::Active,
+        ));
+        let mut combo = vdoc(
+            "ship-it",
+            "ship a release safely",
+            &["release"],
+            SkillStatus::Active,
+        );
+        combo.composition = vec!["git-base".to_owned(), "test-base".to_owned()];
+        reg.insert(combo);
+        let top = reg.top_skills("please cut a release", None, 5);
+        let names: Vec<&str> = top.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"ship-it"), "{names:?}");
+        assert!(
+            names.contains(&"git-base"),
+            "base skill injected: {names:?}"
+        );
+        assert!(
+            names.contains(&"test-base"),
+            "base skill injected: {names:?}"
+        );
+    }
+
+    #[test]
+    fn composition_cannot_smuggle_candidates() {
+        let mut reg = SkillRegistry::new();
+        reg.insert(vdoc(
+            "cand-base",
+            "candidate base",
+            &["git"],
+            SkillStatus::Candidate,
+        ));
+        let mut combo = vdoc("combo", "combo release", &["release"], SkillStatus::Active);
+        combo.composition = vec!["cand-base".to_owned()];
+        reg.insert(combo);
+        let top = reg.top_skills("release please", None, 5);
+        assert!(
+            top.iter().all(|s| s.name != "cand-base"),
+            "candidate base must never be injected via composition"
+        );
+    }
+
+    #[test]
+    fn top_five_retrieval_picks_relevant_skills() {
+        let mut reg = SkillRegistry::new();
+        for i in 0..8 {
+            reg.insert(vdoc(
+                &format!("s{i}"),
+                &format!("unique topic{} skill", i),
+                &[&format!("topic{i}")],
+                SkillStatus::Active,
+            ));
+        }
+        let top = reg.top_skills("topic3 and topic5", None, 5);
+        let names: Vec<&str> = top.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(top.len(), 2, "only matching skills: {names:?}");
+        assert!(names.contains(&"s3") && names.contains(&"s5"), "{names:?}");
     }
 }

@@ -60,7 +60,9 @@ CREATE TABLE IF NOT EXISTS memory_entries (
     confidence REAL NOT NULL,
     created_at INTEGER NOT NULL,
     last_used_at INTEGER NOT NULL,
-    embedding_json TEXT
+    embedding_json TEXT,
+    importance INTEGER,
+    insight_count INTEGER
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts
     USING fts5(id UNINDEXED, text, content='memory_entries', content_rowid='rowid');
@@ -131,6 +133,17 @@ impl MemoryStore {
             Ok(_) => {}
             Err(e) if e.to_string().contains("duplicate column") => {}
             Err(e) => return Err(storage(e)),
+        }
+        // Importance (Generative Agents) + insight_count (ExpeL), NULL for legacy rows.
+        for stmt in [
+            "ALTER TABLE memory_entries ADD COLUMN importance INTEGER",
+            "ALTER TABLE memory_entries ADD COLUMN insight_count INTEGER",
+        ] {
+            match self.conn.execute(stmt, []) {
+                Ok(_) => {}
+                Err(e) if e.to_string().contains("duplicate column") => {}
+                Err(e) => return Err(storage(e)),
+            }
         }
         // Backfill rows written before normalized_text existed.
         let mut stmt = self
@@ -391,8 +404,8 @@ impl MemoryStore {
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO memory_entries
-                    (id, kind, text, normalized_text, tags_json, confidence, created_at, last_used_at, embedding_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    (id, kind, text, normalized_text, tags_json, confidence, created_at, last_used_at, embedding_json, importance, insight_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     entry.id.to_string(),
                     kind,
@@ -402,7 +415,9 @@ impl MemoryStore {
                     f64::from(entry.confidence),
                     entry.created_at,
                     entry.last_used_at,
-                    embedding_json
+                    embedding_json,
+                    entry.importance.map(i64::from),
+                    entry.insight_count.map(i64::from),
                 ],
             )
             .map_err(storage)?;
@@ -439,7 +454,7 @@ impl MemoryStore {
                 let mut stmt = self
                     .conn
                     .prepare(
-                        "SELECT e.id, e.kind, e.text, e.tags_json, e.confidence, e.created_at, e.last_used_at, bm25(memory_fts), e.embedding_json
+                        "SELECT e.id, e.kind, e.text, e.tags_json, e.confidence, e.created_at, e.last_used_at, bm25(memory_fts), e.embedding_json, e.importance, e.insight_count
                          FROM memory_fts JOIN memory_entries e ON e.id = memory_fts.id
                          WHERE memory_fts MATCH ?1
                          ORDER BY bm25(memory_fts) ASC LIMIT ?2",
@@ -483,7 +498,7 @@ impl MemoryStore {
                 let mut stmt = self
                     .conn
                     .prepare(
-                        "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at, embedding_json
+                        "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at, embedding_json, importance, insight_count
                          FROM memory_entries ORDER BY last_used_at DESC LIMIT ?1",
                     )
                     .map_err(storage)?;
@@ -591,7 +606,7 @@ impl MemoryStore {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at, embedding_json
+                    "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at, embedding_json, importance, insight_count
                      FROM memory_entries ORDER BY last_used_at DESC LIMIT ?1",
                 )
                 .map_err(storage)?;
@@ -721,7 +736,7 @@ impl MemoryStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at, embedding_json
+                "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at, embedding_json, importance, insight_count
                  FROM memory_entries
                  WHERE embedding_json IS NOT NULL AND embedding_json <> ''",
             )
@@ -869,7 +884,7 @@ impl MemoryStore {
         let row = self
             .conn
             .query_row(
-                "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at, embedding_json
+                "SELECT id, kind, text, tags_json, confidence, created_at, last_used_at, embedding_json, importance, insight_count
                  FROM memory_entries WHERE id = ?1",
                 params![id],
                 map_row_with_embedding,
@@ -975,6 +990,30 @@ impl MemoryStore {
         Ok(out)
     }
 
+    /// Delete one entry (and its edges). Returns whether a row existed.
+    pub fn delete(&self, id: &str) -> Result<bool> {
+        let n = self
+            .conn
+            .execute("DELETE FROM memory_entries WHERE id = ?1", params![id])
+            .map_err(storage)?;
+        let _ = self
+            .conn
+            .execute(
+                "DELETE FROM memory_relations WHERE entry_id = ?1 OR target_id = ?1",
+                params![id],
+            )
+            .map_err(storage)?;
+        Ok(n > 0)
+    }
+
+    /// Newest `limit` entries (Generative-Agents memory stream order:
+    /// most recently used first). Used by reflection triggers.
+    pub fn recent_entries(&self, limit: usize) -> Result<Vec<MemoryEntry>> {
+        let q = crate::rank::RecallQuery::at("", chrono::Utc::now().timestamp());
+        let scored = self.recall_scored(&q, limit.clamp(1, 100))?;
+        Ok(scored.into_iter().map(|s| s.entry).collect())
+    }
+
     /// Number of stored entries.
     pub fn len(&self) -> Result<usize> {
         let n: i64 = self
@@ -1003,6 +1042,8 @@ type MemoryRow = (
     i64,
     i64,
     Option<String>,
+    Option<i64>,
+    Option<i64>,
 );
 
 fn map_row_with_embedding(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRow> {
@@ -1015,6 +1056,8 @@ fn map_row_with_embedding(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRow
         row.get(5)?,
         row.get(6)?,
         row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
     ))
 }
 
@@ -1048,6 +1091,8 @@ fn map_scored_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScoredEntry<Memor
     let used: i64 = row.get(6)?;
     let bm25: f64 = row.get(7)?;
     let embedding_json: Option<String> = row.get(8)?;
+    let importance: Option<i64> = row.get(9)?;
+    let insight_count: Option<i64> = row.get(10)?;
     let entry = MemoryEntry {
         id: id.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
         kind: kind_from_str(&kind),
@@ -1057,6 +1102,8 @@ fn map_scored_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScoredEntry<Memor
         created_at: created,
         last_used_at: used,
         embedding: parse_embedding_json(&embedding_json),
+        importance: importance.and_then(|v| i32::try_from(v).ok()),
+        insight_count: insight_count.and_then(|v| i32::try_from(v).ok()),
     };
     Ok(ScoredEntry {
         entry,
@@ -1088,7 +1135,7 @@ fn map_relation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Relation> {
 }
 
 fn row_to_entry(
-    (id, kind, text, tags_json, conf, created, used, embedding_json): MemoryRow,
+    (id, kind, text, tags_json, conf, created, used, embedding_json, importance, insight_count): MemoryRow,
 ) -> Result<MemoryEntry> {
     Ok(MemoryEntry {
         id: id
@@ -1101,6 +1148,8 @@ fn row_to_entry(
         created_at: created,
         last_used_at: used,
         embedding: parse_embedding_json(&embedding_json),
+        importance: importance.and_then(|v| i32::try_from(v).ok()),
+        insight_count: insight_count.and_then(|v| i32::try_from(v).ok()),
     })
 }
 
@@ -1110,6 +1159,7 @@ fn kind_str(k: MemoryKind) -> &'static str {
         MemoryKind::Preference => "preference",
         MemoryKind::Lesson => "lesson",
         MemoryKind::Procedure => "procedure",
+        MemoryKind::Insight => "insight",
     }
 }
 
@@ -1118,6 +1168,7 @@ fn kind_from_str(s: &str) -> MemoryKind {
         "preference" => MemoryKind::Preference,
         "lesson" => MemoryKind::Lesson,
         "procedure" => MemoryKind::Procedure,
+        "insight" => MemoryKind::Insight,
         _ => MemoryKind::Fact,
     }
 }

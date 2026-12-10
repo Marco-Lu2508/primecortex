@@ -30,7 +30,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 /// Runtime knobs for one agent instance.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AgentConfig {
     /// System prompt prefix.
     pub system: String,
@@ -54,6 +54,45 @@ pub struct AgentConfig {
     /// `<cwd>/.primecortex/checkpoints/<session>/…`). Default `true`;
     /// races are impossible (snapshot is synchronous, pre-dispatch).
     pub checkpoints: bool,
+    /// MemGPT paging budget: when `Some(budget)`, the in-context
+    /// history is paged (oldest non-head pages swapped out as stubs,
+    /// reversible via `memory.page_in`) to fit `budget` estimated
+    /// tokens. `None` (default) = paging off; compaction behaviour
+    /// is unchanged (paging composes *before* compaction folding —
+    /// see `run_turn_cancellable`).
+    pub paging_budget: Option<usize>,
+    /// Page size in messages for paging (`0` = default 4).
+    pub page_size: usize,
+    /// Reflection store for episodic reflections (Reflexion buffer).
+    /// `Some` enables post-turn reflection + prompt injection of the
+    /// newest reflections. `None` (default) = reflection off.
+    pub reflections: Option<Arc<crate::session_store::SessionStore>>,
+    /// Reviewer provider for the reflector (role-resolved by the
+    /// caller). Required together with `reflections` for
+    /// model-assisted reflection; without it a deterministic
+    /// template reflection is written (honestly labelled).
+    pub reflector_provider: Option<Arc<dyn primecortex_provider::Provider>>,
+    /// Playbook rendered into the system prompt at turn start
+    /// (ACE). `Some(entries)` renders the section; `None` = none.
+    pub playbook: Option<Vec<primecortex_memory::PlaybookEntry>>,
+}
+
+impl std::fmt::Debug for AgentConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentConfig")
+            .field("system", &self.system)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("guardrails", &self.guardrails)
+            .field("compaction", &self.compaction)
+            .field("personality", &self.personality)
+            .field("checkpoints", &self.checkpoints)
+            .field("paging_budget", &self.paging_budget)
+            .field("page_size", &self.page_size)
+            .field("reflections", &self.reflections.is_some())
+            .field("reflector_provider", &self.reflector_provider.is_some())
+            .field("playbook", &self.playbook.as_ref().map(Vec::len))
+            .finish()
+    }
 }
 
 impl Default for AgentConfig {
@@ -65,6 +104,11 @@ impl Default for AgentConfig {
             compaction: CompactionConfig::default(),
             personality: "default".to_owned(),
             checkpoints: true,
+            paging_budget: None,
+            page_size: 0,
+            reflections: None,
+            reflector_provider: None,
+            playbook: None,
         }
     }
 }
@@ -148,6 +192,8 @@ impl TurnOutcome {
 /// The PrimeCortex agent loop.
 pub struct Agent {
     provider: Arc<dyn Provider>,
+    /// MemGPT paging state for the in-flight turn (page_in/out tools).
+    paged_state: std::sync::Mutex<Option<crate::paging::PagedHistory>>,
     tools: Arc<ToolRegistry>,
     approver: Option<Approver>,
     async_approver: Option<SharedAsyncApprover>,
@@ -164,6 +210,7 @@ impl Agent {
     pub fn new(provider: Arc<dyn Provider>, tools: Arc<ToolRegistry>, cfg: AgentConfig) -> Self {
         Self {
             provider,
+            paged_state: std::sync::Mutex::new(None),
             tools,
             approver: None,
             async_approver: None,
@@ -269,6 +316,17 @@ impl Agent {
         );
         let expanded = crate::context::expand_at_references(&user_text, &ctx.cwd, None).await;
         history.push(Message::user(expanded));
+        // ACE playbook + Reflexion buffer shape the system prompt.
+        let mut system = system;
+        if let Some(entries) = &self.cfg.playbook {
+            system.push_str(&primecortex_memory::render_playbook(entries));
+        }
+        if let Some(store) = &self.cfg.reflections
+            && let Ok(recent) =
+                crate::reflect::recent_reflections_for_prompt(store, &ctx.session_id)
+        {
+            system.push_str(&crate::reflect::render_reflections(&recent));
+        }
         self.hooks.session_start(&ctx.session_id);
         let mut all_text = String::new();
         let mut tools_run: Vec<String> = Vec::new();
@@ -288,6 +346,38 @@ impl Agent {
                     usage: usage.usage(),
                     cancelled: true,
                 });
+            }
+            // MemGPT paging first (explicit, reversible): swap oldest
+            // non-head pages out as stubs to fit the budget, BEFORE
+            // the irreversible compaction fold below. `history` itself
+            // stays verbatim (the durable copy); only the request
+            // rendering is paged (see `req` construction).
+            let mut paged_request_history: Option<Vec<Message>> = None;
+            if let Some(budget) = self.cfg.paging_budget {
+                let size = if self.cfg.page_size == 0 {
+                    crate::paging::DEFAULT_PAGE_SIZE
+                } else {
+                    self.cfg.page_size
+                };
+                let mut paged = crate::paging::PagedHistory::pageify(history, size);
+                // Preserve prior page_out decisions across steps when
+                // the page ids still line up (same history prefix).
+                if let Ok(guard) = self.paged_state.lock()
+                    && let Some(prev) = guard.as_ref()
+                {
+                    for prev_page in prev.pages() {
+                        if prev_page.status == crate::paging::PageStatus::Out
+                            && paged.get(&prev_page.id).is_some()
+                        {
+                            let _ = paged.page_out(&prev_page.id);
+                        }
+                    }
+                }
+                paged.page_out_to_fit(budget);
+                paged_request_history = Some(paged.render());
+                if let Ok(mut guard) = self.paged_state.lock() {
+                    *guard = Some(paged);
+                }
             }
             // Service compaction first (real summary over the token
             // budget, fail-safe truncation inside the Compactor), then
@@ -319,8 +409,16 @@ impl Agent {
             }
             let req = CompletionRequest {
                 system: system.clone(),
-                messages: history.clone(),
-                tools: self.tools.definitions(),
+                messages: paged_request_history
+                    .clone()
+                    .unwrap_or_else(|| history.clone()),
+                tools: {
+                    let mut defs = self.tools.definitions();
+                    if self.cfg.paging_budget.is_some() {
+                        defs.extend(crate::paging::page_tool_definitions());
+                    }
+                    defs
+                },
                 reasoning_effort: self.cfg.reasoning_effort.clone(),
                 max_tokens: None,
             };
@@ -446,6 +544,13 @@ impl Agent {
             if calls.is_empty() {
                 let steps = step + 1;
                 self.notify_sink(history, ctx, steps)?;
+                self.reflect_after_turn(
+                    history,
+                    ctx,
+                    finish_reason == "stop" || finish_reason.is_empty(),
+                    false,
+                )
+                .await;
                 return Ok(TurnOutcome {
                     text: all_text,
                     tools_run,
@@ -630,6 +735,9 @@ impl Agent {
 
         let steps = self.cfg.guardrails.max_steps;
         self.notify_sink(history, ctx, steps)?;
+        if !cancel.is_cancelled() {
+            self.reflect_after_turn(history, ctx, false, false).await;
+        }
         Ok(TurnOutcome {
             text: all_text,
             tools_run,
@@ -638,6 +746,36 @@ impl Agent {
             usage: usage.usage(),
             cancelled: cancel.is_cancelled(),
         })
+    }
+
+    /// Post-turn reflection (best effort): when a reflection store is
+    /// configured, write one verbal reflection for this turn. Never
+    /// fails the turn (errors are swallowed — reflection is learning,
+    /// not control flow). Cancelled turns do not reflect.
+    async fn reflect_after_turn(
+        &self,
+        history: &[Message],
+        ctx: &ToolContext,
+        finished_cleanly: bool,
+        cancelled: bool,
+    ) {
+        let Some(store) = &self.cfg.reflections else {
+            return;
+        };
+        if cancelled {
+            return;
+        }
+        let outcome = crate::reflect::turn_outcome_label(finished_cleanly, false, false);
+        let provider = match &self.cfg.reflector_provider {
+            Some(p) => Arc::clone(p),
+            None => Arc::new(primecortex_provider::fake::FakeProvider::text_only(
+                "review the turn; repeat what worked.",
+            )),
+        };
+        let reflector = crate::reflect::Reflector::new(provider);
+        let _ = reflector
+            .reflect_on_turn(store, &ctx.session_id, outcome, history, Vec::new())
+            .await;
     }
 
     /// Snapshot affected paths before a mutating dispatch (best
@@ -671,6 +809,34 @@ impl Agent {
     ) -> primecortex_types::ToolOutput {
         if let Some(observer) = &self.observer {
             observer.on_tool_started(&call.name, &call.arguments);
+        }
+        // MemGPT paging tools operate on the agent-local page state.
+        if matches!(call.name.as_str(), "memory.page_in" | "memory.page_out") {
+            let page_id = call
+                .arguments
+                .get("page_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let output = match self.paged_state.lock() {
+                Ok(mut guard) => match guard.as_mut() {
+                    Some(paged) => {
+                        let (payload, is_error) =
+                            crate::paging::run_page_tool(paged, &call.name, page_id);
+                        primecortex_types::ToolOutput {
+                            content: payload,
+                            is_error,
+                        }
+                    }
+                    None => primecortex_types::ToolOutput::error(
+                        "paging not active for this turn (no paging budget configured)",
+                    ),
+                },
+                Err(_) => primecortex_types::ToolOutput::error("paging state poisoned"),
+            };
+            if let Some(observer) = &self.observer {
+                observer.on_tool_finished(&call.name, output.is_error);
+            }
+            return output;
         }
         let output = tokio::select! {
             biased;
@@ -1582,5 +1748,99 @@ mod tests {
             "SOUL must come before AGENTS.md: {system}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[tokio::test]
+    async fn reflection_from_previous_turn_reaches_next_turn_prompt() {
+        // Turn 1 (fake reflector) writes a reflection; turn 2's
+        // worker prompt (captured) must contain it. The SAME agent
+        // config carries the store, so this exercises the real
+        // production path (attach via AgentConfig in the CLI).
+        use primecortex_provider::fake::FakeProvider;
+        let store =
+            Arc::new(crate::session_store::SessionStore::in_memory().expect("reflection store"));
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        struct Cap(Arc<Mutex<Vec<String>>>);
+        #[async_trait::async_trait]
+        impl Provider for Cap {
+            fn slug(&self) -> &str {
+                "cap-rec"
+            }
+            fn default_model(&self) -> &str {
+                "cap-rec-model"
+            }
+            async fn stream(
+                &self,
+                req: CompletionRequest,
+            ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>>
+            {
+                if let Ok(mut g) = self.0.lock() {
+                    // Record system + all message texts (the request the
+                    // worker actually sees on stream call).
+                    let mut blob = req.system.clone();
+                    for m in &req.messages {
+                        blob.push_str(&m.plain_text());
+                    }
+                    g.push(blob);
+                }
+                let events = vec![
+                    Ok(ProviderEvent::TextDelta("ok".to_owned())),
+                    Ok(ProviderEvent::Done {
+                        finish_reason: "stop".to_owned(),
+                        prompt_tokens: Some(1),
+                        completion_tokens: Some(1),
+                    }),
+                ];
+                Ok(Box::pin(futures::stream::iter(events)))
+            }
+        }
+        let cfg = AgentConfig {
+            reflections: Some(Arc::clone(&store)),
+            reflector_provider: Some(Arc::new(FakeProvider::text_only(
+                "REFLECT-MARKER: reproduce races before patching.",
+            ))),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(Arc::new(Cap(Arc::clone(&captured))), registry(), cfg);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-refl-e2e".into(),
+        };
+        let mut history = Vec::new();
+        agent
+            .run_turn(&mut history, "fix the flaky test", &ctx)
+            .await
+            .expect("turn 1");
+        // Reflector ran post-turn (fake text persisted).
+        let stored = store.list_reflections("s-refl-e2e", 10).expect("list");
+        assert_eq!(stored.len(), 1, "one reflection after turn 1");
+        assert!(
+            stored[0].text.contains("REFLECT-MARKER"),
+            "{}",
+            stored[0].text
+        );
+        assert_eq!(
+            stored[0].trigger,
+            crate::reflect::ReflectionTrigger::TurnOutcome { outcome: "success" }
+        );
+        // Turn 2: the worker prompt must carry the reflection.
+        agent
+            .run_turn(&mut history, "again please", &ctx)
+            .await
+            .expect("turn 2");
+        let seen = captured.lock().expect("captured").clone();
+        assert!(
+            seen.len() >= 2,
+            "worker called at least twice: {}",
+            seen.len()
+        );
+        let turn2_system = &seen[1];
+        assert!(
+            turn2_system.contains("REFLECT-MARKER"),
+            "reflection must reach turn-2 prompt: {turn2_system}"
+        );
+        assert!(
+            turn2_system.contains("## Reflections from earlier turns"),
+            "reflection section header: {turn2_system}"
+        );
     }
 }

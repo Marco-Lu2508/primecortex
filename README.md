@@ -15,6 +15,41 @@ provider, fully offline.
 > unstable. See `docs/ROADMAP.md`; this README claims nothing the tree on
 > `main` does not contain.
 
+
+## Learning systems (wave 6.5)
+
+The turn paths (`run`/`repl`/`tui`/`acp`/`schedule`/`wave`/`goal`)
+attach a learning layer by default — opt out with
+`PRIMECORTEX_LEARNING=0`:
+
+- **Reflexion buffer**: after each non-cancelled turn, the Reviewer
+  (routing role `reviewer`, same path as the worker) writes a verbal
+  reflection into the `reflections` table; the newest reflections are
+  injected into the next turns' system prompt (capped). Trigger
+  context (outcome/importance sum/window) persists losslessly as
+  JSON; provider failure falls back to an honest `[heuristic
+  reflection]` template.
+- **ExpeL**: experience pool (success/failure pairs) + insights
+  (ADD/EDIT/UPVOTE/DOWNVOTE, count starts 2, deleted at 0) as
+  `kind=insight` memories, shown by `memory lessons`.
+- **ACE playbook**: structured bullets
+  (`heading/bullet/helpful/harmful`) with Generator/Reflector/Curator
+  separation; the Curator merges a deterministic delta and grow-and-
+  refine prunes duplicates and `harmful>=2` bullets. Rendered into
+  the system prompt when non-empty.
+- **Voyager composition**: SKILL.md `composition: a, b` injects all
+  active base skills; top-5 retrieval at turn start (keyword by
+  default, cosine blend when vectors are supplied). The 0.7 eval
+  gate applies to compositions too.
+- **MemGPT paging**: `--page-budget N` /
+  `$PRIMECORTEX_PAGE_BUDGET` enables explicit, reversible
+  `memory.page_in`/`page_out` over the compaction service
+  (compaction signatures unchanged). `eval` stays bit-stable unless
+  a budget is set explicitly.
+
+Detail, limits and the heuristic-vs-model split:
+[`docs/LEARNING-SYSTEM.md`](docs/LEARNING-SYSTEM.md).
+
 ## Install
 
 ### Release binary (Linux x86_64 / aarch64, from a release tag)
@@ -108,6 +143,11 @@ deliberate: tests and probes must never spend a real model call by accident.
 | `models [--provider …] [--model M]` | List models of the configured endpoint (`GET /models`); `--fake` prints the offline note. |
 | `doctor [--online] [--data-dir DIR]` | Offline config report: endpoint, model, reasoning, key set?, data-dir writability, store presence. Never makes a model call. |
 | `memory recall "<query>" [--limit N]` | Hybrid-ranked recall with scores (default limit 10). |
+| `memory lessons` | Lessons + ExpeL insights (with importance count). |
+| `memory insight add\|edit\|upvote\|downvote <id>` | ExpeL insight operators (count starts 2, deleted at 0). |
+| `memory reflect [--force]` | Generative-agents reflection when the importance sum crosses the threshold (or forced). |
+| `reflect list [--session ID]\|show <n>` | Episodic reflection buffer (Reflexion). |
+| `playbook list\|show <id>\|prune` | ACE evolving playbook (heading/bullet/helpful/harmful). |
 | `memory add [--kind fact\|preference\|lesson\|procedure] "<text>"` | Store one entry (default kind `fact`). |
 | `memory lessons` / `memory list` | Lesson-kind entries / recent entries (default limit 20, max 100). |
 | `skills list` | Installed skills with status (`active`/`candidate`/`archived`). |

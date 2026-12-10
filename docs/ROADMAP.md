@@ -118,6 +118,21 @@ Verified against the tree — not against the CLI strings:
   rusqlite 0.32→0.41 procedure. No pins changed yet — `cargo deny`
   advisories stay honestly red until the upgrade lands.
 
+
+> **Wave 6.5 update (2026-12-10, worktree `feat/pc6-core`, not yet on
+> `main`):** the paper learning systems below are implemented and
+> wired into every turn path (see `docs/LEARNING-SYSTEM.md`):
+> Reflexion buffer (`reflections` table, Reviewer role, capped
+> prompt injection, `primecortex reflect`), ExpeL pool + insights
+> (ADD/EDIT/UPVOTE/DOWNVOTE, `memory lessons`/`memory insight`),
+> ACE playbook (delta curator + grow-and-refine, `primecortex
+> playbook`), Voyager composition + top-5 retrieval, generative-
+> agents importance-triggered reflection (`memory reflect`), and
+> MemGPT paging over the compaction service (`--page-budget`,
+> `memory.page_in/out`). Opt-out: `PRIMECORTEX_LEARNING=0`.
+> Trigger context persists losslessly as JSON (`trigger_json`).
+> All of it is fake-provider tested; no live-model numbers exist.
+
 ## Phase 2 — Learning advantage
 
 - [x] Hybrid memory recall (FTS + graph traversal + vector ranking), contradiction decay

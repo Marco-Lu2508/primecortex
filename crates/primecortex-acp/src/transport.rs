@@ -498,7 +498,11 @@ mod host_fs_transport_tests {
                                     .to_owned(),
                             ));
                         }
-                        if collected.contains("\"stopReason\":\"end_turn\"") {
+                        // Deterministic: only consider the turn done
+                        // AFTER our fs answer was sent (the previous
+                        // version raced: end_turn could be observed
+                        // before the pending request was parsed).
+                        if answered && collected.contains("\"stopReason\":\"end_turn\"") {
                             done = true;
                         }
                     }

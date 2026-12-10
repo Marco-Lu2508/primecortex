@@ -15,6 +15,10 @@ pub enum MemoryKind {
     Lesson,
     /// Procedural knowledge (how to do a recurring task).
     Procedure,
+    /// An ExpeL insight: a cross-trajectory lesson with an
+    /// importance count (starts at 2, downvotes delete at 0,
+    /// see `primecortex_memory::InsightOp`).
+    Insight,
 }
 
 /// One durable memory entry.
@@ -41,6 +45,18 @@ pub struct MemoryEntry {
     /// the memory store's `embedding_json` column.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding: Option<Vec<f32>>,
+    /// Generative-agents importance score (1–10): rated by the
+    /// reflector at creation, or by heuristic (failure = high,
+    /// success = medium) when no reflector rated it. `None` for
+    /// entries written before this field existed (treated as
+    /// neutral `5` by recall/reflection logic). Additive column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub importance: Option<i32>,
+    /// ExpeL insight importance count (starts at 2 for kind=insight;
+    /// ADD/EDIT/UPVOTE increment, DOWNVOTE decrements, 0 deletes).
+    /// `None` for non-insight entries. Additive column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insight_count: Option<i32>,
 }
 
 impl MemoryEntry {
@@ -57,7 +73,31 @@ impl MemoryEntry {
             created_at: now,
             last_used_at: now,
             embedding: None,
+            importance: None,
+            insight_count: None,
         }
+    }
+
+    /// Heuristic importance (Generative Agents): failures weigh high,
+    /// successes medium, everything else neutral. The reflector may
+    /// override with its own 1–10 rating at creation time.
+    #[must_use]
+    pub fn heuristic_importance(&self) -> i32 {
+        match self.kind {
+            MemoryKind::Lesson => 8,
+            MemoryKind::Insight => 7,
+            MemoryKind::Procedure => 6,
+            MemoryKind::Preference => 5,
+            MemoryKind::Fact => 4,
+        }
+    }
+
+    /// Effective importance (stored value or heuristic fallback).
+    #[must_use]
+    pub fn effective_importance(&self) -> i32 {
+        self.importance
+            .unwrap_or_else(|| self.heuristic_importance())
+            .clamp(1, 10)
     }
 }
 

@@ -1459,3 +1459,250 @@ fn rollback_lists_and_restores_checkpoint() {
 fn stdout2(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
+
+/// Learning systems E2E: a `run` turn writes a reflection (fake
+/// reflector), `reflect list|show` reads it back, `memory insight`
+/// manages ExpeL insights, `playbook` lists/prunes, and
+/// `memory reflect --force` writes a memory reflection with evidence.
+#[test]
+fn learning_systems_cli_round_trip() {
+    let data = temp_data("learning");
+
+    // 1) run turn -> post-turn reflection persisted (fake reviewer).
+    let out = run(&data, &["run", "--fake", "fix the flaky thing"]);
+    assert!(
+        out.status.success(),
+        "run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("ready"), "fake reply expected: {text}");
+
+    // 2) reflect list shows it; show 0 prints the full record.
+    let out = run(&data, &["reflect", "list"]);
+    assert!(
+        out.status.success(),
+        "reflect list: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let listed = stdout(&out);
+    assert!(listed.contains("trigger=turn_outcome"), "list: {listed}");
+    assert!(
+        listed.contains("evidence=0"),
+        "deterministic empty evidence: {listed}"
+    );
+
+    let out = run(&data, &["reflect", "show", "0"]);
+    assert!(
+        out.status.success(),
+        "reflect show: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let shown = stdout(&out);
+    assert!(shown.contains("trigger: turn_outcome"), "show: {shown}");
+    // The fake reviewer's "ready" text IS the reflection (honest: the
+    // fake wire echoes its scripted reply for every role).
+    assert!(
+        shown.contains("ready"),
+        "reflection text (fake reviewer): {shown}"
+    );
+
+    // 3) memory insight lifecycle: add(2) -> upvote(3) -> edit -> downvote x3 deletes.
+    let out = run(
+        &data,
+        &["memory", "insight", "add", "always reproduce races first"],
+    );
+    assert!(
+        out.status.success(),
+        "insight add: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let added = stdout(&out);
+    let insight_id = added
+        .split_whitespace()
+        .nth(1)
+        .expect("insight id in output")
+        .to_owned();
+
+    let out = run(&data, &["memory", "insight", "upvote", &insight_id]);
+    assert!(
+        out.status.success(),
+        "upvote: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = run(
+        &data,
+        &[
+            "memory",
+            "insight",
+            "edit",
+            &insight_id,
+            "reproduce 20x before patching",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "edit: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = run(&data, &["memory", "lessons"]);
+    assert!(
+        out.status.success(),
+        "lessons: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lessons = stdout(&out);
+    assert!(lessons.contains("insights (expeL)"), "lessons: {lessons}");
+    assert!(
+        lessons.contains("[count=3]"),
+        "start 2 + upvote = 3: {lessons}"
+    );
+    assert!(lessons.contains("reproduce 20x"), "edited text: {lessons}");
+
+    for _ in 0..3 {
+        let out = run(&data, &["memory", "insight", "downvote", &insight_id]);
+        assert!(
+            out.status.success(),
+            "downvote: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let out = run(&data, &["memory", "lessons"]);
+    let lessons_after = stdout(&out);
+    assert!(
+        !lessons_after.contains(&insight_id),
+        "deleted at count 0: {lessons_after}"
+    );
+
+    // 4) playbook: seed via memory store API (same layout the CLI reads),
+    //    list + show + prune through the CLI.
+    let memory =
+        MemoryStore::open(data.join(primecortex_cli::MEMORY_DB_NAME)).expect("open memory");
+    let mut playbook_entry = primecortex_types::MemoryEntry::new(
+        primecortex_types::MemoryKind::Lesson,
+        "Testing: reproduce first [helpful=5 harmful=0]",
+    );
+    playbook_entry.tags = vec!["playbook".to_owned()];
+    let playbook_id = memory.upsert(&playbook_entry).expect("seed playbook");
+    let mut harmful_entry = primecortex_types::MemoryEntry::new(
+        primecortex_types::MemoryKind::Lesson,
+        "Testing: guess fixes blindly [helpful=0 harmful=2]",
+    );
+    harmful_entry.tags = vec!["playbook".to_owned()];
+    let _harmful_id = memory.upsert(&harmful_entry).expect("seed harmful");
+
+    let out = run(&data, &["playbook", "list"]);
+    assert!(
+        out.status.success(),
+        "playbook list: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pb = stdout(&out);
+    assert!(pb.contains("reproduce first"), "playbook list: {pb}");
+    assert!(pb.contains("helpful=5"), "counters shown: {pb}");
+
+    let out = run(&data, &["playbook", "show", &playbook_id]);
+    assert!(
+        out.status.success(),
+        "playbook show: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout(&out).contains("Testing"), "show: {}", stdout(&out));
+
+    let out = run(&data, &["playbook", "prune"]);
+    assert!(
+        out.status.success(),
+        "playbook prune: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pruned = stdout(&out);
+    assert!(pruned.contains("removed 1"), "harmful>=2 pruned: {pruned}");
+
+    let out = run(&data, &["playbook", "list"]);
+    let pb_after = stdout(&out);
+    assert!(
+        pb_after.contains("reproduce first"),
+        "survivor stays: {pb_after}"
+    );
+    assert!(
+        !pb_after.contains("guess fixes blindly"),
+        "harmful gone: {pb_after}"
+    );
+
+    // 5) memory reflect --force writes a reflection citing evidence.
+    let out = run(&data, &["memory", "reflect", "--force", "--fake"]);
+    assert!(
+        out.status.success(),
+        "memory reflect: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let refl = stdout(&out);
+    assert!(
+        refl.contains("reflection written"),
+        "memory reflect: {refl}"
+    );
+    assert!(refl.contains("evidence="), "evidence cited: {refl}");
+
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// Learning opt-out / paging wiring at the CLI surface: with a page
+/// budget the turn still runs offline (fake) and the session persists;
+/// with PRIMECORTEX_LEARNING=0 no reflection is written (opt-out works).
+#[test]
+fn learning_opt_out_and_page_budget_cli() {
+    let data = temp_data("learning-optout");
+
+    // Paging budget set -> turn runs, reflection still written (learning on).
+    let mut cmd = Command::new(bin());
+    cmd.env_remove("PRIMECORTEX_API_KEY")
+        .env_remove("PRIMECORTEX_DATA_DIR")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("PRIMECORTEX_LEARNING")
+        .args(["run", "--fake", "--page-budget", "200", "paged turn"])
+        .args(["--data-dir", data.to_str().expect("utf8")])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let out = cmd.output().expect("spawn paged run");
+    assert!(
+        out.status.success(),
+        "paged run: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = run(&data, &["reflect", "list"]);
+    assert!(
+        stdout(&out).contains("turn_outcome"),
+        "learning on writes reflection: {}",
+        stdout(&out)
+    );
+
+    // Opt-out -> new turn writes NO new reflection (count stays 1).
+    let mut cmd = Command::new(bin());
+    cmd.env_remove("PRIMECORTEX_API_KEY")
+        .env_remove("PRIMECORTEX_DATA_DIR")
+        .env_remove("XDG_DATA_HOME")
+        .env("PRIMECORTEX_LEARNING", "0")
+        .args(["run", "--fake", "second turn optout"])
+        .args(["--data-dir", data.to_str().expect("utf8")])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let out = cmd.output().expect("spawn optout run");
+    assert!(
+        out.status.success(),
+        "optout run: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = run(&data, &["reflect", "list"]);
+    let listed = stdout(&out);
+    let count = listed
+        .lines()
+        .filter(|l| l.contains("trigger=turn_outcome"))
+        .count();
+    assert_eq!(count, 1, "opt-out must not write reflections: {listed}");
+
+    let _ = std::fs::remove_dir_all(&data);
+}

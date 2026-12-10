@@ -42,6 +42,9 @@ pub struct SkillDocument {
     /// project), otherwise a project directory the skill is
     /// restricted to (see `Skill::applies_to`).
     pub scope: Option<String>,
+    /// Voyager composition: base-skill names (`composition` front-matter,
+    /// comma-separated). Empty = base skill.
+    pub composition: Vec<String>,
     /// Markdown body (the instructions).
     pub instructions: String,
     /// Unknown front-matter keys, preserved for round-trip.
@@ -58,6 +61,7 @@ impl SkillDocument {
             instructions: self.instructions.clone(),
             status: self.status,
             scope: self.scope.clone(),
+            composition: self.composition.clone(),
             eval_score: self.eval_score,
         }
     }
@@ -73,6 +77,7 @@ impl SkillDocument {
             status: skill.status,
             eval_score: skill.eval_score,
             scope: skill.scope.clone(),
+            composition: skill.composition.clone(),
             instructions: skill.instructions.clone(),
             extra: BTreeMap::new(),
         }
@@ -142,6 +147,12 @@ pub fn render(doc: &SkillDocument) -> String {
     }
     if let Some(scope) = &doc.scope {
         out.push_str(&format!("scope: {}\n", yaml_scalar(scope)));
+    }
+    if !doc.composition.is_empty() {
+        out.push_str(&format!(
+            "composition: {}\n",
+            yaml_scalar(&doc.composition.join(", "))
+        ));
     }
     for (k, v) in &doc.extra {
         out.push_str(&format!("{k}: {}\n", yaml_scalar(v)));
@@ -223,6 +234,14 @@ pub fn parse(text: &str) -> Result<SkillDocument> {
         .transpose()?
         .unwrap_or(SkillStatus::Candidate);
     let scope = take(&mut meta, "scope").filter(|s| !s.is_empty());
+    let composition: Vec<String> = take(&mut meta, "composition")
+        .map(|v| {
+            v.split(',')
+                .map(|s| s.trim().trim_matches('"').to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     let eval_score = take(&mut meta, "eval_score")
         .map(|v| {
             v.parse::<f32>().map_err(|_| {
@@ -239,6 +258,7 @@ pub fn parse(text: &str) -> Result<SkillDocument> {
         status,
         eval_score,
         scope,
+        composition,
         instructions,
         extra: meta,
     })
@@ -296,6 +316,7 @@ mod tests {
             status: SkillStatus::Active,
             eval_score: Some(0.85),
             scope: None,
+            composition: Vec::new(),
             instructions: "# Fix flaky tests\n\nRepeat the failing test 20 times first.".into(),
             extra: BTreeMap::from([("provenance".to_owned(), "background_review".to_owned())]),
         }
@@ -345,6 +366,7 @@ mod tests {
             status: SkillStatus::Candidate,
             eval_score: None,
             scope: None,
+            composition: Vec::new(),
             instructions: "Body".into(),
             extra: BTreeMap::new(),
         };

@@ -102,3 +102,34 @@ foreign CLIs remains the operator's job (each CLI meters differently).
 | Date | Machine | Command | Result |
 | --- | --- | --- | --- |
 | 2026-12-10 | shared Linux host (`Linux 6.8.0-151-generic`, rustc 1.100.1, 14 cores) | `primecortex bench --fake --external` (debug binary, this worktree) ×2 | Fake scenarios all PASS at score 1.000 (26–31 ms first scenario incl. tool registry build; 7–8 ms subsequent). External probe: claude/codex/pi/hermes/grok/dot all `not installed`. No foreign-harness numbers measured. |
+
+## Wave 6.5 (2026-12-10) — learning systems, fake-only smoke
+
+No new benchmark numbers were taken for wave 6.5, and none are
+claimed. The wave is covered by fake-provider unit/E2E tests:
+
+- Recorder test (core): a fake reflector writes a reflection after
+  turn 1; turn 2's captured worker prompt contains it and the
+  `## Reflections from earlier turns` section.
+- Trigger round-trip: `ReflectionTrigger` JSON persists losslessly
+  (outcome / importance sum / window) with a legacy-label fallback.
+- Playbook: delta-merge preserves existing bullets; grow-and-refine
+  dedupes and prunes `harmful>=2` (unit + CLI `playbook prune`).
+- ExpeL: pair → insight at count 2; downvotes to 0 delete
+  (unit + CLI `memory insight` + `memory lessons` shows `[count=N]`).
+- Voyager: composition injects all active base skills, never
+  candidates; top-5 retrieval picks the matching skills.
+- CLI E2E (temp data dir, `--fake`): `run` → `reflect list|show`,
+  `memory insight` lifecycle, `playbook list|show|prune`,
+  `memory reflect --force` with evidence, `--page-budget` turn,
+  and `PRIMECORTEX_LEARNING=0` opt-out (no new reflection).
+- Builder unit test: `attach_learning` wires reflections/playbook/
+  paging; opt-out leaves the config untouched.
+
+These prove the learning paths execute end-to-end through the real
+loop offline. They prove nothing about reflection/insight *quality*
+against a live model — no such numbers exist and none are invented.
+
+| Date | Machine | Command | Result |
+| --- | --- | --- | --- |
+| 2026-12-10 | shared Linux host (`Linux 6.8.0-151-generic`, rustc 1.100.1, 14 cores) | `cargo test -p primecortex-core reflection_from_previous_turn`, `cargo test -p primecortex-cli --test e2e learning`, `cargo test -p primecortex-cli --bin primecortex learning_` (this worktree) | All passed (core recorder test 1/1, CLI learning E2E 2/2, bin builder test 1/1). No timings recorded; no live-model calls. |

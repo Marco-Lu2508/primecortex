@@ -1869,6 +1869,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "futures",
+ "primecortex-memory",
  "primecortex-provider",
  "primecortex-tools",
  "primecortex-types",
@@ -1903,6 +1904,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "futures",
  "primecortex-provider",
  "primecortex-types",
  "rusqlite",

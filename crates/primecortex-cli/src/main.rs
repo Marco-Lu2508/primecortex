@@ -181,6 +181,19 @@ fn pick_provider_for_role(flags: &Flags, role: ModelRole) -> anyhow::Result<Arc<
     Ok(Arc::new(FakeProvider::text_only("ready")))
 }
 
+/// Reviewer provider for reflection/distillation (honest fallback:
+/// routing reviewer role → env-live → fake template provider).
+///Never errors: reflection is learning, not control flow — a broken
+/// routing config still surfaces a template reflection, labelled.
+fn pick_provider_for_review(flags: &Flags) -> Arc<dyn Provider> {
+    match pick_provider_for_role(flags, ModelRole::Reviewer) {
+        Ok(provider) => provider,
+        Err(_) => Arc::new(FakeProvider::text_only(
+            "review the turn; repeat what worked.",
+        )),
+    }
+}
+
 /// Env-only variant kept for the TUI factory (no Flags in scope):
 /// resolves through `PRIMECORTEX_CONFIG` only, loudly on error via
 /// the returned Err (callers fall back to the factory provider only
@@ -257,6 +270,62 @@ fn build_compactor(flags: &Flags) -> Option<Arc<primecortex_core::Compactor>> {
         Arc::new(ProviderRegistry::new(cfg)),
         primecortex_core::CompactionConfig::with_budget(budget, keep_recent),
     )))
+}
+
+/// Attach the learning layer (Reflexion buffer + ACE playbook +
+/// MemGPT paging) to an [`AgentConfig`] for one invocation.
+///
+/// - **Opt-out**: `PRIMECORTEX_LEARNING=0` (or `false`/`off`) disables
+///   everything; default ON. Existing tests stay green because the
+///   defaults only *add* context (newest 3 reflections, playbook
+///   section when entries exist) and a paging budget only when
+///   `--page-budget` / `$PRIMECORTEX_PAGE_BUDGET` is set (> 0).
+/// - **Reflections**: the invocation's session store (shared with
+///   persistence) becomes the episodic reflection buffer; the
+///   reflector provider is the Reviewer role through the SAME
+///   routing path (`pick_provider_for_role`) — fake mode uses the
+///   fake wire, never a live model.
+/// - **Playbook**: loaded once from the memory store
+///   (`load_playbook`); empty → no section (bit-stable for users
+///   without playbook entries).
+/// - **Paging**: `--page-budget N` / `$PRIMECORTEX_PAGE_BUDGET`
+///   (estimated tokens). Composes BEFORE compaction folding and is
+///   reversible (`memory.page_in`); compaction signatures unchanged.
+fn attach_learning(
+    cfg: &mut primecortex_core::AgentConfig,
+    flags: &Flags,
+    sessions: &Arc<primecortex_core::SessionStore>,
+    data: &Path,
+    reviewer: Arc<dyn Provider>,
+) {
+    if learning_disabled() {
+        return;
+    }
+    cfg.reflections = Some(Arc::clone(sessions));
+    cfg.reflector_provider = Some(reviewer);
+    if let Ok(memory) = open_memory_store(data)
+        && let Ok(entries) = primecortex_memory::load_playbook(&memory)
+        && !entries.is_empty()
+    {
+        cfg.playbook = Some(entries);
+    }
+    let paging_budget = flags.page_budget.filter(|b| *b > 0).or_else(|| {
+        env_nonempty("PRIMECORTEX_PAGE_BUDGET")
+            .and_then(|v| v.parse::<usize>().ok().filter(|b| *b > 0))
+    });
+    cfg.paging_budget = paging_budget;
+}
+
+/// Whether the learning layer is opted out for this invocation
+/// (`PRIMECORTEX_LEARNING=0|false|off`, case-insensitive).
+fn learning_disabled() -> bool {
+    matches!(
+        env_nonempty("PRIMECORTEX_LEARNING")
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
 }
 
 /// Build the ACP server for this invocation (compactor attached only
@@ -389,10 +458,16 @@ struct Flags {
     agents: Option<usize>,
     /// Personality preset (`--personality NAME` / /personality).
     personality: Option<String>,
+    /// MemGPT paging budget in estimated tokens (`--page-budget N`
+    /// / `$PRIMECORTEX_PAGE_BUDGET`); `0`/unset = paging off.
+    page_budget: Option<usize>,
     /// Session id for `goal` subcommands (`--session ID`).
     session: Option<String>,
     /// Latest-checkpoint rollback for `rollback` (`--latest`).
     latest: bool,
+    /// Force flag for `memory reflect --force` (reflect even below
+    /// the importance threshold).
+    force: bool,
     /// Cross-harness probe for `bench` (`--external`): report foreign
     /// binaries as installed/not-installed (never spawns them here).
     external: bool,
@@ -487,6 +562,10 @@ fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
                 i += 1;
                 flags.agents = args.get(i).and_then(|v| v.parse().ok());
             }
+            "--page-budget" => {
+                i += 1;
+                flags.page_budget = args.get(i).and_then(|v| v.parse().ok());
+            }
             "--personality" => {
                 i += 1;
                 flags.personality = args.get(i).cloned();
@@ -496,6 +575,7 @@ fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
                 flags.session = args.get(i).cloned();
             }
             "--latest" => flags.latest = true,
+            "--force" => flags.force = true,
             "--external" => flags.external = true,
             "--approve-all" => flags.approve_all = true,
             "--deny-gated" => flags.deny_gated = true,
@@ -544,6 +624,8 @@ fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
                     flags.heartbeat = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--agents=") {
                     flags.agents = v.parse().ok();
+                } else if let Some(v) = other.strip_prefix("--page-budget=") {
+                    flags.page_budget = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--personality=") {
                     flags.personality = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--session=") {
@@ -651,7 +733,10 @@ fn build_agent(
         store: Arc::clone(store),
         session: session.clone(),
     });
-    let agent = Agent::new(provider, tools, agent_config(flags.reasoning.as_deref()))
+    let reviewer = pick_provider_for_review(flags);
+    let mut agent_cfg = agent_config(flags.reasoning.as_deref());
+    attach_learning(&mut agent_cfg, flags, store, &data_dir(flags), reviewer);
+    let agent = Agent::new(provider, tools, agent_cfg)
         .with_sink(sink)
         .with_approver(approver_for(flags.approve_all, flags.deny_gated));
     // Compaction service (token budget) attaches here so run/repl share
@@ -834,6 +919,26 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
     let reasoning_for_factory = reasoning.clone();
     let fake_requested = flags.fake;
     let compactor_for_factory = build_compactor(&flags);
+    // Learning layer (one attach per TUI invocation; the factory
+    // clones the resolved fields into every session agent).
+    let (learn_reflections, learn_reviewer, learn_playbook, learn_paging) = {
+        let mut probe = AgentConfig::default();
+        let dir_probe = data_dir(&flags);
+        attach_learning(
+            &mut probe,
+            &flags,
+            &store,
+            &dir_probe,
+            pick_provider_for_review(&flags),
+        );
+        (
+            probe.reflections,
+            probe.reflector_provider,
+            probe.playbook,
+            probe.paging_budget,
+        )
+    };
+    let store_for_factory_learning = Arc::clone(&store);
     let tools_for_factory_clone = Arc::clone(&tools_for_factory);
     let agent_factory: primecortex_cli::tui::runtime::AgentFactory =
         Arc::new(move |session: Session, tx| {
@@ -872,15 +977,25 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
                 } else {
                     Arc::clone(&provider_for_factory)
                 };
-            let mut agent = Agent::new(
-                turn_provider,
-                registry,
-                AgentConfig {
-                    reasoning_effort: reasoning_now,
-                    personality: personality_now,
-                    ..AgentConfig::default()
-                },
-            );
+            let mut agent_cfg = AgentConfig {
+                reasoning_effort: reasoning_now,
+                personality: personality_now,
+                reflections: learn_reflections
+                    .clone()
+                    .or_else(|| Some(Arc::clone(&store_for_factory_learning))),
+                reflector_provider: learn_reviewer.clone(),
+                playbook: learn_playbook.clone(),
+                paging_budget: learn_paging,
+                ..AgentConfig::default()
+            };
+            // OPT-OUT: learning disabled via env -> Felder leeren.
+            if learning_disabled() {
+                agent_cfg.reflections = None;
+                agent_cfg.reflector_provider = None;
+                agent_cfg.playbook = None;
+                agent_cfg.paging_budget = None;
+            }
+            let mut agent = Agent::new(turn_provider, registry, agent_cfg);
             if let Some(compactor) = compactor_for_factory.clone() {
                 agent = agent.with_compactor(compactor);
             }
@@ -1539,6 +1654,7 @@ fn kind_label(kind: MemoryKind) -> &'static str {
         MemoryKind::Preference => "preference",
         MemoryKind::Lesson => "lesson",
         MemoryKind::Procedure => "procedure",
+        MemoryKind::Insight => "insight",
     }
 }
 
@@ -1548,6 +1664,7 @@ fn parse_kind(text: &str) -> anyhow::Result<MemoryKind> {
         "preference" => Ok(MemoryKind::Preference),
         "lesson" => Ok(MemoryKind::Lesson),
         "procedure" => Ok(MemoryKind::Procedure),
+        "insight" => Ok(MemoryKind::Insight),
         other => Err(anyhow::anyhow!(
             "unknown memory kind {other:?} (expected fact|preference|lesson|procedure)"
         )),
@@ -1638,6 +1755,27 @@ async fn cmd_memory_async(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "lessons" => {
+            // ExpeL insights first (kind=insight, with importance count),
+            // then lesson-kind entries. Both are "lessons" for the user;
+            // the insight count is the ExpeL importance signal.
+            let insights_q = primecortex_memory::RecallQuery::at("", now);
+            let insights = store
+                .recall_scored(&insights_q, flags.limit.unwrap_or(20).min(100))
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .into_iter()
+                .filter(|h| h.entry.kind == MemoryKind::Insight)
+                .collect::<Vec<_>>();
+            if !insights.is_empty() {
+                println!("insights (expeL):");
+                for hit in &insights {
+                    println!(
+                        "{} [count={}] {}",
+                        hit.entry.id,
+                        hit.entry.insight_count.unwrap_or(0),
+                        hit.entry.text
+                    );
+                }
+            }
             // All lesson-kind entries, newest first (empty query = recent).
             let q = primecortex_memory::RecallQuery::at("", now);
             let scored = store
@@ -1770,10 +1908,225 @@ async fn cmd_memory_async(args: &[String]) -> anyhow::Result<()> {
             println!("embedded {done} entries (embedder={})", embedder.slug());
             Ok(())
         }
+        "reflect" => {
+            // `memory reflect [--force]` — Generative-Agents periodic
+            // reflection: when the importance sum over the newest
+            // entries crosses the threshold (or --force), the
+            // reflector writes a reflection citing evidence ids.
+            let force = flags.force || flags.positional.iter().any(|a| a == "--force");
+            let window = flags.limit.unwrap_or(12);
+            let recent = store
+                .recent_entries(window)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let due = primecortex_core::reflection_due(
+                &recent,
+                window,
+                primecortex_core::REFLECTION_IMPORTANCE_THRESHOLD,
+            );
+            if due.is_none() && !force {
+                let sum = primecortex_core::importance_sum_recent(&recent, window);
+                println!(
+                    "no reflection due (importance sum {sum} over {window} newest < threshold {}); use --force to reflect anyway",
+                    primecortex_core::REFLECTION_IMPORTANCE_THRESHOLD
+                );
+                return Ok(());
+            }
+            let (trigger, sum, win) = match due {
+                Some((s, w)) => (
+                    primecortex_core::ReflectionTrigger::ImportanceSum { sum: s, window: w },
+                    s,
+                    w,
+                ),
+                None => (
+                    primecortex_core::ReflectionTrigger::Manual,
+                    primecortex_core::importance_sum_recent(&recent, window),
+                    window.min(recent.len()),
+                ),
+            };
+            let provider = pick_provider_for_review(&flags);
+            let reflector = primecortex_core::Reflector::new(provider);
+            let sessions = primecortex_core::SessionStore::open(dir.join(SESSION_DB_NAME))
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let reflection = reflector
+                .reflect_on_memories(&sessions, &store, "memory-reflect", trigger, win)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            match reflection {
+                Some(r) => {
+                    println!(
+                        "reflection written (sum={sum}, window={win}, evidence={}): {}",
+                        r.evidence_ids.len(),
+                        r.text
+                    );
+                    Ok(())
+                }
+                None => {
+                    println!("memory is empty; nothing to reflect on");
+                    Ok(())
+                }
+            }
+        }
+        "insight" => {
+            // `memory insight <add|edit|upvote|downvote> <id?> "<text>"`
+            let pos = &flags.positional;
+            let op_name = pos.first().map(String::as_str).unwrap_or("");
+            let text = pos.get(2).cloned().unwrap_or_default();
+            let id = pos.get(1).cloned();
+            let op = match op_name {
+                "add" => primecortex_memory::InsightOp::Add {
+                    text: pos.get(1).cloned().unwrap_or_default(),
+                },
+                "edit" => primecortex_memory::InsightOp::Edit { text },
+                "upvote" => primecortex_memory::InsightOp::Upvote,
+                "downvote" => primecortex_memory::InsightOp::Downvote,
+                other => {
+                    eprintln!(
+                        "usage: primecortex memory insight add \"<text>\"|edit <id> \"<text>\"|upvote <id>|downvote <id> (got {other:?})"
+                    );
+                    std::process::exit(2);
+                }
+            };
+            let result = primecortex_memory::apply_insight_op(&store, id.as_deref(), op)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            match result {
+                Some(kept) => {
+                    println!("insight {kept} updated");
+                    Ok(())
+                }
+                None => {
+                    println!("insight deleted (count reached 0)");
+                    Ok(())
+                }
+            }
+        }
         other => {
             eprintln!(
                 "unknown memory subcommand: {other}\nusage: primecortex memory recall \"<query>\" [--limit N] [--vector]|add [--kind …] \"<text>\"|lessons|list|embed|link <from> <relation> <to>|unlink <from> <relation> <to>|edges <id>"
             );
+            std::process::exit(2);
+        }
+    }
+}
+
+/// `primecortex reflect list [--session ID] | show <n>`
+/// Episodic reflection buffer (Reflexion). `list` shows newest first;
+/// `show <n>` prints reflection n (0 = newest) in full with evidence.
+async fn cmd_reflect(args: &[String]) -> anyhow::Result<()> {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
+    let flags = parse_flags(rest)?;
+    let dir = data_dir(&flags);
+    let store = open_session_store(&dir)?;
+    let session_id = flags
+        .session
+        .clone()
+        .or_else(|| flags.positional.first().filter(|_| sub == "list").cloned())
+        .unwrap_or_default();
+    let limit = flags.limit.unwrap_or(20).min(100);
+    let reflections = store
+        .list_reflections(&session_id, limit)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    match sub {
+        "list" => {
+            if reflections.is_empty() {
+                println!("no reflections stored");
+                return Ok(());
+            }
+            for (i, r) in reflections.iter().enumerate() {
+                println!(
+                    "[{i}] {} trigger={} evidence={} @{}: {}",
+                    r.session_id,
+                    r.trigger.label(),
+                    r.evidence_ids.len(),
+                    r.created_at,
+                    r.text.chars().take(160).collect::<String>()
+                );
+            }
+            Ok(())
+        }
+        "show" => {
+            let n: usize = flags
+                .positional
+                .first()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let Some(r) = reflections.get(n) else {
+                eprintln!(
+                    "reflection index {n} out of range ({} stored)",
+                    reflections.len()
+                );
+                std::process::exit(2);
+            };
+            println!("session: {}", r.session_id);
+            println!("trigger: {}", r.trigger.label());
+            if !r.evidence_ids.is_empty() {
+                println!("evidence: {}", r.evidence_ids.join(", "));
+            }
+            println!("created_at: {}", r.created_at);
+            println!("\n{}", r.text);
+            Ok(())
+        }
+        other => {
+            eprintln!("usage: primecortex reflect list [--session ID]|show <n> (got {other:?})");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// `primecortex playbook list | show <id> | prune`
+/// ACE evolving playbook over the memory store (tagged lessons).
+async fn cmd_playbook(args: &[String]) -> anyhow::Result<()> {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
+    let flags = parse_flags(rest)?;
+    let dir = data_dir(&flags);
+    let store = open_memory_store(&dir)?;
+    match sub {
+        "list" => {
+            let entries =
+                primecortex_memory::load_playbook(&store).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if entries.is_empty() {
+                println!("playbook is empty (no playbook-tagged lessons)");
+                return Ok(());
+            }
+            for e in &entries {
+                println!(
+                    "{} [{}] {} (helpful={} harmful={} updated={})",
+                    e.id, e.heading, e.bullet, e.helpful, e.harmful, e.updated_at
+                );
+            }
+            Ok(())
+        }
+        "show" => {
+            let Some(id) = flags.positional.first() else {
+                eprintln!("usage: primecortex playbook show <id>");
+                std::process::exit(2);
+            };
+            let entry = store
+                .get(id)
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .ok_or_else(|| anyhow::anyhow!("memory entry not found: {id}"))?;
+            println!("id: {}", entry.id);
+            println!("kind: {}", kind_label(entry.kind));
+            println!("tags: {}", entry.tags.join(", "));
+            println!("confidence: {:.2}", entry.confidence);
+            println!("\n{}", entry.text);
+            Ok(())
+        }
+        "prune" => {
+            // Grow-and-refine: dedupe + prune harmful>=2 / harmful>helpful.
+            let entries =
+                primecortex_memory::load_playbook(&store).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let (kept, removed) = primecortex_memory::prune_playbook(&entries);
+            let kept_count = primecortex_memory::persist_playbook(&store, &kept)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!(
+                "playbook refined: kept {kept_count} entries, removed {removed} (duplicates merged / harmful pruned)"
+            );
+            Ok(())
+        }
+        other => {
+            eprintln!("usage: primecortex playbook list|show <id>|prune (got {other:?})");
             std::process::exit(2);
         }
     }
@@ -2027,12 +2380,21 @@ async fn cmd_schedule(args: &[String]) -> anyhow::Result<()> {
                     std::time::Duration::from_secs(secs.max(1)),
                 )
             });
+            let sched_sessions = open_session_store(&dir)?;
+            let mut sched_cfg = flags_agent_config(&flags);
+            attach_learning(
+                &mut sched_cfg,
+                &flags,
+                &sched_sessions,
+                &dir,
+                pick_provider_for_review(&flags),
+            );
             primecortex_cli::run_schedule_ticker(
                 registry,
                 primecortex_cli::TickerConfig::new(
                     pick_provider_for_role(&flags, flags_role(&flags))?,
                     ticker_tools,
-                    flags_agent_config(&flags),
+                    sched_cfg,
                     approver_for(flags.approve_all, flags.deny_gated),
                     cwd(&flags),
                     std::time::Duration::from_secs(interval_secs),
@@ -2146,6 +2508,13 @@ async fn cmd_goal(args: &[String]) -> anyhow::Result<()> {
                 .save(&session, &history)
                 .map_err(|e| anyhow::anyhow!("persist goal: {e}"))?;
             let mut cfg = flags_agent_config(&flags);
+            attach_learning(
+                &mut cfg,
+                &flags,
+                &store,
+                &dir,
+                pick_provider_for_review(&flags),
+            );
             cfg.system = format!(
                 "Goal (durable autonomy target): {goal_text}\n\n{}",
                 cfg.system
@@ -2195,7 +2564,16 @@ async fn cmd_wave(args: &[String]) -> anyhow::Result<()> {
     let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
     let (tools, _mcp) = registry_with_mcp(&dir).await?;
     let cwd = cwd(&flags);
-    let cfg = flags_agent_config(&flags);
+    let mut cfg = flags_agent_config(&flags);
+    if let Ok(wave_sessions) = open_session_store(&dir) {
+        attach_learning(
+            &mut cfg,
+            &flags,
+            &wave_sessions,
+            &dir,
+            pick_provider_for_review(&flags),
+        );
+    }
     let tasks: Vec<ChildTask> = (1..=agents)
         .map(|n| ChildTask {
             label: format!("child-{n}"),
@@ -2415,14 +2793,16 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   doctor [--online] [--data-dir DIR]\n\
   voice status   (STT/TTS configuration probe; no model calls)\n\
   mcp tools|serve [--data-dir DIR] [--cwd DIR]   (list MCP servers from <data-dir>/mcp.toml, or expose tools as MCP server over stdio)\n\
-  memory recall \"<query>\" [--limit N]|add [--kind fact|preference|lesson|procedure] \"<text>\"|lessons|list\n\
+  memory recall \"<query>\" [--limit N]|add [--kind fact|preference|lesson|procedure|insight] \"<text>\"|lessons|list|reflect [--force]|insight add|edit|upvote|downvote <id>\n\
+  reflect list [--session ID]|show <n>   (episodic reflection buffer, newest first; positional = session id or --session)\n\
+  playbook list|show <id>|prune   (ACE evolving playbook: heading/bullet/helpful/harmful)\n\
   skills list|select \"<prompt>\"|promote <name> --score E|show <name>\n\
   schedule list|next|add \"<label>\" \"<cron>\" \"<zone>\" \"<prompt>\"|run [--interval SECONDS] [--max-concurrent N] [--catch-up skip|once|catch-up] [--heartbeat SECONDS] [--approve-all|--deny-gated] [--data-dir DIR] [--fake]\n\
   goal \"<text>\" [--session ID]|goal show [--session ID]|goal clear [--session ID]   (durable autonomy goal + goal turn)\n\
   wave \"<prompt>\" [--agents N] [--cwd DIR] [--data-dir DIR] [--fake]   (parallel subagent wave, JSON outcomes; Ctrl-C cancels)\n\
   rollback [--session ID] [--latest|<checkpoint-id>] [--cwd DIR]   (list/restore filesystem checkpoints)\n\
   eval|bench|serve [--acp] [...flags]|acp [...flags]   (ACP stdio server; Dirigent launches `serve --acp`)\n\
-Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_PROVIDER, PRIMECORTEX_REASONING, PRIMECORTEX_DATA_DIR, PRIMECORTEX_CONFIG, PRIMECORTEX_ROLE, PRIMECORTEX_MAX_CONTEXT_TOKENS, PRIMECORTEX_KEEP_RECENT, PRIMECORTEX_EMBEDDER, PRIMECORTEX_EMBEDDING_MODEL, PRIMECORTEX_PERSONALITY, PRIMECORTEX_PERSONALITY_FILE, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION";
+Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_PROVIDER, PRIMECORTEX_REASONING, PRIMECORTEX_DATA_DIR, PRIMECORTEX_CONFIG, PRIMECORTEX_ROLE, PRIMECORTEX_MAX_CONTEXT_TOKENS, PRIMECORTEX_KEEP_RECENT, PRIMECORTEX_EMBEDDER, PRIMECORTEX_EMBEDDING_MODEL, PRIMECORTEX_PERSONALITY, PRIMECORTEX_PERSONALITY_FILE, PRIMECORTEX_LEARNING (0=off), PRIMECORTEX_PAGE_BUDGET, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -2445,7 +2825,18 @@ async fn main() -> anyhow::Result<()> {
         "eval" => {
             let flags = parse_flags(args)?;
             let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
-            let cfg = agent_config(flags.reasoning.as_deref());
+            let mut cfg = agent_config(flags.reasoning.as_deref());
+            // Eval stays bit-stable by default; the learning layer
+            // joins only with an explicit paging budget (reflections
+            // off in eval — scores must not depend on run history).
+            if !learning_disabled()
+                && let Some(budget) = flags.page_budget.filter(|b| *b > 0).or_else(|| {
+                    env_nonempty("PRIMECORTEX_PAGE_BUDGET")
+                        .and_then(|v| v.parse::<usize>().ok().filter(|b| *b > 0))
+                })
+            {
+                cfg.paging_budget = Some(budget);
+            }
             let cwd = cwd(&flags);
             let scenarios = Scenario::builtin();
             let report = run_scenarios(provider, registry(), cfg, cwd, &scenarios).await;
@@ -2482,6 +2873,14 @@ async fn main() -> anyhow::Result<()> {
             let data = data_dir(&flags);
             let store = open_session_store(&data)?;
             let (tools, _mcp) = registry_with_mcp(&data).await?;
+            let mut cfg = cfg;
+            attach_learning(
+                &mut cfg,
+                &flags,
+                &store,
+                &data,
+                pick_provider_for_review(&flags),
+            );
             let server = Arc::new(
                 build_acp_server(provider, tools, cfg, cwd, &flags).with_session_store(store),
             );
@@ -2509,6 +2908,8 @@ async fn main() -> anyhow::Result<()> {
         "goal" => cmd_goal(args).await?,
         "wave" => cmd_wave(args).await?,
         "rollback" => cmd_rollback(args).await?,
+        "reflect" => cmd_reflect(args).await?,
+        "playbook" => cmd_playbook(args).await?,
         "bench" => {
             // Cross-harness fake bench (--external probes foreign CLIs honestly).
             let flags = parse_flags(args)?;
@@ -2565,4 +2966,83 @@ async fn main() -> anyhow::Result<()> {
     let _ = parse_approval_answer(None); // exercised by lib tests; keeps import honest
     let _ = StoreSink::new; // re-exported sink type stays linked for docs
     Ok(())
+}
+
+#[cfg(test)]
+mod learning_builder_tests {
+    use super::*;
+
+    #[test]
+    fn attach_learning_env_and_wiring_serial() {
+        // Single serial test: env vars are process-global.
+        for (value, expected) in [
+            (Some("0"), true),
+            (Some("false"), true),
+            (Some("OFF"), true),
+            (Some("no"), true),
+            (Some("1"), false),
+            (Some("true"), false),
+            (Some("on"), false),
+            (None, false),
+        ] {
+            unsafe {
+                match value {
+                    Some(v) => std::env::set_var("PRIMECORTEX_LEARNING", v),
+                    None => std::env::remove_var("PRIMECORTEX_LEARNING"),
+                }
+            }
+            assert_eq!(learning_disabled(), expected, "value={value:?}");
+        }
+        unsafe {
+            std::env::remove_var("PRIMECORTEX_LEARNING");
+            std::env::remove_var("PRIMECORTEX_PAGE_BUDGET");
+        }
+        let dir = crate::data_dir(&Flags::default());
+        let sessions = primecortex_cli::open_session_store(&dir).expect("sessions");
+        let memory = primecortex_cli::open_memory_store(&dir).expect("memory");
+        let mut seeded = primecortex_types::MemoryEntry::new(
+            primecortex_types::MemoryKind::Lesson,
+            "Testing: reproduce first [helpful=1 harmful=0]",
+        );
+        seeded.tags = vec!["playbook".to_owned()];
+        memory.upsert(&seeded).expect("seed");
+        let mut cfg = primecortex_core::AgentConfig::default();
+        let flags = Flags {
+            page_budget: Some(321),
+            ..Flags::default()
+        };
+        attach_learning(
+            &mut cfg,
+            &flags,
+            &sessions,
+            &dir,
+            Arc::new(FakeProvider::text_only("ready")),
+        );
+        assert!(cfg.reflections.is_some());
+        assert!(cfg.reflector_provider.is_some());
+        assert_eq!(cfg.paging_budget, Some(321));
+        let playbook = cfg.playbook.expect("playbook loaded");
+        assert_eq!(playbook.len(), 1);
+        assert_eq!(playbook[0].heading, "Testing");
+        // Opt-out in same serial test
+        unsafe {
+            std::env::set_var("PRIMECORTEX_LEARNING", "0");
+        }
+        let mut cfg2 = primecortex_core::AgentConfig::default();
+        attach_learning(
+            &mut cfg2,
+            &flags,
+            &sessions,
+            &dir,
+            Arc::new(FakeProvider::text_only("ready")),
+        );
+        assert!(cfg2.reflections.is_none());
+        assert!(cfg2.reflector_provider.is_none());
+        assert!(cfg2.playbook.is_none());
+        assert_eq!(cfg2.paging_budget, None);
+        unsafe {
+            std::env::remove_var("PRIMECORTEX_LEARNING");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

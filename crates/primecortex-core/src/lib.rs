@@ -10,7 +10,9 @@ pub mod compaction;
 pub mod context;
 pub mod guardrails;
 pub mod hooks;
+pub mod paging;
 pub mod redact;
+pub mod reflect;
 pub mod session_store;
 pub mod sink;
 
@@ -33,6 +35,15 @@ pub use context::{
 };
 pub use guardrails::{GuardrailDecision, Guardrails};
 pub use hooks::{HookNotifier, HookPipeline, HookVerdict, NoopHooks};
+pub use paging::{
+    DEFAULT_PAGE_SIZE, Page, PageStatus, PagedHistory, page_token_table, page_tool_definitions,
+    run_page_tool,
+};
 pub use redact::{REDACTED, RedactingHook, redact_str, redact_value};
+pub use reflect::{
+    MAX_REFLECTION_CHARS, MAX_REFLECTIONS_IN_PROMPT, REFLECTION_IMPORTANCE_THRESHOLD, Reflection,
+    ReflectionTrigger, Reflector, importance_sum_recent, recent_reflections_for_prompt,
+    reflection_due, render_reflections, turn_outcome_label,
+};
 pub use session_store::SessionStore;
 pub use sink::{SessionSink, StoreSink};

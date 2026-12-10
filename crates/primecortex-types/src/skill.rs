@@ -25,6 +25,13 @@ pub struct Skill {
     pub instructions: String,
     /// Lifecycle status.
     pub status: SkillStatus,
+    /// Voyager-style composition: base-skill names this skill is
+    /// built from (front-matter `composition: a, b`). Empty = a base
+    /// skill. Composed skills inject ALL base instructions at turn
+    /// start (see `primecortex_skills::expand_composition`); the
+    /// 0.7 eval gate + incumbent win applies to compositions too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub composition: Vec<String>,
     /// Per-project scoping: `Some("*")` (or `None`, legacy) means the
     /// skill applies in every project; `Some("<dir>")` restricts it to
     /// that project directory (matched against the session cwd, see
@@ -49,6 +56,7 @@ impl Skill {
             description: description.into(),
             instructions: instructions.into(),
             status: SkillStatus::Candidate,
+            composition: Vec::new(),
             scope: None,
             eval_score: None,
         }
