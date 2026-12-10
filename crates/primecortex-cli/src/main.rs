@@ -40,7 +40,8 @@ use primecortex_tools::{
     mcp_config_path, voice_status,
 };
 use primecortex_types::{
-    MemoryEntry, MemoryKind, Message, PrimeCortexError, Session, SessionId, SkillStatus,
+    ContentPart, MemoryEntry, MemoryKind, Message, PrimeCortexError, Role, Session, SessionId,
+    SkillStatus,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -294,6 +295,17 @@ fn build_compactor(flags: &Flags) -> Option<Arc<primecortex_core::Compactor>> {
 ///   stated user/infra facts+preferences runs through the Reviewer
 ///   provider (`crate::profile`). Open failure leaves it `None`
 ///   (extraction off, turn paths unchanged).
+/// - **Skills (Voyager injection)**: the skill registry is loaded
+///   from the same data dir the `skills` commands read
+///   (`<data>/skills`, via [`load_skills`]) and attached as
+///   `skill_registry`; at turn start the agent injects the top-3
+///   matching active skills (progressive disclosure, capped —
+///   see `primecortex_core::agent`). Loaded once per invocation;
+///   attached only when non-empty (empty → no injection,
+///   bit-stable). A broken SKILL.md makes the load fail and
+///   leaves injection off for this invocation (`skills list`
+///   still reports the parse error loudly) — attach never fails
+///   the turn path. Opt-out above leaves it `None`.
 /// - **Paging**: `--page-budget N` / `$PRIMECORTEX_PAGE_BUDGET`
 ///   (estimated tokens). Composes BEFORE compaction folding and is
 ///   reversible (`memory.page_in`); compaction signatures unchanged.
@@ -322,6 +334,14 @@ fn attach_learning(
         {
             cfg.playbook = Some(entries);
         }
+    }
+    // Skills registry (same dir as the `skills` commands). Best
+    // effort like the memory open above: a load failure (broken
+    // SKILL.md) leaves injection off instead of failing the turn.
+    if let Ok(registry) = load_skills(data)
+        && !registry.is_empty()
+    {
+        cfg.skill_registry = Some(Arc::new(std::sync::Mutex::new(registry)));
     }
     let paging_budget = flags.page_budget.filter(|b| *b > 0).or_else(|| {
         env_nonempty("PRIMECORTEX_PAGE_BUDGET")
@@ -539,6 +559,10 @@ struct Flags {
     harness: bool,
     /// `--focus TEXT` (refine: narrows the reflector's attention).
     focus: Option<String>,
+    /// Raw transcript payload for `skills extract` (`--text`).
+    text: Option<String>,
+    /// Transcript file path for `skills extract` (`--file`).
+    file: Option<String>,
 }
 
 fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
@@ -698,6 +722,14 @@ fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
                 i += 1;
                 flags.focus = args.get(i).cloned();
             }
+            "--text" => {
+                i += 1;
+                flags.text = args.get(i).cloned();
+            }
+            "--file" => {
+                i += 1;
+                flags.file = args.get(i).cloned();
+            }
             "--daemon-heartbeat" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -763,6 +795,10 @@ fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
                     flags.output = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--focus=") {
                     flags.focus = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--text=") {
+                    flags.text = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--file=") {
+                    flags.file = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--daemon-heartbeat=") {
                     flags.daemon_heartbeats.push(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--heartbeat=") {
@@ -1133,7 +1169,14 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
     let compactor_for_factory = build_compactor(&flags);
     // Learning layer (one attach per TUI invocation; the factory
     // clones the resolved fields into every session agent).
-    let (learn_reflections, learn_reviewer, learn_playbook, learn_paging, learn_profile) = {
+    let (
+        learn_reflections,
+        learn_reviewer,
+        learn_playbook,
+        learn_paging,
+        learn_profile,
+        learn_skills,
+    ) = {
         let mut probe = AgentConfig::default();
         let dir_probe = data_dir(&flags);
         attach_learning(
@@ -1149,6 +1192,7 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
             probe.playbook,
             probe.paging_budget,
             probe.profile_store,
+            probe.skill_registry,
         )
     };
     let store_for_factory_learning = Arc::clone(&store);
@@ -1199,6 +1243,7 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
                 reflector_provider: learn_reviewer.clone(),
                 playbook: learn_playbook.clone(),
                 profile_store: learn_profile.clone(),
+                skill_registry: learn_skills.clone(),
                 paging_budget: learn_paging,
                 ..AgentConfig::default()
             };
@@ -1208,6 +1253,7 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
                 agent_cfg.reflector_provider = None;
                 agent_cfg.playbook = None;
                 agent_cfg.profile_store = None;
+                agent_cfg.skill_registry = None;
                 agent_cfg.paging_budget = None;
             }
             let mut agent = Agent::new(turn_provider, registry, agent_cfg);
@@ -2796,7 +2842,7 @@ async fn cmd_reflect(args: &[String]) -> anyhow::Result<()> {
     }
 }
 
-/// `primecortex playbook list | show <id> | prune`
+/// `primecortex playbook list | show <id> | prune | curate`
 /// ACE evolving playbook over the memory store (tagged lessons).
 async fn cmd_playbook(args: &[String]) -> anyhow::Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("list");
@@ -2848,11 +2894,56 @@ async fn cmd_playbook(args: &[String]) -> anyhow::Result<()> {
             );
             Ok(())
         }
+        "curate" => {
+            // ACE Curator cycle: merge fresh lessons as a delta,
+            // grow-and-refine prune when over threshold — the SAME
+            // path the agent runs post-turn when the playbook
+            // reports needs_refine (reflect_after_turn), triggered
+            // manually here with store-lesson candidates.
+            let candidates = playbook_lesson_candidates(&store)?;
+            let (kept, added, merged, pruned) =
+                primecortex_memory::curator_cycle(&store, &candidates)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!(
+                "playbook curate: kept {kept} entries, added {added}, merged {merged}, pruned {pruned}"
+            );
+            Ok(())
+        }
         other => {
-            eprintln!("usage: primecortex playbook list|show <id>|prune (got {other:?})");
+            eprintln!("usage: primecortex playbook list|show <id>|prune|curate (got {other:?})");
             std::process::exit(2);
         }
     }
+}
+
+/// Fresh-lesson candidates for `playbook curate`: recent `Lesson`
+/// memory entries that are not playbook-tagged yet (capped,
+/// newest-first recall order). The Curator decides via delta
+/// merge (dedupe/contradiction) what actually lands — this only
+/// proposes.
+fn playbook_lesson_candidates(
+    store: &primecortex_memory::MemoryStore,
+) -> anyhow::Result<Vec<primecortex_memory::PlaybookEntry>> {
+    let recent = store.recall("", 50).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(recent
+        .into_iter()
+        .filter(|e| {
+            e.kind == MemoryKind::Lesson
+                && !e
+                    .tags
+                    .iter()
+                    .any(|t| t == primecortex_memory::playbook::PLAYBOOK_TAG)
+        })
+        .take(10)
+        .map(|e| primecortex_memory::PlaybookEntry {
+            id: String::new(),
+            heading: "Lessons".to_owned(),
+            bullet: e.text.chars().take(300).collect(),
+            helpful: 0,
+            harmful: 0,
+            updated_at: e.last_used_at,
+        })
+        .collect())
 }
 
 fn load_skills(dir: &Path) -> anyhow::Result<SkillRegistry> {
@@ -2863,7 +2954,7 @@ fn load_skills(dir: &Path) -> anyhow::Result<SkillRegistry> {
     SkillRegistry::load_dir(&root).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
-fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
+async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("");
     let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
     let flags = parse_flags(rest)?;
@@ -2962,13 +3053,184 @@ fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
             print!("{}", render_skill_md(doc));
             Ok(())
         }
+        "extract" => {
+            // Usage: skills extract <name> [--text TEXT|--file PATH]
+            // (transcript from stdin when neither is given).
+            // Distills exactly ONE candidate skill from the
+            // transcript and writes it INACTIVE (status candidate);
+            // promotion stays eval-gated via `skills promote`.
+            // No auto-activate, ever.
+            let name = flags.positional.first().cloned().ok_or_else(|| {
+                anyhow::anyhow!("usage: skills extract <name> [--text TEXT|--file PATH]")
+            })?;
+            if name.trim().is_empty()
+                || name.contains('/')
+                || name.contains('\\')
+                || name == "."
+                || name == ".."
+            {
+                eprintln!("invalid skill name {name:?} (no path separators)");
+                std::process::exit(2);
+            }
+            let transcript_text = if let Some(t) = &flags.text {
+                t.clone()
+            } else if let Some(f) = &flags.file {
+                std::fs::read_to_string(f)
+                    .map_err(|e| anyhow::anyhow!("read transcript {f}: {e}"))?
+            } else {
+                use std::io::Read as _;
+                let mut buf = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|e| anyhow::anyhow!("read transcript from stdin: {e}"))?;
+                buf
+            };
+            let transcript = parse_transcript_text(&transcript_text);
+            // Model-assisted distillation when a REAL provider is
+            // configured for the reviewer role (routing config /
+            // env-live). The fake wire (slug "fake") would only
+            // echo scripted text as "instructions", so it maps to
+            // the deterministic heuristic — the same fallback
+            // extract_candidate_model_assisted uses internally on
+            // empty/failed model replies.
+            let reviewer = pick_provider_for_review(&flags);
+            let provider = (reviewer.slug() != "fake").then_some(reviewer);
+            let Some(skill) = primecortex_skills::extract_candidate_model_assisted(
+                name.clone(),
+                &transcript,
+                provider.as_ref(),
+                None,
+            )
+            .await
+            else {
+                eprintln!(
+                    "could not extract a candidate: transcript needs at least one user \
+                     message and one assistant message (role-tagged lines: [user]/[assistant])"
+                );
+                std::process::exit(1);
+            };
+            if skill.status != SkillStatus::Candidate {
+                eprintln!(
+                    "refusing to write non-candidate skill (status {:?})",
+                    skill.status
+                );
+                std::process::exit(1);
+            }
+            let root = skills_dir(&dir);
+            ensure_dir(&root)?;
+            let mut reg = load_skills(&dir)?;
+            let doc = primecortex_skills::SkillDocument::from_skill(&skill, Vec::new());
+            let path = reg.save(&root, &doc).map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("candidate: {} (status: candidate, inactive)", skill.name);
+            println!("id: {}", skill.name);
+            println!("path: {}", path.display());
+            println!(
+                "promote with: primecortex skills promote {} --score E (eval-gated, >= {:.2})",
+                skill.name,
+                primecortex_skills::PROMOTION_THRESHOLD
+            );
+            Ok(())
+        }
         other => {
             eprintln!(
-                "unknown skills subcommand: {other}\nusage: primecortex skills list|select \"<prompt>\"|promote <name> --score E|show <name>"
+                "unknown skills subcommand: {other}\nusage: primecortex skills list|select \"<prompt>\"|promote <name> --score E|show <name>|extract <name> [--text TEXT|--file PATH]"
             );
             std::process::exit(2);
         }
     }
+}
+
+/// Parse a plain-text transcript for `skills extract`: role-tagged
+/// lines (`[user] ...`, `user: ...`, `### assistant ...`) start a
+/// new message; other lines continue the current one. Text before
+/// the first marker becomes a user message. No markers at all =
+/// one user message (extraction then honestly refuses: a
+/// candidate needs a user instruction AND assistant progress).
+fn parse_transcript_text(text: &str) -> Vec<Message> {
+    fn role_of(tag: &str) -> Option<Role> {
+        match tag
+            .trim()
+            .trim_matches('#')
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "user" => Some(Role::User),
+            "assistant" => Some(Role::Assistant),
+            "system" => Some(Role::System),
+            "tool" => Some(Role::Tool),
+            _ => None,
+        }
+    }
+    fn marker_role(line: &str) -> Option<(Role, &str)> {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('[') {
+            if let Some((tag, body)) = rest.split_once(']')
+                && let Some(role) = role_of(tag)
+            {
+                return Some((role, body));
+            }
+            return None;
+        }
+        if let Some(rest) = trimmed.strip_prefix("###") {
+            let rest = rest.trim_start();
+            let tag: String = rest.chars().take_while(|c| c.is_alphanumeric()).collect();
+            if let Some(role) = role_of(&tag) {
+                return Some((role, &rest[tag.len()..]));
+            }
+            return None;
+        }
+        for prefix in ["user", "assistant", "system", "tool"] {
+            if let Some(rest) = trimmed.strip_prefix(prefix)
+                && (rest.is_empty() || rest.starts_with(':') || rest.starts_with(' '))
+                && let Some(role) = role_of(prefix)
+            {
+                return Some((role, rest.trim_start_matches([':', ' '])));
+            }
+        }
+        None
+    }
+    let mut messages: Vec<Message> = Vec::new();
+    let push_line = |messages: &mut Vec<Message>, role: Role, body: &str| {
+        let body = body.trim();
+        match messages.last_mut() {
+            Some(last) if last.role == role => {
+                if let Some(ContentPart::Text { text }) = last.content.last_mut()
+                    && !body.is_empty()
+                {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(body);
+                }
+            }
+            _ => messages.push(Message {
+                role,
+                content: if body.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![ContentPart::Text {
+                        text: body.to_owned(),
+                    }]
+                },
+            }),
+        }
+    };
+    for line in text.lines() {
+        match marker_role(line) {
+            Some((role, body)) => push_line(&mut messages, role, body),
+            None => {
+                if line.trim().is_empty() && messages.is_empty() {
+                    continue;
+                }
+                // Continuation of the current message; preamble
+                // before any marker becomes a user message.
+                let role = messages.last().map_or(Role::User, |m| m.role);
+                push_line(&mut messages, role, line);
+            }
+        }
+    }
+    messages
 }
 
 fn status_label(status: SkillStatus) -> &'static str {
@@ -4217,8 +4479,8 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   mcp tools|serve [--data-dir DIR] [--cwd DIR]   (list MCP servers from <data-dir>/mcp.toml, or expose tools as MCP server over stdio)\n\
   memory recall \"<query>\" [--limit N]|add [--kind fact|preference|lesson|procedure|insight] \"<text>\"|lessons|list|reflect [--force]|insight add|edit|upvote|downvote <id>\n\
   reflect list [--session ID]|show <n>   (episodic reflection buffer, newest first; positional = session id or --session)\n\
-  playbook list|show <id>|prune   (ACE evolving playbook: heading/bullet/helpful/harmful)\n\
-  skills list|select \"<prompt>\"|promote <name> --score E|show <name>\n\
+  playbook list|show <id>|prune|curate   (ACE evolving playbook: heading/bullet/helpful/harmful; curate = curator cycle over fresh lessons)\n\
+  skills list|select \"<prompt>\"|promote <name> --score E|show <name>|extract <name> [--text TEXT|--file PATH] (extract writes one inactive candidate)\n\
   schedule list|next|add \"<label>\" \"<cron>\" \"<zone>\" \"<prompt>\"|run [--interval SECONDS] [--max-concurrent N] [--catch-up skip|once|catch-up] [--heartbeat SECONDS] [--approve-all|--deny-gated] [--data-dir DIR] [--fake]\n\
     wave <label=goal> [<label=goal> …] [--fake] [--cwd DIR] [--data-dir DIR]   (parallel subagents; bus transcript printed)\n\
   batch <prompts-file> [--output FILE|-] [--max-concurrent N] [--fake] [--cwd DIR] [--data-dir DIR]   (one prompt per line → JSONL)\n\
@@ -4334,7 +4596,7 @@ async fn main() -> anyhow::Result<()> {
         "handoff" => cmd_handoff(args).await?,
         "mcp" => cmd_mcp(args).await?,
         "memory" => cmd_memory_async(args).await?,
-        "skills" => cmd_skills(args)?,
+        "skills" => cmd_skills(args).await?,
         "schedule" => cmd_schedule(args).await?,
         "wave" => cmd_wave(args).await?,
         "batch" => cmd_batch(args).await?,
@@ -4461,6 +4723,16 @@ mod learning_builder_tests {
         );
         seeded.tags = vec!["playbook".to_owned()];
         memory.upsert(&seeded).expect("seed");
+        // Seed one ACTIVE skill where the `skills` commands read it
+        // (`<data>/skills/<name>/SKILL.md`): attach_learning must
+        // wire the registry for turn-start injection.
+        let skill_root = dir.join("skills").join("flaky-helper");
+        std::fs::create_dir_all(&skill_root).expect("mkdir skill");
+        std::fs::write(
+            skill_root.join("SKILL.md"),
+            "---\nname: flaky-helper\ndescription: stabilize flaky tests\nwhen_to_use: flaky\nversion: 1\nstatus: active\n---\nReproduce races before patching.\n",
+        )
+        .expect("write skill");
         let mut cfg = primecortex_core::AgentConfig::default();
         let flags = Flags {
             page_budget: Some(321),
@@ -4483,6 +4755,10 @@ mod learning_builder_tests {
         let playbook = cfg.playbook.expect("playbook loaded");
         assert_eq!(playbook.len(), 1);
         assert_eq!(playbook[0].heading, "Testing");
+        assert!(
+            cfg.skill_registry.is_some(),
+            "learning on -> skill registry attached (same data dir as `skills` commands)"
+        );
         // Opt-out in same serial test
         unsafe {
             std::env::set_var("PRIMECORTEX_LEARNING", "0");
@@ -4501,6 +4777,10 @@ mod learning_builder_tests {
         assert!(
             cfg2.profile_store.is_none(),
             "PRIMECORTEX_LEARNING=0 -> no profile store (no extraction)"
+        );
+        assert!(
+            cfg2.skill_registry.is_none(),
+            "PRIMECORTEX_LEARNING=0 -> no skill registry (no injection)"
         );
         assert_eq!(cfg2.paging_budget, None);
         unsafe {

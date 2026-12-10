@@ -75,7 +75,7 @@ shape as the `programmatic` tool (`primecortex-tools::builtins::programmatic`):
 | Memory streams + reflection (Generative Agents, Park et al. 2023) | `primecortex-memory` (SQLite/FTS5 hybrid recall + graph edges) | Heuristic ranking (FTS relevance + recency decay + stored confidence + tag overlap, `rank.rs`) | Implemented as retrieval; **no vector ranking in the CLI recall path and no contradiction decay** — the graph edge store (`supports/contradicts/supersedes/…`) exists in the crate but is not fed into recall ranking or exposed in the CLI |
 | OS/abstraction tiers (MemGPT, Packer et al. 2023) | Session store (`primecortex-core::session_store`, SQLite) + compaction (`compaction.rs`: truncation + optional LLM summarization over a token budget) | Mixed: truncation is heuristic; summarization is LLM-driven when a compactor is attached | Implemented (two tiers: durable transcript + budget compaction); no paging/self-managed tier policy like MemGPT |
 | Reflexion (Shinn et al. 2023): verbal self-critique fed to the next attempt | `primecortex-core::refine` reflector turn (`REFLECTOR_SYSTEM`) | **LLM-driven** (the reflector is a model turn) | Implemented for *harness* edits (smallest-edit proposals, audited); not a general per-task retry loop |
-| ExpeL (Zhao et al. 2023): extract/compare insights from trajectories | `primecortex-skills::lifecycle::extract_candidate` | **Heuristic** (transcript-pattern extraction, not model-assisted) | Implemented as candidate extraction from transcripts; model-assisted distillation does **not** exist |
+| ExpeL (Zhao et al. 2023): extract/compare insights from trajectories | `primecortex-memory` (`expel.rs`: pool + insights) + `primecortex-skills::lifecycle::extract_candidate` | **Heuristic** on the production turn path (deterministic pool summary + pair template); model-assisted distillation only via `skills extract` with a real reviewer provider | Implemented as candidate extraction from transcripts; the post-turn pool/insight path is wired in the agent loop (see wave-6.5 section below) |
 | ACE (Agentic Context Engineering, 2025): evolving playbooks/context | Continual harness `H` above (ρ/G/K/M CRUD + `/refine`) | Mixed: edits are LLM-proposed (reflector), application is deterministic/audited | Implemented as audited playbook evolution with rollback; no benchmarked ACE-style gains claimed |
 | Voyager (Wang et al. 2023): skill library with verification-gated promotion | `primecortex-skills` (`SKILL.md` format, candidate→active lifecycle, `PROMOTION_THRESHOLD = 0.7`, `promote_if_better`) | Heuristic gate (eval score ≥ 0.7 must beat the incumbent) | Implemented; `eval_score` comes from the caller/eval harness, not from self-verification against an environment |
 | Self-Refine (Madaan et al. 2023): iterative self-feedback loops | `primecortex-core::refine` (plan → apply at turn boundary) | LLM-driven proposal, deterministic apply | Implemented as the two-phase pipeline above (single proposal per refine; no multi-round self-loop) |
@@ -91,12 +91,17 @@ shape as the `programmatic` tool (`primecortex-tools::builtins::programmatic`):
 - **LLM-driven:** the reflector turn in `/refine` (proposes the edit;
   the *apply* is deterministic and audited), optional compactor
   summarization, and of course the agent loop itself.
-- **Absent (honest gaps):** model-assisted skill distillation,
-  per-project skill scoping, vector-embedding ranking in the default
+- **Absent (honest gaps):** per-project skill scoping in the
+  turn-injection path applies skills by keyword score in the
+  session cwd (scope filtering itself exists in the registry),
+  vector-embedding ranking in the default
   recall path (an embedder exists in `primecortex-provider::embeddings`
   with `--vector` opt-in; it is not the default), contradiction decay,
   graph-edge-fed recall, multi-round self-refine loops, and any
-  measured cross-harness benchmark.
+  measured cross-harness benchmark. (Model-assisted skill
+  distillation exists since the pc8-learning wiring: `skills extract`
+  with a real reviewer provider; the fake wire honestly falls back
+  to the heuristic extractor.)
 
 ## Benchmark honesty
 
@@ -136,14 +141,55 @@ paging budget when explicitly requested (below).
 - **Playbook**: loaded once per invocation from the memory store
   (`load_playbook`, tag `playbook`); an empty playbook renders no
   section (bit-stable for users without entries).
+- **Skills (Voyager injection)**: `attach_learning` loads the
+  skill registry from `<data>/skills` (the same dir the `skills`
+  commands read) into `AgentConfig::skill_registry` — attached
+  only when non-empty. At turn start the agent selects the top-3
+  active skills for the user prompt in the session cwd
+  (`top_skills_hybrid(prompt, cwd, 3, None)`) and renders
+  progressive disclosure into the system prompt: name +
+  description for all three, FULL instructions only for a top-1
+  scoring ≥ 0.5, per-description cap 240 chars, whole section
+  hard-capped at 6000 chars (`render_turn_skills`). No match (or
+  a broken SKILL.md, which leaves injection off for the
+  invocation) renders nothing — bit-stable.
+- **ExpeL pool + ACE curator (post-turn)**: every non-cancelled
+  turn with a memory store pools one success/failure trajectory
+  (`pool_add`, compact deterministic summary — no provider call,
+  so fake/scripted replies cannot become pool material). When
+  the pool for the task then holds both a success and a failure
+  entry, one deterministic insight is persisted via
+  `apply_insight_op(Add)` (deduped against the store by
+  normalized text). When the stored playbook reports
+  `needs_refine`, the ACE curator cycle runs post-turn with
+  candidates from the deterministic `distill_lessons` fallback
+  (`provider = None` — merge/prune only, no extra LLM call).
+  Both are best-effort: errors never fail the turn, cancelled
+  turns skip everything.
 - **Paging**: `--page-budget N` / `$PRIMECORTEX_PAGE_BUDGET`
   (estimated tokens, > 0). Composes BEFORE compaction folding;
   compaction signatures are unchanged.
 - **Opt-out**: `PRIMECORTEX_LEARNING=0|false|off|no` (case-insensitive)
-  disables reflections, playbook and paging for the invocation.
+  disables reflections, playbook, skills injection, ExpeL pooling,
+  curation and paging for the invocation.
 - **Eval exception**: `primecortex eval` stays bit-stable by default
   (no reflections/playbook — scores must not depend on run history);
   it only applies a paging budget when one is explicitly configured.
+- **Honest limits of the wiring**: skill retrieval on the turn
+  path is keyword scoring only (the hybrid embedding blend exists
+  but no embedder vectors are wired into turn start); the
+  injection caps above are the only bound — a top-1 skill at the
+  cap can crowd out the name/description lines of ranks 2–3
+  (hard truncation cuts the tail). The playbook rendered at turn
+  start is the per-invocation snapshot loaded at attach time;
+  post-turn curation writes the store and takes effect from the
+  next invocation (long-lived `repl`/`tui` sessions keep their
+  snapshot until restart). ExpeL insights need a success AND a
+  failure entry under the same task slug (derived from the first
+  user message) — a stream of only-successful turns pools but
+  never insights. All of this is covered by fake-provider tests
+  only; there is **no live-model quality evidence** for
+  extraction, distillation or injection effectiveness.
 
 ## 1. Episodic reflection buffer (Reflexion)
 
@@ -181,6 +227,17 @@ evidence_json, created_at`).
   with a provider the model drafts the lesson, without one a
   deterministic template names the differing moves. The insight is
   graph-linked (`supports`) to the success entry.
+- **Production pooling (wired)**: `Agent::reflect_after_turn`
+  calls `pool_add` after every non-cancelled turn that has a
+  memory store (success = finished cleanly), with a compact
+  deterministic summary (outcome + last assistant text, capped) —
+  no provider call on this path, so the fake provider is a safe
+  no-op for drafting (the pool row itself is still written
+  deterministically). When the task's pool then holds both a
+  success and a failure entry, one deterministic insight is
+  persisted via `apply_insight_op(Add)`, deduped against the
+  store by normalized text. Task slug = first user message
+  reduced to alnum tokens (≤40 chars).
 - CLI: `memory lessons` (insights first, with `[count=N]`), and
   `memory insight add|edit|upvote|downvote <id>`.
 
@@ -199,7 +256,15 @@ evidence_json, created_at`).
 - Grow-and-refine (`prune_playbook`): duplicates merge,
   `harmful >= 2` pruned, `harmful > helpful` pruned. Triggered when
   count > 40 or rendered size > 8000 chars (`needs_refine`).
-- CLI: `primecortex playbook list|show <id>|prune`.
+- **Production curation (wired)**: when the stored playbook reports
+  `needs_refine`, `Agent::reflect_after_turn` runs `curator_cycle`
+  post-turn with candidates from the deterministic
+  `distill_lessons` fallback (`provider = None` — honestly
+  merge/prune only, no extra LLM call). `primecortex playbook
+  curate` runs the same cycle manually with candidates proposed
+  from recent non-playbook `Lesson` entries in the store, and
+  prints the counters (`kept/added/merged/pruned`).
+- CLI: `primecortex playbook list|show <id>|prune|curate`.
 
 ## 4. Voyager skill composition + top-5 retrieval
 
@@ -217,6 +282,24 @@ evidence_json, created_at`).
   cosine similarity (weight 0.5) when the caller supplies vectors.
 - The 0.7 eval gate + incumbent win (`promote_if_better`) applies
   to compositions exactly as to base skills.
+- **Turn injection (wired)**: at turn start the agent selects the
+  top-3 via `top_skills_hybrid(prompt, cwd, 3, None)` (no embedder
+  vectors on this path — keyword ranking) and renders progressive
+  disclosure (`render_turn_skills`): name + description (≤240
+  chars) for all three, full instructions only for a top-1 with
+  score ≥ 0.5, whole section hard-capped at 6000 chars. Empty
+  selection → no section (bit-stable). The registry comes from
+  `attach_learning` (`<data>/skills`); `PRIMECORTEX_LEARNING=0`
+  leaves it `None`.
+- **`skills extract` (wired)**: `primecortex skills extract
+  <name> [--text TEXT|--file PATH]` (transcript from stdin
+  otherwise; role-tagged lines `[user]/[assistant]/user:/### …`)
+  distills exactly ONE candidate via
+  `extract_candidate_model_assisted` — with a real reviewer
+  provider when one is configured, with the deterministic
+  heuristic otherwise (the fake wire maps to the heuristic
+  honestly). The candidate is written **inactive**; promotion
+  stays eval-gated via `skills promote`. No auto-activation.
 
 ## 5. Generative-agents memory stream
 
@@ -258,9 +341,12 @@ the compaction service (no signature breaks):
 | Reflection trigger (outcome, importance sum, caps) | yes | — |
 | Reflection text | template fallback | Reviewer drafts (fake in tests) |
 | Insight extraction | template fallback | provider compares pair |
-| Playbook distill | template fallback | provider drafts bullets |
+| Playbook distill | template fallback (production post-turn path) | provider drafts bullets |
 | Playbook merge/prune | yes (delta, counters) | — |
 | Skill retrieval | keyword default; cosine only with vectors | embedder optional |
+| Skill injection (turn start) | yes (top-3, progressive disclosure, 6000-char cap; keyword ranking, no vectors wired) | — |
+| ExpeL pooling (post-turn) | yes (deterministic summary; pair insight via template) | provider pair-draft only via library API, not the turn path |
+| Skill extraction (`skills extract`) | heuristic fallback (fake wire) | real reviewer provider when configured |
 | Paging | yes (explicit, reversible) | — |
 
 ## 7. User/profile facts (auto-extraction)

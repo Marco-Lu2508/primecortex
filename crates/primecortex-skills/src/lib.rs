@@ -14,4 +14,7 @@ pub use format::{SkillDocument, parse as parse_skill_md, render as render_skill_
 pub use lifecycle::{
     PROMOTION_THRESHOLD, extract_candidate, extract_candidate_model_assisted, promote_if_better,
 };
-pub use registry::{SkillRegistry, cosine_similarity, keyword_score, skill_applies_to};
+pub use registry::{
+    SkillRegistry, TURN_SKILLS_FULL_TEXT_THRESHOLD, TURN_SKILLS_MAX_CHARS, cosine_similarity,
+    keyword_score, render_turn_skills, skill_applies_to,
+};

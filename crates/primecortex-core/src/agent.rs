@@ -94,6 +94,19 @@ pub struct AgentConfig {
     /// Hard-capped at [`MAX_SELF_REFINE_ROUNDS`]; see
     /// [`Agent::run_turn_cancellable`].
     pub self_refine_rounds: usize,
+    /// Skill registry for turn-start injection (Voyager top-3,
+    /// progressive disclosure). `Some` = at every turn start the
+    /// top-3 active skills for the user prompt in the session cwd
+    /// (`top_skills_hybrid(prompt, cwd, 3, None)`) render into the
+    /// system prompt — name + description for all three, full
+    /// instructions only for a top-1 above the score threshold,
+    /// hard char cap; see
+    /// `primecortex_skills::render_turn_skills`. No match (or a
+    /// poisoned lock) renders nothing — the prompt stays
+    /// bit-stable. `None` (default) = injection off. `Mutex` like
+    /// `profile_store` (uniform handle shape; locked briefly per
+    /// turn, read-only there).
+    pub skill_registry: Option<Arc<std::sync::Mutex<primecortex_skills::SkillRegistry>>>,
 }
 
 impl std::fmt::Debug for AgentConfig {
@@ -113,6 +126,7 @@ impl std::fmt::Debug for AgentConfig {
             .field("profile_store", &self.profile_store.is_some())
             .field("profile_nudge_interval", &self.profile_nudge_interval)
             .field("self_refine_rounds", &self.self_refine_rounds)
+            .field("skill_registry", &self.skill_registry.is_some())
             .finish()
     }
 }
@@ -134,6 +148,7 @@ impl Default for AgentConfig {
             profile_store: None,
             profile_nudge_interval: crate::profile::DEFAULT_PROFILE_NUDGE_INTERVAL,
             self_refine_rounds: 0,
+            skill_registry: None,
         }
     }
 }
@@ -199,6 +214,117 @@ const SELF_REFINE_STOP_MARKER: &str = "no further changes needed";
 #[must_use]
 pub fn self_refine_continues(feedback: &str) -> bool {
     !feedback.to_lowercase().contains(SELF_REFINE_STOP_MARKER)
+}
+
+/// Compact task slug for the ExpeL pool tag (`expel:<task>`): the
+/// first user message reduced to alnum tokens joined by `-`,
+/// capped at 40 chars. Deterministic; `"turn"` when nothing
+/// usable remains. Success/failure pairs for the same opening
+/// request share a slug and can be compared into one insight.
+fn expel_task_slug(history: &[Message]) -> String {
+    let first_user = history
+        .iter()
+        .find(|m| m.role == Role::User)
+        .map(Message::plain_text)
+        .unwrap_or_default();
+    let mut slug = String::new();
+    for tok in first_user
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+    {
+        if tok.is_empty() {
+            continue;
+        }
+        if !slug.is_empty() {
+            slug.push('-');
+        }
+        slug.push_str(tok);
+        if slug.chars().count() >= 40 {
+            break;
+        }
+    }
+    let slug: String = slug.chars().take(40).collect();
+    let slug = slug.trim_matches('-').to_owned();
+    if slug.is_empty() {
+        "turn".to_owned()
+    } else {
+        slug
+    }
+}
+
+/// Compact pool summary for one finished turn: outcome label +
+/// the last assistant text (whitespace-collapsed, char-capped),
+/// falling back to the bare outcome label. Deterministic — no
+/// provider call, so a fake/scripted provider reply can never
+/// become pool material beyond what the turn actually produced.
+fn expel_turn_summary(history: &[Message], finished_cleanly: bool) -> String {
+    let label = crate::reflect::turn_outcome_label(finished_cleanly, false, false);
+    let last_assistant = history
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::Assistant)
+        .map(Message::plain_text)
+        .unwrap_or_default();
+    let collapsed: String = last_assistant
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let text: String = collapsed.chars().take(300).collect();
+    if text.is_empty() {
+        format!("turn outcome: {label}")
+    } else {
+        format!("{label}: {text}")
+    }
+}
+
+/// When the pool for `task` holds both a success and a failure
+/// entry, persist ONE deterministic insight via
+/// `apply_insight_op(Add)` — unless an identical insight already
+/// exists in the store (dedup by normalized text). Best effort:
+/// every error is swallowed (learning, not control flow); no
+/// provider call happens on this path.
+fn maybe_add_expel_insight(store: &primecortex_memory::MemoryStore, task: &str) {
+    let mut query = primecortex_memory::RecallQuery::at("", chrono::Utc::now().timestamp());
+    query.tags = vec![format!("expel:{task}")];
+    let Ok(hits) = store.recall_scored(&query, 100) else {
+        return;
+    };
+    let success = hits.iter().find(|h| {
+        h.entry
+            .tags
+            .iter()
+            .any(|t| t == primecortex_memory::expel::POOL_SUCCESS_TAG)
+    });
+    let failure = hits.iter().find(|h| {
+        h.entry
+            .tags
+            .iter()
+            .any(|t| t == primecortex_memory::expel::POOL_FAILURE_TAG)
+    });
+    let (Some(success), Some(failure)) = (success, failure) else {
+        return;
+    };
+    let clip = |s: &str| -> String { s.chars().take(200).collect() };
+    let text = format!(
+        "Insight for {task}: the successful run ({}) differed from the failed run ({}); \
+         prefer the successful move and avoid the failed one.",
+        clip(&success.entry.text),
+        clip(&failure.entry.text)
+    );
+    let norm = primecortex_memory::normalize_text(&text);
+    if let Ok(existing) = store.recall(&text, 10)
+        && existing.iter().any(|e| {
+            e.kind == primecortex_types::MemoryKind::Insight
+                && primecortex_memory::normalize_text(&e.text) == norm
+        })
+    {
+        return; // identical insight already persisted — dedup over the store
+    }
+    let _ = primecortex_memory::apply_insight_op(
+        store,
+        None,
+        primecortex_memory::InsightOp::Add { text },
+    );
 }
 
 /// Shared observer handle.
@@ -376,6 +502,32 @@ impl Agent {
         let mut system = system;
         if let Some(entries) = &self.cfg.playbook {
             system.push_str(&primecortex_memory::render_playbook(entries));
+        }
+        // Voyager skill injection (progressive disclosure): top-3
+        // active skills for this prompt in the session cwd, all
+        // rendered name+description, full text only for a top-1
+        // above the score threshold (hard char cap — see
+        // `primecortex_skills::render_turn_skills`). No match (or a
+        // poisoned registry lock) renders nothing: behaviour stays
+        // bit-stable, the turn never fails over skills.
+        if let Some(registry) = &self.cfg.skill_registry
+            && let Ok(guard) = registry.lock()
+        {
+            let picked = guard.top_skills_hybrid(&user_text, Some(&ctx.cwd), 3, None);
+            if !picked.is_empty() {
+                let scores: std::collections::BTreeMap<String, f32> = guard
+                    .scores_for_project(&user_text, Some(&ctx.cwd))
+                    .into_iter()
+                    .collect();
+                let scored: Vec<(primecortex_types::Skill, f32)> = picked
+                    .into_iter()
+                    .map(|sk| {
+                        let score = scores.get(&sk.name).copied().unwrap_or(0.0);
+                        (sk, score)
+                    })
+                    .collect();
+                system.push_str(&primecortex_skills::render_turn_skills(&scored));
+            }
         }
         if let Some(store) = &self.cfg.reflections
             && let Ok(recent) =
@@ -902,6 +1054,15 @@ impl Agent {
     /// mode included — the extractor gets a non-JSON/absent reply and
     /// persists nothing. Best effort throughout: nothing here may
     /// fail the turn.
+    ///
+    /// ExpeL pooling + ACE curation
+    /// ([`Agent::expel_and_curate_after_turn`]) run last: the
+    /// finished turn is pooled as a success/failure trajectory, a
+    /// pair insight is persisted when the pool holds both sides
+    /// for the task, and the playbook curator cycles when the
+    /// stored playbook reports `needs_refine`. All deterministic
+    /// (no extra LLM call), best effort, and skipped for cancelled
+    /// turns by the early return below.
     async fn reflect_after_turn(
         &self,
         history: &[Message],
@@ -927,6 +1088,63 @@ impl Agent {
         }
         self.extract_profile_after_turn(history, finished_cleanly)
             .await;
+        self.expel_and_curate_after_turn(history, finished_cleanly)
+            .await;
+    }
+
+    /// ExpeL pool + ACE curator after a non-cancelled turn (best
+    /// effort, deterministic, never fails the turn):
+    ///
+    /// - **ExpeL pool**: the turn is recorded via
+    ///   `primecortex_memory::pool_add` (success when it finished
+    ///   cleanly, failure otherwise) with a compact lesson summary
+    ///   derived from the turn itself — no provider call, so a
+    ///   fake/scripted provider can never inject junk pool
+    ///   material. When the pool for this task then holds both a
+    ///   success and a failure entry, ONE deterministic insight is
+    ///   persisted via `apply_insight_op(Add)` (deduped against
+    ///   the store by normalized text).
+    /// - **ACE curator**: only when the stored playbook reports
+    ///   `needs_refine` (grow-and-refine trigger) does the curator
+    ///   cycle run, with candidates from the deterministic
+    ///   `distill_lessons` fallback (`provider = None` — merge/prune
+    ///   only, honestly no extra LLM call on this path).
+    ///
+    /// Requires `profile_store` (the same memory open the playbook
+    /// snapshot comes from); without it this is a no-op — which is
+    /// also what `PRIMECORTEX_LEARNING=0` produces at attach time.
+    /// The store lock is never held across an await.
+    async fn expel_and_curate_after_turn(&self, history: &[Message], finished_cleanly: bool) {
+        let Some(store) = &self.cfg.profile_store else {
+            return;
+        };
+        let task = expel_task_slug(history);
+        let summary = expel_turn_summary(history, finished_cleanly);
+        {
+            let Ok(guard) = store.lock() else {
+                return; // poisoned store lock: skip, never fail the turn
+            };
+            if primecortex_memory::pool_add(&guard, &task, summary, finished_cleanly).is_ok() {
+                maybe_add_expel_insight(&guard, &task);
+            }
+        }
+        let needs = {
+            let Ok(guard) = store.lock() else {
+                return;
+            };
+            primecortex_memory::load_playbook(&guard)
+                .map(|entries| primecortex_memory::needs_refine(&entries))
+                .unwrap_or(false)
+        };
+        if !needs {
+            return;
+        }
+        let outcome = crate::reflect::turn_outcome_label(finished_cleanly, false, false);
+        let tail = crate::profile::transcript_tail(history);
+        let candidates = primecortex_memory::distill_lessons(&tail, outcome, None).await;
+        if let Ok(guard) = store.lock() {
+            let _ = primecortex_memory::curator_cycle(&guard, &candidates);
+        }
     }
 
     /// Post-turn profile extraction (best effort, never fails the
@@ -2109,6 +2327,222 @@ mod tests {
         );
     }
 
+    /// Provider that captures every system prompt it receives
+    /// (skill-injection tests). Deterministic, no network.
+    struct CapSys(Arc<Mutex<Vec<String>>>);
+    #[async_trait::async_trait]
+    impl Provider for CapSys {
+        fn slug(&self) -> &str {
+            "cap-sys"
+        }
+        fn default_model(&self) -> &str {
+            "cap-sys-model"
+        }
+        async fn stream(
+            &self,
+            req: CompletionRequest,
+        ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>>
+        {
+            if let Ok(mut g) = self.0.lock() {
+                g.push(req.system.clone());
+            }
+            let events = vec![
+                Ok(ProviderEvent::TextDelta("ok".to_owned())),
+                Ok(ProviderEvent::Done {
+                    finish_reason: "stop".to_owned(),
+                    prompt_tokens: Some(1),
+                    completion_tokens: Some(1),
+                }),
+            ];
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    fn flaky_skill_registry() -> Arc<Mutex<primecortex_skills::SkillRegistry>> {
+        let mut reg = primecortex_skills::SkillRegistry::new();
+        reg.insert(primecortex_skills::SkillDocument {
+            name: "flaky-tests".into(),
+            description: "flaky".into(),
+            when_to_use: vec!["flaky".into()],
+            version: 1,
+            status: primecortex_types::SkillStatus::Active,
+            eval_score: None,
+            scope: None,
+            composition: Vec::new(),
+            instructions: "SKILL-BODY-MARKER: reproduce the race 20 times before patching.".into(),
+            extra: std::collections::BTreeMap::new(),
+        });
+        Arc::new(Mutex::new(reg))
+    }
+
+    #[tokio::test]
+    async fn skill_text_reaches_turn_prompt_when_matching() {
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cfg = AgentConfig {
+            skill_registry: Some(flaky_skill_registry()),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(Arc::new(CapSys(Arc::clone(&captured))), registry(), cfg);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-skill-inject".into(),
+        };
+        let mut history = Vec::new();
+        agent
+            .run_turn(&mut history, "the flaky tests fail again", &ctx)
+            .await
+            .expect("turn");
+        let seen = captured.lock().expect("captured").clone();
+        assert!(!seen.is_empty(), "provider must have been called");
+        let system = &seen[0];
+        assert!(
+            system.contains("## Relevant skills"),
+            "skills section must reach the turn prompt: {system}"
+        );
+        assert!(
+            system.contains("- flaky-tests (score 1.00): flaky"),
+            "name+description line: {system}"
+        );
+        assert!(
+            system.contains("SKILL-BODY-MARKER"),
+            "top-1 full text (score 1.0 >= threshold): {system}"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_skill_registry_no_skills_section() {
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let agent = Agent::new(
+            Arc::new(CapSys(Arc::clone(&captured))),
+            registry(),
+            AgentConfig::default(), // skill_registry: None (the LEARNING=0 shape)
+        );
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-skill-none".into(),
+        };
+        let mut history = Vec::new();
+        agent
+            .run_turn(&mut history, "the flaky tests fail again", &ctx)
+            .await
+            .expect("turn");
+        let seen = captured.lock().expect("captured").clone();
+        assert!(!seen.is_empty(), "provider must have been called");
+        assert!(
+            !seen[0].contains("## Relevant skills"),
+            "no registry -> no skills section (bit-stable): {}",
+            seen[0]
+        );
+        assert!(
+            !seen[0].contains("SKILL-BODY-MARKER"),
+            "no registry -> no skill text: {}",
+            seen[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn expel_pool_entry_after_fake_turn() {
+        use primecortex_provider::fake::FakeProvider;
+        let memory = Arc::new(Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        let cfg = AgentConfig {
+            profile_store: Some(Arc::clone(&memory)),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(
+            Arc::new(FakeProvider::text_only("fixed the race")),
+            registry(),
+            cfg,
+        );
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-expel-pool".into(),
+        };
+        let mut history = Vec::new();
+        agent
+            .run_turn(&mut history, "fix the flaky test", &ctx)
+            .await
+            .expect("turn");
+        let guard = memory.lock().expect("lock");
+        let mut query = primecortex_memory::RecallQuery::at("", chrono::Utc::now().timestamp());
+        query.tags = vec![primecortex_memory::expel::POOL_SUCCESS_TAG.to_owned()];
+        let hits = guard.recall_scored(&query, 10).expect("recall pool");
+        assert!(
+            !hits.is_empty(),
+            "finished fake turn must pool a success entry"
+        );
+        assert!(
+            hits[0].entry.text.contains("fixed the race"),
+            "pool summary from the turn: {}",
+            hits[0].entry.text
+        );
+        assert!(
+            hits[0]
+                .entry
+                .tags
+                .iter()
+                .any(|t| t == "expel:fix-the-flaky-test"),
+            "task slug tag: {:?}",
+            hits[0].entry.tags
+        );
+    }
+
+    #[tokio::test]
+    async fn curator_prunes_playbook_after_turn_when_refine_needed() {
+        use primecortex_provider::fake::FakeProvider;
+        let store = primecortex_memory::MemoryStore::in_memory().expect("memory");
+        // 41 stored entries -> needs_refine (> PLAYBOOK_MAX_ENTRIES);
+        // the harmful>=2 bullet must be pruned by the post-turn
+        // curator cycle (deterministic path, no LLM).
+        for i in 0..40 {
+            let entry = primecortex_memory::PlaybookEntry {
+                id: String::new(),
+                heading: "Topic".into(),
+                bullet: format!("unique bullet number {i}"),
+                helpful: 1,
+                harmful: 0,
+                updated_at: 1_700_000_000,
+            };
+            primecortex_memory::save_playbook_entry(&store, &entry).expect("seed playbook");
+        }
+        let bad = primecortex_memory::PlaybookEntry {
+            id: String::new(),
+            heading: "Topic".into(),
+            bullet: "guess fixes blindly".into(),
+            helpful: 0,
+            harmful: 2,
+            updated_at: 1_700_000_000,
+        };
+        primecortex_memory::save_playbook_entry(&store, &bad).expect("seed harmful");
+        let memory = Arc::new(Mutex::new(store));
+        let cfg = AgentConfig {
+            profile_store: Some(Arc::clone(&memory)),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(Arc::new(FakeProvider::text_only("done")), registry(), cfg);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-curator".into(),
+        };
+        let mut history = Vec::new();
+        agent
+            .run_turn(&mut history, "tidy the playbook please", &ctx)
+            .await
+            .expect("turn");
+        let guard = memory.lock().expect("lock");
+        let entries = primecortex_memory::load_playbook(&guard).expect("load playbook");
+        assert!(
+            entries.iter().all(|e| e.bullet != "guess fixes blindly"),
+            "harmful>=2 bullet must be pruned by the curator: {entries:?}"
+        );
+        assert!(
+            entries.len() < 42,
+            "curator merged/pruned instead of growing blindly: {} entries",
+            entries.len()
+        );
+    }
+
     /// Scripted provider for Self-Refine tests: answers by call
     /// index — initial answer, then alternating feedback/refined
     /// replies from the script. Deterministic, no network.
@@ -2298,6 +2732,23 @@ mod tests {
         }
     }
 
+    /// Count profile-fact rows in a test memory store (by the
+    /// `profile` tag). The ExpeL pool (pc8-learning wiring) shares
+    /// `profile_store` and writes `expel:*`-tagged trajectory rows
+    /// after every non-cancelled turn, so profile assertions count
+    /// tagged rows instead of raw store size/emptiness — the pool
+    /// rows are orthogonal to what these tests prove.
+    fn profile_row_count(memory: &Arc<Mutex<primecortex_memory::MemoryStore>>) -> usize {
+        memory
+            .lock()
+            .expect("lock")
+            .recall("", 100)
+            .expect("recall")
+            .iter()
+            .filter(|e| e.tags.iter().any(|t| t == crate::profile::PROFILE_TAG))
+            .count()
+    }
+
     #[tokio::test]
     async fn profile_facts_from_turn1_persist_and_turn2_dedupes() {
         // Turn 1: the fake Reviewer returns one fact + one preference
@@ -2334,7 +2785,14 @@ mod tests {
             )
             .await
             .expect("turn 1");
-        let hits = memory.lock().expect("lock").recall("", 10).expect("recall");
+        let hits: Vec<_> = memory
+            .lock()
+            .expect("lock")
+            .recall("", 10)
+            .expect("recall")
+            .into_iter()
+            .filter(|e| e.tags.iter().any(|t| t == crate::profile::PROFILE_TAG))
+            .collect();
         assert_eq!(hits.len(), 2, "both facts persisted: {hits:?}");
         let fact = hits
             .iter()
@@ -2361,7 +2819,7 @@ mod tests {
             .await
             .expect("turn 2");
         assert_eq!(
-            memory.lock().expect("lock").len().expect("len"),
+            profile_row_count(&memory),
             2,
             "turn 2 must not duplicate profile facts"
         );
@@ -2374,9 +2832,11 @@ mod tests {
     #[tokio::test]
     async fn profile_extraction_without_provider_writes_nothing() {
         // No-network guarantee (fake mode): profile_store set but NO
-        // reflector_provider -> no model call, nothing persisted,
-        // turn still succeeds. Also: with the deterministic fake as
-        // Reviewer its non-JSON reply parses to zero facts.
+        // reflector_provider -> no model call, no profile facts
+        // persisted (the ExpeL pool row written by the same turn is
+        // a separate learning surface), turn still succeeds. Also:
+        // with the deterministic fake as Reviewer its non-JSON
+        // reply parses to zero facts.
         let memory = Arc::new(std::sync::Mutex::new(
             primecortex_memory::MemoryStore::in_memory().expect("memory"),
         ));
@@ -2396,8 +2856,9 @@ mod tests {
             .await
             .expect("turn");
         assert!(out.finished_cleanly);
-        assert!(
-            memory.lock().expect("lock").is_empty().expect("empty"),
+        assert_eq!(
+            profile_row_count(&memory),
+            0,
             "no provider -> no extraction"
         );
 
@@ -2419,8 +2880,9 @@ mod tests {
             .run_turn(&mut history2, "Host A betreibt Stack B", &ctx)
             .await
             .expect("turn 2");
-        assert!(
-            memory2.lock().expect("lock").is_empty().expect("empty2"),
+        assert_eq!(
+            profile_row_count(&memory2),
+            0,
             "fake non-JSON reply must persist nothing"
         );
     }
@@ -2460,10 +2922,7 @@ mod tests {
                 0,
                 "success turn {turn} is before the nudge boundary"
             );
-            assert!(
-                memory.lock().expect("lock").is_empty().expect("empty"),
-                "nothing extracted yet"
-            );
+            assert_eq!(profile_row_count(&memory), 0, "nothing extracted yet");
         }
         agent
             .run_turn(&mut history, "Host A betreibt Stack B", &ctx)
@@ -2474,11 +2933,7 @@ mod tests {
             1,
             "turn 3 hits the nudge boundary (one extraction call)"
         );
-        assert_eq!(
-            memory.lock().expect("lock").len().expect("len"),
-            1,
-            "fact persisted at boundary"
-        );
+        assert_eq!(profile_row_count(&memory), 1, "fact persisted at boundary");
 
         // Failure turn extracts immediately (no interval wait):
         // exhaust the step budget via a looping tool provider.
@@ -2520,6 +2975,6 @@ mod tests {
             1,
             "failure turn extracts immediately"
         );
-        assert_eq!(memory_f.lock().expect("lock").len().expect("len"), 1);
+        assert_eq!(profile_row_count(&memory_f), 1);
     }
 }

@@ -293,6 +293,57 @@ pub fn skill_applies_to(doc: &SkillDocument, cwd: &str) -> bool {
     doc.to_skill().applies_to(cwd)
 }
 
+/// Hard character cap for the rendered turn-skills section
+/// (progressive disclosure at turn start). The section never
+/// exceeds this, no matter how large the selected instructions are.
+pub const TURN_SKILLS_MAX_CHARS: usize = 6_000;
+
+/// Minimum keyword score (0.0–1.0, hits/total keywords) the top-1
+/// selected skill needs for its FULL instructions to be rendered.
+/// Below the threshold every selected skill renders name +
+/// description only (progressive disclosure).
+pub const TURN_SKILLS_FULL_TEXT_THRESHOLD: f32 = 0.5;
+
+/// Per-skill description cap inside the rendered section.
+const TURN_SKILL_DESC_MAX_CHARS: usize = 240;
+
+/// Render the turn-start skills section (progressive disclosure):
+/// name + one-line description for every selected skill, and the
+/// FULL instructions only for the top-1 skill when its score
+/// clears [`TURN_SKILLS_FULL_TEXT_THRESHOLD`]. Enforced caps:
+/// descriptions ≤240 chars, the whole section ≤
+/// [`TURN_SKILLS_MAX_CHARS`] chars (hard-truncated last).
+/// Empty input → empty string (bit-stable: no section at all).
+#[must_use]
+pub fn render_turn_skills(skills: &[(Skill, f32)]) -> String {
+    if skills.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("\n\n## Relevant skills\n");
+    for (idx, (skill, score)) in skills.iter().enumerate() {
+        let desc: String = skill
+            .description
+            .chars()
+            .take(TURN_SKILL_DESC_MAX_CHARS)
+            .collect();
+        out.push_str(&format!(
+            "- {} (score {score:.2}): {}\n",
+            skill.name,
+            desc.trim()
+        ));
+        if idx == 0 && *score >= TURN_SKILLS_FULL_TEXT_THRESHOLD {
+            let budget = TURN_SKILLS_MAX_CHARS.saturating_sub(out.len());
+            let body: String = skill.instructions.chars().take(budget).collect();
+            out.push_str(body.trim_end());
+            out.push('\n');
+        }
+    }
+    if out.chars().count() > TURN_SKILLS_MAX_CHARS {
+        out = out.chars().take(TURN_SKILLS_MAX_CHARS).collect();
+    }
+    out
+}
+
 /// Keyword overlap score: matched distinct keywords / total keywords.
 /// A skill with no keywords scores 0.0 (never selected on-demand).
 #[must_use]
@@ -624,5 +675,76 @@ mod scope_tests {
         let names: Vec<&str> = top.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(top.len(), 2, "only matching skills: {names:?}");
         assert!(names.contains(&"s3") && names.contains(&"s5"), "{names:?}");
+    }
+}
+
+#[cfg(test)]
+mod render_turn_tests {
+    use super::*;
+
+    fn skill(name: &str, desc: &str, body: &str) -> Skill {
+        Skill {
+            name: name.into(),
+            description: desc.into(),
+            instructions: body.into(),
+            status: SkillStatus::Active,
+            composition: Vec::new(),
+            scope: None,
+            eval_score: None,
+        }
+    }
+
+    #[test]
+    fn empty_selection_renders_nothing() {
+        assert_eq!(render_turn_skills(&[]), "");
+    }
+
+    #[test]
+    fn full_text_only_for_top1_above_threshold() {
+        let rendered = render_turn_skills(&[
+            (skill("top", "top skill", "TOP-BODY-MARKER"), 0.9),
+            (skill("second", "second skill", "SECOND-BODY-MARKER"), 0.8),
+        ]);
+        assert!(rendered.contains("## Relevant skills"), "{rendered}");
+        assert!(
+            rendered.contains("- top (score 0.90): top skill"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("TOP-BODY-MARKER"),
+            "top-1 full text: {rendered}"
+        );
+        assert!(
+            rendered.contains("- second (score 0.80): second skill"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("SECOND-BODY-MARKER"),
+            "non-top-1 stays name+description only: {rendered}"
+        );
+
+        // Top-1 below the threshold: no full text for anyone.
+        let below = render_turn_skills(&[
+            (skill("top", "top skill", "TOP-BODY-MARKER"), 0.4),
+            (skill("second", "second skill", "SECOND-BODY-MARKER"), 0.3),
+        ]);
+        assert!(below.contains("- top (score 0.40)"), "{below}");
+        assert!(!below.contains("TOP-BODY-MARKER"), "{below}");
+        assert!(!below.contains("SECOND-BODY-MARKER"), "{below}");
+    }
+
+    #[test]
+    fn hard_cap_bounds_the_whole_section() {
+        let huge = "x".repeat(50_000);
+        let rendered = render_turn_skills(&[
+            (skill("big", &"d".repeat(5_000), &huge), 1.0),
+            (skill("small", "small skill", "small body"), 0.9),
+        ]);
+        assert!(
+            rendered.chars().count() <= TURN_SKILLS_MAX_CHARS,
+            "section capped at {TURN_SKILLS_MAX_CHARS} chars, got {}",
+            rendered.chars().count()
+        );
+        assert!(rendered.contains("- big (score 1.00):"), "{rendered:.120}");
     }
 }

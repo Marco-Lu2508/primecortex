@@ -1873,6 +1873,7 @@ dependencies = [
  "futures",
  "primecortex-memory",
  "primecortex-provider",
+ "primecortex-skills",
  "primecortex-tools",
  "primecortex-types",
  "regex",
