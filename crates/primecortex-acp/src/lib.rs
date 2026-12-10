@@ -26,6 +26,6 @@ pub use permissions::{
 };
 pub use server::{
     AcpServer, EventSink, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND,
-    PARSE_ERROR, WireWriter,
+    PARSE_ERROR, SESSION_NOT_FOUND, WireWriter,
 };
 pub use transport::{serve_stdio, serve_stdio_over};

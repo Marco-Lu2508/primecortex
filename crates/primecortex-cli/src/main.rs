@@ -351,10 +351,16 @@ fn build_acp_server(
     cwd: String,
     flags: &Flags,
 ) -> AcpServer {
-    match build_compactor(flags) {
+    // Auth state for ACP `auth/status` (boolean only — never the key):
+    // mirrors the credential branches of `pick_provider_for_role`
+    // (routing config, else the env-key live provider unless `--fake`).
+    let authenticated = load_routing_config(flags).ok().flatten().is_some()
+        || (!flags.fake && live_config(flags.model.as_deref()).is_some());
+    let server = match build_compactor(flags) {
         Some(compactor) => AcpServer::new_with_compactor(provider, tools, cfg, cwd, compactor),
         None => AcpServer::new(provider, tools, cfg, cwd),
-    }
+    };
+    server.with_authenticated(authenticated)
 }
 
 fn registry() -> Arc<ToolRegistry> {

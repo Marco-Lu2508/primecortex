@@ -15,6 +15,14 @@
 //! - Turn progress streams as ACP `session/update` notifications
 //!   (agent text chunks, tool-call cards) when a wire writer is attached
 //!   by the stdio transport ([`crate::transport::serve_stdio`]).
+//! - Session lifecycle (ACP v1 + unstable gates, advertised in
+//!   `initialize` only when really implemented): `session/list`,
+//!   `session/close`, `session/delete`, `session/set_title`
+//!   (unstable), `session/fork` (unstable, store-backed only), plus
+//!   `auth/status` (unstable) and per-turn `usage_update`
+//!   notifications after successful prompts with reported tokens.
+//!   `session/set_mode`/`session/set_config_option` stay
+//!   unimplemented (`-32601`) and unadvertised.
 //! - JSON-RPC error codes follow the spec: `-32700` parse error,
 //!   `-32601` method not found, `-32602` invalid params, `-32603`
 //!   internal error (agent failures).
@@ -29,6 +37,7 @@ use primecortex_core::{Agent, AgentConfig, AsyncApprover, SessionStore, TurnObse
 use primecortex_provider::Provider;
 use primecortex_tools::{ToolContext, ToolRegistry};
 use primecortex_types::Message;
+use primecortex_types::PrimeCortexError;
 use primecortex_types::Role;
 use primecortex_types::Session;
 use primecortex_types::SessionState as PersistedSessionState;
@@ -48,6 +57,9 @@ pub const INTERNAL_ERROR: i64 = -32603;
 pub const INVALID_REQUEST: i64 = -32600;
 /// JSON-RPC: parse error (emitted by the stdio transport).
 pub const PARSE_ERROR: i64 = -32700;
+/// JSON-RPC server error: session not found (unstable ACP methods such
+/// as `session/set_title` name this code for unknown sessions).
+pub const SESSION_NOT_FOUND: i64 = -32002;
 
 /// Structured dispatch failure carrying its JSON-RPC code.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -352,6 +364,22 @@ struct SessionState {
     cwd: Option<String>,
     cancel: Option<CancellationToken>,
     busy: bool,
+    /// Client-set title (`session/set_title`), normalized; wins over
+    /// the auto-derived first-user snippet and survives store saves.
+    title: Option<String>,
+    /// Cumulative provider-reported tokens (prompt + completion) over
+    /// all finished turns of this in-memory session; basis of the ACP
+    /// `usage_update` notification. Resets on process restart/close
+    /// (the store keeps no usage column).
+    usage_used: u64,
+}
+
+/// One `session/list` row before pagination/serialization.
+struct ListedSession {
+    session_id: String,
+    cwd: String,
+    title: Option<String>,
+    updated_at: Option<String>,
 }
 
 /// In-process ACP server holding per-session histories.
@@ -383,6 +411,14 @@ pub struct AcpServer {
     /// Provider slug/model recorded in persisted session rows.
     provider_slug: String,
     provider_model: String,
+    /// Whether a provider credential is configured (env key / routing
+    /// config at CLI build time; see [`AcpServer::with_authenticated`]).
+    /// Boolean only — the credential itself never enters this server.
+    authenticated: bool,
+    /// Configured context budget in tokens (compaction
+    /// `max_context_tokens`); `0` = unknown, in which case no
+    /// `usage_update` size is ever invented.
+    context_window_tokens: usize,
 }
 
 impl AcpServer {
@@ -443,6 +479,7 @@ impl AcpServer {
             provider.slug().to_owned(),
             provider.default_model().to_owned(),
         );
+        let context_window_tokens = cfg.compaction.max_context_tokens;
         // Host-fs delegation: fs.read/fs.write answer via the host
         // when it advertised the capability, else locally (the
         // wrappers share this bridge with the wire the transport
@@ -470,6 +507,8 @@ impl AcpServer {
             store: None,
             provider_slug,
             provider_model,
+            authenticated: false,
+            context_window_tokens,
         }
     }
 
@@ -521,6 +560,20 @@ impl AcpServer {
         self.store.is_some()
     }
 
+    /// Record whether the configured provider carries a credential
+    /// (builder style; the CLI computes this from env/routing config
+    /// when it builds the server — only the boolean crosses over,
+    /// never the secret). Drives `auth/status`: `true` reports
+    /// `authenticated`, the default `false` reports `not_required`
+    /// (keyless/fake/local operation). Logout stays unadvertised:
+    /// credentials live in operator config, this process cannot
+    /// clear them honestly.
+    #[must_use]
+    pub fn with_authenticated(mut self, authenticated: bool) -> Self {
+        self.authenticated = authenticated;
+        self
+    }
+
     /// Human-readable title stored in the persisted session row.
     ///
     /// Format: `acp:<wire-id>\u{1f}<first user text, truncated>`. The
@@ -531,15 +584,51 @@ impl AcpServer {
     /// `find_by_wire_id`); the migration backfills it from this
     /// marker for pre-hardening databases.
     fn store_title(wire_id: &str, history: &[Message]) -> String {
-        let first_user: String = history
+        format!("acp:{wire_id}\u{1f}{}", Self::first_user_snippet(history))
+    }
+
+    /// Auto-derived title snippet: first user text, newlines flattened,
+    /// capped at 80 chars (the suffix `store_title` derives).
+    fn first_user_snippet(history: &[Message]) -> String {
+        history
             .iter()
             .find(|m| m.role == Role::User)
             .map(|m| m.plain_text().replace('\n', " "))
             .unwrap_or_default()
             .chars()
             .take(80)
-            .collect();
-        format!("acp:{wire_id}\u{1f}{first_user}")
+            .collect()
+    }
+
+    /// Parse a stored title marker into `(wire_id, suffix)`.
+    /// `None` for titles without the `acp:<wire>\u{1f}` marker (rows
+    /// written by non-ACP surfaces such as the CLI).
+    fn parse_store_title(title: &str) -> Option<(&str, &str)> {
+        title
+            .strip_prefix("acp:")
+            .and_then(|rest| rest.split_once('\u{1f}'))
+    }
+
+    /// The client-set suffix of a stored title, when it is custom:
+    /// the row's wire id matches and the suffix differs from the
+    /// auto-derived snippet (a fork's ` (fork)` label counts as
+    /// custom and is preserved too). `session/set_title` writes this
+    /// shape; turn persistence must not clobber it (ACP: after a
+    /// successful set-title the agent SHOULD NOT replace the title
+    /// with an auto-generated one).
+    fn stored_custom_title(
+        stored_title: Option<&str>,
+        wire_id: &str,
+        history: &[Message],
+    ) -> Option<String> {
+        let (wire, suffix) = Self::parse_store_title(stored_title?)?;
+        if wire != wire_id || suffix.is_empty() {
+            return None;
+        }
+        if suffix == Self::first_user_snippet(history) {
+            return None;
+        }
+        Some(suffix.to_owned())
     }
 
     /// Find the persisted `(Session, history)` for a wire id, if any.
@@ -553,7 +642,18 @@ impl AcpServer {
     }
 
     /// Persist one finished turn (best-effort: never fails the turn).
-    fn persist_turn(&self, wire_id: &str, history: &[Message], cwd: &str) {
+    ///
+    /// Title precedence: in-memory client title (`custom_title`, from
+    /// `session/set_title`) > custom suffix already in the stored row
+    /// (survives a restart before the first post-restart turn) >
+    /// auto-derived first-user snippet.
+    fn persist_turn(
+        &self,
+        wire_id: &str,
+        history: &[Message],
+        cwd: &str,
+        custom_title: Option<&str>,
+    ) {
         let Some(store) = self.store.as_ref() else {
             return;
         };
@@ -568,7 +668,14 @@ impl AcpServer {
                 cwd.to_owned(),
             ),
         };
-        session.title = Some(Self::store_title(wire_id, history));
+        let custom = custom_title
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .or_else(|| Self::stored_custom_title(session.title.as_deref(), wire_id, history));
+        session.title = Some(match custom {
+            Some(title) => format!("acp:{wire_id}\u{1f}{title}"),
+            None => Self::store_title(wire_id, history),
+        });
         session.cwd = cwd.to_owned();
         session.state = PersistedSessionState::Idle;
         session.updated_at = chrono::Utc::now().timestamp();
@@ -605,6 +712,15 @@ impl AcpServer {
         if entry.cwd.is_none() {
             entry.cwd = Some(stored_session.cwd.clone());
         }
+        if entry.title.is_none() {
+            entry.title = stored_session
+                .title
+                .as_deref()
+                .and_then(Self::parse_store_title)
+                .map(|(_, suffix)| suffix)
+                .filter(|suffix| !suffix.is_empty())
+                .map(str::to_owned);
+        }
         Some(history)
     }
 
@@ -634,9 +750,11 @@ impl AcpServer {
     /// Handle one JSON-RPC request object; returns a JSON-RPC response object.
     ///
     /// Methods: `initialize`, `session/new`, `session/load`,
-    /// `session/resume`, `session/prompt` (+ legacy `prompt`),
-    /// `session/cancel`, `session/request_permission` (legacy
-    /// in-process). Unknown methods yield `-32601`; malformed params
+    /// `session/resume`, `session/list`, `session/close`,
+    /// `session/delete`, `session/set_title`, `session/fork`,
+    /// `session/prompt` (+ legacy `prompt`), `session/cancel`,
+    /// `session/request_permission` (legacy in-process), `auth/status`.
+    /// Unknown methods yield `-32601`; malformed params
     /// `-32602`; agent/provider failures `-32603`.
     pub async fn handle(&self, req: &serde_json::Value) -> serde_json::Value {
         let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
@@ -650,9 +768,15 @@ impl AcpServer {
             "session/new" => self.new_session(&params).await,
             "session/load" => self.load_session(&params).await,
             "session/resume" => self.resume_session(&params).await,
+            "session/list" => self.list_sessions(&params).await,
+            "session/close" => self.close_session(&params).await,
+            "session/delete" => self.delete_session(&params).await,
+            "session/set_title" => self.set_title(&params).await,
+            "session/fork" => self.fork_session(&params).await,
             "session/prompt" | "prompt" => self.prompt(&params).await,
             "session/cancel" => self.cancel_rpc(&params).await,
             "session/request_permission" => self.request_permission_rpc(&params).await,
+            "auth/status" => Ok(self.auth_status()),
             _ => Err(RpcError {
                 code: METHOD_NOT_FOUND,
                 message: format!("method not found: {method}"),
@@ -714,6 +838,29 @@ impl AcpServer {
     }
 
     fn initialize_result(&self) -> serde_json::Value {
+        // Capabilities are advertised only when the matching method is
+        // really implemented on this server instance:
+        // - stable v1: list/resume/close/delete (store delete exists in
+        //   core; without a store delete still removes the in-memory
+        //   session, which is then gone everywhere);
+        // - unstable schema fields: title (session/set_title), fork
+        //   (session/fork — store-backed, hence dynamic), auth.status
+        //   (auth/status; logout is never advertised — credentials live
+        //   in operator config and cannot be cleared here);
+        // - `_meta.primecortex.sessionFork` mirrors the fork gate for
+        //   clients built without the unstable schema features.
+        let has_store = self.store.is_some();
+        let mut session_capabilities = serde_json::json!({
+            "list": {},
+            "resume": {},
+            "close": {},
+            "delete": {},
+            "title": {},
+            "additionalDirectories": {},
+        });
+        if has_store {
+            session_capabilities["fork"] = serde_json::json!({});
+        }
         serde_json::json!({
             "protocolVersion": 1,
             "agentCapabilities": {
@@ -724,10 +871,8 @@ impl AcpServer {
                     "embeddedContext": true,
                 },
                 "mcpCapabilities": {"http": false, "sse": false},
-                "sessionCapabilities": {
-                    "resume": {},
-                    "additionalDirectories": {},
-                },
+                "sessionCapabilities": session_capabilities,
+                "auth": {"status": {}},
             },
             "authMethods": [],
             "agentInfo": {
@@ -739,6 +884,7 @@ impl AcpServer {
                 "primecortex": {
                     "transport": "stdio",
                     "protocol": "acp-v1",
+                    "sessionFork": has_store,
                     "hostFs": {
                         "readTextFile": self.host_fs.read_advertised(),
                         "writeTextFile": self.host_fs.write_advertised(),
@@ -959,6 +1105,385 @@ impl AcpServer {
         cancelled
     }
 
+    /// Remove a session from the in-memory map: fire its cancel token
+    /// (a running turn aborts and persists best-effort) and answer
+    /// `false` to its pending permission waiters. The durable store
+    /// row, if any, is untouched. Returns the detached state.
+    async fn detach_session(&self, sid: &str) -> Option<SessionState> {
+        let detached = {
+            let mut guard = self.sessions.lock().await;
+            guard.remove(sid)
+        };
+        if let Some(token) = detached.as_ref().and_then(|state| state.cancel.as_ref()) {
+            token.cancel();
+        }
+        if detached.is_some() {
+            self.state.drop_pending_for(sid);
+        }
+        detached
+    }
+
+    /// `session/list`: ACP sessions of this agent, newest store
+    /// activity first, then in-memory-only sessions by id.
+    ///
+    /// Sources: the attached store's `list()` (only rows carrying an
+    /// ACP wire marker in their title resolve to a client-visible
+    /// `sessionId` — core `Session` exposes no wire id, so marker
+    /// parsing is the enumeration path; non-ACP rows such as CLI
+    /// sessions are skipped) merged with in-memory sessions that have
+    /// no store row (store-less operation). `cwd` filters before
+    /// pagination; `cursor` is an opaque decimal offset and `limit`
+    /// (our extension — the schema carries only cursor) bounds the
+    /// page. Absent `limit` returns everything (no `nextCursor`).
+    async fn list_sessions(
+        &self,
+        params: &serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, RpcError> {
+        let cwd_filter = optional_string_param(params, "cwd", "session/list")?;
+        let cursor = optional_string_param(params, "cursor", "session/list")?;
+        let limit = optional_usize_param(params, "limit", "session/list")?;
+        if limit == Some(0) {
+            return Err(RpcError::invalid_params(
+                "session/list params.limit must be positive",
+            ));
+        }
+        let offset: usize = match cursor.as_deref() {
+            None => 0,
+            Some(c) => c.parse().map_err(|_| {
+                RpcError::invalid_params(format!("session/list invalid cursor: {c}"))
+            })?,
+        };
+        let mut entries: Vec<ListedSession> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Some(store) = self.store.as_ref() {
+            let rows = store
+                .list()
+                .map_err(|e| RpcError::internal(format!("session/list failed: {e}")))?;
+            for row in rows {
+                let Some((wire, suffix)) = row.title.as_deref().and_then(Self::parse_store_title)
+                else {
+                    continue;
+                };
+                if !seen.insert(wire.to_owned()) {
+                    continue;
+                }
+                entries.push(ListedSession {
+                    session_id: wire.to_owned(),
+                    cwd: row.cwd.clone(),
+                    title: (!suffix.is_empty()).then(|| suffix.to_owned()),
+                    updated_at: iso8601_from_unix(row.updated_at),
+                });
+            }
+        }
+        {
+            let guard = self.sessions.lock().await;
+            let mut memory: Vec<(&String, &SessionState)> = guard.iter().collect();
+            memory.sort_by(|a, b| a.0.cmp(b.0));
+            for (wire, state) in memory {
+                if !seen.insert(wire.clone()) {
+                    continue;
+                }
+                let title = state.title.clone().or_else(|| {
+                    let snippet = Self::first_user_snippet(&state.history);
+                    (!snippet.is_empty()).then_some(snippet)
+                });
+                entries.push(ListedSession {
+                    session_id: wire.clone(),
+                    cwd: state.cwd.clone().unwrap_or_else(|| self.cwd.clone()),
+                    title,
+                    updated_at: None,
+                });
+            }
+        }
+        if let Some(cwd) = cwd_filter.as_deref() {
+            entries.retain(|entry| entry.cwd == cwd);
+        }
+        let total = entries.len();
+        let end = offset
+            .saturating_add(limit.unwrap_or(usize::MAX))
+            .min(total);
+        let page: Vec<serde_json::Value> = entries
+            .iter()
+            .skip(offset)
+            .take(limit.unwrap_or(usize::MAX))
+            .map(|entry| {
+                let mut obj = serde_json::json!({"sessionId": entry.session_id, "cwd": entry.cwd});
+                if let Some(title) = &entry.title {
+                    obj["title"] = serde_json::json!(title);
+                }
+                if let Some(updated_at) = &entry.updated_at {
+                    obj["updatedAt"] = serde_json::json!(updated_at);
+                }
+                obj
+            })
+            .collect();
+        let mut result = serde_json::json!({"sessions": page});
+        if end < total {
+            result["nextCursor"] = serde_json::json!(end.to_string());
+        }
+        Ok(result)
+    }
+
+    /// `session/close`: drop the active in-memory session (a running
+    /// turn is cancelled first). The durable store row stays, so the
+    /// session still appears in `session/list` and loads again.
+    /// Unknown (not active in memory) is `-32602`.
+    async fn close_session(
+        &self,
+        params: &serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, RpcError> {
+        let sid = required_session_id(params, "session/close")?;
+        match self.detach_session(&sid).await {
+            Some(_) => {
+                let current = match self.current_session.lock() {
+                    Ok(guard) => guard.clone(),
+                    Err(poisoned) => poisoned.into_inner().clone(),
+                };
+                if current.as_deref() == Some(sid.as_str()) {
+                    self.set_current_session(None);
+                }
+                self.emit(AcpEvent::SessionState {
+                    session_id: sid,
+                    state: "closed".to_owned(),
+                });
+                Ok(serde_json::json!({}))
+            }
+            None => Err(RpcError::invalid_params(format!(
+                "unknown sessionId: {sid}"
+            ))),
+        }
+    }
+
+    /// `session/delete`: remove the session everywhere it exists —
+    /// durable store row (transcript included) when a store is
+    /// attached and the wire id resolves there, plus the in-memory
+    /// entry. Unknown everywhere is `-32602`.
+    ///
+    /// Store gap (core-owned, reported upstream): `SessionStore::delete`
+    /// removes the session/messages rows but leaves the `acp_sessions`
+    /// wire mapping behind; lookups then fail as unknown and a reused
+    /// wire id is re-pointed by the next save — degraded, not corrupt.
+    async fn delete_session(
+        &self,
+        params: &serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, RpcError> {
+        let sid = required_session_id(params, "session/delete")?;
+        let mut known = false;
+        if let Some(store) = self.store.as_ref() {
+            match store.find_by_wire_id(&sid) {
+                Ok(Some((session, _))) => {
+                    known = true;
+                    match store.delete(session.id) {
+                        Ok(()) | Err(PrimeCortexError::NotFound(_)) => {}
+                        Err(e) => {
+                            return Err(RpcError::internal(format!("session/delete failed: {e}")));
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return Err(RpcError::internal(format!(
+                        "session/delete lookup failed: {e}"
+                    )));
+                }
+            }
+        }
+        if self.detach_session(&sid).await.is_some() {
+            known = true;
+        }
+        if !known {
+            return Err(RpcError::invalid_params(format!(
+                "unknown sessionId: {sid}"
+            )));
+        }
+        self.emit(AcpEvent::SessionState {
+            session_id: sid,
+            state: "closed".to_owned(),
+        });
+        Ok(serde_json::json!({}))
+    }
+
+    /// `session/set_title` (unstable): store the client title of a
+    /// known session (in memory and/or in the store; the session need
+    /// not be active). Missing/empty title is `-32602`, unknown
+    /// session `-32002` (per the unstable schema). The stored title
+    /// is the normalized (trimmed, capped) value echoed back, and
+    /// later turn persistence preserves it (see `persist_turn`).
+    ///
+    /// Store write goes through load+save: `SessionStore::save`'s
+    /// conflict clause does not touch `parent_id`, so a forked
+    /// session keeps its parent linkage.
+    async fn set_title(
+        &self,
+        params: &serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, RpcError> {
+        let sid = required_session_id(params, "session/set_title")?;
+        let raw = params
+            .get("title")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                RpcError::invalid_params("session/set_title requires string params.title")
+            })?;
+        let title = normalize_title(raw).ok_or_else(|| {
+            RpcError::invalid_params("session/set_title params.title must not be empty")
+        })?;
+        let in_memory = {
+            let guard = self.sessions.lock().await;
+            guard.contains_key(&sid)
+        };
+        let stored = match self.store.as_ref() {
+            Some(store) => match store.find_by_wire_id(&sid) {
+                Ok(found) => found,
+                Err(e) => {
+                    return Err(RpcError::internal(format!(
+                        "session/set_title lookup failed: {e}"
+                    )));
+                }
+            },
+            None => None,
+        };
+        if !in_memory && stored.is_none() {
+            return Err(RpcError {
+                code: SESSION_NOT_FOUND,
+                message: format!("unknown sessionId: {sid}"),
+            });
+        }
+        if in_memory {
+            let mut guard = self.sessions.lock().await;
+            if let Some(state) = guard.get_mut(&sid) {
+                state.title = Some(title.clone());
+            }
+        }
+        if let (Some(store), Some((mut session, history))) = (self.store.as_ref(), stored) {
+            session.title = Some(format!("acp:{sid}\u{1f}{title}"));
+            session.updated_at = chrono::Utc::now().timestamp();
+            store
+                .save(&session, &history)
+                .map_err(|e| RpcError::internal(format!("session/set_title save failed: {e}")))?;
+        }
+        Ok(serde_json::json!({"title": title}))
+    }
+
+    /// `session/fork` (unstable, store-backed): copy the source
+    /// session's transcript into a new session via the core store
+    /// fork and register it under a fresh wire id
+    /// (`<sourceId>-fork-<n>`, labelled ` (fork)`).
+    ///
+    /// Params: `sessionId` (required), `at` (optional message index,
+    /// inclusive — maps 1:1 onto the core fork's `up_to`; omitted
+    /// forks the whole session), `cwd` (optional override for the
+    /// fork's working directory; schema clients send it required).
+    /// `cursorId` is rejected `-32602`: this agent announces no
+    /// session cursors. Without an attached store the method is
+    /// honestly unavailable (`-32601`) and the `fork` capability is
+    /// not advertised either.
+    async fn fork_session(
+        &self,
+        params: &serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, RpcError> {
+        let sid = required_session_id(params, "session/fork")?;
+        if let Some(cursor) = params.get("cursorId").filter(|v| !v.is_null()) {
+            return Err(RpcError::invalid_params(format!(
+                "session/fork unknown cursorId: {cursor}"
+            )));
+        }
+        let at = optional_usize_param(params, "at", "session/fork")?;
+        let cwd_param = optional_string_param(params, "cwd", "session/fork")?;
+        let Some(store) = self.store.as_ref() else {
+            return Err(RpcError {
+                code: METHOD_NOT_FOUND,
+                message: "session/fork requires an attached session store".to_owned(),
+            });
+        };
+        let (source, _) = match store.find_by_wire_id(&sid) {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                return Err(RpcError::invalid_params(format!(
+                    "unknown sessionId: {sid}"
+                )));
+            }
+            Err(e) => {
+                return Err(RpcError::internal(format!(
+                    "session/fork lookup failed: {e}"
+                )));
+            }
+        };
+        let (mut child, copied) = match store.fork(source.id, at) {
+            Ok(forked) => forked,
+            Err(PrimeCortexError::NotFound(_)) => {
+                return Err(RpcError::invalid_params(format!(
+                    "unknown sessionId: {sid}"
+                )));
+            }
+            Err(e) => {
+                return Err(RpcError::internal(format!("session/fork failed: {e}")));
+            }
+        };
+        // Fresh wire id, unique against memory and store mappings.
+        let new_wire = loop {
+            let n = self.session_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            let candidate = format!("{sid}-fork-{n}");
+            let in_memory = {
+                let guard = self.sessions.lock().await;
+                guard.contains_key(&candidate)
+            };
+            let in_store = matches!(store.find_by_wire_id(&candidate), Ok(Some(_)));
+            if !in_memory && !in_store {
+                break candidate;
+            }
+        };
+        let cwd = cwd_param.unwrap_or_else(|| child.cwd.clone());
+        let suffix = Self::first_user_snippet(&copied);
+        let fork_title_suffix = if suffix.is_empty() {
+            "(fork)".to_owned()
+        } else {
+            format!("{suffix} (fork)")
+        };
+        child.title = Some(format!("acp:{new_wire}\u{1f}{fork_title_suffix}"));
+        child.cwd = cwd.clone();
+        // The core fork already saved the child with parent linkage;
+        // save() rewrites title/cwd without touching parent_id.
+        store
+            .save(&child, &copied)
+            .map_err(|e| RpcError::internal(format!("session/fork save failed: {e}")))?;
+        store.set_wire_id(&new_wire, child.id).map_err(|e| {
+            RpcError::internal(format!("session/fork wire registration failed: {e}"))
+        })?;
+        {
+            let mut guard = self.sessions.lock().await;
+            guard.insert(
+                new_wire.clone(),
+                SessionState {
+                    history: copied,
+                    cwd: Some(cwd),
+                    title: Some(fork_title_suffix),
+                    ..SessionState::default()
+                },
+            );
+        }
+        self.emit(AcpEvent::SessionState {
+            session_id: new_wire.clone(),
+            state: "idle".to_owned(),
+        });
+        Ok(serde_json::json!({"sessionId": new_wire}))
+    }
+
+    /// `auth/status` (unstable): report whether sessions can start
+    /// without sign-in. A configured provider credential means
+    /// `authenticated` (validity is the provider's business, per the
+    /// schema); keyless operation reports `not_required`. No account
+    /// list is sent and no secret ever leaves the process — the
+    /// server only holds the boolean from `with_authenticated`.
+    fn auth_status(&self) -> serde_json::Value {
+        serde_json::json!({
+            "state": if self.authenticated {
+                "authenticated"
+            } else {
+                "not_required"
+            },
+        })
+    }
+
     /// `session/request_permission`: legacy in-process host answer.
     ///
     /// Params: `{"sessionId", "tool", "arguments"?}`.
@@ -1104,22 +1629,60 @@ impl AcpServer {
             .await;
         // Persist history + clear busy (the extended one replaces the
         // taken slot) — also on the error path, mirroring core history.
-        {
+        // Capture the client title and the cumulative usage for the
+        // store write / usage_update below (session may have been
+        // closed mid-turn: both then stay `None`).
+        let (custom_title, accumulated_usage) = {
             let mut guard = self.sessions.lock().await;
-            if let Some(state) = guard.get_mut(sid) {
-                state.history = history.clone();
-                state.busy = false;
-                state.cancel = None;
+            match guard.get_mut(sid) {
+                Some(state) => {
+                    state.history = history.clone();
+                    state.busy = false;
+                    state.cancel = None;
+                    if let Ok(o) = &outcome {
+                        state.usage_used = state.usage_used.saturating_add(o.usage.total());
+                    }
+                    (state.title.clone(), Some(state.usage_used))
+                }
+                None => (None, None),
             }
-        }
+        };
         // Durable copy (no-op without a store): a later process over
         // the same database restores this exact history via
         // session/load or session/resume.
-        self.persist_turn(sid, &history, &ctx.cwd);
+        self.persist_turn(sid, &history, &ctx.cwd, custom_title.as_deref());
         self.emit(AcpEvent::SessionState {
             session_id: sid.to_owned(),
             state: "idle".to_owned(),
         });
+        // ACP `usage_update` after a finished turn — only with real
+        // numbers: the provider must have reported tokens this turn
+        // (`turns_reported > 0`) and a context size must be configured
+        // (compaction budget; `0` = unknown → no notification rather
+        // than an invented window). `used` is the session's cumulative
+        // provider-reported tokens (prompt + completion over all
+        // finished turns), not a context-window estimate; cost stays
+        // absent (unknown), never `null`-faked.
+        let report_usage = match &outcome {
+            Ok(o) if o.usage.turns_reported > 0 && self.context_window_tokens > 0 => {
+                accumulated_usage
+            }
+            _ => None,
+        };
+        if let Some(used) = report_usage {
+            self.state.write_frame(serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "used": used,
+                        "size": self.context_window_tokens,
+                    },
+                },
+            }));
+        }
         match outcome {
             Ok(o) => Ok(serde_json::json!({
                 "sessionId": sid,
@@ -1151,6 +1714,71 @@ impl AcpServer {
             Err(e) => Err(RpcError::internal(e.to_string())),
         }
     }
+}
+
+/// Required string `params.sessionId`, or `-32602` naming the method.
+fn required_session_id(
+    params: &serde_json::Value,
+    method: &str,
+) -> std::result::Result<String, RpcError> {
+    params
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            RpcError::invalid_params(format!("{method} requires string params.sessionId"))
+        })
+}
+
+/// Optional string param: absent/`null` → `None`, wrong type → `-32602`.
+fn optional_string_param(
+    params: &serde_json::Value,
+    key: &str,
+    method: &str,
+) -> std::result::Result<Option<String>, RpcError> {
+    match params.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => v.as_str().map(str::to_owned).map(Some).ok_or_else(|| {
+            RpcError::invalid_params(format!("{method} params.{key} must be a string"))
+        }),
+    }
+}
+
+/// Optional non-negative integer param: absent/`null` → `None`,
+/// wrong type (negative, float, string) → `-32602`.
+fn optional_usize_param(
+    params: &serde_json::Value,
+    key: &str,
+    method: &str,
+) -> std::result::Result<Option<usize>, RpcError> {
+    match params.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                RpcError::invalid_params(format!(
+                    "{method} params.{key} must be a non-negative integer"
+                ))
+            }),
+    }
+}
+
+/// Normalize a client title (`session/set_title`): trim whitespace,
+/// cap at 200 chars. `None` when nothing but whitespace remains.
+fn normalize_title(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(200).collect())
+}
+
+/// Unix seconds → ISO 8601/RFC 3339 (`session/list` `updatedAt`).
+/// `None` for out-of-range values (field then omitted, never faked).
+fn iso8601_from_unix(secs: i64) -> Option<String> {
+    chrono::DateTime::from_timestamp(secs, 0).map(|dt| dt.to_rfc3339())
 }
 
 /// Prompt text: `params.prompt` as string, ACP-style `params.prompt[]`
@@ -2103,6 +2731,830 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Session ids of a `session/list` result, in order.
+    fn listed_ids(out: &serde_json::Value) -> Vec<String> {
+        out.pointer("/result/sessions")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|s| {
+                        s.get("sessionId")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// One `session/list` entry by id (cloned), if present.
+    fn listed_entry(out: &serde_json::Value, sid: &str) -> Option<serde_json::Value> {
+        out.pointer("/result/sessions")?
+            .as_array()?
+            .iter()
+            .find(|s| s.get("sessionId").and_then(|v| v.as_str()) == Some(sid))
+            .cloned()
+    }
+
+    /// Server with a temp-file store; returns (server, dir) — caller
+    /// removes the dir. Mirror of the restart tests' setup.
+    fn store_server(tag: &str) -> (AcpServer, std::path::PathBuf) {
+        use primecortex_core::SessionStore;
+        let dir = std::env::temp_dir().join(format!(
+            "pc-acp-{tag}-{}-{}",
+            std::process::id(),
+            uuid_for_test()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let store = Arc::new(SessionStore::open(dir.join("acp.db")).expect("open store"));
+        (server().with_session_store(store), dir)
+    }
+
+    #[tokio::test]
+    async fn initialize_advertises_implemented_capabilities() {
+        let init = server()
+            .handle(&rpc(1, "initialize", serde_json::json!({})))
+            .await;
+        let caps = "/result/agentCapabilities/sessionCapabilities";
+        for key in [
+            "list",
+            "resume",
+            "close",
+            "delete",
+            "title",
+            "additionalDirectories",
+        ] {
+            assert_eq!(
+                init.pointer(&format!("{caps}/{key}")),
+                Some(&serde_json::json!({})),
+                "{key}: {init}"
+            );
+        }
+        // Fork is store-backed: no store, no fork gate (honest), and
+        // the _meta mirror says so for clients without the unstable
+        // schema fields.
+        assert!(
+            init.pointer(&format!("{caps}/fork")).is_none(),
+            "fork must not be advertised without a store: {init}"
+        );
+        assert_eq!(
+            init.pointer("/result/_meta/primecortex/sessionFork"),
+            Some(&serde_json::json!(false))
+        );
+        // auth.status implemented; logout never (credentials are
+        // operator config, not clearable by this process).
+        assert_eq!(
+            init.pointer("/result/agentCapabilities/auth/status"),
+            Some(&serde_json::json!({}))
+        );
+        assert!(
+            init.pointer("/result/agentCapabilities/auth/logout")
+                .is_none()
+        );
+        // promptCapabilities unchanged and honest.
+        assert_eq!(
+            init.pointer("/result/agentCapabilities/promptCapabilities/image"),
+            Some(&serde_json::json!(false))
+        );
+        assert_eq!(
+            init.pointer("/result/agentCapabilities/promptCapabilities/audio"),
+            Some(&serde_json::json!(false))
+        );
+        assert_eq!(
+            init.pointer("/result/agentCapabilities/promptCapabilities/embeddedContext"),
+            Some(&serde_json::json!(true))
+        );
+
+        // With a store attached the fork gate flips on.
+        let (store_server, dir) = store_server("caps");
+        let init2 = store_server
+            .handle(&rpc(1, "initialize", serde_json::json!({})))
+            .await;
+        assert_eq!(
+            init2.pointer(&format!("{caps}/fork")),
+            Some(&serde_json::json!({})),
+            "{init2}"
+        );
+        assert_eq!(
+            init2.pointer("/result/_meta/primecortex/sessionFork"),
+            Some(&serde_json::json!(true))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_list_after_new_with_pagination_and_cwd_filter() {
+        let server = server();
+        let empty = server
+            .handle(&rpc(1, "session/list", serde_json::json!({})))
+            .await;
+        assert_eq!(
+            empty.pointer("/result/sessions"),
+            Some(&serde_json::json!([]))
+        );
+        assert!(empty.pointer("/result/nextCursor").is_none(), "{empty}");
+
+        let _ = server
+            .handle(&rpc(
+                2,
+                "session/new",
+                serde_json::json!({"sessionId": "a"}),
+            ))
+            .await;
+        let _ = server
+            .handle(&rpc(
+                3,
+                "session/new",
+                serde_json::json!({"sessionId": "b", "cwd": "/other"}),
+            ))
+            .await;
+
+        let all = server
+            .handle(&rpc(4, "session/list", serde_json::json!({})))
+            .await;
+        assert_eq!(
+            listed_ids(&all),
+            vec!["pc-a".to_owned(), "pc-b".to_owned()],
+            "{all}"
+        );
+        // pc-a has no explicit cwd: the entry carries the server cwd.
+        assert_eq!(
+            listed_entry(&all, "pc-a")
+                .and_then(|e| e.get("cwd").and_then(|v| v.as_str()).map(str::to_owned)),
+            Some("/tmp".to_owned())
+        );
+
+        // limit + opaque offset cursor.
+        let page1 = server
+            .handle(&rpc(5, "session/list", serde_json::json!({"limit": 1})))
+            .await;
+        assert_eq!(listed_ids(&page1).len(), 1, "{page1}");
+        let cursor = page1
+            .pointer("/result/nextCursor")
+            .and_then(|v| v.as_str())
+            .expect("nextCursor")
+            .to_owned();
+        let page2 = server
+            .handle(&rpc(
+                6,
+                "session/list",
+                serde_json::json!({"limit": 1, "cursor": cursor}),
+            ))
+            .await;
+        assert_eq!(listed_ids(&page2).len(), 1, "{page2}");
+        assert_ne!(listed_ids(&page1), listed_ids(&page2));
+        assert!(page2.pointer("/result/nextCursor").is_none(), "{page2}");
+
+        // cwd filter applies before pagination.
+        let filtered = server
+            .handle(&rpc(
+                7,
+                "session/list",
+                serde_json::json!({"cwd": "/other"}),
+            ))
+            .await;
+        assert_eq!(listed_ids(&filtered), vec!["pc-b".to_owned()], "{filtered}");
+
+        // Malformed params are -32602.
+        for params in [
+            serde_json::json!({"cursor": "bogus"}),
+            serde_json::json!({"limit": 0}),
+            serde_json::json!({"limit": -1}),
+            serde_json::json!({"cwd": 42}),
+        ] {
+            let out = server.handle(&rpc(8, "session/list", params.clone())).await;
+            assert_eq!(
+                out.pointer("/error/code").and_then(|v| v.as_i64()),
+                Some(-32602),
+                "params {params}: {out}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn session_list_from_store_after_restart() {
+        use primecortex_core::SessionStore;
+        let dir = std::env::temp_dir().join(format!(
+            "pc-acp-list-{}-{}",
+            std::process::id(),
+            uuid_for_test()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        {
+            let store = Arc::new(SessionStore::open(dir.join("acp.db")).expect("open store 1"));
+            let server1 = server().with_session_store(store);
+            let out = server1
+                .handle(&rpc(
+                    1,
+                    "session/prompt",
+                    serde_json::json!({"sessionId": "listed", "prompt": "remember the lantern code"}),
+                ))
+                .await;
+            assert_eq!(out.pointer("/error"), None, "{out}");
+        }
+        // Fresh process over the same DB: the persisted ACP session
+        // lists with its wire id, derived title and activity time.
+        let store2 = Arc::new(SessionStore::open(dir.join("acp.db")).expect("reopen store"));
+        let server2 = server().with_session_store(store2);
+        let listed = server2
+            .handle(&rpc(2, "session/list", serde_json::json!({})))
+            .await;
+        assert_eq!(listed_ids(&listed), vec!["listed".to_owned()], "{listed}");
+        let entry = listed_entry(&listed, "listed").expect("entry");
+        assert_eq!(
+            entry.get("title").and_then(|v| v.as_str()),
+            Some("remember the lantern code")
+        );
+        assert_eq!(entry.get("cwd").and_then(|v| v.as_str()), Some("/tmp"));
+        assert!(
+            entry.get("updatedAt").and_then(|v| v.as_str()).is_some(),
+            "updatedAt present: {entry}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_close_removes_active_but_store_remains() {
+        // Store-less: close drops the session entirely.
+        let plain = server();
+        let _ = plain
+            .handle(&rpc(
+                1,
+                "session/new",
+                serde_json::json!({"sessionId": "closeme"}),
+            ))
+            .await;
+        let closed = plain
+            .handle(&rpc(
+                2,
+                "session/close",
+                serde_json::json!({"sessionId": "pc-closeme"}),
+            ))
+            .await;
+        assert_eq!(closed.pointer("/error"), None, "{closed}");
+        let again = plain
+            .handle(&rpc(
+                3,
+                "session/close",
+                serde_json::json!({"sessionId": "pc-closeme"}),
+            ))
+            .await;
+        assert_eq!(
+            again.pointer("/error/code").and_then(|v| v.as_i64()),
+            Some(-32602)
+        );
+        let loaded = plain
+            .handle(&rpc(
+                4,
+                "session/load",
+                serde_json::json!({"sessionId": "pc-closeme"}),
+            ))
+            .await;
+        assert_eq!(
+            loaded.pointer("/error/code").and_then(|v| v.as_i64()),
+            Some(-32602)
+        );
+        let bad = plain
+            .handle(&rpc(5, "session/close", serde_json::json!({})))
+            .await;
+        assert_eq!(
+            bad.pointer("/error/code").and_then(|v| v.as_i64()),
+            Some(-32602)
+        );
+
+        // With a store: close only detaches memory; the persisted
+        // session still loads and lists.
+        let (server, dir) = store_server("close");
+        let _ = server
+            .handle(&rpc(
+                1,
+                "session/prompt",
+                serde_json::json!({"sessionId": "keepme", "prompt": "persisted please"}),
+            ))
+            .await;
+        let closed = server
+            .handle(&rpc(
+                2,
+                "session/close",
+                serde_json::json!({"sessionId": "keepme"}),
+            ))
+            .await;
+        assert_eq!(closed.pointer("/error"), None, "{closed}");
+        let loaded = server
+            .handle(&rpc(
+                3,
+                "session/load",
+                serde_json::json!({"sessionId": "keepme"}),
+            ))
+            .await;
+        assert_eq!(loaded.pointer("/error"), None, "load after close: {loaded}");
+        let listed = server
+            .handle(&rpc(4, "session/list", serde_json::json!({})))
+            .await;
+        assert_eq!(listed_ids(&listed), vec!["keepme".to_owned()], "{listed}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_delete_removes_session_everywhere() {
+        // Store-backed: row + transcript go, list/load agree.
+        let (stored, dir) = store_server("delete");
+        let _ = stored
+            .handle(&rpc(
+                1,
+                "session/prompt",
+                serde_json::json!({"sessionId": "doomed", "prompt": "delete me"}),
+            ))
+            .await;
+        let deleted = stored
+            .handle(&rpc(
+                2,
+                "session/delete",
+                serde_json::json!({"sessionId": "doomed"}),
+            ))
+            .await;
+        assert_eq!(deleted.pointer("/error"), None, "{deleted}");
+        let listed = stored
+            .handle(&rpc(3, "session/list", serde_json::json!({})))
+            .await;
+        assert_eq!(
+            listed.pointer("/result/sessions"),
+            Some(&serde_json::json!([]))
+        );
+        let loaded = stored
+            .handle(&rpc(
+                4,
+                "session/load",
+                serde_json::json!({"sessionId": "doomed"}),
+            ))
+            .await;
+        assert_eq!(
+            loaded.pointer("/error/code").and_then(|v| v.as_i64()),
+            Some(-32602)
+        );
+        let again = stored
+            .handle(&rpc(
+                5,
+                "session/delete",
+                serde_json::json!({"sessionId": "doomed"}),
+            ))
+            .await;
+        assert_eq!(
+            again.pointer("/error/code").and_then(|v| v.as_i64()),
+            Some(-32602)
+        );
+        let bad = stored
+            .handle(&rpc(6, "session/delete", serde_json::json!({})))
+            .await;
+        assert_eq!(
+            bad.pointer("/error/code").and_then(|v| v.as_i64()),
+            Some(-32602)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Store-less: delete removes the in-memory session.
+        let plain = server();
+        let _ = plain
+            .handle(&rpc(
+                1,
+                "session/new",
+                serde_json::json!({"sessionId": "gone"}),
+            ))
+            .await;
+        let deleted = plain
+            .handle(&rpc(
+                2,
+                "session/delete",
+                serde_json::json!({"sessionId": "pc-gone"}),
+            ))
+            .await;
+        assert_eq!(deleted.pointer("/error"), None, "{deleted}");
+        let loaded = plain
+            .handle(&rpc(
+                3,
+                "session/load",
+                serde_json::json!({"sessionId": "pc-gone"}),
+            ))
+            .await;
+        assert_eq!(
+            loaded.pointer("/error/code").and_then(|v| v.as_i64()),
+            Some(-32602)
+        );
+    }
+
+    #[tokio::test]
+    async fn session_set_title_persists_through_turns_and_restart() {
+        use primecortex_core::SessionStore;
+
+        // Store-less: the title lives in memory and shows in list.
+        let plain = server();
+        let _ = plain
+            .handle(&rpc(
+                1,
+                "session/new",
+                serde_json::json!({"sessionId": "mem"}),
+            ))
+            .await;
+        let titled = plain
+            .handle(&rpc(
+                2,
+                "session/set_title",
+                serde_json::json!({"sessionId": "pc-mem", "title": "Nur Speicher"}),
+            ))
+            .await;
+        assert_eq!(
+            titled.pointer("/result/title").and_then(|v| v.as_str()),
+            Some("Nur Speicher"),
+            "{titled}"
+        );
+        let listed = plain
+            .handle(&rpc(3, "session/list", serde_json::json!({})))
+            .await;
+        assert_eq!(
+            listed_entry(&listed, "pc-mem")
+                .and_then(|e| e.get("title").and_then(|v| v.as_str()).map(str::to_owned)),
+            Some("Nur Speicher".to_owned())
+        );
+
+        // Durable: survives further turns and a process restart.
+        let dir = std::env::temp_dir().join(format!(
+            "pc-acp-title-{}-{}",
+            std::process::id(),
+            uuid_for_test()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db = dir.join("acp.db");
+        {
+            let store = Arc::new(SessionStore::open(&db).expect("open store 1"));
+            let server1 = server().with_session_store(store);
+            let _ = server1
+                .handle(&rpc(
+                    1,
+                    "session/prompt",
+                    serde_json::json!({"sessionId": "titled", "prompt": "first user words here"}),
+                ))
+                .await;
+            // Whitespace is normalized away; the stored value echoes back.
+            let titled = server1
+                .handle(&rpc(
+                    2,
+                    "session/set_title",
+                    serde_json::json!({"sessionId": "titled", "title": "  Mein Titel  "}),
+                ))
+                .await;
+            assert_eq!(
+                titled.pointer("/result/title").and_then(|v| v.as_str()),
+                Some("Mein Titel"),
+                "{titled}"
+            );
+            // A following turn must not clobber the client title with
+            // the auto-derived snippet.
+            let _ = server1
+                .handle(&rpc(
+                    3,
+                    "session/prompt",
+                    serde_json::json!({"sessionId": "titled", "prompt": "second turn"}),
+                ))
+                .await;
+            let listed = server1
+                .handle(&rpc(4, "session/list", serde_json::json!({})))
+                .await;
+            assert_eq!(
+                listed_entry(&listed, "titled")
+                    .and_then(|e| e.get("title").and_then(|v| v.as_str()).map(str::to_owned)),
+                Some("Mein Titel".to_owned()),
+                "{listed}"
+            );
+        }
+        let store2 = Arc::new(SessionStore::open(&db).expect("reopen store"));
+        let server2 = server().with_session_store(store2);
+        let listed = server2
+            .handle(&rpc(1, "session/list", serde_json::json!({})))
+            .await;
+        assert_eq!(
+            listed_entry(&listed, "titled")
+                .and_then(|e| e.get("title").and_then(|v| v.as_str()).map(str::to_owned)),
+            Some("Mein Titel".to_owned()),
+            "title survives restart: {listed}"
+        );
+        // Error contract: unknown session -32002, bad titles -32602.
+        let unknown = server2
+            .handle(&rpc(
+                2,
+                "session/set_title",
+                serde_json::json!({"sessionId": "ghost", "title": "x"}),
+            ))
+            .await;
+        assert_eq!(
+            unknown.pointer("/error/code").and_then(|v| v.as_i64()),
+            Some(-32002),
+            "{unknown}"
+        );
+        for params in [
+            serde_json::json!({"sessionId": "titled", "title": "   "}),
+            serde_json::json!({"sessionId": "titled"}),
+            serde_json::json!({"title": "x"}),
+        ] {
+            let out = server2
+                .handle(&rpc(3, "session/set_title", params.clone()))
+                .await;
+            assert_eq!(
+                out.pointer("/error/code").and_then(|v| v.as_i64()),
+                Some(-32602),
+                "params {params}: {out}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn usage_update_sent_after_prompt_when_tokens_and_size_known() {
+        use primecortex_core::CompactionConfig;
+
+        fn usage_frames(frames: &Arc<StdMutex<Vec<serde_json::Value>>>) -> Vec<serde_json::Value> {
+            frames
+                .lock()
+                .expect("frames")
+                .iter()
+                .filter(|f| {
+                    f.pointer("/params/update/sessionUpdate")
+                        .and_then(|v| v.as_str())
+                        == Some("usage_update")
+                })
+                .cloned()
+                .collect()
+        }
+
+        let frames: Arc<StdMutex<Vec<serde_json::Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let frames_wire = Arc::clone(&frames);
+        let budgeted = AcpServer::new(
+            Arc::new(FakeProvider::text_only("acp hello")),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig {
+                compaction: CompactionConfig::with_budget(200_000, 6),
+                ..AgentConfig::default()
+            },
+            "/tmp",
+        );
+        budgeted.set_wire_writer(Arc::new(move |frame| {
+            if let Ok(mut guard) = frames_wire.lock() {
+                guard.push(frame);
+            }
+        }));
+
+        let first = budgeted
+            .handle(&rpc(
+                1,
+                "session/prompt",
+                serde_json::json!({"sessionId": "u1", "prompt": "hi"}),
+            ))
+            .await;
+        assert_eq!(first.pointer("/error"), None, "{first}");
+        let updates = usage_frames(&frames);
+        assert_eq!(updates.len(), 1, "one usage_update: {updates:?}");
+        let update = updates[0].pointer("/params/update").expect("update");
+        // FakeProvider reports 1 prompt + 1 completion token per turn.
+        assert_eq!(update.get("used").and_then(|v| v.as_u64()), Some(2));
+        assert_eq!(update.get("size").and_then(|v| v.as_u64()), Some(200_000));
+        assert!(
+            update.get("cost").is_none(),
+            "unknown cost stays absent: {update}"
+        );
+        assert_eq!(
+            updates[0]
+                .pointer("/params/sessionId")
+                .and_then(|v| v.as_str()),
+            Some("u1")
+        );
+
+        // Cumulative across turns.
+        let _ = budgeted
+            .handle(&rpc(
+                2,
+                "session/prompt",
+                serde_json::json!({"sessionId": "u1", "prompt": "again"}),
+            ))
+            .await;
+        let updates = usage_frames(&frames);
+        assert_eq!(updates.len(), 2, "{updates:?}");
+        assert_eq!(
+            updates[1]
+                .pointer("/params/update/used")
+                .and_then(|v| v.as_u64()),
+            Some(4)
+        );
+
+        // Default config (no context size known): no notification is
+        // invented, even though the provider reported tokens.
+        let plain_frames: Arc<StdMutex<Vec<serde_json::Value>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let plain_wire = Arc::clone(&plain_frames);
+        let plain = server();
+        plain.set_wire_writer(Arc::new(move |frame| {
+            if let Ok(mut guard) = plain_wire.lock() {
+                guard.push(frame);
+            }
+        }));
+        let _ = plain
+            .handle(&rpc(
+                1,
+                "session/prompt",
+                serde_json::json!({"sessionId": "u2", "prompt": "hi"}),
+            ))
+            .await;
+        assert!(
+            usage_frames(&plain_frames).is_empty(),
+            "no size known -> no usage_update"
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_status_without_and_with_credential() {
+        let plain = server();
+        let out = plain
+            .handle(&rpc(1, "auth/status", serde_json::json!({})))
+            .await;
+        assert_eq!(
+            out.pointer("/result/state").and_then(|v| v.as_str()),
+            Some("not_required"),
+            "{out}"
+        );
+        assert!(out.pointer("/result/accounts").is_none(), "{out}");
+
+        let authed = server().with_authenticated(true);
+        let out = authed
+            .handle(&rpc(2, "auth/status", serde_json::json!({})))
+            .await;
+        assert_eq!(
+            out.pointer("/result/state").and_then(|v| v.as_str()),
+            Some("authenticated"),
+            "{out}"
+        );
+        // Params are optional on the wire too.
+        let raw = authed
+            .handle(&serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "auth/status"}))
+            .await;
+        assert_eq!(
+            raw.pointer("/result/state").and_then(|v| v.as_str()),
+            Some("authenticated"),
+            "{raw}"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_fork_copies_prefix_and_registers_new_session() {
+        let (server, dir) = store_server("fork");
+        let _ = server
+            .handle(&rpc(
+                1,
+                "session/prompt",
+                serde_json::json!({"sessionId": "src", "prompt": "alpha turn"}),
+            ))
+            .await;
+        let _ = server
+            .handle(&rpc(
+                2,
+                "session/prompt",
+                serde_json::json!({"sessionId": "src", "prompt": "beta turn"}),
+            ))
+            .await;
+
+        let frames: Arc<StdMutex<Vec<serde_json::Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let frames_wire = Arc::clone(&frames);
+        server.set_wire_writer(Arc::new(move |frame| {
+            if let Ok(mut guard) = frames_wire.lock() {
+                guard.push(frame);
+            }
+        }));
+
+        // at=1 (inclusive message index): user alpha + assistant reply.
+        let forked = server
+            .handle(&rpc(
+                3,
+                "session/fork",
+                serde_json::json!({"sessionId": "src", "at": 1}),
+            ))
+            .await;
+        let new_id = forked
+            .pointer("/result/sessionId")
+            .and_then(|v| v.as_str())
+            .expect("fork session id")
+            .to_owned();
+        assert!(new_id.starts_with("src-fork-"), "new wire id: {new_id}");
+        assert_ne!(new_id, "src");
+
+        let listed = server
+            .handle(&rpc(4, "session/list", serde_json::json!({})))
+            .await;
+        let ids = listed_ids(&listed);
+        assert!(ids.contains(&"src".to_owned()), "{listed}");
+        assert!(ids.contains(&new_id), "{listed}");
+        let entry = listed_entry(&listed, &new_id).expect("fork entry");
+        assert_eq!(
+            entry.get("title").and_then(|v| v.as_str()),
+            Some("alpha turn (fork)"),
+            "{entry}"
+        );
+
+        // Replay of the fork: prefix only, no beta turn.
+        frames.lock().expect("frames").clear();
+        let loaded = server
+            .handle(&rpc(
+                5,
+                "session/load",
+                serde_json::json!({"sessionId": new_id}),
+            ))
+            .await;
+        assert_eq!(loaded.pointer("/error"), None, "{loaded}");
+        let joined = frames
+            .lock()
+            .expect("frames")
+            .iter()
+            .map(|f| f.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("alpha turn"), "prefix replay: {joined}");
+        assert!(
+            !joined.contains("beta turn"),
+            "beta must not be copied: {joined}"
+        );
+
+        // Without `at` the whole transcript forks.
+        let full = server
+            .handle(&rpc(
+                6,
+                "session/fork",
+                serde_json::json!({"sessionId": "src"}),
+            ))
+            .await;
+        let full_id = full
+            .pointer("/result/sessionId")
+            .and_then(|v| v.as_str())
+            .expect("full fork id")
+            .to_owned();
+        assert_ne!(full_id, new_id);
+        frames.lock().expect("frames").clear();
+        let _ = server
+            .handle(&rpc(
+                7,
+                "session/load",
+                serde_json::json!({"sessionId": full_id}),
+            ))
+            .await;
+        let joined = frames
+            .lock()
+            .expect("frames")
+            .iter()
+            .map(|f| f.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("beta turn"), "full fork replay: {joined}");
+
+        // Error contract.
+        for (params, code) in [
+            (serde_json::json!({"sessionId": "ghost"}), -32602),
+            (serde_json::json!({}), -32602),
+            (serde_json::json!({"sessionId": "src", "at": -1}), -32602),
+            (serde_json::json!({"sessionId": "src", "at": "now"}), -32602),
+            (
+                serde_json::json!({"sessionId": "src", "cursorId": "c1"}),
+                -32602,
+            ),
+        ] {
+            let out = server.handle(&rpc(8, "session/fork", params.clone())).await;
+            assert_eq!(
+                out.pointer("/error/code").and_then(|v| v.as_i64()),
+                Some(code),
+                "params {params}: {out}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_fork_without_store_is_honest_error() {
+        let server = server();
+        let _ = server
+            .handle(&rpc(
+                1,
+                "session/new",
+                serde_json::json!({"sessionId": "x"}),
+            ))
+            .await;
+        let out = server
+            .handle(&rpc(
+                2,
+                "session/fork",
+                serde_json::json!({"sessionId": "pc-x"}),
+            ))
+            .await;
+        assert_eq!(
+            out.pointer("/error/code").and_then(|v| v.as_i64()),
+            Some(-32601),
+            "{out}"
+        );
     }
 
     fn uuid_for_test() -> String {
