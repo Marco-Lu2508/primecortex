@@ -28,6 +28,7 @@ const VOICE_ENV_NAMES: &[&str] = &[
     TTS_ESPEAK_BIN_ENV,
     TTS_PIPER_BIN_ENV,
     TTS_PIPER_MODEL_ENV,
+    TTS_FLITE_BIN_ENV,
 ];
 
 /// Remove all voice env vars while held; returns previous values.
@@ -161,6 +162,8 @@ async fn speak_without_backend_is_honest_unsupported() {
     let message = format!("{err}");
     assert!(message.contains("espeak"), "got: {message}");
     assert!(message.contains("piper"), "got: {message}");
+    assert!(message.contains("flite"), "got: {message}");
+    assert!(message.contains(TTS_FLITE_BIN_ENV), "got: {message}");
     assert_eq!(tool.definition().name, "voice.speak");
     assert!(!tool.definition().requires_approval);
 }
@@ -191,8 +194,40 @@ fn speak_argv_tables_are_pinned() {
             "/tmp/out.wav"
         ]
     );
+    let flite = TtsBackend::Flite {
+        bin: "/usr/bin/flite".to_owned(),
+    };
+    let argv = speak_argv(&flite, wav, "Hallo Welt");
+    assert_eq!(
+        argv,
+        vec!["/usr/bin/flite", "-t", "Hallo Welt", "-o", "/tmp/out.wav"]
+    );
+    assert_eq!(flite.kind_label(), "flite");
+    assert_eq!(flite.bin(), "/usr/bin/flite");
+    assert_eq!(flite.describe(), "flite at /usr/bin/flite");
+    assert_eq!(
+        flite.to_json(),
+        serde_json::json!({"kind": "flite", "bin": "/usr/bin/flite"})
+    );
     assert!(looks_like_wav(b"RIFF....WAVEfmt "));
     assert!(!looks_like_wav(b"NOTAWAV........"));
+}
+
+#[cfg(unix)]
+fn make_stub_flite(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    // Stub that mimics the flite `-t <text> -o <out>` contract:
+    // writes a tiny valid-looking WAV (RIFF header) to the argument
+    // after `-o` and the spoken text after `-t` to a side file next
+    // to the stub binary (`$0.txt` dirname), so tests can pin the
+    // exact argv shape regardless of the spawn cwd.
+    let stub = dir.join("flite");
+    let script = "#!/bin/sh\nout=\"\"\ntext=\"\"\nprev=\"\"\nfor a in \"$@\"; do case \"$prev\" in -o) out=\"$a\";; -t) text=\"$a\";; esac; prev=\"$a\"; done\nprintf '%s' \"$text\" > \"$(dirname \"$0\")/flite-text.txt\"\nprintf 'RIFF\\0\\0\\0\\0WAVEfmt%28s' '' > \"$out\"\n";
+    std::fs::write(&stub, script).expect("write stub");
+    let mut perms = std::fs::metadata(&stub).expect("stub meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&stub, perms).expect("chmod stub");
+    stub
 }
 
 #[cfg(unix)]
@@ -278,5 +313,69 @@ async fn speak_rejects_output_path_escape() {
         matches!(err, PrimeCortexError::PermissionDenied(_)),
         "got: {err:?}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn detect_flite_on_injected_path_and_env_wins() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = clear_voice_env();
+    let dir = temp_dir("flite-detect");
+    let stub = make_stub_flite(&dir);
+    let expected = TtsBackend::Flite {
+        bin: stub.to_string_lossy().into_owned(),
+    };
+    // PATH lookup on the injected PATH finds the stub as third backend.
+    let detected = detect_tts_backend_with(Some(dir.to_string_lossy().as_ref()));
+    assert_eq!(detected, Some(expected.clone()));
+    // Empty PATH detects nothing (no espeak/piper/flite on it).
+    assert_eq!(detect_tts_backend_with(Some("")), None);
+    // Explicit env bin wins over an empty PATH.
+    // SAFETY: ENV_LOCK held; restored below.
+    unsafe { std::env::set_var(TTS_FLITE_BIN_ENV, stub.to_string_lossy().as_ref()) };
+    let detected_env = detect_tts_backend_with(Some(""));
+    restore_voice_env(previous);
+    assert_eq!(detected_env, Some(expected));
+    // A missing explicit env bin falls through to PATH (here: none).
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn speak_with_stub_flite_writes_a_wav_and_passes_text() {
+    // Forced-backend seam: never depends on a real flite binary and
+    // never mutates PATH. The stub records the `-t` text and writes
+    // a RIFF WAV to the `-o` path — the real flite CLI contract.
+    let dir = temp_dir("flite-speak");
+    let stub = make_stub_flite(&dir);
+    let tool = VoiceSpeakTool::with_backend(TtsBackend::Flite {
+        bin: stub.to_string_lossy().into_owned(),
+    });
+    let ctx2 = ToolContext {
+        cwd: dir.to_string_lossy().into_owned(),
+        session_id: "voice-flite-stub".into(),
+    };
+    let out = tool
+        .run(
+            &ctx2,
+            serde_json::json!({"text": "Hallo aus flite", "output_path": "out.wav"}),
+        )
+        .await
+        .expect("stub flite must synthesize");
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(out.content["backend"], serde_json::json!("flite"));
+    assert_eq!(out.content["wav_magic_ok"], serde_json::json!(true));
+    assert!(out.content["bytes"].as_u64().unwrap_or(0) > 0);
+    let wav_path = dir.join("out.wav");
+    assert!(wav_path.is_file(), "WAV must exist at {wav_path:?}");
+    let head = std::fs::read(&wav_path).expect("read wav");
+    assert!(looks_like_wav(&head), "stub WAV must carry the RIFF header");
+    // voice.speak spawns without a cwd override (inherits the
+    // test process cwd, not the workspace dir), so the stub's side
+    // file is written next to the stub binary itself: the `-t`
+    // argument carried the exact spoken text.
+    let spoken = std::fs::read_to_string(dir.join("flite-text.txt")).expect("text side file");
+    assert_eq!(spoken, "Hallo aus flite");
     let _ = std::fs::remove_dir_all(&dir);
 }

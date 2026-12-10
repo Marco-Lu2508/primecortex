@@ -159,10 +159,18 @@ impl ExternalHarness {
         .collect()
     }
 
+    /// Probe this harness: the resolved binary path when it is
+    /// installed on PATH, `None` when it is not (honest probe, no
+    /// spawn — the path is reported, never just the bare name).
+    #[must_use]
+    pub fn probe(&self) -> Option<std::path::PathBuf> {
+        which_binary(&self.binary)
+    }
+
     /// Whether `binary` resolves on PATH (honest probe, no spawn).
     #[must_use]
     pub fn is_installed(&self) -> bool {
-        which_binary(&self.binary).is_some()
+        self.probe().is_some()
     }
 }
 

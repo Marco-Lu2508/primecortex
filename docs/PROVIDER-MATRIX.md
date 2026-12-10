@@ -1,9 +1,10 @@
 # Provider matrix — what is real, what is not
 
-Stand: checked against the tree on `main` @ `4288b2d` plus the wave-6
-worktree changes described in the sandbox commit (2026-12-10). Every
-claim below names the file/class that implements it; anything not
-backed by code in this repo is marked **not implemented**.
+Stand: checked against the tree (wave-6 transport merge, 2026-12-10).
+Every claim below names the file/class that implements it; anything
+not backed by code in this repo is marked **not implemented**. (This
+rewrite replaces the older "Bedrock: not implemented" stand, which
+predated the merge.)
 
 ## Wires (provider transports)
 
@@ -13,11 +14,25 @@ backed by code in this repo is marked **not implemented**.
 | `responses` | `POST /responses`, SSE event streaming | `primecortex-provider::responses::ResponsesProvider` | No — available via routing config only |
 | `messages` | `POST /v1/messages`, SSE streaming | `primecortex-provider::anthropic::AnthropicProvider` | No — available via routing config only |
 | `fake` | in-process deterministic text | `primecortex-provider::fake::FakeProvider` | Offline default when no key/config (tests, `--fake`) |
+| `bedrock` | `POST /model/{modelId}/converse-stream`, SigV4-signed, AWS event-stream framing | `primecortex-provider::bedrock::BedrockProvider` | No — via routing config (`wire = "bedrock"`) only |
 
-- **Bedrock: not implemented.** There is no `bedrock-converse` wire and
-  no Bedrock code anywhere in the tree (checked: `grep -ri bedrock
-  crates/` is empty). A routing config naming a Bedrock wire fails to
-  parse/validate instead of silently calling something else.
+- **Bedrock Converse: implemented, fixture-tested, not live-verified.**
+  `WireKind::Bedrock` (`primecortex-provider::routing`) builds
+  `primecortex-provider::bedrock::BedrockProvider` — the Converse
+  stream endpoint with a hand-rolled SigV4 signer (credentials
+  `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN`,
+  region from the route or `AWS_REGION`/`AWS_DEFAULT_REGION`, default
+  `us-east-1`; `api_key_env` is ignored for this wire). Event-stream
+  frames map onto `ProviderEvent`s (text from `contentBlockDelta`,
+  thinking from `reasoningContent`, assembled tool calls, `Done` with
+  usage from `metadata.usage`). Tests are offline only: synthetic
+  event-stream fixture bytes, the official AWS `get-vanilla` SigV4
+  vector, and a loopback HTTP fixture for the signed request shape.
+  **Honest boundary: no live-AWS verification has happened** — the
+  transport is correct against fixtures/vectors, not proven against
+  a real AWS account incl. region/model availability and IAM scope.
+  A routing config naming an unknown wire still fails validation
+  loudly instead of silently calling something else.
 - Embeddings live in `primecortex-provider::embeddings` (`Embedder`
   trait + deterministic `FakeEmbedder` + OpenAI-compatible client) for
   hybrid memory recall; they are a separate trait from `Provider` and
@@ -67,7 +82,9 @@ backed by code in this repo is marked **not implemented**.
 
 ## What is NOT a provider feature
 
-- No Bedrock/Converse transport, no Batch API provider, no audio/
-  transcription provider (`voice.transcribe` is a local whisper.cpp
-  hook, not a provider), no provider-side sandboxing (`code.exec`
-  isolation is local — see `docs/THREAT-MODEL.md`).
+- No Batch API provider, no audio/transcription provider
+  (`voice.transcribe` is a local whisper.cpp hook and `voice.speak`
+  runs local espeak/piper/flite binaries — neither is a provider),
+  no provider-side sandboxing (`code.exec` isolation is local — see
+  `docs/THREAT-MODEL.md`). (Bedrock/Converse is a real wire now — see
+  above — with the live-AWS boundary stated there.)

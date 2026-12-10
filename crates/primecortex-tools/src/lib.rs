@@ -7,7 +7,7 @@
 //! `Unsupported` otherwise), interactive PTY sessions
 //! (`shell.open`/`write`/`read`/`kill`), `voice.transcribe`
 //! (local whisper.cpp, honest `Unsupported` when unconfigured),
-//! `voice.speak` (local espeak/piper TTS, honest `Unsupported` without
+//! `voice.speak` (local espeak/piper/flite TTS, honest `Unsupported` without
 //! a backend), `image.read` (local image inspection + capped base64 preview),
 //! `diff.view` (per-file read-only diff review), `code.exec`
 //! (probed built-in sandbox execution) and `programmatic`
@@ -23,9 +23,10 @@ pub mod registry;
 pub use builtins::{
     BrowserFetchTool, CodeExecTool, ComputerClickTool, ComputerScreenshotTool, ComputerTypeTool,
     DiffViewTool, EditFileTool, GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool, GrepTool,
-    ImageGenerateTool, ImageReadTool, ListDirTool, ProgrammaticTool, ReadFileTool, ShellKillTool,
-    ShellOpenTool, ShellReadTool, ShellRunTool, ShellWriteTool, VisionAnalyzeTool, VoiceSpeakTool,
-    VoiceStatus, VoiceTranscribeTool, WebFetchTool, WebSearchTool, WriteFileTool, voice_status,
+    ImageGenerateTool, ImageReadTool, ListDirTool, ProgrammaticTool, ReadFileTool,
+    ScreenshotBackend, ShellKillTool, ShellOpenTool, ShellReadTool, ShellRunTool, ShellWriteTool,
+    VisionAnalyzeTool, VoiceSpeakTool, VoiceStatus, VoiceTranscribeTool, WebFetchTool,
+    WebSearchTool, WriteFileTool, voice_status,
 };
 pub use mcp_bridge::{
     LoadedMcp, McpConfig, McpServerConfig, load_mcp_config, load_mcp_into, mcp_config_path,
@@ -53,7 +54,7 @@ pub fn builtin_registry() -> ToolRegistry {
     registry.register(std::sync::Arc::new(ShellReadTool));
     registry.register(std::sync::Arc::new(ShellKillTool));
     registry.register(std::sync::Arc::new(VoiceTranscribeTool));
-    // voice.speak is real when a local TTS binary (espeak/piper) is
+    // voice.speak is real when a local TTS binary (espeak/piper/flite) is
     // installed; without one it returns an honest Unsupported naming
     // what was looked for — never fabricated audio.
     registry.register(std::sync::Arc::new(VoiceSpeakTool::new()));
@@ -71,13 +72,15 @@ pub fn builtin_registry() -> ToolRegistry {
     // Unsupported — never fabricated media or analysis.
     registry.register(std::sync::Arc::new(ImageGenerateTool));
     registry.register(std::sync::Arc::new(VisionAnalyzeTool));
-    // computer.* are honest hooks: screenshot is real only with a
-    // configured local tool (PRIMECORTEX_SCREENSHOT_CMD); click/type
-    // always return Unsupported naming the missing GUI backend —
-    // PrimeCortex fakes no GUI automation.
-    registry.register(std::sync::Arc::new(ComputerScreenshotTool));
-    registry.register(std::sync::Arc::new(ComputerClickTool));
-    registry.register(std::sync::Arc::new(ComputerTypeTool));
+    // computer.* are honest hooks: screenshot runs through the
+    // operator-configured template (PRIMECORTEX_SCREENSHOT_CMD)
+    // or an auto-detected grim/scrot/import; click/type run the
+    // real xdotool when DISPLAY+xdotool exist — otherwise honest
+    // Unsupported naming what is missing. PrimeCortex fakes no
+    // GUI automation.
+    registry.register(std::sync::Arc::new(ComputerScreenshotTool::new()));
+    registry.register(std::sync::Arc::new(ComputerClickTool::new()));
+    registry.register(std::sync::Arc::new(ComputerTypeTool::new()));
     // code.exec resolves a PROBED sandbox backend (operator launcher,
     // unshare namespaces, bwrap, or the rlimit fallback with
     // allow_net=true); without one it returns an honest Unsupported

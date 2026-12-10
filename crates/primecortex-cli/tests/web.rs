@@ -96,6 +96,26 @@ async fn health_and_empty_session_list_over_http() {
     let html = index.text().await.expect("index body");
     assert!(html.contains("PrimeCortex"), "index must be the web UI");
     assert!(html.contains("/api/sessions"), "UI must call the API");
+    // Voice dictation (Web Speech API): the mic button + handler
+    // live in the composer; feature-detect and the secure-context
+    // honesty must be in the served HTML.
+    assert!(html.contains("id=\"mic\""), "mic button missing:\n{html}");
+    assert!(
+        html.contains("webkitSpeechRecognition"),
+        "SpeechRecognition feature-detect missing:\n{html}"
+    );
+    assert!(
+        html.contains("SpeechRecognitionCtor"),
+        "dictation handler missing:\n{html}"
+    );
+    assert!(
+        html.contains("isSecureContext"),
+        "secure-context gate missing:\n{html}"
+    );
+    assert!(
+        html.contains("localhost or HTTPS"),
+        "secure-context hint missing:\n{html}"
+    );
 
     handle.abort();
 }

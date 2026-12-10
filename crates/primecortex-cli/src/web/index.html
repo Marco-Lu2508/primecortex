@@ -54,6 +54,9 @@
   #assistants-panel input, #assistants-panel textarea { width: 100%; background: #1e2127; color: #e6e8eb; border: 1px solid #2a2e35; border-radius: 6px; padding: 6px 8px; margin: 2px 0 8px; }
   #assistants-panel .row { display: flex; gap: 8px; }
   #assistants-panel .row > * { flex: 1; }
+  #mic { background: #2a2e35; padding: 8px 10px; }
+  #mic.recording { background: #a32318; }
+  #mic:disabled { opacity: .5; cursor: not-allowed; }
 </style>
 </head>
 <body>
@@ -97,6 +100,7 @@
     </div>
     <form id="composer">
       <textarea id="prompt" placeholder="Message PrimeCortex…" rows="1" required></textarea>
+      <button type="button" id="mic" class="secondary" title="Dictate into the composer (Web Speech API) — needs a secure context (localhost or HTTPS)">🎤</button>
       <button type="submit" id="send">Send</button>
     </form>
   </main>
@@ -622,6 +626,96 @@ $("steer-send").addEventListener("click", async () => {
     addMsg("system", "Steer refused (HTTP " + res.status + ")");
   }
 });
+
+// --- Voice dictation (Web Speech API, feature-detected) ---
+// The browser's own SpeechRecognition does the transcription
+// locally in the browser; there is no backend call and nothing is
+// faked. Final transcripts are inserted into the composer
+// textarea. The API needs a secure context: localhost or HTTPS
+// in front of the binary (the binary itself serves plain HTTP on
+// loopback) — without one the button says so honestly via its
+// title and refuses to start.
+const micBtn = $("mic");
+const SpeechRecognitionCtor =
+  window.SpeechRecognition || window.webkitSpeechRecognition || null;
+let dictation = null;
+let dictating = false;
+
+function setMicIdle(title) {
+  dictating = false;
+  micBtn.classList.remove("recording");
+  micBtn.textContent = "🎤";
+  micBtn.disabled = false;
+  micBtn.title = title;
+}
+
+function initDictation() {
+  if (!window.isSecureContext) {
+    micBtn.disabled = true;
+    micBtn.title =
+      "Dictation unavailable: needs a secure context — open this page via localhost or HTTPS (put a reverse proxy with TLS in front of the binary; the binary itself serves plain HTTP)";
+    return;
+  }
+  if (!SpeechRecognitionCtor) {
+    micBtn.disabled = true;
+    micBtn.title =
+      "Dictation unavailable: this browser has no Web Speech API (SpeechRecognition). Try a Chromium-based browser.";
+    return;
+  }
+  setMicIdle("Dictate into the composer (Web Speech API)");
+}
+
+function startDictation() {
+  const rec = new SpeechRecognitionCtor();
+  rec.continuous = false;
+  rec.interimResults = false;
+  rec.lang = document.documentElement.lang || "en";
+  rec.onresult = (ev) => {
+    let finalText = "";
+    for (let i = 0; i < ev.results.length; i++) {
+      const r = ev.results[i];
+      if (r.isFinal) finalText += r[0].transcript;
+    }
+    finalText = finalText.trim();
+    if (finalText) {
+      const sep = promptEl.value && !promptEl.value.endsWith(" ") ? " " : "";
+      promptEl.value += sep + finalText;
+      promptEl.focus();
+    }
+  };
+  rec.onerror = (ev) => {
+    addMsg("system", "Dictation error: " + (ev.error || "unknown"));
+    setMicIdle("Dictate into the composer (Web Speech API)");
+  };
+  rec.onend = () => {
+    if (dictation === rec) dictation = null;
+    setMicIdle("Dictate into the composer (Web Speech API)");
+  };
+  dictation = rec;
+  dictating = true;
+  micBtn.classList.add("recording");
+  micBtn.textContent = "⏹";
+  micBtn.title = "Recording — click to stop dictation";
+  try {
+    rec.start();
+  } catch (e) {
+    dictation = null;
+    setMicIdle("Dictate into the composer (Web Speech API)");
+    addMsg("system", "Dictation could not start: " + e);
+  }
+}
+
+micBtn.addEventListener("click", () => {
+  if (micBtn.disabled) return;
+  if (dictating && dictation) {
+    dictation.stop();
+    setMicIdle("Dictate into the composer (Web Speech API)");
+    return;
+  }
+  startDictation();
+});
+
+initDictation();
 
 loadSessions();
 loadAssistants();
