@@ -147,6 +147,7 @@ impl Tool for VoiceTranscribeTool {
                 "additionalProperties": false
             }),
             requires_approval: false,
+            mutates: false,
         }
     }
 

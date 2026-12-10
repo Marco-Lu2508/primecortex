@@ -230,6 +230,7 @@ impl Tool for ImageReadTool {
                 "additionalProperties": false
             }),
             requires_approval: false,
+            mutates: false,
         }
     }
 

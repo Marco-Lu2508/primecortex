@@ -121,8 +121,27 @@ impl SkillRegistry {
     /// Sorted descending, ties broken by skill name for determinism.
     #[must_use]
     pub fn select(&self, prompt: &str) -> Vec<(String, f32)> {
-        let scored = self.scores(prompt);
+        self.select_for_project(prompt, None)
+    }
+
+    /// Like [`SkillRegistry::select`] but restricted to skills that
+    /// apply in project directory `cwd` (`None` = no project filter,
+    /// legacy behaviour: every active skill competes). Global skills
+    /// (`scope` = `None`/`"*"`/empty) apply everywhere; a scoped skill
+    /// applies when `cwd` equals its scope or sits inside it.
+    #[must_use]
+    pub fn select_for_project(&self, prompt: &str, cwd: Option<&str>) -> Vec<(String, f32)> {
+        let scored = self.scores_for_project(prompt, cwd);
         scored.into_iter().filter(|(_, s)| *s > 0.0).collect()
+    }
+
+    /// The single best active skill for a prompt in `cwd`, if any
+    /// keyword matches.
+    #[must_use]
+    pub fn best_for_project(&self, prompt: &str, cwd: Option<&str>) -> Option<Skill> {
+        let ranked = self.select_for_project(prompt, cwd);
+        let top = ranked.first()?;
+        self.skill(&top.0)
     }
 
     /// The single best active skill for a prompt, if any keyword matches.
@@ -137,6 +156,14 @@ impl SkillRegistry {
     /// sorted by score descending then name ascending.
     #[must_use]
     pub fn scores(&self, prompt: &str) -> Vec<(String, f32)> {
+        self.scores_for_project(prompt, None)
+    }
+
+    /// Like [`SkillRegistry::scores`] with an optional project filter:
+    /// `Some(cwd)` keeps only skills applying there (global skills
+    /// always apply); `None` keeps every active skill.
+    #[must_use]
+    pub fn scores_for_project(&self, prompt: &str, cwd: Option<&str>) -> Vec<(String, f32)> {
         let prompt_tokens: Vec<String> = prompt
             .to_lowercase()
             .split(|c: char| !c.is_alphanumeric())
@@ -146,6 +173,11 @@ impl SkillRegistry {
         let mut out: Vec<(String, f32)> = Vec::new();
         for doc in self.docs.values() {
             if doc.status != SkillStatus::Active {
+                continue;
+            }
+            if let Some(cwd) = cwd
+                && !doc.to_skill().applies_to(cwd)
+            {
                 continue;
             }
             let score = keyword_score(&doc.keywords(), &prompt_tokens);
@@ -158,6 +190,14 @@ impl SkillRegistry {
         });
         out
     }
+}
+
+/// Whether a skill document applies in project directory `cwd`
+/// (free-function form of `Skill::applies_to` for callers holding a
+/// [`SkillDocument`]). Global (`None`/`"*"`/empty) applies everywhere.
+#[must_use]
+pub fn skill_applies_to(doc: &SkillDocument, cwd: &str) -> bool {
+    doc.to_skill().applies_to(cwd)
 }
 
 /// Keyword overlap score: matched distinct keywords / total keywords.
@@ -199,6 +239,7 @@ mod tests {
             version: 1,
             status,
             eval_score: None,
+            scope: None,
             instructions: format!("Instructions for {name}"),
             extra: BTreeMap::new(),
         }
@@ -309,5 +350,76 @@ mod tests {
         assert_eq!(keyword_score(&kw, &tokenize("a b")), 0.5);
         assert_eq!(keyword_score(&kw, &tokenize("a a a")), 0.25);
         assert_eq!(keyword_score(&[], &tokenize("a")), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    use crate::format::SkillDocument;
+    use std::collections::BTreeMap;
+
+    fn scoped_doc(name: &str, scope: Option<&str>, status: SkillStatus) -> SkillDocument {
+        SkillDocument {
+            name: name.into(),
+            description: format!("{name} helper"),
+            when_to_use: vec!["deploy".into()],
+            version: 1,
+            status,
+            eval_score: None,
+            scope: scope.map(str::to_owned),
+            instructions: format!("Instructions for {name}"),
+            extra: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn select_for_project_filters_scoped_skills_but_keeps_global() {
+        let mut reg = SkillRegistry::new();
+        reg.insert(scoped_doc("global-deploy", None, SkillStatus::Active));
+        reg.insert(scoped_doc("star-deploy", Some("*"), SkillStatus::Active));
+        reg.insert(scoped_doc(
+            "proj-deploy",
+            Some("/work/proj"),
+            SkillStatus::Active,
+        ));
+        reg.insert(scoped_doc(
+            "other-deploy",
+            Some("/work/other"),
+            SkillStatus::Active,
+        ));
+
+        let in_proj = reg.select_for_project("please deploy now", Some("/work/proj"));
+        let names: Vec<&str> = in_proj.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(names.contains(&"global-deploy"), "{names:?}");
+        assert!(names.contains(&"star-deploy"), "{names:?}");
+        assert!(names.contains(&"proj-deploy"), "{names:?}");
+        assert!(
+            !names.contains(&"other-deploy"),
+            "scoped to other project must be filtered: {names:?}"
+        );
+
+        // Subdirectory of the scoped project also applies.
+        let nested = reg.select_for_project("please deploy now", Some("/work/proj/sub"));
+        assert!(nested.iter().any(|(n, _)| n == "proj-deploy"));
+
+        // No project filter = legacy behaviour (all compete).
+        let all = reg.select("please deploy now");
+        assert!(all.iter().any(|(n, _)| n == "other-deploy"));
+
+        // best_for_project respects the filter too.
+        let best = reg.best_for_project("please deploy now", Some("/work/nowhere"));
+        assert!(best.is_none_or(|s| s.name == "global-deploy" || s.name == "star-deploy"));
+    }
+
+    #[test]
+    fn skill_applies_to_free_function_matches_skill_method() {
+        let doc = scoped_doc("x", Some("/work/proj"), SkillStatus::Active);
+        assert!(skill_applies_to(&doc, "/work/proj"));
+        assert!(skill_applies_to(&doc, "/work/proj/src"));
+        assert!(!skill_applies_to(&doc, "/work/projectile"));
+        assert!(!skill_applies_to(&doc, "/elsewhere"));
+        let global = scoped_doc("g", None, SkillStatus::Active);
+        assert!(skill_applies_to(&global, "/anywhere"));
     }
 }

@@ -32,6 +32,7 @@ impl Tool for EditFileTool {
                 "additionalProperties": false
             }),
             requires_approval: false,
+            mutates: true,
         }
     }
 

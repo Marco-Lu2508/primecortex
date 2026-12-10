@@ -38,6 +38,10 @@ pub struct SkillDocument {
     pub status: SkillStatus,
     /// Last eval score (`eval_score`).
     pub eval_score: Option<f32>,
+    /// Per-project scope (`scope`): `None`/`"*"` = global (every
+    /// project), otherwise a project directory the skill is
+    /// restricted to (see `Skill::applies_to`).
+    pub scope: Option<String>,
     /// Markdown body (the instructions).
     pub instructions: String,
     /// Unknown front-matter keys, preserved for round-trip.
@@ -53,6 +57,7 @@ impl SkillDocument {
             description: self.description.clone(),
             instructions: self.instructions.clone(),
             status: self.status,
+            scope: self.scope.clone(),
             eval_score: self.eval_score,
         }
     }
@@ -67,6 +72,7 @@ impl SkillDocument {
             version: 1,
             status: skill.status,
             eval_score: skill.eval_score,
+            scope: skill.scope.clone(),
             instructions: skill.instructions.clone(),
             extra: BTreeMap::new(),
         }
@@ -133,6 +139,9 @@ pub fn render(doc: &SkillDocument) -> String {
     out.push_str(&format!("status: {}\n", status_str(doc.status)));
     if let Some(score) = doc.eval_score {
         out.push_str(&format!("eval_score: {score}\n"));
+    }
+    if let Some(scope) = &doc.scope {
+        out.push_str(&format!("scope: {}\n", yaml_scalar(scope)));
     }
     for (k, v) in &doc.extra {
         out.push_str(&format!("{k}: {}\n", yaml_scalar(v)));
@@ -213,6 +222,7 @@ pub fn parse(text: &str) -> Result<SkillDocument> {
         .map(|v| status_parse(&v))
         .transpose()?
         .unwrap_or(SkillStatus::Candidate);
+    let scope = take(&mut meta, "scope").filter(|s| !s.is_empty());
     let eval_score = take(&mut meta, "eval_score")
         .map(|v| {
             v.parse::<f32>().map_err(|_| {
@@ -228,6 +238,7 @@ pub fn parse(text: &str) -> Result<SkillDocument> {
         version,
         status,
         eval_score,
+        scope,
         instructions,
         extra: meta,
     })
@@ -284,6 +295,7 @@ mod tests {
             version: 1,
             status: SkillStatus::Active,
             eval_score: Some(0.85),
+            scope: None,
             instructions: "# Fix flaky tests\n\nRepeat the failing test 20 times first.".into(),
             extra: BTreeMap::from([("provenance".to_owned(), "background_review".to_owned())]),
         }
@@ -332,6 +344,7 @@ mod tests {
             version: 2,
             status: SkillStatus::Candidate,
             eval_score: None,
+            scope: None,
             instructions: "Body".into(),
             extra: BTreeMap::new(),
         };

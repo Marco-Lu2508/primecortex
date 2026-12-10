@@ -10,11 +10,16 @@
 //! `ApprovalRequested`.
 
 pub mod events;
+pub mod fs;
 pub mod permissions;
 pub mod server;
 pub mod transport;
 
 pub use events::AcpEvent;
+pub use fs::{
+    FsAnswer, HostDelegatingReadTool, HostDelegatingWriteTool, HostFsBridge, SharedHostFs,
+    registry_with_host_fs,
+};
 pub use permissions::{
     AllowAllPermissions, DenyAllPermissions, PermissionHandler, PermissionRequest,
     SharedPermissionHandler,

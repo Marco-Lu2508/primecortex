@@ -38,6 +38,7 @@ impl Tool for DiffViewTool {
                 "additionalProperties": false
             }),
             requires_approval: false,
+            mutates: false,
         }
     }
 

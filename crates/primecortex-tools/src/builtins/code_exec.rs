@@ -136,6 +136,7 @@ impl Tool for CodeExecTool {
                 "additionalProperties": false
             }),
             requires_approval: true,
+            mutates: false,
         }
     }
 

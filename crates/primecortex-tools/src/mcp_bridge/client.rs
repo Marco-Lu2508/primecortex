@@ -259,6 +259,7 @@ pub fn to_tool_definition(server_name: &str, def: &McpToolDef) -> ToolDefinition
         // MCP servers run outside our approval gate by default; callers
         // that need approval can wrap or set this after registration.
         requires_approval: false,
+        mutates: false,
     }
 }
 
@@ -325,6 +326,7 @@ impl Tool for McpTool {
             description: self.description.clone(),
             parameters: self.parameters.clone(),
             requires_approval: false,
+            mutates: false,
         }
     }
 

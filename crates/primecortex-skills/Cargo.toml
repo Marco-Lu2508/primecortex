@@ -13,5 +13,10 @@ categories.workspace = true
 
 [dependencies]
 primecortex-types.workspace = true
+primecortex-provider.workspace = true # model-assisted distillation (Provider trait)
+futures.workspace = true # stream polling in distillation
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

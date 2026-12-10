@@ -33,6 +33,7 @@ impl Tool for WriteFileTool {
                 "additionalProperties": false
             }),
             requires_approval: false,
+            mutates: true,
         }
     }
 

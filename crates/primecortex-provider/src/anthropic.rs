@@ -642,6 +642,7 @@ mod tests {
                 description: "read".into(),
                 parameters: serde_json::json!({"type": "object"}),
                 requires_approval: false,
+                mutates: false,
             }],
             reasoning_effort: "max".into(),
             max_tokens: None,

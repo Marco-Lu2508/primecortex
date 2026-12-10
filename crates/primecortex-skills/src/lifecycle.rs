@@ -2,6 +2,7 @@
 
 use primecortex_types::{Message, Role};
 use primecortex_types::{Skill, SkillStatus};
+use std::sync::Arc;
 
 /// Minimum eval score (0.0–1.0) a candidate needs to become Active.
 pub const PROMOTION_THRESHOLD: f32 = 0.7;
@@ -77,5 +78,154 @@ mod tests {
         assert!(!promote_if_better(&mut c, None, 0.69));
         assert!(promote_if_better(&mut c, None, 0.9));
         assert!(c.is_usable());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model-assisted distillation (optional stage over the heuristic)
+// ---------------------------------------------------------------------------
+
+/// Distill a skill candidate from a transcript, optionally asking a
+/// provider to summarise the transcript into a draft first.
+///
+/// - `provider = Some(p)`: the transcript is rendered as text and sent
+///   to `p` with a distillation system prompt; the reply becomes the
+///   candidate instructions (trimmed, capped). An empty/failed reply
+///   falls back to the heuristic extractor — distillation never makes
+///   extraction *worse* than before, and never panics.
+/// - `provider = None`: exactly [`extract_candidate`] (heuristic).
+///
+/// The returned skill is always a `Candidate`; promotion still needs
+/// the eval gate ([`promote_if_better`], ≥ 0.7 and a win over the
+/// incumbent). `scope` (per-project scoping) is stamped onto the
+/// candidate when given (`"*"` = global, a directory = that project).
+pub async fn extract_candidate_model_assisted(
+    name: impl Into<String>,
+    transcript: &[Message],
+    provider: Option<&Arc<dyn primecortex_provider::Provider>>,
+    scope: Option<String>,
+) -> Option<Skill> {
+    let name = name.into();
+    let Some(provider) = provider else {
+        let mut skill = extract_candidate(name, transcript)?;
+        apply_scope(&mut skill, scope);
+        return Some(skill);
+    };
+    let has_user = transcript.iter().any(|m| m.role == Role::User);
+    let has_progress = transcript.iter().any(|m| m.role == Role::Assistant);
+    if !has_user || !has_progress {
+        return None;
+    }
+    let transcript_text = render_transcript(transcript);
+    let req = primecortex_provider::CompletionRequest {
+        system: "You distill reusable procedures into skill drafts. \
+                 Summarize the proven pattern from the transcript as \
+                 numbered steps in imperative form. Output only the \
+                 draft instructions, no preamble."
+            .to_owned(),
+        messages: vec![primecortex_types::Message::user(format!(
+            "Transcript:\n{transcript_text}"
+        ))],
+        tools: Vec::new(),
+        reasoning_effort: "max".to_owned(),
+        max_tokens: None,
+    };
+    let distilled = match provider.stream(req).await {
+        Ok(mut stream) => {
+            use futures::StreamExt as _;
+            let mut text = String::new();
+            while let Some(event) = stream.next().await {
+                match event {
+                    Ok(primecortex_provider::ProviderEvent::TextDelta(t)) => text.push_str(&t),
+                    Ok(_) => {}
+                    Err(_) => {
+                        text.clear();
+                        break;
+                    }
+                }
+            }
+            text
+        }
+        Err(_) => String::new(),
+    };
+    let trimmed = distilled.trim();
+    let mut skill = if trimmed.is_empty() {
+        extract_candidate(name, transcript)?
+    } else {
+        let capped: String = trimmed.chars().take(8000).collect();
+        Skill::candidate(name, "Distilled from a successful session", capped)
+    };
+    apply_scope(&mut skill, scope);
+    Some(skill)
+}
+
+fn apply_scope(skill: &mut Skill, scope: Option<String>) {
+    if let Some(scope) = scope.filter(|s| !s.is_empty()) {
+        skill.scope = Some(scope);
+    }
+}
+
+fn render_transcript(transcript: &[Message]) -> String {
+    let mut out = String::new();
+    for message in transcript {
+        let role = match message.role {
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::System => "system",
+            Role::Tool => "tool",
+        };
+        out.push_str(&format!("[{role}] {}\n", message.plain_text()));
+    }
+    out
+}
+
+#[cfg(test)]
+mod distill_tests {
+    use super::*;
+    use primecortex_provider::fake::FakeProvider;
+    use primecortex_types::ContentPart;
+
+    fn assistant(text: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentPart::Text { text: text.into() }],
+        }
+    }
+
+    #[tokio::test]
+    async fn model_distillation_uses_provider_text() {
+        let provider: Arc<dyn primecortex_provider::Provider> = Arc::new(FakeProvider::text_only(
+            "1. reproduce the flaky test\n2. fix the race",
+        ));
+        let transcript = vec![
+            Message::user("fix the flaky parser test"),
+            assistant("reproduced and fixed"),
+        ];
+        let skill = extract_candidate_model_assisted(
+            "fix-flaky",
+            &transcript,
+            Some(&provider),
+            Some("/work/proj".to_owned()),
+        )
+        .await
+        .expect("candidate");
+        assert!(
+            skill.instructions.contains("reproduce the flaky test"),
+            "{}",
+            skill.instructions
+        );
+        assert_eq!(skill.scope.as_deref(), Some("/work/proj"));
+        assert_eq!(skill.status, SkillStatus::Candidate);
+        assert!(!skill.is_usable(), "distillation never promotes by itself");
+    }
+
+    #[tokio::test]
+    async fn distillation_without_provider_falls_back_to_heuristic() {
+        let transcript = vec![Message::user("do the thing"), assistant("done")];
+        let skill = extract_candidate_model_assisted("h", &transcript, None, None)
+            .await
+            .expect("candidate");
+        assert!(skill.instructions.contains("smallest correct change"));
+        assert_eq!(skill.scope, None);
     }
 }

@@ -56,6 +56,13 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 bytes = "1"
 # Role-routing config format (provider crate; latest 1.2.3 checked 2026-12-09, MSRV 1.85 ok)
 toml = "1.2.3"
+# SigV4 signing for the Bedrock transport (primecortex-provider): both
+# crates are already transitive deps of the tree (sha2 0.10.9 via
+# rmcp/similar, hmac via sha2 ecosystem) — elevated to direct workspace
+# deps so the signing code needs no new crate. Pinned to the versions
+# already in Cargo.lock.
+sha2 = "=0.10.9"
+hmac = "=0.12.1"
 # Official MCP Rust SDK, stdio client (crates.io latest 3.13.0, needs rustc 1.88;
 # workspace MSRV raised to 1.89 together with this pin — see docs/MSRV-UPGRADE.md)
 # Feature `transport-streamable-http-client-reqwest` adds the real streamable-HTTP client

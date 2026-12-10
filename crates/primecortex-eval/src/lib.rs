@@ -11,12 +11,17 @@
 //! loop end-to-end against the fake.
 
 pub mod bench;
+pub mod cross_bench;
 pub mod perf;
 pub mod promotion;
 pub mod rank_eval;
 pub mod scenario;
 
 pub use bench::{BenchReport, ScenarioScore, run_scenarios};
+pub use cross_bench::{
+    BenchScenario, ExternalHarness, FakeBenchRow, HarnessOutcome, run_external_scenario,
+    run_fake_bench, which_binary,
+};
 pub use perf::{
     TokenScenario, measure_cold_start, measure_cold_start_median, measure_latency,
     measure_token_scenario, median_duration, primecortex_binary,

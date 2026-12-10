@@ -1,0 +1,560 @@
+//! Session-start context files, personality presets, and `@`-reference
+//! expansion (research wave: Hermes/Prime/Grok patterns reimplemented
+//! natively — no code copied).
+//!
+//! - **Context files**: at session start, `SOUL.md`, `AGENTS.md`,
+//!   `CLAUDE.md`, `.hermes.md` are collected from the cwd upward
+//!   through parent directories (nearest wins per file name, order:
+//!   SOUL → AGENTS → CLAUDE → .hermes) and injected into the system
+//!   prompt. `SOUL.md` is the identity file and comes *first*.
+//!   Size caps: per file 8 KiB (head+tail truncation with a marker),
+//!   total 24 KiB. Missing/unreadable files are skipped silently
+//!   (they are conventions, not requirements) — except that the
+//!   collected list is returned so callers can log what was loaded.
+//! - **Personality presets**: named system-prompt prefixes.
+//!   `default` = the built-in agent system prompt; a custom preset
+//!   names a file (env `PRIMECORTEX_PERSONALITY_FILE`, else
+//!   `$XDG_CONFIG_HOME/primecortex/personality.md`) whose content
+//!   replaces the default prefix. A missing/unreadable custom file
+//!   falls back to `default` honestly (the caller logs it via the
+//!   returned resolution note).
+//! - **`@`-references**: `@path`, `@dir/`, `@git-diff`, `@url:<url>` in
+//!   a user prompt expand inline before the model sees it:
+//!   file text (cwd-confined, capped), a bounded directory listing,
+//!   the working-copy diff (`git diff`, argv-only, capped), and a URL
+//!   fetch through the same SSRF-guarded path as `web.fetch`
+//!   (injected as a fetcher seam so tests stay on loopback). Unknown
+//!   or failing references expand to an honest `[unresolved @…: …]`
+//!   marker instead of failing the turn.
+
+use primecortex_types::{PrimeCortexError, Result};
+use std::path::{Path, PathBuf};
+
+/// Context file names collected at session start, in injection order.
+pub const CONTEXT_FILE_NAMES: [&str; 4] = ["SOUL.md", "AGENTS.md", "CLAUDE.md", ".hermes.md"];
+/// Per-file context cap in bytes (head+tail truncation beyond this).
+pub const MAX_CONTEXT_FILE_BYTES: usize = 8 * 1024;
+/// Total context cap in bytes across all files (later files are
+/// truncated/skipped once the budget is spent, SOUL first).
+pub const MAX_CONTEXT_TOTAL_BYTES: usize = 24 * 1024;
+/// Max characters of one `@file` expansion.
+pub const MAX_AT_FILE_CHARS: usize = 20_000;
+/// Max entries of one `@dir` listing expansion.
+pub const MAX_AT_DIR_ENTRIES: usize = 100;
+/// Max characters of one `@git-diff` expansion.
+pub const MAX_GIT_DIFF_CHARS: usize = 20_000;
+/// Max characters of one `@url:` expansion.
+pub const MAX_AT_URL_CHARS: usize = 20_000;
+/// Personality preset name for the built-in system prompt.
+pub const PERSONALITY_DEFAULT: &str = "default";
+/// Env var naming a custom personality file path.
+pub const PERSONALITY_FILE_ENV: &str = "PRIMECORTEX_PERSONALITY_FILE";
+
+/// One loaded context file (for logging/diagnostics).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextFile {
+    /// File name (`SOUL.md`, …).
+    pub name: String,
+    /// Absolute path it was loaded from.
+    pub path: PathBuf,
+    /// Injected section text (possibly truncated, marker included).
+    pub text: String,
+}
+
+/// Collected session-start context: files in injection order plus the
+/// rendered system-prompt suffix.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionContext {
+    /// Loaded files (SOUL first).
+    pub files: Vec<ContextFile>,
+}
+
+impl SessionContext {
+    /// Rendered prompt section (empty when nothing was loaded).
+    #[must_use]
+    pub fn prompt_section(&self) -> String {
+        if self.files.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from("\n\n## Project context files\n");
+        for file in &self.files {
+            out.push_str(&format!("\n### {}\n{}\n", file.path.display(), file.text));
+        }
+        out
+    }
+
+    /// Whether any context file was loaded.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+}
+
+/// Collect context files from `cwd` upward (cwd first, then parents
+/// to the filesystem root). Per file name the nearest occurrence
+/// wins. Unreadable files are skipped. Total budget
+/// [`MAX_CONTEXT_TOTAL_BYTES`] is spent in injection order.
+#[must_use]
+pub fn collect_context_files(cwd: &str) -> SessionContext {
+    let start = Path::new(cwd);
+    let mut found: Vec<ContextFile> = Vec::new();
+    let mut remaining = MAX_CONTEXT_TOTAL_BYTES;
+    for name in CONTEXT_FILE_NAMES {
+        if remaining == 0 {
+            break;
+        }
+        if let Some(path) = find_upward(start, name)
+            && let Ok(raw) = std::fs::read_to_string(&path)
+        {
+            let (text, used) = cap_bytes(&raw, remaining.min(MAX_CONTEXT_FILE_BYTES));
+            remaining = remaining.saturating_sub(used);
+            found.push(ContextFile {
+                name: name.to_owned(),
+                path,
+                text,
+            });
+        }
+    }
+    SessionContext { files: found }
+}
+
+fn find_upward(start: &Path, name: &str) -> Option<PathBuf> {
+    let mut dir = Some(start);
+    while let Some(current) = dir {
+        let candidate = current.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        dir = current.parent();
+    }
+    None
+}
+
+fn cap_bytes(text: &str, budget: usize) -> (String, usize) {
+    if text.len() <= budget {
+        return (text.to_owned(), text.len());
+    }
+    let marker = "\n[... context truncated ...]\n";
+    let usable = budget.saturating_sub(marker.len());
+    let head = usable / 2;
+    let tail = usable - head;
+    let head_text: String = text.chars().take(head).collect();
+    let tail_text: String = text
+        .chars()
+        .rev()
+        .take(tail)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    let truncated = format!("{head_text}{marker}{tail_text}");
+    (truncated.clone(), truncated.len())
+}
+
+/// Resolve a personality preset to its system-prompt prefix.
+///
+/// - `default` (or empty) → `default_system` (the built-in prompt).
+/// - any other name → a file: `$PRIMECORTEX_PERSONALITY_FILE` when
+///   set, else `$XDG_CONFIG_HOME/primecortex/personality.md`
+///   (`~/.config/primecortex/personality.md` without XDG). The file
+///   content (capped at 8 KiB) replaces the default prefix. A
+///   missing/unreadable file falls back to `default_system` and the
+///   note says so — never silently empty.
+#[must_use]
+pub fn resolve_personality(preset: &str, default_system: &str) -> (String, String) {
+    let preset = preset.trim();
+    if preset.is_empty() || preset == PERSONALITY_DEFAULT {
+        return (default_system.to_owned(), "default".to_owned());
+    }
+    let path = personality_file_path();
+    match path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
+        Some(raw) if !raw.trim().is_empty() => {
+            let (text, _) = cap_bytes(&raw, MAX_CONTEXT_FILE_BYTES);
+            (text, format!("custom:{preset}"))
+        }
+        _ => (
+            default_system.to_owned(),
+            format!("custom:{preset} (file missing/unreadable — default applied)"),
+        ),
+    }
+}
+
+/// Path of the custom personality file, if locatable.
+#[must_use]
+pub fn personality_file_path() -> Option<PathBuf> {
+    if let Ok(value) = std::env::var(PERSONALITY_FILE_ENV)
+        && !value.trim().is_empty()
+    {
+        return Some(PathBuf::from(value));
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return Some(
+            PathBuf::from(xdg)
+                .join("primecortex")
+                .join("personality.md"),
+        );
+    }
+    std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(|h| {
+            PathBuf::from(h)
+                .join(".config")
+                .join("primecortex")
+                .join("personality.md")
+        })
+}
+
+/// Build the effective system prompt for a session: personality
+/// prefix first (SOUL/custom identity leads), then the SOUL.md
+/// context section head, then the remaining context files. When a
+/// custom personality is active it replaces the built-in prompt;
+/// the context section (incl. SOUL.md when distinct) is appended.
+#[must_use]
+pub fn effective_system_prompt(
+    preset: &str,
+    default_system: &str,
+    context: &SessionContext,
+) -> String {
+    let (prefix, _note) = resolve_personality(preset, default_system);
+    let mut out = prefix;
+    let section = context.prompt_section();
+    if !section.is_empty() {
+        out.push_str(&section);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// @-reference expansion
+
+/// Fetcher seam for `@url:` expansion (production: the SSRF-guarded
+/// `web.fetch` path; tests: a loopback fake).
+#[async_trait::async_trait]
+pub trait UrlFetcher: Send + Sync {
+    /// Fetch `url` and return its text content (already size-capped
+    /// by the implementation).
+    async fn fetch_text(&self, url: &str) -> Result<String>;
+}
+
+/// Expand `@`-references in `prompt` against workspace `cwd`.
+///
+/// Recognized forms (whitespace-delimited tokens):
+/// - `@git-diff` — working-copy diff (`git diff`, capped).
+/// - `@url:<http(s)://…>` — fetched text via `fetcher` (capped);
+///   without a fetcher it expands to an honest unresolved marker.
+/// - `@<path>` ending in `/` or naming a directory — bounded listing.
+/// - `@<path>` otherwise — cwd-confined file text (capped).
+///
+/// A reference that cannot be resolved becomes
+/// `[unresolved @…: reason]` and never fails the turn. Plain `@`
+/// words without a following token-ish body (e.g. an email
+/// `a@b`) are left untouched: expansion only triggers on tokens
+/// starting with `@` followed by a non-empty body at a word boundary.
+pub async fn expand_at_references(
+    prompt: &str,
+    cwd: &str,
+    fetcher: Option<&dyn UrlFetcher>,
+) -> String {
+    let mut out = String::with_capacity(prompt.len());
+    let mut rest = prompt;
+    loop {
+        let Some(at) = rest.find('@') else {
+            out.push_str(rest);
+            break;
+        };
+        let (head, tail) = rest.split_at(at);
+        // Word boundary: '@' must start the string or follow whitespace.
+        let boundary = head.is_empty() || head.ends_with(char::is_whitespace);
+        if !boundary {
+            out.push_str(head);
+            out.push('@');
+            rest = &tail[1..];
+            continue;
+        }
+        let body_end = tail[1..]
+            .find(char::is_whitespace)
+            .map(|i| i + 1)
+            .unwrap_or(tail.len());
+        let token = &tail[..body_end];
+        let body = &token[1..];
+        if body.is_empty() {
+            out.push_str(head);
+            out.push('@');
+            rest = &tail[1..];
+            continue;
+        }
+        out.push_str(head);
+        out.push_str(&expand_one(body, cwd, fetcher).await);
+        rest = &tail[body_end..];
+    }
+    out
+}
+
+async fn expand_one(body: &str, cwd: &str, fetcher: Option<&dyn UrlFetcher>) -> String {
+    if body == "git-diff" {
+        return match git_diff(cwd) {
+            Ok(diff) if diff.trim().is_empty() => "[@git-diff: no working-copy diff]".to_owned(),
+            Ok(diff) => format!("[@git-diff]\n{}", truncate_chars(&diff, MAX_GIT_DIFF_CHARS)),
+            Err(e) => format!("[unresolved @git-diff: {e}]"),
+        };
+    }
+    if let Some(url) = body.strip_prefix("url:") {
+        let Some(fetcher) = fetcher else {
+            return format!("[unresolved @url:{url}: no URL fetcher configured]");
+        };
+        return match fetcher.fetch_text(url).await {
+            Ok(text) => {
+                format!("[@url:{url}]\n{}", truncate_chars(&text, MAX_AT_URL_CHARS))
+            }
+            Err(e) => format!("[unresolved @url:{url}: {e}]"),
+        };
+    }
+    // File or directory reference.
+    let is_dir_hint = body.ends_with('/');
+    let target = match crate::checkpoint::resolve_inside(Path::new(cwd), body) {
+        Ok(p) => p,
+        Err(e) => return format!("[unresolved @{body}: {e}]"),
+    };
+    let meta = std::fs::symlink_metadata(&target).ok();
+    match meta {
+        Some(m) if m.is_dir() => {
+            let listing = list_dir_bounded(&target, MAX_AT_DIR_ENTRIES);
+            format!("[@{body}]\n{listing}")
+        }
+        Some(_) => match std::fs::read_to_string(&target) {
+            Ok(text) => format!("[@{body}]\n{}", truncate_chars(&text, MAX_AT_FILE_CHARS)),
+            Err(e) => {
+                let _ = is_dir_hint;
+                format!("[unresolved @{body}: {e}]")
+            }
+        },
+        None => format!("[unresolved @{body}: not found]"),
+    }
+}
+
+fn list_dir_bounded(dir: &Path, limit: usize) -> String {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return "(cannot list)".to_owned();
+    };
+    let mut names: Vec<String> = Vec::new();
+    for entry in read.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        names.push(if is_dir { format!("{name}/") } else { name });
+        if names.len() > limit {
+            break;
+        }
+    }
+    names.sort();
+    let mut out = names.join("\n");
+    if names.len() > limit {
+        out.push_str(&format!("\n[... listing truncated at {limit} entries ...]"));
+    }
+    out
+}
+
+fn git_diff(cwd: &str) -> Result<String> {
+    let output = std::process::Command::new("git")
+        .args(["diff"])
+        .current_dir(Path::new(cwd))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .map_err(|e| PrimeCortexError::Tool(format!("git diff: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let first = stderr.lines().next().unwrap_or("git diff failed");
+        return Err(PrimeCortexError::Tool(format!("git diff: {first}")));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let omitted = text.chars().count() - max;
+    let kept: String = text.chars().take(max).collect();
+    format!("{kept}\n[... truncated {omitted} characters ...]")
+}
+
+/// Count `@`-references (diagnostics/tests).
+#[must_use]
+pub fn count_at_references(prompt: &str) -> usize {
+    prompt
+        .split_whitespace()
+        .filter(|t| t.starts_with('@') && t.len() > 1)
+        .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_workspace(tag: &str) -> PathBuf {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "pc-context-{}-{tag}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp workspace");
+        dir.canonicalize().expect("canonical")
+    }
+
+    struct FakeFetcher;
+    #[async_trait::async_trait]
+    impl UrlFetcher for FakeFetcher {
+        async fn fetch_text(&self, url: &str) -> Result<String> {
+            if url.starts_with("http://127.0.0.1") || url.starts_with("https://") {
+                Ok(format!("fetched body of {url}"))
+            } else {
+                Err(PrimeCortexError::InvalidInput(format!("bad url {url}")))
+            }
+        }
+    }
+
+    #[test]
+    fn context_files_load_nearest_first_with_soul_first() {
+        let root = temp_workspace("ctx-root");
+        let child = root.join("proj").join("sub");
+        std::fs::create_dir_all(&child).expect("mkdir");
+        std::fs::write(root.join("AGENTS.md"), "root agents").expect("root agents");
+        std::fs::write(child.join("AGENTS.md"), "child agents (nearest wins)")
+            .expect("child agents");
+        std::fs::write(child.join("SOUL.md"), "soul identity").expect("soul");
+        std::fs::write(root.join("CLAUDE.md"), "claude notes").expect("claude");
+
+        let ctx = collect_context_files(&child.to_string_lossy());
+        let names: Vec<&str> = ctx.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            names.first(),
+            Some(&"SOUL.md"),
+            "SOUL must be injected first: {names:?}"
+        );
+        let agents = ctx
+            .files
+            .iter()
+            .find(|f| f.name == "AGENTS.md")
+            .expect("agents");
+        assert!(agents.text.contains("nearest wins"), "{}", agents.text);
+        let section = ctx.prompt_section();
+        assert!(
+            section.find("SOUL.md").expect("soul in section")
+                < section.find("AGENTS.md").expect("agents in section")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn context_files_absent_means_empty_section() {
+        // An empty temp workspace has no context files of its own.
+        // (Parents above /tmp could in theory carry some on a shared
+        // host; the assertion is therefore scoped to files *inside*
+        // the workspace — collect must never invent workspace files.)
+        let ws = temp_workspace("ctx-empty");
+        let ctx = collect_context_files(&ws.to_string_lossy());
+        assert!(
+            ctx.files.iter().all(|f| !f.path.starts_with(&ws)),
+            "empty workspace must contribute no files: {:?}",
+            ctx.files.iter().map(|f| &f.path).collect::<Vec<_>>()
+        );
+        if ctx.files.is_empty() {
+            assert_eq!(ctx.prompt_section(), "");
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn at_file_dir_and_url_expand_inline() {
+        let ws = temp_workspace("at-expand");
+        std::fs::write(ws.join("note.txt"), "hello from note").expect("note");
+        std::fs::create_dir_all(ws.join("docs")).expect("mkdir");
+        std::fs::write(ws.join("docs").join("a.md"), "doc a").expect("a");
+        let cwd = ws.to_string_lossy().into_owned();
+        let fetcher = FakeFetcher;
+
+        let expanded = expand_at_references(
+            "read @note.txt and @docs/ then @url:https://example.test/page please mail a@b",
+            &cwd,
+            Some(&fetcher),
+        )
+        .await;
+        assert!(expanded.contains("hello from note"), "{expanded}");
+        assert!(
+            expanded.contains("a.md/") || expanded.contains("a.md"),
+            "{expanded}"
+        );
+        assert!(
+            expanded.contains("fetched body of https://example.test/page"),
+            "{expanded}"
+        );
+        assert!(
+            expanded.contains("a@b"),
+            "email-like @ must stay untouched: {expanded}"
+        );
+        // The bracketed marker legitimately names the file; what
+        // matters is that the body was inlined right after it.
+        let marker_pos = expanded.find("[@note.txt]").expect("marker in expanded");
+        let body_pos = expanded.find("hello from note").expect("inlined body");
+        assert!(marker_pos < body_pos, "marker before body: {expanded}");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn at_missing_and_escape_expand_to_honest_markers() {
+        let ws = temp_workspace("at-missing");
+        let cwd = ws.to_string_lossy().into_owned();
+        let expanded = expand_at_references("see @nope.txt and @../secret.txt", &cwd, None).await;
+        assert!(expanded.contains("[unresolved @nope.txt"), "{expanded}");
+        assert!(
+            expanded.contains("[unresolved @../secret.txt"),
+            "{expanded}"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn at_git_diff_expands_in_repo_or_honest_marker() {
+        let ws = temp_workspace("at-git");
+        let cwd = ws.to_string_lossy().into_owned();
+        // Not a git repo: honest unresolved marker, never a panic.
+        let expanded = expand_at_references("review @git-diff", &cwd, None).await;
+        assert!(
+            expanded.contains("[@git-diff") || expanded.contains("[unresolved @git-diff"),
+            "{expanded}"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn personality_default_and_missing_custom_fall_back() {
+        let (text, note) = resolve_personality("default", "BASE");
+        assert_eq!(text, "BASE");
+        assert_eq!(note, "default");
+        let (text2, note2) = resolve_personality("no-such-preset-xyz", "BASE");
+        assert_eq!(
+            text2, "BASE",
+            "missing custom file must fall back to default"
+        );
+        assert!(note2.contains("missing/unreadable"), "{note2}");
+    }
+
+    #[test]
+    fn effective_prompt_puts_personality_first_then_context() {
+        let ws = temp_workspace("personality");
+        std::fs::write(ws.join("SOUL.md"), "SOUL-TEXT").expect("soul");
+        let ctx = collect_context_files(&ws.to_string_lossy());
+        let prompt = effective_system_prompt("default", "BASE-PROMPT", &ctx);
+        assert!(prompt.starts_with("BASE-PROMPT"), "{prompt}");
+        assert!(prompt.contains("SOUL-TEXT"), "{prompt}");
+        assert!(
+            prompt.find("BASE-PROMPT").expect("base") < prompt.find("SOUL-TEXT").expect("soul")
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+}

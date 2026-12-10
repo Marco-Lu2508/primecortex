@@ -23,12 +23,25 @@ impl ToolRegistry {
         self.tools.insert(tool.definition().name, tool);
     }
 
+    /// Replace whatever is registered under `name` with `tool` while
+    /// keeping `name` as the advertised name (definitions stay stable;
+    /// used by the ACP host-fs delegation wrapper).
+    pub fn register_replacing(&mut self, name: &str, tool: Arc<dyn Tool>) {
+        self.tools.insert(name.to_owned(), tool);
+    }
+
     /// Definitions for the provider, sorted by name (stable prompt prefix).
     #[must_use]
     pub fn definitions(&self) -> Vec<ToolDefinition> {
         let mut defs: Vec<ToolDefinition> = self.tools.values().map(|t| t.definition()).collect();
         defs.sort_by(|a, b| a.name.cmp(&b.name));
         defs
+    }
+
+    /// The registered tool under `name`, if any (for wrapping).
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.tools.get(name).cloned()
     }
 
     /// Whether a tool name is registered.

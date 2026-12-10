@@ -55,6 +55,7 @@ impl Tool for ShellRunTool {
                 "additionalProperties": false
             }),
             requires_approval: true,
+            mutates: false,
         }
     }
 

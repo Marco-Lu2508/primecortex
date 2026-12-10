@@ -5,7 +5,9 @@
 //! step budget runs out. Compaction and memory injection hook in here.
 
 pub mod agent;
+pub mod checkpoint;
 pub mod compaction;
+pub mod context;
 pub mod guardrails;
 pub mod hooks;
 pub mod redact;
@@ -16,9 +18,18 @@ pub use agent::{
     Agent, AgentConfig, Approver, AsyncApprover, SharedAsyncApprover, SharedTurnObserver,
     TurnObserver, TurnOutcome,
 };
+pub use checkpoint::{
+    CHECKPOINT_ROOT, CheckpointEntry, CheckpointManifest, CheckpointStore, MANIFEST_NAME,
+    affected_paths,
+};
 pub use compaction::{
     CompactionConfig, CompactionMode, CompactionOutcome, Compactor, compact,
     estimate_message_tokens, estimate_tokens,
+};
+pub use context::{
+    CONTEXT_FILE_NAMES, ContextFile, PERSONALITY_DEFAULT, PERSONALITY_FILE_ENV, SessionContext,
+    UrlFetcher, collect_context_files, count_at_references, effective_system_prompt,
+    expand_at_references, personality_file_path, resolve_personality,
 };
 pub use guardrails::{GuardrailDecision, Guardrails};
 pub use hooks::{HookNotifier, HookPipeline, HookVerdict, NoopHooks};

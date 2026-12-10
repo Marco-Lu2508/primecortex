@@ -371,3 +371,170 @@ mod tests {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), run_server).await;
     }
 }
+
+#[cfg(test)]
+mod host_fs_transport_tests {
+    use super::*;
+    use primecortex_core::AgentConfig;
+    use primecortex_tools::ToolRegistry;
+    use std::collections::HashMap;
+    use std::sync::{Arc as StdArc, Mutex as StdMutex2};
+
+    struct ReadOnce(std::sync::atomic::AtomicBool);
+    #[async_trait::async_trait]
+    impl primecortex_provider::Provider for ReadOnce {
+        fn slug(&self) -> &str {
+            "read-once"
+        }
+        fn default_model(&self) -> &str {
+            "read-once-model"
+        }
+        async fn stream(
+            &self,
+            _req: primecortex_provider::CompletionRequest,
+        ) -> primecortex_types::Result<
+            std::pin::Pin<
+                Box<
+                    dyn futures::Stream<
+                            Item = primecortex_types::Result<primecortex_provider::ProviderEvent>,
+                        > + Send,
+                >,
+            >,
+        > {
+            use primecortex_provider::ProviderEvent;
+            use std::sync::atomic::Ordering;
+            let mut events = Vec::new();
+            if self.0.swap(true, Ordering::SeqCst) {
+                events.push(Ok(ProviderEvent::TextDelta("after".to_owned())));
+            } else {
+                events.push(Ok(ProviderEvent::ToolCall(
+                    primecortex_provider::ToolCallRequest {
+                        id: "c1".to_owned(),
+                        name: "fs.read".to_owned(),
+                        arguments: serde_json::json!({ "path": "hosted.txt" }),
+                    },
+                )));
+            }
+            events.push(Ok(ProviderEvent::Done {
+                finish_reason: "stop".to_owned(),
+                prompt_tokens: Some(1),
+                completion_tokens: Some(1),
+            }));
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_fs_callback_round_trips_over_the_wire() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut reg = ToolRegistry::new();
+        reg.register(StdArc::new(primecortex_tools::builtins::ReadFileTool));
+        let server = StdArc::new(AcpServer::new(
+            StdArc::new(ReadOnce(std::sync::atomic::AtomicBool::new(false))),
+            StdArc::new(reg),
+            AgentConfig::default(),
+            "/ws",
+        ));
+        let (client_read_end, server_write_end) = tokio::io::duplex(64 * 1024);
+        let (server_read_end, mut client_write_end) = tokio::io::duplex(64 * 1024);
+        let run_server = {
+            let srv = StdArc::clone(&server);
+            tokio::spawn(
+                async move { serve_stdio_over(srv, server_read_end, server_write_end).await },
+            )
+        };
+        let mut client_read = client_read_end;
+
+        // Host advertises fs capabilities at initialize.
+        client_write_end
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,\"writeTextFile\":true}}}}\n")
+            .await
+            .expect("write initialize");
+        client_write_end
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"s1\",\"prompt\":\"read it\"}}\n")
+            .await
+            .expect("write prompt");
+
+        // Fake host: answer fs/read_text_file from a map; the turn
+        // completes only if the delegated read returns our content.
+        let files: StdMutex2<HashMap<String, String>> = StdMutex2::new(
+            [("/ws/hosted.txt".to_owned(), "hosted via wire".to_owned())]
+                .into_iter()
+                .collect(),
+        );
+        let mut collected = String::new();
+        let mut answered = false;
+        let mut done = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+        let mut buf = vec![0u8; 8192];
+        let mut pending_request: Option<(String, String)> = None;
+        while !done {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out; got: {collected} answered={answered}"
+            );
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                client_read.read(&mut buf),
+            )
+            .await
+            {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    for line in collected.clone().lines() {
+                        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                            continue;
+                        };
+                        if v.get("method").and_then(|m| m.as_str()) == Some("fs/read_text_file")
+                            && let Some(id) = v.get("id").and_then(|i| i.as_str())
+                        {
+                            pending_request = Some((
+                                id.to_owned(),
+                                v.pointer("/params/absolutePath")
+                                    .and_then(|p| p.as_str())
+                                    .unwrap_or("")
+                                    .to_owned(),
+                            ));
+                        }
+                        if collected.contains("\"stopReason\":\"end_turn\"") {
+                            done = true;
+                        }
+                    }
+                }
+                Ok(Err(e)) => panic!("read: {e}"),
+                Err(_) => {}
+            }
+            if let Some((id, path)) = pending_request.take()
+                && !answered
+            {
+                answered = true;
+                let content = files
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(&path).cloned())
+                    .unwrap_or_default();
+                let answer = format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":\"{id}\",\"result\":{{\"content\":{}}}}}\n",
+                    serde_json::to_string(&content).expect("content json")
+                );
+                client_write_end
+                    .write_all(answer.as_bytes())
+                    .await
+                    .expect("write fs answer");
+            }
+        }
+        assert!(
+            answered,
+            "host fs callback must have been asked: {collected}"
+        );
+        assert!(done, "prompt must complete after host read: {collected}");
+        assert!(
+            collected.contains("hostFs") || collected.contains("\"readTextFile\":true"),
+            "initialize _meta must report hostFs: {collected}"
+        );
+        drop(client_write_end);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), run_server).await;
+    }
+}

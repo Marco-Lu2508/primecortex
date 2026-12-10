@@ -208,15 +208,23 @@ uses `GET /models` where the provider supports it.
 `--model` / `--reasoning` override per invocation. Keys are read from the
 environment only and never logged.
 
-Role routing exists as a library (`primecortex-provider::routing`): roles
-`planner` / `worker` / `reviewer` / `compactor` / `embedder` map to named
-provider routes (wires: `chat_completions`, `responses`, `messages`,
-`fake`) with ordered fallbacks, parsed from TOML. Unconfigured roles resolve
-to the worker route (Muse Ember 1.1, reasoning `max`). Native Anthropic
-Messages and OpenAI Responses provider implementations also exist in the
-crate. Honest wiring state: the binary does not yet load a routing config —
-it uses the single env-resolved endpoint above. There is no Bedrock
-transport.
+Role routing is loaded by the binary: `--config FILE` >
+`$PRIMECORTEX_CONFIG` > `<data-dir>/routing.toml` (when present) resolve
+roles `planner` / `worker` / `reviewer` / `compactor` / `embedder` through
+`primecortex-provider::routing` — wires `chat_completions`, `responses`,
+`messages`, `bedrock`, `fake` with ordered fallbacks, parsed from TOML.
+Env overrides (`PRIMECORTEX_MODEL`/`_BASE_URL`/`_PROVIDER`/`_REASONING`)
+layer onto the worker route; `--fake` forces the deterministic fake
+unless a config is named (then the config decides). A named-but-broken
+config (missing file, unknown wire/provider) is a loud error — never a
+silent fake. Unconfigured roles resolve to the worker route (Muse Ember
+1.1, reasoning `max`). Native Anthropic Messages, OpenAI Responses and
+Amazon Bedrock Converse (SigV4-signed, `wire = "bedrock"`, credentials
+from `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN` +
+region from `AWS_REGION` or the route's `region`) implementations exist
+in the crate; the Bedrock transport is tested against synthetic
+event-stream fixtures and the official AWS SigV4 vectors only (no live
+AWS calls in tests).
 
 ## Dirigent (ACP)
 
@@ -225,30 +233,62 @@ transport.
 `session/update` notifications, `session/cancel`, and
 `session/request_permission` for gated tools (`allow_once` / `reject_once`).
 Sessions opened through the CLI are durable (SQLite); load/resume replay
-history after a restart. Host `fs/*` callbacks are **not** implemented —
-tools run locally in the session workspace. Details:
+history after a restart. Host filesystem callbacks are implemented as a
+sibling of the permission round-trip: when the host advertises
+`clientCapabilities.fs.readTextFile` / `writeTextFile` at `initialize`,
+`fs.read`/`fs.write` delegate to `fs/read_text_file` /
+`fs/write_text_file` on the host; otherwise tools run locally in the
+session workspace exactly as before (`fs.edit` always stays local — the
+two-call round-trip cannot guarantee read-modify-write atomicity).
+Dirigent does not advertise these capabilities yet, so the local path
+is the live default there. Details:
 `docs/dirigent-integration.md`.
 
 ## Memory, skills, scheduling — honest state
 
 - **Memory**: SQLite/FTS5 hybrid recall (text relevance + recency decay +
   stored confidence + tag overlap), dedup on normalized text + kind, and a
-  knowledge-graph edge store (`supports`, `contradicts`, `supersedes`, …)
-  queryable from the crate. **No vector/embeddings ranking and no
-  contradiction decay** yet; graph edges are not exposed in the CLI.
+  knowledge-graph edge store (`supports`, `contradicts`, `supersedes`, …).
+  Recall now expands 1-hop neighbours (edge weight × seed relevance as a
+  `graph` score part, tag filter still applies) and applies
+  contradiction decay: a newer entry with opposite polarity (negating
+  verb heuristic over shared tokens — honestly a heuristic, EN+DE basics)
+  lowers the older entry's effective confidence at ranking time (stored
+  rows untouched). With no edges/contradictions the ranking is bit-stable.
+  Edges are manageable from the CLI (`memory link/unlink/edges`).
+  **No vector/embeddings ranking in the default path** (`--vector` opt-in
+  exists).
 - **Skills**: `<name>/SKILL.md` documents with a candidate → active
   lifecycle. Promotion requires an eval score ≥ 0.7 that beats the
   incumbent (`skills promote --score`). Extraction from transcripts is a
-  heuristic (`extract_candidate`), **not** model-assisted distillation yet.
+  heuristic (`extract_candidate`) with an optional model-assisted stage
+  (`extract_candidate_model_assisted`: a configured provider summarises
+  the transcript into the draft, heuristic fallback on empty/failure).
+  Skills carry an optional `scope` front-matter field (project directory
+  or `*` = global); `skills select` filters by the current cwd, global
+  skills apply everywhere.
 - **Scheduling**: persisted cron registry (IANA zones) plus the foreground
   `schedule run` ticker: due jobs fire as agent turns **in parallel**
   (bounded by `--max-concurrent`, default 4), slots missed while the
   ticker was down follow the `--catch-up` policy (`once` by default), and
   the newest 20 runs per job persist (`last_run`/`status`/`runs`).
-  `Heartbeat` exists as library data/math only — no heartbeat ticker
-  fires it, and the CLI has no heartbeat command.
-- **Subagents**: parallel wave execution (`run_wave`) exists in
-  `primecortex-orchestrate` as a library; the CLI has no wave command yet.
+  The ticker now also fires a heartbeat when due:
+  `schedule run --heartbeat SECONDS` wakes every SECONDS with a review
+  prompt (first tick immediately; wake turns are not recorded as jobs).
+- **Subagents**: `primecortex wave "<prompt>" --agents N` runs parallel
+  children (structured JSON outcomes; Ctrl-C cancels the wave token).
+  `primecortex goal "<text>"` persists a durable autonomy goal in the
+  session row and runs one goal-prefixed turn (`goal show`/`goal clear`
+  read/remove it). Before every mutating tool dispatch
+  (`fs.write`/`fs.edit`/`git.commit`) the loop snapshots affected paths
+  under `<cwd>/.primecortex/checkpoints/<session>/<timestamp>/…`;
+  `primecortex rollback` lists/restores them. At session start
+  `SOUL.md`/`AGENTS.md`/`CLAUDE.md`/`.hermes.md` from the cwd upward are
+  injected into the system prompt (SOUL first, size-capped), prompts
+  expand `@file`/`@dir/`/`@git-diff`/`@url:` inline, and
+  `/personality <name>` (TUI) / `--personality` select the system-prompt
+  prefix (`default` built-in, or a custom file via
+  `$PRIMECORTEX_PERSONALITY_FILE` / `~/.config/primecortex/personality.md`).
 - **ACP sessions**: the wire-id → session mapping is a store column backed
   by a secondary index (idempotent v1→v2 migration with legacy title-marker
   backfill), so empty ACP sessions survive a restart and load/resume is a
@@ -262,8 +302,10 @@ not a sandbox either), no browser download/bundling (`browser.fetch` needs
 a locally installed Chromium via `PRIMECORTEX_CHROMIUM`), no TTS backend
 (`PRIMECORTEX_TTS_VOICE` is status-only), no voice dictation beyond the
 local whisper.cpp hook, no web UI served by the binary (`serve` is the ACP
-stdio server), no Bedrock transport, no model-assisted skill
-distillation, no cross-harness benchmark results.
+stdio server), no live-AWS verification of the Bedrock transport (code +
+vector/fixture tests only), no cross-harness benchmark *results* against
+foreign agents (the harness interface exists; foreign binaries are
+honestly reported `not installed` when absent — see BENCHMARKS.md).
 Benchmarks are logged honestly in `docs/BENCHMARKS.md` (measured so far:
 debug-build median cold start 9 ms and release-build median cold start
 7 ms, each over 5 runs on a shared host, 2026-12-09 / 2026-12-10; release

@@ -199,6 +199,8 @@ pub struct TuiRuntime {
     model_override: Option<String>,
     /// Reasoning effort override from `/reasoning`.
     reasoning_override: Option<String>,
+    /// Personality override from `/personality`.
+    personality_override: Option<String>,
 }
 
 impl TuiRuntime {
@@ -235,6 +237,7 @@ impl TuiRuntime {
             quit_requested: false,
             model_override: None,
             reasoning_override: None,
+            personality_override: None,
         }
     }
 
@@ -292,6 +295,12 @@ impl TuiRuntime {
     #[must_use]
     pub fn reasoning_override(&self) -> Option<&str> {
         self.reasoning_override.as_deref()
+    }
+
+    /// Current `/personality` override.
+    #[must_use]
+    pub fn personality_override(&self) -> Option<&str> {
+        self.personality_override.as_deref()
     }
 
     /// Drain pending worker messages without blocking (event-loop tick).
@@ -363,6 +372,10 @@ impl TuiRuntime {
                     self.model_override = Some(name.clone());
                     self.current_session.model.clone_from(&name);
                     self.state.model = name;
+                }
+                Effect::SetPersonality(name) => {
+                    self.personality_override = Some(name.clone());
+                    self.state.personality = name;
                 }
                 Effect::SetReasoning(effort) => {
                     self.reasoning_override = Some(effort.clone());

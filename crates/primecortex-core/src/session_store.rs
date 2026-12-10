@@ -77,6 +77,12 @@ fn migrate(conn: &Connection) -> Result<()> {
         [],
     )
     .map_err(storage)?;
+    // Schema v3: durable autonomy goal (additive, nullable).
+    match conn.execute("ALTER TABLE sessions ADD COLUMN goal TEXT", []) {
+        Ok(_) => {}
+        Err(e) if e.to_string().contains("duplicate column") => {}
+        Err(e) => return Err(storage(e)),
+    }
     // Backfill: legacy ACP rows carry the wire id in the title marker.
     // `substr`/`instr` keep this in SQL (no full scan in Rust).
     conn.execute(
@@ -136,11 +142,11 @@ impl SessionStore {
         let updated = session.updated_at.max(now);
         let state = state_str(session.state);
         conn.execute(
-            "INSERT INTO sessions (id, parent_id, title, state, provider, model, cwd, created_at, updated_at)
-             VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO sessions (id, parent_id, title, state, provider, model, cwd, created_at, updated_at, goal)
+             VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(id) DO UPDATE SET title = excluded.title, state = excluded.state,
                  provider = excluded.provider, model = excluded.model, cwd = excluded.cwd,
-                 updated_at = excluded.updated_at",
+                 updated_at = excluded.updated_at, goal = excluded.goal",
             params![
                 session.id.to_string(),
                 session.title,
@@ -150,6 +156,7 @@ impl SessionStore {
                 session.cwd,
                 session.created_at,
                 updated,
+                session.goal,
             ],
         )
         .map_err(storage)?;
@@ -186,7 +193,7 @@ impl SessionStore {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn
             .prepare(
-                "SELECT id, parent_id, title, state, provider, model, cwd, created_at, updated_at
+                "SELECT id, parent_id, title, state, provider, model, cwd, created_at, updated_at, goal
                  FROM sessions ORDER BY updated_at DESC, created_at DESC",
             )
             .map_err(storage)?;
@@ -291,9 +298,36 @@ impl SessionStore {
             cwd: parent.cwd.clone(),
             created_at: now,
             updated_at: now,
+            goal: parent.goal.clone(),
         };
         self.save_with_parent(&child, &copied, Some(source))?;
         Ok((child, copied))
+    }
+
+    /// Set (or replace) the durable autonomy goal of a session.
+    /// `None`/empty clears it. The transcript is untouched.
+    pub fn set_goal(&self, id: SessionId, goal: Option<String>) -> Result<Session> {
+        let goal = goal.filter(|g| !g.trim().is_empty());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let now = chrono::Utc::now().timestamp();
+        let n = conn
+            .execute(
+                "UPDATE sessions SET goal = ?1, updated_at = ?2 WHERE id = ?3",
+                params![goal, now, id.to_string()],
+            )
+            .map_err(storage)?;
+        if n == 0 {
+            return Err(PrimeCortexError::NotFound(format!("session {id}")));
+        }
+        drop(conn);
+        let (session, _) = self.load(id)?;
+        Ok(session)
+    }
+
+    /// Read the durable goal of a session (`Ok(None)` = no goal set).
+    pub fn goal_of(&self, id: SessionId) -> Result<Option<String>> {
+        let (session, _) = self.load(id)?;
+        Ok(session.goal)
     }
 
     /// Delete a session and its transcript. `NotFound` when unknown.
@@ -324,11 +358,11 @@ impl SessionStore {
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
-            "INSERT INTO sessions (id, parent_id, title, state, provider, model, cwd, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO sessions (id, parent_id, title, state, provider, model, cwd, created_at, updated_at, goal)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(id) DO UPDATE SET title = excluded.title, state = excluded.state,
                  provider = excluded.provider, model = excluded.model, cwd = excluded.cwd,
-                 updated_at = excluded.updated_at",
+                 updated_at = excluded.updated_at, goal = excluded.goal",
             params![
                 session.id.to_string(),
                 parent.map(|p| p.to_string()),
@@ -339,6 +373,7 @@ impl SessionStore {
                 session.cwd,
                 session.created_at,
                 session.updated_at,
+                session.goal,
             ],
         )
         .map_err(storage)?;
@@ -377,10 +412,11 @@ type SessionRow = (
     String,
     i64,
     i64,
+    Option<String>,
 );
 
 fn map_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
-    let (id, _parent, title, state, provider, model, cwd, created, updated): SessionRow = (
+    let (id, _parent, title, state, provider, model, cwd, created, updated, goal): SessionRow = (
         row.get(0)?,
         row.get(1)?,
         row.get(2)?,
@@ -390,6 +426,7 @@ fn map_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         row.get(6)?,
         row.get(7)?,
         row.get(8)?,
+        row.get(9)?,
     );
     let id = id
         .parse::<SessionId>()
@@ -403,12 +440,13 @@ fn map_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         cwd,
         created_at: created,
         updated_at: updated,
+        goal,
     })
 }
 
 fn load_session(conn: &Connection, id: SessionId) -> Result<Session> {
     conn.query_row(
-        "SELECT id, parent_id, title, state, provider, model, cwd, created_at, updated_at
+        "SELECT id, parent_id, title, state, provider, model, cwd, created_at, updated_at, goal
          FROM sessions WHERE id = ?1",
         params![id.to_string()],
         map_session_row,
@@ -682,6 +720,63 @@ mod tests {
                 .expect("lookup")
                 .is_some()
         );
+        let _ = std::fs::remove_file(&dir);
+    }
+}
+
+#[cfg(test)]
+mod goal_tests {
+    use super::*;
+
+    fn goal_session() -> Session {
+        Session::new_draft("fake", "fake-model", "/tmp")
+    }
+
+    #[test]
+    fn goal_persists_show_and_clear() {
+        let store = SessionStore::in_memory().expect("store");
+        let s = goal_session();
+        store.save(&s, &[Message::user("hi")]).expect("save");
+        assert_eq!(store.goal_of(s.id).expect("goal").as_deref(), None);
+        store
+            .set_goal(s.id, Some("ship the release checklist".to_owned()))
+            .expect("set goal");
+        assert_eq!(
+            store.goal_of(s.id).expect("goal").as_deref(),
+            Some("ship the release checklist")
+        );
+        let (loaded, _) = store.load(s.id).expect("load");
+        assert_eq!(loaded.goal.as_deref(), Some("ship the release checklist"));
+        store.set_goal(s.id, None).expect("clear");
+        assert_eq!(store.goal_of(s.id).expect("goal"), None);
+        // Unknown session is a loud NotFound, never a silent create.
+        assert!(
+            store
+                .set_goal(uuid::Uuid::new_v4(), Some("x".to_owned()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn goal_survives_reopen_and_fork_copies_it() {
+        let dir = std::env::temp_dir().join(format!("pc-goal-test-{}.db", std::process::id()));
+        let s = goal_session();
+        {
+            let store = SessionStore::open(&dir).expect("open");
+            store.save(&s, &[Message::user("hi")]).expect("save");
+            store
+                .set_goal(s.id, Some("durable goal".to_owned()))
+                .expect("set goal");
+            let (child, _) = store.fork(s.id, None).expect("fork");
+            assert_eq!(child.goal.as_deref(), Some("durable goal"));
+        }
+        {
+            let store = SessionStore::open(&dir).expect("reopen");
+            assert_eq!(
+                store.goal_of(s.id).expect("goal").as_deref(),
+                Some("durable goal")
+            );
+        }
         let _ = std::fs::remove_file(&dir);
     }
 }

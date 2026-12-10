@@ -20,6 +20,12 @@ pub struct RankWeights {
     /// and entries carry embeddings, a positive weight mixes vector
     /// similarity in (entries without an embedding score 0.0 here).
     pub vector: f32,
+    /// Weight of the 1-hop graph term: neighbours of strong hits get a
+    /// bonus proportional to edge weight × seed relevance. Default
+    /// `0.15` (active), but the term is exactly `0.0` when the store
+    /// holds no edges — bit-stable back-compat. Set `0.0` to disable
+    /// graph expansion entirely.
+    pub graph: f32,
 }
 
 impl Default for RankWeights {
@@ -30,6 +36,7 @@ impl Default for RankWeights {
             confidence: 0.15,
             tag: 0.05,
             vector: 0.0,
+            graph: 0.15,
         }
     }
 }
@@ -98,6 +105,10 @@ pub struct ScoreParts {
     /// `(c + 1) / 2`. `0.0` when the entry has no embedding, the query has
     /// no vector, or the dimensions mismatch.
     pub vector: f32,
+    /// 1-hop graph bonus in `[0, 1]`: strongest incoming/outgoing edge
+    /// (weight × seed relevance) from any pre-expansion hit. `0.0` for
+    /// seeds themselves' own term and whenever no edges exist.
+    pub graph: f32,
     /// Weighted combination clamped to `[0, 1]`.
     pub total: f32,
 }
@@ -163,7 +174,8 @@ pub fn combine(parts: &ScoreParts, weights: &RankWeights) -> f32 {
         + weights.recency * parts.recency
         + weights.confidence * parts.confidence
         + weights.tag * parts.tag
-        + weights.vector * parts.vector;
+        + weights.vector * parts.vector
+        + weights.graph * parts.graph;
     total.clamp(0.0, 1.0)
 }
 
@@ -199,10 +211,28 @@ pub fn score_hit_with_vector(
         confidence: confidence.clamp(0.0, 1.0),
         tag: tag.clamp(0.0, 1.0),
         vector,
+        graph: 0.0,
         total: 0.0,
     };
     let total = combine(&parts, &query.weights);
     ScoreParts { total, ..parts }
+}
+
+/// Re-score one entry with a graph bonus and/or a contradiction-decayed
+/// confidence: `total` becomes `combine(parts with graph)` and the
+/// confidence part reflects `effective_confidence_value` (already
+/// decayed by the caller). Pure; used by the store after edge expansion.
+#[must_use]
+pub fn rescore_with_graph(
+    mut parts: ScoreParts,
+    graph_bonus: f32,
+    effective_confidence_value: f32,
+    weights: &RankWeights,
+) -> ScoreParts {
+    parts.graph = graph_bonus.clamp(0.0, 1.0);
+    parts.confidence = effective_confidence_value.clamp(0.0, 1.0);
+    parts.total = combine(&parts, weights);
+    parts
 }
 
 /// Cosine similarity in `[-1, 1]`; `0.0` for empty, mismatched-dimension
@@ -297,6 +327,107 @@ pub fn normalize_text(text: &str) -> String {
     out.trim_end().to_owned()
 }
 
+/// Polarity heuristic for contradiction decay (honestly a heuristic):
+/// returns `Some(true)` when the text reads affirmative, `Some(false)`
+/// when it contains a negating word/verb (`never`, `not`, `no`,
+/// `nicht`, `kein*`, `nie`), `None` when no signal exists. Texts are
+/// tokenized on non-alphanumerics after lowercasing; a negating token
+/// anywhere flips the polarity — crude, documented, and only ever
+/// used to *lower* the older entry's confidence, never to delete.
+#[must_use]
+pub fn text_polarity(text: &str) -> Option<bool> {
+    let lowered = text.to_lowercase();
+    let mut saw_any = false;
+    for token in lowered.split(|c: char| !c.is_alphanumeric()) {
+        if token.is_empty() {
+            continue;
+        }
+        if is_negating_token(token) {
+            return Some(false);
+        }
+        saw_any = true;
+    }
+    if saw_any { Some(true) } else { None }
+}
+
+/// Negating tokens for [`text_polarity`] (English + German basics).
+/// `kein*` covers `kein/keine/keinen/keinem/keiner` via prefix.
+#[must_use]
+pub fn is_negating_token(token: &str) -> bool {
+    matches!(
+        token,
+        "never"
+            | "not"
+            | "no"
+            | "none"
+            | "cannot"
+            | "cant"
+            | "dont"
+            | "doesnt"
+            | "isnt"
+            | "wont"
+            | "shouldnt"
+            | "mustnt"
+            | "nirgends"
+            | "nichts"
+            | "niemals"
+            | "nie"
+            | "nicht"
+            | "kein"
+            | "keine"
+            | "keinen"
+            | "keinem"
+            | "keiner"
+            | "keines"
+    ) || token.starts_with("kein")
+}
+
+/// Whether two texts contradict under the polarity heuristic: same
+/// subject matter (shared normalized tokens) but opposite polarity.
+/// Requires a non-empty token overlap so unrelated negated notes do
+/// not decay each other. Honest heuristic — see [`text_polarity`].
+#[must_use]
+pub fn texts_contradict(a: &str, b: &str) -> bool {
+    let (Some(pa), Some(pb)) = (text_polarity(a), text_polarity(b)) else {
+        return false;
+    };
+    if pa == pb {
+        return false;
+    }
+    let ta: std::collections::HashSet<String> = normalized_tokens(a);
+    let tb: std::collections::HashSet<String> = normalized_tokens(b);
+    // Ignore negating tokens themselves in the overlap (they differ by
+    // construction); require at least 2 shared content tokens.
+    let shared = ta
+        .iter()
+        .filter(|t| tb.contains(*t) && !is_negating_token(t))
+        .count();
+    shared >= 2
+}
+
+fn normalized_tokens(text: &str) -> std::collections::HashSet<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Confidence multiplier an older entry suffers when a newer entry
+/// contradicts it: `0.5` per contradicting newer entry (compounded,
+/// floored at `0.05`). Pure helper for [`crate::store`].
+#[must_use]
+pub fn contradiction_decay_factor(contradictors: usize) -> f32 {
+    if contradictors == 0 {
+        return 1.0;
+    }
+    let mut factor = 1.0f32;
+    for _ in 0..contradictors {
+        factor *= 0.5;
+    }
+    factor.max(0.05)
+}
+
 /// FTS5 MATCH expression for a free-text query: each term quoted (so user
 /// input can never inject FTS5 syntax), joined with OR. Returns `None` for
 /// an effectively-empty query (caller then falls back to recency listing).
@@ -360,6 +491,7 @@ mod tests {
             confidence: 0.8,
             tag: 0.0,
             vector: 0.0,
+            graph: 0.0,
             total: 0.0,
         };
         let w = RankWeights::default();
@@ -371,6 +503,7 @@ mod tests {
             confidence: 2.0,
             tag: 2.0,
             vector: 2.0,
+            graph: 2.0,
         };
         assert_eq!(combine(&parts, &greedy), 1.0);
     }

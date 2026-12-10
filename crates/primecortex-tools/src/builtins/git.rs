@@ -114,6 +114,7 @@ impl Tool for GitStatusTool {
                 "additionalProperties": false
             }),
             requires_approval: false,
+            mutates: false,
         }
     }
 
@@ -167,6 +168,7 @@ impl Tool for GitDiffTool {
                 "additionalProperties": false
             }),
             requires_approval: false,
+            mutates: false,
         }
     }
 
@@ -262,6 +264,7 @@ impl Tool for GitLogTool {
                 "additionalProperties": false
             }),
             requires_approval: false,
+            mutates: false,
         }
     }
 
@@ -348,6 +351,7 @@ impl Tool for GitCommitTool {
                 "additionalProperties": false
             }),
             requires_approval: true,
+            mutates: true,
         }
     }
 

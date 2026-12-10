@@ -11,5 +11,7 @@ pub mod lifecycle;
 pub mod registry;
 
 pub use format::{SkillDocument, parse as parse_skill_md, render as render_skill_md};
-pub use lifecycle::{PROMOTION_THRESHOLD, extract_candidate, promote_if_better};
-pub use registry::{SkillRegistry, keyword_score};
+pub use lifecycle::{
+    PROMOTION_THRESHOLD, extract_candidate, extract_candidate_model_assisted, promote_if_better,
+};
+pub use registry::{SkillRegistry, keyword_score, skill_applies_to};

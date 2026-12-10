@@ -72,6 +72,7 @@ impl Tool for WebFetchTool {
                 "additionalProperties": false
             }),
             requires_approval: false,
+            mutates: false,
         }
     }
 
@@ -136,6 +137,7 @@ impl Tool for WebSearchTool {
                 "additionalProperties": false
             }),
             requires_approval: false,
+            mutates: false,
         }
     }
 

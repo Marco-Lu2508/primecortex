@@ -1162,3 +1162,300 @@ fn mcp_serve_answers_initialize_and_lists_tools() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&data);
 }
+
+/// Routing strict: two routes (fake worker + fake planner) via a temp
+/// config; `--fake` without config stays fake; a config with an
+/// unknown wire/provider fails loudly (never a silent fake).
+#[test]
+fn routing_two_routes_fake_and_broken_config_fails_loudly() {
+    let data = temp_data("routing-strict");
+    let cfg_path = data.join("routing.toml");
+    std::fs::write(
+        &cfg_path,
+        "[providers.fake]\nslug = \"fake\"\nwire = \"fake\"\nmodel = \"fake-model\"\napi_key_env = \"\"\n\n[providers.backup]\nslug = \"backup\"\nwire = \"fake\"\nmodel = \"backup-model\"\napi_key_env = \"\"\n\n[roles.worker]\nprovider = \"fake\"\nfallbacks = [\"backup\"]\n\n[roles.planner]\nprovider = \"backup\"\n",
+    )
+    .expect("routing config");
+
+    // --fake (no --config): stays the deterministic fake.
+    let out = run(&data, &["run", "--fake", "still fake"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout(&out).contains("ready"));
+
+    // --config with two routes: worker route builds via registry.
+    let out = run(
+        &data,
+        &[
+            "run",
+            "--fake",
+            "--config",
+            cfg_path.to_str().expect("utf8"),
+            "routed fake",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout(&out).contains("ready"));
+
+    // data-dir/routing.toml is picked up without --config too.
+    let out = run(&data, &["doctor"]);
+    assert!(out.status.success());
+    assert!(
+        stdout(&out).contains("route[planner"),
+        "doctor must show routes: {}",
+        stdout(&out)
+    );
+
+    // Unknown wire: loud failure, no turn, no silent fake.
+    let bad = data.join("bad.toml");
+    std::fs::write(
+        &bad,
+        "[providers.x]\nslug = \"x\"\nwire = \"warp_drive\"\nmodel = \"m\"\n\n[roles.worker]\nprovider = \"x\"\n",
+    )
+    .expect("bad config");
+    let out = run(
+        &data,
+        &[
+            "run",
+            "--config",
+            bad.to_str().expect("utf8"),
+            "must not run",
+        ],
+    );
+    assert!(!out.status.success(), "unknown wire must fail");
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        err.contains("routing config") && err.contains("bad.toml"),
+        "loud error expected: {err}"
+    );
+
+    // Unknown provider in a role: loud failure at load time.
+    let bad2 = data.join("bad2.toml");
+    std::fs::write(
+        &bad2,
+        "[providers.x]\nslug = \"x\"\nwire = \"fake\"\nmodel = \"m\"\n\n[roles.worker]\nprovider = \"missing\"\n",
+    )
+    .expect("bad2 config");
+    let out = run(
+        &data,
+        &[
+            "run",
+            "--config",
+            bad2.to_str().expect("utf8"),
+            "must not run",
+        ],
+    );
+    assert!(!out.status.success(), "unknown provider must fail");
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// Skills per-project scoping through the CLI: a skill scoped to the
+/// workspace dir selects there, not elsewhere; a global skill selects
+/// everywhere.
+#[test]
+fn skills_scoping_filters_by_cwd() {
+    let data = temp_data("skills-scope");
+    let work = data.join("proj");
+    std::fs::create_dir_all(work.join("skills-proj")).expect("mkdir");
+    let skill_root = data.join("skills");
+    for (name, scope_line) in [
+        (
+            "proj-deploy",
+            format!("scope: {}\n", work.to_string_lossy()),
+        ),
+        ("global-deploy", String::new()),
+    ] {
+        let dir = skill_root.join(name);
+        std::fs::create_dir_all(&dir).expect("mkdir skill");
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!(
+                "---\nname: {name}\ndescription: deploy helper\nwhen_to_use: deploy now\nversion: 1\nstatus: active\n{scope_line}---\nDeploy steps.\n"
+            ),
+        )
+        .expect("write skill");
+    }
+
+    // Inside the scoped project: both skills match.
+    let out = Command::new(bin())
+        .env_remove("PRIMECORTEX_API_KEY")
+        .args([
+            "skills",
+            "select",
+            "please deploy now",
+            "--cwd",
+            work.to_str().expect("path"),
+            "--data-dir",
+            data.to_str().expect("path"),
+        ])
+        .output()
+        .expect("spawn select in proj");
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        text.contains("proj-deploy"),
+        "scoped skill must match in its project: {text}"
+    );
+    assert!(
+        text.contains("global-deploy"),
+        "global skill must match: {text}"
+    );
+
+    // Outside: only the global skill matches.
+    let elsewhere = temp_data("skills-scope-elsewhere");
+    let out = Command::new(bin())
+        .env_remove("PRIMECORTEX_API_KEY")
+        .args([
+            "skills",
+            "select",
+            "please deploy now",
+            "--cwd",
+            elsewhere.to_str().expect("path"),
+            "--data-dir",
+            data.to_str().expect("path"),
+        ])
+        .output()
+        .expect("spawn select elsewhere");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        !text.contains("proj-deploy"),
+        "scoped skill must be filtered elsewhere: {text}"
+    );
+    assert!(
+        text.contains("global-deploy"),
+        "global skill applies everywhere: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&elsewhere);
+}
+
+/// `goal` lifecycle through the binary: set (runs a turn), show,
+/// clear — persisted across processes in the session store.
+#[test]
+fn goal_persists_shows_and_clears() {
+    let data = temp_data("goal");
+    let out = run(&data, &["goal", "--fake", "ship the release checklist"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("ready"), "fake goal turn: {text}");
+    assert!(
+        text.contains("goal: ship the release checklist"),
+        "goal echo: {text}"
+    );
+
+    let out = run(&data, &["goal", "show"]);
+    assert!(out.status.success());
+    assert!(
+        stdout(&out).contains("ship the release checklist"),
+        "goal show: {}",
+        stdout(&out)
+    );
+
+    let out = run(&data, &["goal", "clear"]);
+    assert!(out.status.success());
+    let out = run(&data, &["goal", "show"]);
+    assert!(
+        stdout(&out).contains("no goal set"),
+        "cleared: {}",
+        stdout(&out)
+    );
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// `wave` with the fake provider: structured JSON outcomes, two
+/// completed children.
+#[test]
+fn wave_runs_fake_children_and_prints_json() {
+    let data = temp_data("wave");
+    let out = run(&data, &["wave", "--fake", "--agents", "2", "do the thing"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    let doc: serde_json::Value = serde_json::from_str(&text).expect("wave JSON");
+    assert_eq!(doc["completed"], serde_json::json!(2), "doc: {doc}");
+    assert_eq!(doc["failed"], serde_json::json!(0));
+    assert_eq!(doc["outcomes"].as_array().expect("outcomes").len(), 2);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// `rollback` CLI: list empty honestly; with a checkpoint created by
+/// the store API it lists and restores.
+#[test]
+fn rollback_lists_and_restores_checkpoint() {
+    let data = temp_data("rollback");
+    let work = temp_data("rollback-work");
+    let out = Command::new(bin())
+        .env_remove("PRIMECORTEX_API_KEY")
+        .args([
+            "rollback",
+            "--cwd",
+            work.to_str().expect("path"),
+            "--data-dir",
+            data.to_str().expect("path"),
+        ])
+        .output()
+        .expect("spawn rollback list");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout2(&out).contains("no checkpoints"),
+        "{}",
+        stdout2(&out)
+    );
+
+    // Create a checkpoint via the public store (same layout the CLI reads).
+    std::fs::write(work.join("note.txt"), "v1").expect("seed");
+    let store = primecortex_core::CheckpointStore::new(&work);
+    let manifest = store
+        .snapshot("s-rollback", "fs.write", &["note.txt".to_owned()])
+        .expect("snapshot");
+    std::fs::write(work.join("note.txt"), "v2").expect("mutate");
+
+    let out = Command::new(bin())
+        .env_remove("PRIMECORTEX_API_KEY")
+        .args([
+            "rollback",
+            "--session",
+            "s-rollback",
+            "--latest",
+            "--cwd",
+            work.to_str().expect("path"),
+            "--data-dir",
+            data.to_str().expect("path"),
+        ])
+        .output()
+        .expect("spawn rollback latest");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout2(&out).contains("rolled back"), "{}", stdout2(&out));
+    assert_eq!(
+        std::fs::read_to_string(work.join("note.txt")).expect("read"),
+        "v1"
+    );
+    let _ = manifest;
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+fn stdout2(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}

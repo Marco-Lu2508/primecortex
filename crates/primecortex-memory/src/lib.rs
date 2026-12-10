@@ -13,8 +13,9 @@ pub mod store;
 
 pub use graph::{Relation, RelationKind};
 pub use rank::{
-    RankWeights, RecallQuery, ScoreParts, ScoredEntry, cosine_similarity, decay_factor,
-    effective_confidence, fts_match_query, normalize_bm25, normalize_text, passes_tag_filter,
-    recency_score, score_hit, score_hit_with_vector, tag_overlap,
+    RankWeights, RecallQuery, ScoreParts, ScoredEntry, contradiction_decay_factor,
+    cosine_similarity, decay_factor, effective_confidence, fts_match_query, is_negating_token,
+    normalize_bm25, normalize_text, passes_tag_filter, recency_score, rescore_with_graph,
+    score_hit, score_hit_with_vector, tag_overlap, text_polarity, texts_contradict,
 };
 pub use store::{DEDUP_BOOST, MemoryStore, REINFORCE_STEP};

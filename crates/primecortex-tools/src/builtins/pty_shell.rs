@@ -321,6 +321,7 @@ impl Tool for ShellOpenTool {
                 "additionalProperties": false
             }),
             requires_approval: true,
+            mutates: false,
         }
     }
 
@@ -385,6 +386,7 @@ impl Tool for ShellWriteTool {
                 "additionalProperties": false
             }),
             requires_approval: true,
+            mutates: false,
         }
     }
 
@@ -436,6 +438,7 @@ impl Tool for ShellReadTool {
                 "additionalProperties": false
             }),
             requires_approval: false,
+            mutates: false,
         }
     }
 
@@ -525,6 +528,7 @@ impl Tool for ShellKillTool {
                 "additionalProperties": false
             }),
             requires_approval: false,
+            mutates: false,
         }
     }
 

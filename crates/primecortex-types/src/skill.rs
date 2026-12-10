@@ -25,6 +25,12 @@ pub struct Skill {
     pub instructions: String,
     /// Lifecycle status.
     pub status: SkillStatus,
+    /// Per-project scoping: `Some("*")` (or `None`, legacy) means the
+    /// skill applies in every project; `Some("<dir>")` restricts it to
+    /// that project directory (matched against the session cwd, see
+    /// `primecortex_skills::skill_applies_to`). `None` = global.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
     /// Eval score from the last promotion run (0.0–1.0), when known.
     #[serde(default)]
     pub eval_score: Option<f32>,
@@ -43,6 +49,7 @@ impl Skill {
             description: description.into(),
             instructions: instructions.into(),
             status: SkillStatus::Candidate,
+            scope: None,
             eval_score: None,
         }
     }
@@ -51,6 +58,33 @@ impl Skill {
     #[must_use]
     pub const fn is_usable(&self) -> bool {
         matches!(self.status, SkillStatus::Active)
+    }
+
+    /// Whether this skill is project-scoped (a non-`*` scope is set).
+    #[must_use]
+    pub fn is_project_scoped(&self) -> bool {
+        self.scope.as_deref().is_some_and(|s| s != "*")
+    }
+
+    /// Whether this skill applies in project directory `cwd`: global
+    /// skills (`None`/`"*"`/empty scope) apply everywhere; a scoped
+    /// skill applies when `cwd` equals its scope or sits inside it
+    /// (path-prefix on components, case-sensitive as on Linux).
+    #[must_use]
+    pub fn applies_to(&self, cwd: &str) -> bool {
+        match self.scope.as_deref() {
+            None | Some("*") | Some("") => true,
+            Some(scope) => {
+                let scope = scope.trim_end_matches('/');
+                if scope.is_empty() {
+                    return true;
+                }
+                cwd == scope
+                    || cwd
+                        .strip_prefix(scope)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            }
+        }
     }
 }
 

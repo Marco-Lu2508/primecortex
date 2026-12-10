@@ -43,6 +43,17 @@ pub struct AgentConfig {
     /// `pre_compact` path applies unless a [`Compactor`] is attached
     /// via [`Agent::with_compactor`].
     pub compaction: CompactionConfig,
+    /// Personality preset name (`default` = built-in prompt; any other
+    /// name reads the custom personality file, see
+    /// [`crate::context::resolve_personality`]). The effective system
+    /// prompt is `personality prefix + session context files`
+    /// (SOUL.md first) whenever a `ToolContext` cwd is known.
+    pub personality: String,
+    /// Checkpoint mutations before dispatch (`true` = snapshot
+    /// affected paths of `mutates` tools under
+    /// `<cwd>/.primecortex/checkpoints/<session>/…`). Default `true`;
+    /// races are impossible (snapshot is synchronous, pre-dispatch).
+    pub checkpoints: bool,
 }
 
 impl Default for AgentConfig {
@@ -52,6 +63,8 @@ impl Default for AgentConfig {
             reasoning_effort: "max".to_owned(),
             guardrails: Guardrails::default(),
             compaction: CompactionConfig::default(),
+            personality: "default".to_owned(),
+            checkpoints: true,
         }
     }
 }
@@ -243,7 +256,19 @@ impl Agent {
         ctx: &ToolContext,
         cancel: CancellationToken,
     ) -> Result<TurnOutcome> {
-        history.push(Message::user(user_text));
+        // Session-start context (SOUL.md first) + personality prefix
+        // shape the system prompt for this turn; `@`-references in the
+        // user text expand inline before the model sees them. Both are
+        // cwd-scoped and failure-tolerant (missing files = no context).
+        let user_text = user_text.into();
+        let context = crate::context::collect_context_files(&ctx.cwd);
+        let system = crate::context::effective_system_prompt(
+            &self.cfg.personality,
+            &self.cfg.system,
+            &context,
+        );
+        let expanded = crate::context::expand_at_references(&user_text, &ctx.cwd, None).await;
+        history.push(Message::user(expanded));
         self.hooks.session_start(&ctx.session_id);
         let mut all_text = String::new();
         let mut tools_run: Vec<String> = Vec::new();
@@ -293,7 +318,7 @@ impl Agent {
                 return Err(err);
             }
             let req = CompletionRequest {
-                system: self.cfg.system.clone(),
+                system: system.clone(),
                 messages: history.clone(),
                 tools: self.tools.definitions(),
                 reasoning_effort: self.cfg.reasoning_effort.clone(),
@@ -497,6 +522,11 @@ impl Agent {
                         call.name
                     )),
                     (GuardrailDecision::Allow, _) => {
+                        self.snapshot_before_dispatch(
+                            ctx,
+                            call,
+                            def.as_ref().is_some_and(|d| d.mutates),
+                        );
                         self.dispatch_observed(ctx, call, &cancel).await
                     }
                     (GuardrailDecision::NeedsApproval, _) => {
@@ -524,6 +554,11 @@ impl Agent {
                             });
                         }
                         if approved {
+                            self.snapshot_before_dispatch(
+                                ctx,
+                                call,
+                                def.as_ref().is_some_and(|d| d.mutates),
+                            );
                             self.dispatch_observed(ctx, call, &cancel).await
                         } else {
                             primecortex_types::ToolOutput::error(format!(
@@ -603,6 +638,26 @@ impl Agent {
             usage: usage.usage(),
             cancelled: cancel.is_cancelled(),
         })
+    }
+
+    /// Snapshot affected paths before a mutating dispatch (best
+    /// effort: a disk failure is logged on stderr and never blocks
+    /// the tool — checkpoints are a safety net, not a gate).
+    fn snapshot_before_dispatch(&self, ctx: &ToolContext, call: &ToolCall, mutates: bool) {
+        if !self.cfg.checkpoints || !mutates {
+            return;
+        }
+        let paths = crate::checkpoint::affected_paths(&call.name, &call.arguments);
+        if paths.is_empty() {
+            return;
+        }
+        let store = crate::checkpoint::CheckpointStore::new(&ctx.cwd);
+        if let Err(e) = store.snapshot(&ctx.session_id, &call.name, &paths) {
+            eprintln!(
+                "primecortex: checkpoint before {} failed (continuing): {e}",
+                call.name
+            );
+        }
     }
 
     /// Dispatch one tool call with observer notifications, honouring
@@ -1384,5 +1439,148 @@ mod tests {
             matches!(err, PrimeCortexError::PermissionDenied(_)),
             "{err:?}"
         );
+    }
+    #[tokio::test]
+    async fn mutating_tool_snapshots_checkpoint_before_dispatch() {
+        use primecortex_tools::builtins::WriteFileTool;
+        let dir = temp_dir("checkpoint-loop");
+        std::fs::write(dir.join("note.txt"), "before").expect("seed");
+        // Scripted provider: exactly one fs.write, then plain text
+        // (FakeProvider would re-emit the call every step and stack
+        // 25 checkpoints, hiding which one precedes the dispatch).
+        struct WriteOnce(std::sync::atomic::AtomicBool);
+        #[async_trait::async_trait]
+        impl Provider for WriteOnce {
+            fn slug(&self) -> &str {
+                "write-once"
+            }
+            fn default_model(&self) -> &str {
+                "write-once-model"
+            }
+            async fn stream(
+                &self,
+                _req: CompletionRequest,
+            ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>>
+            {
+                use std::sync::atomic::Ordering;
+                let mut events = Vec::new();
+                if self.0.swap(true, Ordering::SeqCst) {
+                    events.push(Ok(ProviderEvent::TextDelta("done".to_owned())));
+                } else {
+                    events.push(Ok(ProviderEvent::ToolCall(
+                        primecortex_provider::ToolCallRequest {
+                            id: "c1".into(),
+                            name: "fs.write".into(),
+                            arguments: serde_json::json!({ "path": "note.txt", "content": "after" }),
+                        },
+                    )));
+                }
+                events.push(Ok(ProviderEvent::Done {
+                    finish_reason: "stop".to_owned(),
+                    prompt_tokens: Some(1),
+                    completion_tokens: Some(1),
+                }));
+                Ok(Box::pin(futures::stream::iter(events)))
+            }
+        }
+        let fake = WriteOnce(std::sync::atomic::AtomicBool::new(false));
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(WriteFileTool));
+        let agent = Agent::new(Arc::new(fake), Arc::new(reg), AgentConfig::default());
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-checkpoint".into(),
+        };
+        let mut history = Vec::new();
+        let _out = agent
+            .run_turn(&mut history, "write it", &ctx)
+            .await
+            .expect("turn");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("note.txt")).expect("read"),
+            "after"
+        );
+        let store = crate::checkpoint::CheckpointStore::new(&dir);
+        let listed = store.list("s-checkpoint").expect("list checkpoints");
+        assert!(
+            !listed.is_empty(),
+            "a checkpoint must exist before fs.write dispatched"
+        );
+        // Rollback restores the pre-write content.
+        let id = listed[0].id.clone();
+        store.restore("s-checkpoint", &id).expect("rollback");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("note.txt")).expect("read"),
+            "before"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn soul_and_context_files_reach_the_system_prompt() {
+        use std::sync::Mutex;
+        let dir = temp_dir("soul-prompt");
+        std::fs::write(dir.join("SOUL.md"), "SOUL-IDENTITY-TEXT").expect("soul");
+        std::fs::write(dir.join("AGENTS.md"), "AGENTS-RULES-TEXT").expect("agents");
+        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        struct CapProvider(Arc<Mutex<Vec<String>>>);
+        #[async_trait::async_trait]
+        impl Provider for CapProvider {
+            fn slug(&self) -> &str {
+                "cap"
+            }
+            fn default_model(&self) -> &str {
+                "cap-model"
+            }
+            async fn stream(
+                &self,
+                req: CompletionRequest,
+            ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>>
+            {
+                if let Ok(mut g) = self.0.lock() {
+                    g.push(req.system.clone());
+                }
+                let events = vec![
+                    Ok(ProviderEvent::TextDelta("ok".to_owned())),
+                    Ok(ProviderEvent::Done {
+                        finish_reason: "stop".to_owned(),
+                        prompt_tokens: Some(1),
+                        completion_tokens: Some(1),
+                    }),
+                ];
+                Ok(Box::pin(futures::stream::iter(events)))
+            }
+        }
+        let agent = Agent::new(
+            Arc::new(CapProvider(Arc::clone(&captured))),
+            registry(),
+            AgentConfig::default(),
+        );
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-soul".into(),
+        };
+        let mut history = Vec::new();
+        let _ = agent
+            .run_turn(&mut history, "hi", &ctx)
+            .await
+            .expect("turn");
+        let seen = captured.lock().expect("captured").clone();
+        assert!(!seen.is_empty(), "provider must have been called");
+        let system = &seen[0];
+        assert!(
+            system.contains("SOUL-IDENTITY-TEXT"),
+            "SOUL must reach system prompt: {system}"
+        );
+        assert!(
+            system.contains("AGENTS-RULES-TEXT"),
+            "AGENTS.md must reach system prompt: {system}"
+        );
+        assert!(
+            system.find("SOUL-IDENTITY-TEXT").expect("soul")
+                < system.find("AGENTS-RULES-TEXT").expect("agents"),
+            "SOUL must come before AGENTS.md: {system}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
