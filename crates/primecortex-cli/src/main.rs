@@ -141,6 +141,8 @@ struct Flags {
     score: Option<f32>,
     save: bool,
     interval: Option<u64>,
+    max_concurrent: Option<usize>,
+    catch_up: Option<String>,
     acp: bool,
 }
 
@@ -201,6 +203,14 @@ fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
                 i += 1;
                 flags.interval = args.get(i).and_then(|v| v.parse().ok());
             }
+            "--max-concurrent" => {
+                i += 1;
+                flags.max_concurrent = args.get(i).and_then(|v| v.parse().ok());
+            }
+            "--catch-up" => {
+                i += 1;
+                flags.catch_up = args.get(i).cloned();
+            }
             "--approve-all" => flags.approve_all = true,
             "--deny-gated" => flags.deny_gated = true,
             "--fake" => flags.fake = true,
@@ -231,6 +241,10 @@ fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
                     flags.score = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--interval=") {
                     flags.interval = v.parse().ok();
+                } else if let Some(v) = other.strip_prefix("--max-concurrent=") {
+                    flags.max_concurrent = v.parse().ok();
+                } else if let Some(v) = other.strip_prefix("--catch-up=") {
+                    flags.catch_up = Some(v.to_owned());
                 } else if other == "--" {
                     // everything after is positional
                     flags.positional.extend_from_slice(&args[i + 1..]);
@@ -1349,24 +1363,36 @@ async fn cmd_schedule(args: &[String]) -> anyhow::Result<()> {
         }
         "run" => {
             // Foreground ticker: fire due jobs every --interval seconds
-            // (default 30) as agent turns. Deny-by-default approver
+            // (default 30) as agent turns, up to --max-concurrent
+            // (default 4) in parallel. Deny-by-default approver
             // (gated tools refused) unless --approve-all is given.
-            // Run history persists into schedule.json (last_run/status).
+            // Run history persists into schedule.json (last_run/status,
+            // rotated to the newest 20 runs per job).
+            // Catch-up (--catch-up skip|once|catch-up, default once):
+            // slots missed while the ticker was down fire once for the
+            // whole stretch instead of bursting or vanishing.
             let interval_secs = flags.interval.unwrap_or(30);
             if interval_secs == 0 {
                 eprintln!("schedule run: --interval must be >= 1 second");
                 std::process::exit(2);
             }
+            let catch_up = match flags.catch_up.as_deref() {
+                Some(text) => primecortex_orchestrate::CatchUpPolicy::parse(text)
+                    .map_err(|e| anyhow::anyhow!("--catch-up: {e}"))?,
+                None => primecortex_orchestrate::CatchUpPolicy::FireOnce,
+            };
             primecortex_cli::run_schedule_ticker(
                 registry,
-                primecortex_cli::TickerConfig {
-                    provider: pick_provider(flags.model.as_deref(), flags.fake),
-                    tools: std::sync::Arc::new(primecortex_tools::builtin_registry()),
-                    cfg: agent_config(flags.reasoning.as_deref()),
-                    approver: approver_for(flags.approve_all, flags.deny_gated),
-                    default_cwd: cwd(&flags),
-                    interval: std::time::Duration::from_secs(interval_secs),
-                },
+                primecortex_cli::TickerConfig::new(
+                    pick_provider(flags.model.as_deref(), flags.fake),
+                    std::sync::Arc::new(primecortex_tools::builtin_registry()),
+                    agent_config(flags.reasoning.as_deref()),
+                    approver_for(flags.approve_all, flags.deny_gated),
+                    cwd(&flags),
+                    std::time::Duration::from_secs(interval_secs),
+                )
+                .with_concurrency(flags.max_concurrent)
+                .with_catch_up(catch_up),
             )
             .await?;
             Ok(())
@@ -1393,7 +1419,7 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   doctor [--online] [--data-dir DIR]\n\
   memory recall \"<query>\" [--limit N]|add [--kind fact|preference|lesson|procedure] \"<text>\"|lessons|list\n\
   skills list|select \"<prompt>\"|promote <name> --score E|show <name>\n\
-  schedule list|next|add \"<label>\" \"<cron>\" \"<zone>\" \"<prompt>\"|run [--interval SECONDS] [--approve-all|--deny-gated] [--data-dir DIR] [--fake]\n\
+  schedule list|next|add \"<label>\" \"<cron>\" \"<zone>\" \"<prompt>\"|run [--interval SECONDS] [--max-concurrent N] [--catch-up skip|once|catch-up] [--approve-all|--deny-gated] [--data-dir DIR] [--fake]\n\
   eval|bench|serve [--acp] [...flags]|acp [...flags]   (ACP stdio server; Dirigent launches `serve --acp`)\n\
 Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_PROVIDER, PRIMECORTEX_REASONING, PRIMECORTEX_DATA_DIR";
 

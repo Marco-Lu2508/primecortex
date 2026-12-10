@@ -365,9 +365,9 @@ struct SessionState {
 /// there and `session/load`/`session/resume` restore histories that
 /// were written by an earlier process over the same store. The wire
 /// session id stays the host's string; the store key is a stable
-/// UUID derived from it (see `store_session_id`), and the wire id is
-/// kept in the persisted session title so the mapping survives a
-/// restart without side tables.
+/// UUID, and the wire-id → session mapping lives in the store's
+/// indexed `acp_sessions` secondary index, so lookups are O(1)
+/// instead of a full session-list scan per turn.
 pub struct AcpServer {
     agent: Arc<Agent>,
     cwd: String,
@@ -482,14 +482,15 @@ impl AcpServer {
         self.store.is_some()
     }
 
-    /// Stable lookup marker stored in the persisted session title.
+    /// Human-readable title stored in the persisted session row.
     ///
     /// Format: `acp:<wire-id>\u{1f}<first user text, truncated>`. The
     /// unit-separator sentinel can never appear in a host session id,
-    /// so a store row for one wire id can never match another. Looking
-    /// rows up by this marker (instead of deriving a hash of the wire
-    /// id) keeps the mapping exact across processes with no extra
-    /// table and no hash-collision surface.
+    /// so the title stays unambiguous as a fallback/legacy marker.
+    /// The authoritative wire-id → session mapping is the indexed
+    /// `acp_sessions` table in [`SessionStore`] (see
+    /// `find_by_wire_id`); the migration backfills it from this
+    /// marker for pre-hardening databases.
     fn store_title(wire_id: &str, history: &[Message]) -> String {
         let first_user: String = history
             .iter()
@@ -502,19 +503,14 @@ impl AcpServer {
         format!("acp:{wire_id}\u{1f}{first_user}")
     }
 
-    fn store_marker(wire_id: &str) -> String {
-        format!("acp:{wire_id}\u{1f}")
-    }
-
     /// Find the persisted `(Session, history)` for a wire id, if any.
+    ///
+    /// Indexed O(1) lookup via `SessionStore::find_by_wire_id`
+    /// (secondary index in `primecortex-core`, migrated + backfilled
+    /// at open); the legacy title-marker scan is gone.
     fn find_stored(&self, wire_id: &str) -> Option<(Session, Vec<Message>)> {
         let store = self.store.as_ref()?;
-        let marker = Self::store_marker(wire_id);
-        let sessions = store.list().ok()?;
-        let row = sessions
-            .iter()
-            .find(|s| s.title.as_deref().is_some_and(|t| t.starts_with(&marker)))?;
-        store.load(row.id).ok()
+        store.find_by_wire_id(wire_id).ok().flatten()
     }
 
     /// Persist one finished turn (best-effort: never fails the turn).
@@ -522,26 +518,40 @@ impl AcpServer {
         let Some(store) = self.store.as_ref() else {
             return;
         };
-        let marker = Self::store_marker(wire_id);
-        let mut session = store
-            .list()
-            .ok()
-            .and_then(|rows| {
-                rows.into_iter()
-                    .find(|s| s.title.as_deref().is_some_and(|t| t.starts_with(&marker)))
-            })
-            .unwrap_or_else(|| {
-                Session::new_draft(
-                    self.provider_slug.clone(),
-                    self.provider_model.clone(),
-                    cwd.to_owned(),
-                )
-            });
+        // Reuse the mapped row when present (indexed lookup); create
+        // a fresh draft only for wire ids that never went through
+        // session/new (direct session/prompt on a fresh process).
+        let mut session = match self.find_stored(wire_id) {
+            Some((stored, _)) => stored,
+            None => Session::new_draft(
+                self.provider_slug.clone(),
+                self.provider_model.clone(),
+                cwd.to_owned(),
+            ),
+        };
         session.title = Some(Self::store_title(wire_id, history));
         session.cwd = cwd.to_owned();
         session.state = PersistedSessionState::Idle;
         session.updated_at = chrono::Utc::now().timestamp();
-        let _ = store.save(&session, history);
+        if store.save(&session, history).is_ok() {
+            let _ = store.set_wire_id(wire_id, session.id);
+        }
+    }
+
+    /// Persist an empty marker row for a fresh `session/new` (so a
+    /// session with no prompt yet survives a restart and
+    /// `session/load` does not fail with `-32602`). Best-effort:
+    /// persistence must never fail `session/new` either.
+    fn persist_new_session(&self, wire_id: &str, cwd: &str) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let template = Session::new_draft(
+            self.provider_slug.clone(),
+            self.provider_model.clone(),
+            cwd.to_owned(),
+        );
+        let _ = store.ensure_wire_session(wire_id, &template);
     }
 
     /// Restore a persisted session into the in-memory map (if not
@@ -700,9 +710,12 @@ impl AcpServer {
             let mut guard = self.sessions.lock().await;
             let state = guard.entry(sid.clone()).or_default();
             if cwd.is_some() {
-                state.cwd = cwd;
+                state.cwd = cwd.clone();
             }
         }
+        // Durable marker: persist an (empty) row now so this session
+        // loads after a restart even before its first prompt.
+        self.persist_new_session(&sid, cwd.as_deref().unwrap_or(&self.cwd));
         self.emit(AcpEvent::SessionState {
             session_id: sid.clone(),
             state: "idle".to_owned(),
@@ -1963,6 +1976,73 @@ mod tests {
             missing.pointer("/error/code").and_then(|v| v.as_i64()),
             Some(-32602),
             "{missing}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn empty_session_new_survives_restart() {
+        use primecortex_core::SessionStore;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pc-acp-empty-{}-{}",
+            std::process::id(),
+            uuid_for_test()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db = dir.join("acp.db");
+
+        // Server 1: session/new only — no prompt at all — then drop.
+        let wire_id = {
+            let store = Arc::new(SessionStore::open(&db).expect("open store 1"));
+            let server = server().with_session_store(store);
+            let out = server
+                .handle(&rpc(
+                    1,
+                    "session/new",
+                    serde_json::json!({"sessionId": "never-prompted", "cwd": "/tmp"}),
+                ))
+                .await;
+            assert_eq!(
+                out.pointer("/result/sessionId").and_then(|v| v.as_str()),
+                Some("pc-never-prompted"),
+                "{out}"
+            );
+            "pc-never-prompted".to_owned()
+        };
+
+        // Server 2 (restart): load + resume succeed on the empty
+        // session instead of -32602, and a first prompt then works.
+        let store2 = Arc::new(SessionStore::open(&db).expect("reopen store"));
+        let server2 = server().with_session_store(store2);
+        let loaded = server2
+            .handle(&rpc(
+                2,
+                "session/load",
+                serde_json::json!({"sessionId": wire_id}),
+            ))
+            .await;
+        assert_eq!(loaded.pointer("/error"), None, "load empty: {loaded}");
+        let resumed = server2
+            .handle(&rpc(
+                3,
+                "session/resume",
+                serde_json::json!({"sessionId": wire_id}),
+            ))
+            .await;
+        assert_eq!(resumed.pointer("/error"), None, "resume empty: {resumed}");
+        let prompted = server2
+            .handle(&rpc(
+                4,
+                "session/prompt",
+                serde_json::json!({"sessionId": wire_id, "prompt": "first after restart"}),
+            ))
+            .await;
+        assert_eq!(
+            prompted.pointer("/result/text").and_then(|v| v.as_str()),
+            Some("acp hello"),
+            "{prompted}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
