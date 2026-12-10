@@ -1608,6 +1608,24 @@ fn fmt_ts(ts: i64) -> String {
     )
 }
 
+/// One tool-effect ledger row as a single greppable line (shared by
+/// `sessions ledger` and the ledger section of `sessions replay`).
+fn print_ledger_entry(entry: &primecortex_core::session_store::LedgerEntry) {
+    println!(
+        "#{} turn={} {} {} key={} args_hash={} result_hash={} hash={} prev_hash={} at={}",
+        entry.seq,
+        entry.turn_index,
+        entry.tool,
+        entry.status,
+        entry.effect_key,
+        entry.args_hash,
+        entry.result_hash.as_deref().unwrap_or("-"),
+        entry.hash,
+        entry.prev_hash,
+        fmt_ts(entry.created_at)
+    );
+}
+
 fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("");
     let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
@@ -1875,6 +1893,105 @@ fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        "ledger" => {
+            let id_text = flags
+                .positional
+                .first()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("usage: sessions ledger <id> [--limit N]"))?;
+            let id = parse_session_id(&id_text)?;
+            // Load first so an unknown session is a loud NotFound,
+            // not an empty-looking ledger.
+            store.load(id).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let limit = flags.limit.unwrap_or(200);
+            let entries = store
+                .ledger_entries(id, limit)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            if entries.is_empty() {
+                println!("no tool-effect ledger entries for {id}");
+                return Ok(());
+            }
+            for entry in &entries {
+                print_ledger_entry(entry);
+            }
+            Ok(())
+        }
+        "verify" => {
+            let id_text = flags
+                .positional
+                .first()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("usage: sessions verify <id>"))?;
+            let id = parse_session_id(&id_text)?;
+            let report = store
+                .ledger_verify(id)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            match report.broken_seq {
+                Some(seq) => println!(
+                    "ledger chain BROKEN at seq {seq}: {} entries checked, {} pending",
+                    report.checked,
+                    report.pending_seqs.len()
+                ),
+                None => println!(
+                    "ledger chain ok: {} entries checked, {} pending",
+                    report.checked,
+                    report.pending_seqs.len()
+                ),
+            }
+            if !report.pending_seqs.is_empty() {
+                let entries = store
+                    .ledger_entries(id, 100_000)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                for entry in entries.iter().filter(|e| e.status == "pending") {
+                    println!(
+                        "pending (crash suspect — effect outcome unknown): seq {} key={} tool={} turn={}",
+                        entry.seq, entry.effect_key, entry.tool, entry.turn_index
+                    );
+                }
+            }
+            // Scriptable verdict: exit 1 on a broken chain OR any
+            // pending (unfinalized) effect; 0 only when fully clean.
+            if !report.chain_ok || !report.pending_seqs.is_empty() {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        "replay" => {
+            let id_text = flags
+                .positional
+                .first()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("usage: sessions replay <id> [--limit N]"))?;
+            let id = parse_session_id(&id_text)?;
+            let (_session, messages) = store.load(id).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let limit = flags.limit.unwrap_or(1000);
+            let entries = store
+                .ledger_entries(id, limit)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            // Dry inspection only: replay prints what was recorded,
+            // in recorded order — logged tool effects are NEVER
+            // re-executed here.
+            println!("replay {id} (dry inspection — tool effects are NOT re-executed)");
+            println!(
+                "== tool-effect ledger ({} entries, seq order) ==",
+                entries.len()
+            );
+            if entries.is_empty() {
+                println!("(no ledger entries)");
+            }
+            for entry in &entries {
+                print_ledger_entry(entry);
+            }
+            println!("== transcript ({} messages, seq order) ==", messages.len());
+            for (i, m) in messages.iter().enumerate() {
+                println!(
+                    "[{i}] {}: {}",
+                    primecortex_cli::role_label(m.role),
+                    m.plain_text().replace('\n', " ")
+                );
+            }
+            Ok(())
+        }
         "resume" => {
             // Handled by the async repl path in main dispatch; kept here
             // for a clear message when invoked through this fn.
@@ -1883,7 +2000,7 @@ fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
         }
         other => {
             eprintln!(
-                "unknown sessions subcommand: {other}\nusage: primecortex sessions list|show <id>|resume <id>|fork <id> [--at N]|delete <id>|export <id> [--format md|jsonl|transcript-json]|grep \"<query>\" [--limit N] [--role user|assistant|system|tool]|tree [--max-depth N]"
+                "unknown sessions subcommand: {other}\nusage: primecortex sessions list|show <id>|resume <id>|fork <id> [--at N]|delete <id>|export <id> [--format md|jsonl|transcript-json]|grep \"<query>\" [--limit N] [--role user|assistant|system|tool]|tree [--max-depth N]|ledger <id> [--limit N]|verify <id>|replay <id> [--limit N]"
             );
             std::process::exit(2);
         }
@@ -4656,7 +4773,7 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   run \"<prompt>\" [--cwd DIR] [--model M] [--reasoning E] [--role R] [--config FILE] [--max-context-tokens N] [--keep-recent N] [--approve-all|--deny-gated] [--data-dir DIR] [--fake] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD]\n\
   repl|chat [<session-id>] [--cwd DIR] [--model M] [--role R] [--config FILE] [--max-context-tokens N] [--data-dir DIR]   (alias: sessions resume <id>)\
   tui [<session-id>] [--cwd DIR] [--model M] [--role R] [--config FILE] [--max-context-tokens N] [--data-dir DIR] [--approve-all|--deny-gated] [--fake]   (needs a TTY)\n\
-  sessions list|show <id>|resume <id>|fork <id> [--at N]|delete <id>|export <id> [--format md|jsonl|transcript-json]|grep \"<query>\" [--limit N] [--role user|assistant|system|tool]|tree [--max-depth N]\n\
+  sessions list|show <id>|resume <id>|fork <id> [--at N]|delete <id>|export <id> [--format md|jsonl|transcript-json]|grep \"<query>\" [--limit N] [--role user|assistant|system|tool]|tree [--max-depth N]|ledger <id> [--limit N]|verify <id>|replay <id> [--limit N]\n\
   models [--provider …] [--model M]\n\
   doctor [--online] [--data-dir DIR]\n\
   voice status   (STT/TTS configuration probe; no model calls)\n\
@@ -4677,7 +4794,7 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   rollback [--session ID] [--latest|<checkpoint-id>] [--cwd DIR]   (list/restore filesystem checkpoints)\n\
   eval|bench [--external] [--probe-only]|serve [--acp] [...flags]|acp [...flags]   (ACP stdio server; Dirigent launches `serve --acp`; bench --probe-only reports installed/not-installed per harness and exits 0)\n\
   telegram [--fake] [--data-dir DIR] [--cwd DIR] [--model M] [--approve-all|--deny-gated]   (Telegram bot gateway: long-poll getUpdates, mandatory PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS allowlist, token only from PRIMECORTEX_TELEGRAM_BOT_TOKEN; Ctrl-C stops)\n\
-Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_PROVIDER, PRIMECORTEX_REASONING, PRIMECORTEX_DATA_DIR, PRIMECORTEX_CONFIG, PRIMECORTEX_ROLE, PRIMECORTEX_MAX_CONTEXT_TOKENS, PRIMECORTEX_KEEP_RECENT, PRIMECORTEX_EMBEDDER, PRIMECORTEX_EMBEDDING_MODEL, PRIMECORTEX_PERSONALITY, PRIMECORTEX_PERSONALITY_FILE, PRIMECORTEX_LEARNING (0=off), PRIMECORTEX_PAGE_BUDGET, PRIMECORTEX_TELEGRAM_BOT_TOKEN, PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS, PRIMECORTEX_TELEGRAM_API_BASE, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION";
+Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_PROVIDER, PRIMECORTEX_REASONING, PRIMECORTEX_DATA_DIR, PRIMECORTEX_CONFIG, PRIMECORTEX_ROLE, PRIMECORTEX_MAX_CONTEXT_TOKENS, PRIMECORTEX_KEEP_RECENT, PRIMECORTEX_EMBEDDER, PRIMECORTEX_EMBEDDING_MODEL, PRIMECORTEX_PERSONALITY, PRIMECORTEX_PERSONALITY_FILE, PRIMECORTEX_LEARNING (0=off), PRIMECORTEX_EFFECT_LEDGER (0=off), PRIMECORTEX_PAGE_BUDGET, PRIMECORTEX_TELEGRAM_BOT_TOKEN, PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS, PRIMECORTEX_TELEGRAM_API_BASE, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION";
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let argv: Vec<String> = std::env::args().skip(1).collect();

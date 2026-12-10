@@ -14,6 +14,11 @@
 //! stdio) attach an [`AsyncApprover`] via [`Agent::with_async_approver`].
 //! When both are set the async one wins; when neither is set a gated tool
 //! is denied (deny-by-default).
+//!
+//! Tool-effect ledger: when a session store is attached (the same
+//! `reflections` handle), every dispatched `mutates` tool is logged
+//! `pending` in the append-only ledger BEFORE it runs and finalized
+//! after execution (see `session_store` module docs + `AgentConfig`).
 
 use crate::{
     CompactionConfig, Compactor, GuardrailDecision, Guardrails, HookNotifier, HookVerdict,
@@ -65,8 +70,20 @@ pub struct AgentConfig {
     pub page_size: usize,
     /// Reflection store for episodic reflections (Reflexion buffer).
     /// `Some` enables post-turn reflection + prompt injection of the
-    /// newest reflections. `None` (default) = reflection off.
+    /// newest reflections. `None` (default) = reflection off. The
+    /// same handle doubles as the tool-effect ledger store: when
+    /// attached (and `effect_ledger_enabled`), dispatched `mutates`
+    /// tools are ledgered into this store before they run.
     pub reflections: Option<Arc<crate::session_store::SessionStore>>,
+    /// Append-only tool-effect ledger gate (default `true`): with a
+    /// store attached via `reflections`, a `pending` row is written
+    /// BEFORE every dispatched `mutates` tool runs and finalized
+    /// after execution; a ledger write failure blocks the tool
+    /// (fail-closed, the tool does not run). `false` — or the env
+    /// opt-out `PRIMECORTEX_EFFECT_LEDGER=0` — disables ledgering;
+    /// without an attached store there is nowhere durable to log and
+    /// the ledger stays off.
+    pub effect_ledger_enabled: bool,
     /// Reviewer provider for the reflector (role-resolved by the
     /// caller). Required together with `reflections` for
     /// model-assisted reflection; without it a deterministic
@@ -121,6 +138,7 @@ impl std::fmt::Debug for AgentConfig {
             .field("paging_budget", &self.paging_budget)
             .field("page_size", &self.page_size)
             .field("reflections", &self.reflections.is_some())
+            .field("effect_ledger_enabled", &self.effect_ledger_enabled)
             .field("reflector_provider", &self.reflector_provider.is_some())
             .field("playbook", &self.playbook.as_ref().map(Vec::len))
             .field("profile_store", &self.profile_store.is_some())
@@ -143,6 +161,7 @@ impl Default for AgentConfig {
             paging_budget: None,
             page_size: 0,
             reflections: None,
+            effect_ledger_enabled: true,
             reflector_provider: None,
             playbook: None,
             profile_store: None,
@@ -554,6 +573,19 @@ impl Agent {
         self.hooks.session_start(&ctx.session_id);
         let mut all_text = String::new();
         let mut tools_run: Vec<String> = Vec::new();
+        // Tool-effect ledger coordinates for this turn: the turn index
+        // is the 1-based count of user messages in the transcript
+        // (current user message included, captured once here so
+        // mid-turn compaction cannot renumber in-flight effects); the
+        // per-turn counter numbers mutating dispatches 0..n. Together
+        // with the session id they form the deterministic effect key
+        // `session:turn:index` — a post-crash retry of this same turn
+        // (transcript restored to its pre-turn state) regenerates the
+        // same keys and is refused instead of re-executing.
+        let ledger_turn_index =
+            i64::try_from(history.iter().filter(|m| m.role == Role::User).count())
+                .unwrap_or(i64::MAX);
+        let mut ledger_call_index: i64 = 0;
         let mut last_call_sig: Option<(String, String)> = None;
         let mut repeats = 0usize;
         let mut usage = UsageAccounting::new();
@@ -922,7 +954,15 @@ impl Agent {
                             call,
                             def.as_ref().is_some_and(|d| d.mutates),
                         );
-                        self.dispatch_observed(ctx, call, &cancel).await
+                        self.dispatch_with_ledger(
+                            ctx,
+                            call,
+                            &cancel,
+                            def.as_ref().is_some_and(|d| d.mutates),
+                            ledger_turn_index,
+                            &mut ledger_call_index,
+                        )
+                        .await
                     }
                     (GuardrailDecision::NeedsApproval, _) => {
                         let approved = self.ask_approval(ctx, call, &cancel).await;
@@ -955,7 +995,15 @@ impl Agent {
                                 call,
                                 def.as_ref().is_some_and(|d| d.mutates),
                             );
-                            self.dispatch_observed(ctx, call, &cancel).await
+                            self.dispatch_with_ledger(
+                                ctx,
+                                call,
+                                &cancel,
+                                def.as_ref().is_some_and(|d| d.mutates),
+                                ledger_turn_index,
+                                &mut ledger_call_index,
+                            )
+                            .await
                         } else {
                             primecortex_types::ToolOutput::error(format!(
                                 "tool {} was not approved by the user",
@@ -1338,6 +1386,94 @@ impl Agent {
             observer.on_tool_finished(&call.name, output.is_error);
         }
         output
+    }
+
+    /// The attached session store for the tool-effect ledger, when
+    /// ledgering is on: `effect_ledger_enabled` config gate, the
+    /// `PRIMECORTEX_EFFECT_LEDGER=0` env opt-out (read per dispatch),
+    /// and a store attached via `reflections` (no store = nowhere
+    /// durable to log = ledger off, see `AgentConfig` docs).
+    fn effect_ledger_store(&self) -> Option<Arc<crate::session_store::SessionStore>> {
+        if !self.cfg.effect_ledger_enabled {
+            return None;
+        }
+        let env_off = std::env::var("PRIMECORTEX_EFFECT_LEDGER")
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off" | "no"
+                )
+            })
+            .unwrap_or(false);
+        if env_off {
+            return None;
+        }
+        self.cfg.reflections.clone()
+    }
+
+    /// Dispatch one tool through the append-only effect ledger:
+    /// for a `mutates` tool with a ledger store attached, write the
+    /// `pending` row (deterministic effect key) BEFORE dispatch and
+    /// finalize it (`completed`/`failed` + result hash) afterwards.
+    /// Fail-closed on the write side: a ledger error — or a key that
+    /// is already recorded (post-crash retry) — blocks the tool
+    /// entirely, it never runs unlogged. A FINALIZATION error after
+    /// execution cannot un-run the effect: it is warned loudly and
+    /// the entry stays `pending` for `sessions verify` to flag.
+    /// Non-mutating tools and the no-store/no-ledger case dispatch
+    /// exactly as [`Agent::dispatch_observed`].
+    async fn dispatch_with_ledger(
+        &self,
+        ctx: &ToolContext,
+        call: &ToolCall,
+        cancel: &CancellationToken,
+        mutates: bool,
+        turn_index: i64,
+        call_index: &mut i64,
+    ) -> primecortex_types::ToolOutput {
+        let Some(store) = (mutates).then(|| self.effect_ledger_store()).flatten() else {
+            return self.dispatch_observed(ctx, call, cancel).await;
+        };
+        let effect_key = format!("{}:{turn_index}:{}", ctx.session_id, *call_index);
+        *call_index += 1;
+        let args_hash = crate::session_store::ledger_text_hash(&call.arguments.to_string());
+        match store.ledger_begin(
+            &ctx.session_id,
+            turn_index,
+            &effect_key,
+            &call.name,
+            &args_hash,
+        ) {
+            Err(e) => primecortex_types::ToolOutput::error(format!(
+                "tool {} not executed: effect ledger write failed (fail-closed): {e}",
+                call.name
+            )),
+            Ok((existing, false)) => primecortex_types::ToolOutput::error(format!(
+                "tool {} not executed: effect {effect_key} already recorded \
+                 with status {} — refusing to re-execute an effect of \
+                 unknown outcome (inspect: sessions ledger/verify {})",
+                call.name, existing.status, ctx.session_id
+            )),
+            Ok((_, true)) => {
+                let output = self.dispatch_observed(ctx, call, cancel).await;
+                let status = if output.is_error {
+                    crate::session_store::TOOL_EFFECT_FAILED
+                } else {
+                    crate::session_store::TOOL_EFFECT_COMPLETED
+                };
+                let result_hash =
+                    crate::session_store::ledger_text_hash(&output.content.to_string());
+                if let Err(e) = store.ledger_complete(&effect_key, status, &result_hash) {
+                    eprintln!(
+                        "primecortex: WARN effect ledger completion for {effect_key} \
+                         failed after tool {} already executed (entry stays pending \
+                         as a crash suspect): {e}",
+                        call.name
+                    );
+                }
+                output
+            }
+        }
     }
 
     /// Ask for approval: async approver first, then the synchronous
@@ -2978,5 +3114,306 @@ mod tests {
             "failure turn extracts immediately"
         );
         assert_eq!(profile_row_count(&memory_f), 1);
+    }
+}
+
+#[cfg(test)]
+mod ledger_agent_tests {
+    use super::*;
+    use primecortex_tools::builtins::{ReadFileTool, WriteFileTool};
+    use primecortex_types::Session;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Scripted provider: emits exactly one tool call, then plain text.
+    struct OnceToolProvider {
+        done: AtomicBool,
+        name: &'static str,
+        arguments: serde_json::Value,
+    }
+
+    #[async_trait]
+    impl Provider for OnceToolProvider {
+        fn slug(&self) -> &str {
+            "ledger-once"
+        }
+        fn default_model(&self) -> &str {
+            "ledger-once-model"
+        }
+        async fn stream(
+            &self,
+            _req: CompletionRequest,
+        ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>>
+        {
+            let events = if self.done.swap(true, Ordering::SeqCst) {
+                vec![Ok(ProviderEvent::TextDelta("done".to_owned()))]
+            } else {
+                vec![Ok(ProviderEvent::ToolCall(
+                    primecortex_provider::ToolCallRequest {
+                        id: "c1".to_owned(),
+                        name: self.name.to_owned(),
+                        arguments: self.arguments.clone(),
+                    },
+                ))]
+            };
+            let mut events = events;
+            events.push(Ok(ProviderEvent::Done {
+                finish_reason: "stop".to_owned(),
+                prompt_tokens: Some(1),
+                completion_tokens: Some(1),
+            }));
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    fn ledger_temp_dir(tag: &str) -> std::path::PathBuf {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "pc-ledger-agent-{}-{tag}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir.canonicalize().expect("canonical")
+    }
+
+    struct Fixture {
+        agent: Agent,
+        ctx: ToolContext,
+        store: Arc<crate::session_store::SessionStore>,
+        session: Session,
+        dir: std::path::PathBuf,
+    }
+
+    fn fixture(tag: &str, tool: &str, arguments: serde_json::Value, enabled: bool) -> Fixture {
+        let dir = ledger_temp_dir(tag);
+        std::fs::write(dir.join("note.txt"), "before").expect("seed");
+        let store = Arc::new(crate::session_store::SessionStore::in_memory().expect("store"));
+        let session = Session::new_draft("fake", "fake-model", "/tmp");
+        store.save(&session, &[]).expect("save session");
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(WriteFileTool));
+        reg.register(Arc::new(ReadFileTool));
+        let cfg = AgentConfig {
+            reflections: Some(Arc::clone(&store)),
+            effect_ledger_enabled: enabled,
+            ..AgentConfig::default()
+        };
+        let provider = OnceToolProvider {
+            done: AtomicBool::new(false),
+            name: tool_name(tool),
+            arguments,
+        };
+        let agent = Agent::new(Arc::new(provider), Arc::new(reg), cfg);
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: session.id.to_string(),
+        };
+        Fixture {
+            agent,
+            ctx,
+            store,
+            session,
+            dir,
+        }
+    }
+
+    // `OnceToolProvider` stores a &'static name; map the two test tools.
+    fn tool_name(name: &str) -> &'static str {
+        match name {
+            "fs.write" => "fs.write",
+            "fs.read" => "fs.read",
+            other => panic!("unknown test tool {other}"),
+        }
+    }
+
+    fn write_args() -> serde_json::Value {
+        serde_json::json!({ "path": "note.txt", "content": "after" })
+    }
+
+    fn tool_results(history: &[Message]) -> Vec<(bool, String)> {
+        history
+            .iter()
+            .filter_map(|m| match &m.content.first() {
+                Some(ContentPart::ToolResult {
+                    is_error, content, ..
+                }) => Some((*is_error, content.to_string())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn mutating_dispatch_is_ledgered_pending_to_completed() {
+        let fx = fixture("completed", "fs.write", write_args(), true);
+        let mut history = Vec::new();
+        fx.agent
+            .run_turn(&mut history, "write it", &fx.ctx)
+            .await
+            .expect("turn");
+        assert_eq!(
+            std::fs::read_to_string(fx.dir.join("note.txt")).expect("read"),
+            "after"
+        );
+        let results = tool_results(&history);
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].0, "tool result must not be an error");
+
+        let entries = fx.store.ledger_entries(fx.session.id, 10).expect("entries");
+        assert_eq!(entries.len(), 1);
+        let e = &entries[0];
+        assert_eq!(e.tool, "fs.write");
+        assert_eq!(e.status, "completed");
+        assert_eq!(e.effect_key, format!("{}:1:0", fx.session.id));
+        assert_eq!(e.turn_index, 1);
+        assert!(e.result_hash.is_some());
+        assert_eq!(e.args_hash.len(), 64);
+        let report = fx.store.ledger_verify(fx.session.id).expect("verify");
+        assert!(report.chain_ok && report.checked == 1 && report.pending_seqs.is_empty());
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn preseeded_pending_blocks_retry_and_stays_flagged() {
+        // Kill-9 simulation: a previous process logged the pending
+        // row for this exact deterministic effect key and died before
+        // finalizing (maybe before/during execution — unknowable).
+        let fx = fixture("kill9", "fs.write", write_args(), true);
+        let key = format!("{}:1:0", fx.session.id);
+        let (seeded, created) = fx
+            .store
+            .ledger_begin(
+                &fx.session.id.to_string(),
+                1,
+                &key,
+                "fs.write",
+                &crate::session_store::ledger_text_hash("seed-args"),
+            )
+            .expect("seed pending");
+        assert!(created);
+
+        let mut history = Vec::new();
+        fx.agent
+            .run_turn(&mut history, "write it", &fx.ctx)
+            .await
+            .expect("turn");
+        assert_eq!(
+            std::fs::read_to_string(fx.dir.join("note.txt")).expect("read"),
+            "before",
+            "a recorded-but-unfinalized effect must never re-execute"
+        );
+        let results = tool_results(&history);
+        assert_eq!(results.len(), 1);
+        assert!(results[0].0, "blocked tool must surface as an error result");
+        assert!(
+            results[0].1.contains("already recorded"),
+            "error must name the ledger refusal: {}",
+            results[0].1
+        );
+        let entries = fx.store.ledger_entries(fx.session.id, 10).expect("entries");
+        assert_eq!(entries.len(), 1, "retry must not append a second row");
+        assert_eq!(entries[0].status, "pending");
+        let report = fx.store.ledger_verify(fx.session.id).expect("verify");
+        assert!(report.chain_ok, "pending alone does not break the chain");
+        assert_eq!(report.pending_seqs, vec![seeded.seq]);
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn failing_mutating_tool_is_ledgered_as_failed() {
+        let fx = fixture(
+            "failed",
+            "fs.write",
+            serde_json::json!({ "path": "adir", "content": "x" }),
+            true,
+        );
+        std::fs::create_dir(fx.dir.join("adir")).expect("adir");
+        let mut history = Vec::new();
+        fx.agent
+            .run_turn(&mut history, "write it", &fx.ctx)
+            .await
+            .expect("turn");
+        let entries = fx.store.ledger_entries(fx.session.id, 10).expect("entries");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].status, "failed");
+        assert!(entries[0].result_hash.is_some());
+        let report = fx.store.ledger_verify(fx.session.id).expect("verify");
+        assert!(report.chain_ok && report.pending_seqs.is_empty());
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn opt_out_and_readonly_tools_leave_no_ledger_rows() {
+        // cfg opt-out: tool runs, nothing is ledgered.
+        let fx = fixture("optout", "fs.write", write_args(), false);
+        let mut history = Vec::new();
+        fx.agent
+            .run_turn(&mut history, "write it", &fx.ctx)
+            .await
+            .expect("turn");
+        assert_eq!(
+            std::fs::read_to_string(fx.dir.join("note.txt")).expect("read"),
+            "after",
+            "opt-out must not block the tool"
+        );
+        assert!(
+            fx.store
+                .ledger_entries(fx.session.id, 10)
+                .expect("entries")
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(&fx.dir);
+
+        // Read-only tool: dispatched normally, never ledgered.
+        let fx = fixture(
+            "readonly",
+            "fs.read",
+            serde_json::json!({ "path": "note.txt" }),
+            true,
+        );
+        let mut history = Vec::new();
+        fx.agent
+            .run_turn(&mut history, "read it", &fx.ctx)
+            .await
+            .expect("turn");
+        let results = tool_results(&history);
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].0, "read must succeed: {}", results[0].1);
+        assert!(
+            fx.store
+                .ledger_entries(fx.session.id, 10)
+                .expect("entries")
+                .is_empty(),
+            "read-only tools are outside the ledger scope"
+        );
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn no_store_attached_means_no_ledger_but_tool_runs() {
+        // Ephemeral embedding (no SessionStore): nothing durable to
+        // log into — the tool still runs (documented ledger-off case).
+        let dir = ledger_temp_dir("nostore");
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(WriteFileTool));
+        let provider = OnceToolProvider {
+            done: AtomicBool::new(false),
+            name: "fs.write",
+            arguments: write_args(),
+        };
+        let agent = Agent::new(Arc::new(provider), Arc::new(reg), AgentConfig::default());
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-no-store".into(),
+        };
+        let mut history = Vec::new();
+        agent
+            .run_turn(&mut history, "write it", &ctx)
+            .await
+            .expect("turn");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("note.txt")).expect("read"),
+            "after"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

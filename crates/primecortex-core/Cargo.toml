@@ -19,6 +19,7 @@ primecortex-tools.workspace = true
 primecortex-memory.workspace = true # Reflector memory-stream reads (recent_entries)
 primecortex-skills.workspace = true # turn-start skill injection (top_skills_hybrid)
 rusqlite.workspace = true
+sha2.workspace = true # tool-effect ledger hash chain (session_store)
 serde.workspace = true
 serde_json.workspace = true
 futures.workspace = true
