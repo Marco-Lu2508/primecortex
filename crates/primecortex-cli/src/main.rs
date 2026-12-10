@@ -338,6 +338,8 @@ struct Flags {
     heartbeat: Vec<String>,
     /// `--harness` (wave: force the spawned-wave path with bus display).
     harness: bool,
+    /// `--focus TEXT` (refine: narrows the reflector's attention).
+    focus: Option<String>,
 }
 
 fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
@@ -449,6 +451,10 @@ fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
                 i += 1;
                 flags.output = args.get(i).cloned();
             }
+            "--focus" => {
+                i += 1;
+                flags.focus = args.get(i).cloned();
+            }
             "--heartbeat" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -502,6 +508,8 @@ fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
                     flags.gate_cmd = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--output=") {
                     flags.output = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--focus=") {
+                    flags.focus = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--heartbeat=") {
                     flags.heartbeat.push(v.to_owned());
                 } else if other == "--" {
@@ -2584,6 +2592,197 @@ async fn cmd_daemon(args: &[String]) -> anyhow::Result<()> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// harness / refine commands (wave 6.5: continual harness + /refine)
+// ---------------------------------------------------------------------------
+
+/// `primecortex harness list|show <kind> [key]|rollback <audit-id>|audit`
+///
+/// Views/edits the continual-harness state in `<data-dir>/harness/`
+/// (prompt notes ρ, memory M, skills K, subagent specs G) through the
+/// audited CRUD surface of `primecortex-core::HarnessState`. The base
+/// prompt (ρ₀) is shown read-only; every mutation path refuses it.
+/// `rollback <id>` restores the state recorded in that audit entry.
+fn cmd_harness(args: &[String]) -> anyhow::Result<()> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
+    let flags = parse_flags(rest)?;
+    let dir = data_dir(&flags);
+    let harness =
+        primecortex_core::HarnessState::open(&dir).map_err(|e| anyhow::anyhow!("harness: {e}"))?;
+    match sub {
+        "list" => {
+            println!(
+                "base_prompt (ρ₀, immutable): {}",
+                harness
+                    .base_prompt()
+                    .map_err(|e| anyhow::anyhow!("harness: {e}"))?
+                    .replace('\n', " ")
+            );
+            let notes = harness
+                .list_prompt_notes()
+                .map_err(|e| anyhow::anyhow!("harness: {e}"))?;
+            println!("prompt_notes ({}): {}", notes.len(), notes.join(", "));
+            let memory = harness
+                .list_memory()
+                .map_err(|e| anyhow::anyhow!("harness: {e}"))?;
+            let keys: Vec<String> = memory.keys().cloned().collect();
+            println!("memory ({}): {}", keys.len(), keys.join(", "));
+            let skills = harness
+                .list_skills()
+                .map_err(|e| anyhow::anyhow!("harness: {e}"))?;
+            println!("skills ({}): {}", skills.len(), skills.join(", "));
+            let subs = harness
+                .list_subagents()
+                .map_err(|e| anyhow::anyhow!("harness: {e}"))?;
+            let labels: Vec<String> = subs.keys().cloned().collect();
+            println!("subagents ({}): {}", labels.len(), labels.join(", "));
+            println!("(state: {})", harness.root().display());
+            Ok(())
+        }
+        "show" => {
+            let kind_text = flags.positional.first().cloned().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "usage: harness show <prompt_notes|memory|skills|subagents|base_prompt> [key]"
+                )
+            })?;
+            let kind = primecortex_core::ComponentKind::parse(&kind_text).ok_or_else(|| {
+                anyhow::anyhow!("harness show: unknown kind {kind_text:?} (expected prompt_notes|memory|skills|subagents|base_prompt)")
+            })?;
+            if kind == primecortex_core::ComponentKind::BasePrompt {
+                println!(
+                    "{}",
+                    harness
+                        .base_prompt()
+                        .map_err(|e| anyhow::anyhow!("harness: {e}"))?
+                );
+                return Ok(());
+            }
+            let key = flags
+                .positional
+                .get(1)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("usage: harness show {kind_text} <key>"))?;
+            match harness
+                .read(kind, &key)
+                .map_err(|e| anyhow::anyhow!("harness: {e}"))?
+            {
+                Some(value) => println!("{value}"),
+                None => {
+                    println!("(no {} entry {key:?})", kind.as_str());
+                }
+            }
+            Ok(())
+        }
+        "rollback" => {
+            let id = flags
+                .positional
+                .first()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("usage: harness rollback <audit-id>"))?;
+            let entry = harness
+                .rollback(&id, "cli:harness-rollback")
+                .map_err(|e| anyhow::anyhow!("harness rollback: {e}"))?;
+            println!(
+                "rolled back {} ({} {} {}): {}",
+                entry.id,
+                entry.kind.as_str(),
+                entry.op.as_str(),
+                entry.key,
+                entry.outcome
+            );
+            Ok(())
+        }
+        "audit" => {
+            let log = harness
+                .audit_log()
+                .map_err(|e| anyhow::anyhow!("harness: {e}"))?;
+            if log.is_empty() {
+                println!("(audit log empty — no harness mutations yet)");
+                return Ok(());
+            }
+            for entry in &log {
+                println!(
+                    "#{} {} {} {} {} trigger={} outcome={} at {}",
+                    entry.id,
+                    entry.kind.as_str(),
+                    entry.op.as_str(),
+                    entry.key,
+                    entry.timestamp,
+                    entry.trigger,
+                    entry.outcome,
+                    entry.timestamp
+                );
+            }
+            Ok(())
+        }
+        other => {
+            eprintln!(
+                "unknown harness subcommand: {other}\nusage: primecortex harness list|show <kind> [key]|rollback <audit-id>|audit"
+            );
+            std::process::exit(2);
+        }
+    }
+}
+
+/// `primecortex refine [--focus TEXT]` — two-phase harness refinement.
+///
+/// **Plan** runs one reflector turn (proposes the smallest relevant
+/// edit, applies nothing). **Apply** runs immediately after at this
+/// turn boundary and applies exactly the proposed edit through the
+/// audited harness CRUD (trigger `refine:apply`). Both phases are
+/// printed; the audit log records the apply. Without a parseable
+/// proposal the command exits 1 honestly (nothing applied).
+async fn cmd_refine(args: &[String]) -> anyhow::Result<()> {
+    let flags = parse_flags(args)?;
+    let dir = data_dir(&flags);
+    let harness = primecortex_core::HarnessState::open(&dir)
+        .map_err(|e| anyhow::anyhow!("refine: open harness: {e}"))?;
+    let provider = pick_provider_for_role(flags.model.as_deref(), flags.fake, flags_role(&flags));
+    let (tools, _mcp) = registry_with_mcp(&dir).await?;
+    let agent = primecortex_core::reflector_agent(provider, tools);
+    let cwd = cwd(&flags);
+    let ctx = primecortex_tools::ToolContext {
+        cwd,
+        session_id: "refine".to_owned(),
+    };
+    let mut history: Vec<primecortex_types::Message> = Vec::new();
+    let mut refiner = primecortex_core::Refiner::new();
+    let focus = flags
+        .focus
+        .clone()
+        .unwrap_or_else(|| flags.positional.join(" "));
+    let focusarg = if focus.trim().is_empty() {
+        None
+    } else {
+        Some(focus.trim().to_owned())
+    };
+    let plan = refiner
+        .plan(&agent, &mut history, &ctx, focusarg.as_deref())
+        .await
+        .map_err(|e| anyhow::anyhow!("refine plan: {e}"))?;
+    println!("[refine:plan] {}", plan.detail.trim().replace('\n', " | "));
+    let Some(edit) = plan.edit.clone() else {
+        println!("[refine] no parseable edit proposed — nothing applied (honest no-op)");
+        std::process::exit(1);
+    };
+    println!(
+        "[refine:plan] proposed {} {} := {}",
+        edit.kind.as_str(),
+        edit.key,
+        edit.value
+    );
+    let applied = refiner
+        .apply_pending(&harness)
+        .map_err(|e| anyhow::anyhow!("refine apply: {e}"))?;
+    println!(
+        "[refine:apply] {} (audit: {})",
+        applied.detail,
+        applied.audit_id.as_deref().unwrap_or("(none)")
+    );
+    Ok(())
+}
+
 const USAGE: &str = "usage: primecortex <command> [options]\n\
   run \"<prompt>\" [--cwd DIR] [--model M] [--reasoning E] [--role R] [--config FILE] [--max-context-tokens N] [--keep-recent N] [--approve-all|--deny-gated] [--data-dir DIR] [--fake] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD]\n\
   repl|chat [<session-id>] [--cwd DIR] [--model M] [--role R] [--config FILE] [--max-context-tokens N] [--data-dir DIR]   (alias: sessions resume <id>)\
@@ -2599,6 +2798,8 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
     wave <label=goal> [<label=goal> …] [--fake] [--cwd DIR] [--data-dir DIR]   (parallel subagents; bus transcript printed)\n\
   batch <prompts-file> [--output FILE|-] [--max-concurrent N] [--fake] [--cwd DIR] [--data-dir DIR]   (one prompt per line → JSONL)\n\
   daemon start|status|stop|attach [--data-dir DIR] [--interval SECONDS] [--heartbeat \"id|prompt|seconds\"]   (detached keep-alive; no systemd)\n\
+  harness list|show <kind> [key]|rollback <audit-id>|audit [--data-dir DIR]   (continual harness CRUD; base prompt immutable)\n\
+  refine [--focus TEXT] [--fake] [--cwd DIR] [--data-dir DIR]   (two-phase harness refinement: plan + apply)\n\
   eval|bench|serve [--acp] [...flags]|acp [...flags]   (ACP stdio server; Dirigent launches `serve --acp`)\n\
 Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_PROVIDER, PRIMECORTEX_REASONING, PRIMECORTEX_DATA_DIR, PRIMECORTEX_CONFIG, PRIMECORTEX_ROLE, PRIMECORTEX_MAX_CONTEXT_TOKENS, PRIMECORTEX_KEEP_RECENT, PRIMECORTEX_EMBEDDER, PRIMECORTEX_EMBEDDING_MODEL";
 
@@ -2689,6 +2890,8 @@ async fn main() -> anyhow::Result<()> {
         "wave" => cmd_wave(args).await?,
         "batch" => cmd_batch(args).await?,
         "daemon" => cmd_daemon(args).await?,
+        "harness" => cmd_harness(args)?,
+        "refine" => cmd_refine(args).await?,
         "--help" | "-h" | "help" => println!("{USAGE}"),
         other => {
             eprintln!("unknown command: {other}\n{USAGE}");

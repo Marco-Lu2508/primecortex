@@ -1449,3 +1449,73 @@ fn daemon_start_status_stop_round_trip() {
 
     let _ = std::fs::remove_dir_all(&data);
 }
+
+// ---------------------------------------------------------------------------
+// Continual harness / refine end-to-end (wave 6.5, fake provider only)
+// ---------------------------------------------------------------------------
+
+/// `harness`: list on a fresh dir shows the immutable base prompt and
+/// empty components; audit starts empty and says so honestly.
+#[test]
+fn harness_list_and_audit_on_fresh_dir() {
+    let data = temp_data("harness-fresh");
+    let out = run(&data, &["harness", "list"]);
+    assert!(
+        out.status.success(),
+        "harness list failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("base_prompt"), "base prompt line: {text}");
+    assert!(text.contains("immutable"), "immutable note: {text}");
+    assert!(text.contains("prompt_notes (0)"), "empty notes: {text}");
+
+    let out = run(&data, &["harness", "audit"]);
+    assert!(out.status.success());
+    assert!(
+        stdout(&out).contains("audit log empty"),
+        "empty audit stated honestly: {}",
+        stdout(&out)
+    );
+
+    // show base_prompt works read-only.
+    let out = run(&data, &["harness", "show", "base_prompt"]);
+    assert!(
+        out.status.success(),
+        "show base: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout(&out).contains("PrimeCortex"),
+        "base text: {}",
+        stdout(&out)
+    );
+
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// `refine` with the fake provider: the fake reply ("ready") contains
+/// no REFINE-EDIT block, so the plan phase honestly proposes nothing,
+/// applies nothing, and the command exits 1. The harness audit stays
+/// empty — a limit/no-op is never dressed up as an applied edit.
+#[test]
+fn refine_without_parseable_proposal_is_honest_noop() {
+    let data = temp_data("refine-noop");
+    let out = run(&data, &["refine", "--fake", "--focus", "be briefer"]);
+    assert_eq!(out.status.code(), Some(1), "no proposal must exit 1");
+    let text = stdout(&out);
+    assert!(text.contains("[refine:plan]"), "plan line: {text}");
+    assert!(
+        text.contains("no parseable edit proposed"),
+        "honest no-op line: {text}"
+    );
+    // Nothing was applied: audit must still be empty.
+    let out = run(&data, &["harness", "audit"]);
+    assert!(out.status.success());
+    assert!(
+        stdout(&out).contains("audit log empty"),
+        "no mutation audited: {}",
+        stdout(&out)
+    );
+    let _ = std::fs::remove_dir_all(&data);
+}

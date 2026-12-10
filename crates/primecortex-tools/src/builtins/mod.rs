@@ -9,9 +9,9 @@
 //! (`shell.open`/`write`/`read`/`kill`), `voice.transcribe`
 //! (local whisper.cpp, honest `Unsupported` when unconfigured),
 //! `image.read` (local image inspection + capped base64 preview),
-//! `diff.view` (per-file read-only diff review) and `code.exec`
-//! (sandbox-launcher-gated snippet execution, honest `Unsupported`
-//! without `PRIMECORTEX_CODE_SANDBOX`).
+//! `diff.view` (per-file read-only diff review), `code.exec`
+//! (probed built-in sandbox snippet execution) and `programmatic`
+//! (RLM-style persistent python3 REPL, no sandbox promises).
 
 pub(crate) mod browser_cdp;
 pub mod code_exec;
@@ -23,6 +23,7 @@ pub(crate) mod glob;
 pub(crate) mod grep_match;
 pub mod image;
 pub(crate) mod path;
+pub mod programmatic;
 pub mod pty_shell;
 pub mod shell;
 pub mod voice;
@@ -44,6 +45,7 @@ pub use edit::EditFileTool;
 pub use fs::{GrepTool, ListDirTool, ReadFileTool};
 pub use git::{GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool};
 pub use image::ImageReadTool;
+pub use programmatic::ProgrammaticTool;
 pub use pty_shell::{ShellKillTool, ShellOpenTool, ShellReadTool, ShellWriteTool};
 pub use shell::ShellRunTool;
 pub use voice::{VoiceStatus, VoiceTranscribeTool, voice_status};
