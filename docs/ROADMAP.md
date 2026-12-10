@@ -158,6 +158,24 @@ Verified against the tree — not against the CLI strings:
 
 ## Phase 3 — Surface & autonomy
 
+- [x] Telegram gateway (`primecortex telegram`, worktree
+      `feat/pc7-telegram`, not yet on `main`): real Bot API
+      long-polling (`getUpdates`, offset persisted in
+      `<data-dir>/telegram-offset`), **mandatory** numeric chat-id
+      allowlist (`PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS` — unset/empty
+      refuses to start, there is no open mode; non-allowlisted chats
+      never start a turn), bot token env-only
+      (`PRIMECORTEX_TELEGRAM_BOT_TOKEN`, never a flag/file/log line),
+      one agent turn per allowed text via the central `build_agent`
+      builders (session per chat), replies chunked to 4096 chars,
+      `/start`+`/help` help text, `/new` fresh session, `@botname`
+      mentions stripped, network/429/5xx backoff-retry, Ctrl-C stops
+      cleanly. Honest limits: **no webhook** (long-poll only, no
+      inbound port), **no inline-button flow**, plain text only (no
+      media), no approval round-trip over Telegram (usual approval
+      flags apply). Tested offline against a loopback
+      (`127.0.0.1`) axum mock Bot API with the fake provider — no
+      live Telegram/model calls exist in tests.
 - [x] TUI (ratatui) inside the binary; web UI served by the same binary.
       (The ratatui TUI is full-featured since wave 4 (Phase 1.6):
       `primecortex tui` with session list, streaming transcript,

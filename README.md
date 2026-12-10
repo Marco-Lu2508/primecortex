@@ -157,6 +157,7 @@ deliberate: tests and probes must never spend a real model call by accident.
 | `voice status` | Offline STT/TTS configuration probe (`PRIMECORTEX_WHISPER_BIN`/`_MODEL`, TTS backend detection for `espeak-ng`/`espeak`/`piper` incl. found paths): prints what is set and present. Never calls a model. |
 | `voice speak "<text>" [--out PATH]` | Real TTS: synthesizes `text` to a WAV (default `speak.wav`, cwd-confined) via a local `espeak-ng`/`espeak` or `piper` binary; honest `Unsupported` (exit 1) without one. No network. |
 | `web [--port N] [--host ADDR] [--data-dir DIR] [--fake] [--self-refine N] [--delegation-depth N]` | HTTP server from the same binary: embedded web UI (session list, streaming chat, tool cards, approval buttons, `@`-mention picker, Personal Assistants, background counter, remote-control panel), `/api/sessions…` JSON API, delegation task cards and the OpenAI-compatible `/v1/models` + `/v1/chat/completions` (streaming SSE). Loopback-only by default; `PRIMECORTEX_WEB_TOKEN` gates `/api`+`/v1`. Plain HTTP — TLS belongs to a reverse proxy in front. Ctrl-C stops. |
+| `telegram [--data-dir DIR] [--cwd DIR] [--model M] [--fake] [--approve-all\|--deny-gated]` | Telegram bot gateway by **long-polling** `getUpdates` (no webhook, no inbound port, no inline buttons/media — plain text only): each text from an allowlisted chat runs as one agent turn through the same builders as `run`/`repl` (session per chat in the data-dir store), the reply goes back via `sendMessage` chunked to Telegram's 4096-char limit. `/start`/`/help` answer with help text, `/new` starts a fresh session for that chat; `@botname` mentions in groups are stripped. The offset persists in `<data-dir>/telegram-offset` after every update. **Allowlist is mandatory**: without `PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS` (comma-separated numeric chat ids) the command refuses to start (exit ≠ 0) — there is no open mode; other chats get at most a short `not authorized` and never start a turn. The bot token comes **only** from `PRIMECORTEX_TELEGRAM_BOT_TOKEN` (never a flag, file or log line); `PRIMECORTEX_TELEGRAM_API_BASE` overrides the API base (default `https://api.telegram.org`; loopback mock in tests). Network/429/5xx errors back off and retry; Ctrl-C stops cleanly. Gated tools follow the usual approval flags (headless deny by default) — there is no approval round-trip over Telegram. |
 | `handoff send -m "<text>" [--session ID]` / `handoff list` / `handoff get <id>` | **Local** handoff (no cloud backend): queues a record in `handoffs.json` and spawns a detached daemon on this machine that continues it when the terminal closes; daemon heartbeat + results land back in the data-dir files that `list`/`get` read. |
 | `schedule list` / `schedule next` | Persisted cron jobs with next run; the next upcoming run overall. |
 | `schedule add "<label>" "<cron>" "<zone>" "<prompt>"` | Add a job (IANA zone, e.g. `Europe/Berlin`). |
@@ -179,6 +180,7 @@ primecortex.chat.db      SQLite sessions
 primecortex.memory.db    SQLite memory (FTS5 + graph edges)
 skills/<name>/SKILL.md   one document per skill
 schedule.json            cron jobs + run history (last_run/status/runs)
+telegram-offset          `primecortex telegram` getUpdates offset (one integer; absent = fresh poll)
 ```
 
 ## Tools
@@ -256,6 +258,9 @@ uses `GET /models` where the provider supports it.
 | `PRIMECORTEX_IMAGE_CMD` | unset → `image.generate` returns `Unsupported` (command template with `{prompt}`/`{output}`) |
 | `PRIMECORTEX_VISION_BASE_URL` / `PRIMECORTEX_VISION_API_KEY` / `PRIMECORTEX_VISION_MODEL` | unset → `vision.analyze` returns `Unsupported` |
 | `PRIMECORTEX_WEB_TOKEN` | unset → `primecortex web` API open on its bind address (loopback by default, warning printed); set → Bearer/`X-PrimeCortex-Token` required for `/api`+`/v1` |
+| `PRIMECORTEX_TELEGRAM_BOT_TOKEN` | unset → `primecortex telegram` refuses to start (token is env-only: never a flag, file or log line) |
+| `PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS` | unset/empty/unparseable → `primecortex telegram` refuses to start (exit ≠ 0; no open mode); comma-separated numeric chat ids, e.g. `123456789`. Messages from other chats never start a turn |
+| `PRIMECORTEX_TELEGRAM_API_BASE` | default `https://api.telegram.org`; override (e.g. a loopback mock in tests) with any base URL — trailing `/` trimmed |
 
 `--model` / `--reasoning` override per invocation. Keys are read from the
 environment only and never logged.
