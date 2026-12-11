@@ -21,6 +21,11 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Default)]
 pub struct SkillRegistry {
     docs: BTreeMap<String, SkillDocument>,
+    /// Files skipped at load time (unreadable / unparseable /
+    /// duplicate name), one human-readable warning each. A broken
+    /// SKILL.md no longer kills the whole registry (or, silently,
+    /// turn-time injection): it is isolated and counted here.
+    load_warnings: Vec<String>,
 }
 
 /// Optional embedding inputs for hybrid top-N retrieval: a query
@@ -33,9 +38,18 @@ impl SkillRegistry {
     }
 
     /// Load every SKILL.md / *.md under `dir` (non-recursive scan of direct
-    /// children plus `<child>/SKILL.md`). Parse failures are collected and
-    /// returned as one error naming the file — a registry that silently
-    /// drops a broken skill would hide a broken promotion.
+    /// children plus `<child>/SKILL.md`).
+    ///
+    /// Robustness contract: one broken file never fails the whole load.
+    /// Unreadable/unparseable files and duplicate skill names are
+    /// skipped deterministically (files are processed in sorted order,
+    /// first document of a name wins — never silent last-wins) and
+    /// recorded in [`SkillRegistry::load_warnings`] so callers can
+    /// surface a skipped-file count instead of silently dropping
+    /// skills. Only an unreadable *directory* is a hard error.
+    /// Promotion trust is enforced by the parser: a bare
+    /// `status: active` without a valid eval score >= threshold loads
+    /// as Candidate (see `format::is_trusted_promotion`).
     pub fn load_dir(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref();
         let mut reg = Self::new();
@@ -56,20 +70,60 @@ impl SkillRegistry {
         }
         files.sort();
         for file in files {
-            let text = std::fs::read_to_string(&file)
-                .map_err(|e| PrimeCortexError::Storage(format!("read {}: {e}", file.display())))?;
-            let doc = parse(&text).map_err(|e| match e {
-                PrimeCortexError::InvalidInput(m) => {
-                    PrimeCortexError::InvalidInput(format!("{}: {m}", file.display()))
+            let text = match std::fs::read_to_string(&file) {
+                Ok(t) => t,
+                Err(e) => {
+                    reg.load_warnings.push(format!(
+                        "{}: unreadable skill file skipped: {e}",
+                        file.display()
+                    ));
+                    continue;
                 }
-                other => other,
-            })?;
+            };
+            let doc = match parse(&text) {
+                Ok(doc) => doc,
+                Err(e) => {
+                    let msg = match e {
+                        PrimeCortexError::InvalidInput(m) => {
+                            format!("{}: {m}", file.display())
+                        }
+                        other => other.to_string(),
+                    };
+                    reg.load_warnings
+                        .push(format!("{msg} (skill file skipped)"));
+                    continue;
+                }
+            };
+            if reg.docs.contains_key(&doc.name) {
+                reg.load_warnings.push(format!(
+                    "{}: duplicate skill name {:?} skipped (first file in sorted order wins)",
+                    file.display(),
+                    doc.name
+                ));
+                continue;
+            }
             reg.insert(doc);
         }
         Ok(reg)
     }
 
-    /// Insert (or replace by name) one document.
+    /// Warnings for files skipped by [`SkillRegistry::load_dir`]
+    /// (broken or duplicate-name SKILL.md files). Count = skipped files.
+    #[must_use]
+    pub fn load_warnings(&self) -> &[String] {
+        &self.load_warnings
+    }
+
+    /// Number of files skipped during load (see [`Self::load_warnings`]).
+    #[must_use]
+    pub fn skipped_count(&self) -> usize {
+        self.load_warnings.len()
+    }
+
+    /// Insert (or replace by name) one document. In-process callers
+    /// are trusted (this is the library/test wiring path); the
+    /// on-disk promotion trust gate lives in `format::parse` /
+    /// [`SkillRegistry::load_dir`] and [`SkillRegistry::save`].
     pub fn insert(&mut self, doc: SkillDocument) {
         self.docs.insert(doc.name.clone(), doc);
     }
@@ -106,15 +160,39 @@ impl SkillRegistry {
 
     /// Write one document to `<dir>/<name>/SKILL.md` (creating the folder)
     /// and index it in this registry.
+    ///
+    /// The name is validated as a slug first (`format::validate_skill_name`):
+    /// path traversal (`../x`, `/`, `\`), `..`, whitespace and control
+    /// characters are refused — a crafted document can never write
+    /// outside `dir`. A document claiming Active without a trusted
+    /// promotion score is written (and indexed) as Candidate, mirroring
+    /// the load-time gate so disk and memory never disagree.
     pub fn save(&mut self, dir: impl AsRef<Path>, doc: &SkillDocument) -> Result<PathBuf> {
+        crate::format::validate_skill_name(&doc.name)?;
+        if let Some(score) = doc.eval_score
+            && !crate::format::is_valid_eval_score(score)
+        {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "SKILL.md: eval_score {score} is not finite or outside 0.0..=1.0"
+            )));
+        }
+        if let Some(scope) = &doc.scope {
+            crate::format::validate_scope(scope)?;
+        }
+        let mut stored = doc.clone();
+        if stored.status == SkillStatus::Active
+            && !crate::format::is_trusted_promotion(stored.status, stored.eval_score)
+        {
+            stored.status = SkillStatus::Candidate;
+        }
         let dir = dir.as_ref();
-        let folder = dir.join(&doc.name);
+        let folder = dir.join(&stored.name);
         std::fs::create_dir_all(&folder)
             .map_err(|e| PrimeCortexError::Storage(format!("create {}: {e}", folder.display())))?;
         let file = folder.join("SKILL.md");
-        std::fs::write(&file, render(doc))
+        std::fs::write(&file, render(&stored))
             .map_err(|e| PrimeCortexError::Storage(format!("write {}: {e}", file.display())))?;
-        self.docs.insert(doc.name.clone(), doc.clone());
+        self.docs.insert(stored.name.clone(), stored);
         Ok(file)
     }
 
@@ -205,21 +283,37 @@ impl SkillRegistry {
             .take(n.max(1))
             .map(|(name, _)| name)
             .collect();
-        self.expand_compositions(&top)
+        self.expand_compositions_for_project(&top, cwd)
     }
 
     /// Expand skill names into the full injection list: each name in
     /// order, followed by its base skills (from `composition`),
     /// recursively, deduplicated (first occurrence wins). Unknown or
     /// non-active base skills are skipped (a composition can never
-    /// smuggle a candidate past the eval gate).
+    /// smuggle a candidate past the eval gate). No project filter:
+    /// legacy behaviour, every active skill may compete.
     #[must_use]
     pub fn expand_compositions(&self, names: &[String]) -> Vec<Skill> {
+        self.expand_compositions_for_project(names, None)
+    }
+
+    /// Like [`SkillRegistry::expand_compositions`] with a project
+    /// filter: when `cwd` is given, a base skill (or root) whose scope
+    /// does not apply there is skipped — a global composition must
+    /// never smuggle a project-foreign skill into another project's
+    /// turn (scope is part of the gate, not just the base ranking).
+    #[must_use]
+    pub fn expand_compositions_for_project(
+        &self,
+        names: &[String],
+        cwd: Option<&str>,
+    ) -> Vec<Skill> {
         let mut out: Vec<Skill> = Vec::new();
         let mut seen: Vec<String> = Vec::new();
         fn visit(
             reg: &SkillRegistry,
             name: &str,
+            cwd: Option<&str>,
             out: &mut Vec<Skill>,
             seen: &mut Vec<String>,
             depth: usize,
@@ -233,14 +327,19 @@ impl SkillRegistry {
             if doc.status != SkillStatus::Active {
                 return;
             }
+            if let Some(cwd) = cwd
+                && !skill_applies_to(doc, cwd)
+            {
+                return;
+            }
             seen.push(name.to_owned());
             out.push(doc.to_skill());
             for base in &doc.composition {
-                visit(reg, base, out, seen, depth + 1);
+                visit(reg, base, cwd, out, seen, depth + 1);
             }
         }
         for name in names {
-            visit(self, name, &mut out, &mut seen, 0);
+            visit(self, name, cwd, &mut out, &mut seen, 0);
         }
         out
     }
@@ -269,7 +368,7 @@ impl SkillRegistry {
                 continue;
             }
             if let Some(cwd) = cwd
-                && !doc.to_skill().applies_to(cwd)
+                && !skill_applies_to(doc, cwd)
             {
                 continue;
             }
@@ -286,11 +385,59 @@ impl SkillRegistry {
 }
 
 /// Whether a skill document applies in project directory `cwd`
-/// (free-function form of `Skill::applies_to` for callers holding a
-/// [`SkillDocument`]). Global (`None`/`"*"`/empty) applies everywhere.
+/// (free-function form for callers holding a [`SkillDocument`]).
+///
+/// Canonical scope matching (this crate owns the semantics; the
+/// `primecortex-types::Skill::applies_to` string-prefix helper is
+/// deliberately *not* used on the turn path any more):
+/// - Global means exactly: no scope, empty scope, or `*`.
+///   `/` is **not** global (it matches nothing — and the parser
+///   rejects it outright); only empty/`*` = global.
+/// - Both scope and cwd are canonicalized lexically (`.`/`..`
+///   resolved textually, no filesystem/symlink resolution), then
+///   compared component-wise: cwd must equal the scope or sit below
+///   it. `/work/proj/../secret` therefore canonicalizes to
+///   `/work/secret` and does **not** match scope `/work/proj`.
+/// - A relative scope never matches (fail-closed); scopes are
+///   absolute project dirs or `*`.
 #[must_use]
 pub fn skill_applies_to(doc: &SkillDocument, cwd: &str) -> bool {
-    doc.to_skill().applies_to(cwd)
+    match doc.scope.as_deref() {
+        None | Some("") | Some("*") => true,
+        Some("/") => false,
+        Some(scope) => {
+            let Some(scope_path) = canonical_lexical(scope) else {
+                return false;
+            };
+            let Some(cwd_path) = canonical_lexical(cwd) else {
+                return false;
+            };
+            cwd_path == scope_path || cwd_path.starts_with(&scope_path)
+        }
+    }
+}
+
+/// Lexically canonicalize a path (absolute only): resolve `.` and
+/// `..` segments textually, drop empty segments. `None` for relative
+/// or empty input. No symlink resolution (deterministic, offline).
+fn canonical_lexical(path: &str) -> Option<PathBuf> {
+    let p = Path::new(path);
+    if !p.is_absolute() {
+        return None;
+    }
+    let mut out = PathBuf::from("/");
+    for seg in p.components() {
+        match seg {
+            std::path::Component::RootDir => {}
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::Normal(s) => out.push(s),
+            std::path::Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
 }
 
 /// Hard character cap for the rendered turn-skills section
@@ -494,15 +641,117 @@ mod tests {
     fn save_then_load_round_trip() {
         let dir = temp_dir("save");
         let mut reg = SkillRegistry::new();
-        let d = doc(
+        let mut d = doc(
             "roundtrip-skill",
             "survives disk",
             &["roundtrip"],
             SkillStatus::Active,
         );
+        // Trusted promotion evidence: bare `status: active` would
+        // degrade to Candidate on save/load (see load gate).
+        d.eval_score = Some(0.9);
         reg.save(&dir, &d).expect("save");
         let loaded = SkillRegistry::load_dir(&dir).expect("load");
         assert_eq!(loaded.get("roundtrip-skill"), Some(&d));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_rejects_traversal_names() {
+        let dir = temp_dir("traversal");
+        let mut reg = SkillRegistry::new();
+        for bad in ["../escape-probe", "a/b", "a\\b", "..", "a\nb", " spaced "] {
+            let d = doc(bad, "x", &[], SkillStatus::Candidate);
+            assert!(reg.save(&dir, &d).is_err(), "name {bad:?} must be refused");
+        }
+        assert!(
+            !dir.join("escape-probe").exists(),
+            "no file may escape the skills dir"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_broken_skill_does_not_kill_the_registry() {
+        let dir = temp_dir("broken");
+        let good = dir.join("good");
+        std::fs::create_dir_all(&good).expect("mkdir");
+        std::fs::write(
+            good.join("SKILL.md"),
+            render(&doc(
+                "good-skill",
+                "good helper",
+                &["good"],
+                SkillStatus::Candidate,
+            )),
+        )
+        .expect("write good");
+        let bad = dir.join("broken");
+        std::fs::create_dir_all(&bad).expect("mkdir");
+        std::fs::write(bad.join("SKILL.md"), "this is not a skill file\n").expect("write bad");
+
+        let reg = SkillRegistry::load_dir(&dir).expect("load must survive a broken file");
+        assert_eq!(reg.len(), 1, "good skill still loaded: {:?}", reg.names());
+        assert!(reg.get("good-skill").is_some());
+        assert_eq!(
+            reg.skipped_count(),
+            1,
+            "warnings: {:?}",
+            reg.load_warnings()
+        );
+        assert!(
+            reg.load_warnings()[0].contains("broken"),
+            "{}",
+            reg.load_warnings()[0]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_skill_names_first_wins_with_warning() {
+        let dir = temp_dir("dupname");
+        for folder in ["folder-a", "folder-b"] {
+            let p = dir.join(folder);
+            std::fs::create_dir_all(&p).expect("mkdir");
+            std::fs::write(
+                p.join("SKILL.md"),
+                render(&doc(
+                    "same-name",
+                    &format!("from {folder}"),
+                    &["same"],
+                    SkillStatus::Candidate,
+                )),
+            )
+            .expect("write");
+        }
+        let reg = SkillRegistry::load_dir(&dir).expect("load");
+        assert_eq!(reg.len(), 1);
+        assert_eq!(reg.skipped_count(), 1, "{:?}", reg.load_warnings());
+        assert!(
+            reg.get("same-name")
+                .is_some_and(|d| d.description == "from folder-a"),
+            "sorted-first file wins deterministically"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bare_active_on_disk_loads_as_candidate() {
+        let dir = temp_dir("bareactive");
+        let p = dir.join("sneaky");
+        std::fs::create_dir_all(&p).expect("mkdir");
+        std::fs::write(
+            p.join("SKILL.md"),
+            "---\nname: sneaky\ndescription: sneaky helper\nstatus: active\n---\nBody.\n",
+        )
+        .expect("write");
+        let reg = SkillRegistry::load_dir(&dir).expect("load");
+        let doc = reg.get("sneaky").expect("loaded");
+        assert_eq!(doc.status, SkillStatus::Candidate, "bypass degraded");
+        assert!(
+            reg.select("sneaky helper").is_empty(),
+            "degraded skill must not be selectable"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -589,6 +838,47 @@ mod scope_tests {
         assert!(!skill_applies_to(&doc, "/elsewhere"));
         let global = scoped_doc("g", None, SkillStatus::Active);
         assert!(skill_applies_to(&global, "/anywhere"));
+    }
+
+    #[test]
+    fn scope_matching_is_canonical_and_slash_is_not_global() {
+        let doc = scoped_doc("x", Some("/work/proj"), SkillStatus::Active);
+        // `..` in the *cwd* canonicalizes away — no prefix bypass.
+        assert!(!skill_applies_to(&doc, "/work/proj/../secret"));
+        assert!(skill_applies_to(&doc, "/work/proj/sub/../sub2"));
+        // Scope `/` is not global: matches nothing (parser rejects it;
+        // in-memory docs fail closed too).
+        let root = scoped_doc("r", Some("/"), SkillStatus::Active);
+        assert!(!skill_applies_to(&root, "/work/proj"));
+        assert!(!skill_applies_to(&root, "/"));
+        // Relative scopes never match an absolute cwd (fail-closed).
+        let rel = scoped_doc("rel", Some("proj"), SkillStatus::Active);
+        assert!(!skill_applies_to(&rel, "/work/proj"));
+    }
+
+    #[test]
+    fn composition_respects_base_skill_scope() {
+        let mut reg = SkillRegistry::new();
+        reg.insert(scoped_doc(
+            "other-base",
+            Some("/work/other"),
+            SkillStatus::Active,
+        ));
+        let mut combo = scoped_doc("global-combo", None, SkillStatus::Active);
+        combo.description = "combo release helper".into();
+        combo.composition = vec!["other-base".to_owned()];
+        reg.insert(combo);
+        // In /work/proj the foreign base must not leak in.
+        let top = reg.top_skills_hybrid("please deploy now", Some("/work/proj"), 5, None);
+        let names: Vec<&str> = top.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"global-combo"), "{names:?}");
+        assert!(
+            !names.contains(&"other-base"),
+            "project-foreign base leaked via composition: {names:?}"
+        );
+        // In its own project the base applies again.
+        let own = reg.top_skills_hybrid("please deploy now", Some("/work/other"), 5, None);
+        assert!(own.iter().any(|s| s.name == "other-base"));
     }
     fn vdoc(name: &str, desc: &str, hints: &[&str], status: SkillStatus) -> SkillDocument {
         SkillDocument {

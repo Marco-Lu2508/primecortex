@@ -18,7 +18,10 @@ pub use audit::{
     audit_skill_text, audit_text, audit_text_file, has_high,
 };
 
-pub use format::{SkillDocument, parse as parse_skill_md, render as render_skill_md};
+pub use format::{
+    SkillDocument, is_trusted_promotion, is_valid_eval_score, parse as parse_skill_md,
+    render as render_skill_md, validate_scope, validate_skill_name,
+};
 pub use lifecycle::{
     PROMOTION_THRESHOLD, extract_candidate, extract_candidate_model_assisted, promote_if_better,
 };
