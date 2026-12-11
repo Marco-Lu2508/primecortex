@@ -38,6 +38,27 @@
 //! `loop_guard_stopped: true` / `stop_reason() == "loop_guard"`
 //! (an honest outcome, never silent looping until the step budget).
 //!
+//! Stall detection (Masterplan 2.6, on top of the loop guard):
+//! a step makes *progress* when an executed tool brings new
+//! information (a read observation — tool, normalized target,
+//! result signature — not seen before this turn) or a new effect
+//! (a mutating call whose arguments+result signature is new and
+//! whose result is not an explicitly empty diff). After
+//! [`crate::guardrails::STALL_NO_PROGRESS_STEPS`] consecutive
+//! no-progress steps, or after
+//! [`crate::guardrails::STALL_IDENTICAL_ERRORS`] identical
+//! normalized errors inside one no-progress window, the turn is
+//! stalled: the model receives ONE explicit replan nudge appended
+//! to the step's last tool result. If it still makes no progress
+//! (a second stall trigger), the turn aborts honestly with
+//! `stall_aborted: true` / `stop_reason() == "stall_aborted"` and
+//! `finished_cleanly: false`. The identical-call loop guard above
+//! runs first in every batch and is unchanged; loop-guard nudges
+//! never count toward the stall error streak. Limits: pure
+//! thinking, wall-clock waits and non-deterministic tool results
+//! (timestamps/ids always look "new") are invisible to this
+//! progress definition — see the tracker docs.
+//!
 //! Parallel read-only dispatch (Masterplan 1.5): read-only calls of
 //! one batch (definition `!mutates && !requires_approval`, composed
 //! decision Allow) run concurrently in bounded chunks; results land
@@ -381,6 +402,11 @@ pub trait TurnObserver: Send + Sync {
     /// is the per-turn occurrence count of this (name, arguments)
     /// signature (>= [`LOOP_GUARD_NUDGE_AT`]). Default no-op.
     fn on_loop_guard(&self, _tool: &str, _count: usize) {}
+    /// Stall detection event (Masterplan 2.6): `reason` is
+    /// `"no_progress_steps"` or `"repeated_error"`; `aborted` is
+    /// `true` for the honest stall abort, `false` for the single
+    /// replan nudge that precedes it. Default no-op.
+    fn on_stall_detected(&self, _reason: &str, _aborted: bool) {}
     /// The turn was classified as a quiet stop (empty text, no tool
     /// calls, normal end). Default no-op.
     fn on_quiet_stop(&self) {}
@@ -420,6 +446,13 @@ pub const LOOP_GUARD_NUDGE_AT: usize = 3;
 /// Loop-guard abort threshold: at the Nth identical call the turn
 /// aborts (`loop_guard_stopped`, `stop_reason() == "loop_guard"`).
 pub const LOOP_GUARD_ABORT_AT: usize = 5;
+/// Stall-detection thresholds (Masterplan 2.6), defined with the
+/// other guardrail policy in `guardrails.rs` and re-exported here
+/// next to the loop-guard thresholds they extend:
+/// [`STALL_NO_PROGRESS_STEPS`] consecutive no-progress steps, or
+/// [`STALL_IDENTICAL_ERRORS`] identical normalized errors in one
+/// no-progress window, declare the first stall.
+pub use crate::guardrails::{STALL_IDENTICAL_ERRORS, STALL_NO_PROGRESS_STEPS};
 /// Bounded concurrency for parallel read-only dispatch (Masterplan
 /// 1.5): consecutive parallel-eligible calls of one batch run in
 /// chunks of at most this many concurrent tool executions.
@@ -492,6 +525,372 @@ pub fn loop_guard_abort_text(tool: &str, count: usize) -> String {
          repeated identical calls were already nudged from call \
          {LOOP_GUARD_NUDGE_AT}. No further tool calls in this turn."
     )
+}
+
+/// Deterministic stall-nudge text appended to the step's last tool
+/// result (Masterplan 2.6): the ONE explicit replan hint before a
+/// stall abort. `reason` is `"no_progress_steps"` or
+/// `"repeated_error"`; `error` is the normalized repeated error
+/// when the error trigger fired.
+#[must_use]
+pub fn stall_nudge_text(reason: &str, error: Option<&str>) -> String {
+    let detail = match (reason, error) {
+        ("repeated_error", Some(e)) => {
+            format!("the same error occurred {STALL_IDENTICAL_ERRORS} times: {e}")
+        }
+        ("repeated_error", None) => {
+            format!("the same error occurred {STALL_IDENTICAL_ERRORS} times")
+        }
+        _ => format!(
+            "{STALL_NO_PROGRESS_STEPS} consecutive steps brought no new information and no new effect"
+        ),
+    };
+    format!(
+        "[stall-detection] replan nudge: no progress detected ({detail}). \
+         Stop repeating the current approach — replan now: read a file you have \
+         not read yet, use a materially different tool or arguments, make an edit \
+         with a real new diff, or finish with a text answer. Continued tool use \
+         without new information or effect will abort this turn (stall_aborted)."
+    )
+}
+
+/// Deterministic stall-abort text recorded in the turn outcome and
+/// appended to the last tool result of the aborted step.
+#[must_use]
+pub fn stall_abort_text(reason: &str, error: Option<&str>) -> String {
+    let detail = match (reason, error) {
+        ("repeated_error", Some(e)) => {
+            format!("the same error kept recurring ({STALL_IDENTICAL_ERRORS}x per window): {e}")
+        }
+        ("repeated_error", None) => "the same error kept recurring".to_owned(),
+        _ => format!(
+            "{STALL_NO_PROGRESS_STEPS} further steps without new information or effect after the replan nudge"
+        ),
+    };
+    format!(
+        "[stall-detection] aborting turn: stalled after the replan nudge — \
+         {detail}; label stall_aborted. No further tool calls in this turn."
+    )
+}
+
+/// Append a stall hint to the LAST tool result already in `history`
+/// (the aborted/nudged step's final result): strings gain a hint
+/// line, objects gain a `stall_hint` field, anything else is
+/// wrapped. Appending to an existing result — instead of inventing
+/// a tool message with a fake id — keeps the transcript well-formed
+/// for every provider wire.
+fn append_tool_result_hint(history: &mut [Message], hint: &str) {
+    for message in history.iter_mut().rev() {
+        if message.role != Role::Tool {
+            continue;
+        }
+        for part in &mut message.content {
+            if let ContentPart::ToolResult { content, .. } = part {
+                match content {
+                    serde_json::Value::String(s) => {
+                        if !s.is_empty() && !s.ends_with('\n') {
+                            s.push('\n');
+                        }
+                        s.push_str(hint);
+                    }
+                    serde_json::Value::Object(map) => {
+                        map.entry("stall_hint")
+                            .or_insert_with(|| serde_json::Value::String(hint.to_owned()));
+                    }
+                    other => {
+                        let old = std::mem::replace(other, serde_json::Value::Null);
+                        *other = serde_json::json!({
+                            "stall_hint": hint,
+                            "content": old,
+                        });
+                    }
+                }
+            }
+        }
+        return;
+    }
+}
+
+/// Whether a successful result carries no usable information/effect
+/// at all: empty string/null/array/object. A single such result
+/// never stalls a turn by itself — it only fails to count as
+/// progress (see [`StallTracker`]).
+fn content_is_empty(content: &serde_json::Value) -> bool {
+    match content {
+        serde_json::Value::Null => true,
+        serde_json::Value::String(s) => s.trim().is_empty(),
+        serde_json::Value::Array(items) => items.is_empty(),
+        serde_json::Value::Object(map) => map.is_empty(),
+        serde_json::Value::Bool(_) | serde_json::Value::Number(_) => false,
+    }
+}
+
+/// Whether a mutating call's result explicitly reports an empty
+/// effect — the diffable case of Masterplan 2.6 ("Diff leer wenn
+/// diffbar"): an empty string/null result, `replacements: 0`,
+/// `changed: false`, or every present diff-shaped field
+/// (`diff`/`patch`/`unified_diff`) empty. Tools that report no
+/// diff information fall through to the effect-signature rule: a
+/// new (args, result) signature counts as progress, a repeated one
+/// does not. Honest limit: a mutating tool whose result is a bare
+/// `"ok"` for both a real edit and a no-op write is indistinguishable
+/// here — the signature then keys on the arguments (the intended
+/// diff), so writing different content still counts as progress.
+fn result_reports_empty_effect(content: &serde_json::Value) -> bool {
+    match content {
+        serde_json::Value::Null => true,
+        serde_json::Value::String(s) => s.trim().is_empty(),
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                return true;
+            }
+            if map.get("replacements").and_then(serde_json::Value::as_u64) == Some(0) {
+                return true;
+            }
+            if map.get("changed").and_then(serde_json::Value::as_bool) == Some(false) {
+                return true;
+            }
+            let mut saw_diff_field = false;
+            let mut all_diff_fields_empty = true;
+            for key in ["diff", "patch", "unified_diff"] {
+                if let Some(v) = map.get(key) {
+                    saw_diff_field = true;
+                    let empty = match v {
+                        serde_json::Value::String(s) => s.trim().is_empty(),
+                        serde_json::Value::Array(items) => items.is_empty(),
+                        serde_json::Value::Null => true,
+                        _ => false,
+                    };
+                    if !empty {
+                        all_diff_fields_empty = false;
+                    }
+                }
+            }
+            saw_diff_field && all_diff_fields_empty
+        }
+        _ => false,
+    }
+}
+
+/// Result signature with echoed target fields removed: tools like
+/// `fs.read` echo the raw `path` argument spelling (`./a.txt` vs
+/// `a.txt`) in their result; that spelling is not new information
+/// (the normalized target already keys the observation), so it must
+/// not manufacture progress.
+fn stall_content_signature(content: &serde_json::Value) -> String {
+    match content {
+        serde_json::Value::Object(map) => {
+            let stripped: serde_json::Map<String, serde_json::Value> = map
+                .iter()
+                .filter(|(k, _)| !matches!(k.as_str(), "path" | "file" | "target"))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            canonical_arguments(&serde_json::Value::Object(stripped))
+        }
+        other => canonical_arguments(other),
+    }
+}
+
+fn stall_hash(material: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    material.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Per-step verdict of [`StallTracker::finish_step`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StallVerdict {
+    /// The step made progress; all stall counters reset.
+    Progress,
+    /// No progress this step, but no stall trigger yet.
+    Continue,
+    /// First stall: exactly one replan nudge is due (the caller
+    /// appends [`stall_nudge_text`] to the last tool result).
+    Nudge {
+        /// `"no_progress_steps"` or `"repeated_error"`.
+        reason: &'static str,
+        /// Normalized repeated error, when the error trigger fired.
+        error: Option<String>,
+    },
+    /// Second stall after the nudge without intervening progress:
+    /// abort honestly (`stall_aborted`).
+    Abort {
+        /// `"no_progress_steps"` or `"repeated_error"`.
+        reason: &'static str,
+        /// Normalized repeated error, when the error trigger fired.
+        error: Option<String>,
+    },
+}
+
+/// Progress tracker for stall detection (Masterplan 2.6), fed once
+/// per tool result via [`StallTracker::note_call`] (from
+/// `finish_tool_result`, in batch order) and judged once per step
+/// via [`StallTracker::finish_step`].
+///
+/// Progress rules (per executed, non-error call):
+/// - mutating: the effect signature `(tool, hash(canonical args +
+///   canonical result))` is new this turn and the result does not
+///   report an empty effect (see [`result_reports_empty_effect`]),
+///   OR the call touches a normalized target path no mutating call
+///   touched before — a new file changed is progress even when a
+///   tool reports a generic `"ok"`.
+/// - read-only: the observation `(tool, normalized targets,
+///   result signature)` is new this turn. Re-reading an already-read
+///   path with varying offset/limit arguments whose result is the
+///   same content is therefore NOT progress; reading a different
+///   slice (different result) or a different path is.
+///
+/// Errors never count as progress. Identical normalized errors are
+/// counted inside the current no-progress window (reset by any
+/// progress step and after a nudge fires); loop-guard nudge texts
+/// and cancellations are excluded — the identical-call guard owns
+/// those patterns and runs before this tracker in every batch.
+///
+/// Limits (documented, not hidden): pure model thinking between
+/// tool calls is invisible (a long reasoning phase with no tools is
+/// a clean finish, never a stall — only tool steps are judged);
+/// non-deterministic results (timestamps, random ids, counters)
+/// always look new and can evade detection; a mutating tool that
+/// reports neither a diff nor distinguishable results is judged by
+/// its arguments signature only.
+#[derive(Debug, Default)]
+pub struct StallTracker {
+    seen_observations: std::collections::HashSet<(String, String, u64)>,
+    seen_effects: std::collections::HashSet<(String, u64)>,
+    seen_mutated_targets: std::collections::HashSet<String>,
+    steps_since_progress: usize,
+    error_counts: std::collections::HashMap<String, usize>,
+    nudged: bool,
+    step_progress: bool,
+}
+
+impl StallTracker {
+    /// A fresh tracker for one turn.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Start a new model step: progress accumulates from its calls.
+    pub fn begin_step(&mut self) {
+        self.step_progress = false;
+    }
+
+    /// Record one finished tool result of the current step.
+    /// `executed` is the authoritative dispatch-entered flag from
+    /// the finishing path (denied/nudged/malformed calls are not
+    /// executed); `content` is the tool output before hooks.
+    pub fn note_call(
+        &mut self,
+        call: &ToolCall,
+        content: &serde_json::Value,
+        is_error: bool,
+        executed: bool,
+        mutates: bool,
+        cwd: &str,
+    ) {
+        if is_error {
+            // Errors are never progress. Identical normalized
+            // errors feed the stall trigger regardless of dispatch
+            // (denied/malformed calls count too), except loop-guard
+            // nudges and cancellations, which other mechanisms own.
+            let normalized = primecortex_memory::expel::normalize_error_string(
+                &tool_content_error_text(content),
+            );
+            if !normalized.is_empty()
+                && !normalized.contains("loop-guard")
+                && !normalized.contains("loop_guard")
+                && !normalized.contains("cancelled")
+                && !normalized.contains("canceled")
+            {
+                *self.error_counts.entry(normalized).or_insert(0) += 1;
+            }
+            return;
+        }
+        if !executed {
+            return;
+        }
+        if mutates {
+            if result_reports_empty_effect(content) {
+                return;
+            }
+            let mut targets: Vec<String> = Vec::new();
+            paths_from_json_value(&call.arguments, cwd, &mut targets);
+            let new_target = targets
+                .iter()
+                .any(|t| !self.seen_mutated_targets.contains(t));
+            for t in &targets {
+                self.seen_mutated_targets.insert(t.clone());
+            }
+            let material = format!(
+                "{}\n{}",
+                canonical_arguments(&call.arguments),
+                stall_content_signature(content)
+            );
+            let fresh_effect = self
+                .seen_effects
+                .insert((call.name.clone(), stall_hash(&material)));
+            if fresh_effect || new_target {
+                self.step_progress = true;
+            }
+        } else {
+            if content_is_empty(content) {
+                return;
+            }
+            let mut targets: Vec<String> = Vec::new();
+            paths_from_json_value(&call.arguments, cwd, &mut targets);
+            let target_key = targets.join("\0");
+            let sig = stall_hash(&stall_content_signature(content));
+            if self
+                .seen_observations
+                .insert((call.name.clone(), target_key, sig))
+            {
+                self.step_progress = true;
+            }
+        }
+    }
+
+    /// Judge the step that just finished and update the counters.
+    pub fn finish_step(&mut self) -> StallVerdict {
+        if self.step_progress {
+            self.steps_since_progress = 0;
+            self.error_counts.clear();
+            self.nudged = false;
+            return StallVerdict::Progress;
+        }
+        self.steps_since_progress += 1;
+        // Repeated-error trigger: most frequent normalized error in
+        // this no-progress window (ties keep insertion-irrelevant
+        // deterministic max by count, then lexicographic error so
+        // the verdict text is stable).
+        let repeated_error = self
+            .error_counts
+            .iter()
+            .filter(|(_, count)| **count >= STALL_IDENTICAL_ERRORS)
+            .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+            .map(|(error, _)| error.clone());
+        let no_progress_trigger = self.steps_since_progress >= STALL_NO_PROGRESS_STEPS;
+        if !no_progress_trigger && repeated_error.is_none() {
+            return StallVerdict::Continue;
+        }
+        let (reason, error) = match &repeated_error {
+            Some(e) => ("repeated_error", Some(e.clone())),
+            None => ("no_progress_steps", None),
+        };
+        if !self.nudged {
+            // Exactly ONE replan nudge per stall episode; counters
+            // restart so the abort needs a second full trigger
+            // (another K steps or another identical-error streak)
+            // with no intervening progress.
+            self.nudged = true;
+            self.steps_since_progress = 0;
+            self.error_counts.clear();
+            StallVerdict::Nudge { reason, error }
+        } else {
+            StallVerdict::Abort { reason, error }
+        }
+    }
 }
 
 /// Canonical JSON rendering for loop-guard signatures: object keys
@@ -1082,6 +1481,11 @@ pub struct TurnOutcome {
     /// [`LOOP_GUARD_ABORT_AT`] identical (tool, arguments) calls.
     /// `finished_cleanly` is `false` in that case.
     pub loop_guard_stopped: bool,
+    /// Whether progress-based stall detection aborted the turn
+    /// (Masterplan 2.6) after a replan nudge produced no further
+    /// progress. `finished_cleanly` is `false` in that case and
+    /// `stop_reason()` returns `"stall_aborted"`.
+    pub stall_aborted: bool,
 }
 
 impl TurnOutcome {
@@ -1092,6 +1496,8 @@ impl TurnOutcome {
             "cancelled"
         } else if self.loop_guard_stopped {
             "loop_guard"
+        } else if self.stall_aborted {
+            "stall_aborted"
         } else if self.quiet_stop {
             "quiet_stop"
         } else if self.finished_cleanly {
@@ -2100,6 +2506,12 @@ impl Agent {
         // of this turn (not only consecutive ones like `repeats`).
         let mut loop_counts: std::collections::HashMap<(String, u64), usize> =
             std::collections::HashMap::new();
+        // Stall detection (Masterplan 2.6): progress tracker fed by
+        // `finish_tool_result` for every result of every step and
+        // judged at each step end. Runs AFTER the unchanged
+        // identical-call loop guard (which is evaluated in Phase 1
+        // of each batch, before any dispatch).
+        let mut stall_tracker = StallTracker::new();
         // MemGPT paging tools (`memory.page_*`) are rich-only: under
         // minimal/bash-only paging stays off entirely instead of
         // swapping pages out that the model could never page back in.
@@ -2129,6 +2541,7 @@ impl Agent {
                     self_refine_rounds: 0,
                     quiet_stop: false,
                     loop_guard_stopped: false,
+                    stall_aborted: false,
                 });
             }
             // MemGPT paging first (explicit, reversible): swap oldest
@@ -2259,6 +2672,7 @@ impl Agent {
                         self_refine_rounds: 0,
                         quiet_stop: false,
                         loop_guard_stopped: false,
+                        stall_aborted: false,
                     });
                 }
             };
@@ -2410,6 +2824,7 @@ impl Agent {
                     self_refine_rounds: 0,
                     quiet_stop: false,
                     loop_guard_stopped: false,
+                    stall_aborted: false,
                 });
             }
 
@@ -2540,6 +2955,7 @@ impl Agent {
                     self_refine_rounds: refine_rounds,
                     quiet_stop,
                     loop_guard_stopped: false,
+                    stall_aborted: false,
                 });
             }
 
@@ -2632,6 +3048,10 @@ impl Agent {
                 | Prepared::CancelFrom { call_idx } => *call_idx,
             };
 
+            // Stall detection: this batch's results feed the tracker
+            // (via `finish_tool_result` in Phase 2) and are judged
+            // once, at step end, after the loop guard had its say.
+            stall_tracker.begin_step();
             // Phase 1: serial gate evaluation in batch order.
             let mut prepared: Vec<Prepared> = Vec::with_capacity(calls.len());
             let mut tentative_provenance = provenance;
@@ -2911,6 +3331,7 @@ impl Agent {
                         self_refine_rounds: 0,
                         quiet_stop: false,
                         loop_guard_stopped: false,
+                        stall_aborted: false,
                     });
                 }
                 match &prepared[idx] {
@@ -2928,6 +3349,13 @@ impl Agent {
                         if *nudged && let Some(observer) = &self.observer {
                             observer.on_loop_guard(&call.name, *loop_count);
                         }
+                        // Immediate calls never executed (tracker:
+                        // errors still feed the stall streak); the
+                        // mutates flag only matters for executed calls.
+                        let call_mutates = defs
+                            .iter()
+                            .find(|d| d.name == call.name)
+                            .is_some_and(|d| d.mutates);
                         self.finish_tool_result(
                             ctx,
                             call,
@@ -2948,6 +3376,8 @@ impl Agent {
                             &mut dynamic_context,
                             &mut injected_memory_ids,
                             &mut provenance,
+                            call_mutates,
+                            &mut stall_tracker,
                         );
                         pidx += 1;
                     }
@@ -3044,6 +3474,7 @@ impl Agent {
                                 self_refine_rounds: 0,
                                 quiet_stop: false,
                                 loop_guard_stopped: false,
+                                stall_aborted: false,
                             });
                         }
                         for (item, (output, executed)) in run.iter().zip(outputs) {
@@ -3075,6 +3506,8 @@ impl Agent {
                                 &mut dynamic_context,
                                 &mut injected_memory_ids,
                                 &mut provenance,
+                                false,
+                                &mut stall_tracker,
                             );
                         }
                         pidx = run_end;
@@ -3136,6 +3569,7 @@ impl Agent {
                                         self_refine_rounds: 0,
                                         quiet_stop: false,
                                         loop_guard_stopped: false,
+                                        stall_aborted: false,
                                     });
                                 }
                                 if approved {
@@ -3213,6 +3647,7 @@ impl Agent {
                                 self_refine_rounds: 0,
                                 quiet_stop: false,
                                 loop_guard_stopped: false,
+                                stall_aborted: false,
                             });
                         }
                         self.finish_tool_result(
@@ -3235,6 +3670,8 @@ impl Agent {
                             &mut dynamic_context,
                             &mut injected_memory_ids,
                             &mut provenance,
+                            *mutates,
+                            &mut stall_tracker,
                         );
                         pidx += 1;
                     }
@@ -3292,6 +3729,7 @@ impl Agent {
                             self_refine_rounds: 0,
                             quiet_stop: false,
                             loop_guard_stopped: true,
+                            stall_aborted: false,
                         });
                     }
                     Prepared::CancelFrom { call_idx } => {
@@ -3325,8 +3763,77 @@ impl Agent {
                             self_refine_rounds: 0,
                             quiet_stop: false,
                             loop_guard_stopped: false,
+                            stall_aborted: false,
                         });
                     }
+                }
+            }
+            // Stall detection (Masterplan 2.6): judge this step's
+            // progress AFTER the unchanged identical-call loop guard
+            // already had its say in Phase 1. First stall = ONE
+            // replan nudge appended to the step's last tool result
+            // (no fake tool message, no silent spin); a second stall
+            // trigger without intervening progress aborts honestly.
+            // Cancel/abort paths above return before this point, so
+            // cancellation semantics are untouched.
+            match stall_tracker.finish_step() {
+                StallVerdict::Progress | StallVerdict::Continue => {}
+                StallVerdict::Nudge { reason, error } => {
+                    if let Some(observer) = &self.observer {
+                        observer.on_stall_detected(reason, false);
+                    }
+                    append_tool_result_hint(history, &stall_nudge_text(reason, error.as_deref()));
+                }
+                StallVerdict::Abort { reason, error } => {
+                    if let Some(observer) = &self.observer {
+                        observer.on_stall_detected(reason, true);
+                    }
+                    let abort_text = stall_abort_text(reason, error.as_deref());
+                    append_tool_result_hint(history, &abort_text);
+                    if !all_text.is_empty() && !all_text.ends_with('\n') {
+                        all_text.push('\n');
+                    }
+                    all_text.push_str(&abort_text);
+                    self.notify_sink(history, ctx, step + 1)?;
+                    // NOTE: `TurnSignal` (reflect.rs, outside this
+                    // change's file scope) has no stall flag yet;
+                    // `finished_cleanly: false` + tool errors already
+                    // classify the episode as failure there, and the
+                    // stall label lives on the outcome itself.
+                    self.reflect_after_turn(
+                        history,
+                        ctx,
+                        crate::reflect::TurnSignal {
+                            finished_cleanly: false,
+                            cancelled: false,
+                            steps_exhausted: false,
+                            tool_errors: true,
+                            tools_executed: tools_run.len(),
+                            loop_guard_stopped: false,
+                            quiet_stop: false,
+                            explicit_outcome: self.cfg.explicit_outcome_signal,
+                            user_correction,
+                            steps: step + 1,
+                            loop_guard_nudged,
+                            recovered_tool_error,
+                            task_p50_steps: None,
+                        },
+                        &injected_memory_ids,
+                        &active_playbook_ids,
+                    )
+                    .await;
+                    return Ok(TurnOutcome {
+                        text: all_text,
+                        tools_run,
+                        steps: step + 1,
+                        finished_cleanly: false,
+                        usage: usage.usage(),
+                        cancelled: false,
+                        self_refine_rounds: 0,
+                        quiet_stop: false,
+                        loop_guard_stopped: false,
+                        stall_aborted: true,
+                    });
                 }
             }
         }
@@ -3367,6 +3874,7 @@ impl Agent {
             self_refine_rounds: 0,
             quiet_stop: false,
             loop_guard_stopped: false,
+            stall_aborted: false,
         })
     }
 
@@ -3742,7 +4250,13 @@ impl Agent {
         dynamic_context: &mut String,
         injected_memory_ids: &mut Vec<String>,
         provenance: &mut crate::guardrails::TurnProvenance,
+        mutates: bool,
+        stall_tracker: &mut StallTracker,
     ) {
+        // Stall detection (Masterplan 2.6): feed the progress
+        // tracker with the PRE-hook content and the authoritative
+        // executed flag before any post-processing can replace it.
+        stall_tracker.note_call(call, &content, is_error, executed, mutates, &ctx.cwd);
         if is_error {
             *turn_tool_error = true;
             if mark_recovered {
@@ -8727,6 +9241,360 @@ mod tests {
         assert!(out.finished_cleanly, "{out:?}");
         assert!(!out.quiet_stop);
         assert_eq!(out.tools_run.len(), 3);
+    }
+
+    /// Scripted provider for stall tests (Masterplan 2.6): replays
+    /// one batch of tool calls per round from a fixed script, then
+    /// finishes with plain text when the script is exhausted.
+    struct StallScriptProvider {
+        rounds: Mutex<std::collections::VecDeque<Vec<primecortex_provider::ToolCallRequest>>>,
+    }
+
+    impl StallScriptProvider {
+        fn new(rounds: Vec<Vec<primecortex_provider::ToolCallRequest>>) -> Self {
+            Self {
+                rounds: Mutex::new(rounds.into()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for StallScriptProvider {
+        fn slug(&self) -> &str {
+            "stall-script"
+        }
+        fn default_model(&self) -> &str {
+            "stall-script-model"
+        }
+        async fn stream(
+            &self,
+            _req: CompletionRequest,
+        ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>>
+        {
+            let calls = self.rounds.lock().expect("script lock").pop_front();
+            let mut events = Vec::new();
+            match calls {
+                Some(calls) => {
+                    for call in calls {
+                        events.push(Ok(ProviderEvent::ToolCall(call)));
+                    }
+                }
+                None => events.push(Ok(ProviderEvent::TextDelta("finished".to_owned()))),
+            }
+            events.push(Ok(ProviderEvent::Done {
+                finish_reason: "stop".to_owned(),
+                prompt_tokens: Some(1),
+                completion_tokens: Some(1),
+            }));
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    #[derive(Default)]
+    struct StallRecorder {
+        stalls: Mutex<Vec<(String, bool)>>,
+    }
+
+    impl TurnObserver for StallRecorder {
+        fn on_text_delta(&self, _delta: &str) {}
+        fn on_tool_started(&self, _tool: &str, _arguments: &serde_json::Value) {}
+        fn on_tool_finished(&self, _tool: &str, _is_error: bool) {}
+        fn on_stall_detected(&self, reason: &str, aborted: bool) {
+            self.stalls
+                .lock()
+                .expect("stall recorder lock")
+                .push((reason.to_owned(), aborted));
+        }
+    }
+
+    fn read_write_registry() -> Arc<ToolRegistry> {
+        let mut r = ToolRegistry::new();
+        r.register(Arc::new(ReadFileTool));
+        r.register(Arc::new(primecortex_tools::builtins::WriteFileTool));
+        Arc::new(r)
+    }
+
+    #[tokio::test]
+    async fn stall_nudge_then_abort_on_rotating_reads_without_progress() {
+        // Two genuinely new reads (progress), then rotating reads of
+        // the SAME two files with varying offset arguments: no new
+        // information, never an identical call (loop guard stays
+        // silent). K=6 such steps -> ONE replan nudge in a tool
+        // result; K more -> honest stall abort.
+        let dir = temp_dir("stall-rotating-reads");
+        std::fs::write(dir.join("a.txt"), "body a").expect("fixture a");
+        std::fs::write(dir.join("b.txt"), "body b").expect("fixture b");
+        let read_round = |idx: usize, path: &str, offset: usize| {
+            vec![primecortex_provider::ToolCallRequest {
+                id: format!("c{idx}"),
+                name: "fs.read".to_owned(),
+                arguments: serde_json::json!({ "path": path, "offset": offset }),
+            }]
+        };
+        let mut rounds = vec![read_round(0, "a.txt", 0), read_round(1, "b.txt", 0)];
+        for i in 0..6 {
+            rounds.push(read_round(2 + i * 2, "a.txt", i + 1));
+            rounds.push(read_round(3 + i * 2, "b.txt", i + 1));
+        }
+        let observer = Arc::new(StallRecorder::default());
+        let agent = Agent::new(
+            Arc::new(StallScriptProvider::new(rounds)),
+            registry(),
+            AgentConfig::default(),
+        )
+        .with_observer(observer.clone());
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-stall-reads".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "read everything", &ctx)
+            .await
+            .expect("stall abort is an honest outcome, not Err/panic");
+        assert!(out.stall_aborted, "{out:?}");
+        assert!(
+            !out.loop_guard_stopped,
+            "loop guard must stay silent: {out:?}"
+        );
+        assert!(!out.finished_cleanly);
+        assert!(!out.cancelled);
+        assert_eq!(out.stop_reason(), "stall_aborted");
+        assert_eq!(
+            out.steps, 14,
+            "2 progress + 6 stall + 6 aborted-after-nudge"
+        );
+        assert_eq!(out.tools_run.len(), 14);
+        assert!(
+            out.text.contains("[stall-detection] aborting turn"),
+            "outcome text carries the honest abort: {}",
+            out.text
+        );
+        let joined = history
+            .iter()
+            .map(|m| serde_json::to_string(m).unwrap_or_default())
+            .collect::<String>();
+        assert_eq!(
+            joined.matches("[stall-detection] replan nudge").count(),
+            1,
+            "exactly one replan nudge reaches the model: {joined}"
+        );
+        assert_eq!(joined.matches("[stall-detection] aborting turn").count(), 1);
+        let stalls = observer.stalls.lock().expect("recorder lock").clone();
+        assert_eq!(
+            stalls,
+            vec![
+                ("no_progress_steps".to_owned(), false),
+                ("no_progress_steps".to_owned(), true),
+            ],
+            "observer sees nudge, then abort"
+        );
+    }
+
+    #[tokio::test]
+    async fn stall_never_fires_on_productive_edits_with_new_diff() {
+        // Eight writes to the SAME file, each with new content (new
+        // effect signature / new diff): every step is progress, so
+        // neither the stall nudge nor the abort may ever fire, even
+        // though the step count exceeds STALL_NO_PROGRESS_STEPS.
+        let dir = temp_dir("stall-productive-edits");
+        std::fs::write(dir.join("note.txt"), "version-0").expect("fixture");
+        let mut rounds = Vec::new();
+        for i in 1..=8 {
+            rounds.push(vec![primecortex_provider::ToolCallRequest {
+                id: format!("w{i}"),
+                name: "fs.write".to_owned(),
+                arguments: serde_json::json!({
+                    "path": "note.txt",
+                    "content": format!("version-{i}"),
+                }),
+            }]);
+        }
+        let observer = Arc::new(StallRecorder::default());
+        let agent = Agent::new(
+            Arc::new(StallScriptProvider::new(rounds)),
+            read_write_registry(),
+            AgentConfig::default(),
+        )
+        .with_observer(observer.clone());
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-stall-productive".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "keep updating the note", &ctx)
+            .await
+            .expect("turn");
+        assert!(out.finished_cleanly, "{out:?}");
+        assert!(!out.stall_aborted);
+        assert!(!out.loop_guard_stopped);
+        assert_eq!(out.stop_reason(), "end_turn");
+        assert_eq!(out.tools_run.len(), 8);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("note.txt")).expect("final content"),
+            "version-8"
+        );
+        let joined = history
+            .iter()
+            .map(|m| serde_json::to_string(m).unwrap_or_default())
+            .collect::<String>();
+        assert!(
+            !joined.contains("[stall-detection]"),
+            "no stall text on a productive turn: {joined}"
+        );
+        assert!(
+            observer.stalls.lock().expect("recorder lock").is_empty(),
+            "no stall events on a productive turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn stall_fires_on_thrice_identical_errors_then_aborts() {
+        // Reads of a missing file with varying offset arguments:
+        // the tool error is identical after normalization, while no
+        // call is identical (loop guard stays silent). The 3rd
+        // identical error declares the first stall (replan nudge);
+        // the next streak of 3 aborts as stall_aborted.
+        let dir = temp_dir("stall-identical-errors");
+        let mut rounds = Vec::new();
+        for i in 0..6 {
+            rounds.push(vec![primecortex_provider::ToolCallRequest {
+                id: format!("e{i}"),
+                name: "fs.read".to_owned(),
+                arguments: serde_json::json!({ "path": "missing.txt", "offset": i }),
+            }]);
+        }
+        let observer = Arc::new(StallRecorder::default());
+        let agent = Agent::new(
+            Arc::new(StallScriptProvider::new(rounds)),
+            registry(),
+            AgentConfig::default(),
+        )
+        .with_observer(observer.clone());
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-stall-errors".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "read the missing file", &ctx)
+            .await
+            .expect("stall abort is an honest outcome");
+        assert!(out.stall_aborted, "{out:?}");
+        assert!(
+            !out.loop_guard_stopped,
+            "loop guard must stay silent: {out:?}"
+        );
+        assert!(!out.finished_cleanly);
+        assert_eq!(out.stop_reason(), "stall_aborted");
+        assert_eq!(out.steps, 6, "3 identical errors (nudge) + 3 more (abort)");
+        assert_eq!(out.tools_run.len(), 6);
+        let joined = history
+            .iter()
+            .map(|m| serde_json::to_string(m).unwrap_or_default())
+            .collect::<String>();
+        assert_eq!(joined.matches("[stall-detection] replan nudge").count(), 1);
+        assert!(
+            joined.contains("the same error occurred 3 times"),
+            "nudge names the repeated error: {joined}"
+        );
+        let stalls = observer.stalls.lock().expect("recorder lock").clone();
+        assert_eq!(
+            stalls,
+            vec![
+                ("repeated_error".to_owned(), false),
+                ("repeated_error".to_owned(), true),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stall_cancel_path_is_unchanged() {
+        // A pre-cancelled token must still report plain `cancelled`
+        // before any model/tool step: the stall machinery never
+        // engages (no stall label, no stall text, no tools run).
+        let dir = temp_dir("stall-cancelled");
+        std::fs::write(dir.join("a.txt"), "body a").expect("fixture");
+        let rounds = vec![vec![primecortex_provider::ToolCallRequest {
+            id: "c0".to_owned(),
+            name: "fs.read".to_owned(),
+            arguments: serde_json::json!({ "path": "a.txt" }),
+        }]];
+        let observer = Arc::new(StallRecorder::default());
+        let agent = Agent::new(
+            Arc::new(StallScriptProvider::new(rounds)),
+            registry(),
+            AgentConfig::default(),
+        )
+        .with_observer(observer.clone());
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-stall-cancel".into(),
+        };
+        let token = CancellationToken::new();
+        token.cancel();
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn_cancellable(&mut history, "read it", &ctx, token)
+            .await
+            .expect("turn");
+        assert!(out.cancelled, "{out:?}");
+        assert!(!out.stall_aborted);
+        assert!(!out.finished_cleanly);
+        assert_eq!(out.stop_reason(), "cancelled");
+        assert!(out.tools_run.is_empty());
+        assert_eq!(history.len(), 1, "only the user message was recorded");
+        assert!(
+            observer.stalls.lock().expect("recorder lock").is_empty(),
+            "no stall events on the cancel path"
+        );
+    }
+
+    #[test]
+    fn stall_tracker_empty_diff_and_loop_guard_texts_are_not_progress() {
+        // Pure tracker rules: an explicitly empty diff is no
+        // progress, and loop-guard nudge errors never feed the
+        // identical-error streak (the loop guard owns them).
+        let mut tracker = StallTracker::new();
+        let edit = ToolCall {
+            id: "c1".to_owned(),
+            name: "fs.edit".to_owned(),
+            arguments: serde_json::json!({ "path": "src/main.rs", "old_string": "x", "new_string": "y" }),
+        };
+        tracker.begin_step();
+        tracker.note_call(
+            &edit,
+            &serde_json::json!({ "path": "src/main.rs", "diff": "" }),
+            false,
+            true,
+            true,
+            "/tmp/ws",
+        );
+        assert_eq!(tracker.finish_step(), StallVerdict::Continue);
+        for _ in 0..2 {
+            tracker.begin_step();
+            tracker.note_call(
+                &edit,
+                &serde_json::json!({ "error": loop_guard_nudge_text("fs.edit", 3) }),
+                true,
+                false,
+                true,
+                "/tmp/ws",
+            );
+            assert_eq!(tracker.finish_step(), StallVerdict::Continue);
+        }
+        // A real new effect resets the window again.
+        tracker.begin_step();
+        tracker.note_call(
+            &edit,
+            &serde_json::json!({ "path": "src/main.rs", "replacements": 1 }),
+            false,
+            true,
+            true,
+            "/tmp/ws",
+        );
+        assert_eq!(tracker.finish_step(), StallVerdict::Progress);
     }
 
     #[test]
