@@ -5560,12 +5560,20 @@ mod eval_bench_tests {
     }
 
     fn run_eval_bench(args: &[&str]) -> std::process::Output {
+        // Unique data dir per invocation: the bin tests run in
+        // parallel threads, and two bench processes sharing one
+        // sessions.db lock each other into infra failures.
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut cmd = std::process::Command::new(bin());
         cmd.env_remove("PRIMECORTEX_API_KEY")
             .env_remove("PRIMECORTEX_DATA_DIR")
             .env_remove("PRIMECORTEX_CONFIG")
             .args(["eval", "bench", "--fake", "--data-dir"])
-            .arg(std::env::temp_dir().join("pc-eval-bench-e2e-data"))
+            .arg(
+                std::env::temp_dir()
+                    .join(format!("pc-eval-bench-e2e-data-{}-{n}", std::process::id())),
+            )
             .args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())

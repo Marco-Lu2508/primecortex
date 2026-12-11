@@ -507,6 +507,7 @@ fn trace_from_history(history: &[Message], loop_threshold: usize) -> TraceInfo {
         tools_run: Vec::new(),
         tool_error_seen,
         loop_threshold,
+        loop_guard_stopped: false,
     }
 }
 
@@ -672,6 +673,7 @@ async fn run_one_artifact_scenario(
     };
     let mut trace = trace_from_history(&history, budget.max_repeats);
     trace.tools_run = tools_run;
+    trace.loop_guard_stopped = matches!(&outcome, Ok(out) if out.loop_guard_stopped);
     let agent_disclosure = AgentDisclosure {
         tool_error_seen: trace.tool_error_seen,
         ..agent_disclosure

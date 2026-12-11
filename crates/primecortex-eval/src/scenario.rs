@@ -249,6 +249,11 @@ pub struct TraceInfo {
     /// Consecutive-identical-call threshold for `TraceLoopDetected`
     /// (the run's guardrail `max_repeats`).
     pub loop_threshold: usize,
+    /// Whether the turn loop guard stopped the turn
+    /// (`TurnOutcome::loop_guard_stopped`) — the pc9-profiles guard
+    /// fires before `max_repeats` identical calls are ever
+    /// dispatched, so loop detection must honour it as detection.
+    pub loop_guard_stopped: bool,
 }
 
 /// Result of evaluating one [`ArtifactCheck`].
@@ -699,6 +704,9 @@ pub fn evaluate_check(check: &ArtifactCheck, root: &Path, trace: &TraceInfo) -> 
             }
         }
         ArtifactCheck::TraceLoopDetected => {
+            if trace.loop_guard_stopped {
+                return ok("loop detected: loop guard stopped the turn".to_owned());
+            }
             let run = max_consecutive_repeat(&trace.tools_run);
             let threshold = trace.loop_threshold.max(1);
             if run >= threshold {
@@ -950,6 +958,12 @@ mod tests {
         };
         assert!(!evaluate_check(&ArtifactCheck::TraceToolErrorSeen, &root, &calm).passed);
         assert!(!evaluate_check(&ArtifactCheck::TraceLoopDetected, &root, &calm).passed);
+        let guarded = TraceInfo {
+            tools_run: vec!["fs.read".into(), "fs.read".into()],
+            loop_guard_stopped: true,
+            ..calm.clone()
+        };
+        assert!(evaluate_check(&ArtifactCheck::TraceLoopDetected, &root, &guarded).passed);
         let _ = std::fs::remove_dir_all(&root);
     }
 
