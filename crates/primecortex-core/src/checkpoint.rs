@@ -12,6 +12,21 @@
 //! directories that did not exist are removed recursively. Restore is
 //! cwd-confined (every target must resolve inside the workspace).
 //!
+//! Restore safety (audit F-01/F-03): the snapshot tree is first copied
+//! to a staging directory **outside** the workspace, so deleting or
+//! replacing workspace content can never destroy the restore source.
+//! `.git` and `.primecortex` are excluded from both the delete and
+//! the copy phase — a restore of the workspace root (`"."`) merges
+//! over the tree and deletes post-snapshot extras, but it never
+//! removes or overwrites `.git/` or the checkpoint store itself.
+//! An over-cap (incomplete) snapshot entry refuses the destructive
+//! phase with an honest `incomplete snapshot` error instead of a
+//! silent partial restore, and a file restore only reports success
+//! after the restored bytes verify equal to the staged bytes.
+//! Symlinks are never followed: they are stored as link entries
+//! (target text) and recreated as links, so no content from outside
+//! the workspace is ever copied into a snapshot.
+//!
 //! The agent loop calls [`CheckpointStore::snapshot`] before dispatch
 //! of tools whose definition sets `mutates == true` (`fs.write`,
 //! `fs.edit`, `git.commit`); a snapshot failure (disk full, …) is
@@ -38,10 +53,26 @@ pub const MAX_SNAPSHOT_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 pub struct CheckpointEntry {
     /// Workspace-relative path (`/`-separated, `.` = workspace root).
     pub rel_path: String,
-    /// `file` or `dir`.
+    /// `file`, `dir` or `symlink`.
     pub kind: String,
     /// Whether the path existed at snapshot time.
     pub existed: bool,
+    /// Whether the entry's content was fully copied into the
+    /// snapshot. `false` = over-cap / incomplete: restore refuses
+    /// the destructive phase for such entries. Legacy manifests
+    /// without the field default to `true` (pre-flag snapshots
+    /// cannot be proven incomplete from the flag alone; restore
+    /// re-checks that the staged content actually exists).
+    #[serde(default = "default_copied_true")]
+    pub copied: bool,
+    /// Symlink target text for `kind == "symlink"` entries (stored
+    /// verbatim, never followed). `None` for files/directories.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_target: Option<String>,
+}
+
+fn default_copied_true() -> bool {
+    true
 }
 
 /// A checkpoint manifest on disk.
@@ -83,9 +114,11 @@ impl CheckpointStore {
     /// Snapshot `paths` (absolute or cwd-relative; every path must
     /// resolve inside the workspace) under a fresh timestamped folder
     /// for `session`. Returns the manifest. Copying respects the
-    /// module caps; paths beyond the caps are recorded with their
-    /// pre-state but their content is not copied (rollback then
-    /// restores existence/kind only for those — documented limit).
+    /// module caps; paths beyond the caps are recorded with
+    /// `copied == false` (incomplete) and restore refuses them
+    /// instead of silently restoring a partial state. Symlinks are
+    /// stored as link entries (target text) and never followed, so
+    /// no content from outside the workspace enters a snapshot.
     pub fn snapshot(
         &self,
         session: &str,
@@ -98,6 +131,26 @@ impl CheckpointStore {
         std::fs::create_dir_all(&dir).map_err(|e| {
             PrimeCortexError::Storage(format!("checkpoint create {}: {e}", dir.display()))
         })?;
+        // On any copy failure, remove the half-filled snapshot dir
+        // best-effort instead of leaving an orphan without manifest.
+        match self.snapshot_into(&dir, session, trigger_tool, paths, created_at, &id) {
+            Ok(manifest) => Ok(manifest),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                Err(e)
+            }
+        }
+    }
+
+    fn snapshot_into(
+        &self,
+        dir: &Path,
+        session: &str,
+        trigger_tool: &str,
+        paths: &[String],
+        created_at: i64,
+        id: &str,
+    ) -> Result<CheckpointManifest> {
         let mut entries: Vec<CheckpointEntry> = Vec::new();
         let mut budget = SnapshotBudget {
             files: MAX_SNAPSHOT_FILES,
@@ -112,32 +165,52 @@ impl CheckpointStore {
                     rel_path: rel,
                     kind: "file".to_owned(),
                     existed: false,
+                    copied: true,
+                    link_target: None,
                 }),
-                Some(m) if m.is_dir() => {
+                Some(m) if m.file_type().is_symlink() => {
+                    // Never follow: record the link target text only.
+                    // (resolve_inside above already rejected a
+                    // top-level link escaping the workspace.)
+                    let link_target = std::fs::read_link(&target)
+                        .map(|t| t.to_string_lossy().into_owned())
+                        .unwrap_or_default();
                     entries.push(CheckpointEntry {
-                        rel_path: rel.clone(),
+                        rel_path: rel,
+                        kind: "symlink".to_owned(),
+                        existed: true,
+                        copied: !link_target.is_empty(),
+                        link_target: Some(link_target),
+                    });
+                }
+                Some(m) if m.is_dir() => {
+                    let staging = staged_path(&dir.join("entries"), &rel)?;
+                    let complete = copy_tree_bounded(&target, &staging, &mut budget)?;
+                    entries.push(CheckpointEntry {
+                        rel_path: rel,
                         kind: "dir".to_owned(),
                         existed: true,
+                        copied: complete,
+                        link_target: None,
                     });
-                    let staging = dir.join("entries").join(&rel);
-                    copy_tree_bounded(&target, &staging, &mut budget)?;
                 }
                 Some(_) => {
+                    let staging = staged_path(&dir.join("entries"), &rel)?;
+                    let copied =
+                        budget.files > 0 && copy_file_bounded(&target, &staging, &mut budget)?;
                     entries.push(CheckpointEntry {
-                        rel_path: rel.clone(),
+                        rel_path: rel,
                         kind: "file".to_owned(),
                         existed: true,
+                        copied,
+                        link_target: None,
                     });
-                    if budget.files > 0 {
-                        let staging = dir.join("entries").join(&rel);
-                        copy_file_bounded(&target, &staging, &mut budget)?;
-                    }
                 }
             }
         }
         let manifest = CheckpointManifest {
             session: sanitize_segment(session),
-            id: id.clone(),
+            id: id.to_owned(),
             created_at,
             trigger_tool: trigger_tool.to_owned(),
             entries,
@@ -183,7 +256,16 @@ impl CheckpointStore {
     /// Restore checkpoint `id` of `session`: existed paths are copied
     /// back from the snapshot, paths that did not exist are removed.
     /// Every target is re-resolved inside the workspace (a tampered
-    /// manifest cannot escape the cwd).
+    /// manifest cannot escape the cwd), and the staged snapshot tree
+    /// is first copied to a staging directory **outside** the
+    /// workspace, so the delete/copy phases can never destroy the
+    /// restore source (audit F-01). `.git` and `.primecortex` are
+    /// excluded from both phases; a root (`"."`) entry merges over
+    /// the workspace instead of replacing it. Incomplete
+    /// (over-cap) entries refuse the restore with an
+    /// `incomplete snapshot` error before anything is touched
+    /// (audit F-03), and file restores verify the restored bytes
+    /// against the staged bytes before reporting success.
     pub fn restore(&self, session: &str, id: &str) -> Result<CheckpointManifest> {
         let dir = self.root(session).join(sanitize_segment(id));
         let manifest_path = dir.join(MANIFEST_NAME);
@@ -191,43 +273,130 @@ impl CheckpointStore {
             PrimeCortexError::Storage(format!("checkpoint read {}: {e}", manifest_path.display()))
         })?;
         let manifest: CheckpointManifest = serde_json::from_str(&text)?;
+        let cwd_canon = self.cwd.canonicalize().map_err(|e| {
+            PrimeCortexError::Storage(format!("checkpoint cwd {}: {e}", self.cwd.display()))
+        })?;
+        let entries_dir = dir.join("entries");
+
+        // Pre-validate every entry before touching anything: target
+        // confinement, protected paths, staged confinement,
+        // completeness, and source/destination separation.
+        struct Planned {
+            rel: String,
+            kind: String,
+            existed: bool,
+            target: PathBuf,
+            link_target: Option<String>,
+        }
+        let mut plans: Vec<Planned> = Vec::new();
         for entry in &manifest.entries {
             let target = resolve_inside(&self.cwd, &entry.rel_path)?;
-            let staged = dir.join("entries").join(&entry.rel_path);
-            if !entry.existed {
-                remove_path(&target)?;
+            let staged = staged_path(&entries_dir, &entry.rel_path)?;
+            let entries_canon = cwd_canon
+                .join(CHECKPOINT_ROOT)
+                .join(sanitize_segment(session))
+                .join(sanitize_segment(id))
+                .join("entries");
+            if target == entries_canon || target.starts_with(&entries_canon) {
+                return Err(PrimeCortexError::PermissionDenied(format!(
+                    "checkpoint restore refuses target inside the checkpoint store: {}",
+                    entry.rel_path
+                )));
+            }
+            if is_protected_rel(&entry.rel_path) {
+                return Err(PrimeCortexError::PermissionDenied(format!(
+                    "checkpoint restore refuses to touch protected path: {}",
+                    entry.rel_path
+                )));
+            }
+            if entry.rel_path == "." && !entry.existed {
+                return Err(PrimeCortexError::PermissionDenied(
+                    "checkpoint restore refuses to delete the workspace root".to_owned(),
+                ));
+            }
+            if entry.existed && !entry.copied {
+                return Err(PrimeCortexError::Storage(format!(
+                    "incomplete snapshot: entry {} was not fully copied (over cap); \
+                     refusing destructive restore",
+                    entry.rel_path
+                )));
+            }
+            if entry.existed {
+                match entry.kind.as_str() {
+                    "dir" => {
+                        if !staged.is_dir() {
+                            return Err(PrimeCortexError::Storage(format!(
+                                "incomplete snapshot: staged directory missing for {}",
+                                entry.rel_path
+                            )));
+                        }
+                    }
+                    "symlink" => {
+                        if entry.link_target.is_none() {
+                            return Err(PrimeCortexError::Storage(format!(
+                                "incomplete snapshot: symlink entry {} has no link target",
+                                entry.rel_path
+                            )));
+                        }
+                    }
+                    _ => {
+                        if !staged.is_file() {
+                            return Err(PrimeCortexError::Storage(format!(
+                                "incomplete snapshot: staged file missing for {}",
+                                entry.rel_path
+                            )));
+                        }
+                    }
+                }
+            }
+            plans.push(Planned {
+                rel: entry.rel_path.clone(),
+                kind: entry.kind.clone(),
+                existed: entry.existed,
+                target,
+                link_target: entry.link_target.clone(),
+            });
+        }
+
+        // Copy the snapshot tree to staging OUTSIDE the workspace
+        // before any delete phase runs. Refuse when the staging
+        // would land inside a restore target (or the workspace).
+        let staging = RestoreStaging::create(&cwd_canon)?;
+        let outside_entries = staging.path().join("entries");
+        if entries_dir.is_dir() {
+            copy_tree_preserve_links(&entries_dir, &outside_entries, false)?;
+        }
+        for plan in &plans {
+            let outside = staged_path(&outside_entries, &plan.rel)?;
+            if plan.target == outside
+                || outside.starts_with(&plan.target)
+                || plan.target.starts_with(staging.path())
+            {
+                return Err(PrimeCortexError::PermissionDenied(format!(
+                    "checkpoint restore refuses staging/target overlap for {}",
+                    plan.rel
+                )));
+            }
+        }
+
+        for plan in &plans {
+            let outside = staged_path(&outside_entries, &plan.rel)?;
+            if !plan.existed {
+                remove_path(&plan.target)?;
                 continue;
             }
-            if entry.kind == "dir" {
-                if staged.is_dir() {
-                    // Replace current tree with the snapshot tree.
-                    remove_path(&target)?;
-                    std::fs::create_dir_all(&target).map_err(|e| {
-                        PrimeCortexError::Storage(format!(
-                            "checkpoint restore dir {}: {e}",
-                            target.display()
-                        ))
-                    })?;
-                    copy_tree_uncapped(&staged, &target)?;
+            match plan.kind.as_str() {
+                "dir" => {
+                    restore_dir_tree(&outside, &plan.target)?;
                 }
-            } else if staged.is_file() {
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| {
-                        PrimeCortexError::Storage(format!(
-                            "checkpoint restore parent {}: {e}",
-                            parent.display()
-                        ))
-                    })?;
+                "symlink" => {
+                    let link_target = plan.link_target.clone().unwrap_or_default();
+                    restore_symlink(&plan.target, &link_target)?;
                 }
-                std::fs::copy(&staged, &target).map_err(|e| {
-                    PrimeCortexError::Storage(format!(
-                        "checkpoint restore {}: {e}",
-                        target.display()
-                    ))
-                })?;
+                _ => {
+                    restore_file_verified(&outside, &plan.target)?;
+                }
             }
-            // Existed but not copied (over cap): existence/kind only —
-            // current content is left untouched (documented limit).
         }
         Ok(manifest)
     }
@@ -244,10 +413,17 @@ struct SnapshotBudget {
     total_bytes: u64,
 }
 
-fn copy_file_bounded(src: &Path, dst: &Path, budget: &mut SnapshotBudget) -> Result<()> {
-    let len = std::fs::metadata(src).map(|m| m.len()).unwrap_or(u64::MAX);
-    if len > MAX_SNAPSHOT_FILE_BYTES || len > budget.total_bytes {
-        return Ok(());
+/// Copy one regular file within budget. Returns `false` (copied
+/// nothing) when the file or the remaining budget is over cap.
+/// Callers must have established via `symlink_metadata` that `src`
+/// is not a symlink — this function never follows links itself
+/// because `fs::copy` of a symlink would dereference it.
+fn copy_file_bounded(src: &Path, dst: &Path, budget: &mut SnapshotBudget) -> Result<bool> {
+    let len = std::fs::symlink_metadata(src)
+        .map(|m| m.len())
+        .unwrap_or(u64::MAX);
+    if len > MAX_SNAPSHOT_FILE_BYTES || len > budget.total_bytes || budget.files == 0 {
+        return Ok(false);
     }
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
@@ -259,10 +435,97 @@ fn copy_file_bounded(src: &Path, dst: &Path, budget: &mut SnapshotBudget) -> Res
     })?;
     budget.files = budget.files.saturating_sub(1);
     budget.total_bytes = budget.total_bytes.saturating_sub(len);
-    Ok(())
+    Ok(true)
 }
 
-fn copy_tree_bounded(src: &Path, dst: &Path, budget: &mut SnapshotBudget) -> Result<()> {
+/// Recreate `src`'s symlink at `dst` (target text only, never
+/// followed). On non-Unix platforms symlink creation may be
+/// unavailable; the caller treats that as an incomplete snapshot.
+fn create_link_entry(src: &Path, dst: &Path) -> Result<bool> {
+    let target = std::fs::read_link(src).map_err(|e| {
+        PrimeCortexError::Storage(format!("checkpoint readlink {}: {e}", src.display()))
+    })?;
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            PrimeCortexError::Storage(format!("checkpoint mkdir {}: {e}", parent.display()))
+        })?;
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&target, dst).map_err(|e| {
+            PrimeCortexError::Storage(format!("checkpoint symlink {}: {e}", dst.display()))
+        })?;
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = target;
+        Ok(false)
+    }
+}
+
+/// Copy a directory tree within budget, storing symlinks as link
+/// entries (never following them — a link to a file outside the
+/// workspace must not pull its content into the snapshot, audit
+/// 05/F-03). `.git`/`.primecortex` children are excluded by design
+/// and do not count as incompleteness. Returns `false` when the
+/// tree was truncated by a cap (budget exhausted or a file over
+/// the size cap), so the manifest can flag the entry incomplete.
+fn copy_tree_bounded(src: &Path, dst: &Path, budget: &mut SnapshotBudget) -> Result<bool> {
+    std::fs::create_dir_all(dst).map_err(|e| {
+        PrimeCortexError::Storage(format!("checkpoint mkdir {}: {e}", dst.display()))
+    })?;
+    let read = std::fs::read_dir(src).map_err(|e| {
+        PrimeCortexError::Storage(format!("checkpoint read dir {}: {e}", src.display()))
+    })?;
+    let mut children: Vec<PathBuf> = Vec::new();
+    for entry in read {
+        let entry = entry.map_err(|e| {
+            PrimeCortexError::Storage(format!("checkpoint read dir {}: {e}", src.display()))
+        })?;
+        children.push(entry.path());
+    }
+    children.sort();
+    let mut complete = true;
+    for child in children {
+        let name = child.file_name().unwrap_or_default();
+        if name == ".git" || name == ".primecortex" {
+            continue;
+        }
+        let target = dst.join(name);
+        let meta = std::fs::symlink_metadata(&child).ok();
+        match meta {
+            Some(m) if m.file_type().is_symlink() => {
+                if !create_link_entry(&child, &target)? {
+                    complete = false;
+                }
+            }
+            Some(m) if m.is_dir() => {
+                if !copy_tree_bounded(&child, &target, budget)? {
+                    complete = false;
+                }
+            }
+            Some(_) => {
+                if budget.files == 0 {
+                    complete = false;
+                    break;
+                }
+                if !copy_file_bounded(&child, &target, budget)? {
+                    complete = false;
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(complete)
+}
+
+/// Copy a tree without caps, recreating symlinks as links and never
+/// descending into a linked directory. With `skip_protected`, any
+/// child named `.git` or `.primecortex` (at every level) is left
+/// out — used for the workspace copy phase so restore can never
+/// overwrite the repository metadata or the checkpoint store.
+fn copy_tree_preserve_links(src: &Path, dst: &Path, skip_protected: bool) -> Result<()> {
     std::fs::create_dir_all(dst).map_err(|e| {
         PrimeCortexError::Storage(format!("checkpoint mkdir {}: {e}", dst.display()))
     })?;
@@ -278,46 +541,42 @@ fn copy_tree_bounded(src: &Path, dst: &Path, budget: &mut SnapshotBudget) -> Res
     }
     children.sort();
     for child in children {
-        if budget.files == 0 {
-            break;
-        }
         let name = child.file_name().unwrap_or_default();
-        if name == ".git" || name == ".primecortex" {
+        if skip_protected && (name == ".git" || name == ".primecortex") {
             continue;
         }
         let target = dst.join(name);
         let meta = std::fs::symlink_metadata(&child).ok();
         match meta {
-            Some(m) if m.is_dir() => copy_tree_bounded(&child, &target, budget)?,
-            Some(_) => copy_file_bounded(&child, &target, budget)?,
-            None => {}
-        }
-    }
-    Ok(())
-}
-
-fn copy_tree_uncapped(src: &Path, dst: &Path) -> Result<()> {
-    let read = std::fs::read_dir(src).map_err(|e| {
-        PrimeCortexError::Storage(format!("checkpoint read dir {}: {e}", src.display()))
-    })?;
-    for entry in read {
-        let entry = entry.map_err(|e| {
-            PrimeCortexError::Storage(format!("checkpoint read dir {}: {e}", src.display()))
-        })?;
-        let child = entry.path();
-        let target = dst.join(entry.file_name());
-        let meta = std::fs::symlink_metadata(&child).ok();
-        match meta {
+            Some(m) if m.file_type().is_symlink() => {
+                // Recreate the link itself; never copy its target.
+                let _ = remove_path(&target);
+                create_link_entry(&child, &target)?;
+            }
             Some(m) if m.is_dir() => {
-                std::fs::create_dir_all(&target).map_err(|e| {
-                    PrimeCortexError::Storage(format!(
-                        "checkpoint restore mkdir {}: {e}",
-                        target.display()
-                    ))
-                })?;
-                copy_tree_uncapped(&child, &target)?;
+                match std::fs::symlink_metadata(&target) {
+                    Ok(tm) if !tm.is_dir() || tm.file_type().is_symlink() => {
+                        remove_path(&target)?;
+                    }
+                    _ => {}
+                }
+                copy_tree_preserve_links(&child, &target, skip_protected)?;
             }
             Some(_) => {
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        PrimeCortexError::Storage(format!(
+                            "checkpoint restore mkdir {}: {e}",
+                            parent.display()
+                        ))
+                    })?;
+                }
+                match std::fs::symlink_metadata(&target) {
+                    Ok(tm) if tm.is_dir() && !tm.file_type().is_symlink() => {
+                        remove_path(&target)?;
+                    }
+                    _ => {}
+                }
                 std::fs::copy(&child, &target).map_err(|e| {
                     PrimeCortexError::Storage(format!(
                         "checkpoint restore {}: {e}",
@@ -329,6 +588,283 @@ fn copy_tree_uncapped(src: &Path, dst: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Delete entries inside `target_dir` that are absent from
+/// `staged_dir`, recursing into shared directories. Children named
+/// `.git`/`.primecortex` are always excluded so a root restore can
+/// never delete repository metadata or the checkpoint store.
+/// Symlinks are removed as links, never followed.
+fn delete_extras(target_dir: &Path, staged_dir: &Path) -> Result<()> {
+    let read = std::fs::read_dir(target_dir).map_err(|e| {
+        PrimeCortexError::Storage(format!("checkpoint read dir {}: {e}", target_dir.display()))
+    })?;
+    let mut children: Vec<PathBuf> = Vec::new();
+    for entry in read {
+        let entry = entry.map_err(|e| {
+            PrimeCortexError::Storage(format!("checkpoint read dir {}: {e}", target_dir.display()))
+        })?;
+        children.push(entry.path());
+    }
+    children.sort();
+    for child in children {
+        let name = child.file_name().unwrap_or_default();
+        if name == ".git" || name == ".primecortex" {
+            continue;
+        }
+        let staged_child = staged_dir.join(name);
+        let child_meta = std::fs::symlink_metadata(&child).ok();
+        if std::fs::symlink_metadata(&staged_child).is_err() {
+            remove_path(&child)?;
+            continue;
+        }
+        match child_meta {
+            Some(m) if m.is_dir() && !m.file_type().is_symlink() => {
+                delete_extras(&child, &staged_child)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Verify every staged entry is really present at the target with
+/// equal content (files byte-for-byte, links by target text).
+/// Any mismatch is an error — restore must never report success
+/// for content that is not actually back in place.
+fn verify_tree(staged_dir: &Path, target_dir: &Path) -> Result<()> {
+    let read = std::fs::read_dir(staged_dir).map_err(|e| {
+        PrimeCortexError::Storage(format!("checkpoint read dir {}: {e}", staged_dir.display()))
+    })?;
+    for entry in read {
+        let entry = entry.map_err(|e| {
+            PrimeCortexError::Storage(format!("checkpoint read dir {}: {e}", staged_dir.display()))
+        })?;
+        let child = entry.path();
+        let name = entry.file_name();
+        if name == ".git" || name == ".primecortex" {
+            continue;
+        }
+        let target = target_dir.join(&name);
+        let meta = std::fs::symlink_metadata(&child).map_err(|e| {
+            PrimeCortexError::Storage(format!("checkpoint verify {}: {e}", child.display()))
+        })?;
+        if meta.file_type().is_symlink() {
+            let want = std::fs::read_link(&child).map_err(|e| {
+                PrimeCortexError::Storage(format!("checkpoint verify {}: {e}", child.display()))
+            })?;
+            let got = std::fs::read_link(&target).map_err(|e| {
+                PrimeCortexError::Storage(format!(
+                    "checkpoint restore verification failed for {}: {e}",
+                    target.display()
+                ))
+            })?;
+            if want != got {
+                return Err(PrimeCortexError::Storage(format!(
+                    "checkpoint restore verification failed for {}: link target differs",
+                    target.display()
+                )));
+            }
+        } else if meta.is_dir() {
+            verify_tree(&child, &target)?;
+        } else {
+            let staged_bytes = std::fs::read(&child).map_err(|e| {
+                PrimeCortexError::Storage(format!("checkpoint verify {}: {e}", child.display()))
+            })?;
+            let target_bytes = std::fs::read(&target).map_err(|e| {
+                PrimeCortexError::Storage(format!(
+                    "checkpoint restore verification failed for {}: {e}",
+                    target.display()
+                ))
+            })?;
+            if staged_bytes != target_bytes {
+                return Err(PrimeCortexError::Storage(format!(
+                    "checkpoint restore verification failed for {}: content differs",
+                    target.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Restore one directory entry in sync mode: copy the staged tree
+/// over the target (protected names excluded), then delete extras
+/// (protected names excluded), then verify. The target directory
+/// itself is never wholesale removed — a root target therefore
+/// survives with `.git/` and the checkpoint store intact.
+fn restore_dir_tree(staged: &Path, target: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(target) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+        Ok(_) => remove_path(target)?,
+        Err(_) => {}
+    }
+    std::fs::create_dir_all(target).map_err(|e| {
+        PrimeCortexError::Storage(format!("checkpoint restore dir {}: {e}", target.display()))
+    })?;
+    copy_tree_preserve_links(staged, target, true)?;
+    delete_extras(target, staged)?;
+    verify_tree(staged, target)
+}
+
+/// Restore one file entry and verify the bytes really landed.
+fn restore_file_verified(staged: &Path, target: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(target) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => remove_path(target)?,
+        _ => {}
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            PrimeCortexError::Storage(format!(
+                "checkpoint restore parent {}: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    std::fs::copy(staged, target).map_err(|e| {
+        PrimeCortexError::Storage(format!("checkpoint restore {}: {e}", target.display()))
+    })?;
+    let want = std::fs::read(staged).map_err(|e| {
+        PrimeCortexError::Storage(format!("checkpoint verify {}: {e}", staged.display()))
+    })?;
+    let got = std::fs::read(target).map_err(|e| {
+        PrimeCortexError::Storage(format!(
+            "checkpoint restore verification failed for {}: {e}",
+            target.display()
+        ))
+    })?;
+    if want != got {
+        return Err(PrimeCortexError::Storage(format!(
+            "checkpoint restore verification failed for {}: content differs",
+            target.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Restore one symlink entry as a link (never followed), replacing
+/// whatever currently sits at the target path.
+fn restore_symlink(target: &Path, link_target: &str) -> Result<()> {
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            PrimeCortexError::Storage(format!(
+                "checkpoint restore parent {}: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    let _ = remove_path(target);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(link_target, target).map_err(|e| {
+            PrimeCortexError::Storage(format!(
+                "checkpoint restore symlink {}: {e}",
+                target.display()
+            ))
+        })?;
+        let got = std::fs::read_link(target).map_err(|e| {
+            PrimeCortexError::Storage(format!(
+                "checkpoint restore verification failed for {}: {e}",
+                target.display()
+            ))
+        })?;
+        if got.to_string_lossy() != link_target {
+            return Err(PrimeCortexError::Storage(format!(
+                "checkpoint restore verification failed for {}: link target differs",
+                target.display()
+            )));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        Err(PrimeCortexError::Unsupported(format!(
+            "checkpoint symlink restore unsupported on this platform: {}",
+            target.display()
+        )))
+    }
+}
+
+/// Join `rel` onto the staged entries dir with confinement: any
+/// `..`/root component in a (possibly tampered) manifest path is
+/// rejected instead of escaping the checkpoint directory.
+fn staged_path(entries_dir: &Path, rel: &str) -> Result<PathBuf> {
+    let mut out = entries_dir.to_path_buf();
+    for component in Path::new(rel).components() {
+        match component {
+            std::path::Component::Normal(part) => out.push(part),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(PrimeCortexError::PermissionDenied(format!(
+                    "checkpoint manifest path escapes staged dir: {rel}"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Workspace-relative paths restore must never touch: the
+/// repository metadata and PrimeCortex's own store.
+fn is_protected_rel(rel: &str) -> bool {
+    let mut parts = Path::new(rel).components();
+    matches!(parts.next(), Some(std::path::Component::Normal(p)) if p == ".git" || p == ".primecortex")
+}
+
+/// Staging directory for one restore, created **outside** the
+/// workspace (system temp dir) and removed on drop. Creation is
+/// refused when the temp dir resolves inside the workspace.
+struct RestoreStaging {
+    path: PathBuf,
+}
+
+impl RestoreStaging {
+    fn create(workspace_canon: &Path) -> Result<Self> {
+        let base = std::env::temp_dir();
+        let base_canon = base.canonicalize().unwrap_or(base);
+        // Refuse when the temp root itself is inside the workspace:
+        // staging could then land in a restore target and be deleted
+        // mid-restore. (The reverse — workspace inside the temp
+        // root, the usual test layout — is fine: the per-restore
+        // subdir below is checked separately.)
+        if base_canon.starts_with(workspace_canon) {
+            return Err(PrimeCortexError::PermissionDenied(
+                "checkpoint restore staging would be inside the workspace".to_owned(),
+            ));
+        }
+        let path = base_canon.join(format!(
+            "pc-checkpoint-restore-{}-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
+            random_suffix()
+        ));
+        std::fs::create_dir_all(&path).map_err(|e| {
+            PrimeCortexError::Storage(format!(
+                "checkpoint restore staging {}: {e}",
+                path.display()
+            ))
+        })?;
+        let canon = path.canonicalize().unwrap_or(path);
+        if canon.starts_with(workspace_canon) {
+            let _ = std::fs::remove_dir_all(&canon);
+            return Err(PrimeCortexError::PermissionDenied(
+                "checkpoint restore staging would be inside the workspace".to_owned(),
+            ));
+        }
+        Ok(Self { path: canon })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for RestoreStaging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
 
 fn remove_path(path: &Path) -> Result<()> {
@@ -566,5 +1102,218 @@ mod tests {
             vec![".".to_owned()]
         );
         assert!(affected_paths("fs.read", &serde_json::json!({"path": "a"})).is_empty());
+    }
+
+    #[test]
+    fn dot_restore_preserves_git_and_checkpoint_store() {
+        let ws = temp_workspace("restore-dot");
+        std::fs::create_dir_all(ws.join(".git")).expect("git dir");
+        std::fs::write(ws.join(".git/HEAD"), "ref: refs/heads/main").expect("git marker");
+        std::fs::write(ws.join("a.txt"), "v1").expect("seed a");
+        let store = CheckpointStore::new(&ws);
+        let manifest = store
+            .snapshot("sdot", "git.commit", &[".".to_owned()])
+            .expect("snapshot");
+        assert_eq!(manifest.entries.len(), 1);
+        assert_eq!(manifest.entries[0].rel_path, ".");
+        assert!(
+            manifest.entries[0].copied,
+            "small workspace must snapshot complete"
+        );
+        // Mutate after the snapshot, including inside .git.
+        std::fs::write(ws.join("a.txt"), "v2 mutated").expect("mutate a");
+        std::fs::write(ws.join("b.txt"), "created after").expect("create b");
+        std::fs::write(ws.join(".git/HEAD"), "ref: refs/heads/tampered").expect("tamper git");
+        store.restore("sdot", &manifest.id).expect("restore dot");
+        assert_eq!(std::fs::read_to_string(ws.join("a.txt")).expect("a"), "v1");
+        assert!(
+            !ws.join("b.txt").exists(),
+            "post-snapshot extra must be gone"
+        );
+        // .git must be untouched (neither deleted nor overwritten)…
+        assert_eq!(
+            std::fs::read_to_string(ws.join(".git/HEAD")).expect("git marker"),
+            "ref: refs/heads/tampered",
+            ".git must be excluded from restore delete/copy phases"
+        );
+        // …and the checkpoint store itself must survive + stay listable.
+        let listed = store.list("sdot").expect("list after dot restore");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, manifest.id);
+        assert!(ws.join(".git").is_dir());
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interior_symlink_to_outside_is_stored_as_link_not_content() {
+        let ws = temp_workspace("symlink-out");
+        let outside = temp_workspace("symlink-secret");
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, "TOPSECRET-OUTSIDE").expect("secret");
+        let data = ws.join("data");
+        std::fs::create_dir_all(&data).expect("data dir");
+        std::fs::write(data.join("real.txt"), "real v1").expect("real");
+        std::os::unix::fs::symlink(&secret, data.join("leak")).expect("symlink leak");
+        let store = CheckpointStore::new(&ws);
+        let manifest = store
+            .snapshot("ssym", "fs.write", &["data".to_owned()])
+            .expect("snapshot");
+        // The staged leak must be a link entry, never a content copy.
+        let staged_leak = store
+            .root("ssym")
+            .join(&manifest.id)
+            .join("entries/data/leak");
+        let staged_meta = std::fs::symlink_metadata(&staged_leak).expect("staged leak exists");
+        assert!(
+            staged_meta.file_type().is_symlink(),
+            "interior symlink must be stored as a link, not dereferenced content"
+        );
+        assert_eq!(
+            std::fs::read_link(&staged_leak).expect("link target"),
+            secret,
+            "link target text is preserved verbatim"
+        );
+        // No staged regular file may contain the outside secret.
+        fn assert_no_secret(dir: &Path) {
+            for entry in std::fs::read_dir(dir).expect("read staged") {
+                let entry = entry.expect("entry");
+                let path = entry.path();
+                let meta = std::fs::symlink_metadata(&path).expect("meta");
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    assert_no_secret(&path);
+                } else {
+                    let content = std::fs::read_to_string(&path).expect("staged content");
+                    assert!(
+                        !content.contains("TOPSECRET-OUTSIDE"),
+                        "outside secret must not be copied into the snapshot: {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        assert_no_secret(&store.root("ssym").join(&manifest.id).join("entries"));
+        // Mutate real file + replace the link with a regular file;
+        // restore must bring back content and the link-as-link.
+        std::fs::write(data.join("real.txt"), "real v2").expect("mutate real");
+        std::fs::remove_file(data.join("leak")).expect("remove leak");
+        std::fs::write(data.join("leak"), "now a regular file").expect("regular leak");
+        store.restore("ssym", &manifest.id).expect("restore");
+        assert_eq!(
+            std::fs::read_to_string(data.join("real.txt")).expect("real"),
+            "real v1"
+        );
+        let restored_meta = std::fs::symlink_metadata(data.join("leak")).expect("restored leak");
+        assert!(
+            restored_meta.file_type().is_symlink(),
+            "link restored as link"
+        );
+        assert_eq!(std::fs::read_link(data.join("leak")).expect("link"), secret);
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn incomplete_snapshot_refuses_destructive_restore() {
+        let ws = temp_workspace("incomplete");
+        let dir = ws.join("big");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        for i in 0..(MAX_SNAPSHOT_FILES + 5) {
+            std::fs::write(dir.join(format!("f{i:03}.txt")), format!("content {i}"))
+                .expect("seed file");
+        }
+        let store = CheckpointStore::new(&ws);
+        let manifest = store
+            .snapshot("sinc", "fs.write", &["big".to_owned()])
+            .expect("snapshot");
+        assert!(
+            !manifest.entries[0].copied,
+            "over-cap snapshot must be flagged incomplete in the manifest"
+        );
+        std::fs::write(dir.join("f000.txt"), "MUTATED").expect("mutate");
+        std::fs::write(dir.join("extra.txt"), "extra").expect("extra");
+        let err = store
+            .restore("sinc", &manifest.id)
+            .expect_err("restore must refuse");
+        assert!(
+            err.to_string().contains("incomplete snapshot"),
+            "honest incomplete error expected, got: {err}"
+        );
+        // Nothing destructive may have run.
+        assert_eq!(
+            std::fs::read_to_string(dir.join("f000.txt")).expect("mutated stays"),
+            "MUTATED",
+            "refused restore must not touch the tree"
+        );
+        assert!(
+            dir.join("extra.txt").exists(),
+            "extras must survive a refused restore"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn missing_staged_file_fails_restore_and_leaves_target_untouched() {
+        let ws = temp_workspace("missing-staged");
+        let target = ws.join("note.txt");
+        std::fs::write(&target, "v1").expect("seed");
+        let store = CheckpointStore::new(&ws);
+        let manifest = store
+            .snapshot("smiss", "fs.write", &["note.txt".to_owned()])
+            .expect("snapshot");
+        std::fs::write(&target, "v2 mutated").expect("mutate");
+        // Simulate a torn/incomplete snapshot: staged copy gone.
+        let staged = store
+            .root("smiss")
+            .join(&manifest.id)
+            .join("entries/note.txt");
+        std::fs::remove_file(&staged).expect("remove staged");
+        let err = store
+            .restore("smiss", &manifest.id)
+            .expect_err("restore must fail");
+        assert!(
+            err.to_string().contains("incomplete snapshot"),
+            "missing staged content must be an honest error, got: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("target untouched"),
+            "v2 mutated"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn legacy_manifest_without_new_fields_still_restores() {
+        let ws = temp_workspace("legacy-manifest");
+        std::fs::write(ws.join("old.txt"), "legacy v1").expect("seed");
+        let store = CheckpointStore::new(&ws);
+        // Hand-build a pre-flag manifest + staged copy, exactly as
+        // an older binary would have written them (no `copied`, no
+        // `link_target` fields).
+        let dir = store.root("slegacy").join("1700000000-legacy");
+        std::fs::create_dir_all(dir.join("entries")).expect("entries dir");
+        std::fs::write(dir.join("entries/old.txt"), "legacy v1").expect("staged");
+        let legacy = r#"{
+          "session": "slegacy",
+          "id": "1700000000-legacy",
+          "created_at": 1700000000,
+          "trigger_tool": "fs.write",
+          "entries": [
+            {"rel_path": "old.txt", "kind": "file", "existed": true}
+          ]
+        }"#;
+        std::fs::write(dir.join(MANIFEST_NAME), legacy).expect("legacy manifest");
+        std::fs::write(ws.join("old.txt"), "mutated").expect("mutate");
+        store
+            .restore("slegacy", "1700000000-legacy")
+            .expect("legacy restore");
+        assert_eq!(
+            std::fs::read_to_string(ws.join("old.txt")).expect("restored"),
+            "legacy v1"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }
