@@ -541,3 +541,37 @@ which learned items reached which provider call.
   rows (the call was dispatched), and a cancel winning the race
   right after the write can leave rows for a call that never
   dispatched. `fork` does not copy rows; `delete` removes them.
+
+## 9. Stall detection — shadow mode + false-abort accounting (Opus Runde 3, Punkt 3)
+
+Progress-based stall detection (nudge after
+`STALL_NO_PROGRESS_STEPS` no-progress steps or
+`STALL_IDENTICAL_ERRORS` identical errors, honest abort on a
+second trigger) has two modes, selected by
+`PRIMECORTEX_STALL_MODE=active|shadow` (read at `Agent::new`;
+`Agent::with_stall_shadow` is the host/test seam):
+
+- **Active** (code default — normal operation unchanged): the
+  nudge/abort behaviour above.
+- **Shadow**: a trigger neither nudges nor aborts. Instead the
+  would-be trigger is reported as a fact —
+  `TurnObserver::on_stall_shadow(reason, would_abort)` per trigger
+  step, plus the additive `TurnOutcome.stall_would_nudge` /
+  `stall_would_abort` fields — and the turn runs on. A
+  `would_abort` on a turn that finishes verified-successfully is a
+  measured false abort; proof runs must use shadow (and assert the
+  parsed mode in their config hash) until shadow data is green.
+  No store table is involved — the facts ride the observer/outcome.
+
+Signature and exemption refinements that shipped with shadow:
+read observations are range-inclusive (an
+`offset`/`range`/line-range argument distinguishes slices, so
+chunked reads are progress even when the returned bytes coincide;
+the built-in `fs.read` currently exposes no range arguments, so
+this binds for range-carrying read tools), steps whose executed
+tool ran ≥60s (harness-measured dispatch latency — polling) never
+count as no-progress (the stall window freezes), and pure
+reasoning/text-only steps are never judged. Documented limits:
+non-deterministic results always look new, range keys nested
+under non-standard argument names are not seen, and the
+long-tool exemption is per executed call latency within the step.

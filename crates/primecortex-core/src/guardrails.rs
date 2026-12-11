@@ -103,6 +103,80 @@ pub const STALL_NO_PROGRESS_STEPS: usize = 6;
 /// or the loop guard would already have fired — is a stuck pattern.
 pub const STALL_IDENTICAL_ERRORS: usize = 3;
 
+/// Long-tool exemption for stall detection (Opus Runde 3, Punkt 3):
+/// a step in which an executed tool ran at least this long (the
+/// harness-measured dispatch latency, see `dispatch_observed` in
+/// `crate::agent`) never counts as a no-progress step — long-running
+/// tools are typically being polled, and polling is legitimate work,
+/// not stalling. The step's stall window is frozen (neither
+/// incremented nor reset); a long tool that DOES bring new
+/// information still counts as progress normally.
+pub const STALL_LONG_TOOL_EXEMPT: Duration = Duration::from_secs(60);
+
+/// Environment knob selecting the stall-detection mode:
+/// `PRIMECORTEX_STALL_MODE=active|shadow`.
+pub const STALL_MODE_ENV: &str = "PRIMECORTEX_STALL_MODE";
+
+/// What stall detection does when it triggers (Opus Runde 3, Punkt 3:
+/// shadow first, measure false aborts before trusting them).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StallMode {
+    /// Enforce: one replan nudge, then an honest `stall_aborted`.
+    /// This is the code default for normal operation (unchanged
+    /// behaviour for existing hosts/runs).
+    #[default]
+    Active,
+    /// Observe only: no nudge text, no abort — the turn runs on;
+    /// instead `would_nudge` / `would_abort` facts are reported
+    /// (`TurnObserver::on_stall_shadow` + the additive
+    /// `stall_would_nudge` / `stall_would_abort` outcome fields), so
+    /// false aborts become measurable (`would_abort` on a turn that
+    /// finished verified-successfully). Proof runs must use shadow
+    /// until shadow data is green (Opus Runde 3).
+    Shadow,
+}
+
+impl StallMode {
+    /// Parse `active|shadow` (case-insensitive, trimmed).
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "active" => Some(Self::Active),
+            "shadow" => Some(Self::Shadow),
+            _ => None,
+        }
+    }
+
+    /// Mode from `$PRIMECORTEX_STALL_MODE`; unset or unparseable
+    /// values fall back to [`StallMode::Active`] (the historical
+    /// behaviour — an invalid knob must never silently disable the
+    /// stall guard in normal operation; proof harnesses set the env
+    /// explicitly and should assert the parsed mode in their
+    /// config hash).
+    #[must_use]
+    pub fn from_env() -> Self {
+        match std::env::var(STALL_MODE_ENV) {
+            Ok(v) => Self::parse(&v).unwrap_or_default(),
+            Err(_) => Self::default(),
+        }
+    }
+
+    /// Stable lowercase label (`active|shadow`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Shadow => "shadow",
+        }
+    }
+
+    /// Whether this mode only observes (no nudge, no abort).
+    #[must_use]
+    pub const fn is_shadow(self) -> bool {
+        matches!(self, Self::Shadow)
+    }
+}
+
 impl Guardrails {
     /// Decide whether `def` may run at `step` (0-based) after `repeats`
     /// identical consecutive calls. Argument-blind variant kept for
@@ -1082,5 +1156,22 @@ mod tests {
         // Default guardrails always carry a concrete mode.
         let g = Guardrails::default();
         let _ = g.trifecta.as_str();
+    }
+
+    #[test]
+    fn stall_mode_parse_and_labels() {
+        assert_eq!(StallMode::parse("active"), Some(StallMode::Active));
+        assert_eq!(StallMode::parse(" SHADOW "), Some(StallMode::Shadow));
+        assert_eq!(StallMode::parse(""), None);
+        assert_eq!(StallMode::parse("off"), None);
+        assert_eq!(StallMode::Active.as_str(), "active");
+        assert_eq!(StallMode::Shadow.as_str(), "shadow");
+        assert!(!StallMode::Active.is_shadow());
+        assert!(StallMode::Shadow.is_shadow());
+        // Code default is Active (normal operation unchanged);
+        // proof runs opt into Shadow via the env explicitly.
+        assert_eq!(StallMode::default(), StallMode::Active);
+        assert_eq!(STALL_MODE_ENV, "PRIMECORTEX_STALL_MODE");
+        assert_eq!(STALL_LONG_TOOL_EXEMPT, Duration::from_secs(60));
     }
 }
