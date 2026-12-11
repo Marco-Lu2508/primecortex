@@ -296,7 +296,15 @@ fn screenshot_autodetect_finds_grim_scrot_import_in_order() {
 #[cfg(unix)]
 fn write_stub_tool(dir: &std::path::Path, name: &str, script: &str) -> std::path::PathBuf {
     let stub = dir.join(name);
-    std::fs::write(&stub, script).expect("write stub tool");
+    // Write + sync + close before returning: exec'ing a just-written
+    // script can otherwise race writeback and fail with ETXTBSY
+    // (os error 26) under parallel test load.
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::File::create(&stub).expect("create stub tool");
+        file.write_all(script.as_bytes()).expect("write stub tool");
+        file.sync_all().expect("sync stub tool");
+    }
     let mut perms = std::fs::metadata(&stub).expect("meta").permissions();
     perms.set_mode(0o755);
     std::fs::set_permissions(&stub, perms).expect("chmod");
