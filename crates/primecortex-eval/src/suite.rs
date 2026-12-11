@@ -1446,32 +1446,114 @@ pub async fn run_pilot_paired<F>(
 where
     F: Fn(&SuiteTask, PilotArm, u64) -> Arc<dyn Provider>,
 {
+    run_pilot_paired_inner(tasks, opts, tools, cfg, make_provider, 0, 0)
+        .await
+        .0
+}
+
+/// Budget outcome of [`run_pilot_paired_budgeted`] (additive pc20
+/// live-pilot wiring: the pre-existing [`run_pilot_paired`] signature
+/// has no stop hook, and [`PilotOpts`] literals in existing tests
+/// must keep compiling, so the cap travels as separate parameters).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PilotBudgetOutcome {
+    /// True when the run stopped early because the cumulative
+    /// prompt+completion token sum exceeded the cap.
+    pub budget_exceeded: bool,
+    /// Cumulative prompt+completion tokens: `budget_used_before`
+    /// (e.g. train-phase spend) plus every record produced here.
+    /// `None` token fields count as 0 — a provider that reports no
+    /// tokens cannot be capped, which the CLI report notes honestly.
+    pub budget_used: u64,
+}
+
+/// [`run_pilot_paired`] with a hard total-token cap checked after
+/// every single run: once `budget_used_before` plus the summed
+/// `prompt + completion` tokens of the records produced so far
+/// exceeds `budget_tokens` (> 0), no further run starts and the
+/// partial report (records-so-far, deltas over complete pairs only)
+/// is returned with `budget_exceeded = true`. `budget_tokens == 0`
+/// means unlimited and never stops early (identical behaviour to
+/// [`run_pilot_paired`]).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_pilot_paired_budgeted<F>(
+    tasks: &[SuiteTask],
+    opts: &PilotOpts,
+    tools: Arc<ToolRegistry>,
+    cfg: AgentConfig,
+    make_provider: F,
+    budget_tokens: u64,
+    budget_used_before: u64,
+) -> (PilotReport, PilotBudgetOutcome)
+where
+    F: Fn(&SuiteTask, PilotArm, u64) -> Arc<dyn Provider>,
+{
+    run_pilot_paired_inner(
+        tasks,
+        opts,
+        tools,
+        cfg,
+        make_provider,
+        budget_tokens,
+        budget_used_before,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_pilot_paired_inner<F>(
+    tasks: &[SuiteTask],
+    opts: &PilotOpts,
+    tools: Arc<ToolRegistry>,
+    cfg: AgentConfig,
+    make_provider: F,
+    budget_tokens: u64,
+    budget_used_before: u64,
+) -> (PilotReport, PilotBudgetOutcome)
+where
+    F: Fn(&SuiteTask, PilotArm, u64) -> Arc<dyn Provider>,
+{
     let arms = dedupe_arms(&opts.arms);
     let resamples = opts.effective_resamples();
     let mut records: Vec<PilotRecord> = Vec::new();
-    for task in tasks {
+    let mut budget_used = budget_used_before;
+    let mut budget_exceeded = false;
+    'outer: for task in tasks {
         for seed in &opts.seeds {
             let arm_order = pilot_arm_order(&arms, &task.id, *seed, opts.order_seed);
             for arm in arm_order.clone() {
                 let order_index = records.len();
-                records.push(
-                    run_pilot_one(
-                        task,
-                        arm,
-                        *seed,
-                        opts,
-                        &tools,
-                        &cfg,
-                        &make_provider,
-                        order_index,
-                        arm_order.clone(),
-                    )
-                    .await,
-                );
+                let record = run_pilot_one(
+                    task,
+                    arm,
+                    *seed,
+                    opts,
+                    &tools,
+                    &cfg,
+                    &make_provider,
+                    order_index,
+                    arm_order.clone(),
+                )
+                .await;
+                budget_used = budget_used
+                    .saturating_add(record.prompt_tokens.unwrap_or(0))
+                    .saturating_add(record.completion_tokens.unwrap_or(0));
+                records.push(record);
+                if budget_tokens > 0 && budget_used > budget_tokens {
+                    budget_exceeded = true;
+                    break 'outer;
+                }
             }
         }
     }
     let (deltas, mut notes) = paired_deltas(&records, &arms, resamples, opts.bootstrap_seed);
+    if budget_exceeded {
+        notes.push(format!(
+            "budget_exceeded: cumulative prompt+completion tokens {budget_used} \
+             exceeded cap {budget_tokens} after {} record(s); pilot stopped early",
+            records.len()
+        ));
+    }
     let placebo_placeholder = opts.placebo_is_placeholder();
     if placebo_placeholder {
         notes.push(
@@ -1481,17 +1563,23 @@ where
         );
     }
     let leading = leading_indicators(&records, &arms);
-    PilotReport {
-        provider_label: opts.provider_label.clone(),
-        arms,
-        seeds: opts.seeds.clone(),
-        order_seed: opts.order_seed,
-        bootstrap_resamples: resamples,
-        bootstrap_seed: opts.bootstrap_seed,
-        leading_indicators: leading,
-        records,
-        deltas,
-        placebo_placeholder,
-        notes,
-    }
+    (
+        PilotReport {
+            provider_label: opts.provider_label.clone(),
+            arms,
+            seeds: opts.seeds.clone(),
+            order_seed: opts.order_seed,
+            bootstrap_resamples: resamples,
+            bootstrap_seed: opts.bootstrap_seed,
+            leading_indicators: leading,
+            records,
+            deltas,
+            placebo_placeholder,
+            notes,
+        },
+        PilotBudgetOutcome {
+            budget_exceeded,
+            budget_used,
+        },
+    )
 }

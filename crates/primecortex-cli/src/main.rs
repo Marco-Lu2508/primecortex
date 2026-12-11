@@ -5404,8 +5404,556 @@ async fn cmd_refine(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Parsed `--pilot*` flags for `eval bench --pilot` (peeled in
+/// [`cmd_eval_bench`], like the existing bench flags).
+struct PilotCliOpts {
+    tasks: usize,
+    seeds: usize,
+    budget_tokens: u64,
+    out: PathBuf,
+}
+
+/// Report path derived from the records path: `pilot-report.json`
+/// next to `--pilot-out` (default: `./pilot-report.json`).
+fn pilot_report_path_for(out: &Path) -> PathBuf {
+    match out.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("pilot-report.json"),
+        _ => PathBuf::from("pilot-report.json"),
+    }
+}
+
+/// Enumerate every lesson in a train store. The memory API has no
+/// "all lessons" getter (`lessons_for_scope` filters by scope glob),
+/// so probe with every bank file path, every bank parent directory,
+/// and root probes for every bank extension (plus common ones):
+/// agent-written lesson scopes are `""`, `*.ext`, or `<dir>/**`
+/// from touched paths, all of which these probes cover for bank
+/// tasks. The caller verifies completeness by comparing
+/// [`primecortex_memory::lessons::lesson_store_snapshot_hash`] of
+/// the result against the store's own snapshot hash.
+fn pilot_all_lessons(store: &primecortex_memory::MemoryStore) -> Vec<primecortex_memory::Lesson> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut probes: BTreeSet<String> = BTreeSet::new();
+    let mut exts: BTreeSet<String> = [
+        "rs", "txt", "md", "toml", "json", "sql", "yaml", "yml", "py", "sh", "csv",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    for task in primecortex_eval::builtin_taskbank() {
+        for file in primecortex_eval::seed_files(&task)
+            .into_iter()
+            .chain(primecortex_eval::solution_files(&task))
+            .chain(primecortex_eval::naive_files(&task))
+        {
+            probes.insert(file.path.clone());
+            if let Some((_, ext)) = file.path.rsplit_once('.')
+                && !ext.is_empty()
+                && !ext.contains('/')
+            {
+                exts.insert(ext.to_owned());
+            }
+            let segs: Vec<&str> = file.path.split('/').collect();
+            for i in 1..segs.len() {
+                let dir = segs[..i].join("/");
+                probes.insert(format!("{dir}/pilot-probe.rs"));
+                probes.insert(format!("{dir}/pilot-probe.txt"));
+                probes.insert(format!("{dir}/pilot-probe"));
+            }
+        }
+    }
+    for ext in &exts {
+        probes.insert(format!("pilot-probe.{ext}"));
+    }
+    probes.insert("pilot-probe".to_owned());
+    let mut by_id: BTreeMap<String, primecortex_memory::Lesson> = BTreeMap::new();
+    for probe in &probes {
+        if let Ok(lessons) = store.lessons_for_scope(probe) {
+            for lesson in lessons {
+                by_id.entry(lesson.id.clone()).or_insert(lesson);
+            }
+        }
+    }
+    by_id.into_values().collect()
+}
+
+/// `primecortex eval bench --pilot` — live paired learning-proof
+/// entry (pc20; `docs/PROOF-DESIGN.md` pilot, pc19 runner).
+///
+/// Train phase: for every selected test-task family, all train-split
+/// bank instances run once through the agent (same provider as the
+/// test phase) in ReadWrite mode against a per-family train store;
+/// the lessons those runs wrote are then frozen (snapshot hash
+/// logged). A family outside the test selection is trained the same
+/// way to supply the placebo arm's foreign lessons (honest
+/// placeholder when that yields none, or no foreign family exists).
+/// Test phase: [`primecortex_eval::suite::run_pilot_paired_budgeted`]
+/// with arms off/placebo/frozen, fresh data dir + workspace per
+/// `(arm, task, seed)` inside the runner.
+///
+/// Budget: `--pilot-budget-tokens` is a hard cap on the summed
+/// provider-reported prompt+completion tokens over train + test;
+/// checked after every train run and every test run. Exceeding it
+/// stops the pilot, writes records-so-far plus the report with
+/// `budget_exceeded: true`, and exits 2. `0` = unlimited, with a
+/// warning. Exit 0 only when the report was written without a
+/// budget abort.
+///
+/// Stall/keepalive/verify/shared-target (PROOF-DESIGN §6): stall
+/// shadow is enforced through the existing env wiring
+/// (`PRIMECORTEX_STALL_MODE=shadow` is set in this process before
+/// any agent is built, so `Agent::new` picks shadow mode). The
+/// keepalive/verify-filter/shared-target switches are NOT unset in
+/// the subprocess env by the pilot; their env bits at pilot start
+/// are recorded as report notes (keepalive/verify ride in every
+/// record's `config_hash`; shared-target does not, so that bit is
+/// note-only and a set shared target invalidates isolation).
+#[allow(clippy::too_many_lines)]
+async fn cmd_eval_bench_pilot(
+    flags: Flags,
+    profile_name: &str,
+    json: bool,
+    pilot: PilotCliOpts,
+) -> anyhow::Result<()> {
+    use primecortex_eval::suite::{PilotArm, PilotOpts, run_pilot_paired_budgeted};
+    use primecortex_memory::lessons::{LessonStoreMode, lesson_store_snapshot_hash};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    // Stall shadow first (existing env wiring, see fn docs).
+    let stall_env_before = std::env::var("PRIMECORTEX_STALL_MODE").ok();
+    // SAFETY: this runs at pilot-command start, before any agent or
+    // worker thread is spawned in this dedicated process; no other
+    // thread reads the environment concurrently with this write.
+    unsafe {
+        std::env::set_var("PRIMECORTEX_STALL_MODE", "shadow");
+    }
+
+    let mut notes: Vec<String> = vec![format!(
+        "pilot: stall shadow enforced via PRIMECORTEX_STALL_MODE=shadow \
+         (env before pilot: {})",
+        stall_env_before.as_deref().unwrap_or("<unset>")
+    )];
+    if pilot.budget_tokens == 0 {
+        eprintln!(
+            "warning: eval bench --pilot runs with --pilot-budget-tokens=0 (unlimited): \
+             no hard token cap — a live pilot can spend unbounded tokens"
+        );
+        notes.push(
+            "budget: --pilot-budget-tokens=0 (unlimited, no hard cap) — WARNING: \
+             no budget protection on this pilot run"
+                .to_owned(),
+        );
+    }
+    let keepalive_env = std::env::var("PRIMECORTEX_CACHE_KEEPALIVE")
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false);
+    let verify_env = std::env::var("PRIMECORTEX_VERIFY_FILTER")
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false);
+    let shared_env = env_nonempty("PRIMECORTEX_SHARED_CARGO_TARGET")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    notes.push(format!(
+        "pilot config env notes: keepalive_enabled_env={keepalive_env} \
+         verify_filter_enabled_env={verify_env} shared_cargo_target_env={shared_env}; \
+         pilot does NOT unset these env switches — keepalive/verify bits ride in \
+         every record's config_hash, shared-target does not (note-only; a set \
+         shared target breaks per-run target isolation)"
+    ));
+
+    // Provider: --fake stays fake; otherwise the existing
+    // pick_provider path builds the live provider for the flags role.
+    let provider: Arc<dyn Provider> = if flags.fake {
+        Arc::new(FakeProvider::text_only("ready"))
+    } else {
+        pick_provider_for_role(&flags, flags_role(&flags))?
+    };
+    let provider_label = provider.slug().to_owned();
+    let model_label = provider.default_model().to_owned();
+    notes.push(format!(
+        "pilot provider: slug={provider_label} model={model_label} fake={}",
+        flags.fake
+    ));
+
+    let mut cfg = flags_agent_config(&flags);
+    if let Some(parsed) = primecortex_tools::HarnessProfile::parse(profile_name) {
+        cfg.profile = parsed;
+    }
+    cfg.checkpoints = false;
+    let tools = registry();
+
+    // Test-task selection: round-robin over families (first test
+    // instance per family first), deterministic in bank order.
+    let bank = primecortex_eval::builtin_taskbank();
+    let mut test_bank: Vec<primecortex_eval::TaskBankTask> = Vec::new();
+    let mut round = 0usize;
+    while test_bank.len() < pilot.tasks {
+        let mut progressed = false;
+        for family in primecortex_eval::TaskFamily::all() {
+            let fam_tests: Vec<&primecortex_eval::TaskBankTask> = bank
+                .iter()
+                .filter(|t| t.family == family && t.split == primecortex_eval::TaskSplit::Test)
+                .collect();
+            if let Some(task) = fam_tests.get(round)
+                && test_bank.len() < pilot.tasks
+            {
+                test_bank.push((*task).clone());
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+        round += 1;
+    }
+    if test_bank.len() < pilot.tasks {
+        notes.push(format!(
+            "pilot: requested {} test tasks, bank test split provides only {} (capped)",
+            pilot.tasks,
+            test_bank.len()
+        ));
+    }
+    let mut selected_families: Vec<primecortex_eval::TaskFamily> = Vec::new();
+    for task in &test_bank {
+        if !selected_families.contains(&task.family) {
+            selected_families.push(task.family);
+        }
+    }
+    // One foreign family trains purely for the placebo arm.
+    let placebo_family = primecortex_eval::TaskFamily::all()
+        .into_iter()
+        .find(|f| !selected_families.contains(f));
+    let mut train_families = selected_families.clone();
+    if let Some(family) = placebo_family {
+        train_families.push(family);
+    }
+
+    // ---- Train phase (ReadWrite, per-family store, frozen after) ----
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let train_root = std::env::temp_dir().join(format!(
+        "pc-eval-pilot-train-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&train_root)?;
+
+    let mut budget_used: u64 = 0;
+    let mut budget_exceeded = false;
+    let mut train_runs = 0usize;
+    let mut frozen_lessons: Vec<primecortex_memory::Lesson> = Vec::new();
+    let mut placebo_lessons: Vec<primecortex_memory::Lesson> = Vec::new();
+
+    for family in &train_families {
+        let fam_dir = train_root.join(family.as_str());
+        std::fs::create_dir_all(&fam_dir)?;
+        let memory = primecortex_memory::MemoryStore::open(fam_dir.join("memory.db"))
+            .map_err(|e| anyhow::anyhow!("pilot train[{family:?}]: open memory store: {e}"))?;
+        let memory_store = Arc::new(std::sync::Mutex::new(memory));
+        let session_store = Arc::new(
+            SessionStore::open(fam_dir.join("sessions.db"))
+                .map_err(|e| anyhow::anyhow!("pilot train[{family:?}]: open session store: {e}"))?,
+        );
+        let train_instances: Vec<primecortex_eval::TaskBankTask> = bank
+            .iter()
+            .filter(|t| t.family == *family && t.split == primecortex_eval::TaskSplit::Train)
+            .cloned()
+            .collect();
+        for task in &train_instances {
+            let root = fam_dir.join(format!("ws-{}", task.id));
+            primecortex_eval::build_seed_workspace(task, &root)
+                .map_err(|e| anyhow::anyhow!("pilot train: seed {}: {e}", task.id))?;
+            let session_id = format!("pilot-train-{}-{}", family.as_str(), task.id);
+            let recorder = Arc::new(primecortex_eval::TraceRecorder::new(
+                session_id.clone(),
+                0,
+                provider.default_model().to_owned(),
+            ));
+            let mut train_cfg = cfg.clone();
+            train_cfg.checkpoints = false;
+            train_cfg.lesson_store_mode = LessonStoreMode::ReadWrite;
+            train_cfg.profile_store = Some(Arc::clone(&memory_store));
+            train_cfg.reflections = Some(Arc::clone(&session_store));
+            let agent = Agent::new(Arc::clone(&provider), Arc::clone(&tools), train_cfg)
+                .with_observer(recorder.clone());
+            let ctx = ToolContext {
+                cwd: root.to_string_lossy().into_owned(),
+                session_id: session_id.clone(),
+            };
+            let mut history: Vec<Message> = Vec::new();
+            let _outcome = agent
+                .run_turn(&mut history, task.prompt.clone(), &ctx)
+                .await;
+            let traces = recorder.finish();
+            let used: u64 = traces.iter().fold(0u64, |acc, t| {
+                acc.saturating_add(t.input_tokens.unwrap_or(0))
+                    .saturating_add(t.output_tokens.unwrap_or(0))
+            });
+            budget_used = budget_used.saturating_add(used);
+            train_runs += 1;
+            let _ = std::fs::remove_dir_all(&root);
+            if pilot.budget_tokens > 0 && budget_used > pilot.budget_tokens {
+                budget_exceeded = true;
+                notes.push(format!(
+                    "budget_exceeded during train phase: cumulative prompt+completion \
+                     tokens {budget_used} exceeded cap {} after train run {train_runs} \
+                     ({}); pilot stopped before the test phase",
+                    pilot.budget_tokens, task.id
+                ));
+                break;
+            }
+        }
+        // Freeze this family's store (partial when the budget broke
+        // mid-family: lessons written so far, hash says so honestly).
+        let (fam_lessons, fam_hash, fam_complete) = {
+            let guard = memory_store
+                .lock()
+                .map_err(|_| anyhow::anyhow!("pilot train store lock poisoned"))?;
+            let lessons = pilot_all_lessons(&guard);
+            let store_hash = guard
+                .lesson_store_snapshot_hash()
+                .map_err(|e| anyhow::anyhow!("pilot train: snapshot hash: {e}"))?;
+            let complete = lesson_store_snapshot_hash(&lessons) == store_hash;
+            (lessons, store_hash, complete)
+        };
+        notes.push(format!(
+            "train[{}]: instances={} lessons={} snapshot_hash={} enumeration_complete={fam_complete}",
+            family.as_str(),
+            train_instances.len(),
+            fam_lessons.len(),
+            fam_hash
+        ));
+        if !fam_complete {
+            notes.push(format!(
+                "train[{}]: WARNING scope-probe enumeration did not reproduce the \
+                 store snapshot hash; the frozen lesson set may be incomplete",
+                family.as_str()
+            ));
+        }
+        if selected_families.contains(family) {
+            frozen_lessons.extend(fam_lessons);
+        } else {
+            placebo_lessons = fam_lessons;
+        }
+        if budget_exceeded {
+            break;
+        }
+    }
+    let train_tokens_used = budget_used;
+    let train_snapshot_hash = lesson_store_snapshot_hash(&frozen_lessons);
+    notes.push(format!(
+        "train frozen (pooled over selected families {}): frozen_lessons={} \
+         placebo_lessons={} placebo_source_family={} train_snapshot_hash={}",
+        selected_families
+            .iter()
+            .map(|f| f.as_str())
+            .collect::<Vec<_>>()
+            .join(","),
+        frozen_lessons.len(),
+        placebo_lessons.len(),
+        placebo_family.map_or("<none>".to_owned(), |f| f.as_str().to_owned()),
+        train_snapshot_hash
+    ));
+    if placebo_family.is_none() {
+        notes.push(
+            "placebo: no foreign family available in the bank (every family is a \
+             test family) — placebo arm is the honest placeholder"
+                .to_owned(),
+        );
+    } else if let Some(family) = placebo_family
+        && placebo_lessons.is_empty()
+    {
+        notes.push(format!(
+            "placebo: source family {} train phase wrote 0 lessons — placebo arm \
+             is the honest placeholder (byte-identical to off, flagged in report)",
+            family.as_str()
+        ));
+    }
+    notes.push(
+        "placebo limitation: run_pilot_paired takes one pooled placebo_lessons \
+         set (not per-task rotated); the source above is foreign to every \
+         selected test task, but lesson scope/trigger decides injection, not \
+         family membership"
+            .to_owned(),
+    );
+
+    // ---- Test phase (paired, budget-checked after every run) ----
+    let suite_tasks: Vec<primecortex_eval::SuiteTask> =
+        test_bank.iter().map(|t| t.to_suite_task()).collect();
+    let seeds_vec: Vec<u64> = (1..=u64::try_from(pilot.seeds).unwrap_or(0)).collect();
+    let mut pilot_report: Option<primecortex_eval::suite::PilotReport> = None;
+    if !budget_exceeded {
+        let factory_provider = Arc::clone(&provider);
+        let make_provider =
+            move |_task: &primecortex_eval::SuiteTask, _arm: PilotArm, _seed: u64| {
+                Arc::clone(&factory_provider)
+            };
+        let opts = PilotOpts {
+            arms: PilotArm::all().to_vec(),
+            seeds: seeds_vec.clone(),
+            order_seed: 42,
+            bootstrap_resamples: 1000,
+            bootstrap_seed: 42,
+            provider_label: provider_label.clone(),
+            frozen_lessons: frozen_lessons.clone(),
+            placebo_lessons: placebo_lessons.clone(),
+        };
+        let (report, outcome) = run_pilot_paired_budgeted(
+            &suite_tasks,
+            &opts,
+            Arc::clone(&tools),
+            cfg.clone(),
+            make_provider,
+            pilot.budget_tokens,
+            budget_used,
+        )
+        .await;
+        budget_used = outcome.budget_used;
+        budget_exceeded = outcome.budget_exceeded;
+        pilot_report = Some(report);
+    }
+
+    // ---- Report + records (always written, also on budget abort) ----
+    let (records_json, deltas_list, leading_list, base_notes, placebo_placeholder) =
+        match &pilot_report {
+            Some(report) => {
+                let value = report.to_json();
+                (
+                    value["records"].clone(),
+                    value["deltas"].clone(),
+                    value["leading_indicators"].clone(),
+                    report.notes.clone(),
+                    report.placebo_placeholder,
+                )
+            }
+            None => (
+                serde_json::json!([]),
+                serde_json::json!([]),
+                serde_json::json!([]),
+                Vec::new(),
+                placebo_lessons.is_empty(),
+            ),
+        };
+    if let Some(report) = &pilot_report
+        && report
+            .records
+            .iter()
+            .any(|r| r.prompt_tokens.is_none() || r.completion_tokens.is_none())
+    {
+        notes.push(
+            "budget accounting: some records reported no prompt/completion tokens \
+             (None counts as 0) — a provider that reports no tokens cannot be \
+             budget-capped"
+                .to_owned(),
+        );
+    }
+    notes.extend(base_notes);
+    let delta_for = |arm: &str| -> serde_json::Value {
+        deltas_list
+            .as_array()
+            .and_then(|arr| arr.iter().find(|d| d["arm"] == arm).cloned())
+            .unwrap_or(serde_json::Value::Null)
+    };
+    let leading_for = |arm: &str| -> serde_json::Value {
+        leading_list
+            .as_array()
+            .and_then(|arr| arr.iter().find(|l| l["arm"] == arm).cloned())
+            .unwrap_or(serde_json::Value::Null)
+    };
+    let records_count = records_json.as_array().map_or(0, Vec::len);
+    let report_json = serde_json::json!({
+        "rig": "pilot-paired-v1",
+        "provider_mode": provider_label,
+        "model": model_label,
+        "profile": profile_name,
+        "tasks": test_bank.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+        "task_count": test_bank.len(),
+        "requested_tasks": pilot.tasks,
+        "seeds": seeds_vec,
+        "seed_count": pilot.seeds,
+        "arms": ["off", "placebo", "frozen"],
+        "records_count": records_count,
+        "records": records_json.clone(),
+        "deltas": {
+            "frozen_minus_off": delta_for("frozen"),
+            "placebo_minus_off": delta_for("placebo"),
+        },
+        "paired_deltas": deltas_list,
+        "leading_indicator": {
+            "off": leading_for("off"),
+            "placebo": leading_for("placebo"),
+            "frozen": leading_for("frozen"),
+        },
+        "leading_indicators": leading_list,
+        "budget_tokens_limit": pilot.budget_tokens,
+        "budget_used": budget_used,
+        "budget_exceeded": budget_exceeded,
+        "abort_reason": budget_exceeded.then_some("budget_exceeded"),
+        "train_runs": train_runs,
+        "train_tokens_used": train_tokens_used,
+        "train_snapshot_hash": train_snapshot_hash,
+        "frozen_lessons": frozen_lessons.len(),
+        "placebo_lessons": placebo_lessons.len(),
+        "placebo_source_family": placebo_family.map(|f| f.as_str()),
+        "placebo_placeholder": placebo_placeholder,
+        "notes": notes,
+    });
+
+    let report_path = pilot_report_path_for(&pilot.out);
+    if let Some(parent) = pilot.out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    if let Some(parent) = report_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut lines = String::new();
+    if let Some(arr) = records_json.as_array() {
+        for record in arr {
+            lines.push_str(&serde_json::to_string(record)?);
+            lines.push('\n');
+        }
+    }
+    std::fs::write(&pilot.out, &lines)?;
+    std::fs::write(
+        &report_path,
+        format!("{}\n", serde_json::to_string_pretty(&report_json)?),
+    )?;
+    let _ = std::fs::remove_dir_all(&train_root);
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report_json)?);
+    } else {
+        println!(
+            "eval bench --pilot: tasks={} seeds={} arms=3 records={records_count} \
+             budget_used={budget_used} budget_exceeded={budget_exceeded}",
+            test_bank.len(),
+            pilot.seeds
+        );
+        println!("records: {}", pilot.out.display());
+        println!("report: {}", report_path.display());
+    }
+    if budget_exceeded {
+        eprintln!(
+            "budget_exceeded: pilot stopped at {budget_used} tokens \
+             (cap {}); records-so-far and report written to {}",
+            pilot.budget_tokens,
+            report_path.display()
+        );
+        std::process::exit(2);
+    }
+    Ok(())
+}
+
 /// `primecortex eval bench [--held-out] [--profile rich|minimal|bash-only]
-/// [--json] [--fake]` — artifact-state bench rig v2.
+/// [--json] [--fake]` — artifact-state bench rig v2. With `--pilot`
+/// this becomes the live paired learning-proof entry (see
+/// [`cmd_eval_bench_pilot`]); without it the rig-v2 behaviour below
+/// is unchanged.
 ///
 /// Scores post-run workspace state in a fresh temp dir per scenario
 /// (never model text, never the agent exit). Builtin scenarios are
@@ -5420,12 +5968,70 @@ async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
     let mut include_held_out = false;
     let mut json = false;
     let mut profile_name = "rich".to_owned();
+    // Pilot flags (pc20): peeled like the bench flags above; invalid
+    // numeric values exit 2 here, before any run starts.
+    let mut pilot = false;
+    let mut pilot_tasks: usize = 3;
+    let mut pilot_seeds: usize = 3;
+    let mut pilot_budget_tokens: u64 = 0;
+    let mut pilot_out = PathBuf::from("pilot-records.jsonl");
     let mut rest: Vec<String> = Vec::new();
     let mut i = 1; // args[0] == "bench"
     while i < args.len() {
         match args[i].as_str() {
             "--held-out" => include_held_out = true,
             "--json" => json = true,
+            "--pilot" => pilot = true,
+            "--pilot-tasks" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
+                    Some(v) => pilot_tasks = v,
+                    None => {
+                        eprintln!(
+                            "invalid --pilot-tasks {:?} (expected a non-negative integer)",
+                            args.get(i).cloned().unwrap_or_default()
+                        );
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--pilot-seeds" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
+                    Some(v) => pilot_seeds = v,
+                    None => {
+                        eprintln!(
+                            "invalid --pilot-seeds {:?} (expected a non-negative integer)",
+                            args.get(i).cloned().unwrap_or_default()
+                        );
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--pilot-budget-tokens" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<u64>().ok()) {
+                    Some(v) => pilot_budget_tokens = v,
+                    None => {
+                        eprintln!(
+                            "invalid --pilot-budget-tokens {:?} \
+                             (expected a non-negative integer)",
+                            args.get(i).cloned().unwrap_or_default()
+                        );
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--pilot-out" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => pilot_out = PathBuf::from(v),
+                    None => {
+                        eprintln!("invalid --pilot-out (expected a path)");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--profile" => {
                 i += 1;
                 profile_name = args.get(i).cloned().unwrap_or_default();
@@ -5433,6 +6039,39 @@ async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
             other => {
                 if let Some(v) = other.strip_prefix("--profile=") {
                     profile_name = v.to_owned();
+                } else if let Some(v) = other.strip_prefix("--pilot-tasks=") {
+                    match v.parse::<usize>() {
+                        Ok(parsed) => pilot_tasks = parsed,
+                        Err(_) => {
+                            eprintln!(
+                                "invalid --pilot-tasks {v:?} (expected a non-negative integer)"
+                            );
+                            std::process::exit(2);
+                        }
+                    }
+                } else if let Some(v) = other.strip_prefix("--pilot-seeds=") {
+                    match v.parse::<usize>() {
+                        Ok(parsed) => pilot_seeds = parsed,
+                        Err(_) => {
+                            eprintln!(
+                                "invalid --pilot-seeds {v:?} (expected a non-negative integer)"
+                            );
+                            std::process::exit(2);
+                        }
+                    }
+                } else if let Some(v) = other.strip_prefix("--pilot-budget-tokens=") {
+                    match v.parse::<u64>() {
+                        Ok(parsed) => pilot_budget_tokens = parsed,
+                        Err(_) => {
+                            eprintln!(
+                                "invalid --pilot-budget-tokens {v:?} \
+                                 (expected a non-negative integer)"
+                            );
+                            std::process::exit(2);
+                        }
+                    }
+                } else if let Some(v) = other.strip_prefix("--pilot-out=") {
+                    pilot_out = PathBuf::from(v);
                 } else {
                     rest.push(other.to_owned());
                 }
@@ -5444,6 +6083,21 @@ async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
         eprintln!("unknown --profile {profile_name:?} (expected rich|minimal|bash-only)");
         std::process::exit(2);
     };
+    if pilot {
+        let flags = parse_flags(&rest)?;
+        return cmd_eval_bench_pilot(
+            flags,
+            &profile_name,
+            json,
+            PilotCliOpts {
+                tasks: pilot_tasks,
+                seeds: pilot_seeds,
+                budget_tokens: pilot_budget_tokens,
+                out: pilot_out,
+            },
+        )
+        .await;
+    }
     let flags = parse_flags(&rest)?;
     // Base provider is the deterministic fake; scenarios carrying a
     // fake script override it per run inside the rig. Either way this
@@ -5555,6 +6209,7 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   rollback [--session ID] [--latest|<checkpoint-id>] [--cwd DIR]   (list/restore filesystem checkpoints)\n\
   eval|bench [--external] [--probe-only]|serve [--acp] [...flags]|acp [...flags]   (ACP stdio server; Dirigent launches `serve --acp`; bench --probe-only reports installed/not-installed per harness and exits 0)\n\
   eval bench [--held-out] [--profile rich|minimal|bash-only] [--json] [--fake]   (artifact-state bench rig v2: fresh temp workspace per scenario, file-state checks only; default train split only, --held-out adds heldout reported separately; profiles filter the scenario toolset; unknown profile exits 2)\n\
+  eval bench --pilot [--pilot-tasks N] [--pilot-seeds N] [--pilot-budget-tokens N] [--pilot-out PATH] [--model M] [--provider P] [--fake]   (paired learning proof: per-family train phase in ReadWrite, frozen lesson store, arms off/placebo/frozen over test tasks; hard total token budget (0=unlimited+warning), stall shadow enforced; writes JSONL records to --pilot-out (default pilot-records.jsonl) + pilot-report.json next to it; exit 2 on budget_exceeded)\n\
   telegram [--fake] [--data-dir DIR] [--cwd DIR] [--model M] [--approve-all|--deny-gated]   (Telegram bot gateway: long-poll getUpdates, mandatory PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS allowlist, token only from PRIMECORTEX_TELEGRAM_BOT_TOKEN; Ctrl-C stops)\n\
 Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_PROVIDER, PRIMECORTEX_REASONING, PRIMECORTEX_DATA_DIR, PRIMECORTEX_CONFIG, PRIMECORTEX_ROLE, PRIMECORTEX_MAX_CONTEXT_TOKENS, PRIMECORTEX_KEEP_RECENT, PRIMECORTEX_EMBEDDER, PRIMECORTEX_EMBEDDING_MODEL, PRIMECORTEX_PERSONALITY, PRIMECORTEX_PERSONALITY_FILE, PRIMECORTEX_LEARNING (0=off), PRIMECORTEX_EFFECT_LEDGER (0=off), PRIMECORTEX_PAGE_BUDGET, PRIMECORTEX_PROFILE (rich|minimal|bash-only), PRIMECORTEX_TELEGRAM_BOT_TOKEN, PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS, PRIMECORTEX_TELEGRAM_API_BASE, PRIMECORTEX_TRIFECTA=off|confirm|block (lethal-trifecta egress policy; --approve-all is explicit riskier opt-in), AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION";
 #[tokio::main]
@@ -6092,5 +6747,162 @@ mod eval_bench_tests {
         assert_eq!(parsed["profile"], "minimal");
         assert_eq!(parsed["profile_supported"], true);
         assert_eq!(parsed["train"]["passed"], 5);
+    }
+
+    /// Spawn `eval bench --pilot --fake` (2 tasks × 2 seeds) with the
+    /// given token budget into a unique temp root; returns the output
+    /// plus the records/report paths. Fake/local only — no keys, no
+    /// live calls (env keys are removed from the child).
+    fn run_pilot(budget: &str) -> (std::process::Output, std::path::PathBuf, std::path::PathBuf) {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("pc-pilot-e2e-{}-{n}", std::process::id()));
+        let records = root.join("records.jsonl");
+        let report = root.join("pilot-report.json");
+        let mut cmd = std::process::Command::new(bin());
+        cmd.env_remove("PRIMECORTEX_API_KEY")
+            .env_remove("PRIMECORTEX_DATA_DIR")
+            .env_remove("PRIMECORTEX_CONFIG")
+            .env_remove("PRIMECORTEX_STALL_MODE")
+            .env_remove("PRIMECORTEX_CACHE_KEEPALIVE")
+            .env_remove("PRIMECORTEX_VERIFY_FILTER")
+            .env_remove("PRIMECORTEX_SHARED_CARGO_TARGET")
+            .args(["eval", "bench", "--fake", "--data-dir"])
+            .arg(root.join("data"))
+            .args([
+                "--pilot",
+                "--pilot-tasks",
+                "2",
+                "--pilot-seeds",
+                "2",
+                "--pilot-budget-tokens",
+                budget,
+                "--pilot-out",
+            ])
+            .arg(&records)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let out = cmd.output().expect("spawn primecortex eval bench --pilot");
+        (out, records, report)
+    }
+
+    #[test]
+    fn eval_bench_pilot_fake_2x2_writes_records_and_report() {
+        let (out, records, report) = run_pilot("1000000");
+        let root = records.parent().expect("records parent").to_path_buf();
+        assert!(
+            out.status.success(),
+            "pilot --fake must exit 0, stdout: {} stderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // JSONL records: 2 tasks × 2 seeds × 3 arms, one parseable
+        // record per run.
+        let records_text =
+            String::from_utf8_lossy(&std::fs::read(&records).expect("records file written"))
+                .into_owned();
+        let lines: Vec<&str> = records_text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        assert_eq!(lines.len(), 12, "records lines: {lines:?}");
+        let mut arms = std::collections::BTreeSet::new();
+        for line in &lines {
+            let record: serde_json::Value = serde_json::from_str(line).expect("record line parses");
+            arms.insert(record["arm"].as_str().expect("arm").to_owned());
+            assert!(record["task"].is_string(), "{record}");
+            assert!(record["seed"].is_number(), "{record}");
+        }
+        assert_eq!(
+            arms,
+            ["frozen".to_owned(), "off".to_owned(), "placebo".to_owned()]
+                .into_iter()
+                .collect()
+        );
+
+        // Report: shape per PROOF-DESIGN pilot contract.
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&report).expect("report written"))
+                .expect("report parses");
+        assert_eq!(parsed["records_count"], 12, "{parsed}");
+        assert_eq!(
+            parsed["tasks"].as_array().expect("tasks").len(),
+            2,
+            "{parsed}"
+        );
+        assert_eq!(parsed["seeds"], serde_json::json!([1, 2]), "{parsed}");
+        assert_eq!(
+            parsed["arms"].as_array().expect("arms").len(),
+            3,
+            "{parsed}"
+        );
+        assert_eq!(parsed["budget_exceeded"], false, "{parsed}");
+        assert_eq!(parsed["abort_reason"], serde_json::Value::Null, "{parsed}");
+        assert!(
+            parsed["budget_used"].as_u64().expect("budget_used") > 0,
+            "{parsed}"
+        );
+        let hash = parsed["train_snapshot_hash"]
+            .as_str()
+            .expect("snapshot hash");
+        assert_eq!(hash.len(), 64, "sha256 hex: {hash}");
+        assert_eq!(
+            parsed["deltas"]["frozen_minus_off"]["pairs"], 4,
+            "frozen delta over complete pairs: {parsed}"
+        );
+        assert_eq!(
+            parsed["deltas"]["placebo_minus_off"]["pairs"], 4,
+            "placebo delta over complete pairs: {parsed}"
+        );
+        assert!(
+            parsed["deltas"]["frozen_minus_off"]["ci95"].is_array(),
+            "{parsed}"
+        );
+        assert_eq!(
+            parsed["leading_indicator"]["frozen"]["sessions"], 4,
+            "{parsed}"
+        );
+        assert_eq!(
+            parsed["leading_indicator"]["off"]["sessions"], 4,
+            "{parsed}"
+        );
+        // Fake train turns write no lessons: placebo stays the honest
+        // placeholder and the frozen store is the empty snapshot.
+        assert_eq!(parsed["placebo_placeholder"], true, "{parsed}");
+        assert_eq!(parsed["frozen_lessons"], 0, "{parsed}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn eval_bench_pilot_budget_cap_aborts_exit2_with_report() {
+        let (out, records, report) = run_pilot("1");
+        let root = records.parent().expect("records parent").to_path_buf();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "budget abort must exit 2, stdout: {} stderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(records.exists(), "records file must exist on abort");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&report).expect("report written"))
+                .expect("report parses");
+        assert_eq!(parsed["budget_exceeded"], true, "{parsed}");
+        assert_eq!(parsed["abort_reason"], "budget_exceeded", "{parsed}");
+        assert!(
+            parsed["budget_used"].as_u64().expect("budget_used") > 1,
+            "the 1-token cap must actually be exceeded: {parsed}"
+        );
+        let notes = parsed["notes"].as_array().expect("notes");
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.as_str().is_some_and(|s| s.contains("budget_exceeded"))),
+            "report notes must name the abort reason: {parsed}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
