@@ -74,6 +74,35 @@ impl Default for Guardrails {
     }
 }
 
+/// Progress-based stall detection (Masterplan 2.6, agent loop):
+/// consecutive steps without progress before the FIRST stall is
+/// declared. Progress = a step whose executed tools brought new
+/// information (a read observation not seen before this turn) or a
+/// new effect (a mutating call whose args+result signature is new
+/// and not an explicitly empty diff); see the tracker in
+/// `crate::agent` for the exact rules. `6` is deliberately above
+/// the identical-call loop guard's thresholds (nudge at 3 identical
+/// calls, abort at 5): legitimate exploration almost always reads
+/// a NEW path (progress, resets this counter), so six consecutive
+/// steps with zero new information/effect is far beyond a healthy
+/// detour, while still leaving ample budget inside the default
+/// 25-step cap for the replan nudge plus a second no-progress
+/// window before the honest `stall_aborted` abort. Smaller values
+/// (2–3) false-positive on ordinary error-recovery sequences
+/// (edit fails, read fails, retry differently).
+pub const STALL_NO_PROGRESS_STEPS: usize = 6;
+
+/// Identical normalized tool errors within one no-progress window
+/// that declare a stall (Masterplan 2.6): the same normalized error
+/// string (paths/digit-runs masked, see
+/// `primecortex_memory::expel::normalize_error_string`) seen this
+/// many times means the model is re-trying a failing move without
+/// learning from it. `3` mirrors the loop-guard nudge threshold:
+/// one or two identical errors are normal coding (read the error,
+/// adjust), the third identical failure — with varying arguments,
+/// or the loop guard would already have fired — is a stuck pattern.
+pub const STALL_IDENTICAL_ERRORS: usize = 3;
+
 impl Guardrails {
     /// Decide whether `def` may run at `step` (0-based) after `repeats`
     /// identical consecutive calls. Argument-blind variant kept for
