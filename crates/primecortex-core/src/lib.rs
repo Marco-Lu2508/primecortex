@@ -20,8 +20,10 @@ pub mod session_store;
 pub mod sink;
 
 pub use agent::{
-    Agent, AgentConfig, Approver, AsyncApprover, MAX_SELF_REFINE_ROUNDS, SharedAsyncApprover,
-    SharedTurnObserver, TurnObserver, TurnOutcome, self_refine_continues,
+    Agent, AgentConfig, Approver, AsyncApprover, LEARNED_CONTEXT_CHARS_PER_TOKEN_ESTIMATE,
+    MAX_DYNAMIC_CONTEXT_CHARS, MAX_LEARNED_CONTEXT_CHARS, MAX_LEARNED_CONTEXT_TOKEN_ESTIMATE,
+    MAX_SELF_REFINE_ROUNDS, SharedAsyncApprover, SharedTurnObserver, TurnObserver, TurnOutcome,
+    estimate_learned_context_tokens, self_refine_continues,
 };
 pub use checkpoint::{
     CHECKPOINT_ROOT, CheckpointEntry, CheckpointManifest, CheckpointStore, MANIFEST_NAME,
@@ -65,5 +67,8 @@ pub use reflect::{
     ReflectionTrigger, Reflector, importance_sum_recent, recent_reflections_for_prompt,
     reflection_due, render_reflections, turn_outcome_label,
 };
-pub use session_store::{SessionHit, SessionStore};
+pub use session_store::{
+    INJECTION_PROVENANCE_HEURISTIC, INJECTION_PROVENANCE_MODEL, INJECTION_PROVENANCE_STORE,
+    SessionHit, SessionStore, TurnInjection,
+};
 pub use sink::{SessionSink, StoreSink};

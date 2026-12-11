@@ -35,6 +35,23 @@
 //! version (currently [`SCHEMA_VERSION`]); legacy databases without
 //! it are treated as v0 and migrated idempotently at open.
 //!
+//! Append-only per-turn injection log (`turn_injections`, additive
+//! table): for every main provider call of a turn, the agent loop
+//! records which learned-context items the dynamic suffix carried —
+//! one row per candidate item (`kind`, `item_id`, rendered-line
+//! `chars`, `provenance`, `included`), written in ONE transaction
+//! immediately before the call is dispatched (crash-safe: a kill
+//! mid-turn leaves the rows of every dispatched call). Items the
+//! hard learned-context budget dropped are logged too, with
+//! `included = 0`, so budget cuts are never silent. The table is
+//! created via `CREATE TABLE IF NOT EXISTS` in [`SCHEMA`] on every
+//! open (old databases gain it idempotently; `SCHEMA_VERSION` is
+//! deliberately not bumped for a purely additive table that older
+//! builds simply ignore). `fork` does not copy injection rows (the
+//! child starts empty, like the ledger); `delete` removes them with
+//! the session. This log is the basis for later credit assignment
+//! and provenance gating (Epic E) — no gate reads it yet.
+//!
 //! Append-only tool-effect ledger (`tool_effects`, additive table):
 //! for every dispatched tool whose definition sets `mutates`, the
 //! agent loop writes a `pending` row (one SQLite transaction, hash
@@ -114,6 +131,19 @@ CREATE TABLE IF NOT EXISTS tool_effects (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tool_effects_session ON tool_effects (session_id, seq);
+CREATE TABLE IF NOT EXISTS turn_injections (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    turn_index INTEGER NOT NULL,
+    step INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    chars INTEGER NOT NULL,
+    provenance TEXT NOT NULL,
+    included INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_turn_injections_session ON turn_injections (session_id, seq);
 CREATE VIRTUAL TABLE IF NOT EXISTS session_messages_fts
     USING fts5(session_id UNINDEXED, message_id UNINDEXED, role UNINDEXED, text);
 ";
@@ -295,6 +325,63 @@ pub struct LedgerEntry {
     /// Chain hash over the entry's current fields (see fn docs).
     pub hash: String,
     /// Unix seconds when the pending row was written.
+    pub created_at: i64,
+}
+
+/// Provenance of a learned-context item retrieved from a persisted
+/// store (memory entries, playbook bullets, skill registry,
+/// reflections table). Coarse on purpose: the stores do not record
+/// per-item generation origin yet (see [`TurnInjection`]).
+pub const INJECTION_PROVENANCE_STORE: &str = "store";
+/// Provenance of a deterministically injected harness/operator text
+/// (neither store-persisted nor model-generated; grouped here until
+/// Epic E introduces finer origins).
+pub const INJECTION_PROVENANCE_HEURISTIC: &str = "heuristic";
+/// Provenance reserved for model-generated items (no writer assigns
+/// it yet — kept so Epic E's credit assignment / poisoning gate can
+/// distinguish origins without a schema change).
+pub const INJECTION_PROVENANCE_MODEL: &str = "model";
+
+/// One row of the per-turn injection log (see module docs): a single
+/// learned-context candidate considered for one provider call of a
+/// turn. `kind` is the section (`preference`, `skill`, `recall`,
+/// `harness_notes`, `playbook`, `reflection`); `item_id` is the
+/// stable item identifier (memory/playbook entry id, skill name, or
+/// a synthetic content-hash id for reflections and id-less playbook
+/// bullets). `chars` estimates the item's rendered-line length in
+/// Unicode scalar values (shared section headers excluded; the
+/// hard budget still caps the assembled total including headers).
+/// `included = false` marks an item the budget dropped — dropped
+/// items are logged exactly so cuts are visible, never silent.
+/// `provenance` is one of the `INJECTION_PROVENANCE_*` constants
+/// (basis for later credit assignment + poisoning gating, Epic E;
+/// no gate reads it yet). `seq`/`created_at` are store-assigned on
+/// write (callers may leave them zero).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnInjection {
+    /// Global autoincrement position (insertion order).
+    pub seq: i64,
+    /// Owning session id (string form; rows may predate the session
+    /// row's first save — the agent logs mid-turn, before the sink).
+    pub session_id: String,
+    /// 1-based user-turn index within the session (same numbering as
+    /// the tool-effect ledger's `turn_index`).
+    pub turn_index: i64,
+    /// 0-based provider-call (step) index within the turn.
+    pub step: i64,
+    /// Section kind (`preference`/`skill`/`recall`/`harness_notes`/
+    /// `playbook`/`reflection`).
+    pub kind: String,
+    /// Stable item id (entry id, skill name, or synthetic hash id).
+    pub item_id: String,
+    /// Estimated rendered-line length in Unicode scalars.
+    pub chars: i64,
+    /// Origin label — see the `INJECTION_PROVENANCE_*` constants.
+    pub provenance: String,
+    /// `true` when the item was actually injected into the call;
+    /// `false` when the hard budget dropped it.
+    pub included: bool,
+    /// Unix seconds when the batch was written (store-assigned).
     pub created_at: i64,
 }
 
@@ -757,6 +844,104 @@ impl SessionStore {
             .collect())
     }
 
+    /// Record one provider call's injection rows in ONE transaction
+    /// (all-or-nothing: a crash mid-batch leaves no partial call in
+    /// the log). The agent writes a batch immediately BEFORE
+    /// dispatching the call it describes, so rows survive a kill
+    /// mid-turn. `seq`/`created_at` on the input rows are ignored —
+    /// the store assigns them (one timestamp for the whole batch).
+    /// An empty slice writes nothing and returns `Ok(0)` (a turn with
+    /// no learned-context candidates logs no rows). The session row
+    /// need not exist yet (same rationale as [`Self::ledger_begin`]).
+    pub fn record_turn_injections(&self, rows: &[TurnInjection]) -> Result<usize> {
+        for row in rows {
+            for (label, value) in [
+                ("session_id", row.session_id.as_str()),
+                ("kind", row.kind.as_str()),
+                ("item_id", row.item_id.as_str()),
+                ("provenance", row.provenance.as_str()),
+            ] {
+                if value.trim().is_empty() {
+                    return Err(PrimeCortexError::InvalidInput(format!(
+                        "record_turn_injections: {label} must not be empty"
+                    )));
+                }
+            }
+            if row.turn_index < 0 || row.step < 0 || row.chars < 0 {
+                return Err(PrimeCortexError::InvalidInput(
+                    "record_turn_injections: turn_index/step/chars must be >= 0".to_owned(),
+                ));
+            }
+        }
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let created_at = chrono::Utc::now().timestamp();
+        let mut stmt = tx
+            .prepare(
+                "INSERT INTO turn_injections \
+                 (session_id, turn_index, step, kind, item_id, chars, provenance, included, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )
+            .map_err(storage)?;
+        for row in rows {
+            stmt.execute(params![
+                row.session_id,
+                row.turn_index,
+                row.step,
+                row.kind,
+                row.item_id,
+                row.chars,
+                row.provenance,
+                i64::from(row.included),
+                created_at,
+            ])
+            .map_err(storage)?;
+        }
+        drop(stmt);
+        tx.commit().map_err(storage)?;
+        Ok(rows.len())
+    }
+
+    /// All injection-log rows of one session, in insertion order
+    /// (per provider call: turn by turn, step by step). An unknown
+    /// session yields an empty vec — the log is observational, never
+    /// a reason to fail a read.
+    pub fn turn_injections(&self, session_id: &str) -> Result<Vec<TurnInjection>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT seq, session_id, turn_index, step, kind, item_id, chars, provenance, included, created_at \
+                 FROM turn_injections WHERE session_id = ?1 ORDER BY seq ASC",
+            )
+            .map_err(storage)?;
+        let mapped = stmt
+            .query_map(params![session_id], |row| {
+                Ok(TurnInjection {
+                    seq: row.get(0)?,
+                    session_id: row.get(1)?,
+                    turn_index: row.get(2)?,
+                    step: row.get(3)?,
+                    kind: row.get(4)?,
+                    item_id: row.get(5)?,
+                    chars: row.get(6)?,
+                    provenance: row.get(7)?,
+                    included: row.get::<_, i64>(8)? != 0,
+                    created_at: row.get(9)?,
+                })
+            })
+            .map_err(storage)?;
+        let mut out = Vec::new();
+        for row in mapped {
+            out.push(row.map_err(storage)?);
+        }
+        Ok(out)
+    }
+
     /// Begin one tool effect: insert the `pending` ledger row in a
     /// single transaction, chained to the session's previous entry.
     /// Callers must write this BEFORE dispatching the mutating tool.
@@ -1059,6 +1244,7 @@ impl SessionStore {
             "DELETE FROM reflections WHERE session_id = ?1",
             "DELETE FROM messages WHERE session_id = ?1",
             "DELETE FROM tool_effects WHERE session_id = ?1",
+            "DELETE FROM turn_injections WHERE session_id = ?1",
             "DELETE FROM sessions WHERE id = ?1",
         ] {
             tx.execute(sql, params![id.to_string()]).map_err(storage)?;
@@ -1563,6 +1749,108 @@ mod tests {
             store.resume(uuid::Uuid::new_v4()),
             Err(PrimeCortexError::NotFound(_))
         ));
+    }
+
+    fn injection_row(
+        session: &str,
+        turn: i64,
+        step: i64,
+        kind: &str,
+        item: &str,
+        chars: i64,
+        included: bool,
+    ) -> TurnInjection {
+        TurnInjection {
+            seq: 0,
+            session_id: session.to_owned(),
+            turn_index: turn,
+            step,
+            kind: kind.to_owned(),
+            item_id: item.to_owned(),
+            chars,
+            provenance: INJECTION_PROVENANCE_STORE.to_owned(),
+            included,
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn turn_injections_roundtrip_filter_and_drop_rows() {
+        let store = SessionStore::in_memory().expect("store");
+        assert!(
+            store.turn_injections("s-unknown").expect("read").is_empty(),
+            "unknown session reads empty, never errors"
+        );
+        assert_eq!(
+            store.record_turn_injections(&[]).expect("empty batch"),
+            0,
+            "empty batch writes nothing"
+        );
+        let rows = vec![
+            injection_row("s-1", 1, 0, "preference", "pref-1", 42, true),
+            injection_row("s-1", 1, 0, "playbook", "pb-1", 30, false),
+            injection_row("s-2", 3, 2, "skill", "deploy", 99, true),
+        ];
+        assert_eq!(store.record_turn_injections(&rows).expect("write"), 3);
+        let back = store.turn_injections("s-1").expect("read s-1");
+        assert_eq!(back.len(), 2, "only the session's own rows: {back:?}");
+        assert_eq!(back[0].item_id, "pref-1");
+        assert!(back[0].included && back[0].chars == 42 && back[0].step == 0);
+        assert_eq!(back[0].provenance, INJECTION_PROVENANCE_STORE);
+        assert!(back[0].seq > 0 && back[0].created_at > 0, "store-assigned");
+        assert!(
+            !back[1].included && back[1].kind == "playbook",
+            "budget-dropped row round-trips as not included: {back:?}"
+        );
+        assert_eq!(store.turn_injections("s-2").expect("read s-2").len(), 1);
+        // Validation: empty ids and negative coordinates are refused
+        // before anything is written.
+        let mut bad = injection_row("s-1", 1, 0, "skill", "", 1, true);
+        assert!(store.record_turn_injections(&[bad.clone()]).is_err());
+        bad.item_id = "x".to_owned();
+        bad.step = -1;
+        assert!(store.record_turn_injections(&[bad]).is_err());
+        assert_eq!(
+            store.turn_injections("s-1").expect("reread").len(),
+            2,
+            "rejected batches wrote nothing"
+        );
+    }
+
+    #[test]
+    fn turn_injections_persist_across_reopen_and_delete_cleans() {
+        let dir = std::env::temp_dir().join(format!(
+            "pc-inject-test-{}-{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let s = session();
+        let sid = s.id.to_string();
+        {
+            let store = SessionStore::open(&dir).expect("open");
+            store.save(&s, &transcript()).expect("save");
+            let rows = vec![
+                injection_row(&sid, 1, 0, "recall", "mem-1", 17, true),
+                injection_row(&sid, 1, 1, "recall", "mem-1", 17, true),
+            ];
+            assert_eq!(store.record_turn_injections(&rows).expect("write"), 2);
+        }
+        {
+            let store = SessionStore::open(&dir).expect("reopen");
+            let back = store.turn_injections(&sid).expect("read after reopen");
+            assert_eq!(back.len(), 2, "per-call rows survive reopen: {back:?}");
+            assert_eq!((back[0].step, back[1].step), (0, 1));
+            assert!(back.iter().all(|r| r.item_id == "mem-1" && r.included));
+            store.delete(s.id).expect("delete");
+            assert!(
+                store
+                    .turn_injections(&sid)
+                    .expect("read after delete")
+                    .is_empty(),
+                "delete removes the session's injection rows"
+            );
+        }
+        let _ = std::fs::remove_file(&dir);
     }
 
     #[test]
