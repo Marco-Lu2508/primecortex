@@ -450,11 +450,90 @@ fn inject_dynamic_context(messages: &mut [Message], dynamic: &str, turn_user_tex
     }
 }
 
-/// Total char cap for the assembled dynamic learning context in the
-/// user suffix (preferences + skills + recall + playbook +
-/// reflections). Keeps the per-turn learning injection bounded no
-/// matter how much material the stores hold.
-pub const MAX_DYNAMIC_CONTEXT_CHARS: usize = 8_000;
+/// Hard cap for learned content injected per turn, in Unicode
+/// scalar characters (the dynamic user suffix: profile preferences,
+/// skills, recall, harness notes, playbook and reflections).
+///
+/// The cap is 6_000 chars, roughly 1_500 tokens at the honest
+/// estimate of [`LEARNED_CONTEXT_CHARS_PER_TOKEN_ESTIMATE`]
+/// (chars / 4 — a rough rule of thumb, not a tokenizer: real
+/// tokenizers vary by ±30%+ by language/content, so the CHAR cap
+/// is the enforced hard bound and the token figure is only its
+/// documented equivalent). Items are allocated greedily in
+/// priority order (preferences > skills > recall > harness
+/// notes/playbook > reflections), atomically: an item that does
+/// not fit the remaining budget is dropped whole (never
+/// half-rendered) and the drop is logged (`included = false`) —
+/// learned context never grows past this cap silently.
+pub const MAX_LEARNED_CONTEXT_CHARS: usize = 6_000;
+
+/// Legacy name of the dynamic-context cap (same hard bound as
+/// [`MAX_LEARNED_CONTEXT_CHARS`]; kept so existing references and
+/// docs stay accurate).
+pub const MAX_DYNAMIC_CONTEXT_CHARS: usize = MAX_LEARNED_CONTEXT_CHARS;
+
+/// Rough chars-per-token divisor for learned-context estimates:
+/// estimated tokens = chars / 4 (see [`MAX_LEARNED_CONTEXT_CHARS`]
+/// for why this is an estimate, not a tokenizer promise).
+pub const LEARNED_CONTEXT_CHARS_PER_TOKEN_ESTIMATE: usize = 4;
+
+/// Estimated token equivalent of the hard learned-context cap
+/// (6_000 / 4 = 1_500 tokens).
+pub const MAX_LEARNED_CONTEXT_TOKEN_ESTIMATE: usize =
+    MAX_LEARNED_CONTEXT_CHARS / LEARNED_CONTEXT_CHARS_PER_TOKEN_ESTIMATE;
+
+/// Estimate the token count of `chars` learned-context characters
+/// as `chars / 4` (ceiling). Honest limits: no tokenizer involved —
+/// the estimate can be off by a third or more on real text; the
+/// enforced bound is always the char cap itself.
+#[must_use]
+pub fn estimate_learned_context_tokens(chars: usize) -> usize {
+    chars.div_ceil(LEARNED_CONTEXT_CHARS_PER_TOKEN_ESTIMATE)
+}
+
+/// One learned-context candidate for the per-turn injection plan:
+/// the unit the hard budget allocates and the injection log records.
+/// `chars` estimates the item's rendered line(s) in Unicode scalars
+/// (shared section headers excluded — the assembled total including
+/// headers is still capped, see `render_planned_dynamic` callers).
+/// `kind`/`provenance` map 1:1 onto `TurnInjection` fields.
+struct InjectionCandidate {
+    kind: &'static str,
+    item_id: String,
+    provenance: &'static str,
+    chars: usize,
+}
+
+/// Greedy atomic allocation of `budget` chars over candidates in
+/// priority order: an item is included iff its estimated chars fit
+/// the remaining budget (a later, smaller, lower-priority item may
+/// still fit when a big item was skipped — priority decides who is
+/// served first, not all-or-nothing per section). Returns one
+/// include flag per candidate, in candidate order.
+fn plan_injection_budget(candidates: &[InjectionCandidate], budget: usize) -> Vec<bool> {
+    let mut used = 0usize;
+    candidates
+        .iter()
+        .map(|c| {
+            if c.chars <= budget - used.min(budget) {
+                used += c.chars;
+                true
+            } else {
+                false
+            }
+        })
+        .collect()
+}
+
+/// Synthetic stable item id for learned items without a store id
+/// (reflections carry none; id-less playbook bullets may): a
+/// content hash, so credit assignment can recognise the same item
+/// across turns. `ledger_text_hash` is the session store's SHA-256
+/// hex helper (16 hex chars are ample for a diagnostic id).
+fn synthetic_injection_id(prefix: &str, material: &str) -> String {
+    let hash = crate::session_store::ledger_text_hash(material);
+    format!("{prefix}:{}", &hash[..16])
+}
 
 /// Assemble the dynamic learning blocks under
 /// [`MAX_DYNAMIC_CONTEXT_CHARS`] with priority
@@ -1107,18 +1186,9 @@ impl Agent {
                 },
                 None => self.cfg.playbook.clone(),
             };
-        // Bullet ids actually rendered this turn — attributed at turn
-        // end (helpful on verified success, harmful on failure).
-        let active_playbook_ids: Vec<String> = playbook_entries
-            .as_ref()
-            .map(|entries| {
-                entries
-                    .iter()
-                    .filter(|e| !e.id.is_empty())
-                    .map(|e| e.id.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Bullet ids actually rendered this turn are derived from
+        // the injection plan further below (only budget-included
+        // bullets are attributed at turn end).
         let mut provenance = crate::guardrails::TurnProvenance::from_history(history, &ctx.cwd);
         if !context.files.is_empty()
             || self.cfg.profile_store.is_some()
@@ -1135,18 +1205,25 @@ impl Agent {
         // suffix of this turn's user message in the request clone
         // (see `inject_dynamic_context`); `system` above stays
         // personality + context files only, byte-stable per cwd.
-        let playbook_block = playbook_entries
-            .as_ref()
-            .map(|entries| primecortex_memory::render_playbook(entries))
-            .unwrap_or_default();
-        let mut skills_block = String::new();
-        // Voyager skill injection (progressive disclosure): top-3
-        // active skills for this prompt in the session cwd, all
-        // rendered name+description, full text only for a top-1
-        // above the score threshold (hard char cap — see
-        // `primecortex_skills::render_turn_skills`). No match (or a
-        // poisoned registry lock) renders nothing: behaviour stays
-        // bit-stable, the turn never fails over skills.
+        // Learned-context candidates + hard budget (see
+        // `MAX_LEARNED_CONTEXT_CHARS`): each section first yields
+        // candidate items in priority order (preferences > skills >
+        // recall > harness notes/playbook > reflections); the
+        // planner allocates the budget atomically per item, included
+        // subsets render through the SAME section renderers as
+        // before, and the final include flags drive the per-call
+        // injection log (dropped items logged `included = false`).
+        // Renderer caps binding BELOW the global budget (prefs
+        // 2_000, reflections 4_000, playbook 8_000) pre-filter the
+        // candidates by simulating their renderer, so an item is a
+        // candidate only when its renderer would actually emit it.
+        let mut candidates: Vec<InjectionCandidate> = Vec::new();
+        // -- Skills (Voyager top-3, progressive disclosure) --
+        // Picked+scored exactly as before (top-3 active skills for
+        // this prompt in the session cwd); rendering happens after
+        // budget planning from the included subset. No match (or a
+        // poisoned registry lock) renders nothing — bit-stable.
+        let mut skills_scored: Vec<(primecortex_types::Skill, f32)> = Vec::new();
         if let Some(registry) = &self.cfg.skill_registry
             && let Ok(guard) = registry.lock()
         {
@@ -1156,55 +1233,132 @@ impl Agent {
                     .scores_for_project(&user_text, Some(&ctx.cwd))
                     .into_iter()
                     .collect();
-                let scored: Vec<(primecortex_types::Skill, f32)> = picked
+                skills_scored = picked
                     .into_iter()
                     .map(|sk| {
                         let score = scores.get(&sk.name).copied().unwrap_or(0.0);
                         (sk, score)
                     })
                     .collect();
-                skills_block = primecortex_skills::render_turn_skills(&scored);
             }
         }
-        let mut reflections_block = String::new();
-        if let Some(store) = &self.cfg.reflections
-            && let Ok(recent) =
-                crate::reflect::recent_reflections_for_prompt(store, &ctx.session_id)
-        {
-            reflections_block = crate::reflect::render_reflections(&recent);
-        }
-        // Profile preferences (Letta-light): stored `preference`
-        // entries shape every turn; facts surface via normal recall.
-        // Best effort: a store error (or poisoned lock) renders
-        // nothing, never fails the turn.
-        let mut prefs_block = String::new();
+        // Preference candidates (highest priority) are collected
+        // separately because the skills pick above runs first in
+        // code; they are concatenated into `candidates` FIRST below
+        // so the vec order stays the priority order.
+        let mut pref_candidates: Vec<InjectionCandidate> = Vec::new();
+        let mut prefs_entries: Vec<primecortex_types::MemoryEntry> = Vec::new();
         if let Some(store) = &self.cfg.profile_store
             && let Ok(guard) = store.lock()
             && let Ok(prefs) = guard.recall("", 100)
         {
-            prefs_block = crate::profile::render_profile_preferences(
-                &prefs
-                    .into_iter()
-                    .filter(|e| e.kind == primecortex_types::MemoryKind::Preference)
-                    .take(MAX_PROFILE_PREFS_IN_PROMPT)
-                    .collect::<Vec<_>>(),
-            );
+            let all: Vec<primecortex_types::MemoryEntry> = prefs
+                .into_iter()
+                .filter(|e| e.kind == primecortex_types::MemoryKind::Preference)
+                .take(MAX_PROFILE_PREFS_IN_PROMPT)
+                .collect();
+            // Simulate `render_profile_preferences`: header, then
+            // `- {text}` lines while the byte total stays ≤ cap
+            // (break BEFORE the line that would overflow).
+            let mut out_len = "\n\n## User profile preferences\n".len();
+            for e in all {
+                let line = format!("- {}\n", e.text);
+                if out_len + line.len() > crate::profile::MAX_PROFILE_PROMPT_CHARS {
+                    break;
+                }
+                out_len += line.len();
+                pref_candidates.push(InjectionCandidate {
+                    kind: "preference",
+                    item_id: e.id.to_string(),
+                    provenance: crate::session_store::INJECTION_PROVENANCE_STORE,
+                    chars: line.chars().count(),
+                });
+                prefs_entries.push(e);
+            }
+        }
+        candidates.extend(pref_candidates);
+        let skills_start = candidates.len();
+        for (idx, (skill, score)) in skills_scored.iter().enumerate() {
+            // Mirror `render_turn_skills`: description line capped at
+            // 240 chars (that const is private to the skills crate);
+            // the top-1 skill above the full-text threshold also
+            // carries its instructions, bounded by the renderer's
+            // own section cap.
+            let desc: String = skill.description.chars().take(240).collect();
+            let line = format!("- {} (score {score:.2}): {}\n", skill.name, desc.trim());
+            let mut chars = line.chars().count();
+            if idx == 0 && *score >= primecortex_skills::TURN_SKILLS_FULL_TEXT_THRESHOLD {
+                let header = "\n\n## Relevant skills\n".chars().count();
+                let body_budget =
+                    primecortex_skills::TURN_SKILLS_MAX_CHARS.saturating_sub(header + chars);
+                chars += skill.instructions.chars().count().min(body_budget);
+            }
+            candidates.push(InjectionCandidate {
+                kind: "skill",
+                item_id: skill.name.clone(),
+                provenance: crate::session_store::INJECTION_PROVENANCE_STORE,
+                chars,
+            });
+        }
+        // -- Reflections (lowest priority; Reflexion buffer) --
+        // Collected separately and appended LAST (after recall and
+        // playbook candidates below) to keep the candidate vec in
+        // strict priority order.
+        let mut reflection_meta: Vec<InjectionCandidate> = Vec::new();
+        let mut reflection_candidates: Vec<crate::reflect::Reflection> = Vec::new();
+        if let Some(store) = &self.cfg.reflections
+            && let Ok(recent) =
+                crate::reflect::recent_reflections_for_prompt(store, &ctx.session_id)
+        {
+            // Mirror `render_reflections`: last <=3 entries, break
+            // once the byte total reaches the cap (that entry still
+            // renders). Reflections carry no store id, so the log id
+            // is a synthetic content hash (stable across turns).
+            let take = recent.len().min(crate::reflect::MAX_REFLECTIONS_IN_PROMPT);
+            let subset = &recent[recent.len() - take..];
+            let mut out_len = "\n\n## Reflections from earlier turns\n".len();
+            for r in subset {
+                let line = format!("- [{}] {}\n", r.trigger.label(), r.text);
+                out_len += line.len();
+                reflection_meta.push(InjectionCandidate {
+                    kind: "reflection",
+                    item_id: synthetic_injection_id(
+                        "reflection",
+                        &format!(
+                            "{}|{}|{}|{}",
+                            r.session_id,
+                            r.created_at,
+                            r.trigger.label(),
+                            r.text
+                        ),
+                    ),
+                    provenance: crate::session_store::INJECTION_PROVENANCE_STORE,
+                    chars: line.chars().count(),
+                });
+                reflection_candidates.push(r.clone());
+                if out_len >= crate::reflect::MAX_REFLECTION_CHARS {
+                    break;
+                }
+            }
         }
         // Memory recall (MemRL loop, first half): the top-3 relevant
-        // Fact/Lesson entries for this prompt ride in the dynamic
-        // suffix; their ids are remembered and rewarded/penalised at
-        // turn end via `record_memory_outcome` (second half, in the
-        // learning pass). Best effort: store error / poisoned lock /
-        // no FTS hit renders nothing and never fails the turn.
-        let mut injected_memory_ids: Vec<String> = Vec::new();
-        let mut recall_block = String::new();
+        // Fact/Lesson entries for this prompt are candidates for the
+        // dynamic suffix; the ids of the BUDGET-INCLUDED ones are
+        // remembered and rewarded/penalised at turn end via
+        // `record_memory_outcome` (second half, in the learning
+        // pass) — an item the budget dropped never renders, so it
+        // must not earn outcome credit either. Best effort: store
+        // error / poisoned lock / no FTS hit yields no candidates
+        // and never fails the turn.
+        let recall_start = candidates.len();
+        let mut picked_hits = Vec::new();
         if let Some(store) = &self.cfg.profile_store
             && let Ok(guard) = store.lock()
         {
             let query =
                 primecortex_memory::RecallQuery::at(&user_text, chrono::Utc::now().timestamp());
             if let Ok(hits) = guard.recall_scored(&query, 10) {
-                let picked: Vec<_> = hits
+                picked_hits = hits
                     .into_iter()
                     .filter(|h| {
                         matches!(
@@ -1215,32 +1369,185 @@ impl Agent {
                     })
                     .take(3)
                     .collect();
-                if !picked.is_empty() {
-                    let mut block = String::from("\n\n## Relevant memory\n");
-                    for hit in &picked {
-                        block.push_str(&format!("- {}\n", hit.entry.text));
-                        injected_memory_ids.push(hit.entry.id.to_string());
-                    }
-                    recall_block = block;
-                }
             }
+        }
+        for hit in &picked_hits {
+            candidates.push(InjectionCandidate {
+                kind: "recall",
+                item_id: hit.entry.id.to_string(),
+                provenance: crate::session_store::INJECTION_PROVENANCE_STORE,
+                chars: format!("- {}\n", hit.entry.text).chars().count(),
+            });
         }
         // Harness prompt notes share the playbook block's budget
         // slot (they are operator/harness-authored rules, rendered
-        // in the user suffix like every dynamic block).
-        let playbook_block = match &self.cfg.harness_notes {
-            Some(notes) if !notes.trim().is_empty() => format!("{notes}{playbook_block}"),
-            _ => playbook_block,
+        // in the user suffix like every dynamic block) and rank
+        // just before the playbook bullets they historically
+        // prefixed. Their origin is neither store-persisted nor
+        // model-generated, hence the `heuristic` provenance label.
+        let harness_notes_text: Option<String> = match &self.cfg.harness_notes {
+            Some(notes) if !notes.trim().is_empty() => Some(notes.clone()),
+            _ => None,
         };
-        // Assemble under the total dynamic cap, priority order:
-        // prefs > skills > recall > playbook > reflections.
-        let dynamic_context = assemble_dynamic_context(
-            &prefs_block,
-            &skills_block,
-            &recall_block,
-            &playbook_block,
-            &reflections_block,
-        );
+        let harness_idx = harness_notes_text.as_ref().map(|notes| {
+            let idx = candidates.len();
+            candidates.push(InjectionCandidate {
+                kind: "harness_notes",
+                item_id: "harness_notes".to_owned(),
+                provenance: crate::session_store::INJECTION_PROVENANCE_HEURISTIC,
+                chars: notes.chars().count(),
+            });
+            idx
+        });
+        // Playbook bullets (ACE), simulating `render_playbook`'s
+        // grouping + byte cap (break AFTER the crossing bullet).
+        let playbook_start = candidates.len();
+        let mut playbook_candidates: Vec<primecortex_memory::PlaybookEntry> = Vec::new();
+        if let Some(entries) = &playbook_entries {
+            let mut out_len = "\n\n## Playbook (evolving lessons)\n".len();
+            let mut last_heading = String::new();
+            for e in entries {
+                let mut chars = 0usize;
+                let mut bytes = 0usize;
+                if e.heading != last_heading {
+                    if !e.heading.is_empty() {
+                        let heading_line = format!("\n### {}\n", e.heading);
+                        chars += heading_line.chars().count();
+                        bytes += heading_line.len();
+                    }
+                    last_heading = e.heading.clone();
+                }
+                let line = format!("- {}\n", e.bullet);
+                chars += line.chars().count();
+                bytes += line.len();
+                out_len += bytes;
+                candidates.push(InjectionCandidate {
+                    kind: "playbook",
+                    item_id: if e.id.is_empty() {
+                        synthetic_injection_id("playbook", &format!("{}|{}", e.heading, e.bullet))
+                    } else {
+                        e.id.clone()
+                    },
+                    provenance: crate::session_store::INJECTION_PROVENANCE_STORE,
+                    chars,
+                });
+                playbook_candidates.push(e.clone());
+                if out_len > primecortex_memory::PLAYBOOK_MAX_CHARS {
+                    break;
+                }
+            }
+        }
+        // Reflections last (lowest priority).
+        let reflections_start = candidates.len();
+        candidates.append(&mut reflection_meta);
+        // Hard budget allocation (priority order = candidate order),
+        // then render the included subsets through the SAME section
+        // renderers as before. The fit loop guarantees the ASSEMBLED
+        // total (shared section headers included) never exceeds the
+        // hard cap: per-item estimates exclude headers, so a
+        // re-render surprise (e.g. a skills full-text shift after
+        // the top-1 skill was dropped) can still overflow by a few
+        // chars — drop the lowest-priority included item and
+        // re-render until it fits. The final flags are what gets
+        // logged, so log and prompt always agree.
+        let mut included_flags = plan_injection_budget(&candidates, MAX_LEARNED_CONTEXT_CHARS);
+        let build_dynamic = |flags: &[bool]| -> String {
+            let prefs_block = crate::profile::render_profile_preferences(
+                &prefs_entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| flags[*i])
+                    .map(|(_, e)| e.clone())
+                    .collect::<Vec<_>>(),
+            );
+            let skills_block = primecortex_skills::render_turn_skills(
+                &skills_scored
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| flags[skills_start + *i])
+                    .map(|(_, s)| s.clone())
+                    .collect::<Vec<_>>(),
+            );
+            let mut recall_block = String::new();
+            let chosen: Vec<_> = picked_hits
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| flags[recall_start + *i])
+                .collect();
+            if !chosen.is_empty() {
+                recall_block.push_str("\n\n## Relevant memory\n");
+                for (_, hit) in chosen {
+                    recall_block.push_str(&format!("- {}\n", hit.entry.text));
+                }
+            }
+            let playbook_included: Vec<primecortex_memory::PlaybookEntry> = playbook_candidates
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| flags[playbook_start + *i])
+                .map(|(_, e)| e.clone())
+                .collect();
+            let mut playbook_block = primecortex_memory::render_playbook(&playbook_included);
+            if let (Some(hi), Some(notes)) = (harness_idx, &harness_notes_text)
+                && flags[hi]
+            {
+                playbook_block = format!("{notes}{playbook_block}");
+            }
+            let reflections_block = crate::reflect::render_reflections(
+                &reflection_candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| flags[reflections_start + *i])
+                    .map(|(_, r)| r.clone())
+                    .collect::<Vec<_>>(),
+            );
+            assemble_dynamic_context(
+                &prefs_block,
+                &skills_block,
+                &recall_block,
+                &playbook_block,
+                &reflections_block,
+            )
+        };
+        let mut dynamic_context = build_dynamic(&included_flags);
+        while dynamic_context.chars().count() > MAX_LEARNED_CONTEXT_CHARS {
+            let Some(drop_idx) = included_flags.iter().rposition(|f| *f) else {
+                break;
+            };
+            included_flags[drop_idx] = false;
+            dynamic_context = build_dynamic(&included_flags);
+        }
+        // Attribution lists follow the FINAL flags: only items that
+        // actually rendered earn outcome credit at turn end (helpful
+        // on verified success, harmful on failure).
+        let injected_memory_ids: Vec<String> = picked_hits
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| included_flags[recall_start + *i])
+            .map(|(_, h)| h.entry.id.to_string())
+            .collect();
+        let active_playbook_ids: Vec<String> = playbook_candidates
+            .iter()
+            .enumerate()
+            .filter(|(i, e)| included_flags[playbook_start + *i] && !e.id.is_empty())
+            .map(|(_, e)| e.id.clone())
+            .collect();
+        // Per-call injection-log template (kind, item_id, chars,
+        // provenance, included) — materialized with turn/step at
+        // every provider call via `log_turn_injections`. Empty when
+        // the turn has no learned-context candidates at all.
+        let injection_plan: Vec<(String, String, i64, String, bool)> = candidates
+            .iter()
+            .zip(&included_flags)
+            .map(|(c, included)| {
+                (
+                    c.kind.to_owned(),
+                    c.item_id.clone(),
+                    i64::try_from(c.chars).unwrap_or(i64::MAX),
+                    c.provenance.to_owned(),
+                    *included,
+                )
+            })
+            .collect();
         self.hooks.session_start(&ctx.session_id);
         let mut all_text = String::new();
         let mut tools_run: Vec<String> = Vec::new();
@@ -1373,6 +1680,15 @@ impl Agent {
                 max_tokens: None,
                 response_format: None,
             };
+            // Per-call injection log: one transaction BEFORE the
+            // provider dispatch below (skipped when this turn has
+            // no learned-context candidates). A cancel that wins
+            // the race right after this point can leave rows for a
+            // call that never dispatched — accepted, documented in
+            // `log_turn_injections`.
+            if !cancel.is_cancelled() {
+                self.log_turn_injections(&injection_plan, &ctx.session_id, ledger_turn_index, step);
+            }
             let mut stream = match tokio::select! {
                 biased;
                 _ = cancel.cancelled() => None,
@@ -2164,6 +2480,55 @@ impl Agent {
             active_playbook_ids,
         )
         .await;
+    }
+
+    /// Write this provider call's injection-log rows (one
+    /// transaction) into the attached session store — called
+    /// immediately BEFORE dispatch, so a kill mid-turn leaves the
+    /// rows of every dispatched call (crash-safe like the
+    /// tool-effect ledger's pending rows). Best effort: no store
+    /// attached (`reflections: None`) or an empty plan writes
+    /// nothing; a write failure warns on stderr and never fails
+    /// the turn (the log is observational, not control flow).
+    /// Rows repeat per call by design: the dynamic suffix is
+    /// byte-stable within a turn, so step rows differ only in
+    /// `step` — credit assignment (Epic E) aggregates by
+    /// turn/item. The post-turn Reviewer calls (reflection/profile)
+    /// do not carry the suffix and are not logged here.
+    fn log_turn_injections(
+        &self,
+        plan: &[(String, String, i64, String, bool)],
+        session_id: &str,
+        turn_index: i64,
+        step: usize,
+    ) {
+        if plan.is_empty() {
+            return;
+        }
+        let Some(store) = &self.cfg.reflections else {
+            return;
+        };
+        let step = i64::try_from(step).unwrap_or(i64::MAX);
+        let rows: Vec<crate::session_store::TurnInjection> = plan
+            .iter()
+            .map(|(kind, item_id, chars, provenance, included)| {
+                crate::session_store::TurnInjection {
+                    seq: 0,
+                    session_id: session_id.to_owned(),
+                    turn_index,
+                    step,
+                    kind: kind.clone(),
+                    item_id: item_id.clone(),
+                    chars: *chars,
+                    provenance: provenance.clone(),
+                    included: *included,
+                    created_at: 0,
+                }
+            })
+            .collect();
+        if let Err(e) = store.record_turn_injections(&rows) {
+            eprintln!("primecortex: WARN turn injection log write failed (continuing): {e}");
+        }
     }
 
     /// Snapshot affected paths before a mutating dispatch (best
@@ -4679,7 +5044,7 @@ mod tests {
     fn dynamic_context_assembly_budget_and_priority() {
         let small = assemble_dynamic_context("PREF", "SKILL", "REC", "PLAY", "REFL");
         assert_eq!(small, "PREFSKILLRECPLAYREFL");
-        let prefs = "p".repeat(7_000);
+        let prefs = "p".repeat(MAX_DYNAMIC_CONTEXT_CHARS - 1_000);
         let skills = "s".repeat(2_000);
         let recall = "r".repeat(2_000);
         let playbook = "b".repeat(2_000);
@@ -4687,12 +5052,302 @@ mod tests {
         let out = assemble_dynamic_context(&prefs, &skills, &recall, &playbook, &reflections);
         assert_eq!(out.chars().count(), MAX_DYNAMIC_CONTEXT_CHARS);
         assert!(out.starts_with(&prefs), "highest priority survives whole");
-        let tail: String = out.chars().skip(7_000).collect();
+        let tail: String = out
+            .chars()
+            .skip(MAX_DYNAMIC_CONTEXT_CHARS - 1_000)
+            .collect();
         assert!(
             tail.chars().all(|c| c == 's'),
             "second priority (skills) fills the rest, lower ones truncated away: {tail:?}"
         );
         assert!(!out.contains('r') && !out.contains('b') && !out.contains('f'));
+    }
+
+    #[test]
+    fn injection_budget_planner_greedy_skip_and_token_estimate() {
+        let cand = |chars: usize| InjectionCandidate {
+            kind: "skill",
+            item_id: format!("i{chars}"),
+            provenance: "store",
+            chars,
+        };
+        let plan = plan_injection_budget(
+            &[cand(100), cand(5_950), cand(50), cand(6_001)],
+            MAX_LEARNED_CONTEXT_CHARS,
+        );
+        assert_eq!(
+            plan,
+            vec![true, false, true, false],
+            "greedy in priority order: a skipped big item does not block later small ones; \
+             an item larger than the whole budget never fits"
+        );
+        assert_eq!(MAX_LEARNED_CONTEXT_CHARS, 6_000);
+        assert_eq!(MAX_DYNAMIC_CONTEXT_CHARS, MAX_LEARNED_CONTEXT_CHARS);
+        assert_eq!(MAX_LEARNED_CONTEXT_TOKEN_ESTIMATE, 1_500);
+        assert_eq!(estimate_learned_context_tokens(6_000), 1_500);
+        assert_eq!(estimate_learned_context_tokens(0), 0);
+        assert_eq!(estimate_learned_context_tokens(5), 2, "chars/4, ceiling");
+    }
+
+    fn seeded_reflection(store: &crate::session_store::SessionStore, session: &str, text: &str) {
+        store
+            .add_reflection(&crate::reflect::Reflection {
+                session_id: session.to_owned(),
+                trigger: crate::reflect::ReflectionTrigger::TurnOutcome { outcome: "failure" },
+                text: text.to_owned(),
+                evidence_ids: Vec::new(),
+                created_at: 1_700_000_000,
+            })
+            .expect("seed reflection");
+    }
+
+    #[tokio::test]
+    async fn injection_log_records_playbook_skill_recall_pref_and_reflection_ids() {
+        let store =
+            Arc::new(crate::session_store::SessionStore::in_memory().expect("session store"));
+        let memory = Arc::new(Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        let (pref_id, fact_id, playbook_id) = {
+            let guard = memory.lock().expect("lock");
+            let mut pref = primecortex_types::MemoryEntry::new(
+                primecortex_types::MemoryKind::Preference,
+                "prefers terse replies",
+            );
+            pref.importance = Some(7);
+            let pref_id = guard.upsert(&pref).expect("seed pref").to_string();
+            let mut fact = primecortex_types::MemoryEntry::new(
+                primecortex_types::MemoryKind::Fact,
+                "flaky race fix verification steps",
+            );
+            fact.importance = Some(7);
+            let fact_id = guard.upsert(&fact).expect("seed fact").to_string();
+            let entry = primecortex_memory::PlaybookEntry {
+                id: String::new(),
+                heading: "Testing".into(),
+                // No prompt tokens (the/flaky/tests/fail/again) so FTS
+                // recall cannot pick the bullet up as a recall hit.
+                bullet: "zebra umbrella checks singularly".into(),
+                helpful: 0,
+                harmful: 0,
+                updated_at: 1_700_000_000,
+            };
+            let playbook_id =
+                primecortex_memory::save_playbook_entry(&guard, &entry).expect("seed playbook");
+            (pref_id, fact_id, playbook_id)
+        };
+        seeded_reflection(
+            &store,
+            "s-injectlog",
+            "REFLMARKER reproduce before patching",
+        );
+        let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let cfg = AgentConfig {
+            reflections: Some(Arc::clone(&store)),
+            profile_store: Some(Arc::clone(&memory)),
+            skill_registry: Some(flaky_skill_registry()),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(Arc::new(CapSys(Arc::clone(&captured))), registry(), cfg);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-injectlog".into(),
+        };
+        let mut history = Vec::new();
+        agent
+            .run_turn(&mut history, "the flaky tests fail again", &ctx)
+            .await
+            .expect("turn");
+        // Sanity: the items really reached the prompt (suffix).
+        let seen = captured.lock().expect("captured").clone();
+        assert_eq!(seen.len(), 1, "one provider call: {seen:?}");
+        for marker in [
+            "prefers terse replies",
+            "flaky-tests",
+            "flaky race fix verification steps",
+            "zebra umbrella checks singularly",
+            "REFLMARKER reproduce before patching",
+        ] {
+            assert!(seen[0].1.contains(marker), "prompt must carry {marker:?}");
+        }
+        // The log: one row per candidate, correct ids/kinds, all
+        // included under budget, store provenance, turn 1 step 0.
+        let rows = store
+            .turn_injections("s-injectlog")
+            .expect("read injections");
+        let find = |kind: &str| {
+            rows.iter()
+                .find(|r| r.kind == kind)
+                .unwrap_or_else(|| panic!("no {kind} row in {rows:?}"))
+        };
+        let (r_pref, r_skill, r_recall, r_play, r_refl) = (
+            find("preference"),
+            find("skill"),
+            find("recall"),
+            find("playbook"),
+            find("reflection"),
+        );
+        assert_eq!(r_pref.item_id, pref_id);
+        assert_eq!(r_skill.item_id, "flaky-tests");
+        assert_eq!(r_recall.item_id, fact_id);
+        assert_eq!(r_play.item_id, playbook_id);
+        assert!(
+            r_refl.item_id.starts_with("reflection:"),
+            "reflections have no store id -> synthetic hash id: {}",
+            r_refl.item_id
+        );
+        for row in [&r_pref, &r_skill, &r_recall, &r_play, &r_refl] {
+            assert!(row.included, "under-budget item included: {row:?}");
+            assert_eq!(row.provenance, "store", "{row:?}");
+            assert_eq!((row.turn_index, row.step), (1, 0), "{row:?}");
+            assert!(row.chars > 0, "{row:?}");
+        }
+        let included_chars: i64 = rows.iter().filter(|r| r.included).map(|r| r.chars).sum();
+        assert!(
+            included_chars <= i64::try_from(MAX_LEARNED_CONTEXT_CHARS).expect("fits i64"),
+            "included estimates respect the hard cap: {included_chars}"
+        );
+    }
+
+    #[tokio::test]
+    async fn injection_budget_drops_lowest_priority_and_logs_the_drop() {
+        let store =
+            Arc::new(crate::session_store::SessionStore::in_memory().expect("session store"));
+        let memory = Arc::new(Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        let mut recall_ids = Vec::new();
+        {
+            let guard = memory.lock().expect("lock");
+            let mut pref = primecortex_types::MemoryEntry::new(
+                primecortex_types::MemoryKind::Preference,
+                "PREFMARKER prefers terse replies",
+            );
+            pref.importance = Some(7);
+            guard.upsert(&pref).expect("seed pref");
+            // Three ~2.5k recall facts: pref + first two fit the
+            // 6_000 budget, the third (and everything below recall
+            // priority) must be dropped whole and logged.
+            for i in 0..3 {
+                let mut fact = primecortex_types::MemoryEntry::new(
+                    primecortex_types::MemoryKind::Fact,
+                    format!("flaky rec{i} {}", "x".repeat(2_500)),
+                );
+                fact.importance = Some(7);
+                recall_ids.push(guard.upsert(&fact).expect("seed fact").to_string());
+            }
+            let entry = primecortex_memory::PlaybookEntry {
+                id: String::new(),
+                heading: "Testing".into(),
+                bullet: format!("PBMARKER {}", "b".repeat(2_000)),
+                helpful: 0,
+                harmful: 0,
+                updated_at: 1_700_000_000,
+            };
+            primecortex_memory::save_playbook_entry(&guard, &entry).expect("seed playbook");
+        }
+        seeded_reflection(
+            &store,
+            "s-inject-budget",
+            &format!("REFLMARKER {}", "r".repeat(1_500)),
+        );
+        let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let cfg = AgentConfig {
+            reflections: Some(Arc::clone(&store)),
+            profile_store: Some(Arc::clone(&memory)),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(Arc::new(CapSys(Arc::clone(&captured))), registry(), cfg);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-inject-budget".into(),
+        };
+        let mut history = Vec::new();
+        agent
+            .run_turn(&mut history, "flaky", &ctx)
+            .await
+            .expect("turn");
+        let seen = captured.lock().expect("captured").clone();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].1.contains("PREFMARKER"), "highest priority renders");
+        assert!(
+            !seen[0].1.contains("PBMARKER") && !seen[0].1.contains("REFLMARKER"),
+            "over-budget low-priority items must not render: {}",
+            seen[0].1.chars().take(300).collect::<String>()
+        );
+        let prompt_chars = seen[0].1.chars().count();
+        assert!(
+            prompt_chars <= 20_000,
+            "sanity bound on captured prompt (no markers above is the real assert): {prompt_chars}"
+        );
+        let rows = store
+            .turn_injections("s-inject-budget")
+            .expect("read injections");
+        let by_kind = |kind: &str| rows.iter().filter(|r| r.kind == kind).collect::<Vec<_>>();
+        assert!(by_kind("preference")[0].included, "pref survives: {rows:?}");
+        let recall_rows = by_kind("recall");
+        assert_eq!(
+            recall_rows.len(),
+            3,
+            "all three candidates logged: {rows:?}"
+        );
+        assert_eq!(
+            recall_rows.iter().filter(|r| r.included).count(),
+            2,
+            "exactly two of three big recalls fit: {rows:?}"
+        );
+        assert!(
+            recall_rows.iter().all(|r| recall_ids.contains(&r.item_id)),
+            "recall rows carry the seeded ids: {rows:?}"
+        );
+        for kind in ["playbook", "reflection"] {
+            let dropped = by_kind(kind);
+            assert_eq!(dropped.len(), 1, "one {kind} candidate: {rows:?}");
+            assert!(
+                !dropped[0].included && dropped[0].chars > 0,
+                "{kind} dropped by budget and logged as such: {rows:?}"
+            );
+        }
+        let included_chars: i64 = rows.iter().filter(|r| r.included).map(|r| r.chars).sum();
+        assert!(
+            included_chars <= i64::try_from(MAX_LEARNED_CONTEXT_CHARS).expect("fits i64"),
+            "hard cap respected: {included_chars} <= {}",
+            MAX_LEARNED_CONTEXT_CHARS
+        );
+    }
+
+    #[tokio::test]
+    async fn injection_log_empty_when_no_learning_configured() {
+        let store =
+            Arc::new(crate::session_store::SessionStore::in_memory().expect("session store"));
+        let cfg = AgentConfig {
+            // Store attached (so the log COULD be read) but no
+            // playbook/skills/profile/reflections content at all.
+            reflections: Some(Arc::clone(&store)),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(
+            Arc::new(primecortex_provider::fake::FakeProvider::text_only("done")),
+            registry(),
+            cfg,
+        );
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-inject-empty".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "hello", &ctx)
+            .await
+            .expect("turn");
+        assert!(out.finished_cleanly, "{out:?}");
+        assert!(
+            store
+                .turn_injections("s-inject-empty")
+                .expect("read injections")
+                .is_empty(),
+            "no candidates -> no rows (never a fabricated log line)"
+        );
     }
 
     /// Provider that captures every (system, messages) pair it

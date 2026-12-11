@@ -412,3 +412,64 @@ the playbook; opt-out `PRIMECORTEX_LEARNING=0` leaves it unset).
   blocks with hard char-limit enforcement by the store: the
   preference block is a capped render at prompt time, facts have
   no block home at all.
+
+## 8. Per-turn injection log + hard learned-context budget (Opus Punkt 4)
+
+`crates/primecortex-core/src/session_store.rs` (`turn_injections`) +
+the turn-start planning in `crates/primecortex-core/src/agent.rs`.
+This is the measurement prerequisite for credit assignment
+(Epic E): before any "learning works" claim, we can now see exactly
+which learned items reached which provider call.
+
+- **What is logged:** at every main provider call of a turn, one row
+  per learned-context candidate of the dynamic user suffix —
+  `kind` (`preference`/`skill`/`recall`/`harness_notes`/`playbook`/
+  `reflection`), `item_id` (memory/playbook entry id, skill name;
+  reflections and id-less playbook bullets get a synthetic
+  content-hash id because they carry no store id), `chars`
+  (estimated rendered-line length in Unicode scalars, shared
+  section headers excluded), `provenance`, and `included`. Rows are
+  written in ONE transaction immediately **before** dispatch
+  (crash-safe, like the tool-effect ledger), read back via
+  `SessionStore::turn_injections(session_id)`. The suffix is
+  byte-stable within a turn, so multi-step turns repeat the same
+  rows per step (differing only in `step`) — aggregation by
+  turn/item is the reader's job. Post-turn Reviewer calls
+  (reflection/profile extraction) do not carry the suffix and are
+  not logged. Logging is best-effort: without an attached session
+  store (`AgentConfig::reflections`) there is nowhere durable to
+  write and the log is skipped; a write failure warns but never
+  fails the turn. No candidates → no rows.
+- **Hard budget:** total learned content per turn ≤ 6_000 chars
+  (`MAX_LEARNED_CONTEXT_CHARS`, replacing the old 8_000 tail-truncate)
+  ≈ 1_500 tokens at the honest `chars/4` estimate
+  (`estimate_learned_context_tokens`) — an estimate, not a
+  tokenizer; the char cap is the enforced bound. Allocation is
+  greedy and atomic in priority order **preferences > skills >
+  recall > harness notes/playbook > reflections**: an item that
+  does not fit the remaining budget is dropped whole (never
+  half-rendered) and logged with `included = false` — no silent
+  truncation, no unbounded growth. A final fit loop additionally
+  guarantees the assembled total *including section headers* never
+  exceeds the cap. Section renderer caps binding below the global
+  budget (prefs 2_000, reflections 4_000, playbook 8_000) pre-filter
+  candidates by simulating their renderer, so the log only ever
+  lists items a renderer would actually emit. MemRL recall rewards
+  and playbook attribution now follow the same final include flags:
+  dropped items earn no outcome credit.
+- **Provenance (basis only, no gate yet):** every row carries
+  `provenance` — `store` for items retrieved from a persisted store
+  (memory entries, playbook, skills, reflections; coarse because
+  the stores do not yet record per-item generation origin),
+  `heuristic` for harness notes (operator text, neither stored nor
+  model-generated), `model` reserved/unassigned. Epic E's credit
+  assignment and poisoning gate will read exactly this column plus
+  `included`; nothing enforces provenance today.
+- **Honest limits:** per-item `chars` are estimates of the rendered
+  line (the skills full-text share mirrors the renderer's caps but
+  can differ by trimming); token figures are `chars/4`, off by a
+  third or more on real text. The log records the *plan* at
+  dispatch time — a provider that errors mid-stream still leaves
+  rows (the call was dispatched), and a cancel winning the race
+  right after the write can leave rows for a call that never
+  dispatched. `fork` does not copy rows; `delete` removes them.
