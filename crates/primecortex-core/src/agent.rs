@@ -61,7 +61,10 @@ use crate::{
 };
 use async_trait::async_trait;
 use futures::StreamExt;
-use primecortex_provider::{CompletionRequest, Provider, ProviderEvent, Usage, UsageAccounting};
+use primecortex_provider::{
+    CompletionRequest, Provider, ProviderEvent, Usage, UsageAccounting, canonical_finish_reason,
+    malformed_arguments_detail,
+};
 /// Harness profile type (defined in the tools crate, which the core
 /// depends on — re-exported here so core-only callers need no second
 /// crate path).
@@ -150,6 +153,23 @@ pub struct AgentConfig {
     /// Hard-capped at [`MAX_SELF_REFINE_ROUNDS`]; see
     /// [`Agent::run_turn_cancellable`].
     pub self_refine_rounds: usize,
+    /// Run post-turn learning (reflection/profile/ExpeL) in a spawned
+    /// task instead of inline: the user never waits for the Reviewer.
+    /// Default `false` (synchronous, deterministic — tests and fake
+    /// mode rely on the learning having happened when the turn
+    /// returns); CLI learning attach paths set `true`.
+    pub reflect_async: bool,
+    /// Reasoning effort for Reviewer calls (reflection + profile
+    /// extraction). Empty (default) = provider default; deliberately
+    /// NOT `max` — narrating/extracting must not burn the main turn's
+    /// reasoning budget.
+    pub reflector_reasoning_effort: String,
+    /// Explicit verified outcome for this agent's turns (`Some(true)`
+    /// = caller-verified success evidence, `Some(false)` = verified
+    /// failure). Counts as success evidence for the outcome label
+    /// (see `crate::reflect::TurnSignal`); `None` (default) leaves
+    /// the label to clean-finish + executed tools alone.
+    pub explicit_outcome_signal: Option<bool>,
     /// Skill registry for turn-start injection (Voyager top-3,
     /// progressive disclosure). `Some` = at every turn start the
     /// top-3 active skills for the user prompt in the session cwd
@@ -190,6 +210,12 @@ impl std::fmt::Debug for AgentConfig {
             .field("profile_store", &self.profile_store.is_some())
             .field("profile_nudge_interval", &self.profile_nudge_interval)
             .field("self_refine_rounds", &self.self_refine_rounds)
+            .field("reflect_async", &self.reflect_async)
+            .field(
+                "reflector_reasoning_effort",
+                &self.reflector_reasoning_effort,
+            )
+            .field("explicit_outcome_signal", &self.explicit_outcome_signal)
             .field("skill_registry", &self.skill_registry.is_some())
             .field("profile", &self.profile)
             .finish()
@@ -214,6 +240,9 @@ impl Default for AgentConfig {
             profile_store: None,
             profile_nudge_interval: crate::profile::DEFAULT_PROFILE_NUDGE_INTERVAL,
             self_refine_rounds: 0,
+            reflect_async: false,
+            reflector_reasoning_effort: String::new(),
+            explicit_outcome_signal: None,
             skill_registry: None,
             profile: HarnessProfile::Rich,
         }
@@ -372,34 +401,122 @@ pub fn is_quiet_stop(text: &str, tools_run: &[String], cancelled: bool) -> bool 
     !cancelled && tools_run.is_empty() && text.trim().is_empty()
 }
 
-/// Compact task slug for the ExpeL pool tag (`expel:<task>`): the
-/// first user message reduced to alnum tokens joined by `-`,
-/// capped at 40 chars. Deterministic; `"turn"` when nothing
-/// usable remains. Success/failure pairs for the same opening
-/// request share a slug and can be compared into one insight.
-fn expel_task_slug(history: &[Message]) -> String {
-    let first_user = history
+/// Inject the per-turn dynamic learning context (playbook, picked
+/// skills, reflections, profile preferences) into a REQUEST CLONE of
+/// the history: appended as a suffix to this turn's user message (the
+/// one whose persisted text equals `turn_user_text`; falling back to
+/// the last user message when compaction moved things around). The
+/// persisted `history` itself stays clean and the stable system
+/// prompt (personality + context files) is never mutated, so the
+/// cached prefix (tools -> system -> history) stays byte-identical
+/// across turns whose dynamic context differs. Within one turn the
+/// same suffix is injected at every model call (stable per turn).
+fn inject_dynamic_context(messages: &mut [Message], dynamic: &str, turn_user_text: &str) {
+    if dynamic.trim().is_empty() {
+        return;
+    }
+    let pos = messages
         .iter()
-        .find(|m| m.role == Role::User)
-        .map(Message::plain_text)
-        .unwrap_or_default();
-    let mut slug = String::new();
-    for tok in first_user
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-    {
-        if tok.is_empty() {
+        .rposition(|m| m.role == Role::User && m.plain_text() == turn_user_text)
+        .or_else(|| messages.iter().rposition(|m| m.role == Role::User));
+    if let Some(idx) = pos {
+        messages[idx].content.push(ContentPart::Text {
+            text: format!("\n\n{}", dynamic.trim()),
+        });
+    }
+}
+
+/// Total char cap for the assembled dynamic learning context in the
+/// user suffix (preferences + skills + recall + playbook +
+/// reflections). Keeps the per-turn learning injection bounded no
+/// matter how much material the stores hold.
+pub const MAX_DYNAMIC_CONTEXT_CHARS: usize = 8_000;
+
+/// Assemble the dynamic learning blocks under
+/// [`MAX_DYNAMIC_CONTEXT_CHARS`] with priority
+/// preferences > skills > recall > playbook > reflections: blocks
+/// are appended in that order and the tail (lowest priority first)
+/// is truncated at the cap. Each block keeps its own rendering
+/// (leading `\n\n##` header included).
+fn assemble_dynamic_context(
+    prefs: &str,
+    skills: &str,
+    recall: &str,
+    playbook: &str,
+    reflections: &str,
+) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for block in [prefs, skills, recall, playbook, reflections] {
+        if block.is_empty() || used >= MAX_DYNAMIC_CONTEXT_CHARS {
             continue;
         }
-        if !slug.is_empty() {
-            slug.push('-');
-        }
-        slug.push_str(tok);
-        if slug.chars().count() >= 40 {
-            break;
+        let remaining = MAX_DYNAMIC_CONTEXT_CHARS - used;
+        let take: String = block.chars().take(remaining).collect();
+        used += take.chars().count();
+        out.push_str(&take);
+    }
+    out
+}
+
+/// Compact task slug for the ExpeL pool tag (`expel:<task>`):
+/// goal/title text when a user message carries one (a `Goal:` /
+/// `Title:` prefixed user message — the only goal channel this loop
+/// has; `ToolContext` carries no session title), otherwise the cwd
+/// basename + the first user message, alnum tokens joined by `-`,
+/// capped at 60 chars. Deterministic; `"turn"` when nothing usable
+/// remains. Success/failure pairs for the same task in the same
+/// repo/session share a slug and can be compared into one insight —
+/// the cwd component keeps different repos' openers from colliding.
+fn expel_task_slug(history: &[Message], cwd: &str) -> String {
+    fn slug_tokens(text: &str, out: &mut String) {
+        for tok in text.to_lowercase().split(|c: char| !c.is_alphanumeric()) {
+            if tok.is_empty() {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push('-');
+            }
+            out.push_str(tok);
+            if out.chars().count() >= 60 {
+                break;
+            }
         }
     }
-    let slug: String = slug.chars().take(40).collect();
+    // Explicit goal/title first (case-insensitive `Goal:`/`Title:`).
+    let goal = history
+        .iter()
+        .filter(|m| m.role == Role::User)
+        .find_map(|m| {
+            let text = m.plain_text();
+            let trimmed = text.trim_start();
+            for prefix in ["goal:", "title:"] {
+                if trimmed
+                    .get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+                {
+                    return Some(trimmed[prefix.len()..].to_owned());
+                }
+            }
+            None
+        });
+    let mut slug = String::new();
+    if let Some(goal_text) = goal {
+        slug_tokens(&goal_text, &mut slug);
+    } else {
+        let base = std::path::Path::new(cwd)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        slug_tokens(&base, &mut slug);
+        let first_user = history
+            .iter()
+            .find(|m| m.role == Role::User)
+            .map(Message::plain_text)
+            .unwrap_or_default();
+        slug_tokens(&first_user, &mut slug);
+    }
+    let slug: String = slug.chars().take(60).collect();
     let slug = slug.trim_matches('-').to_owned();
     if slug.is_empty() {
         "turn".to_owned()
@@ -413,8 +530,7 @@ fn expel_task_slug(history: &[Message]) -> String {
 /// falling back to the bare outcome label. Deterministic — no
 /// provider call, so a fake/scripted provider reply can never
 /// become pool material beyond what the turn actually produced.
-fn expel_turn_summary(history: &[Message], finished_cleanly: bool) -> String {
-    let label = crate::reflect::turn_outcome_label(finished_cleanly, false, false);
+fn expel_turn_summary(history: &[Message], label: &str) -> String {
     let last_assistant = history
         .iter()
         .rev()
@@ -537,6 +653,247 @@ impl TurnOutcome {
     }
 }
 
+/// The whole post-turn learning pass over owned/cloned handles (runs
+/// inline by default, or in the `reflect_async` spawn). Best effort
+/// throughout: every step swallows its errors — learning is never
+/// control flow and must never fail or delay the returned outcome
+/// beyond this pass itself. Cancelled turns never reach here (the
+/// caller early-returns), and this fn re-checks defensively.
+#[allow(clippy::too_many_arguments)]
+async fn run_learning_after_turn(
+    reflections_store: Option<Arc<crate::session_store::SessionStore>>,
+    reflector_provider: Option<Arc<dyn Provider>>,
+    reflector_effort: String,
+    profile_store: Option<Arc<std::sync::Mutex<primecortex_memory::MemoryStore>>>,
+    profile_counter: Arc<std::sync::Mutex<usize>>,
+    profile_interval: usize,
+    session_id: String,
+    cwd: String,
+    signal: crate::reflect::TurnSignal,
+    history: Vec<Message>,
+    injected_ids: Vec<String>,
+    active_playbook_ids: Vec<String>,
+) {
+    if signal.cancelled {
+        return;
+    }
+    let label = signal.label();
+    // Reflection ONLY on real signal — a normal clean turn (even a
+    // verified success) makes no Reviewer call. A user correction
+    // opening this turn downgrades a success label to failure for
+    // the reflection text: the user just told us the previous
+    // approach was wrong, whatever this turn's own label says.
+    if crate::reflect::reflection_needed(&signal)
+        && let Some(store) = &reflections_store
+    {
+        let provider = match &reflector_provider {
+            Some(p) => Arc::clone(p),
+            None => Arc::new(primecortex_provider::fake::FakeProvider::text_only(
+                "review the turn; repeat what worked.",
+            )),
+        };
+        let reflector = crate::reflect::Reflector::new(provider)
+            .with_reasoning_effort(reflector_effort.clone());
+        let outcome = if signal.user_correction && label == "success" {
+            "failure"
+        } else {
+            label
+        };
+        let _ = reflector
+            .reflect_on_turn(store, &session_id, outcome, &history, Vec::new())
+            .await;
+    }
+    // MemRL second half: reward/penalise the recall ids injected at
+    // turn start (1.0 for a clean turn without tool errors, else 0).
+    if !injected_ids.is_empty()
+        && let Some(store) = &profile_store
+        && let Ok(guard) = store.lock()
+    {
+        let reward = if signal.finished_cleanly && !signal.tool_errors {
+            1.0f32
+        } else {
+            0.0f32
+        };
+        for id in &injected_ids {
+            let _ = guard.record_memory_outcome(id, reward);
+        }
+    }
+    // Playbook attribution for the bullets rendered this turn.
+    attribute_playbook_outcome(profile_store.as_ref(), &active_playbook_ids, label);
+    extract_profile_after_turn(
+        profile_store.as_ref(),
+        reflector_provider.as_ref(),
+        &reflector_effort,
+        &profile_counter,
+        profile_interval,
+        &history,
+        signal.finished_cleanly,
+    )
+    .await;
+    expel_and_curate_after_turn(profile_store.as_ref(), &history, &cwd, label).await;
+}
+
+/// Playbook counter attribution: verified-success turns bump
+/// `helpful`, failure turns bump `harmful`, neutral turns touch
+/// nothing — for exactly the bullet ids rendered this turn. Uses
+/// the existing store upsert (`save_playbook_entry` re-renders the
+/// counters into the entry text) because the memory crate exposes
+/// no dedicated outcome API yet; best effort, errors swallowed.
+fn attribute_playbook_outcome(
+    profile_store: Option<&Arc<std::sync::Mutex<primecortex_memory::MemoryStore>>>,
+    active_ids: &[String],
+    label: &str,
+) {
+    let bump_helpful = label == "success";
+    if active_ids.is_empty() || !(bump_helpful || label == "failure") {
+        return;
+    }
+    let Some(store) = profile_store else {
+        return;
+    };
+    let Ok(guard) = store.lock() else {
+        return;
+    };
+    let Ok(entries) = primecortex_memory::load_playbook(&guard) else {
+        return;
+    };
+    let now = chrono::Utc::now().timestamp();
+    for id in active_ids {
+        if let Some(mut entry) = entries.iter().find(|e| &e.id == id).cloned() {
+            if bump_helpful {
+                entry.helpful += 1;
+            } else {
+                entry.harmful += 1;
+            }
+            entry.updated_at = now;
+            let _ = primecortex_memory::save_playbook_entry(&guard, &entry);
+        }
+    }
+}
+
+/// Post-turn profile extraction (best effort, never fails the turn):
+/// Hermes-style nudge — every Nth completed turn
+/// (`profile_nudge_interval`, default 10; `0` = every turn),
+/// failure turns ALWAYS extract. Loads the top related existing
+/// facts for dedup, extracts via the Reviewer provider,
+/// persists ADD-only (see [`crate::profile`]).
+async fn extract_profile_after_turn(
+    profile_store: Option<&Arc<std::sync::Mutex<primecortex_memory::MemoryStore>>>,
+    provider: Option<&Arc<dyn Provider>>,
+    reasoning_effort: &str,
+    counter: &std::sync::Mutex<usize>,
+    interval_cfg: usize,
+    history: &[Message],
+    finished_cleanly: bool,
+) {
+    let (Some(store), Some(provider)) = (profile_store, provider) else {
+        return;
+    };
+    // `Mutex<MemoryStore>`: the rusqlite connection inside is not
+    // `Sync`, so the raw store cannot sit in an `Arc` on the shared
+    // Agent. Lock briefly per call below; a poisoned lock skips
+    // extraction (best effort, never fails the turn).
+    // NOTE: no FakeProvider fallback here (unlike reflection):
+    // without a configured Reviewer there is no model call at all —
+    // in fake mode the CLI still wires the deterministic fake as
+    // Reviewer, whose non-JSON reply parses to nothing.
+    let interval = interval_cfg.min(1_000);
+    let should_run = if !finished_cleanly || interval == 0 {
+        true
+    } else if let Ok(mut count) = counter.lock() {
+        *count += 1;
+        if *count >= interval {
+            *count = 0;
+            true
+        } else {
+            false
+        }
+    } else {
+        true // poisoned counter: extract rather than silently skip
+    };
+    if !should_run {
+        return;
+    }
+    // Transcript tail first: keys the FTS dedup context. The store
+    // lock is NOT held across the provider await (the guard is not
+    // `Send`): recall → drop → extract → lock again only to persist.
+    // A concurrent turn may interleave; ADD-only + dedup-at-persist
+    // keeps that safe.
+    let tail = crate::profile::transcript_tail(history);
+    let existing = {
+        let Ok(guard) = store.lock() else {
+            return; // poisoned store lock: skip, never fail the turn
+        };
+        crate::profile::related_profile_context(&guard, &tail)
+    };
+    let extractor = crate::profile::ProfileExtractor::new(Arc::clone(provider))
+        .with_reasoning_effort(reasoning_effort.to_owned());
+    let facts = extractor.extract(&tail, &existing).await;
+    if !facts.is_empty()
+        && let Ok(guard) = store.lock()
+    {
+        let _ = crate::profile::persist_profile_facts(&guard, &facts);
+    }
+}
+
+/// ExpeL pool + ACE curator after a non-cancelled turn (best effort,
+/// deterministic, never fails the turn):
+///
+/// - **ExpeL pool**: only `success`/`failure` labels pool (via
+///   `primecortex_memory::pool_add`) with a compact lesson summary
+///   derived from the turn itself — no provider call, so a
+///   fake/scripted provider can never inject junk pool material.
+///   Neutral turns (the normal clean chat case) are NOT pooled as
+///   success or failure. When the pool for this task then holds
+///   both sides, ONE deterministic insight is persisted (deduped).
+/// - **ACE curator**: runs regardless of label when the stored
+///   playbook reports `needs_refine`, with candidates from the
+///   deterministic `distill_lessons` fallback (`provider = None`).
+///
+/// Requires `profile_store`; without it this is a no-op — also what
+/// `PRIMECORTEX_LEARNING=0` produces at attach time. The store lock
+/// is never held across an await.
+async fn expel_and_curate_after_turn(
+    profile_store: Option<&Arc<std::sync::Mutex<primecortex_memory::MemoryStore>>>,
+    history: &[Message],
+    cwd: &str,
+    label: &str,
+) {
+    let Some(store) = profile_store else {
+        return;
+    };
+    let pool_success: Option<bool> = match label {
+        "success" => Some(true),
+        "failure" => Some(false),
+        _ => None, // neutral: never pooled
+    };
+    if let Some(success) = pool_success {
+        let task = expel_task_slug(history, cwd);
+        let summary = expel_turn_summary(history, label);
+        if let Ok(guard) = store.lock()
+            && primecortex_memory::pool_add(&guard, &task, summary, success).is_ok()
+        {
+            maybe_add_expel_insight(&guard, &task);
+        }
+    }
+    let needs = {
+        let Ok(guard) = store.lock() else {
+            return;
+        };
+        primecortex_memory::load_playbook(&guard)
+            .map(|entries| primecortex_memory::needs_refine(&entries))
+            .unwrap_or(false)
+    };
+    if !needs {
+        return;
+    }
+    let tail = crate::profile::transcript_tail(history);
+    let candidates = primecortex_memory::distill_lessons(&tail, label, None).await;
+    if let Ok(guard) = store.lock() {
+        let _ = primecortex_memory::curator_cycle(&guard, &candidates);
+    }
+}
+
 /// The PrimeCortex agent loop.
 pub struct Agent {
     provider: Arc<dyn Provider>,
@@ -544,7 +901,7 @@ pub struct Agent {
     paged_state: std::sync::Mutex<Option<crate::paging::PagedHistory>>,
     /// Completed (non-cancelled) turns since the last profile
     /// extraction — Hermes-style nudge counter.
-    profile_turn_counter: std::sync::Mutex<usize>,
+    profile_turn_counter: Arc<std::sync::Mutex<usize>>,
     tools: Arc<ToolRegistry>,
     approver: Option<Approver>,
     async_approver: Option<SharedAsyncApprover>,
@@ -574,7 +931,7 @@ impl Agent {
         Self {
             provider,
             paged_state: std::sync::Mutex::new(None),
-            profile_turn_counter: std::sync::Mutex::new(0),
+            profile_turn_counter: Arc::new(std::sync::Mutex::new(0)),
             tools,
             approver: None,
             async_approver: None,
@@ -695,25 +1052,61 @@ impl Agent {
             &context,
         );
         let expanded = crate::context::expand_at_references(&user_text, &ctx.cwd, None).await;
+        let turn_user_text = expanded.clone();
         history.push(Message::user(expanded));
         // Lethal-trifecta provenance for this turn (guardrails.rs):
         // seeded from the history just extended (user session history
         // = private; prior untrusted tool results stay untrusted) and
         // marked private whenever profile/memory/context material is
         // rendered into the system prompt below.
+        // Playbook freshness: reload from the store at turn start when
+        // one is attached (the attach-time snapshot goes stale in long
+        // sessions as the curator/reflector rewrite bullets). A
+        // successful load — even an empty playbook — wins over the
+        // snapshot; only a lock/load failure falls back to it.
+        let playbook_entries: Option<Vec<primecortex_memory::PlaybookEntry>> =
+            match &self.cfg.profile_store {
+                Some(store) => match store.lock() {
+                    Ok(guard) => primecortex_memory::load_playbook(&guard)
+                        .ok()
+                        .or_else(|| self.cfg.playbook.clone()),
+                    Err(_) => self.cfg.playbook.clone(),
+                },
+                None => self.cfg.playbook.clone(),
+            };
+        // Bullet ids actually rendered this turn — attributed at turn
+        // end (helpful on verified success, harmful on failure).
+        let active_playbook_ids: Vec<String> = playbook_entries
+            .as_ref()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|e| !e.id.is_empty())
+                    .map(|e| e.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut provenance = crate::guardrails::TurnProvenance::from_history(history, &ctx.cwd);
         if !context.files.is_empty()
             || self.cfg.profile_store.is_some()
             || self.cfg.reflections.is_some()
-            || self.cfg.playbook.is_some()
+            || playbook_entries.as_ref().is_some_and(|v| !v.is_empty())
         {
             provenance.mark_private();
         }
-        // ACE playbook + Reflexion buffer shape the system prompt.
-        let mut system = system;
-        if let Some(entries) = &self.cfg.playbook {
-            system.push_str(&primecortex_memory::render_playbook(entries));
-        }
+        // Dynamic learning context (ACE playbook, Voyager skills,
+        // Reflexion buffer, profile preferences) is NOT written into
+        // the stable system prompt: it changes between turns (skill
+        // picks, new reflections) and would bust the cached system
+        // prefix. It is injected transiently per provider call as a
+        // suffix of this turn's user message in the request clone
+        // (see `inject_dynamic_context`); `system` above stays
+        // personality + context files only, byte-stable per cwd.
+        let playbook_block = playbook_entries
+            .as_ref()
+            .map(|entries| primecortex_memory::render_playbook(entries))
+            .unwrap_or_default();
+        let mut skills_block = String::new();
         // Voyager skill injection (progressive disclosure): top-3
         // active skills for this prompt in the session cwd, all
         // rendered name+description, full text only for a top-1
@@ -737,34 +1130,85 @@ impl Agent {
                         (sk, score)
                     })
                     .collect();
-                system.push_str(&primecortex_skills::render_turn_skills(&scored));
+                skills_block = primecortex_skills::render_turn_skills(&scored);
             }
         }
+        let mut reflections_block = String::new();
         if let Some(store) = &self.cfg.reflections
             && let Ok(recent) =
                 crate::reflect::recent_reflections_for_prompt(store, &ctx.session_id)
         {
-            system.push_str(&crate::reflect::render_reflections(&recent));
+            reflections_block = crate::reflect::render_reflections(&recent);
         }
         // Profile preferences (Letta-light): stored `preference`
         // entries shape every turn; facts surface via normal recall.
         // Best effort: a store error (or poisoned lock) renders
         // nothing, never fails the turn.
+        let mut prefs_block = String::new();
         if let Some(store) = &self.cfg.profile_store
             && let Ok(guard) = store.lock()
             && let Ok(prefs) = guard.recall("", 100)
         {
-            system.push_str(&crate::profile::render_profile_preferences(
+            prefs_block = crate::profile::render_profile_preferences(
                 &prefs
                     .into_iter()
                     .filter(|e| e.kind == primecortex_types::MemoryKind::Preference)
                     .take(MAX_PROFILE_PREFS_IN_PROMPT)
                     .collect::<Vec<_>>(),
-            ));
+            );
         }
+        // Memory recall (MemRL loop, first half): the top-3 relevant
+        // Fact/Lesson entries for this prompt ride in the dynamic
+        // suffix; their ids are remembered and rewarded/penalised at
+        // turn end via `record_memory_outcome` (second half, in the
+        // learning pass). Best effort: store error / poisoned lock /
+        // no FTS hit renders nothing and never fails the turn.
+        let mut injected_memory_ids: Vec<String> = Vec::new();
+        let mut recall_block = String::new();
+        if let Some(store) = &self.cfg.profile_store
+            && let Ok(guard) = store.lock()
+        {
+            let query =
+                primecortex_memory::RecallQuery::at(&user_text, chrono::Utc::now().timestamp());
+            if let Ok(hits) = guard.recall_scored(&query, 10) {
+                let picked: Vec<_> = hits
+                    .into_iter()
+                    .filter(|h| {
+                        matches!(
+                            h.entry.kind,
+                            primecortex_types::MemoryKind::Fact
+                                | primecortex_types::MemoryKind::Lesson
+                        )
+                    })
+                    .take(3)
+                    .collect();
+                if !picked.is_empty() {
+                    let mut block = String::from("\n\n## Relevant memory\n");
+                    for hit in &picked {
+                        block.push_str(&format!("- {}\n", hit.entry.text));
+                        injected_memory_ids.push(hit.entry.id.to_string());
+                    }
+                    recall_block = block;
+                }
+            }
+        }
+        // Assemble under the total dynamic cap, priority order:
+        // prefs > skills > recall > playbook > reflections.
+        let dynamic_context = assemble_dynamic_context(
+            &prefs_block,
+            &skills_block,
+            &recall_block,
+            &playbook_block,
+            &reflections_block,
+        );
         self.hooks.session_start(&ctx.session_id);
         let mut all_text = String::new();
         let mut tools_run: Vec<String> = Vec::new();
+        // Per-turn learning signal inputs: any error tool result this
+        // turn (denied/blocked/malformed/nudged/failed dispatch) and
+        // a user correction opening the turn.
+        let user_correction = crate::reflect::is_user_correction(&user_text);
+        let mut turn_tool_error = false;
         // Tool-effect ledger coordinates for this turn: the turn index
         // is the 1-based count of user messages in the transcript
         // (current user message included, captured once here so
@@ -871,11 +1315,13 @@ impl Agent {
                 self.hooks.on_error(&err);
                 return Err(err);
             }
+            let mut request_messages = paged_request_history
+                .clone()
+                .unwrap_or_else(|| history.clone());
+            inject_dynamic_context(&mut request_messages, &dynamic_context, &turn_user_text);
             let req = CompletionRequest {
                 system: system.clone(),
-                messages: paged_request_history
-                    .clone()
-                    .unwrap_or_else(|| history.clone()),
+                messages: request_messages,
                 tools: {
                     let mut defs = self.tools.definitions();
                     if paging_budget.is_some() {
@@ -915,6 +1361,7 @@ impl Agent {
             let mut turn_text = String::new();
             let mut calls: Vec<ToolCall> = Vec::new();
             let mut finish_reason = String::new();
+            let mut saw_done = false;
             let mut cancelled_mid_stream = false;
             while let Some(event) = tokio::select! {
                 biased;
@@ -950,7 +1397,18 @@ impl Agent {
                     }
                     ProviderEvent::Done {
                         finish_reason: fr, ..
-                    } => finish_reason = fr,
+                    } => {
+                        // First Done terminates the step: canonicalise
+                        // the wire wording here too (defense in depth
+                        // for providers that bypass the wire mapping)
+                        // and stop consuming — anything after Done is
+                        // not part of this model step. A stream that
+                        // ends WITHOUT Done leaves `saw_done` false
+                        // and is never a clean finish (see below).
+                        saw_done = true;
+                        finish_reason = canonical_finish_reason(&fr);
+                        break;
+                    }
                 }
             }
             if cancel.is_cancelled() {
@@ -1013,7 +1471,14 @@ impl Agent {
             }
 
             if calls.is_empty() {
-                let model_stopped_cleanly = finish_reason == "stop" || finish_reason.is_empty();
+                // Clean ONLY on a canonical terminal stop that was
+                // actually signalled: a missing Done (stream EOF /
+                // dropped connection) is not clean, and neither are
+                // truncation reasons or a bare `tool_calls` finish
+                // without calls. Providers canonicalise wire wording
+                // (`end_turn`/`STOP`/`completed`/… -> `stop`); the
+                // agent canonicalises again on receipt (see Done arm).
+                let model_stopped_cleanly = saw_done && finish_reason == "stop";
                 // Self-Refine (Hermes FEEDBACK→REFINE): the same model
                 // reviews its own answer and either declares it final
                 // (stop marker in the feedback) or refines it. Each
@@ -1088,13 +1553,36 @@ impl Agent {
                     all_text.clone()
                 };
                 let quiet_stop = is_quiet_stop(&effective_text, &tools_run, cancel.is_cancelled());
-                let finished_cleanly = model_stopped_cleanly && !quiet_stop;
+                // A cancel that fired during Self-Refine (the refine
+                // loop above breaks out with `cancel` set) is never a
+                // success: `finished_cleanly` stays false and the
+                // cancelled flag is passed to reflection honestly, so
+                // no success is pooled and nothing is learned from a
+                // turn the user aborted mid-refine.
+                let finished_cleanly =
+                    model_stopped_cleanly && !quiet_stop && !cancel.is_cancelled();
                 if quiet_stop && let Some(observer) = &self.observer {
                     observer.on_quiet_stop();
                 }
                 self.notify_sink(history, ctx, steps)?;
-                self.reflect_after_turn(history, ctx, finished_cleanly, false)
-                    .await;
+                self.reflect_after_turn(
+                    history,
+                    ctx,
+                    crate::reflect::TurnSignal {
+                        finished_cleanly,
+                        cancelled: cancel.is_cancelled(),
+                        steps_exhausted: false,
+                        tool_errors: turn_tool_error,
+                        tools_executed: tools_run.len(),
+                        loop_guard_stopped: false,
+                        quiet_stop,
+                        explicit_outcome: self.cfg.explicit_outcome_signal,
+                        user_correction,
+                    },
+                    &injected_memory_ids,
+                    &active_playbook_ids,
+                )
+                .await;
                 return Ok(TurnOutcome {
                     text: effective_text,
                     tools_run,
@@ -1108,7 +1596,18 @@ impl Agent {
                 });
             }
 
-            let defs = self.tools.definitions();
+            // Local definitions for guardrail/hook decisions include
+            // the synthetic paging tools when paging is on: without
+            // them `memory.page_in`/`page_out` would always hit the
+            // unknown-tool Deny even though they were advertised and
+            // `dispatch_observed` can serve them. Their definitions
+            // (`requires_approval=false`, `mutates=false`) go through
+            // the same guardrail path as registry tools, and dispatch
+            // intercepts them for `run_page_tool` before the registry.
+            let mut defs = self.tools.definitions();
+            if paging_budget.is_some() {
+                defs.extend(crate::paging::page_tool_definitions());
+            }
             for call in &calls {
                 if cancel.is_cancelled() {
                     // Remaining calls in this batch never ran: record an
@@ -1138,6 +1637,40 @@ impl Agent {
                         quiet_stop: false,
                         loop_guard_stopped: false,
                     });
+                }
+                // Malformed tool JSON is NEVER dispatched: providers
+                // mark truncated/corrupt argument strings (see
+                // `parse_tool_arguments`) and a literal null is treated
+                // the same way. The model gets an honest tool-error
+                // result naming the raw fragment; the call does not
+                // count as executed (`tools_run`) and does not feed
+                // the loop guard.
+                if let Some(raw_detail) = malformed_arguments_detail(&call.arguments) {
+                    let shown: String = raw_detail.chars().take(200).collect();
+                    turn_tool_error = true;
+                    let text = if shown.is_empty() {
+                        format!(
+                            "tool {} not dispatched: arguments missing or null \
+                             (truncated tool JSON)",
+                            call.name
+                        )
+                    } else {
+                        format!(
+                            "tool {} not dispatched: malformed JSON arguments \
+                             (truncated/corrupt): {shown}",
+                            call.name
+                        )
+                    };
+                    history.push(Message {
+                        role: Role::Tool,
+                        content: vec![ContentPart::ToolResult {
+                            tool_call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            content: serde_json::json!({ "error": text }),
+                            is_error: true,
+                        }],
+                    });
+                    continue;
                 }
                 let sig = (call.name.clone(), call.arguments.to_string());
                 if last_call_sig.as_ref() == Some(&sig) {
@@ -1186,7 +1719,24 @@ impl Agent {
                     }
                     all_text.push_str(&abort_text);
                     self.notify_sink(history, ctx, step + 1)?;
-                    self.reflect_after_turn(history, ctx, false, false).await;
+                    self.reflect_after_turn(
+                        history,
+                        ctx,
+                        crate::reflect::TurnSignal {
+                            finished_cleanly: false,
+                            cancelled: false,
+                            steps_exhausted: false,
+                            tool_errors: true,
+                            tools_executed: tools_run.len(),
+                            loop_guard_stopped: true,
+                            quiet_stop: false,
+                            explicit_outcome: self.cfg.explicit_outcome_signal,
+                            user_correction,
+                        },
+                        &injected_memory_ids,
+                        &active_playbook_ids,
+                    )
+                    .await;
                     return Ok(TurnOutcome {
                         text: all_text,
                         tools_run,
@@ -1200,6 +1750,7 @@ impl Agent {
                     });
                 }
                 if loop_count >= LOOP_GUARD_NUDGE_AT {
+                    turn_tool_error = true;
                     if let Some(observer) = &self.observer {
                         observer.on_loop_guard(&call.name, loop_count);
                     }
@@ -1263,27 +1814,35 @@ impl Agent {
                     }
                 }
                 let mut dispatched = false;
+                // `executed` = the registry/page dispatch function was
+                // actually entered (ledger-blocked, denied, blocked,
+                // unapproved and nudged calls are NOT executed and
+                // must not land in `tools_run` / quiet-stop logic).
+                let mut executed = false;
                 let output = match (&decision, &hook_block_reason) {
                     (_, Some(reason)) => primecortex_types::ToolOutput::error(format!(
                         "tool {} blocked by hook: {reason}",
                         call.name
                     )),
                     (GuardrailDecision::Allow, _) => {
-                        dispatched = true;
                         self.snapshot_before_dispatch(
                             ctx,
                             call,
                             def.as_ref().is_some_and(|d| d.mutates),
                         );
-                        self.dispatch_with_ledger(
-                            ctx,
-                            call,
-                            &cancel,
-                            def.as_ref().is_some_and(|d| d.mutates),
-                            ledger_turn_index,
-                            &mut ledger_call_index,
-                        )
-                        .await
+                        let (out, ran) = self
+                            .dispatch_with_ledger(
+                                ctx,
+                                call,
+                                &cancel,
+                                def.as_ref().is_some_and(|d| d.mutates),
+                                ledger_turn_index,
+                                &mut ledger_call_index,
+                            )
+                            .await;
+                        dispatched = ran;
+                        executed = ran;
+                        out
                     }
                     (GuardrailDecision::NeedsApproval, _) => {
                         let approved = self.ask_approval(ctx, call, &cancel).await;
@@ -1313,21 +1872,24 @@ impl Agent {
                             });
                         }
                         if approved {
-                            dispatched = true;
                             self.snapshot_before_dispatch(
                                 ctx,
                                 call,
                                 def.as_ref().is_some_and(|d| d.mutates),
                             );
-                            self.dispatch_with_ledger(
-                                ctx,
-                                call,
-                                &cancel,
-                                def.as_ref().is_some_and(|d| d.mutates),
-                                ledger_turn_index,
-                                &mut ledger_call_index,
-                            )
-                            .await
+                            let (out, ran) = self
+                                .dispatch_with_ledger(
+                                    ctx,
+                                    call,
+                                    &cancel,
+                                    def.as_ref().is_some_and(|d| d.mutates),
+                                    ledger_turn_index,
+                                    &mut ledger_call_index,
+                                )
+                                .await;
+                            dispatched = ran;
+                            executed = ran;
+                            out
                         } else {
                             primecortex_types::ToolOutput::error(format!(
                                 "tool {} was not approved by the user",
@@ -1354,7 +1916,11 @@ impl Agent {
                     // Dispatch was cut short mid-tool: the output above is
                     // the synthetic cancelled error from dispatch_observed
                     // (or an approval race); record it and stop the turn.
-                    tools_run.push(call.name.clone());
+                    // Only a call whose dispatch was actually entered
+                    // counts as executed.
+                    if executed {
+                        tools_run.push(call.name.clone());
+                    }
                     history.push(Message {
                         role: Role::Tool,
                         content: vec![ContentPart::ToolResult {
@@ -1391,7 +1957,16 @@ impl Agent {
                         loop_guard_stopped: false,
                     });
                 }
-                tools_run.push(call.name.clone());
+                if output.is_error {
+                    turn_tool_error = true;
+                }
+                // Executed-only `tools_run`: denied/blocked/unapproved/
+                // ledger-blocked/nudged calls never reach this list, so
+                // the quiet-stop classification below (and every other
+                // consumer) sees only tools that actually ran.
+                if executed {
+                    tools_run.push(call.name.clone());
+                }
                 // PostToolUse hooks may replace the content; secrets are
                 // redacted regardless (fail-closed default in the notifier).
                 let final_content =
@@ -1427,7 +2002,24 @@ impl Agent {
         let steps = self.cfg.guardrails.max_steps;
         self.notify_sink(history, ctx, steps)?;
         if !cancel.is_cancelled() {
-            self.reflect_after_turn(history, ctx, false, false).await;
+            self.reflect_after_turn(
+                history,
+                ctx,
+                crate::reflect::TurnSignal {
+                    finished_cleanly: false,
+                    cancelled: cancel.is_cancelled(),
+                    steps_exhausted: true,
+                    tool_errors: turn_tool_error,
+                    tools_executed: tools_run.len(),
+                    loop_guard_stopped: false,
+                    quiet_stop: false,
+                    explicit_outcome: self.cfg.explicit_outcome_signal,
+                    user_correction,
+                },
+                &injected_memory_ids,
+                &active_playbook_ids,
+            )
+            .await;
         }
         Ok(TurnOutcome {
             text: all_text,
@@ -1442,168 +2034,88 @@ impl Agent {
         })
     }
 
-    /// Post-turn reflection (best effort): when a reflection store is
-    /// configured, write one verbal reflection for this turn. Never
-    /// fails the turn (errors are swallowed — reflection is learning,
-    /// not control flow). Cancelled turns do not reflect — and do not
-    /// extract profile facts either.
+    /// Post-turn learning (best effort, never fails the turn):
+    /// reflection ONLY on real signal (see
+    /// [`crate::reflect::reflection_needed`]), MemRL recall outcomes
+    /// for the memory ids injected this turn, playbook attribution
+    /// for the bullets rendered this turn, profile extraction (own
+    /// nudge logic) and ExpeL pooling (success/failure only —
+    /// neutral turns are not pooled) + ACE curation. Cancelled
+    /// turns do none of it (`signal.cancelled` early return).
     ///
-    /// Profile extraction ([`crate::profile`]) runs afterwards:
-    /// when `profile_store` is set AND the Reviewer provider
-    /// (`reflector_provider`) is present, explicitly stated durable
-    /// user/infra facts+preferences are extracted from the transcript
-    /// tail and persisted (deduped). Without a real provider — fake
-    /// mode included — the extractor gets a non-JSON/absent reply and
-    /// persists nothing. Best effort throughout: nothing here may
-    /// fail the turn.
-    ///
-    /// ExpeL pooling + ACE curation
-    /// ([`Agent::expel_and_curate_after_turn`]) run last: the
-    /// finished turn is pooled as a success/failure trajectory, a
-    /// pair insight is persisted when the pool holds both sides
-    /// for the task, and the playbook curator cycles when the
-    /// stored playbook reports `needs_refine`. All deterministic
-    /// (no extra LLM call), best effort, and skipped for cancelled
-    /// turns by the early return below.
+    /// With `cfg.reflect_async` the whole pass runs in a spawned
+    /// task over cloned handles (provider/store/history) and the
+    /// caller never waits; a panicking learning task is caught and
+    /// logged, never propagated. Synchronous by default (tests and
+    /// deterministic fake mode observe the completed pass).
+    #[allow(clippy::too_many_arguments)]
     async fn reflect_after_turn(
         &self,
         history: &[Message],
         ctx: &ToolContext,
-        finished_cleanly: bool,
-        cancelled: bool,
+        signal: crate::reflect::TurnSignal,
+        injected_ids: &[String],
+        active_playbook_ids: &[String],
     ) {
-        if cancelled {
+        if signal.cancelled {
             return;
         }
-        if let Some(store) = &self.cfg.reflections {
-            let outcome = crate::reflect::turn_outcome_label(finished_cleanly, false, false);
-            let provider = match &self.cfg.reflector_provider {
-                Some(p) => Arc::clone(p),
-                None => Arc::new(primecortex_provider::fake::FakeProvider::text_only(
-                    "review the turn; repeat what worked.",
-                )),
-            };
-            let reflector = crate::reflect::Reflector::new(provider);
-            let _ = reflector
-                .reflect_on_turn(store, &ctx.session_id, outcome, history, Vec::new())
-                .await;
-        }
-        self.extract_profile_after_turn(history, finished_cleanly)
-            .await;
-        self.expel_and_curate_after_turn(history, finished_cleanly)
-            .await;
-    }
-
-    /// ExpeL pool + ACE curator after a non-cancelled turn (best
-    /// effort, deterministic, never fails the turn):
-    ///
-    /// - **ExpeL pool**: the turn is recorded via
-    ///   `primecortex_memory::pool_add` (success when it finished
-    ///   cleanly, failure otherwise) with a compact lesson summary
-    ///   derived from the turn itself — no provider call, so a
-    ///   fake/scripted provider can never inject junk pool
-    ///   material. When the pool for this task then holds both a
-    ///   success and a failure entry, ONE deterministic insight is
-    ///   persisted via `apply_insight_op(Add)` (deduped against
-    ///   the store by normalized text).
-    /// - **ACE curator**: only when the stored playbook reports
-    ///   `needs_refine` (grow-and-refine trigger) does the curator
-    ///   cycle run, with candidates from the deterministic
-    ///   `distill_lessons` fallback (`provider = None` — merge/prune
-    ///   only, honestly no extra LLM call on this path).
-    ///
-    /// Requires `profile_store` (the same memory open the playbook
-    /// snapshot comes from); without it this is a no-op — which is
-    /// also what `PRIMECORTEX_LEARNING=0` produces at attach time.
-    /// The store lock is never held across an await.
-    async fn expel_and_curate_after_turn(&self, history: &[Message], finished_cleanly: bool) {
-        let Some(store) = &self.cfg.profile_store else {
-            return;
-        };
-        let task = expel_task_slug(history);
-        let summary = expel_turn_summary(history, finished_cleanly);
-        {
-            let Ok(guard) = store.lock() else {
-                return; // poisoned store lock: skip, never fail the turn
-            };
-            if primecortex_memory::pool_add(&guard, &task, summary, finished_cleanly).is_ok() {
-                maybe_add_expel_insight(&guard, &task);
-            }
-        }
-        let needs = {
-            let Ok(guard) = store.lock() else {
-                return;
-            };
-            primecortex_memory::load_playbook(&guard)
-                .map(|entries| primecortex_memory::needs_refine(&entries))
-                .unwrap_or(false)
-        };
-        if !needs {
+        let reflections_store = self.cfg.reflections.clone();
+        let reflector_provider = self.cfg.reflector_provider.clone();
+        let reflector_effort = self.cfg.reflector_reasoning_effort.clone();
+        let profile_store = self.cfg.profile_store.clone();
+        let counter = Arc::clone(&self.profile_turn_counter);
+        let interval = self.cfg.profile_nudge_interval;
+        let session_id = ctx.session_id.clone();
+        let cwd = ctx.cwd.clone();
+        let history_owned = history.to_vec();
+        let injected_ids = injected_ids.to_vec();
+        let active_playbook_ids = active_playbook_ids.to_vec();
+        if self.cfg.reflect_async {
+            tokio::spawn(async move {
+                use futures::FutureExt as _;
+                let fut = run_learning_after_turn(
+                    reflections_store,
+                    reflector_provider,
+                    reflector_effort,
+                    profile_store,
+                    counter,
+                    interval,
+                    session_id,
+                    cwd,
+                    signal,
+                    history_owned,
+                    injected_ids,
+                    active_playbook_ids,
+                );
+                if std::panic::AssertUnwindSafe(fut)
+                    .catch_unwind()
+                    .await
+                    .is_err()
+                {
+                    eprintln!(
+                        "primecortex: WARN async post-turn learning panicked; \
+                         swallowed (learning is best effort, never control flow)"
+                    );
+                }
+            });
             return;
         }
-        let outcome = crate::reflect::turn_outcome_label(finished_cleanly, false, false);
-        let tail = crate::profile::transcript_tail(history);
-        let candidates = primecortex_memory::distill_lessons(&tail, outcome, None).await;
-        if let Ok(guard) = store.lock() {
-            let _ = primecortex_memory::curator_cycle(&guard, &candidates);
-        }
-    }
-
-    /// Post-turn profile extraction (best effort, never fails the
-    /// turn): Hermes-style nudge — every Nth completed turn
-    /// (`profile_nudge_interval`, default 10; `0` = every turn),
-    /// failure turns ALWAYS extract. Loads the top related existing
-    /// facts for dedup, extracts via the Reviewer provider,
-    /// persists ADD-only (see [`crate::profile`]).
-    async fn extract_profile_after_turn(&self, history: &[Message], finished_cleanly: bool) {
-        let (Some(store), Some(provider)) = (&self.cfg.profile_store, &self.cfg.reflector_provider)
-        else {
-            return;
-        };
-        // `Mutex<MemoryStore>`: the rusqlite connection inside is not
-        // `Sync`, so the raw store cannot sit in an `Arc` on the
-        // shared Agent. Lock briefly per call below; a poisoned lock
-        // skips extraction (best effort, never fails the turn).
-        // NOTE: no FakeProvider fallback here (unlike reflection):
-        // without a configured Reviewer there is no model call at
-        // all — in fake mode the CLI still wires the deterministic
-        // fake as Reviewer, whose non-JSON reply parses to nothing.
-        let interval = self.cfg.profile_nudge_interval.min(1_000);
-        let should_run = if !finished_cleanly || interval == 0 {
-            true
-        } else if let Ok(mut count) = self.profile_turn_counter.lock() {
-            *count += 1;
-            if *count >= interval {
-                *count = 0;
-                true
-            } else {
-                false
-            }
-        } else {
-            true // poisoned counter: extract rather than silently skip
-        };
-        if !should_run {
-            return;
-        }
-        // Transcript tail first: keys the FTS dedup context. The
-        // store lock is NOT held across the provider await (the
-        // guard is not `Send`): recall → drop → extract → lock again
-        // only to persist. A concurrent turn may interleave; ADD-only
-        // + dedup-at-persist keeps that safe.
-        let tail = crate::profile::transcript_tail(history);
-        let existing = {
-            let Ok(guard) = store.lock() else {
-                return; // poisoned store lock: skip, never fail the turn
-            };
-            crate::profile::related_profile_context(&guard, &tail)
-        };
-        let extractor = crate::profile::ProfileExtractor::new(Arc::clone(provider));
-        let facts = extractor.extract(&tail, &existing).await;
-        if !facts.is_empty()
-            && let Ok(guard) = store.lock()
-        {
-            let _ = crate::profile::persist_profile_facts(&guard, &facts);
-        }
+        run_learning_after_turn(
+            reflections_store,
+            reflector_provider,
+            reflector_effort,
+            profile_store,
+            counter,
+            interval,
+            session_id,
+            cwd,
+            signal,
+            history_owned,
+            injected_ids,
+            active_playbook_ids,
+        )
+        .await;
     }
 
     /// Snapshot affected paths before a mutating dispatch (best
@@ -1775,6 +2287,11 @@ impl Agent {
     /// the entry stays `pending` for `sessions verify` to flag.
     /// Non-mutating tools and the no-store/no-ledger case dispatch
     /// exactly as [`Agent::dispatch_observed`].
+    ///
+    /// Returns `(output, executed)`: `executed` is `true` only when
+    /// the dispatch function was actually entered — ledger-blocked
+    /// calls (write failure / already-recorded key) return `false`
+    /// so callers never count them as run.
     async fn dispatch_with_ledger(
         &self,
         ctx: &ToolContext,
@@ -1783,9 +2300,9 @@ impl Agent {
         mutates: bool,
         turn_index: i64,
         call_index: &mut i64,
-    ) -> primecortex_types::ToolOutput {
+    ) -> (primecortex_types::ToolOutput, bool) {
         let Some(store) = (mutates).then(|| self.effect_ledger_store()).flatten() else {
-            return self.dispatch_observed(ctx, call, cancel).await;
+            return (self.dispatch_observed(ctx, call, cancel).await, true);
         };
         let effect_key = format!("{}:{turn_index}:{}", ctx.session_id, *call_index);
         *call_index += 1;
@@ -1797,16 +2314,22 @@ impl Agent {
             &call.name,
             &args_hash,
         ) {
-            Err(e) => primecortex_types::ToolOutput::error(format!(
-                "tool {} not executed: effect ledger write failed (fail-closed): {e}",
-                call.name
-            )),
-            Ok((existing, false)) => primecortex_types::ToolOutput::error(format!(
-                "tool {} not executed: effect {effect_key} already recorded \
-                 with status {} — refusing to re-execute an effect of \
-                 unknown outcome (inspect: sessions ledger/verify {})",
-                call.name, existing.status, ctx.session_id
-            )),
+            Err(e) => (
+                primecortex_types::ToolOutput::error(format!(
+                    "tool {} not executed: effect ledger write failed (fail-closed): {e}",
+                    call.name
+                )),
+                false,
+            ),
+            Ok((existing, false)) => (
+                primecortex_types::ToolOutput::error(format!(
+                    "tool {} not executed: effect {effect_key} already recorded \
+                     with status {} — refusing to re-execute an effect of \
+                     unknown outcome (inspect: sessions ledger/verify {})",
+                    call.name, existing.status, ctx.session_id
+                )),
+                false,
+            ),
             Ok((_, true)) => {
                 let output = self.dispatch_observed(ctx, call, cancel).await;
                 let status = if output.is_error {
@@ -1824,7 +2347,7 @@ impl Agent {
                         call.name
                     );
                 }
-                output
+                (output, true)
             }
         }
     }
@@ -2627,7 +3150,13 @@ mod tests {
             .run_turn(&mut history, "read it", &ctx)
             .await
             .expect("turn");
-        assert!(out.tools_run.iter().any(|t| t == "fs.read"));
+        // Hook-blocked calls are NOT executed: they must not appear in
+        // `tools_run` (executed-only semantics).
+        assert!(
+            !out.tools_run.iter().any(|t| t == "fs.read"),
+            "blocked fs.read must not count as executed: {:?}",
+            out.tools_run
+        );
         let joined = history
             .iter()
             .map(|m| serde_json::to_string(m).unwrap_or_default())
@@ -3103,15 +3632,19 @@ mod tests {
     }
     #[tokio::test]
     async fn reflection_from_previous_turn_reaches_next_turn_prompt() {
-        // Turn 1 (fake reflector) writes a reflection; turn 2's
-        // worker prompt (captured) must contain it. The SAME agent
-        // config carries the store, so this exercises the real
+        // Turn 1 is a QUIET turn (empty reply): reflection fires only
+        // on real signal now, and a quiet stop is one. Turn 2's worker
+        // prompt (captured) must contain the reflection. The SAME
+        // agent config carries the store, so this exercises the real
         // production path (attach via AgentConfig in the CLI).
         use primecortex_provider::fake::FakeProvider;
         let store =
             Arc::new(crate::session_store::SessionStore::in_memory().expect("reflection store"));
         let captured = Arc::new(Mutex::new(Vec::<String>::new()));
-        struct Cap(Arc<Mutex<Vec<String>>>);
+        struct Cap {
+            captured: Arc<Mutex<Vec<String>>>,
+            calls: std::sync::atomic::AtomicUsize,
+        }
         #[async_trait::async_trait]
         impl Provider for Cap {
             fn slug(&self) -> &str {
@@ -3125,7 +3658,7 @@ mod tests {
                 req: CompletionRequest,
             ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>>
             {
-                if let Ok(mut g) = self.0.lock() {
+                if let Ok(mut g) = self.captured.lock() {
                     // Record system + all message texts (the request the
                     // worker actually sees on stream call).
                     let mut blob = req.system.clone();
@@ -3134,14 +3667,18 @@ mod tests {
                     }
                     g.push(blob);
                 }
-                let events = vec![
-                    Ok(ProviderEvent::TextDelta("ok".to_owned())),
-                    Ok(ProviderEvent::Done {
-                        finish_reason: "stop".to_owned(),
-                        prompt_tokens: Some(1),
-                        completion_tokens: Some(1),
-                    }),
-                ];
+                // First call: empty reply + clean stop => quiet stop
+                // (the reflection trigger). Later calls answer "ok".
+                let first = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                let mut events = Vec::new();
+                if !first {
+                    events.push(Ok(ProviderEvent::TextDelta("ok".to_owned())));
+                }
+                events.push(Ok(ProviderEvent::Done {
+                    finish_reason: "stop".to_owned(),
+                    prompt_tokens: Some(1),
+                    completion_tokens: Some(1),
+                }));
                 Ok(Box::pin(futures::stream::iter(events)))
             }
         }
@@ -3152,7 +3689,14 @@ mod tests {
             ))),
             ..AgentConfig::default()
         };
-        let agent = Agent::new(Arc::new(Cap(Arc::clone(&captured))), registry(), cfg);
+        let agent = Agent::new(
+            Arc::new(Cap {
+                captured: Arc::clone(&captured),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }),
+            registry(),
+            cfg,
+        );
         let ctx = ToolContext {
             cwd: "/tmp".into(),
             session_id: "s-refl-e2e".into(),
@@ -3172,7 +3716,7 @@ mod tests {
         );
         assert_eq!(
             stored[0].trigger,
-            crate::reflect::ReflectionTrigger::TurnOutcome { outcome: "success" }
+            crate::reflect::ReflectionTrigger::TurnOutcome { outcome: "failure" }
         );
         // Turn 2: the worker prompt must carry the reflection.
         agent
@@ -3196,9 +3740,916 @@ mod tests {
         );
     }
 
-    /// Provider that captures every system prompt it receives
-    /// (skill-injection tests). Deterministic, no network.
-    struct CapSys(Arc<Mutex<Vec<String>>>);
+    /// Provider that emits one text reply and a scripted terminal
+    /// finish reason (`None` = stream ends WITHOUT any Done).
+    struct FinishScriptProvider {
+        finish: Option<String>,
+    }
+    #[async_trait::async_trait]
+    impl Provider for FinishScriptProvider {
+        fn slug(&self) -> &str {
+            "finish-script"
+        }
+        fn default_model(&self) -> &str {
+            "finish-model"
+        }
+        async fn stream(
+            &self,
+            _req: CompletionRequest,
+        ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>>
+        {
+            let mut events = vec![Ok(ProviderEvent::TextDelta("ok".to_owned()))];
+            if let Some(finish) = &self.finish {
+                events.push(Ok(ProviderEvent::Done {
+                    finish_reason: finish.clone(),
+                    prompt_tokens: Some(1),
+                    completion_tokens: Some(1),
+                }));
+            }
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    #[tokio::test]
+    async fn wire_finish_reasons_map_to_canonical_stop_and_missing_done_is_not_clean() {
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-finish".into(),
+        };
+        for raw in ["stop", "end_turn", "STOP", "completed", "complete"] {
+            let agent = Agent::new(
+                Arc::new(FinishScriptProvider {
+                    finish: Some(raw.to_owned()),
+                }),
+                registry(),
+                AgentConfig::default(),
+            );
+            let mut history = Vec::new();
+            let out = agent
+                .run_turn(&mut history, "hi", &ctx)
+                .await
+                .expect("turn");
+            assert!(
+                out.finished_cleanly,
+                "wire reason {raw} must be a clean canonical stop: {out:?}"
+            );
+            assert_eq!(out.stop_reason(), "end_turn");
+        }
+        for raw in ["length", "max_tokens", "tool_calls"] {
+            let agent = Agent::new(
+                Arc::new(FinishScriptProvider {
+                    finish: Some(raw.to_owned()),
+                }),
+                registry(),
+                AgentConfig::default(),
+            );
+            let mut history = Vec::new();
+            let out = agent
+                .run_turn(&mut history, "hi", &ctx)
+                .await
+                .expect("turn");
+            assert!(
+                !out.finished_cleanly,
+                "wire reason {raw} without calls must not be clean: {out:?}"
+            );
+        }
+        // Stream ends with NO Done at all: text arrived, but the turn
+        // was cut — never a clean finish.
+        let agent = Agent::new(
+            Arc::new(FinishScriptProvider { finish: None }),
+            registry(),
+            AgentConfig::default(),
+        );
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "hi", &ctx)
+            .await
+            .expect("turn");
+        assert_eq!(out.text, "ok");
+        assert!(
+            !out.finished_cleanly,
+            "missing Done must not count as clean: {out:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_tool_arguments_are_never_dispatched() {
+        let dir = temp_dir("malformed-args");
+        std::fs::write(dir.join("note.txt"), "secret body").expect("fixture");
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-malformed".into(),
+        };
+        // Marked arguments (as a wire assembly emits for truncated
+        // JSON via parse_tool_arguments): fs.read must NOT run — the
+        // file body must never reach the history.
+        let marked = primecortex_provider::parse_tool_arguments("{\"path\":");
+        let provider = round_scripted(vec![Some(call_req("c1", "fs.read", marked)), None]);
+        let agent = Agent::new(Arc::new(provider), registry(), AgentConfig::default());
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "read it", &ctx)
+            .await
+            .expect("turn");
+        assert!(
+            out.tools_run.is_empty(),
+            "malformed call not executed: {out:?}"
+        );
+        let tool_msgs: Vec<&Message> = history.iter().filter(|m| m.role == Role::Tool).collect();
+        assert_eq!(tool_msgs.len(), 1);
+        match &tool_msgs[0].content[0] {
+            ContentPart::ToolResult {
+                is_error, content, ..
+            } => {
+                assert!(is_error);
+                let text = content["error"].as_str().expect("error text");
+                assert!(text.contains("malformed JSON arguments"), "{text}");
+                assert!(text.contains("{\"path\":"), "raw fragment shown: {text}");
+            }
+            other => panic!("expected tool result, got {other:?}"),
+        }
+        let joined = history
+            .iter()
+            .map(|m| serde_json::to_string(m).unwrap_or_default())
+            .collect::<String>();
+        assert!(
+            !joined.contains("secret body"),
+            "dispatched read would have leaked the body: {joined}"
+        );
+        // Literal null arguments (provider that bypassed the marker):
+        // same honest refusal, different wording.
+        let provider = round_scripted(vec![
+            Some(call_req("c1", "fs.read", serde_json::Value::Null)),
+            None,
+        ]);
+        let agent = Agent::new(Arc::new(provider), registry(), AgentConfig::default());
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "read it", &ctx)
+            .await
+            .expect("turn");
+        assert!(
+            out.tools_run.is_empty(),
+            "null-args call not executed: {out:?}"
+        );
+        let tool_msgs: Vec<&Message> = history.iter().filter(|m| m.role == Role::Tool).collect();
+        match &tool_msgs[0].content[0] {
+            ContentPart::ToolResult {
+                is_error, content, ..
+            } => {
+                assert!(is_error);
+                assert!(content.to_string().contains("missing or null"), "{content}");
+            }
+            other => panic!("expected tool result, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn denied_only_turn_is_quiet_stop_not_clean() {
+        // Round 1: call to an unknown tool (guardrail Deny). Round 2:
+        // empty reply + stop. Nothing executed, no text -> quiet stop.
+        struct DeniedThenEmpty(std::sync::atomic::AtomicUsize);
+        #[async_trait::async_trait]
+        impl Provider for DeniedThenEmpty {
+            fn slug(&self) -> &str {
+                "denied-empty"
+            }
+            fn default_model(&self) -> &str {
+                "denied-model"
+            }
+            async fn stream(
+                &self,
+                _req: CompletionRequest,
+            ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>>
+            {
+                use std::sync::atomic::Ordering;
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                let mut events = Vec::new();
+                if n == 0 {
+                    events.push(Ok(ProviderEvent::ToolCall(call_req(
+                        "c1",
+                        "nope.tool",
+                        serde_json::json!({}),
+                    ))));
+                }
+                events.push(Ok(ProviderEvent::Done {
+                    finish_reason: "stop".to_owned(),
+                    prompt_tokens: Some(1),
+                    completion_tokens: Some(1),
+                }));
+                Ok(Box::pin(futures::stream::iter(events)))
+            }
+        }
+        let agent = Agent::new(
+            Arc::new(DeniedThenEmpty(std::sync::atomic::AtomicUsize::new(0))),
+            registry(),
+            AgentConfig::default(),
+        );
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-denied-quiet".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "hi", &ctx)
+            .await
+            .expect("turn");
+        assert!(
+            out.tools_run.is_empty(),
+            "denied calls are not executed: {:?}",
+            out.tools_run
+        );
+        assert!(
+            out.quiet_stop,
+            "denied-only + empty text = quiet stop: {out:?}"
+        );
+        assert!(!out.finished_cleanly);
+        assert_eq!(out.stop_reason(), "quiet_stop");
+    }
+
+    #[tokio::test]
+    async fn paging_tools_page_out_and_in_work_within_one_turn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct PagingScript {
+            calls: AtomicUsize,
+            captured: Arc<Mutex<Vec<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl Provider for PagingScript {
+            fn slug(&self) -> &str {
+                "paging-script"
+            }
+            fn default_model(&self) -> &str {
+                "paging-model"
+            }
+            async fn stream(
+                &self,
+                req: CompletionRequest,
+            ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>>
+            {
+                let joined: String = req
+                    .messages
+                    .iter()
+                    .map(|m| m.plain_text())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if let Ok(mut g) = self.captured.lock() {
+                    g.push(joined);
+                }
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let mut events = Vec::new();
+                match n {
+                    0 => {
+                        events.push(Ok(ProviderEvent::ToolCall(call_req(
+                            "p1",
+                            "memory.page_out",
+                            serde_json::json!({"page_id": "page-1"}),
+                        ))));
+                        events.push(Ok(ProviderEvent::Done {
+                            finish_reason: "tool_calls".to_owned(),
+                            prompt_tokens: Some(1),
+                            completion_tokens: Some(1),
+                        }));
+                    }
+                    1 => {
+                        events.push(Ok(ProviderEvent::ToolCall(call_req(
+                            "p2",
+                            "memory.page_in",
+                            serde_json::json!({"page_id": "page-1"}),
+                        ))));
+                        events.push(Ok(ProviderEvent::Done {
+                            finish_reason: "tool_calls".to_owned(),
+                            prompt_tokens: Some(1),
+                            completion_tokens: Some(1),
+                        }));
+                    }
+                    _ => {
+                        events.push(Ok(ProviderEvent::TextDelta("done".to_owned())));
+                        events.push(Ok(ProviderEvent::Done {
+                            finish_reason: "stop".to_owned(),
+                            prompt_tokens: Some(1),
+                            completion_tokens: Some(1),
+                        }));
+                    }
+                }
+                Ok(Box::pin(futures::stream::iter(events)))
+            }
+        }
+        let assistant = |text: &str| Message {
+            role: Role::Assistant,
+            content: vec![ContentPart::Text {
+                text: text.to_owned(),
+            }],
+        };
+        // Seed history so page-1 (messages 4..8 at page_size 4, current
+        // user message included) exists.
+        let mut history = vec![
+            Message::system("sys"),
+            Message::user("a-question"),
+            assistant("a-answer"),
+            Message::user("b-question"),
+            assistant("b-answer"),
+            Message::user("c-question"),
+            assistant("c-answer"),
+        ];
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cfg = AgentConfig {
+            paging_budget: Some(1_000_000),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(
+            Arc::new(PagingScript {
+                calls: AtomicUsize::new(0),
+                captured: Arc::clone(&captured),
+            }),
+            registry(),
+            cfg,
+        );
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-paging".into(),
+        };
+        let out = agent
+            .run_turn(&mut history, "now page things", &ctx)
+            .await
+            .expect("turn");
+        assert_eq!(
+            out.tools_run,
+            vec!["memory.page_out".to_owned(), "memory.page_in".to_owned()],
+            "both paging tools executed: {out:?}"
+        );
+        assert!(out.finished_cleanly, "{out:?}");
+        let results: Vec<&serde_json::Value> = history
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .filter_map(|m| match &m.content[0] {
+                ContentPart::ToolResult {
+                    content,
+                    is_error: false,
+                    ..
+                } => Some(content),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 2, "both page results are non-error");
+        assert_eq!(results[0]["status"], serde_json::json!("out"));
+        assert_eq!(results[1]["status"], serde_json::json!("in-context"));
+        let seen = captured.lock().expect("captured").clone();
+        assert_eq!(seen.len(), 3, "three model calls: {seen:?}");
+        assert!(
+            seen[1].contains("[page-out: page-1"),
+            "request after page_out must carry the stub: {}",
+            seen[1]
+        );
+        assert!(
+            !seen[2].contains("[page-out: page-1"),
+            "request after page_in must be restored verbatim: {}",
+            seen[2]
+        );
+    }
+
+    #[tokio::test]
+    async fn dynamic_skill_context_keeps_system_prefix_identical_across_turns() {
+        // Two turns picking DIFFERENT skills must produce byte-identical
+        // system prompts (cache stability); the differing dynamic
+        // context rides in each turn's user-message suffix only, and
+        // the persisted history stays clean.
+        let mut reg = primecortex_skills::SkillRegistry::new();
+        reg.insert(primecortex_skills::SkillDocument {
+            name: "flaky-tests".into(),
+            description: "flaky".into(),
+            when_to_use: vec!["flaky".into()],
+            version: 1,
+            status: primecortex_types::SkillStatus::Active,
+            eval_score: None,
+            scope: None,
+            composition: Vec::new(),
+            instructions: "FLAKY-BODY-MARKER: reproduce the race first.".into(),
+            extra: std::collections::BTreeMap::new(),
+        });
+        reg.insert(primecortex_skills::SkillDocument {
+            name: "deploy-guide".into(),
+            description: "deploy".into(),
+            when_to_use: vec!["deploy".into()],
+            version: 1,
+            status: primecortex_types::SkillStatus::Active,
+            eval_score: None,
+            scope: None,
+            composition: Vec::new(),
+            instructions: "DEPLOY-BODY-MARKER: ship behind the flag.".into(),
+            extra: std::collections::BTreeMap::new(),
+        });
+        let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let cfg = AgentConfig {
+            skill_registry: Some(Arc::new(Mutex::new(reg))),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(Arc::new(CapSys(Arc::clone(&captured))), registry(), cfg);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-dyn-stable".into(),
+        };
+        let mut history = Vec::new();
+        agent
+            .run_turn(&mut history, "the flaky tests fail again", &ctx)
+            .await
+            .expect("turn 1");
+        agent
+            .run_turn(&mut history, "deploy the release please", &ctx)
+            .await
+            .expect("turn 2");
+        let seen = captured.lock().expect("captured").clone();
+        assert_eq!(seen.len(), 2, "two worker calls: {seen:?}");
+        assert_eq!(
+            seen[0].0, seen[1].0,
+            "system prefix must be identical across turns with different skills"
+        );
+        assert!(
+            !seen[0].0.contains("FLAKY-BODY-MARKER") && !seen[0].0.contains("DEPLOY-BODY-MARKER"),
+            "no dynamic skill text in the stable system: {}",
+            seen[0].0
+        );
+        assert!(
+            seen[0].1.contains("FLAKY-BODY-MARKER"),
+            "turn 1 suffix carries the flaky skill: {}",
+            seen[0].1
+        );
+        assert!(
+            seen[1].1.contains("DEPLOY-BODY-MARKER"),
+            "turn 2 suffix carries the deploy skill: {}",
+            seen[1].1
+        );
+        let persisted = history
+            .iter()
+            .map(|m| m.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !persisted.contains("FLAKY-BODY-MARKER") && !persisted.contains("DEPLOY-BODY-MARKER"),
+            "persisted history stays clean (injection is request-only): {persisted}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_during_self_refine_is_not_clean_and_writes_no_reflection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct RefineCanceller {
+            token: CancellationToken,
+            calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Provider for RefineCanceller {
+            fn slug(&self) -> &str {
+                "refine-canceller"
+            }
+            fn default_model(&self) -> &str {
+                "refine-model"
+            }
+            async fn stream(
+                &self,
+                _req: CompletionRequest,
+            ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>>
+            {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let events = vec![
+                        Ok(ProviderEvent::TextDelta("draft answer".to_owned())),
+                        Ok(ProviderEvent::Done {
+                            finish_reason: "stop".to_owned(),
+                            prompt_tokens: Some(1),
+                            completion_tokens: Some(1),
+                        }),
+                    ];
+                    return Ok(Box::pin(futures::stream::iter(events)));
+                }
+                // Feedback call: cancel on first poll, then yield text.
+                // collect_model_text must surface the cancel (Ok(None)).
+                let token = self.token.clone();
+                Ok(Box::pin(futures::stream::once(async move {
+                    token.cancel();
+                    Ok::<ProviderEvent, PrimeCortexError>(ProviderEvent::TextDelta(
+                        "feedback without stop marker".to_owned(),
+                    ))
+                })))
+            }
+        }
+        let store =
+            Arc::new(crate::session_store::SessionStore::in_memory().expect("reflection store"));
+        let token = CancellationToken::new();
+        let cfg = AgentConfig {
+            self_refine_rounds: 2,
+            reflections: Some(Arc::clone(&store)),
+            reflector_provider: Some(Arc::new(FakeProvider::text_only("SHOULD-NOT-BE-WRITTEN"))),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(
+            Arc::new(RefineCanceller {
+                token: token.clone(),
+                calls: AtomicUsize::new(0),
+            }),
+            registry(),
+            cfg,
+        );
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-refine-cancel".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn_cancellable(&mut history, "go", &ctx, token)
+            .await
+            .expect("turn");
+        assert!(out.cancelled, "{out:?}");
+        assert!(
+            !out.finished_cleanly,
+            "cancel during self-refine is never a clean finish: {out:?}"
+        );
+        let stored = store.list_reflections("s-refine-cancel", 10).expect("list");
+        assert!(
+            stored.is_empty(),
+            "cancelled refine must not pool/reflect as success: {stored:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn clean_turn_makes_no_reflector_call_tool_error_turn_does() {
+        use primecortex_provider::fake::FakeProvider;
+        // Part A: normal clean text turn (neutral label) -> zero
+        // Reviewer calls, no reflection, no pool entry either side.
+        let store =
+            Arc::new(crate::session_store::SessionStore::in_memory().expect("reflection store"));
+        let memory = Arc::new(Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        let counting = Arc::new(CountingProvider {
+            text: "UNNEEDED-REFLECTION".to_owned(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let cfg = AgentConfig {
+            reflections: Some(Arc::clone(&store)),
+            reflector_provider: Some(counting.clone()),
+            profile_store: Some(Arc::clone(&memory)),
+            // Default nudge interval (10): the extractor must also
+            // stay silent on this first clean turn, so any Reviewer
+            // call would have to come from reflection alone.
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(Arc::new(FakeProvider::text_only("ok")), registry(), cfg);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-no-reflect".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "hello there", &ctx)
+            .await
+            .expect("turn");
+        assert!(out.finished_cleanly && out.tools_run.is_empty(), "{out:?}");
+        assert_eq!(
+            counting.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "clean neutral turn must not call the Reviewer"
+        );
+        assert!(
+            store
+                .list_reflections("s-no-reflect", 10)
+                .expect("list")
+                .is_empty()
+        );
+        {
+            let guard = memory.lock().expect("lock");
+            for tag in [
+                primecortex_memory::expel::POOL_SUCCESS_TAG,
+                primecortex_memory::expel::POOL_FAILURE_TAG,
+            ] {
+                let mut q = primecortex_memory::RecallQuery::at("", chrono::Utc::now().timestamp());
+                q.tags = vec![tag.to_owned()];
+                assert!(
+                    guard.recall_scored(&q, 10).expect("recall").is_empty(),
+                    "neutral turn must not pool ({tag})"
+                );
+            }
+        }
+        // Part B: a denied tool call (tool error) then clean text ->
+        // reflection fires with the neutral label.
+        let store2 =
+            Arc::new(crate::session_store::SessionStore::in_memory().expect("reflection store"));
+        let counting2 = Arc::new(CountingProvider {
+            text: "TOOL-ERROR-REFLECTION".to_owned(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let cfg = AgentConfig {
+            reflections: Some(Arc::clone(&store2)),
+            reflector_provider: Some(counting2.clone()),
+            ..AgentConfig::default()
+        };
+        let provider = round_scripted(vec![
+            Some(call_req("c1", "nope.tool", serde_json::json!({}))),
+            None,
+        ]);
+        let agent = Agent::new(Arc::new(provider), registry(), cfg);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-toolerr-reflect".into(),
+        };
+        let mut history = Vec::new();
+        let _out = agent
+            .run_turn(&mut history, "hi again", &ctx)
+            .await
+            .expect("turn");
+        assert!(
+            counting2.calls.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "tool-error turn must call the Reviewer once"
+        );
+        let stored = store2
+            .list_reflections("s-toolerr-reflect", 10)
+            .expect("list");
+        assert_eq!(stored.len(), 1, "one reflection: {stored:?}");
+        assert_eq!(
+            stored[0].trigger,
+            crate::reflect::ReflectionTrigger::TurnOutcome { outcome: "neutral" },
+            "clean finish with tool errors labels neutral, not success"
+        );
+    }
+
+    #[tokio::test]
+    async fn reflect_async_learning_lands_after_the_turn_returns() {
+        use primecortex_provider::fake::FakeProvider;
+        let store =
+            Arc::new(crate::session_store::SessionStore::in_memory().expect("reflection store"));
+        let cfg = AgentConfig {
+            reflections: Some(Arc::clone(&store)),
+            reflector_provider: Some(Arc::new(FakeProvider::text_only(
+                "ASYNC-MARKER reflection text",
+            ))),
+            reflect_async: true,
+            ..AgentConfig::default()
+        };
+        // Quiet turn (empty reply) is the reflection trigger.
+        let agent = Agent::new(Arc::new(FakeProvider::text_only("")), registry(), cfg);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-async-reflect".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "do something", &ctx)
+            .await
+            .expect("turn returns without waiting for learning");
+        assert!(out.quiet_stop, "{out:?}");
+        // The spawned pass lands asynchronously; yield until it does.
+        let mut stored = Vec::new();
+        for _ in 0..200 {
+            stored = store.list_reflections("s-async-reflect", 10).expect("list");
+            if !stored.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(stored.len(), 1, "async reflection landed: {stored:?}");
+        assert!(
+            stored[0].text.contains("ASYNC-MARKER"),
+            "{}",
+            stored[0].text
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_recall_injected_and_outcome_recorded() {
+        // Seed a Fact the prompt will match via FTS.
+        let memory = Arc::new(Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        let entry_id = {
+            let guard = memory.lock().expect("lock");
+            let mut e = primecortex_types::MemoryEntry::new(
+                primecortex_types::MemoryKind::Fact,
+                "flaky race fix verification steps",
+            );
+            e.importance = Some(7);
+            guard.upsert(&e).expect("seed fact")
+        };
+        let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let cfg = AgentConfig {
+            profile_store: Some(Arc::clone(&memory)),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(Arc::new(CapSys(Arc::clone(&captured))), registry(), cfg);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-recall".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "fix the flaky race", &ctx)
+            .await
+            .expect("turn");
+        assert!(out.finished_cleanly, "{out:?}");
+        let seen = captured.lock().expect("captured").clone();
+        assert_eq!(seen.len(), 1);
+        assert!(
+            !seen[0].0.contains("flaky race fix verification"),
+            "recall must not pollute the stable system: {}",
+            seen[0].0
+        );
+        assert!(
+            seen[0].1.contains("## Relevant memory")
+                && seen[0].1.contains("flaky race fix verification steps"),
+            "recall rides in the user suffix: {}",
+            seen[0].1
+        );
+        // MemRL second half: clean turn without tool errors -> reward
+        // 1.0 -> Q moves 0.5 -> 0.55.
+        let guard = memory.lock().expect("lock");
+        let stored = guard.get(&entry_id).expect("get").expect("seeded entry");
+        let q = stored.q_utility.expect("utility recorded");
+        assert!(
+            (q - 0.55).abs() < 1e-4,
+            "reward 1.0 from neutral 0.5 => 0.55, got {q}"
+        );
+    }
+
+    fn seeded_playbook_store(
+        bullet: &str,
+    ) -> (Arc<Mutex<primecortex_memory::MemoryStore>>, String) {
+        let store = primecortex_memory::MemoryStore::in_memory().expect("memory");
+        let entry = primecortex_memory::PlaybookEntry {
+            id: String::new(),
+            heading: "Testing".into(),
+            bullet: bullet.to_owned(),
+            helpful: 0,
+            harmful: 0,
+            updated_at: 1_700_000_000,
+        };
+        let id = primecortex_memory::save_playbook_entry(&store, &entry).expect("seed playbook");
+        (Arc::new(Mutex::new(store)), id)
+    }
+
+    #[tokio::test]
+    async fn playbook_fresh_load_wins_over_snapshot_and_attribution_counts() {
+        use primecortex_provider::fake::FakeProvider;
+        let stale = primecortex_memory::PlaybookEntry {
+            id: "stale-id".into(),
+            heading: "Testing".into(),
+            bullet: "STALE-SNAPSHOT-BULLET".into(),
+            helpful: 0,
+            harmful: 0,
+            updated_at: 1,
+        };
+        // (a) Freshness: store content renders, snapshot does not.
+        let (memory, seeded_id) = seeded_playbook_store("SEEDED-BULLET-MARKER");
+        let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let cfg = AgentConfig {
+            profile_store: Some(Arc::clone(&memory)),
+            playbook: Some(vec![stale.clone()]),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(Arc::new(CapSys(Arc::clone(&captured))), registry(), cfg);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-playbook-fresh".into(),
+        };
+        let mut history = Vec::new();
+        agent
+            .run_turn(&mut history, "hello", &ctx)
+            .await
+            .expect("turn");
+        let seen = captured.lock().expect("captured").clone();
+        assert_eq!(seen.len(), 1);
+        assert!(
+            seen[0].1.contains("SEEDED-BULLET-MARKER"),
+            "fresh store bullet must render: {}",
+            seen[0].1
+        );
+        assert!(
+            !seen[0].1.contains("STALE-SNAPSHOT-BULLET"),
+            "stale snapshot bullet must not render over the fresh load: {}",
+            seen[0].1
+        );
+        // Neutral clean text turn: no attribution either way.
+        {
+            let guard = memory.lock().expect("lock");
+            let entries = primecortex_memory::load_playbook(&guard).expect("load");
+            let seeded = entries.iter().find(|e| e.id == seeded_id).expect("seeded");
+            assert_eq!(
+                (seeded.helpful, seeded.harmful),
+                (0, 0),
+                "neutral touches nothing"
+            );
+        }
+        // (b) Verified success (executed tool, clean): helpful +1.
+        let dir = temp_dir("playbook-attr");
+        std::fs::write(dir.join("note.txt"), "body").expect("fixture");
+        let (memory_b, id_b) = seeded_playbook_store("success bullet");
+        let cfg = AgentConfig {
+            profile_store: Some(Arc::clone(&memory_b)),
+            ..AgentConfig::default()
+        };
+        let provider = round_scripted(vec![
+            Some(call_req(
+                "c1",
+                "fs.read",
+                serde_json::json!({"path": "note.txt"}),
+            )),
+            None,
+        ]);
+        let agent = Agent::new(Arc::new(provider), registry(), cfg);
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-playbook-success".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "read it", &ctx)
+            .await
+            .expect("turn");
+        assert_eq!(out.tools_run, vec!["fs.read".to_owned()]);
+        {
+            let guard = memory_b.lock().expect("lock");
+            let entries = primecortex_memory::load_playbook(&guard).expect("load");
+            let seeded = entries.iter().find(|e| e.id == id_b).expect("seeded");
+            assert_eq!(
+                (seeded.helpful, seeded.harmful),
+                (1, 0),
+                "verified success bumps helpful"
+            );
+        }
+        // (c) Failure turn (quiet stop): harmful +1.
+        let (memory_c, id_c) = seeded_playbook_store("failure bullet");
+        let cfg = AgentConfig {
+            profile_store: Some(Arc::clone(&memory_c)),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(Arc::new(FakeProvider::text_only("")), registry(), cfg);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-playbook-failure".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "do it", &ctx)
+            .await
+            .expect("turn");
+        assert!(out.quiet_stop, "{out:?}");
+        {
+            let guard = memory_c.lock().expect("lock");
+            let entries = primecortex_memory::load_playbook(&guard).expect("load");
+            let seeded = entries.iter().find(|e| e.id == id_c).expect("seeded");
+            assert_eq!(
+                (seeded.helpful, seeded.harmful),
+                (0, 1),
+                "failure turn bumps harmful"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expel_slug_prefers_goal_then_cwd_plus_first_user_capped() {
+        let hist = vec![Message::user("fix the flaky test please")];
+        assert_eq!(
+            expel_task_slug(&hist, "/repo/myapp"),
+            "myapp-fix-the-flaky-test-please"
+        );
+        let goal_hist = vec![
+            Message::user("Goal: Ship the release Friday"),
+            Message::user("fix the flaky test please"),
+        ];
+        assert_eq!(
+            expel_task_slug(&goal_hist, "/repo/myapp"),
+            "ship-the-release-friday",
+            "explicit goal wins over cwd+first-user"
+        );
+        let long = vec![Message::user("word ".repeat(40))];
+        let slug = expel_task_slug(&long, "/repo/myapp");
+        assert!(slug.chars().count() <= 60, "cap 60: {slug}");
+        assert_eq!(expel_task_slug(&[], "/"), "turn");
+    }
+
+    #[test]
+    fn dynamic_context_assembly_budget_and_priority() {
+        let small = assemble_dynamic_context("PREF", "SKILL", "REC", "PLAY", "REFL");
+        assert_eq!(small, "PREFSKILLRECPLAYREFL");
+        let prefs = "p".repeat(7_000);
+        let skills = "s".repeat(2_000);
+        let recall = "r".repeat(2_000);
+        let playbook = "b".repeat(2_000);
+        let reflections = "f".repeat(2_000);
+        let out = assemble_dynamic_context(&prefs, &skills, &recall, &playbook, &reflections);
+        assert_eq!(out.chars().count(), MAX_DYNAMIC_CONTEXT_CHARS);
+        assert!(out.starts_with(&prefs), "highest priority survives whole");
+        let tail: String = out.chars().skip(7_000).collect();
+        assert!(
+            tail.chars().all(|c| c == 's'),
+            "second priority (skills) fills the rest, lower ones truncated away: {tail:?}"
+        );
+        assert!(!out.contains('r') && !out.contains('b') && !out.contains('f'));
+    }
+
+    /// Provider that captures every (system, messages) pair it
+    /// receives (skill-injection tests). Deterministic, no network.
+    struct CapSys(Arc<Mutex<Vec<(String, String)>>>);
     #[async_trait::async_trait]
     impl Provider for CapSys {
         fn slug(&self) -> &str {
@@ -3213,7 +4664,13 @@ mod tests {
         ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>>
         {
             if let Ok(mut g) = self.0.lock() {
-                g.push(req.system.clone());
+                let joined: String = req
+                    .messages
+                    .iter()
+                    .map(|m| m.plain_text())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                g.push((req.system.clone(), joined));
             }
             let events = vec![
                 Ok(ProviderEvent::TextDelta("ok".to_owned())),
@@ -3246,7 +4703,7 @@ mod tests {
 
     #[tokio::test]
     async fn skill_text_reaches_turn_prompt_when_matching() {
-        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let cfg = AgentConfig {
             skill_registry: Some(flaky_skill_registry()),
             ..AgentConfig::default()
@@ -3263,24 +4720,30 @@ mod tests {
             .expect("turn");
         let seen = captured.lock().expect("captured").clone();
         assert!(!seen.is_empty(), "provider must have been called");
-        let system = &seen[0];
+        let (system, messages) = &seen[0];
+        // Dynamic skill context rides in the user-message suffix, NOT
+        // in the stable system prefix (cache stability).
         assert!(
-            system.contains("## Relevant skills"),
-            "skills section must reach the turn prompt: {system}"
+            !system.contains("## Relevant skills"),
+            "skills must not pollute the stable system prompt: {system}"
         );
         assert!(
-            system.contains("- flaky-tests (score 1.00): flaky"),
-            "name+description line: {system}"
+            messages.contains("## Relevant skills"),
+            "skills section must reach the turn prompt (user suffix): {messages}"
         );
         assert!(
-            system.contains("SKILL-BODY-MARKER"),
-            "top-1 full text (score 1.0 >= threshold): {system}"
+            messages.contains("- flaky-tests (score 1.00): flaky"),
+            "name+description line: {messages}"
+        );
+        assert!(
+            messages.contains("SKILL-BODY-MARKER"),
+            "top-1 full text (score 1.0 >= threshold): {messages}"
         );
     }
 
     #[tokio::test]
     async fn no_skill_registry_no_skills_section() {
-        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let agent = Agent::new(
             Arc::new(CapSys(Arc::clone(&captured))),
             registry(),
@@ -3297,15 +4760,14 @@ mod tests {
             .expect("turn");
         let seen = captured.lock().expect("captured").clone();
         assert!(!seen.is_empty(), "provider must have been called");
+        let (system, messages) = &seen[0];
         assert!(
-            !seen[0].contains("## Relevant skills"),
-            "no registry -> no skills section (bit-stable): {}",
-            seen[0]
+            !system.contains("## Relevant skills") && !messages.contains("## Relevant skills"),
+            "no registry -> no skills section anywhere (bit-stable): {system} | {messages}"
         );
         assert!(
-            !seen[0].contains("SKILL-BODY-MARKER"),
-            "no registry -> no skill text: {}",
-            seen[0]
+            !system.contains("SKILL-BODY-MARKER") && !messages.contains("SKILL-BODY-MARKER"),
+            "no registry -> no skill text: {system} | {messages}"
         );
     }
 
@@ -3317,6 +4779,9 @@ mod tests {
         ));
         let cfg = AgentConfig {
             profile_store: Some(Arc::clone(&memory)),
+            // Explicit verified-success evidence: a clean text-only
+            // turn is only `neutral` (not pooled) without it.
+            explicit_outcome_signal: Some(true),
             ..AgentConfig::default()
         };
         let agent = Agent::new(
@@ -3351,7 +4816,7 @@ mod tests {
                 .entry
                 .tags
                 .iter()
-                .any(|t| t == "expel:fix-the-flaky-test"),
+                .any(|t| t == "expel:tmp-fix-the-flaky-test"),
             "task slug tag: {:?}",
             hits[0].entry.tags
         );
@@ -3945,7 +5410,14 @@ mod tests {
         );
         // Reflect label agrees: failure, not success.
         assert_eq!(
-            crate::reflect::turn_outcome_label(out.finished_cleanly, false, false),
+            crate::reflect::turn_outcome_label(
+                out.finished_cleanly,
+                false,
+                false,
+                false,
+                out.tools_run.len(),
+                None,
+            ),
             "failure"
         );
     }

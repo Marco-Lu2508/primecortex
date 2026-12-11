@@ -26,7 +26,7 @@
 use super::bedrock::percent_encode_path_segment;
 use super::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper, retry};
 use super::sse::{SseFrame, sse_frames};
-use super::{CompletionRequest, Provider, ProviderEvent, ToolCallRequest};
+use super::{CompletionRequest, Provider, ProviderEvent, ToolCallRequest, canonical_finish_reason};
 use async_trait::async_trait;
 use futures::stream::{self, Stream, StreamExt};
 use primecortex_types::{ContentPart, Message, PrimeCortexError, Result, Role};
@@ -352,7 +352,13 @@ fn parse_chunk(payload: &serde_json::Value, state: &mut GeminiState) -> Vec<Resu
                     .and_then(|n| n.as_str())
                     .unwrap_or_default()
                     .to_owned();
-                let arguments = call.get("args").cloned().unwrap_or(serde_json::Value::Null);
+                // `args` arrives already parsed (or absent for a
+                // no-argument call): absent/null is a legitimate empty
+                // call, never a fabricated null or a malformed marker.
+                let arguments = match call.get("args") {
+                    Some(v) if !v.is_null() => v.clone(),
+                    _ => serde_json::json!({}),
+                };
                 if !name.is_empty() {
                     events.push(Ok(ProviderEvent::ToolCall(ToolCallRequest {
                         id,
@@ -383,7 +389,7 @@ fn parse_chunk(payload: &serde_json::Value, state: &mut GeminiState) -> Vec<Resu
         state.done_sent = true;
         let usage = payload.get("usageMetadata");
         events.push(Ok(ProviderEvent::Done {
-            finish_reason: finish.to_owned(),
+            finish_reason: canonical_finish_reason(finish),
             prompt_tokens: usage_u32(usage, "promptTokenCount"),
             completion_tokens: usage_u32(usage, "candidatesTokenCount"),
         }));
@@ -642,7 +648,27 @@ mod tests {
         assert!(out.iter().any(|e| matches!(
             e,
             Ok(ProviderEvent::Done { finish_reason, prompt_tokens: Some(11), completion_tokens: Some(7) })
-            if finish_reason == "STOP"
+            if finish_reason == "stop"
+        )));
+    }
+
+    #[test]
+    fn function_call_without_args_is_empty_object_not_null() {
+        let mut st = GeminiState::default();
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"fs.list"}}]},"finishReason":"STOP"}]}"#,
+        )
+        .expect("json");
+        let out = parse_chunk(&v, &mut st);
+        let tool = out.iter().find_map(|e| match e {
+            Ok(ProviderEvent::ToolCall(c)) => Some(c.clone()),
+            _ => None,
+        });
+        let tool = tool.expect("tool call");
+        assert_eq!(tool.arguments, serde_json::json!({}));
+        assert!(out.iter().any(|e| matches!(
+            e,
+            Ok(ProviderEvent::Done { finish_reason, .. }) if finish_reason == "stop"
         )));
     }
 
@@ -713,7 +739,7 @@ mod tests {
         assert!(events.iter().any(|e| matches!(
             e,
             ProviderEvent::Done { finish_reason, prompt_tokens: Some(3), completion_tokens: Some(2) }
-            if finish_reason == "STOP"
+            if finish_reason == "stop"
         )));
         let seen = captured.lock().expect("lock");
         assert_eq!(seen.len(), 1);

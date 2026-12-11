@@ -14,8 +14,10 @@
 //! of omitting the field (which the API would reject).
 //!
 //! Prompt caching: with `PRIMECORTEX_PROMPT_CACHE=1` (captured at
-//! construction) the system block and the first tool definition carry
-//! `cache_control: {"type": "ephemeral"}`; unset writes no marker and the
+//! construction) the system block, the LAST tool definition, and the
+//! last history block carry
+//! `cache_control: {"type": "ephemeral"}` (at most 3 of Anthropic's 4
+//! breakpoints); unset writes no marker and the
 //! body stays bit-identical. `CompletionRequest::response_format` is
 //! **unsupported here and honestly ignored** — the Messages API has no
 //! such field (structured output travels via tool schemas); nothing is
@@ -23,7 +25,10 @@
 
 use super::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper, retry};
 use super::sse::{SseFrame, sse_frames};
-use super::{CompletionRequest, Provider, ProviderEvent, ToolCallRequest};
+use super::{
+    CompletionRequest, Provider, ProviderEvent, ToolCallRequest, canonical_finish_reason,
+    parse_tool_arguments,
+};
 use async_trait::async_trait;
 use futures::stream::{self, Stream, StreamExt};
 use primecortex_types::{ContentPart, Message, PrimeCortexError, Result, Role};
@@ -110,6 +115,28 @@ impl AnthropicProvider {
                 messages.push(wire);
             }
         }
+        // Prompt caching (opt-in via PRIMECORTEX_PROMPT_CACHE=1):
+        // breakpoint at the end of the stable history (last block of
+        // the last message — block form, converting a string content
+        // if a caller ever produced one). Together with the system
+        // block and the tools breakpoint below this stays within
+        // Anthropic's limit of 4 cache breakpoints (3 used here).
+        if self.prompt_cache_enabled
+            && let Some(last) = messages.last_mut()
+            && let Some(content) = last.get_mut("content")
+        {
+            if content.is_array() {
+                if let Some(block) = content.as_array_mut().and_then(|b| b.last_mut()) {
+                    block["cache_control"] = serde_json::json!({ "type": "ephemeral" });
+                }
+            } else if let serde_json::Value::String(text) = content.take() {
+                *content = serde_json::json!([{
+                    "type": "text",
+                    "text": text,
+                    "cache_control": { "type": "ephemeral" },
+                }]);
+            }
+        }
         let mut tools: Vec<serde_json::Value> = req
             .tools
             .iter()
@@ -122,12 +149,15 @@ impl AnthropicProvider {
             })
             .collect();
         // Prompt caching (opt-in via PRIMECORTEX_PROMPT_CACHE=1): mark
-        // the first tool definition ephemeral — the stable prefix a
-        // cache breakpoint belongs on. Tools are otherwise untouched.
+        // the LAST tool definition ephemeral — Anthropic caches the
+        // prefix through the marked block (tools -> system ->
+        // messages order), so marking the first tool would leave
+        // every later tool outside the cached tool prefix. Tools are
+        // otherwise untouched.
         if self.prompt_cache_enabled
-            && let Some(first) = tools.first_mut()
+            && let Some(last) = tools.last_mut()
         {
-            first["cache_control"] = serde_json::json!({ "type": "ephemeral" });
+            last["cache_control"] = serde_json::json!({ "type": "ephemeral" });
         }
         let mut body = serde_json::json!({
             "model": self.cfg.model,
@@ -410,8 +440,7 @@ fn parse_event(frame: &SseFrame, state: &mut AnthropicState) -> Vec<Result<Provi
                 Some(tool) => vec![Ok(ProviderEvent::ToolCall(ToolCallRequest {
                     id: tool.id,
                     name: tool.name,
-                    arguments: serde_json::from_str(&tool.input_json)
-                        .unwrap_or(serde_json::Value::Null),
+                    arguments: parse_tool_arguments(&tool.input_json),
                 }))],
                 None => Vec::new(),
             }
@@ -431,7 +460,7 @@ fn parse_event(frame: &SseFrame, state: &mut AnthropicState) -> Vec<Result<Provi
                 .unwrap_or("end_turn")
                 .to_owned();
             vec![Ok(ProviderEvent::Done {
-                finish_reason: finish,
+                finish_reason: canonical_finish_reason(&finish),
                 prompt_tokens: state.input_tokens,
                 completion_tokens: state.output_tokens,
             })]
@@ -642,7 +671,7 @@ mod tests {
         assert!(out.iter().any(|e| matches!(
             e,
             Ok(ProviderEvent::Done { finish_reason, prompt_tokens: Some(21), completion_tokens: Some(9) })
-            if finish_reason == "tool_use"
+            if finish_reason == "tool_calls"
         )));
     }
 
@@ -702,18 +731,57 @@ mod tests {
     }
 
     #[test]
+    fn truncated_tool_json_is_marked_not_null() {
+        let mut st = AnthropicState::default();
+        let mut out = Vec::new();
+        out.extend(parse_event(
+            &frame("content_block_start", r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t9","name":"fs.read","input":{}}}"#),
+            &mut st,
+        ));
+        out.extend(parse_event(
+            &frame("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}"#),
+            &mut st,
+        ));
+        out.extend(parse_event(
+            &frame(
+                "content_block_stop",
+                r#"{"type":"content_block_stop","index":0}"#,
+            ),
+            &mut st,
+        ));
+        let tool = out.iter().find_map(|e| match e {
+            Ok(ProviderEvent::ToolCall(c)) => Some(c.clone()),
+            _ => None,
+        });
+        let tool = tool.expect("tool call");
+        assert_eq!(
+            tool.arguments,
+            serde_json::json!({ crate::MALFORMED_ARGUMENTS_KEY: "{\"path\":" })
+        );
+    }
+
+    #[test]
     fn build_body_cache_control_only_when_opted_in_and_format_ignored() {
         let mut p = AnthropicProvider::new(AnthropicConfig::default());
         let req = CompletionRequest {
             system: "SYS".into(),
             messages: vec![Message::user("hi")],
-            tools: vec![primecortex_types::ToolDefinition {
-                name: "fs.read".into(),
-                description: "read".into(),
-                parameters: serde_json::json!({"type": "object"}),
-                requires_approval: false,
-                mutates: false,
-            }],
+            tools: vec![
+                primecortex_types::ToolDefinition {
+                    name: "fs.read".into(),
+                    description: "read".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                    requires_approval: false,
+                    mutates: false,
+                },
+                primecortex_types::ToolDefinition {
+                    name: "fs.write".into(),
+                    description: "write".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                    requires_approval: false,
+                    mutates: true,
+                },
+            ],
             reasoning_effort: "max".into(),
             max_tokens: None,
             response_format: Some(serde_json::json!({
@@ -728,8 +796,10 @@ mod tests {
         assert_eq!(body["system"], serde_json::json!("SYS"));
         assert!(body["tools"][0].get("cache_control").is_none());
         assert!(body.get("response_format").is_none());
-        // Caching on: ephemeral markers on the system block and the
-        // first tool definition; response_format still not faked.
+        // Caching on: ephemeral markers on the system block, the LAST
+        // tool definition (not the first), and the last history block;
+        // response_format still not faked. At most 3 breakpoints
+        // (Anthropic allows 4).
         p.prompt_cache_enabled = true;
         let body = p.build_body(&req);
         assert_eq!(body["system"][0]["type"], serde_json::json!("text"));
@@ -738,9 +808,19 @@ mod tests {
             body["system"][0]["cache_control"]["type"],
             serde_json::json!("ephemeral")
         );
+        assert!(body["tools"][0].get("cache_control").is_none());
         assert_eq!(
-            body["tools"][0]["cache_control"]["type"],
+            body["tools"][1]["cache_control"]["type"],
             serde_json::json!("ephemeral")
+        );
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"]["type"],
+            serde_json::json!("ephemeral")
+        );
+        assert_eq!(
+            body.to_string().matches("cache_control").count(),
+            3,
+            "tools + system + history breakpoints, within Anthropic's limit of 4: {body}"
         );
         assert!(body.get("response_format").is_none());
     }
