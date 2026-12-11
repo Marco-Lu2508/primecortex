@@ -116,7 +116,7 @@ impl Split {
 }
 
 /// One fixture file seeded into the fresh temp workspace before a run.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixtureFile {
     /// Workspace-relative path.
     pub path: String,

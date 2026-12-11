@@ -203,3 +203,60 @@ inside rig workspaces so they cannot pollute the state under test.
 | 2026-12-11 | shared Linux host (debug binary at `542bc45`) | Live ablation, model `meta/muse-ember-1.1`: 13 seeded-defect tasks (single-constant/config regressions in this repo, each verified to break its existing target test first), each run twice — learning on (default) vs `PRIMECORTEX_LEARNING=0` — plus 3 paired repeats (same bug class twice in a row, shared per-arm data dir). Scorer = the target test itself. | **Ceiling: 13/13 solved by both arms.** No pass-rate difference. Paired B-runs were not cheaper than A-runs in the learning-on arm (steps/tokens B ≥ A in both pairs) — clean fix turns produce no reflection (gated by design), and ExpeL pairs need the same task slug, so single-shot fixes give the learning layer nothing to carry. Aggregate prompt tokens: on 4.75M vs off 5.77M (noise-level, ±one outlier task); wall time ≈ equal (avg 46s vs 40s). One seed did not break its test and was dropped honestly. Conclusion: on one-shot easy repo fixes the learning layer neither helps nor hurts measurably; a discriminating setup needs harder multi-step tasks and long-lived repeated workloads. Raw rows: ablation `results.jsonl`/`results2.jsonl` (scratch). |
 | 2026-12-11 | shared Linux host (debug binary at `542bc45`) | Hard-task live ablation V3, model `meta/muse-ember-1.1`: 6 spec-feature tasks (`sessions stats`, checkpoint `prune`, `memory export`, eval scenario `tool-error-recovery`, ACP `session/set_model`, `skills lint`) × arms `pc-on`, `pc-off` (`PRIMECORTEX_LEARNING=0`), Hermes headless; hidden scorers run after each agent. Hermes candidates were rebuilt in isolated target dirs and h1/h3 were re-run in the foreground after scorer/binary-provenance fixes. | Corrected result: **pc-on 6/6, pc-off 5/6, Hermes 6/6** (pc-off misses only the h4 eval scenario; Hermes avg wall time 343s vs pc-on 155s / pc-off 145s, and Hermes usage tokens were not reported by this driver). PC costs were near-equal (avg steps 23.5 vs 23.0; avg wall 155s vs 145s; avg prompt tokens 2.73M vs 3.28M, outlier-dominated). n=6 is suggestive only: no learning benefit is proven, and PrimeCortex is much faster than Hermes on wall time in this setup. Raw rows (append-only; last row per task/arm counts): ablation `results3.jsonl` (scratch). |
 | 2026-12-11 | shared Linux host | Reviewer pass on the V3 interpretation (Opus 5.5 via Bedrock, R1 in ablation scratch `opus-talk/`). | Supersedes the previous row's interpretive claims, not its raw numbers: (1) "pc-on 6/6 vs pc-off 5/6" is Fisher p=1.0 — one discordant task at the step cap is noise, not signal; (2) single-run token deltas (CV 30–60% per task) are uninterpretable; (3) "~2.2x faster than Hermes" is unfair (25-step cap vs 80 turns truncates PC by construction, cargo invocation counts and startup unmeasured, n=6 single runs) — wall-time advantage is provisional until equal budgets, interleaved order, and per-run time decomposition (model TTFT/gen, tool time with cargo split out, harness residual) exist; (4) V2's negative result indicts the gating design (clean successes teach nothing), not learning in general. What survives: PC + this model solves the six spec tasks within 25 steps with no catastrophic learning-layer regression, and large (>2x) cost harms are unlikely. Outstanding validity checks before any V3 reuse: pc-on store state at run start (fresh vs carryover), task order, arm interleaving, scorer blinding vs agent test edits. |
+
+## Eval harness protocol (Phase 1.1 light + 1.2, 2026-12-11) — fake rig only
+
+`primecortex_eval::suite::run_suite` is the reproducible suite runner
+(Opus masterplan Phase 1.1, light slice). A `SuiteTask` is
+`(id, prompt, worktree seed, scorer name)`; the scorer name resolves
+against the existing scenario sets (`artifact:<name>` →
+`ArtifactScenario::builtin_v2` checks, `text:<name>` →
+`Scenario::builtin` score) — the runner reuses those checks unchanged
+and adds no judging of its own. Each `(task, seed)` runs one traced
+turn in a fresh temp workspace. The report JSON carries, per task:
+pass rate and mean score over seeds, a percentile-bootstrap 95% CI on
+the mean (1000 resamples, floor 200, SplitMix64 PRNG seeded from
+`SuiteOpts::bootstrap_seed` — same seed ⇒ same CI, no `rand`
+dependency), and seed variance as population SD in percentage points.
+An empty suite (or a task with no seeds) reports 0 tasks / 0.0 rates
+with CI `[0, 0]` — no division by zero, no NaN.
+
+Per-turn traces (Phase 1.2, `primecortex_eval::trace`): one
+`TurnTraceRecord` per model step — `session_id`, `turn_index`,
+`step`, `model`, provider-reported `input_tokens`/`output_tokens`
+(`None` when unreported, never estimated), `cached_input_tokens`
+(always `None` today: `ProviderEvent::Done` carries no cache counts,
+so the schema slot stays honestly empty), harness-measured
+`model_latency_ms`, per-tool `{name, latency_ms, is_error,
+bytes_returned}`, and `finish_reason`. The core loop emits them
+additively via default-no-op `TurnObserver` callbacks
+(`on_model_step_finished` / `on_tool_call_timed`); `TraceRecorder`
+assembles records. JSONL via `records_to_jsonl` / `parse_jsonl`
+(roundtrip-tested). Known scope limits: Self-Refine sub-calls emit no
+step facts, and steps that never dispatched (cancelled before the
+provider call) leave no record.
+
+**Reproduce (library + tests; no CLI yet):**
+
+```
+cargo test -p primecortex-eval --test suite_trace
+```
+
+The passing tests pin: same seed ⇒ same CI (exact f64 equality),
+varied-seed CI width > 0 bracketing the mean (≈23.6 pp seed SD on the
+6-seed probe), JSONL roundtrip of traces from a real fake run, the
+builtin suite (5 train artifacts + text-turn) at pass rate 1.0 on the
+fake rig, and the honest empty-suite report.
+
+**What this does NOT prove:** with the deterministic fake provider,
+per-seed scores do not vary, so pass rates are 0/1 and CIs degenerate
+(width 0) — that is rig correctness, not model quality, and not seed
+variance ≤ 4 pp in the masterplan sense. A live suite (real tasks
+with test oracles, pinned model, ≥3 seeds, nightly) remains a
+follow-up, as does CLI wiring (`primecortex eval suite --fake` building
+only the fake factory). No live-model numbers exist for this protocol
+and none are claimed.
+
+| Date | Machine | Command | Result |
+| --- | --- | --- | --- |
+| 2026-12-11 | shared Linux host (this worktree) | `cargo test -p primecortex-eval --test suite_trace` | Suite determinism, CI sanity, trace JSONL roundtrip, builtin-fake pass, empty-suite honesty — see commit `feat(eval): reproducible suite runner with CIs and per-turn trace schema`. Fake rig only; no live calls. |
