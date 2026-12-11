@@ -264,4 +264,9 @@ fn definitions_gate_open_and_write_only() {
     assert!(!read.requires_approval);
     assert_eq!(kill.name, "shell.kill");
     assert!(!kill.requires_approval);
+    // open/write execute code in the workspace: mutating, honestly.
+    assert!(open.mutates, "shell.open must be mutating");
+    assert!(write.mutates, "shell.write must be mutating");
+    assert!(!read.mutates);
+    assert!(!kill.mutates);
 }

@@ -4,12 +4,15 @@
 //! this module, so the SSRF posture lives in exactly one place:
 //!
 //! - Only `http`/`https` URLs are accepted, and only on the scheme's
-//!   default port (80/443) unless `allow_private_localhost` is set —
-//!   a public hostname on an unusual port is refused outright, so a
-//!   hostile zone cannot point a lookup at an internal service port.
-//! - Unless the caller passes `allow_private_localhost` (tests only),
-//!   requests to private, loopback, link-local, multicast, broadcast
-//!   or otherwise non-global addresses are refused.
+//!   default port (80/443) unless the internal `allow_private` seam
+//!   is set — a public hostname on an unusual port is refused
+//!   outright, so a hostile zone cannot point a lookup at an
+//!   internal service port.
+//! - Unless the internal `allow_private` seam is set (only
+//!   `#[cfg(test)]` constructors pass it; it is never read from tool
+//!   arguments), requests to private, loopback, link-local,
+//!   multicast, broadcast or otherwise non-global addresses are
+//!   refused.
 //! - DNS resolution is pinned: every hop's hostname is resolved
 //!   through a [`DnsResolver`] seam *before* connecting, **every**
 //!   resolved address must be global (one private address poisons the
@@ -379,7 +382,14 @@ pub(crate) fn guard_url(url: &reqwest::Url, allow_private: bool) -> Result<()> {
 /// Whether `host` (a URL host string) names a non-public target:
 /// `localhost` and friends, or a literal IP that is not global.
 pub(crate) fn is_blocked_host(host: &str) -> bool {
-    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    // `Url::host_str` keeps the brackets on IPv6 literals
+    // (`[::1]`); strip them or the IpAddr parse below silently
+    // misses every bracketed private literal.
+    let normalized = host
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
     if normalized == "localhost" || normalized.ends_with(".localhost") {
         return true;
     }
@@ -424,6 +434,12 @@ fn is_global_v4(ip: Ipv4Addr) -> bool {
         return false;
     }
     let o = ip.octets();
+    // 0.0.0.0/8 — "this network" (RFC 1122); on Linux 0.x frequently
+    // routes locally, so the whole /8 is non-public here (`is_unspecified`
+    // only covers exactly 0.0.0.0).
+    if o[0] == 0 {
+        return false;
+    }
     // 100.64.0.0/10 — CGNAT shared address space (RFC 6598).
     if o[0] == 100 && (64..=127).contains(&o[1]) {
         return false;
@@ -483,7 +499,7 @@ fn is_global_v6(ip: Ipv6Addr) -> bool {
     // unique-local. Everything else outside 2000::/3 (global unicast)
     // is special-purpose (discard-only, benchmarking 2001:2::/48 is
     // inside 2000::/3 but reserved for benchmarking — block it too).
-    if segments[0] == 0x2001 && segments[2] == 0x0002 {
+    if segments[0] == 0x2001 && segments[1] == 0x0002 {
         return false;
     }
     (segments[0] & 0xe000) == 0x2000

@@ -20,6 +20,7 @@ use crate::{Tool, ToolContext};
 use async_trait::async_trait;
 use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Env var naming the local `whisper.cpp` CLI binary (e.g. `whisper-cli`).
@@ -38,6 +39,10 @@ pub(crate) const TTS_PIPER_MODEL_ENV: &str = "PRIMECORTEX_TTS_PIPER_MODEL";
 pub(crate) const TTS_FLITE_BIN_ENV: &str = "PRIMECORTEX_TTS_FLITE_BIN";
 /// Hard cap on one transcription run (seconds).
 const TRANSCRIBE_TIMEOUT_SECS: u64 = 120;
+/// Unpredictable-ish sequence for whisper temp output bases
+/// (pid + counter + nanos: parallel calls never collide, and a
+/// co-tenant cannot trivially pre-plant the next transcript path).
+static TRANSCRIBE_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Default per-synthesis timeout (seconds).
 const SPEAK_DEFAULT_TIMEOUT_SECS: u64 = 60;
 /// Hard cap on the synthesis timeout (seconds).
@@ -384,7 +389,7 @@ impl Tool for VoiceTranscribeTool {
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "audio_path": {"type": "string", "description": "Path to the audio file (absolute or workspace-relative)."},
+                    "audio_path": {"type": "string", "description": "Path to the audio file inside the workspace (confined to the workspace cwd; absolute paths outside it are refused)."},
                     "language": {"type": "string", "description": "Language hint passed to whisper (optional)."}
                 },
                 "required": ["audio_path"],
@@ -422,14 +427,13 @@ impl Tool for VoiceTranscribeTool {
         let bin = status.whisper_bin.clone().unwrap_or_default();
         let model = status.whisper_model.clone().unwrap_or_default();
 
-        let audio_path = if Path::new(&audio_arg).is_absolute() {
-            audio_arg.clone()
-        } else {
-            super::path::resolve_confined(&ctx.cwd, &audio_arg)?
-                .to_string_lossy()
-                .into_owned()
-        };
-        if !Path::new(&audio_path).exists() {
+        // Confinement is unconditional: the audio path must resolve
+        // inside the workspace cwd (an absolute path *inside* the
+        // workspace still works through the resolver; anything
+        // outside is refused). No absolute-passthrough any more.
+        let audio_path_buf = super::path::resolve_confined(&ctx.cwd, &audio_arg)?;
+        let audio_path = audio_path_buf.to_string_lossy().into_owned();
+        if !audio_path_buf.exists() {
             return Err(PrimeCortexError::NotFound(format!(
                 "voice.transcribe: audio file {audio_path:?} does not exist"
             )));
@@ -437,8 +441,16 @@ impl Tool for VoiceTranscribeTool {
 
         // whisper.cpp CLI: -m <model> -f <audio> -otxt -of <tmpbase> [-l lang]
         // (+ initial prompt off, no timestamps in the text file).
+        let seq = TRANSCRIBE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let tmp_base = std::env::temp_dir()
-            .join(format!("primecortex-whisper-{}", std::process::id()))
+            .join(format!(
+                "primecortex-whisper-{}-{seq}-{nanos}",
+                std::process::id()
+            ))
             .to_string_lossy()
             .into_owned();
         let mut command = tokio::process::Command::new(&bin);
@@ -455,23 +467,58 @@ impl Tool for VoiceTranscribeTool {
             ])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+            .stderr(std::process::Stdio::piped())
+            .current_dir(&ctx.cwd)
+            .env_clear()
+            .kill_on_drop(true);
+        for (key, value) in super::scrubbed_env() {
+            command.env(key, value);
+        }
         if let Some(lang) = &language {
             command.args(["-l", lang]);
         }
-        let output = tokio::time::timeout(
-            Duration::from_secs(TRANSCRIBE_TIMEOUT_SECS),
-            command.output(),
-        )
-        .await
-        .map_err(|_| {
-            PrimeCortexError::Tool(format!(
-                "voice.transcribe: whisper timed out after {TRANSCRIBE_TIMEOUT_SECS}s"
-            ))
-        })?
-        .map_err(|e| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY (process-group): `pre_exec` only calls `setpgid`,
+            // which is async-signal-safe; no Rust object state is touched.
+            unsafe {
+                command.as_std_mut().pre_exec(|| {
+                    if libc_setpgid() != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let child = command.spawn().map_err(|e| {
             PrimeCortexError::Tool(format!("voice.transcribe: cannot run whisper binary: {e}"))
         })?;
+        let pid: Option<i32> = child.id().map(|v| v as i32);
+        let output = match tokio::time::timeout(
+            Duration::from_secs(TRANSCRIBE_TIMEOUT_SECS),
+            child.wait_with_output(),
+        )
+        .await
+        {
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => {
+                return Err(PrimeCortexError::Tool(format!(
+                    "voice.transcribe: cannot run whisper binary: {e}"
+                )));
+            }
+            Err(_) => {
+                // Timeout/cancel: kill the whole process group,
+                // not just the whisper leader, then fail honestly.
+                if let Some(pid) = pid {
+                    kill_process_tree(pid);
+                }
+                let _ = std::fs::remove_file(format!("{tmp_base}.txt"));
+                return Err(PrimeCortexError::Tool(format!(
+                    "voice.transcribe: whisper timed out after {TRANSCRIBE_TIMEOUT_SECS}s and was killed"
+                )));
+            }
+        };
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             let _ = std::fs::remove_file(format!("{tmp_base}.txt"));
@@ -583,7 +630,7 @@ impl Tool for VoiceSpeakTool {
                 "additionalProperties": false
             }),
             requires_approval: false,
-            mutates: false,
+            mutates: true,
         }
     }
 
@@ -635,7 +682,8 @@ impl Tool for VoiceSpeakTool {
             })
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .env_clear();
+            .env_clear()
+            .kill_on_drop(true);
         for (key, value) in super::scrubbed_env() {
             command.env(key, value);
         }
@@ -677,32 +725,30 @@ impl Tool for VoiceSpeakTool {
                     PrimeCortexError::Tool(format!("voice.speak: write text to piper: {e}"))
                 })?;
         }
-        let output = match tokio::time::timeout(
-            Duration::from_secs(timeout_secs),
-            child.wait_with_output(),
-        )
-        .await
-        {
-            Ok(Ok(o)) => o,
-            Ok(Err(e)) => {
-                return Err(PrimeCortexError::Tool(format!(
-                    "voice.speak: backend failed: {e}"
-                )));
-            }
-            Err(_) => {
-                kill_process_tree(pid.unwrap_or(-1));
-                let _ = tokio::fs::remove_file(&wav_path).await;
-                return Ok(ToolOutput::ok(serde_json::json!({
-                    "backend": backend.kind_label(),
-                    "bin": backend.bin(),
-                    "timed_out": true,
-                    "bytes": 0,
-                    "text_chars": text.chars().count(),
-                    "stderr": format!("synthesis timed out after {timeout_secs}s and was killed"),
-                    "truncated": false,
-                })));
-            }
-        };
+        let output =
+            match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
+                .await
+            {
+                Ok(Ok(o)) => o,
+                Ok(Err(e)) => {
+                    return Err(PrimeCortexError::Tool(format!(
+                        "voice.speak: backend failed: {e}"
+                    )));
+                }
+                Err(_) => {
+                    if let Some(pid) = pid {
+                        kill_process_tree(pid);
+                    }
+                    let _ = tokio::fs::remove_file(&wav_path).await;
+                    // Timeout is an error, never a success-shaped payload
+                    // (the CLI and agent loop key success off is_error).
+                    return Err(PrimeCortexError::Tool(format!(
+                        "voice.speak: synthesis timed out after {timeout_secs}s and was killed; \
+                     no WAV was produced at {}",
+                        wav_path.display()
+                    )));
+                }
+            };
         let stdout_text = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
         let (stdout_cut_text, stdout_cut) = truncate_middle(&stdout_text, SPEAK_MAX_OUTPUT_CHARS);
@@ -731,6 +777,20 @@ impl Tool for VoiceSpeakTool {
         }
         let head = tokio::fs::read(&wav_path).await.unwrap_or_default();
         let wav_ok = looks_like_wav(&head);
+        // False-success guard: a backend that exits 0 but writes an
+        // empty file or non-WAV bytes is a failure — remove the file
+        // and return an error instead of reporting `wav_magic_ok`.
+        if meta.len() == 0 || !wav_ok {
+            let _ = tokio::fs::remove_file(&wav_path).await;
+            return Err(PrimeCortexError::Tool(format!(
+                "voice.speak: {} backend exited 0 but produced no valid WAV at {} \
+                 ({} bytes, RIFF/WAVE magic {}); removed",
+                backend.kind_label(),
+                wav_path.display(),
+                meta.len(),
+                if wav_ok { "ok" } else { "missing" }
+            )));
+        }
         let base = Path::new(&ctx.cwd)
             .canonicalize()
             .map_err(|e| PrimeCortexError::Storage(e.to_string()))?;
@@ -760,6 +820,9 @@ fn libc_setpgid() -> i32 {
 
 #[cfg(unix)]
 fn kill_process_tree(pid: i32) {
+    if pid <= 1 {
+        return;
+    }
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }

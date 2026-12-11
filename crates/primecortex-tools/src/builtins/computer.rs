@@ -315,6 +315,7 @@ fn required_i64(arguments: &serde_json::Value, name: &str) -> Result<i64> {
 // ---------------------------------------------------------------------------
 
 /// Outcome of one local backend invocation.
+#[derive(Debug)]
 struct CommandRun {
     success: bool,
     timed_out: bool,
@@ -344,7 +345,8 @@ async fn run_local_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env_clear();
+        .env_clear()
+        .kill_on_drop(true);
     for (key, value) in scrubbed_env() {
         command.env(key, value);
     }
@@ -377,7 +379,9 @@ async fn run_local_command(
                 )));
             }
             Err(_) => {
-                kill_process_tree(pid.unwrap_or(-1));
+                if let Some(pid) = pid {
+                    kill_process_tree(pid);
+                }
                 return Ok(CommandRun {
                     success: false,
                     timed_out: true,
@@ -492,7 +496,7 @@ impl Tool for ComputerScreenshotTool {
                 "additionalProperties": false
             }),
             requires_approval: true,
-            mutates: false,
+            mutates: true,
         }
     }
 
@@ -519,15 +523,13 @@ impl Tool for ComputerScreenshotTool {
         let run = run_local_command("computer.screenshot", &argv, &ctx.cwd, timeout_secs).await?;
         if run.timed_out {
             let _ = tokio::fs::remove_file(&out_path).await;
-            return Ok(ToolOutput::ok(serde_json::json!({
-                "backend": backend.kind_label(),
-                "bin": backend.bin(),
-                "timed_out": true,
-                "bytes": 0,
-                "stdout": run.stdout,
-                "stderr": run.stderr,
-                "truncated": run.truncated,
-            })));
+            // Timeout is an error, never a success-shaped payload.
+            return Err(PrimeCortexError::Tool(format!(
+                "computer.screenshot: backend timed out after {timeout_secs}s and was killed; \
+                 no screenshot was produced at {}: {}",
+                out_path.display(),
+                run.stderr.trim()
+            )));
         }
         if !run.success {
             let _ = tokio::fs::remove_file(&out_path).await;
@@ -654,7 +656,8 @@ impl Tool for ComputerClickTool {
                  Unsupported naming xdotool/DISPLAY — it never fakes a click. \
                  Requires approval: a real click drives the operator's actual \
                  desktop and can hit any visible (including destructive) button. \
-                 mutates=false only means no workspace files change."
+                 mutates=true: the desktop action is an external effect \
+                 (checkpoint/ledger treat the call as mutating)."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -667,7 +670,7 @@ impl Tool for ComputerClickTool {
                 "additionalProperties": false
             }),
             requires_approval: true,
-            mutates: false,
+            mutates: true,
         }
     }
 
@@ -686,18 +689,13 @@ impl Tool for ComputerClickTool {
         let run =
             run_local_command("computer.click", &argv, &ctx.cwd, DEFAULT_TIMEOUT_SECS).await?;
         if run.timed_out {
-            return Ok(ToolOutput::ok(serde_json::json!({
-                "backend": "xdotool",
-                "bin": bin,
-                "x": x,
-                "y": y,
-                "button": button,
-                "argv": argv,
-                "timed_out": true,
-                "stdout": run.stdout,
-                "stderr": run.stderr,
-                "truncated": run.truncated,
-            })));
+            // Timeout is an error: whether the click landed before
+            // the kill is unknowable, so success must never be claimed.
+            return Err(PrimeCortexError::Tool(format!(
+                "computer.click: xdotool timed out after {DEFAULT_TIMEOUT_SECS}s and was killed \
+                 (the click may or may not have landed): {}",
+                run.stderr.trim()
+            )));
         }
         if !run.success {
             return Err(PrimeCortexError::Tool(format!(
@@ -789,8 +787,9 @@ impl Tool for ComputerTypeTool {
                  set and xdotool is in PATH; otherwise honestly Unsupported naming \
                  xdotool/DISPLAY — it never fakes typing. Text is capped at 10000 \
                  characters. Requires approval: typed text goes to whatever window \
-                 has focus on the operator's real desktop. mutates=false only \
-                 means no workspace files change."
+                 has focus on the operator's real desktop. mutates=true: \
+                 typing is an external effect (checkpoint/ledger treat \
+                 the call as mutating)."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -801,7 +800,7 @@ impl Tool for ComputerTypeTool {
                 "additionalProperties": false
             }),
             requires_approval: true,
-            mutates: false,
+            mutates: true,
         }
     }
 
@@ -822,16 +821,14 @@ impl Tool for ComputerTypeTool {
         let argv = type_argv(&bin, &text);
         let run = run_local_command("computer.type", &argv, &ctx.cwd, DEFAULT_TIMEOUT_SECS).await?;
         if run.timed_out {
-            return Ok(ToolOutput::ok(serde_json::json!({
-                "backend": "xdotool",
-                "bin": bin,
-                "chars": text.chars().count(),
-                "argv_tail": argv.iter().skip(1).cloned().collect::<Vec<_>>(),
-                "timed_out": true,
-                "stdout": run.stdout,
-                "stderr": run.stderr,
-                "truncated": run.truncated,
-            })));
+            // Timeout is an error: whether (part of) the text landed
+            // before the kill is unknowable, so success must never
+            // be claimed.
+            return Err(PrimeCortexError::Tool(format!(
+                "computer.type: xdotool timed out after {DEFAULT_TIMEOUT_SECS}s and was killed \
+                 (typed text may be incomplete): {}",
+                run.stderr.trim()
+            )));
         }
         if !run.success {
             return Err(PrimeCortexError::Tool(format!(
@@ -863,6 +860,9 @@ fn libc_setpgid() -> i32 {
 
 #[cfg(unix)]
 fn kill_process_tree(pid: i32) {
+    if pid <= 1 {
+        return;
+    }
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }

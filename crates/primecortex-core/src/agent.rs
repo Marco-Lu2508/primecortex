@@ -1222,7 +1222,15 @@ impl Agent {
                 // over everything; RequireApproval forces the human path.
                 let hook_verdict = self.hooks.pre_tool_use(call, def_for_hook, &ctx.session_id);
                 let mut decision = match &def {
-                    Some(d) => self.cfg.guardrails.decide(d, step, repeats),
+                    // decide_with_args (minimal guardrail-API wiring):
+                    // mutating fs tools on .git/ or checkpoint paths
+                    // need approval even when the definition is ungated.
+                    Some(d) => self.cfg.guardrails.decide_with_args(
+                        d,
+                        Some(&call.arguments),
+                        step,
+                        repeats,
+                    ),
                     None => GuardrailDecision::Deny,
                 };
                 // Hooks compose on top: Block always wins; RequireApproval

@@ -26,7 +26,6 @@
 //! shell); a killed REPL is restarted by the next call (state lost —
 //! reported, never faked).
 
-use super::code_exec::SandboxBackend;
 use super::path::{optional_bool, optional_usize, required_string, truncate_middle};
 use super::scrubbed_env;
 use crate::{Tool, ToolContext};
@@ -311,11 +310,13 @@ impl Tool for ProgrammaticTool {
                 "additionalProperties": false
             }),
             requires_approval: true,
-            // Arbitrary Python can mutate via the REPL; semantically it
-            // mutates. Checkpointing snapshots only tool-argument paths
-            // (fs.write/edit, git.commit) today, so this stays false to
-            // avoid implying a snapshot we cannot take from `code`.
-            mutates: false,
+            // Arbitrary Python in the REPL can mutate the workspace
+            // (and, unsandboxed, beyond it). `mutates=true` makes the
+            // checkpoint/ledger machinery treat the call as mutating;
+            // no argument path exists to snapshot, so the operator
+            // approval remains the real gate — the flag must still
+            // not lie about the effect.
+            mutates: true,
         }
     }
 
@@ -502,7 +503,7 @@ fn run_in_repl(
             "stdout": out_lines.join("\n"),
             "stderr": format!("programmatic call timed out after {}s; REPL session was killed and will respawn on the next call", timeout.as_secs()),
             "truncated": false,
-            "isolation": SandboxBackend::FallbackRlimit { allow_net: true }.kind(),
+            "isolation": "none",
             "spawns": [],
             "restart_note": restart_note,
         })));
@@ -524,7 +525,7 @@ fn run_in_repl(
         "stdout": stdout,
         "stderr": stderr,
         "truncated": stdout_cut || stderr_cut,
-        "isolation": SandboxBackend::FallbackRlimit { allow_net: true }.kind(),
+        "isolation": "none",
         "spawns": serde_json::to_value(&spawns).unwrap_or(serde_json::json!([])),
         "restart_note": restart_note,
     })))

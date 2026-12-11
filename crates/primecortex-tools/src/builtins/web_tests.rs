@@ -110,13 +110,12 @@ async fn spawn_fixture_server() -> String {
 #[tokio::test]
 async fn fetch_html_extracts_text_without_scripts() {
     let base = spawn_fixture_server().await;
-    let tool = WebFetchTool;
+    let tool = WebFetchTool::for_test_allow_private();
     let out = tool
         .run(
             &ctx(),
             serde_json::json!({
                 "url": format!("{base}/page"),
-                "allow_private_localhost": true,
             }),
         )
         .await
@@ -142,13 +141,12 @@ async fn fetch_html_extracts_text_without_scripts() {
 #[tokio::test]
 async fn fetch_follows_redirect_and_passes_plain_text() {
     let base = spawn_fixture_server().await;
-    let tool = WebFetchTool;
+    let tool = WebFetchTool::for_test_allow_private();
     let out = tool
         .run(
             &ctx(),
             serde_json::json!({
                 "url": format!("{base}/redir"),
-                "allow_private_localhost": true,
             }),
         )
         .await
@@ -169,7 +167,6 @@ async fn fetch_follows_redirect_and_passes_plain_text() {
             &ctx(),
             serde_json::json!({
                 "url": format!("{base}/plain"),
-                "allow_private_localhost": true,
             }),
         )
         .await
@@ -181,14 +178,13 @@ async fn fetch_follows_redirect_and_passes_plain_text() {
 #[tokio::test]
 async fn fetch_rejects_binary_and_oversized_bodies() {
     let base = spawn_fixture_server().await;
-    let tool = WebFetchTool;
+    let tool = WebFetchTool::for_test_allow_private();
 
     let err = tool
         .run(
             &ctx(),
             serde_json::json!({
                 "url": format!("{base}/image"),
-                "allow_private_localhost": true,
             }),
         )
         .await
@@ -201,7 +197,6 @@ async fn fetch_rejects_binary_and_oversized_bodies() {
             serde_json::json!({
                 "url": format!("{base}/big"),
                 "max_bytes": 1024,
-                "allow_private_localhost": true,
             }),
         )
         .await
@@ -210,7 +205,7 @@ async fn fetch_rejects_binary_and_oversized_bodies() {
 }
 
 #[tokio::test]
-async fn ssrf_denies_loopback_by_default_and_allows_with_flag() {
+async fn ssrf_denies_loopback_by_default_and_model_arg_cannot_lift_it() {
     let base = spawn_fixture_server().await;
     let tool = WebFetchTool;
 
@@ -218,6 +213,24 @@ async fn ssrf_denies_loopback_by_default_and_allows_with_flag() {
         .run(&ctx(), serde_json::json!({"url": format!("{base}/page")}))
         .await
         .expect_err("loopback fetch without flag must be denied");
+    assert!(
+        matches!(err, PrimeCortexError::PermissionDenied(_)),
+        "got: {err:?}"
+    );
+
+    // The model-controlled escape hatch is gone: even an explicit
+    // `allow_private_localhost: true` argument (no longer in the
+    // schema) is ignored by the production tool at runtime.
+    let err = tool
+        .run(
+            &ctx(),
+            serde_json::json!({
+                "url": format!("{base}/page"),
+                "allow_private_localhost": true,
+            }),
+        )
+        .await
+        .expect_err("loopback fetch with model-supplied flag must still be denied");
     assert!(
         matches!(err, PrimeCortexError::PermissionDenied(_)),
         "got: {err:?}"
@@ -237,31 +250,58 @@ async fn ssrf_denies_loopback_by_default_and_allows_with_flag() {
         "got: {err:?}"
     );
 
-    let out = tool
+    // Only the internal test constructor (never reachable from tool
+    // arguments) widens the guard for loopback fixtures.
+    let out = WebFetchTool::for_test_allow_private()
         .run(
             &ctx(),
             serde_json::json!({
                 "url": format!("{base}/page"),
-                "allow_private_localhost": true,
             }),
         )
         .await
-        .expect("loopback fetch with flag must succeed");
+        .expect("loopback fetch via test constructor must succeed");
     assert_eq!(out.content["status"], serde_json::json!(200));
+}
+
+#[test]
+fn web_tool_schemas_offer_no_ssrf_escape_hatches() {
+    // The model-facing schemas must not advertise the widened-guard
+    // or endpoint-override knobs at all.
+    let fetch_def = WebFetchTool.definition();
+    let fetch_props = fetch_def.parameters["properties"]
+        .as_object()
+        .expect("web.fetch properties");
+    assert!(
+        !fetch_props.contains_key("allow_private_localhost"),
+        "web.fetch schema must not offer allow_private_localhost: {fetch_props:?}"
+    );
+    let search_def = WebSearchTool.definition();
+    let search_props = search_def.parameters["properties"]
+        .as_object()
+        .expect("web.search properties");
+    assert!(
+        !search_props.contains_key("allow_private_localhost"),
+        "web.search schema must not offer allow_private_localhost: {search_props:?}"
+    );
+    assert!(
+        !search_props.contains_key("endpoint"),
+        "web.search schema must not offer an endpoint override: {search_props:?}"
+    );
 }
 
 #[tokio::test]
 async fn search_queries_endpoint_and_caps_results() {
     let base = spawn_fixture_server().await;
-    let tool = WebSearchTool;
+    // Internal test constructor pins the loopback endpoint; tool
+    // arguments carry neither `endpoint` nor a guard-widening flag.
+    let tool = WebSearchTool::for_test_endpoint(base.clone());
 
     let out = tool
         .run(
             &ctx(),
             serde_json::json!({
                 "query": "prime cortex",
-                "endpoint": base,
-                "allow_private_localhost": true,
             }),
         )
         .await
@@ -282,23 +322,52 @@ async fn search_queries_endpoint_and_caps_results() {
             &ctx(),
             serde_json::json!({
                 "query": "prime cortex",
-                "endpoint": base,
                 "limit": 1,
-                "allow_private_localhost": true,
             }),
         )
         .await
         .expect("search with limit must succeed");
     assert_eq!(out.content["results"].as_array().expect("results").len(), 1);
+}
 
-    // The SSRF guard applies to the search endpoint too.
-    let err = tool
-        .run(&ctx(), serde_json::json!({"query": "x", "endpoint": base}))
+#[tokio::test]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "holding the env lock across the awaited run() is the point: \
+              no concurrent test may touch the env meanwhile"
+)]
+async fn search_endpoint_argument_is_ignored_and_env_only() {
+    let base = spawn_fixture_server().await;
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let previous = std::env::var(SEARCH_URL_ENV).ok();
+    // SAFETY: guarded by ENV_LOCK so no other test reads the env
+    // concurrently; the variable is restored before the lock drops.
+    unsafe { std::env::remove_var(SEARCH_URL_ENV) };
+    // Production tool: a model-supplied `endpoint` (and guard flag)
+    // must not reach the loopback fixture — with no env endpoint the
+    // honest outcome is Unsupported, never a fetch to the argument.
+    let err = WebSearchTool
+        .run(
+            &ctx(),
+            serde_json::json!({
+                "query": "x",
+                "endpoint": base,
+                "allow_private_localhost": true,
+            }),
+        )
         .await
-        .expect_err("loopback search endpoint without flag must be denied");
+        .expect_err("endpoint argument must be ignored (env unset -> Unsupported)");
+    if let Some(value) = previous {
+        // SAFETY: still under ENV_LOCK; restoring the original value.
+        unsafe { std::env::set_var(SEARCH_URL_ENV, value) };
+    }
     assert!(
-        matches!(err, PrimeCortexError::PermissionDenied(_)),
+        matches!(err, PrimeCortexError::Unsupported(_)),
         "got: {err:?}"
+    );
+    assert!(
+        format!("{err}").contains(SEARCH_URL_ENV),
+        "must name the env var, got: {err}"
     );
 }
 
@@ -372,6 +441,8 @@ fn ssrf_host_and_ip_classification() {
         "169.254.169.254",
         "100.64.0.1",
         "0.0.0.0",
+        "0.0.0.1",
+        "0.255.255.255",
         "198.18.0.1",
         "240.0.0.1",
         "224.0.0.1",

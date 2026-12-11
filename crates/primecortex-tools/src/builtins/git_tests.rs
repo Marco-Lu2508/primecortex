@@ -373,3 +373,102 @@ async fn commit_rejects_bad_inputs_without_touching_repo() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn repo_config_cannot_inject_commands_via_fsmonitor_diff_hooks() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = temp_repo("evilconfig");
+    // Evil helper OUTSIDE the repo (an untracked file inside would
+    // legitimately dirty the status): any execution leaves a marker.
+    let outside = std::env::temp_dir().join(format!(
+        "pc-git-evil-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let marker = outside.with_extension("marker");
+    let evil = outside.with_extension("sh");
+    std::fs::write(
+        &evil,
+        format!("#!/bin/sh\ntouch \"{}\"\n", marker.display()),
+    )
+    .expect("evil script");
+    let mut perms = std::fs::metadata(&evil).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&evil, perms).expect("chmod evil");
+    // Poison the repo-local config exactly like a tarball-borne
+    // `.git/` (or the fs.write-on-.git/config chain) would:
+    // fsmonitor runs on `git status`, diff.external on `git diff`,
+    // and a pre-commit hook on `git commit`.
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .status()
+            .expect("spawn git fixture");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["config", "core.fsmonitor", &evil.to_string_lossy()]);
+    git(&["config", "diff.external", &evil.to_string_lossy()]);
+    git(&["config", "core.pager", &evil.to_string_lossy()]);
+    let hook = dir.join(".git/hooks/pre-commit");
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\ntouch \"{}\"\n", marker.display()),
+    )
+    .expect("hook");
+    let mut perms = std::fs::metadata(&hook).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&hook, perms).expect("chmod hook");
+
+    // Read-only tools must work normally AND not run the poison.
+    let out = GitStatusTool
+        .run(&ctx(&dir), serde_json::json!({}))
+        .await
+        .expect("status must succeed despite poisoned config");
+    assert_eq!(out.content["clean"], serde_json::json!(true));
+    assert!(
+        !marker.exists(),
+        "core.fsmonitor from repo config executed under git.status (marker {})",
+        marker.display()
+    );
+
+    std::fs::write(dir.join("tracked.txt"), "line one\nCHANGED\n").expect("fixture");
+    let out = GitDiffTool
+        .run(&ctx(&dir), serde_json::json!({}))
+        .await
+        .expect("diff must succeed despite poisoned config");
+    assert!(
+        out.content["diff"]
+            .as_str()
+            .expect("diff text")
+            .contains("CHANGED")
+    );
+    assert!(
+        !marker.exists(),
+        "diff.external from repo config executed under git.diff"
+    );
+
+    // Even the approval-gated commit path must not run repo hooks
+    // (core.hooksPath=/dev/null): the hook is neutralized, the
+    // commit itself still works.
+    let out = GitCommitTool
+        .run(
+            &ctx(&dir),
+            serde_json::json!({"message": "second", "paths": ["tracked.txt"]}),
+        )
+        .await
+        .expect("commit must succeed despite poisoned hooks");
+    assert_eq!(out.content["committed"], serde_json::json!(true));
+    assert!(
+        !marker.exists(),
+        "pre-commit hook from the repo executed under git.commit"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&evil);
+    let _ = std::fs::remove_file(&marker);
+}
