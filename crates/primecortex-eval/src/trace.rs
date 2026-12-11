@@ -11,9 +11,9 @@
 //!   never estimated from text lengths.
 //! - `cached_input_tokens` is `Option` and is `None` whenever the
 //!   provider does not report cached-token counts. As of 2026-12-11
-//!   `ProviderEvent::Done` carries no cache fields at all, so every
-//!   record built today carries `None` here — the slot exists so a
-//!   future cache-aware provider can fill it without a schema break.
+//!   the Anthropic wire reports them (surfaced on
+//!   [`ModelStepFacts::cache_read_tokens`]); every other wire emits
+//!   no cache event, so those records carry honest `None`.
 //! - `model_latency_ms` is harness wall time (dispatch → stream end),
 //!   `Option` only for records constructed by hand without a
 //!   measurement; recorder-built records always carry `Some`.
@@ -59,7 +59,7 @@ pub struct TurnTraceRecord {
     /// `None` when reported none (never estimated).
     pub input_tokens: Option<u64>,
     /// Cached-input tokens when the provider reports them; `None`
-    /// otherwise (all current providers: `None`, see module docs).
+    /// otherwise (all wires except Anthropic today, see module docs).
     pub cached_input_tokens: Option<u64>,
     /// Completion tokens reported by the provider for this step;
     /// `None` when reported none (never estimated).
@@ -129,6 +129,7 @@ pub fn parse_jsonl(text: &str) -> Result<Vec<TurnTraceRecord>, String> {
 struct PendingStep {
     step: usize,
     input_tokens: Option<u32>,
+    cache_read_tokens: Option<u32>,
     output_tokens: Option<u32>,
     finish_reason: String,
     latency_ms: u64,
@@ -151,10 +152,9 @@ struct RecorderState {
 /// tool facts to it, and flushes it when the next step arrives (or
 /// on [`TraceRecorder::finish`]).
 ///
-/// `cached_input_tokens` is always `None` in recorder-built records:
-/// the provider `Done` event carries no cache counts today (see
-/// module docs). When providers grow that field, this is the single
-/// place to map it.
+/// `cached_input_tokens` maps the step facts' `cache_read_tokens`:
+/// `Some` only when the provider reported cache reads for that step
+/// (Anthropic today), honest `None` otherwise.
 #[derive(Debug)]
 pub struct TraceRecorder {
     session_id: String,
@@ -183,9 +183,9 @@ impl TraceRecorder {
                 step: u64::try_from(pending.step).unwrap_or(u64::MAX),
                 model: self.model.clone(),
                 input_tokens: pending.input_tokens.map(u64::from),
-                // No cached-token field exists on ProviderEvent::Done
-                // today — honest None, never derived from input size.
-                cached_input_tokens: None,
+                // Cache reads ride the step facts (Anthropic today);
+                // absent report stays honest None, never derived.
+                cached_input_tokens: pending.cache_read_tokens.map(u64::from),
                 output_tokens: pending.output_tokens.map(u64::from),
                 model_latency_ms: Some(pending.latency_ms),
                 tools: pending.tools,
@@ -216,6 +216,7 @@ impl TurnObserver for TraceRecorder {
         state.pending = Some(PendingStep {
             step: facts.step,
             input_tokens: facts.input_tokens,
+            cache_read_tokens: facts.cache_read_tokens,
             output_tokens: facts.output_tokens,
             finish_reason: facts.finish_reason.clone(),
             latency_ms: facts.latency_ms,
@@ -312,6 +313,7 @@ mod tests {
             step: 0,
             input_tokens: Some(10),
             output_tokens: Some(4),
+            cache_read_tokens: Some(7),
             finish_reason: "tool_calls".to_owned(),
             latency_ms: 2,
         });
@@ -331,6 +333,7 @@ mod tests {
             step: 1,
             input_tokens: None,
             output_tokens: None,
+            cache_read_tokens: None,
             finish_reason: "stop".to_owned(),
             latency_ms: 1,
         });
@@ -340,7 +343,8 @@ mod tests {
         assert_eq!(records[0].model, "fake-model");
         assert_eq!(records[0].input_tokens, Some(10));
         assert_eq!(records[0].output_tokens, Some(4));
-        assert_eq!(records[0].cached_input_tokens, None);
+        // Reported cache read maps through; unreported stays None.
+        assert_eq!(records[0].cached_input_tokens, Some(7));
         assert_eq!(records[0].model_latency_ms, Some(2));
         assert_eq!(records[0].tools.len(), 2);
         assert_eq!(records[0].tools[1].name, "fs.write");
@@ -348,6 +352,7 @@ mod tests {
         assert_eq!(records[0].tools[1].bytes_returned, 30);
         // Second step: unreported tokens stay None, no tools carried over.
         assert_eq!(records[1].input_tokens, None);
+        assert_eq!(records[1].cached_input_tokens, None);
         assert!(records[1].tools.is_empty());
         assert_eq!(records[1].finish_reason, "stop");
         // finish() is idempotent.

@@ -18,7 +18,11 @@
 //! last history block carry
 //! `cache_control: {"type": "ephemeral"}` (at most 3 of Anthropic's 4
 //! breakpoints); unset writes no marker and the
-//! body stays bit-identical. `CompletionRequest::response_format` is
+//! body stays bit-identical. Reported `cache_read_input_tokens` /
+//! `cache_creation_input_tokens` usage fields are surfaced as
+//! [`ProviderEvent::CacheUsage`] just before `Done` (Masterplan 1.3);
+//! when the wire omits them no such event is emitted (honest absence,
+//! never a fabricated zero). `CompletionRequest::response_format` is
 //! **unsupported here and honestly ignored** — the Messages API has no
 //! such field (structured output travels via tool schemas); nothing is
 //! faked onto the wire.
@@ -348,6 +352,10 @@ struct AnthropicState {
     tools: ToolTable,
     input_tokens: Option<u32>,
     output_tokens: Option<u32>,
+    /// `cache_read_input_tokens` as last reported on the wire.
+    cache_read_input_tokens: Option<u32>,
+    /// `cache_creation_input_tokens` as last reported on the wire.
+    cache_creation_input_tokens: Option<u32>,
 }
 
 /// Map one decoded stream event into provider events. The SSE `event:`
@@ -368,6 +376,8 @@ fn parse_event(frame: &SseFrame, state: &mut AnthropicState) -> Vec<Result<Provi
             if let Some(usage) = payload.pointer("/message/usage") {
                 state.input_tokens = usage_u32(usage, "input_tokens");
                 state.output_tokens = usage_u32(usage, "output_tokens");
+                state.cache_read_input_tokens = usage_u32(usage, "cache_read_input_tokens");
+                state.cache_creation_input_tokens = usage_u32(usage, "cache_creation_input_tokens");
             }
             Vec::new()
         }
@@ -453,17 +463,38 @@ fn parse_event(frame: &SseFrame, state: &mut AnthropicState) -> Vec<Result<Provi
                 if let Some(n) = usage_u32(usage, "input_tokens") {
                     state.input_tokens = Some(n);
                 }
+                if let Some(n) = usage_u32(usage, "cache_read_input_tokens") {
+                    state.cache_read_input_tokens = Some(n);
+                }
+                if let Some(n) = usage_u32(usage, "cache_creation_input_tokens") {
+                    state.cache_creation_input_tokens = Some(n);
+                }
             }
             let finish = payload
                 .pointer("/delta/stop_reason")
                 .and_then(|s| s.as_str())
                 .unwrap_or("end_turn")
                 .to_owned();
-            vec![Ok(ProviderEvent::Done {
+            let mut events = Vec::new();
+            // Cache accounting (Masterplan 1.3): emitted only when the
+            // wire actually reported at least one cache field — a
+            // missing field stays `None` inside the event, and a wire
+            // with no cache fields at all emits nothing (the honest
+            // "not reported" signal downstream).
+            if state.cache_read_input_tokens.is_some()
+                || state.cache_creation_input_tokens.is_some()
+            {
+                events.push(Ok(ProviderEvent::CacheUsage {
+                    cache_read_input_tokens: state.cache_read_input_tokens,
+                    cache_creation_input_tokens: state.cache_creation_input_tokens,
+                }));
+            }
+            events.push(Ok(ProviderEvent::Done {
                 finish_reason: canonical_finish_reason(&finish),
                 prompt_tokens: state.input_tokens,
                 completion_tokens: state.output_tokens,
-            })]
+            }));
+            events
         }
         "message_stop" => Vec::new(),
         "error" => {
@@ -543,6 +574,10 @@ impl Provider for AnthropicProvider {
 
     fn default_model(&self) -> &str {
         &self.cfg.model
+    }
+
+    fn prompt_cache_enabled(&self) -> bool {
+        self.prompt_cache_enabled
     }
 
     async fn stream(
@@ -823,6 +858,96 @@ mod tests {
             "tools + system + history breakpoints, within Anthropic's limit of 4: {body}"
         );
         assert!(body.get("response_format").is_none());
+    }
+
+    #[test]
+    fn cache_usage_fixture_parses_read_and_creation() {
+        let mut st = AnthropicState::default();
+        let mut out = Vec::new();
+        out.extend(parse_event(
+            &frame("message_start", r#"{"type":"message_start","message":{"usage":{"input_tokens":100,"output_tokens":1,"cache_read_input_tokens":800,"cache_creation_input_tokens":50}}}"#),
+            &mut st,
+        ));
+        out.extend(parse_event(
+            &frame("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9,"cache_read_input_tokens":800,"cache_creation_input_tokens":50}}"#),
+            &mut st,
+        ));
+        let cache = out.iter().find_map(|e| match e {
+            Ok(ProviderEvent::CacheUsage {
+                cache_read_input_tokens,
+                cache_creation_input_tokens,
+            }) => Some((*cache_read_input_tokens, *cache_creation_input_tokens)),
+            _ => None,
+        });
+        assert_eq!(cache, Some((Some(800), Some(50))));
+        // CacheUsage travels immediately before Done, and the Done
+        // prompt count stays the uncached subset (100), disjoint from
+        // the cache counts — the basis of the cache-rate denominator.
+        let cache_pos = out
+            .iter()
+            .position(|e| matches!(e, Ok(ProviderEvent::CacheUsage { .. })));
+        let done_pos = out
+            .iter()
+            .position(|e| matches!(e, Ok(ProviderEvent::Done { .. })));
+        assert_eq!(cache_pos.map(|p| p + 1), done_pos);
+        assert!(out.iter().any(|e| matches!(
+            e,
+            Ok(ProviderEvent::Done {
+                prompt_tokens: Some(100),
+                completion_tokens: Some(9),
+                ..
+            })
+        )));
+    }
+
+    #[test]
+    fn cache_usage_delta_only_partial_fields_stay_none() {
+        let mut st = AnthropicState::default();
+        let mut out = Vec::new();
+        out.extend(parse_event(
+            &frame("message_start", r#"{"type":"message_start","message":{"usage":{"input_tokens":12,"output_tokens":1}}}"#),
+            &mut st,
+        ));
+        out.extend(parse_event(
+            &frame("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3,"cache_creation_input_tokens":40}}"#),
+            &mut st,
+        ));
+        let cache = out.iter().find_map(|e| match e {
+            Ok(ProviderEvent::CacheUsage {
+                cache_read_input_tokens,
+                cache_creation_input_tokens,
+            }) => Some((*cache_read_input_tokens, *cache_creation_input_tokens)),
+            _ => None,
+        });
+        // Only creation was reported: read stays honest None.
+        assert_eq!(cache, Some((None, Some(40))));
+    }
+
+    #[test]
+    fn missing_cache_fields_emit_no_cache_event() {
+        let mut st = AnthropicState::default();
+        let mut out = Vec::new();
+        out.extend(parse_event(
+            &frame("message_start", r#"{"type":"message_start","message":{"usage":{"input_tokens":21,"output_tokens":1}}}"#),
+            &mut st,
+        ));
+        out.extend(parse_event(
+            &frame("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}"#),
+            &mut st,
+        ));
+        assert!(
+            !out.iter()
+                .any(|e| matches!(e, Ok(ProviderEvent::CacheUsage { .. }))),
+            "absent wire fields must not fabricate a cache event: {out:?}"
+        );
+        assert!(out.iter().any(|e| matches!(
+            e,
+            Ok(ProviderEvent::Done {
+                prompt_tokens: Some(21),
+                completion_tokens: Some(9),
+                ..
+            })
+        )));
     }
 
     #[test]

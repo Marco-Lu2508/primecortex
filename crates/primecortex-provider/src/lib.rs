@@ -55,6 +55,21 @@ pub enum ProviderEvent {
         /// Total output tokens, when reported.
         completion_tokens: Option<u32>,
     },
+    /// Cache accounting for this step, when the wire reports it
+    /// (Masterplan 1.3). Emitted immediately before [`ProviderEvent::Done`]
+    /// by wires that know the numbers — today only the Anthropic
+    /// Messages wire (`cache_read_input_tokens` /
+    /// `cache_creation_input_tokens` in its usage object). Wires without
+    /// cache reporting emit no such event at all: absence means "not
+    /// reported" (honest `None` downstream), never an implicit zero.
+    /// [`UsageAccounting::observe`] folds it into [`Usage`]; the agent
+    /// loop also surfaces the read count on its step facts.
+    CacheUsage {
+        /// Input tokens served from the prompt cache, when reported.
+        cache_read_input_tokens: Option<u32>,
+        /// Input tokens written into the prompt cache, when reported.
+        cache_creation_input_tokens: Option<u32>,
+    },
 }
 
 /// A tool call as streamed by a provider.
@@ -190,14 +205,31 @@ fn cache_enabled_from(value: Option<&str>) -> bool {
 /// Providers report usage per turn on [`ProviderEvent::Done`]; callers fold
 /// events into this counter (see [`UsageAccounting::record`]) so a session
 /// totals prompt/completion tokens even when individual turns omit them.
+/// Cache counts fold in from [`ProviderEvent::CacheUsage`] events the same
+/// way (Masterplan 1.3); only wires that report them (today: Anthropic)
+/// move the cache fields — every other wire leaves them at zero with
+/// `cache_turns_reported == 0`, which [`Usage::cache_rate`] reads as
+/// "no data", never as a measured 0%.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Usage {
-    /// Sum of reported prompt (input) tokens.
+    /// Sum of reported prompt (input) tokens. On the Anthropic wire this
+    /// is the *uncached* input subset (`input_tokens` excludes the cache
+    /// read/creation counts, which travel separately below).
     pub prompt_tokens: u64,
     /// Sum of reported completion (output) tokens.
     pub completion_tokens: u64,
     /// Turns that reported usage in at least one direction.
     pub turns_reported: u64,
+    /// Sum of reported `cache_read_input_tokens` across steps that
+    /// reported cache usage (Anthropic today; 0 elsewhere).
+    pub cache_read_input_tokens: u64,
+    /// Sum of reported `cache_creation_input_tokens` across steps that
+    /// reported cache usage (Anthropic today; 0 elsewhere).
+    pub cache_creation_input_tokens: u64,
+    /// Steps that reported at least one cache field. `0` means no wire
+    /// in this accounting ever reported cache numbers — the honest
+    /// "unknown" state behind [`Usage::cache_rate`] returning `None`.
+    pub cache_turns_reported: u64,
 }
 
 impl Usage {
@@ -215,13 +247,51 @@ impl Usage {
         self.prompt_tokens += u64::from(prompt_tokens.unwrap_or(0));
         self.completion_tokens += u64::from(completion_tokens.unwrap_or(0));
     }
+
+    /// Fold one step's cache usage into the totals. A step counts as
+    /// cache-reported when at least one of the two fields is present;
+    /// a missing field contributes zero to its own sum but does not
+    /// hide the step's other reported field.
+    pub fn add_cache(
+        &mut self,
+        cache_read_input_tokens: Option<u32>,
+        cache_creation_input_tokens: Option<u32>,
+    ) {
+        if cache_read_input_tokens.is_some() || cache_creation_input_tokens.is_some() {
+            self.cache_turns_reported += 1;
+        }
+        self.cache_read_input_tokens += u64::from(cache_read_input_tokens.unwrap_or(0));
+        self.cache_creation_input_tokens += u64::from(cache_creation_input_tokens.unwrap_or(0));
+    }
+
+    /// Cache-read share of all input tokens processed:
+    /// `read / (read + uncached + creation)`, where `uncached` is
+    /// [`Usage::prompt_tokens`] (on Anthropic — the only wire reporting
+    /// cache counts today — `input_tokens` is exactly that uncached
+    /// subset, disjoint from read/creation).
+    ///
+    /// Returns `None` when no step ever reported cache usage or the
+    /// denominator is zero — "unknown", never a faked 0.0.
+    #[must_use]
+    pub fn cache_rate(&self) -> Option<f64> {
+        if self.cache_turns_reported == 0 {
+            return None;
+        }
+        let denominator =
+            self.cache_read_input_tokens + self.prompt_tokens + self.cache_creation_input_tokens;
+        if denominator == 0 {
+            return None;
+        }
+        Some(self.cache_read_input_tokens as f64 / denominator as f64)
+    }
 }
 
 /// Accumulates usage from a stream of [`ProviderEvent`]s.
 ///
 /// Feed every event through [`UsageAccounting::observe`]; `Done` events
-/// fold their token counts into [`UsageAccounting::usage`]. Non-`Done`
-/// events are ignored by design (they carry no usage).
+/// fold their token counts and `CacheUsage` events their cache counts
+/// into [`UsageAccounting::usage`]. All other events are ignored by
+/// design (they carry no usage).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct UsageAccounting {
     usage: Usage,
@@ -236,19 +306,33 @@ impl UsageAccounting {
                 prompt_tokens: 0,
                 completion_tokens: 0,
                 turns_reported: 0,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+                cache_turns_reported: 0,
             },
         }
     }
 
     /// Observe one provider event.
     pub fn observe(&mut self, event: &ProviderEvent) {
-        if let ProviderEvent::Done {
-            prompt_tokens,
-            completion_tokens,
-            ..
-        } = event
-        {
-            self.usage.add(*prompt_tokens, *completion_tokens);
+        match event {
+            ProviderEvent::Done {
+                prompt_tokens,
+                completion_tokens,
+                ..
+            } => {
+                self.usage.add(*prompt_tokens, *completion_tokens);
+            }
+            ProviderEvent::CacheUsage {
+                cache_read_input_tokens,
+                cache_creation_input_tokens,
+            } => {
+                self.usage
+                    .add_cache(*cache_read_input_tokens, *cache_creation_input_tokens);
+            }
+            ProviderEvent::TextDelta(_)
+            | ProviderEvent::ThinkingDelta(_)
+            | ProviderEvent::ToolCall(_) => {}
         }
     }
 
@@ -260,11 +344,7 @@ impl UsageAccounting {
 
     /// Reset to zero.
     pub fn reset(&mut self) {
-        self.usage = Usage {
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            turns_reported: 0,
-        };
+        self.usage = Usage::default();
     }
 }
 
@@ -285,6 +365,17 @@ pub trait Provider: Send + Sync {
     fn slug(&self) -> &str;
     /// Default model id for this provider.
     fn default_model(&self) -> &str;
+
+    /// Whether this provider writes prompt-cache breakpoints whose TTL
+    /// a keepalive request could renew (Masterplan 1.3). Default
+    /// `false`: only the Anthropic wire opts in (its
+    /// `PRIMECORTEX_PROMPT_CACHE=1` ephemeral `cache_control`
+    /// breakpoints expire after 5 minutes). OpenAI-compatible
+    /// `prompt_cache_key` routing is a hint, not a TTL breakpoint
+    /// contract, so it honestly stays `false` here.
+    fn prompt_cache_enabled(&self) -> bool {
+        false
+    }
 
     /// Stream one assistant turn.
     async fn stream(
@@ -350,6 +441,63 @@ mod tests {
         assert_eq!(u.turns_reported, 2);
         a.reset();
         assert_eq!(a.usage().total(), 0);
+    }
+
+    #[test]
+    fn usage_cache_accounting_and_rate() {
+        let mut a = UsageAccounting::new();
+        // No wire reported cache usage yet: rate is unknown (None),
+        // never a faked zero.
+        a.observe(&ProviderEvent::Done {
+            finish_reason: "stop".into(),
+            prompt_tokens: Some(100),
+            completion_tokens: Some(4),
+        });
+        assert_eq!(a.usage().cache_turns_reported, 0);
+        assert_eq!(a.usage().cache_rate(), None);
+
+        // Anthropic-shaped step: uncached 100 (Done), read 800 +
+        // creation 50 (CacheUsage just before Done).
+        a.observe(&ProviderEvent::CacheUsage {
+            cache_read_input_tokens: Some(800),
+            cache_creation_input_tokens: Some(50),
+        });
+        a.observe(&ProviderEvent::Done {
+            finish_reason: "stop".into(),
+            prompt_tokens: Some(100),
+            completion_tokens: Some(4),
+        });
+        let u = a.usage();
+        assert_eq!(u.cache_read_input_tokens, 800);
+        assert_eq!(u.cache_creation_input_tokens, 50);
+        assert_eq!(u.cache_turns_reported, 1);
+        // Rate uses cumulative prompt (200 uncached over both steps):
+        // 800 / (800 + 200 + 50).
+        let rate = u.cache_rate().expect("cache data present");
+        assert!((rate - 800.0 / 1050.0).abs() < 1e-12, "rate {rate}");
+
+        // A cache event with both fields absent folds nothing and does
+        // not count as a reported step.
+        a.observe(&ProviderEvent::CacheUsage {
+            cache_read_input_tokens: None,
+            cache_creation_input_tokens: None,
+        });
+        assert_eq!(a.usage().cache_turns_reported, 1);
+        assert_eq!(a.usage().cache_read_input_tokens, 800);
+        a.reset();
+        assert_eq!(a.usage().cache_rate(), None);
+    }
+
+    #[test]
+    fn cache_rate_requires_data_and_nonzero_denominator() {
+        let mut u = Usage::default();
+        assert_eq!(u.cache_rate(), None);
+        u.add_cache(Some(0), Some(0));
+        assert_eq!(u.cache_turns_reported, 1);
+        // Reported, but every input count is zero: still no rate.
+        assert_eq!(u.cache_rate(), None);
+        u.add(Some(10), None);
+        assert_eq!(u.cache_rate(), Some(0.0));
     }
 
     #[test]
