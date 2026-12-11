@@ -13,6 +13,8 @@
 //!   PRIMECORTEX_DATA_DIR (session/memory/skills/schedule storage root)
 //!   PRIMECORTEX_TELEGRAM_BOT_TOKEN / _ALLOWED_CHAT_IDS / _API_BASE (`telegram` gateway only)
 //!   PRIMECORTEX_TRIFECTA (off|confirm|block; lethal-trifecta egress policy, default confirm)
+//!   PRIMECORTEX_VERIFY_FILTER=1 (opt-in fast verify: `verify:`-marked cargo test runs via shell.run become filtered --lib runs; see shell.run tool description)
+//!   PRIMECORTEX_SHARED_CARGO_TARGET (opt-in: sets CARGO_TARGET_DIR for shell.run children to this path)
 //!
 //! Without an API key the binary uses the deterministic fake provider
 //! so every command works offline in tests.
