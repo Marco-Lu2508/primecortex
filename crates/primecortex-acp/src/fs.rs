@@ -7,11 +7,13 @@
 //! calls to the host over the same wire: it sends an agent→client
 //! request and awaits the answer. When the host does **not**
 //! advertise them (the common case today — Dirigent does not yet),
-//! tools run locally exactly as before. The host contract:
+//! tools run locally exactly as before. The host contract (ACP v1
+//! wire shape — field names matter, SDK clients deserialize
+//! strictly):
 //!
-//! - `fs/read_text_file` params `{ absolutePath }` → `{ content }`
+//! - `fs/read_text_file` params `{ path, sessionId }` → `{ content }`
 //!   (or a JSON-RPC error, surfaced to the model as a tool error).
-//! - `fs/write_text_file` params `{ absolutePath, content }` → `{}`
+//! - `fs/write_text_file` params `{ path, sessionId, content }` → `{}`
 //!   (or an error).
 //!
 //! Honest limits: the callback carries absolute host paths (the
@@ -19,6 +21,9 @@
 //! delegate (`fs.edit` stays local — it needs read-modify-write
 //! atomicity the two-call round-trip cannot guarantee), and the
 //! in-process fallback without a wire is always local tools.
+//! Waiters are bounded by a call timeout and are removed from the
+//! pending table on answer, timeout, session cancel/close/delete,
+//! wire EOF, or caller-future drop (a RAII guard) — no leaks.
 
 use async_trait::async_trait;
 use primecortex_tools::{Tool, ToolContext, ToolRegistry};
@@ -47,6 +52,31 @@ pub struct HostFsBridge {
     wire: StdMutex<Option<crate::server::WireWriter>>,
     read_advertised: StdMutex<bool>,
     write_advertised: StdMutex<bool>,
+    call_timeout: StdMutex<std::time::Duration>,
+}
+
+/// Default bound for one host-fs round-trip. A host that never
+/// answers must not hang the (single, gate-serialized) turn — and
+/// with it the whole ACP instance — forever.
+pub const DEFAULT_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// RAII cleanup for one pending waiter: removed from the table when
+/// the awaiting future is dropped (core cancels a tool dispatch by
+/// dropping its future) or when the call times out — paths where
+/// `resolve` never runs. Disarmed once the answer arrived (the
+/// entry is already gone then; removal would be a no-op anyway).
+struct PendingGuard {
+    bridge: Arc<HostFsBridge>,
+    request_id: String,
+    armed: bool,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.bridge.remove_pending(&self.request_id);
+        }
+    }
 }
 
 impl HostFsBridge {
@@ -59,6 +89,93 @@ impl HostFsBridge {
             wire: StdMutex::new(None),
             read_advertised: StdMutex::new(false),
             write_advertised: StdMutex::new(false),
+            call_timeout: StdMutex::new(DEFAULT_CALL_TIMEOUT),
+        }
+    }
+
+    /// Bound one host-fs round-trip (tests use short values; `0`
+    /// restores a zero timeout — callers should pass a real bound).
+    pub fn set_call_timeout(&self, timeout: std::time::Duration) {
+        match self.call_timeout.lock() {
+            Ok(mut guard) => *guard = timeout,
+            Err(poisoned) => *poisoned.into_inner() = timeout,
+        }
+    }
+
+    fn call_timeout(&self) -> std::time::Duration {
+        match self.call_timeout.lock() {
+            Ok(guard) => *guard,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
+    }
+
+    /// Remove one pending waiter (if present), discarding its
+    /// sender: the awaiting side observes a dropped waiter. Used by
+    /// the RAII `PendingGuard`.
+    fn remove_pending(&self, request_id: &str) {
+        match self.pending.lock() {
+            Ok(mut guard) => {
+                guard.remove(request_id);
+            }
+            Err(poisoned) => {
+                poisoned.into_inner().remove(request_id);
+            }
+        }
+    }
+
+    /// Number of live pending waiters (leak diagnostics/tests).
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        match self.pending.lock() {
+            Ok(guard) => guard.len(),
+            Err(poisoned) => poisoned.into_inner().len(),
+        }
+    }
+
+    /// Answer every pending waiter of `session_id` with an error
+    /// and remove them (session cancel/close/delete paths: the
+    /// awaiting tool call fails instead of hanging/leaking).
+    pub fn drop_pending_for(&self, session_id: &str) {
+        let drained: Vec<oneshot::Sender<FsAnswer>> = {
+            let mut guard = match self.pending.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let keys: Vec<String> = guard
+                .iter()
+                .filter(|(_, (sid, _))| sid == session_id)
+                .map(|(key, _)| key.clone())
+                .collect();
+            keys.iter()
+                .filter_map(|key| guard.remove(key))
+                .map(|(_, sender)| sender)
+                .collect()
+        };
+        for sender in drained {
+            let _ = sender.send(FsAnswer::Err(
+                "host fs waiter cancelled (session cancelled/closed/deleted)".to_owned(),
+            ));
+        }
+    }
+
+    /// Detach the wire and answer every pending waiter with an
+    /// error (transport EOF: no answer can arrive anymore).
+    pub fn clear_wire(&self) {
+        match self.wire.lock() {
+            Ok(mut guard) => *guard = None,
+            Err(poisoned) => *poisoned.into_inner() = None,
+        }
+        let drained: Vec<oneshot::Sender<FsAnswer>> = {
+            let mut guard = match self.pending.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.drain().map(|(_, (_, sender))| sender).collect()
+        };
+        for sender in drained {
+            let _ = sender.send(FsAnswer::Err(
+                "host fs waiter dropped (wire closed)".to_owned(),
+            ));
         }
     }
 
@@ -144,7 +261,7 @@ impl HostFsBridge {
     }
 
     async fn call_host(
-        &self,
+        self: &Arc<Self>,
         session_id: &str,
         method: &str,
         params: serde_json::Value,
@@ -170,27 +287,49 @@ impl HostFsBridge {
                     .insert(request_id.clone(), (session_id.to_owned(), sender));
             }
         }
+        // RAII: whichever path leaves without an answer (timeout
+        // below, or this future dropped by a cancelled dispatch),
+        // the pending entry is removed on drop — no leaked waiters.
+        let mut guard = PendingGuard {
+            bridge: Arc::clone(self),
+            request_id: request_id.clone(),
+            armed: true,
+        };
         writer(serde_json::json!({
             "jsonrpc": "2.0",
             "id": request_id,
             "method": method,
             "params": params,
         }));
-        match receiver.await {
-            Ok(answer) => Ok(answer),
-            Err(_) => Err(PrimeCortexError::Tool(format!(
+        match tokio::time::timeout(self.call_timeout(), receiver).await {
+            Ok(Ok(answer)) => {
+                guard.armed = false;
+                Ok(answer)
+            }
+            Ok(Err(_)) => Err(PrimeCortexError::Tool(format!(
                 "host fs {method}: waiter dropped (session ended?)"
+            ))),
+            Err(_elapsed) => Err(PrimeCortexError::Tool(format!(
+                "host fs {method}: timed out after {:?} waiting for host answer",
+                self.call_timeout()
             ))),
         }
     }
 
     /// `fs/read_text_file` on the host for `absolute_path`.
-    pub async fn read_text_file(&self, session_id: &str, absolute_path: &str) -> Result<String> {
+    pub async fn read_text_file(
+        self: &Arc<Self>,
+        session_id: &str,
+        absolute_path: &str,
+    ) -> Result<String> {
         match self
             .call_host(
                 session_id,
                 "fs/read_text_file",
-                serde_json::json!({ "absolutePath": absolute_path }),
+                // ACP v1 wire shape: `path` (the absolute host path),
+                // never `absolutePath` — strict SDK clients fail to
+                // deserialize the latter (Dirigent audit H2).
+                serde_json::json!({ "path": absolute_path, "sessionId": session_id }),
             )
             .await?
         {
@@ -211,7 +350,7 @@ impl HostFsBridge {
 
     /// `fs/write_text_file` on the host.
     pub async fn write_text_file(
-        &self,
+        self: &Arc<Self>,
         session_id: &str,
         absolute_path: &str,
         content: &str,
@@ -220,7 +359,7 @@ impl HostFsBridge {
             .call_host(
                 session_id,
                 "fs/write_text_file",
-                serde_json::json!({ "absolutePath": absolute_path, "content": content }),
+                serde_json::json!({ "path": absolute_path, "sessionId": session_id, "content": content }),
             )
             .await?
         {
@@ -414,10 +553,7 @@ mod tests {
                 .cloned()
                 .unwrap_or(serde_json::json!({}));
             let result = if method == "fs/read_text_file" {
-                let path = params
-                    .get("absolutePath")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
                 let content = files_writer
                     .lock()
                     .ok()
@@ -426,7 +562,7 @@ mod tests {
                 serde_json::json!({ "content": content })
             } else if method == "fs/write_text_file" {
                 let path = params
-                    .get("absolutePath")
+                    .get("path")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_owned();
@@ -513,6 +649,96 @@ mod tests {
             wire.iter()
                 .any(|f| f.get("method").and_then(|m| m.as_str()) == Some("fs/write_text_file"))
         );
+        // Wire shape (ACP v1): {path, sessionId} — never absolutePath.
+        let read_frame = wire
+            .iter()
+            .find(|f| f.get("method").and_then(|m| m.as_str()) == Some("fs/read_text_file"))
+            .expect("read frame");
+        assert_eq!(
+            read_frame.pointer("/params/path").and_then(|p| p.as_str()),
+            Some("/ws/hosted.txt")
+        );
+        assert_eq!(
+            read_frame
+                .pointer("/params/sessionId")
+                .and_then(|p| p.as_str()),
+            Some("s1")
+        );
+        assert!(
+            read_frame.pointer("/params/absolutePath").is_none(),
+            "no absolutePath on the wire: {read_frame}"
+        );
+        let write_frame = wire
+            .iter()
+            .find(|f| f.get("method").and_then(|m| m.as_str()) == Some("fs/write_text_file"))
+            .expect("write frame");
+        assert_eq!(
+            write_frame.pointer("/params/path").and_then(|p| p.as_str()),
+            Some("/ws/out.txt")
+        );
+        assert_eq!(
+            write_frame
+                .pointer("/params/sessionId")
+                .and_then(|p| p.as_str()),
+            Some("s1")
+        );
+        assert!(
+            write_frame.pointer("/params/absolutePath").is_none(),
+            "no absolutePath on the wire: {write_frame}"
+        );
+    }
+
+    #[tokio::test]
+    async fn host_fs_waiter_timeout_cancel_and_drop_cleanup() {
+        // Wire that records requests but never answers.
+        let bridge: SharedHostFs = Arc::new(HostFsBridge::new());
+        bridge.set_call_timeout(std::time::Duration::from_millis(60));
+        bridge.set_wire(Arc::new(|_| {}));
+
+        async fn wait_pending(bridge: &SharedHostFs, want: usize) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while bridge.pending_count() != want {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "pending={} want {want}",
+                    bridge.pending_count()
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+
+        // Timeout: the waiter is removed, the call errors honestly.
+        let err = bridge
+            .read_text_file("s1", "/ws/x.txt")
+            .await
+            .expect_err("never-answering host must time out");
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert_eq!(
+            bridge.pending_count(),
+            0,
+            "timeout must not leak the waiter"
+        );
+
+        // Session cancel path: drop_pending_for answers the waiter.
+        let b = Arc::clone(&bridge);
+        let handle = tokio::spawn(async move { b.read_text_file("s1", "/ws/y.txt").await });
+        wait_pending(&bridge, 1).await;
+        bridge.drop_pending_for("s1");
+        let err = handle
+            .await
+            .expect("join")
+            .expect_err("cancelled waiter errors");
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert_eq!(bridge.pending_count(), 0);
+
+        // Dropped future (core cancels a dispatch by dropping it):
+        // the RAII guard removes the pending entry.
+        let b = Arc::clone(&bridge);
+        let handle = tokio::spawn(async move { b.read_text_file("s1", "/ws/z.txt").await });
+        wait_pending(&bridge, 1).await;
+        handle.abort();
+        let _ = handle.await;
+        assert_eq!(bridge.pending_count(), 0, "dropped future must not leak");
     }
 
     #[tokio::test]

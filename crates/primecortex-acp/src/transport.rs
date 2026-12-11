@@ -224,8 +224,36 @@ mod tests {
             )
         };
         let mut client_read = client_read_end;
+        // Sequential round-trips (like a real client): the transport
+        // dispatches requests concurrently, so the prompt must only
+        // be sent after the session/new answer arrived.
         client_write_end
-            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"s1\",\"prompt\":\"run it\"}}\n")
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/new\",\"params\":{\"sessionId\":\"s1\",\"cwd\":\"/tmp\"}}\n")
+            .await
+            .expect("write session/new");
+        {
+            let mut buf = vec![0u8; 8192];
+            let mut got = String::new();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !got.contains("\"id\":9") {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "no session/new answer; got: {got}"
+                );
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(200),
+                    client_read.read(&mut buf),
+                )
+                .await
+                {
+                    Ok(Ok(n)) => got.push_str(&String::from_utf8_lossy(&buf[..n])),
+                    Ok(Err(e)) => panic!("read: {e}"),
+                    Err(_) => {}
+                }
+            }
+        }
+        client_write_end
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"pc-s1\",\"prompt\":\"run it\"}}\n")
             .await
             .expect("write prompt");
 
@@ -451,8 +479,36 @@ mod host_fs_transport_tests {
             .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,\"writeTextFile\":true}}}}\n")
             .await
             .expect("write initialize");
+        // Sequential round-trips (like a real client): session/new
+        // answer first, then the prompt (the transport dispatches
+        // requests concurrently, so pipelining would race).
         client_write_end
-            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"s1\",\"prompt\":\"read it\"}}\n")
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/new\",\"params\":{\"sessionId\":\"s1\",\"cwd\":\"/ws\"}}\n")
+            .await
+            .expect("write session/new");
+        {
+            let mut buf = vec![0u8; 8192];
+            let mut got = String::new();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !got.contains("\"id\":9") {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "no session/new answer; got: {got}"
+                );
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(200),
+                    client_read.read(&mut buf),
+                )
+                .await
+                {
+                    Ok(Ok(n)) => got.push_str(&String::from_utf8_lossy(&buf[..n])),
+                    Ok(Err(e)) => panic!("read: {e}"),
+                    Err(_) => {}
+                }
+            }
+        }
+        client_write_end
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"pc-s1\",\"prompt\":\"read it\"}}\n")
             .await
             .expect("write prompt");
 
@@ -492,7 +548,7 @@ mod host_fs_transport_tests {
                         {
                             pending_request = Some((
                                 id.to_owned(),
-                                v.pointer("/params/absolutePath")
+                                v.pointer("/params/path")
                                     .and_then(|p| p.as_str())
                                     .unwrap_or("")
                                     .to_owned(),
@@ -534,6 +590,19 @@ mod host_fs_transport_tests {
             "host fs callback must have been asked: {collected}"
         );
         assert!(done, "prompt must complete after host read: {collected}");
+        // Wire shape (ACP v1): {path, sessionId}, never absolutePath.
+        assert!(
+            !collected.contains("absolutePath"),
+            "host-fs must not send absolutePath: {collected}"
+        );
+        assert!(
+            collected.contains("\"path\":\"/ws/hosted.txt\""),
+            "host-fs path field: {collected}"
+        );
+        assert!(
+            collected.contains("\"sessionId\":\"pc-s1\""),
+            "host-fs sessionId field: {collected}"
+        );
         assert!(
             collected.contains("hostFs") || collected.contains("\"readTextFile\":true"),
             "initialize _meta must report hostFs: {collected}"

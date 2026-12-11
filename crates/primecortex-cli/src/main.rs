@@ -377,11 +377,21 @@ fn build_acp_server(
     // (routing config, else the env-key live provider unless `--fake`).
     let authenticated = load_routing_config(flags).ok().flatten().is_some()
         || (!flags.fake && live_config(flags.model.as_deref()).is_some());
+    // Context-window size for ACP `usage_update` (same precedence as
+    // the compactor budget: flag, else env). Without this the
+    // server's size stays 0 on the binary path and `usage_update`
+    // is never sent; with it, the notification carries real numbers.
+    let context_window_tokens = flags
+        .max_context_tokens
+        .or_else(|| env_nonempty("PRIMECORTEX_MAX_CONTEXT_TOKENS").and_then(|v| v.parse().ok()))
+        .unwrap_or(0);
     let server = match build_compactor(flags) {
         Some(compactor) => AcpServer::new_with_compactor(provider, tools, cfg, cwd, compactor),
         None => AcpServer::new(provider, tools, cfg, cwd),
     };
-    server.with_authenticated(authenticated)
+    server
+        .with_authenticated(authenticated)
+        .with_context_window_tokens(context_window_tokens)
 }
 
 fn registry() -> Arc<ToolRegistry> {
