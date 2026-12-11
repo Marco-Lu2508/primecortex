@@ -38,6 +38,12 @@
 //! `loop_guard_stopped: true` / `stop_reason() == "loop_guard"`
 //! (an honest outcome, never silent looping until the step budget).
 //!
+//! Parallel read-only dispatch (Masterplan 1.5): read-only calls of
+//! one batch (definition `!mutates && !requires_approval`, composed
+//! decision Allow) run concurrently in bounded chunks; results land
+//! in original batch order and every gate/approval/ledger/checkpoint
+//! semantic of the serial path is preserved (see the dispatch site).
+//!
 //! Quiet stop: a turn that ends (normal stop, no error, not
 //! cancelled) with empty/whitespace-only text, no executed tool
 //! calls is classified `quiet_stop` — `finished_cleanly` is `false`
@@ -409,6 +415,10 @@ pub const LOOP_GUARD_NUDGE_AT: usize = 3;
 /// Loop-guard abort threshold: at the Nth identical call the turn
 /// aborts (`loop_guard_stopped`, `stop_reason() == "loop_guard"`).
 pub const LOOP_GUARD_ABORT_AT: usize = 5;
+/// Bounded concurrency for parallel read-only dispatch (Masterplan
+/// 1.5): consecutive parallel-eligible calls of one batch run in
+/// chunks of at most this many concurrent tool executions.
+pub const MAX_PARALLEL_TOOL_CONCURRENCY: usize = 8;
 
 /// Deterministic loop-guard nudge text fed to the model as the
 /// tool result for a repeated identical call.
@@ -2392,39 +2402,94 @@ impl Agent {
             if paging_budget.is_some() {
                 defs.extend(crate::paging::page_tool_definitions());
             }
-            for call in &calls {
+
+            // --- Parallel read-only dispatch (Masterplan 1.5) ---
+            //
+            // Phase 1 evaluates every synchronous per-call gate of
+            // this batch in ORIGINAL order — cancel check, malformed
+            // arguments, loop-guard counting (nudge/abort), guardrail
+            // decision, PreToolUse hook, lethal-trifecta gate — and
+            // classifies each call `Prepared`. Phase 2 then walks the
+            // batch in original order executing: Immediate results are
+            // already determined (never dispatched, never counted
+            // executed); consecutive Parallel calls (definition
+            // `!mutates && !requires_approval`, composed decision
+            // Allow, not the agent-local paging tools) dispatch
+            // concurrently in bounded chunks via `dispatch_observed`
+            // (for `!mutates` that IS `dispatch_with_ledger`: no
+            // checkpoint snapshot, no effect-ledger row, executed);
+            // everything else keeps the exact serial path (snapshot,
+            // ledger, approval ask) in batch order. Results, hooks,
+            // provenance and `tools_run` accounting are applied in
+            // Phase 2 batch order, so completion order can never
+            // leak into history. Loop-guard counts are taken in
+            // Phase 1 in batch order — identical calls count exactly
+            // as in the old serial loop.
+            //
+            // Trifecta subtlety: Phase-1 decisions precede every
+            // result of this batch, while the serial loop decided
+            // call i AFTER call i-1's result had poisoned provenance.
+            // `note_tool_result` is a pure name+args function, so a
+            // tentative provenance clone seeded with the note of
+            // every may-dispatch call (Allow or NeedsApproval)
+            // reproduces the serial decisions; for approval-/
+            // ledger-gated calls that then never dispatch it can
+            // only over-approximate (trifecta intervenes earlier) —
+            // the fail-safe direction, never a loosened gate.
+            enum Prepared {
+                /// Result already determined in Phase 1; never
+                /// dispatched. `run_post` keeps the old split:
+                /// denied/blocked outputs were post-processed
+                /// (PostToolUse + provenance + error marks), the
+                /// malformed/nudged continue-paths were not.
+                Immediate {
+                    call_idx: usize,
+                    content: serde_json::Value,
+                    is_error: bool,
+                    run_post: bool,
+                    mark_recovered: bool,
+                    nudged: bool,
+                    loop_count: usize,
+                    paths_len: usize,
+                },
+                /// Read-only, decision Allow: may run concurrently
+                /// with neighbouring Parallel calls.
+                Parallel { call_idx: usize, paths_len: usize },
+                /// Mutating / approval-gated / paging: exact old
+                /// serial path (snapshot → approval → ledger →
+                /// dispatch) in Phase 2 batch order.
+                Serial {
+                    call_idx: usize,
+                    decision: GuardrailDecision,
+                    mutates: bool,
+                    paths_len: usize,
+                },
+                /// Loop-guard abort at this call: Phase 2 closes
+                /// this and every remaining call with the abort text.
+                Abort { call_idx: usize, count: usize },
+                /// Cancel observed in Phase 1 at this call: Phase 2
+                /// closes this and every remaining call cancelled.
+                CancelFrom { call_idx: usize },
+            }
+            let prepared_call_idx = |item: &Prepared| match item {
+                Prepared::Immediate { call_idx, .. }
+                | Prepared::Parallel { call_idx, .. }
+                | Prepared::Serial { call_idx, .. }
+                | Prepared::Abort { call_idx, .. }
+                | Prepared::CancelFrom { call_idx } => *call_idx,
+            };
+
+            // Phase 1: serial gate evaluation in batch order.
+            let mut prepared: Vec<Prepared> = Vec::with_capacity(calls.len());
+            let mut tentative_provenance = provenance;
+            for (call_idx, call) in calls.iter().enumerate() {
                 // State-retrieval query input: paths this turn's tool
                 // arguments have touched so far (on-error point (b)
                 // signature; collected before any error branch can fire).
                 paths_from_json_value(&call.arguments, &ctx.cwd, &mut turn_touched_paths);
                 if cancel.is_cancelled() {
-                    // Remaining calls in this batch never ran: record an
-                    // error result each so history stays well-formed.
-                    for remaining in calls.iter().skip_while(|c| !std::ptr::eq(*c, call)) {
-                        history.push(Message {
-                            role: Role::Tool,
-                            content: vec![ContentPart::ToolResult {
-                                tool_call_id: remaining.id.clone(),
-                                name: remaining.name.clone(),
-                                content: serde_json::json!({
-                                    "error": format!("tool {} cancelled", remaining.name)
-                                }),
-                                is_error: true,
-                            }],
-                        });
-                    }
-                    self.notify_sink(history, ctx, step)?;
-                    return Ok(TurnOutcome {
-                        text: all_text,
-                        tools_run,
-                        steps: step,
-                        finished_cleanly: false,
-                        usage: usage.usage(),
-                        cancelled: true,
-                        self_refine_rounds: 0,
-                        quiet_stop: false,
-                        loop_guard_stopped: false,
-                    });
+                    prepared.push(Prepared::CancelFrom { call_idx });
+                    break;
                 }
                 // Malformed tool JSON is NEVER dispatched: providers
                 // mark truncated/corrupt argument strings (see
@@ -2435,8 +2500,6 @@ impl Agent {
                 // the loop guard.
                 if let Some(raw_detail) = malformed_arguments_detail(&call.arguments) {
                     let shown: String = raw_detail.chars().take(200).collect();
-                    turn_tool_error = true;
-                    recovered_tool_error = true;
                     let text = if shown.is_empty() {
                         format!(
                             "tool {} not dispatched: arguments missing or null \
@@ -2450,28 +2513,20 @@ impl Agent {
                             call.name
                         )
                     };
-                    if !state_on_error_done {
-                        state_on_error_done = true;
-                        self.state_hint_for_error(
-                            &text,
-                            &ctx.cwd,
-                            &turn_touched_paths,
-                            &mut dynamic_context,
-                            &mut injected_memory_ids,
-                        );
-                    }
-                    history.push(Message {
-                        role: Role::Tool,
-                        content: vec![ContentPart::ToolResult {
-                            tool_call_id: call.id.clone(),
-                            name: call.name.clone(),
-                            content: serde_json::json!({ "error": text }),
-                            is_error: true,
-                        }],
+                    prepared.push(Prepared::Immediate {
+                        call_idx,
+                        content: serde_json::json!({ "error": text }),
+                        is_error: true,
+                        run_post: false,
+                        mark_recovered: true,
+                        nudged: false,
+                        loop_count: 0,
+                        paths_len: turn_touched_paths.len(),
                     });
                     continue;
                 }
                 paths_from_json_value(&call.arguments, &ctx.cwd, &mut turn_touched_paths);
+                let paths_len = turn_touched_paths.len();
                 let sig = (call.name.clone(), call.arguments.to_string());
                 if last_call_sig.as_ref() == Some(&sig) {
                     repeats += 1;
@@ -2486,9 +2541,7 @@ impl Agent {
                 // the 3rd identical call the call is NOT dispatched:
                 // the model gets a deterministic nudge as tool result
                 // and can change approach. At the 5th identical call
-                // the turn aborts honestly (`loop_guard_stopped`),
-                // with sink notified and reflection pooled as
-                // failure — never silent looping to the step budget.
+                // the turn aborts honestly (`loop_guard_stopped`).
                 // Nudged/aborted calls are not added to `tools_run`
                 // (that list holds calls actually executed).
                 let loop_count = {
@@ -2499,86 +2552,24 @@ impl Agent {
                     *entry
                 };
                 if loop_count >= LOOP_GUARD_ABORT_AT {
-                    let abort_text = loop_guard_abort_text(&call.name, loop_count);
-                    if let Some(observer) = &self.observer {
-                        observer.on_loop_guard(&call.name, loop_count);
-                    }
-                    for remaining in calls.iter().skip_while(|c| !std::ptr::eq(*c, call)) {
-                        history.push(Message {
-                            role: Role::Tool,
-                            content: vec![ContentPart::ToolResult {
-                                tool_call_id: remaining.id.clone(),
-                                name: remaining.name.clone(),
-                                content: serde_json::json!({ "error": abort_text.clone() }),
-                                is_error: true,
-                            }],
-                        });
-                    }
-                    if !all_text.is_empty() && !all_text.ends_with('\n') {
-                        all_text.push('\n');
-                    }
-                    all_text.push_str(&abort_text);
-                    self.notify_sink(history, ctx, step + 1)?;
-                    self.reflect_after_turn(
-                        history,
-                        ctx,
-                        crate::reflect::TurnSignal {
-                            finished_cleanly: false,
-                            cancelled: false,
-                            steps_exhausted: false,
-                            tool_errors: true,
-                            tools_executed: tools_run.len(),
-                            loop_guard_stopped: true,
-                            quiet_stop: false,
-                            explicit_outcome: self.cfg.explicit_outcome_signal,
-                            user_correction,
-                            steps: step + 1,
-                            loop_guard_nudged,
-                            recovered_tool_error,
-                            task_p50_steps: None,
-                        },
-                        &injected_memory_ids,
-                        &active_playbook_ids,
-                    )
-                    .await;
-                    return Ok(TurnOutcome {
-                        text: all_text,
-                        tools_run,
-                        steps: step + 1,
-                        finished_cleanly: false,
-                        usage: usage.usage(),
-                        cancelled: false,
-                        self_refine_rounds: 0,
-                        quiet_stop: false,
-                        loop_guard_stopped: true,
+                    prepared.push(Prepared::Abort {
+                        call_idx,
+                        count: loop_count,
                     });
+                    break;
                 }
                 if loop_count >= LOOP_GUARD_NUDGE_AT {
-                    turn_tool_error = true;
-                    loop_guard_nudged = true;
-                    if !state_on_error_done {
-                        state_on_error_done = true;
-                        self.state_hint_for_error(
-                            &loop_guard_nudge_text(&call.name, loop_count),
-                            &ctx.cwd,
-                            &turn_touched_paths,
-                            &mut dynamic_context,
-                            &mut injected_memory_ids,
-                        );
-                    }
-                    if let Some(observer) = &self.observer {
-                        observer.on_loop_guard(&call.name, loop_count);
-                    }
-                    history.push(Message {
-                        role: Role::Tool,
-                        content: vec![ContentPart::ToolResult {
-                            tool_call_id: call.id.clone(),
-                            name: call.name.clone(),
-                            content: serde_json::json!({
-                                "error": loop_guard_nudge_text(&call.name, loop_count)
-                            }),
-                            is_error: true,
-                        }],
+                    prepared.push(Prepared::Immediate {
+                        call_idx,
+                        content: serde_json::json!({
+                            "error": loop_guard_nudge_text(&call.name, loop_count)
+                        }),
+                        is_error: true,
+                        run_post: false,
+                        mark_recovered: false,
+                        nudged: true,
+                        loop_count,
+                        paths_len,
                     });
                     continue;
                 }
@@ -2620,9 +2611,17 @@ impl Agent {
                 // egress tool is called => confirm (human path) or
                 // block per PRIMECORTEX_TRIFECTA. Budget/hook denies
                 // above already won; nothing here can loosen them.
+                // Evaluated against the tentative provenance (see the
+                // Phase-1 note above) so an earlier same-batch
+                // untrusted result already counts, exactly as the
+                // serial loop saw it.
                 let mut trifecta_block_reason: Option<String> = None;
                 if decision != GuardrailDecision::Deny {
-                    match self.cfg.guardrails.trifecta_action(&provenance, &call.name) {
+                    match self
+                        .cfg
+                        .guardrails
+                        .trifecta_action(&tentative_provenance, &call.name)
+                    {
                         crate::guardrails::TrifectaAction::Allow => {}
                         crate::guardrails::TrifectaAction::Confirm
                             if decision == GuardrailDecision::Allow =>
@@ -2636,125 +2635,106 @@ impl Agent {
                         crate::guardrails::TrifectaAction::Confirm => {}
                     }
                 }
-                let mut dispatched = false;
-                // `executed` = the registry/page dispatch function was
-                // actually entered (ledger-blocked, denied, blocked,
-                // unapproved and nudged calls are NOT executed and
-                // must not land in `tools_run` / quiet-stop logic).
-                let mut executed = false;
-                let output = match (&decision, &hook_block_reason) {
-                    (_, Some(reason)) => primecortex_types::ToolOutput::error(format!(
-                        "tool {} blocked by hook: {reason}",
-                        call.name
-                    )),
-                    (GuardrailDecision::Allow, _) => {
-                        self.snapshot_before_dispatch(
-                            ctx,
-                            call,
-                            def.as_ref().is_some_and(|d| d.mutates),
-                        );
-                        let (out, ran) = self
-                            .dispatch_with_ledger(
-                                ctx,
-                                call,
-                                &cancel,
-                                def.as_ref().is_some_and(|d| d.mutates),
-                                ledger_turn_index,
-                                &mut ledger_call_index,
-                            )
-                            .await;
-                        dispatched = ran;
-                        executed = ran;
-                        out
-                    }
-                    (GuardrailDecision::NeedsApproval, _) => {
-                        let approved = self.ask_approval(ctx, call, &cancel).await;
-                        if cancel.is_cancelled() {
-                            history.push(Message {
-                                role: Role::Tool,
-                                content: vec![ContentPart::ToolResult {
-                                    tool_call_id: call.id.clone(),
-                                    name: call.name.clone(),
-                                    content: serde_json::json!({
-                                        "error": format!("tool {} cancelled", call.name)
-                                    }),
-                                    is_error: true,
-                                }],
-                            });
-                            self.notify_sink(history, ctx, step)?;
-                            return Ok(TurnOutcome {
-                                text: all_text,
-                                tools_run,
-                                steps: step,
-                                finished_cleanly: false,
-                                usage: usage.usage(),
-                                cancelled: true,
-                                self_refine_rounds: 0,
-                                quiet_stop: false,
-                                loop_guard_stopped: false,
-                            });
-                        }
-                        if approved {
-                            self.snapshot_before_dispatch(
-                                ctx,
-                                call,
-                                def.as_ref().is_some_and(|d| d.mutates),
-                            );
-                            let (out, ran) = self
-                                .dispatch_with_ledger(
-                                    ctx,
-                                    call,
-                                    &cancel,
-                                    def.as_ref().is_some_and(|d| d.mutates),
-                                    ledger_turn_index,
-                                    &mut ledger_call_index,
-                                )
-                                .await;
-                            dispatched = ran;
-                            executed = ran;
-                            out
-                        } else {
-                            primecortex_types::ToolOutput::error(format!(
-                                "tool {} was not approved by the user",
-                                call.name
-                            ))
-                        }
-                    }
-                    (GuardrailDecision::Deny, _) => {
-                        primecortex_types::ToolOutput::error(match &trifecta_block_reason {
-                            Some(reason) => {
-                                format!(
-                                    "tool {} blocked by lethal-trifecta policy: {reason}",
-                                    call.name
-                                )
-                            }
-                            None => format!(
-                                "tool {} denied by guardrails (step budget or repeat limit)",
-                                call.name
-                            ),
-                        })
-                    }
-                };
-                if cancel.is_cancelled() {
-                    // Dispatch was cut short mid-tool: the output above is
-                    // the synthetic cancelled error from dispatch_observed
-                    // (or an approval race); record it and stop the turn.
-                    // Only a call whose dispatch was actually entered
-                    // counts as executed.
-                    if executed {
-                        tools_run.push(call.name.clone());
-                    }
-                    history.push(Message {
-                        role: Role::Tool,
-                        content: vec![ContentPart::ToolResult {
-                            tool_call_id: call.id.clone(),
-                            name: call.name.clone(),
-                            content: output.content,
-                            is_error: output.is_error,
-                        }],
+                // Tentative provenance note for LATER calls of this
+                // batch (name+args only — see Phase-1 note above).
+                if decision != GuardrailDecision::Deny {
+                    tentative_provenance.note_tool_result(
+                        &call.name,
+                        Some(&call.arguments),
+                        &ctx.cwd,
+                    );
+                }
+                if let Some(reason) = &hook_block_reason {
+                    prepared.push(Prepared::Immediate {
+                        call_idx,
+                        content: primecortex_types::ToolOutput::error(format!(
+                            "tool {} blocked by hook: {reason}",
+                            call.name
+                        ))
+                        .content,
+                        is_error: true,
+                        run_post: true,
+                        mark_recovered: true,
+                        nudged: false,
+                        loop_count: 0,
+                        paths_len,
                     });
-                    // Remaining batch calls never ran.
-                    for remaining in calls.iter().skip_while(|c| !std::ptr::eq(*c, call)).skip(1) {
+                    continue;
+                }
+                match decision {
+                    GuardrailDecision::Deny => {
+                        prepared.push(Prepared::Immediate {
+                            call_idx,
+                            content: primecortex_types::ToolOutput::error(
+                                match &trifecta_block_reason {
+                                    Some(reason) => format!(
+                                        "tool {} blocked by lethal-trifecta policy: {reason}",
+                                        call.name
+                                    ),
+                                    None => format!(
+                                        "tool {} denied by guardrails (step budget or repeat limit)",
+                                        call.name
+                                    ),
+                                },
+                            )
+                            .content,
+                            is_error: true,
+                            run_post: true,
+                            mark_recovered: true,
+                            nudged: false,
+                            loop_count: 0,
+                            paths_len,
+                        });
+                    }
+                    // Parallel-eligible: read-only by definition
+                    // (`!mutates && !requires_approval`), composed
+                    // decision Allow (no hook/trifecta approval or
+                    // block), and not an agent-local paging tool
+                    // (those mutate paged_state under a lock — the
+                    // lock serialises them anyway, and their order
+                    // vs. page rendering must stay exact).
+                    GuardrailDecision::Allow
+                        if def
+                            .as_ref()
+                            .is_some_and(|d| !d.mutates && !d.requires_approval)
+                            && !matches!(
+                                call.name.as_str(),
+                                "memory.page_in" | "memory.page_out"
+                            ) =>
+                    {
+                        prepared.push(Prepared::Parallel {
+                            call_idx,
+                            paths_len,
+                        });
+                    }
+                    other => {
+                        prepared.push(Prepared::Serial {
+                            call_idx,
+                            decision: other,
+                            mutates: def.as_ref().is_some_and(|d| d.mutates),
+                            paths_len,
+                        });
+                    }
+                }
+            }
+
+            // Phase 2: execute in ORIGINAL batch order. Parallel runs
+            // overlap only their tool executions; every result,
+            // hook, provenance note and `tools_run` entry lands in
+            // batch order, so the transcript is identical to the
+            // serial loop's (modulo wall-clock).
+            let mut pidx = 0usize;
+            while pidx < prepared.len() {
+                let idx = pidx;
+                // Cancel between items (e.g. fired by a synchronous
+                // hook): close every not-yet-resulted call honestly,
+                // as the old loop-top cancel check did. Immediate
+                // items are exempt: Phase 1 already applied the
+                // cancel-before-malformed order for them, and their
+                // processing is synchronous (no await to race).
+                if cancel.is_cancelled() && !matches!(prepared[idx], Prepared::Immediate { .. }) {
+                    let from = prepared_call_idx(&prepared[idx]);
+                    for remaining in &calls[from..] {
                         history.push(Message {
                             role: Role::Tool,
                             content: vec![ContentPart::ToolResult {
@@ -2780,57 +2760,421 @@ impl Agent {
                         loop_guard_stopped: false,
                     });
                 }
-                if output.is_error {
-                    turn_tool_error = true;
-                    recovered_tool_error = true;
-                    if !state_on_error_done {
-                        state_on_error_done = true;
-                        let raw_error = tool_content_error_text(&output.content);
-                        self.state_hint_for_error(
-                            &raw_error,
-                            &ctx.cwd,
-                            &turn_touched_paths,
+                match &prepared[idx] {
+                    Prepared::Immediate {
+                        call_idx,
+                        content,
+                        is_error,
+                        run_post,
+                        mark_recovered,
+                        nudged,
+                        loop_count,
+                        paths_len,
+                    } => {
+                        let call = &calls[*call_idx];
+                        if *nudged && let Some(observer) = &self.observer {
+                            observer.on_loop_guard(&call.name, *loop_count);
+                        }
+                        self.finish_tool_result(
+                            ctx,
+                            call,
+                            content.clone(),
+                            *is_error,
+                            false,
+                            false,
+                            *run_post,
+                            *mark_recovered,
+                            *nudged,
+                            history,
+                            &mut tools_run,
+                            &mut turn_tool_error,
+                            &mut recovered_tool_error,
+                            &mut loop_guard_nudged,
+                            &mut state_on_error_done,
+                            &turn_touched_paths[..*paths_len],
                             &mut dynamic_context,
                             &mut injected_memory_ids,
+                            &mut provenance,
                         );
+                        pidx += 1;
+                    }
+                    Prepared::Parallel { .. } => {
+                        let mut run_end = idx + 1;
+                        while run_end < prepared.len()
+                            && matches!(prepared[run_end], Prepared::Parallel { .. })
+                        {
+                            run_end += 1;
+                        }
+                        let run = &prepared[idx..run_end];
+                        // Bounded-parallel dispatch: chunks of at most
+                        // MAX_PARALLEL_TOOL_CONCURRENCY concurrent
+                        // `dispatch_observed` futures (join_all keeps
+                        // input order). Each future honours the shared
+                        // cancel token via its own select, so a cancel
+                        // drops every in-flight tool promptly — no
+                        // orphan executions, no missing results.
+                        let mut outputs: Vec<(primecortex_types::ToolOutput, bool)> =
+                            Vec::with_capacity(run.len());
+                        for chunk in run.chunks(MAX_PARALLEL_TOOL_CONCURRENCY) {
+                            if cancel.is_cancelled() && !outputs.is_empty() {
+                                // Cancel landed between chunks: later
+                                // calls never entered dispatch (not
+                                // executed), mirroring the serial
+                                // loop-top check.
+                                for item in chunk {
+                                    let name = calls[prepared_call_idx(item)].name.clone();
+                                    outputs.push((
+                                        primecortex_types::ToolOutput::error(format!(
+                                            "tool {name} cancelled"
+                                        )),
+                                        false,
+                                    ));
+                                }
+                                continue;
+                            }
+                            let futs = chunk.iter().map(|item| {
+                                self.dispatch_observed(
+                                    ctx,
+                                    &calls[prepared_call_idx(item)],
+                                    &cancel,
+                                )
+                            });
+                            for output in futures::future::join_all(futs).await {
+                                outputs.push((output, true));
+                            }
+                        }
+                        if cancel.is_cancelled() {
+                            // Mid-run cancel: every dispatched call
+                            // gets its (cancelled) result, later calls
+                            // were never dispatched and get the same
+                            // cancelled close; remaining batch calls
+                            // are closed cancelled too. No result
+                            // corpses, tools_run counts only entered
+                            // dispatches.
+                            for (item, (output, executed)) in run.iter().zip(outputs.iter()) {
+                                let call = &calls[prepared_call_idx(item)];
+                                if *executed {
+                                    tools_run.push(call.name.clone());
+                                }
+                                history.push(Message {
+                                    role: Role::Tool,
+                                    content: vec![ContentPart::ToolResult {
+                                        tool_call_id: call.id.clone(),
+                                        name: call.name.clone(),
+                                        content: output.content.clone(),
+                                        is_error: output.is_error,
+                                    }],
+                                });
+                            }
+                            let from = prepared_call_idx(run.last().expect("run non-empty")) + 1;
+                            for remaining in &calls[from..] {
+                                history.push(Message {
+                                    role: Role::Tool,
+                                    content: vec![ContentPart::ToolResult {
+                                        tool_call_id: remaining.id.clone(),
+                                        name: remaining.name.clone(),
+                                        content: serde_json::json!({
+                                            "error": format!("tool {} cancelled", remaining.name)
+                                        }),
+                                        is_error: true,
+                                    }],
+                                });
+                            }
+                            self.notify_sink(history, ctx, step)?;
+                            return Ok(TurnOutcome {
+                                text: all_text,
+                                tools_run,
+                                steps: step,
+                                finished_cleanly: false,
+                                usage: usage.usage(),
+                                cancelled: true,
+                                self_refine_rounds: 0,
+                                quiet_stop: false,
+                                loop_guard_stopped: false,
+                            });
+                        }
+                        for (item, (output, executed)) in run.iter().zip(outputs) {
+                            let (call_idx, paths_len) = match item {
+                                Prepared::Parallel {
+                                    call_idx,
+                                    paths_len,
+                                } => (*call_idx, *paths_len),
+                                _ => unreachable!("run contains only Parallel items"),
+                            };
+                            let call = &calls[call_idx];
+                            self.finish_tool_result(
+                                ctx,
+                                call,
+                                output.content,
+                                output.is_error,
+                                executed,
+                                true,
+                                true,
+                                true,
+                                false,
+                                history,
+                                &mut tools_run,
+                                &mut turn_tool_error,
+                                &mut recovered_tool_error,
+                                &mut loop_guard_nudged,
+                                &mut state_on_error_done,
+                                &turn_touched_paths[..paths_len],
+                                &mut dynamic_context,
+                                &mut injected_memory_ids,
+                                &mut provenance,
+                            );
+                        }
+                        pidx = run_end;
+                    }
+                    Prepared::Serial {
+                        call_idx,
+                        decision,
+                        mutates,
+                        paths_len,
+                    } => {
+                        let call_idx = *call_idx;
+                        let paths_len = *paths_len;
+                        let call = &calls[call_idx];
+                        // `executed` = the registry/page dispatch function was
+                        // actually entered (ledger-blocked, denied, blocked,
+                        // unapproved and nudged calls are NOT executed and
+                        // must not land in `tools_run` / quiet-stop logic).
+                        let mut dispatched = false;
+                        let mut executed = false;
+                        let output = match decision {
+                            GuardrailDecision::Allow => {
+                                self.snapshot_before_dispatch(ctx, call, *mutates);
+                                let (out, ran) = self
+                                    .dispatch_with_ledger(
+                                        ctx,
+                                        call,
+                                        &cancel,
+                                        *mutates,
+                                        ledger_turn_index,
+                                        &mut ledger_call_index,
+                                    )
+                                    .await;
+                                dispatched = ran;
+                                executed = ran;
+                                out
+                            }
+                            GuardrailDecision::NeedsApproval => {
+                                let approved = self.ask_approval(ctx, call, &cancel).await;
+                                if cancel.is_cancelled() {
+                                    history.push(Message {
+                                        role: Role::Tool,
+                                        content: vec![ContentPart::ToolResult {
+                                            tool_call_id: call.id.clone(),
+                                            name: call.name.clone(),
+                                            content: serde_json::json!({
+                                                "error": format!("tool {} cancelled", call.name)
+                                            }),
+                                            is_error: true,
+                                        }],
+                                    });
+                                    self.notify_sink(history, ctx, step)?;
+                                    return Ok(TurnOutcome {
+                                        text: all_text,
+                                        tools_run,
+                                        steps: step,
+                                        finished_cleanly: false,
+                                        usage: usage.usage(),
+                                        cancelled: true,
+                                        self_refine_rounds: 0,
+                                        quiet_stop: false,
+                                        loop_guard_stopped: false,
+                                    });
+                                }
+                                if approved {
+                                    self.snapshot_before_dispatch(ctx, call, *mutates);
+                                    let (out, ran) = self
+                                        .dispatch_with_ledger(
+                                            ctx,
+                                            call,
+                                            &cancel,
+                                            *mutates,
+                                            ledger_turn_index,
+                                            &mut ledger_call_index,
+                                        )
+                                        .await;
+                                    dispatched = ran;
+                                    executed = ran;
+                                    out
+                                } else {
+                                    primecortex_types::ToolOutput::error(format!(
+                                        "tool {} was not approved by the user",
+                                        call.name
+                                    ))
+                                }
+                            }
+                            // Unreachable by construction (Deny is
+                            // classified Immediate in Phase 1); kept
+                            // as the old denied output, never executed.
+                            GuardrailDecision::Deny => {
+                                primecortex_types::ToolOutput::error(format!(
+                                    "tool {} denied by guardrails (step budget or repeat limit)",
+                                    call.name
+                                ))
+                            }
+                        };
+                        if cancel.is_cancelled() {
+                            // Dispatch was cut short mid-tool: the output above is
+                            // the synthetic cancelled error from dispatch_observed
+                            // (or an approval race); record it and stop the turn.
+                            // Only a call whose dispatch was actually entered
+                            // counts as executed.
+                            if executed {
+                                tools_run.push(call.name.clone());
+                            }
+                            history.push(Message {
+                                role: Role::Tool,
+                                content: vec![ContentPart::ToolResult {
+                                    tool_call_id: call.id.clone(),
+                                    name: call.name.clone(),
+                                    content: output.content,
+                                    is_error: output.is_error,
+                                }],
+                            });
+                            // Remaining batch calls never ran.
+                            for remaining in &calls[call_idx + 1..] {
+                                history.push(Message {
+                                    role: Role::Tool,
+                                    content: vec![ContentPart::ToolResult {
+                                        tool_call_id: remaining.id.clone(),
+                                        name: remaining.name.clone(),
+                                        content: serde_json::json!({
+                                            "error": format!("tool {} cancelled", remaining.name)
+                                        }),
+                                        is_error: true,
+                                    }],
+                                });
+                            }
+                            self.notify_sink(history, ctx, step)?;
+                            return Ok(TurnOutcome {
+                                text: all_text,
+                                tools_run,
+                                steps: step,
+                                finished_cleanly: false,
+                                usage: usage.usage(),
+                                cancelled: true,
+                                self_refine_rounds: 0,
+                                quiet_stop: false,
+                                loop_guard_stopped: false,
+                            });
+                        }
+                        self.finish_tool_result(
+                            ctx,
+                            call,
+                            output.content,
+                            output.is_error,
+                            executed,
+                            dispatched,
+                            true,
+                            true,
+                            false,
+                            history,
+                            &mut tools_run,
+                            &mut turn_tool_error,
+                            &mut recovered_tool_error,
+                            &mut loop_guard_nudged,
+                            &mut state_on_error_done,
+                            &turn_touched_paths[..paths_len],
+                            &mut dynamic_context,
+                            &mut injected_memory_ids,
+                            &mut provenance,
+                        );
+                        pidx += 1;
+                    }
+                    Prepared::Abort { call_idx, count } => {
+                        let call = &calls[*call_idx];
+                        if let Some(observer) = &self.observer {
+                            observer.on_loop_guard(&call.name, *count);
+                        }
+                        let abort_text = loop_guard_abort_text(&call.name, *count);
+                        for remaining in &calls[*call_idx..] {
+                            history.push(Message {
+                                role: Role::Tool,
+                                content: vec![ContentPart::ToolResult {
+                                    tool_call_id: remaining.id.clone(),
+                                    name: remaining.name.clone(),
+                                    content: serde_json::json!({ "error": abort_text.clone() }),
+                                    is_error: true,
+                                }],
+                            });
+                        }
+                        if !all_text.is_empty() && !all_text.ends_with('\n') {
+                            all_text.push('\n');
+                        }
+                        all_text.push_str(&abort_text);
+                        self.notify_sink(history, ctx, step + 1)?;
+                        self.reflect_after_turn(
+                            history,
+                            ctx,
+                            crate::reflect::TurnSignal {
+                                finished_cleanly: false,
+                                cancelled: false,
+                                steps_exhausted: false,
+                                tool_errors: true,
+                                tools_executed: tools_run.len(),
+                                loop_guard_stopped: true,
+                                quiet_stop: false,
+                                explicit_outcome: self.cfg.explicit_outcome_signal,
+                                user_correction,
+                                steps: step + 1,
+                                loop_guard_nudged,
+                                recovered_tool_error,
+                                task_p50_steps: None,
+                            },
+                            &injected_memory_ids,
+                            &active_playbook_ids,
+                        )
+                        .await;
+                        return Ok(TurnOutcome {
+                            text: all_text,
+                            tools_run,
+                            steps: step + 1,
+                            finished_cleanly: false,
+                            usage: usage.usage(),
+                            cancelled: false,
+                            self_refine_rounds: 0,
+                            quiet_stop: false,
+                            loop_guard_stopped: true,
+                        });
+                    }
+                    Prepared::CancelFrom { call_idx } => {
+                        // Phase 1 observed the cancel here. Items
+                        // before it were already processed above in
+                        // order; close this call and the rest.
+                        // (The loop-top cancel check normally fires
+                        // first; this arm keeps the classification
+                        // total.)
+                        for remaining in &calls[*call_idx..] {
+                            history.push(Message {
+                                role: Role::Tool,
+                                content: vec![ContentPart::ToolResult {
+                                    tool_call_id: remaining.id.clone(),
+                                    name: remaining.name.clone(),
+                                    content: serde_json::json!({
+                                        "error": format!("tool {} cancelled", remaining.name)
+                                    }),
+                                    is_error: true,
+                                }],
+                            });
+                        }
+                        self.notify_sink(history, ctx, step)?;
+                        return Ok(TurnOutcome {
+                            text: all_text,
+                            tools_run,
+                            steps: step,
+                            finished_cleanly: false,
+                            usage: usage.usage(),
+                            cancelled: true,
+                            self_refine_rounds: 0,
+                            quiet_stop: false,
+                            loop_guard_stopped: false,
+                        });
                     }
                 }
-                // Executed-only `tools_run`: denied/blocked/unapproved/
-                // ledger-blocked/nudged calls never reach this list, so
-                // the quiet-stop classification below (and every other
-                // consumer) sees only tools that actually ran.
-                if executed {
-                    tools_run.push(call.name.clone());
-                }
-                // PostToolUse hooks may replace the content; secrets are
-                // redacted regardless (fail-closed default in the notifier).
-                let final_content =
-                    self.hooks
-                        .post_tool_use(call, &output.content.clone(), output.is_error);
-                // Provenance marker + turn tracking: results of
-                // untrusted-class tools (web/browser/MCP, reads outside
-                // the workspace) are labelled as data-not-instructions
-                // and poison the trifecta context for later egress.
-                let final_content = if dispatched
-                    && crate::guardrails::is_untrusted_result_tool(
-                        &call.name,
-                        Some(&call.arguments),
-                        &ctx.cwd,
-                    ) {
-                    provenance.note_tool_result(&call.name, Some(&call.arguments), &ctx.cwd);
-                    crate::guardrails::mark_untrusted_content(final_content)
-                } else {
-                    final_content
-                };
-                history.push(Message {
-                    role: Role::Tool,
-                    content: vec![ContentPart::ToolResult {
-                        tool_call_id: call.id.clone(),
-                        name: call.name.clone(),
-                        content: final_content,
-                        is_error: output.is_error,
-                    }],
-                });
             }
         }
 
@@ -3210,6 +3554,99 @@ impl Agent {
             observer.on_tool_call_timed(&timed_facts(&output));
         }
         output
+    }
+
+    /// Post-dispatch bookkeeping for one tool result, applied in
+    /// batch order (serial and parallel paths share this verbatim):
+    /// error learning marks + first-error state hint, executed-only
+    /// `tools_run` accounting, PostToolUse hook + redaction,
+    /// trifecta provenance noting/marker, history append.
+    /// `run_post=false` reproduces the malformed/nudged
+    /// continue-path (no PostToolUse, no provenance marking);
+    /// `mark_recovered=false` + `nudged=true` reproduces the
+    /// loop-guard nudge marks (turn error + nudge, no recovered mark).
+    #[allow(clippy::too_many_arguments)]
+    fn finish_tool_result(
+        &self,
+        ctx: &ToolContext,
+        call: &ToolCall,
+        content: serde_json::Value,
+        is_error: bool,
+        executed: bool,
+        dispatched: bool,
+        run_post: bool,
+        mark_recovered: bool,
+        nudged: bool,
+        history: &mut Vec<Message>,
+        tools_run: &mut Vec<String>,
+        turn_tool_error: &mut bool,
+        recovered_tool_error: &mut bool,
+        loop_guard_nudged: &mut bool,
+        state_on_error_done: &mut bool,
+        touched_paths: &[String],
+        dynamic_context: &mut String,
+        injected_memory_ids: &mut Vec<String>,
+        provenance: &mut crate::guardrails::TurnProvenance,
+    ) {
+        if is_error {
+            *turn_tool_error = true;
+            if mark_recovered {
+                *recovered_tool_error = true;
+            }
+            if nudged {
+                *loop_guard_nudged = true;
+            }
+            if !*state_on_error_done {
+                *state_on_error_done = true;
+                let raw_error = tool_content_error_text(&content);
+                self.state_hint_for_error(
+                    &raw_error,
+                    &ctx.cwd,
+                    touched_paths,
+                    dynamic_context,
+                    injected_memory_ids,
+                );
+            }
+        }
+        // Executed-only `tools_run`: denied/blocked/unapproved/
+        // ledger-blocked/nudged calls never reach this list, so
+        // the quiet-stop classification below (and every other
+        // consumer) sees only tools that actually ran.
+        if executed {
+            tools_run.push(call.name.clone());
+        }
+        // PostToolUse hooks may replace the content; secrets are
+        // redacted regardless (fail-closed default in the notifier).
+        let final_content = if run_post {
+            let final_content = self.hooks.post_tool_use(call, &content, is_error);
+            // Provenance marker + turn tracking: results of
+            // untrusted-class tools (web/browser/MCP, reads outside
+            // the workspace) are labelled as data-not-instructions
+            // and poison the trifecta context for later egress.
+            if dispatched
+                && crate::guardrails::is_untrusted_result_tool(
+                    &call.name,
+                    Some(&call.arguments),
+                    &ctx.cwd,
+                )
+            {
+                provenance.note_tool_result(&call.name, Some(&call.arguments), &ctx.cwd);
+                crate::guardrails::mark_untrusted_content(final_content)
+            } else {
+                final_content
+            }
+        } else {
+            content
+        };
+        history.push(Message {
+            role: Role::Tool,
+            content: vec![ContentPart::ToolResult {
+                tool_call_id: call.id.clone(),
+                name: call.name.clone(),
+                content: final_content,
+                is_error,
+            }],
+        });
     }
 
     /// The attached session store for the tool-effect ledger, when
@@ -3886,6 +4323,410 @@ mod tests {
             1,
             "exactly the egress call asked a human"
         );
+    }
+
+    // --- pc13: parallel read-only dispatch (Masterplan 1.5) ---
+
+    /// Provider replaying one whole batch of tool calls per round
+    /// (empty round = plain text finish).
+    struct BatchScriptProvider {
+        rounds: Mutex<std::collections::VecDeque<Vec<primecortex_provider::ToolCallRequest>>>,
+    }
+
+    #[async_trait]
+    impl Provider for BatchScriptProvider {
+        fn slug(&self) -> &str {
+            "batch-scripted"
+        }
+        fn default_model(&self) -> &str {
+            "batch-scripted-model"
+        }
+        async fn stream(
+            &self,
+            _req: CompletionRequest,
+        ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>>
+        {
+            let batch = self
+                .rounds
+                .lock()
+                .expect("script lock")
+                .pop_front()
+                .unwrap_or_default();
+            let mut events = Vec::new();
+            if batch.is_empty() {
+                events.push(Ok(ProviderEvent::TextDelta("after".to_owned())));
+            }
+            for call in &batch {
+                events.push(Ok(ProviderEvent::ToolCall(call.clone())));
+            }
+            events.push(Ok(ProviderEvent::Done {
+                finish_reason: "stop".to_owned(),
+                prompt_tokens: Some(1),
+                completion_tokens: Some(1),
+            }));
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    fn batch_scripted(
+        rounds: Vec<Vec<primecortex_provider::ToolCallRequest>>,
+    ) -> BatchScriptProvider {
+        BatchScriptProvider {
+            rounds: Mutex::new(rounds.into_iter().collect()),
+        }
+    }
+
+    /// Sleepy read stub: echoes `tag`, sleeps `sleep_ms`, records
+    /// start/end in a shared log and tracks peak concurrency. With
+    /// a cancel token attached, every run fires it after
+    /// `cancel_after_ms` (cancel-during-parallel test).
+    type SharedLog = Arc<Mutex<Vec<String>>>;
+    type SharedCount = Arc<std::sync::atomic::AtomicUsize>;
+
+    struct SleepyReadTool {
+        log: SharedLog,
+        inflight: SharedCount,
+        max_inflight: SharedCount,
+        cancel_token: Option<CancellationToken>,
+        cancel_after_ms: u64,
+    }
+
+    #[async_trait]
+    impl primecortex_tools::Tool for SleepyReadTool {
+        fn definition(&self) -> primecortex_types::ToolDefinition {
+            primecortex_types::ToolDefinition {
+                name: "stub.read".to_owned(),
+                description: "sleepy fake read".to_owned(),
+                parameters: serde_json::json!({}),
+                requires_approval: false,
+                mutates: false,
+            }
+        }
+        async fn run(
+            &self,
+            _ctx: &ToolContext,
+            arguments: serde_json::Value,
+        ) -> Result<primecortex_types::ToolOutput> {
+            use std::sync::atomic::Ordering;
+            let tag = arguments
+                .get("tag")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?")
+                .to_owned();
+            let sleep_ms = arguments
+                .get("sleep_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            if let Some(token) = &self.cancel_token {
+                let token = token.clone();
+                let after = self.cancel_after_ms;
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(after)).await;
+                    token.cancel();
+                });
+            }
+            let now = self.inflight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_inflight.fetch_max(now, Ordering::SeqCst);
+            self.log.lock().expect("log").push(format!("{tag}:start"));
+            tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+            self.log.lock().expect("log").push(format!("{tag}:end"));
+            self.inflight.fetch_sub(1, Ordering::SeqCst);
+            Ok(primecortex_types::ToolOutput::ok(
+                serde_json::json!({ "tag": tag }),
+            ))
+        }
+    }
+
+    /// Mutating stub: must always run on the serial path.
+    struct StubWriteTool {
+        log: SharedLog,
+    }
+
+    #[async_trait]
+    impl primecortex_tools::Tool for StubWriteTool {
+        fn definition(&self) -> primecortex_types::ToolDefinition {
+            primecortex_types::ToolDefinition {
+                name: "stub.write".to_owned(),
+                description: "fake write".to_owned(),
+                parameters: serde_json::json!({}),
+                requires_approval: false,
+                mutates: true,
+            }
+        }
+        async fn run(
+            &self,
+            _ctx: &ToolContext,
+            arguments: serde_json::Value,
+        ) -> Result<primecortex_types::ToolOutput> {
+            let tag = arguments
+                .get("tag")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?")
+                .to_owned();
+            self.log.lock().expect("log").push(format!("{tag}:start"));
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            self.log.lock().expect("log").push(format!("{tag}:end"));
+            Ok(primecortex_types::ToolOutput::ok(
+                serde_json::json!({ "tag": tag }),
+            ))
+        }
+    }
+
+    fn sleepy_read_setup() -> (SharedLog, SharedCount, SharedCount, SleepyReadTool) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let inflight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_inflight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tool = SleepyReadTool {
+            log: Arc::clone(&log),
+            inflight: Arc::clone(&inflight),
+            max_inflight: Arc::clone(&max_inflight),
+            cancel_token: None,
+            cancel_after_ms: 0,
+        };
+        (log, inflight, max_inflight, tool)
+    }
+
+    fn tool_result_ids(history: &[Message]) -> Vec<(String, bool, String)> {
+        history
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .map(|m| match &m.content[0] {
+                ContentPart::ToolResult {
+                    tool_call_id,
+                    is_error,
+                    content,
+                    ..
+                } => (tool_call_id.clone(), *is_error, content.to_string()),
+                other => panic!("expected tool result, got {other:?}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn parallel_read_batch_runs_concurrently_and_preserves_order() {
+        use std::sync::atomic::Ordering;
+        let (_log, _inflight, max_inflight, read_tool) = sleepy_read_setup();
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(read_tool));
+        // Decreasing sleeps: completion order would be c,b,a — the
+        // history must still be a,b,c (original batch order).
+        let provider = batch_scripted(vec![
+            vec![
+                call_req(
+                    "r1",
+                    "stub.read",
+                    serde_json::json!({ "tag": "a", "sleep_ms": 300 }),
+                ),
+                call_req(
+                    "r2",
+                    "stub.read",
+                    serde_json::json!({ "tag": "b", "sleep_ms": 200 }),
+                ),
+                call_req(
+                    "r3",
+                    "stub.read",
+                    serde_json::json!({ "tag": "c", "sleep_ms": 100 }),
+                ),
+            ],
+            vec![],
+        ]);
+        let agent = Agent::new(Arc::new(provider), Arc::new(reg), AgentConfig::default());
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-parallel".into(),
+        };
+        let mut history = Vec::new();
+        let started = std::time::Instant::now();
+        let out = agent
+            .run_turn(&mut history, "read three", &ctx)
+            .await
+            .expect("turn");
+        let elapsed = started.elapsed();
+        // Parallelism proof 1: peak concurrency > 1.
+        assert!(
+            max_inflight.load(Ordering::SeqCst) >= 2,
+            "reads must overlap, max={}",
+            max_inflight.load(Ordering::SeqCst)
+        );
+        // Parallelism proof 2: wall well below the serial sum
+        // (300+200+100=600ms); generous tolerance for loaded hosts.
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "wall {elapsed:?} must beat serial sum 600ms"
+        );
+        let results = tool_result_ids(&history);
+        assert_eq!(results.len(), 3, "{results:?}");
+        let ids: Vec<&str> = results.iter().map(|(id, ..)| id.as_str()).collect();
+        assert_eq!(ids, vec!["r1", "r2", "r3"], "original batch order");
+        assert!(
+            results.iter().all(|(_, is_error, _)| !is_error),
+            "{results:?}"
+        );
+        assert!(
+            results[0].2.contains("\"a\"")
+                && results[1].2.contains("\"b\"")
+                && results[2].2.contains("\"c\""),
+            "{results:?}"
+        );
+        assert_eq!(out.tools_run, vec!["stub.read".to_owned(); 3]);
+        assert!(out.finished_cleanly, "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn mixed_batch_write_runs_serially_after_parallel_reads() {
+        use std::sync::atomic::Ordering;
+        let (log, _inflight, max_inflight, read_tool) = sleepy_read_setup();
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(read_tool));
+        reg.register(Arc::new(StubWriteTool {
+            log: Arc::clone(&log),
+        }));
+        let provider = batch_scripted(vec![
+            vec![
+                call_req(
+                    "r1",
+                    "stub.read",
+                    serde_json::json!({ "tag": "a", "sleep_ms": 120 }),
+                ),
+                call_req(
+                    "r2",
+                    "stub.read",
+                    serde_json::json!({ "tag": "b", "sleep_ms": 120 }),
+                ),
+                call_req("w1", "stub.write", serde_json::json!({ "tag": "w" })),
+            ],
+            vec![],
+        ]);
+        let agent = Agent::new(Arc::new(provider), Arc::new(reg), AgentConfig::default());
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-mixed".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "read then write", &ctx)
+            .await
+            .expect("turn");
+        let results = tool_result_ids(&history);
+        let ids: Vec<&str> = results.iter().map(|(id, ..)| id.as_str()).collect();
+        assert_eq!(ids, vec!["r1", "r2", "w1"], "batch order preserved");
+        assert_eq!(
+            out.tools_run,
+            vec![
+                "stub.read".to_owned(),
+                "stub.read".to_owned(),
+                "stub.write".to_owned()
+            ]
+        );
+        assert!(
+            max_inflight.load(Ordering::SeqCst) >= 2,
+            "reads overlapped before the serial write"
+        );
+        let log = log.lock().expect("log");
+        let pos = |s: &str| log.iter().position(|e| e == s).expect(s);
+        assert!(
+            pos("w:start") > pos("a:end") && pos("w:start") > pos("b:end"),
+            "write must start only after both reads finished: {log:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_during_parallel_reads_closes_every_call_honestly() {
+        let token = CancellationToken::new();
+        let (log, inflight, max_inflight, mut read_tool) = sleepy_read_setup();
+        read_tool.cancel_token = Some(token.clone());
+        read_tool.cancel_after_ms = 100;
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(read_tool));
+        let provider = batch_scripted(vec![vec![
+            call_req(
+                "r1",
+                "stub.read",
+                serde_json::json!({ "tag": "a", "sleep_ms": 5000 }),
+            ),
+            call_req(
+                "r2",
+                "stub.read",
+                serde_json::json!({ "tag": "b", "sleep_ms": 5000 }),
+            ),
+            call_req(
+                "r3",
+                "stub.read",
+                serde_json::json!({ "tag": "c", "sleep_ms": 5000 }),
+            ),
+        ]]);
+        let agent = Agent::new(Arc::new(provider), Arc::new(reg), AgentConfig::default());
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-cancel".into(),
+        };
+        let mut history = Vec::new();
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            agent.run_turn_cancellable(&mut history, "read three", &ctx, token),
+        )
+        .await
+        .expect("turn must end promptly after cancel, not after 5s sleeps")
+        .expect("turn");
+        assert!(out.cancelled, "{out:?}");
+        assert!(!out.finished_cleanly, "{out:?}");
+        // No corpses: every assistant tool call has exactly one
+        // result, in batch order, and every result is a cancel error.
+        let call_ids: Vec<String> = history
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|p| match p {
+                ContentPart::ToolCall { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        let results = tool_result_ids(&history);
+        let result_ids: Vec<&str> = results.iter().map(|(id, ..)| id.as_str()).collect();
+        let expected: Vec<&str> = call_ids.iter().map(|s| s.as_str()).collect();
+        assert_eq!(result_ids, expected, "no orphan/corpses: {results:?}");
+        assert_eq!(results.len(), 3, "{results:?}");
+        assert!(
+            results
+                .iter()
+                .all(|(_, is_error, content)| *is_error && content.contains("cancelled")),
+            "{results:?}"
+        );
+        let _ = (log, inflight, max_inflight);
+    }
+
+    #[tokio::test]
+    async fn parallel_batch_loop_guard_still_counts_identical_calls() {
+        let (_log, _inflight, _max_inflight, read_tool) = sleepy_read_setup();
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(read_tool));
+        let same = serde_json::json!({ "tag": "x", "sleep_ms": 10 });
+        let provider = batch_scripted(vec![
+            vec![
+                call_req("r1", "stub.read", same.clone()),
+                call_req("r2", "stub.read", same.clone()),
+                call_req("r3", "stub.read", same),
+            ],
+            vec![],
+        ]);
+        let agent = Agent::new(Arc::new(provider), Arc::new(reg), AgentConfig::default());
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-loop-batch".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "read same thrice", &ctx)
+            .await
+            .expect("turn");
+        let results = tool_result_ids(&history);
+        assert_eq!(results.len(), 3, "{results:?}");
+        assert!(!results[0].1 && !results[1].1, "first two run: {results:?}");
+        assert!(
+            results[2].1 && results[2].2.contains("loop-guard"),
+            "third identical call nudged, not dispatched: {results:?}"
+        );
+        // Nudged call is not executed; only the two real runs count.
+        assert_eq!(out.tools_run, vec!["stub.read".to_owned(); 2]);
     }
 
     #[tokio::test]
