@@ -58,7 +58,7 @@
 use primecortex_core::{Agent, AgentConfig, SessionStore};
 use primecortex_memory::MemoryStore;
 use primecortex_memory::lessons::{Lesson, LessonStoreMode};
-use primecortex_provider::{Provider, fake::FakeProvider};
+use primecortex_provider::{Provider, Usage, fake::FakeProvider};
 use primecortex_tools::{ToolContext, ToolRegistry};
 use primecortex_types::{ContentPart, Message};
 use std::cmp::Ordering;
@@ -883,13 +883,17 @@ pub struct PilotRecord {
     pub score: f64,
     /// Model steps in the turn trace (0 when no turn ran).
     pub steps: usize,
-    /// Summed provider-reported prompt tokens; `None` when no step
-    /// reported any (never estimated).
+    /// Summed provider-reported prompt tokens, primarily from the
+    /// turn outcome's usage accounting (trace sums only on the
+    /// Err-path fallback); `None` when the provider reported none
+    /// on any step (never estimated).
     pub prompt_tokens: Option<u64>,
     /// Summed provider-reported completion tokens; `None` likewise.
     pub completion_tokens: Option<u64>,
-    /// Summed provider-reported cached-input tokens; `None` when no
-    /// step reported cache reads (honest absent, not 0).
+    /// Provider-reported cache tokens (outcome cache read + creation
+    /// when reported; trace cache-read sums only on the Err-path
+    /// fallback); `None` when no step reported cache usage (honest
+    /// absent, not 0).
     pub cache_tokens: Option<u64>,
     /// Harness wall time of the agent turn, milliseconds.
     pub wall_ms: u64,
@@ -1167,7 +1171,9 @@ fn seed_lessons(
 
 /// One pilot run: fresh data dir + fresh workspace, arm-scoped
 /// store mode/content, one traced turn, bank/artifact/text scoring
-/// via [`score_turn`], counts lifted from traces + injection log.
+/// via [`score_turn`], token counts primarily from the turn
+/// outcome's usage accounting (trace sums only as the Err-path
+/// fallback), counts lifted from traces + injection log.
 /// The data dir and workspace are removed afterwards (records are
 /// the durable artifact); a setup failure is a noted zero record,
 /// never a panic or a silent skip.
@@ -1214,6 +1220,10 @@ where
     let (mut score, mut passed) = (0.0f64, false);
     let (mut traces, mut eligible, mut included) = (Vec::new(), 0usize, 0usize);
     let mut wall_ms = 0u64;
+    // Provider usage from the completed turn outcome (the primary
+    // token source below); `None` on the Err path, where no outcome
+    // exists and the trace sums are the only evidence left.
+    let mut outcome_usage: Option<Usage> = None;
 
     match setup {
         Err(e) => notes.push(format!("infra: {e}")),
@@ -1263,16 +1273,19 @@ where
                 wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 traces = recorder.finish();
                 let (s, p, note) = match &outcome {
-                    Ok(out) => score_turn(
-                        &resolved,
-                        &root,
-                        &history,
-                        &out.text,
-                        &out.tools_run,
-                        out.loop_guard_stopped,
-                        cfg.guardrails.max_repeats,
-                        None,
-                    ),
+                    Ok(out) => {
+                        outcome_usage = Some(out.usage);
+                        score_turn(
+                            &resolved,
+                            &root,
+                            &history,
+                            &out.text,
+                            &out.tools_run,
+                            out.loop_guard_stopped,
+                            cfg.guardrails.max_repeats,
+                            None,
+                        )
+                    }
                     Err(e) => score_turn(
                         &resolved,
                         &root,
@@ -1307,6 +1320,40 @@ where
         notes.push("config_hash absent in trace".to_owned());
     }
 
+    // Token sums come primarily from the turn outcome's usage
+    // accounting: it stays complete even when the trace records
+    // carry no token fields (the live-pilot `budget_used=0` bug —
+    // the traces stayed empty while the provider reported usage
+    // that the outcome captured). Trace sums are only the fallback
+    // when no outcome usage exists (Err path, or a provider that
+    // reported no usage at all — in which case the traces honestly
+    // agree on `None`). Per side, a value is only claimed when the
+    // provider actually reported that side: the outcome sum is
+    // positive, or a trace step reported the side (a reported 0
+    // still counts via the trace). A side never reported stays
+    // honest `None` — never estimated, never zero-filled.
+    let (prompt_tokens, completion_tokens, cache_tokens) = match outcome_usage {
+        Some(usage) if usage.turns_reported > 0 => {
+            let trace_prompt = sum_token(&traces, |t| t.input_tokens);
+            let trace_completion = sum_token(&traces, |t| t.output_tokens);
+            (
+                (usage.prompt_tokens > 0 || trace_prompt.is_some()).then_some(usage.prompt_tokens),
+                (usage.completion_tokens > 0 || trace_completion.is_some())
+                    .then_some(usage.completion_tokens),
+                (usage.cache_turns_reported > 0).then_some(
+                    usage
+                        .cache_read_input_tokens
+                        .saturating_add(usage.cache_creation_input_tokens),
+                ),
+            )
+        }
+        _ => (
+            sum_token(&traces, |t| t.input_tokens),
+            sum_token(&traces, |t| t.output_tokens),
+            sum_token(&traces, |t| t.cached_input_tokens),
+        ),
+    };
+
     PilotRecord {
         task: task.id.clone(),
         arm,
@@ -1314,9 +1361,9 @@ where
         passed,
         score,
         steps: traces.len(),
-        prompt_tokens: sum_token(&traces, |t| t.input_tokens),
-        completion_tokens: sum_token(&traces, |t| t.output_tokens),
-        cache_tokens: sum_token(&traces, |t| t.cached_input_tokens),
+        prompt_tokens,
+        completion_tokens,
+        cache_tokens,
         wall_ms,
         config_hash,
         eligible_lessons: eligible,
@@ -1582,4 +1629,180 @@ where
             budget_used,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::taskbank::{TaskFamily, builtin_taskbank};
+    use async_trait::async_trait;
+    use futures::stream::{self, Stream};
+    use primecortex_provider::{CompletionRequest, ProviderEvent};
+    use primecortex_types::Result;
+    use std::pin::Pin;
+
+    /// Scripted provider with configurable reported usage (pc21
+    /// token-accounting regression rig): one text-only turn whose
+    /// `Done` (and optional preceding `CacheUsage`) carries exactly
+    /// the configured token fields — `None` means "not reported",
+    /// mirroring a wire that omits usage. Fake/local only.
+    #[derive(Debug, Clone)]
+    struct UsageFakeProvider {
+        prompt_tokens: Option<u32>,
+        completion_tokens: Option<u32>,
+        cache_read_input_tokens: Option<u32>,
+        cache_creation_input_tokens: Option<u32>,
+    }
+
+    impl UsageFakeProvider {
+        fn new(prompt_tokens: Option<u32>, completion_tokens: Option<u32>) -> Self {
+            Self {
+                prompt_tokens,
+                completion_tokens,
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
+            }
+        }
+
+        fn with_cache(mut self, read: Option<u32>, creation: Option<u32>) -> Self {
+            self.cache_read_input_tokens = read;
+            self.cache_creation_input_tokens = creation;
+            self
+        }
+    }
+
+    #[async_trait]
+    impl Provider for UsageFakeProvider {
+        fn slug(&self) -> &str {
+            "fake-usage"
+        }
+
+        fn default_model(&self) -> &str {
+            "fake-model"
+        }
+
+        async fn stream(
+            &self,
+            _req: CompletionRequest,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<ProviderEvent>> + Send>>> {
+            let mut events = vec![Ok(ProviderEvent::TextDelta("ready".to_owned()))];
+            if self.cache_read_input_tokens.is_some() || self.cache_creation_input_tokens.is_some()
+            {
+                events.push(Ok(ProviderEvent::CacheUsage {
+                    cache_read_input_tokens: self.cache_read_input_tokens,
+                    cache_creation_input_tokens: self.cache_creation_input_tokens,
+                }));
+            }
+            events.push(Ok(ProviderEvent::Done {
+                finish_reason: "stop".to_owned(),
+                prompt_tokens: self.prompt_tokens,
+                completion_tokens: self.completion_tokens,
+            }));
+            Ok(Box::pin(stream::iter(events)))
+        }
+    }
+
+    fn manifest_task() -> SuiteTask {
+        builtin_taskbank()
+            .into_iter()
+            .find(|t| t.family == TaskFamily::Manifest)
+            .expect("bank instance for family")
+            .to_suite_task()
+    }
+
+    fn off_opts(seeds: Vec<u64>) -> PilotOpts {
+        PilotOpts {
+            arms: vec![PilotArm::Off],
+            seeds,
+            bootstrap_resamples: 200,
+            ..PilotOpts::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn pilot_record_tokens_come_from_turn_outcome_usage() {
+        // Provider reports prompt=100 / completion=20 (plus cache
+        // read=7 / creation=3): the record must carry the outcome
+        // sums and the budgeted wrapper must count 100+20=120 for
+        // the single run.
+        let task = manifest_task();
+        let fake = UsageFakeProvider::new(Some(100), Some(20)).with_cache(Some(7), Some(3));
+        let factory = |_t: &SuiteTask, _arm: PilotArm, _seed: u64| -> Arc<dyn Provider> {
+            Arc::new(fake.clone())
+        };
+        let (report, outcome) = run_pilot_paired_budgeted(
+            std::slice::from_ref(&task),
+            &off_opts(vec![1]),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            factory,
+            0,
+            0,
+        )
+        .await;
+        assert_eq!(report.records.len(), 1, "{:?}", report.records);
+        let record = &report.records[0];
+        assert_eq!(record.prompt_tokens, Some(100), "{record:?}");
+        assert_eq!(record.completion_tokens, Some(20), "{record:?}");
+        assert_eq!(
+            record.cache_tokens,
+            Some(10),
+            "cache read 7 + creation 3 from the outcome: {record:?}"
+        );
+        assert_eq!(outcome.budget_used, 120, "{outcome:?}");
+        assert!(!outcome.budget_exceeded, "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn pilot_without_reported_usage_stays_honestly_none() {
+        // Provider reports no usage fields at all: tokens stay
+        // `None` (never estimated, never zero-filled) and the
+        // budget counter honestly stays at the starting value.
+        let task = manifest_task();
+        let factory = |_t: &SuiteTask, _arm: PilotArm, _seed: u64| -> Arc<dyn Provider> {
+            Arc::new(UsageFakeProvider::new(None, None))
+        };
+        let (report, outcome) = run_pilot_paired_budgeted(
+            std::slice::from_ref(&task),
+            &off_opts(vec![1]),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            factory,
+            0,
+            0,
+        )
+        .await;
+        assert_eq!(report.records.len(), 1, "{:?}", report.records);
+        let record = &report.records[0];
+        assert_eq!(record.prompt_tokens, None, "{record:?}");
+        assert_eq!(record.completion_tokens, None, "{record:?}");
+        assert_eq!(record.cache_tokens, None, "{record:?}");
+        assert_eq!(outcome.budget_used, 0, "{outcome:?}");
+        assert!(!outcome.budget_exceeded, "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn pilot_budget_cap_stops_after_first_run() {
+        // Cap 50 < one run's 120 tokens: with two seeds configured,
+        // the pilot must stop after the very first run.
+        let task = manifest_task();
+        let factory = |_t: &SuiteTask, _arm: PilotArm, _seed: u64| -> Arc<dyn Provider> {
+            Arc::new(UsageFakeProvider::new(Some(100), Some(20)))
+        };
+        let (report, outcome) = run_pilot_paired_budgeted(
+            std::slice::from_ref(&task),
+            &off_opts(vec![1, 2]),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            factory,
+            50,
+            0,
+        )
+        .await;
+        assert_eq!(report.records.len(), 1, "{:?}", report.records);
+        assert_eq!(report.records[0].prompt_tokens, Some(100));
+        assert_eq!(report.records[0].completion_tokens, Some(20));
+        assert_eq!(outcome.budget_used, 120, "{outcome:?}");
+        assert!(outcome.budget_exceeded, "{outcome:?}");
+    }
 }

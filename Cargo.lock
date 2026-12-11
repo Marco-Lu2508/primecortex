@@ -1892,6 +1892,8 @@ dependencies = [
 name = "primecortex-eval"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "futures",
  "primecortex-core",
  "primecortex-memory",
  "primecortex-provider",
