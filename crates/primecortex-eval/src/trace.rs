@@ -71,6 +71,17 @@ pub struct TurnTraceRecord {
     pub tools: Vec<ToolTraceFact>,
     /// Canonical finish reason (`""` when no `Done` arrived).
     pub finish_reason: String,
+    /// Canonical config hash of the turn (Opus Runde 3): SHA-256
+    /// over toolset names, lesson-store mode + turn-start store
+    /// snapshot hash, budgets, stall thresholds, keepalive/verify
+    /// bits and the frozen costly-p50 override — computed by the
+    /// core loop (`primecortex_core::agent::compute_config_hash`)
+    /// and carried on the step facts. Identical on every record of
+    /// one turn. `#[serde(default)]`: pre-existing trace files
+    /// without the field parse as `""` (unknown config), never
+    /// upgraded to a fabricated hash.
+    #[serde(default)]
+    pub config_hash: String,
 }
 
 impl TurnTraceRecord {
@@ -133,6 +144,7 @@ struct PendingStep {
     output_tokens: Option<u32>,
     finish_reason: String,
     latency_ms: u64,
+    config_hash: String,
     tools: Vec<ToolTraceFact>,
 }
 
@@ -160,6 +172,11 @@ pub struct TraceRecorder {
     session_id: String,
     turn_index: u64,
     model: String,
+    /// Fallback config hash for facts that carry none (hand-built
+    /// observers / pre-field core): stamped onto records whose
+    /// step facts have an empty `config_hash`. Live core facts
+    /// always carry the turn hash and win. `""` = unknown config.
+    config_hash: String,
     state: Mutex<RecorderState>,
 }
 
@@ -171,8 +188,26 @@ impl TraceRecorder {
             session_id: session_id.into(),
             turn_index,
             model: model.into(),
+            config_hash: String::new(),
             state: Mutex::new(RecorderState::default()),
         }
+    }
+
+    /// Stamp a fallback config hash (see the field docs): used only
+    /// when a step's facts carry an empty `config_hash`. Hosts that
+    /// compute the hash outside the core loop (suite-style rigs)
+    /// set it here; the core loop's own facts already carry it.
+    #[must_use]
+    pub fn with_config_hash(mut self, config_hash: impl Into<String>) -> Self {
+        self.config_hash = config_hash.into();
+        self
+    }
+
+    /// The fallback config hash this recorder was built with
+    /// (`""` when none was set).
+    #[must_use]
+    pub fn config_hash(&self) -> &str {
+        &self.config_hash
     }
 
     fn flush_locked(&self, state: &mut RecorderState) {
@@ -190,6 +225,13 @@ impl TraceRecorder {
                 model_latency_ms: Some(pending.latency_ms),
                 tools: pending.tools,
                 finish_reason: pending.finish_reason,
+                // Facts-carried turn hash wins; the recorder's
+                // configured fallback only fills hand-built facts.
+                config_hash: if pending.config_hash.is_empty() {
+                    self.config_hash.clone()
+                } else {
+                    pending.config_hash
+                },
             });
         }
     }
@@ -220,6 +262,7 @@ impl TurnObserver for TraceRecorder {
             output_tokens: facts.output_tokens,
             finish_reason: facts.finish_reason.clone(),
             latency_ms: facts.latency_ms,
+            config_hash: facts.config_hash.clone(),
             tools: Vec::new(),
         });
     }
@@ -262,6 +305,7 @@ mod tests {
                 bytes_returned: 57,
             }],
             finish_reason: "tool_calls".to_owned(),
+            config_hash: "cfg-hash-sample".to_owned(),
         }
     }
 
@@ -316,6 +360,7 @@ mod tests {
             cache_read_tokens: Some(7),
             finish_reason: "tool_calls".to_owned(),
             latency_ms: 2,
+            config_hash: "turn-cfg-hash".to_owned(),
         });
         recorder.on_tool_call_timed(&ToolCallFacts {
             name: "fs.read".to_owned(),
@@ -336,6 +381,7 @@ mod tests {
             cache_read_tokens: None,
             finish_reason: "stop".to_owned(),
             latency_ms: 1,
+            config_hash: "turn-cfg-hash".to_owned(),
         });
         let records = recorder.finish();
         assert_eq!(records.len(), 2, "{records:?}");
@@ -355,7 +401,49 @@ mod tests {
         assert_eq!(records[1].cached_input_tokens, None);
         assert!(records[1].tools.is_empty());
         assert_eq!(records[1].finish_reason, "stop");
+        // The facts-carried turn config hash rides every record.
+        assert_eq!(records[0].config_hash, "turn-cfg-hash");
+        assert_eq!(records[1].config_hash, "turn-cfg-hash");
         // finish() is idempotent.
         assert_eq!(recorder.finish(), records);
+    }
+
+    #[test]
+    fn config_hash_missing_in_old_jsonl_parses_as_unknown() {
+        // Pre-field trace lines (no config_hash key) stay readable:
+        // empty string = unknown config, never a fabricated hash.
+        let mut value: serde_json::Value =
+            serde_json::from_str(&sample_record().to_jsonl_line()).expect("json");
+        value.as_object_mut().expect("object").remove("config_hash");
+        let line = serde_json::to_string(&value).expect("reserialize");
+        let parsed = TurnTraceRecord::from_jsonl_line(&line).expect("old line parses");
+        assert_eq!(parsed.config_hash, "");
+        assert_eq!(parsed.session_id, "suite-write-file-content-seed7");
+    }
+
+    #[test]
+    fn recorder_fallback_config_hash_only_fills_empty_facts() {
+        let facts = |hash: &str| ModelStepFacts {
+            step: 0,
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            finish_reason: "stop".to_owned(),
+            latency_ms: 1,
+            config_hash: hash.to_owned(),
+        };
+        // Empty facts hash -> recorder fallback.
+        let rec = TraceRecorder::new("s", 0, "m").with_config_hash("fallback-hash");
+        assert_eq!(rec.config_hash(), "fallback-hash");
+        rec.on_model_step_finished(&facts(""));
+        assert_eq!(rec.finish()[0].config_hash, "fallback-hash");
+        // Facts hash wins over the fallback.
+        let rec2 = TraceRecorder::new("s", 0, "m").with_config_hash("fallback-hash");
+        rec2.on_model_step_finished(&facts("facts-hash"));
+        assert_eq!(rec2.finish()[0].config_hash, "facts-hash");
+        // No fallback configured -> honest empty.
+        let rec3 = TraceRecorder::new("s", 0, "m");
+        rec3.on_model_step_finished(&facts(""));
+        assert_eq!(rec3.finish()[0].config_hash, "");
     }
 }

@@ -98,6 +98,17 @@
 //! the triggering path alone never counts as followed. Costly-success
 //! reflections distil verified lessons back into the store — except
 //! episodes whose mutating calls touched test/verifier files.
+//! Lesson store modes + frozen measurements (Opus Runde 3, Punkte
+//! 1+5): [`AgentConfig::lesson_store_mode`] gates every lesson path
+//! — `Off` injects/attributes/writes nothing (empty-store arm),
+//! `ReadOnly` injects from the frozen snapshot but refuses writes
+//! and attributes through a frozen read (counters never move),
+//! `ReadWrite` (default) is the previous behaviour. Every turn's
+//! step facts carry `config_hash` (canonical-JSON SHA-256 over
+//! toolset, budgets, stall thresholds, keepalive/verify flags, the
+//! frozen p50 override and the lesson-store snapshot hash), and
+//! [`AgentConfig::costly_success_p50_override`] freezes the
+//! costly-success p50 against history when set.
 //! Tool-effect ledger: when a session store is attached (the same
 //! `reflections` handle), every dispatched `mutates` tool is logged
 //! `pending` in the append-only ledger BEFORE it runs and finalized
@@ -117,6 +128,9 @@ use crate::{
 };
 use async_trait::async_trait;
 use futures::StreamExt;
+/// Lesson-store mode enum (defined in the memory crate beside the
+/// lessons; re-exported here so `AgentConfig` users need one path).
+pub use primecortex_memory::lessons::LessonStoreMode;
 use primecortex_provider::{
     CompletionRequest, Provider, ProviderEvent, Usage, UsageAccounting, canonical_finish_reason,
     malformed_arguments_detail,
@@ -272,6 +286,30 @@ pub struct AgentConfig {
     /// for non-`Rich` profiles; skills injection stays active for
     /// all profiles, MemGPT paging tools only under `Rich`.
     pub profile: HarnessProfile,
+    /// Lesson-store mode (Opus Runde 3): gates injection, writes and
+    /// attribution of the scoped lesson store behind
+    /// [`AgentConfig::profile_store`]. Default
+    /// [`LessonStoreMode::ReadWrite`] = previous behaviour exactly.
+    /// `Off` = empty-store arm (no injection log rows, no writes, no
+    /// attribution); `ReadOnly` = frozen-store arm (inject + log,
+    /// but distilled writes refused and attribution is a frozen
+    /// read — counters/probation/`last_used_at` never move, so the
+    /// turn-start snapshot hash in the trace stays valid). The CLI
+    /// sets it from `PRIMECORTEX_LESSON_STORE=off|readonly|readwrite`
+    /// in `attach_learning`. Only the `lessons` table is gated —
+    /// profile extraction, playbook and recall keep their own paths.
+    pub lesson_store_mode: LessonStoreMode,
+    /// Frozen costly-success p50 (Opus Runde 3): when `Some(n)`, the
+    /// costly-success step trigger compares against `n` and the
+    /// historical task-class p50 is IGNORED entirely (a threshold
+    /// derived from the history it then judges is self-referential;
+    /// a measurement run freezes it in config instead). `None`
+    /// (default) = previous behaviour (history p50, else the
+    /// absolute fallback). `Some(0)` is legal config: every verified
+    /// success with ≥1 step is then steps-costly — callers freezing
+    /// a baseline should pass the measured median. The CLI sets it
+    /// from `PRIMECORTEX_COSTLY_P50=<digits>`.
+    pub costly_success_p50_override: Option<usize>,
 }
 
 impl std::fmt::Debug for AgentConfig {
@@ -302,6 +340,11 @@ impl std::fmt::Debug for AgentConfig {
             .field("explicit_outcome_signal", &self.explicit_outcome_signal)
             .field("skill_registry", &self.skill_registry.is_some())
             .field("profile", &self.profile)
+            .field("lesson_store_mode", &self.lesson_store_mode.as_str())
+            .field(
+                "costly_success_p50_override",
+                &self.costly_success_p50_override,
+            )
             .finish()
     }
 }
@@ -348,7 +391,152 @@ Trust boundaries & memory:
             explicit_outcome_signal: None,
             skill_registry: None,
             profile: HarnessProfile::Rich,
+            lesson_store_mode: LessonStoreMode::ReadWrite,
+            costly_success_p50_override: None,
         }
+    }
+}
+
+/// Inputs of [`compute_config_hash`] (Opus Runde 3, Punkt 1c/5):
+/// every knob that changes what a traced turn MEANS must be in the
+/// hash, so two trace records with different hashes are never
+/// silently compared as if they ran the same configuration. Owned
+/// values (not borrows) so callers can build it from any source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigHashInputs {
+    /// Offered tool names (the toolset definition names). Sorted and
+    /// deduplicated inside the hash — input order never matters.
+    pub tool_names: Vec<String>,
+    /// Lesson-store mode ([`AgentConfig::lesson_store_mode`]).
+    pub lesson_store_mode: LessonStoreMode,
+    /// Lesson-store snapshot hash at turn start
+    /// ([`primecortex_memory::lessons::lesson_store_snapshot_hash`]
+    /// over the attached store, or over the empty slice when no
+    /// store is attached).
+    pub store_snapshot_hash: String,
+    /// Guardrail step budget (`guardrails.max_steps`).
+    pub max_steps: usize,
+    /// Guardrail repeat limit (`guardrails.max_repeats`).
+    pub max_repeats: usize,
+    /// Learned-context injection budget in chars
+    /// ([`MAX_LEARNED_CONTEXT_CHARS`]).
+    pub injection_budget_chars: usize,
+    /// Per-lesson-event block cap in chars
+    /// ([`LESSON_INJECTION_MAX_CHARS`]).
+    pub lesson_injection_max_chars: usize,
+    /// Stall no-progress threshold
+    /// ([`crate::guardrails::STALL_NO_PROGRESS_STEPS`]).
+    pub stall_no_progress_steps: usize,
+    /// Stall identical-error threshold
+    /// ([`crate::guardrails::STALL_IDENTICAL_ERRORS`]).
+    pub stall_identical_errors: usize,
+    /// Prompt-cache keepalive on/off as actually wired on the agent
+    /// (env default / `with_cache_keepalive` override).
+    pub keepalive_enabled: bool,
+    /// Verify-command filter on/off (`PRIMECORTEX_VERIFY_FILTER`,
+    /// mirroring the tools crate's rule — see
+    /// `verify_filter_enabled_from_env` below).
+    pub verify_filter_enabled: bool,
+    /// Frozen costly-success p50
+    /// ([`AgentConfig::costly_success_p50_override`]); `None` hashes
+    /// as JSON `null`, distinct from every `Some(n)`.
+    pub costly_success_p50_override: Option<usize>,
+}
+
+/// Canonical config hash (Opus Runde 3): SHA-256 (hex, via the
+/// crate's hand-rolled [`crate::guardrails::sha256_hex`]) over the
+/// canonical JSON serialization of [`ConfigHashInputs`] — object
+/// keys sorted by serde_json's BTreeMap, tool names sorted +
+/// deduplicated, no whitespace variance. Same configuration → same
+/// hash across processes and runs; ANY hashed knob changing (mode,
+/// toolset, budgets, stall thresholds, keepalive, verify filter,
+/// frozen p50, or the lesson-store snapshot) flips it. The store
+/// snapshot is the turn-START hash: under `ReadWrite` the store may
+/// legitimately move during the turn (attribution at turn end), so
+/// the trace asserts the configuration the turn STARTED from.
+#[must_use]
+pub fn compute_config_hash(inputs: &ConfigHashInputs) -> String {
+    let mut tool_names = inputs.tool_names.clone();
+    tool_names.sort();
+    tool_names.dedup();
+    let canonical = serde_json::json!({
+        "tools": tool_names,
+        "lesson_store_mode": inputs.lesson_store_mode.as_str(),
+        "store_snapshot_hash": inputs.store_snapshot_hash,
+        "max_steps": inputs.max_steps,
+        "max_repeats": inputs.max_repeats,
+        "injection_budget_chars": inputs.injection_budget_chars,
+        "lesson_injection_max_chars": inputs.lesson_injection_max_chars,
+        "stall_no_progress_steps": inputs.stall_no_progress_steps,
+        "stall_identical_errors": inputs.stall_identical_errors,
+        "keepalive_enabled": inputs.keepalive_enabled,
+        "verify_filter_enabled": inputs.verify_filter_enabled,
+        "costly_success_p50_override": inputs.costly_success_p50_override,
+    });
+    // serde_json without `preserve_order` sorts object keys (BTreeMap),
+    // so this serialization is canonical across processes.
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    crate::guardrails::sha256_hex(&bytes)
+}
+
+/// Whether the verify-command filter env switch enables filtering
+/// (`PRIMECORTEX_VERIFY_FILTER` = `1|true|yes|on`, trimmed,
+/// case-insensitive). This MIRRORS the rule in the tools crate
+/// (`builtins::shell`, which owns the switch): core needs the same
+/// bit for the config hash and cannot see the tools crate's private
+/// helper. Drift risk is bounded to hash disagreement if the tools
+/// rule ever widens — the filter behaviour itself is unchanged.
+fn verify_filter_enabled_from_env() -> bool {
+    matches!(
+        std::env::var("PRIMECORTEX_VERIFY_FILTER")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+impl AgentConfig {
+    /// Snapshot hash of the attached lesson store
+    /// (`profile_store`, same SQLite file as the `lessons` table):
+    /// `Some(hash)` when a store is attached and readable, `None`
+    /// when none is attached, the lock is poisoned, or the read
+    /// fails. Callers hashing a config fall back to the empty-store
+    /// hash in that case (see [`Agent::config_hash`]).
+    #[must_use]
+    pub fn lesson_store_snapshot_hash(&self) -> Option<String> {
+        let store = self.profile_store.as_ref()?;
+        let guard = store.lock().ok()?;
+        guard.lesson_store_snapshot_hash().ok()
+    }
+
+    /// Config hash for this config with caller-supplied run facts
+    /// that live outside `AgentConfig` (offered toolset names, the
+    /// turn-start store snapshot, the agent's actual keepalive bit,
+    /// the verify-filter env bit) — see [`compute_config_hash`] for
+    /// the canonical preimage. Everything else is read from `self`.
+    #[must_use]
+    pub fn config_hash_for(
+        &self,
+        tool_names: &[String],
+        store_snapshot_hash: &str,
+        keepalive_enabled: bool,
+        verify_filter_enabled: bool,
+    ) -> String {
+        compute_config_hash(&ConfigHashInputs {
+            tool_names: tool_names.to_vec(),
+            lesson_store_mode: self.lesson_store_mode,
+            store_snapshot_hash: store_snapshot_hash.to_owned(),
+            max_steps: self.guardrails.max_steps,
+            max_repeats: self.guardrails.max_repeats,
+            injection_budget_chars: MAX_LEARNED_CONTEXT_CHARS,
+            lesson_injection_max_chars: LESSON_INJECTION_MAX_CHARS,
+            stall_no_progress_steps: crate::guardrails::STALL_NO_PROGRESS_STEPS,
+            stall_identical_errors: crate::guardrails::STALL_IDENTICAL_ERRORS,
+            keepalive_enabled,
+            verify_filter_enabled,
+            costly_success_p50_override: self.costly_success_p50_override,
+        })
     }
 }
 
@@ -404,6 +592,13 @@ pub struct ModelStepFacts {
     pub finish_reason: String,
     /// Wall-clock milliseconds from dispatch to stream end.
     pub latency_ms: u64,
+    /// Canonical config hash of the turn this step belongs to
+    /// (Opus Runde 3: [`compute_config_hash`] over the offered
+    /// toolset, lesson-store mode + turn-start snapshot hash,
+    /// budgets, stall thresholds, keepalive/verify bits and the
+    /// frozen p50 override). Identical on every step of the turn;
+    /// `""` only on hand-built facts that predate the field.
+    pub config_hash: String,
 }
 
 /// Facts about one finished tool dispatch (additive per-turn trace
@@ -1534,6 +1729,18 @@ fn expel_turn_summary(history: &[Message], label: &str) -> String {
     }
 }
 
+/// Effective costly-success p50 for one turn (Opus Runde 3 —
+/// p50 freeze): a configured override
+/// ([`AgentConfig::costly_success_p50_override`]) WINS over both a
+/// history-derived value already on the signal and the history scan
+/// the caller would otherwise run — when set, the (self-referential)
+/// historical median is ignored entirely. Without an override the
+/// current value (history when the caller computed it, else the
+/// absolute fallback downstream) stands unchanged.
+fn resolve_costly_p50(override_p50: Option<usize>, current_p50: Option<usize>) -> Option<usize> {
+    override_p50.or(current_p50)
+}
+
 /// Historical task-class step median (p50) for the costly-success
 /// trigger (pc12 (a)), derived from the session store with its
 /// EXISTING api (`list` + `load` — no store schema change): for
@@ -2073,12 +2280,22 @@ fn lesson_scope_from_touched(paths: &[String]) -> String {
 /// never control flow).
 fn write_distilled_lesson(
     profile_store: Option<&Arc<std::sync::Mutex<primecortex_memory::MemoryStore>>>,
+    lesson_store_mode: LessonStoreMode,
     session_id: &str,
     cwd: &str,
     history: &[Message],
     signal: &crate::reflect::TurnSignal,
     text: &str,
 ) {
+    // Frozen/off arms refuse every lesson write (Opus Runde 3):
+    // a test run against a frozen store must not write back into
+    // the snapshot it reads, and the off arm behaves like an
+    // empty store (which could not accept the write either — the
+    // refusal is here, before any store access, not a silent
+    // upsert-into-nowhere).
+    if !lesson_store_mode.allows_writes() {
+        return;
+    }
     if !signal.verified_success() {
         return;
     }
@@ -2134,17 +2351,25 @@ fn write_distilled_lesson(
 /// after the lesson first rode a provider call) and
 /// `task_passed = signal.verified_success()` (the same verified
 /// evidence the costly-success gate uses; neutral/label-only clean
-/// turns do not pass). Writes are best effort; a missing store or
+/// turns do not pass). Under `ReadOnly` this is a frozen read
+/// instead (see the branch below); under `Off` nothing happens.
+/// Writes are best effort; a missing store or
 /// poisoned lock skips attribution silently (learning, not control
 /// flow). Cancelled turns never reach the learning pass, so they
 /// record nothing.
 fn attribute_rendered_lessons(
     profile_store: Option<&Arc<std::sync::Mutex<primecortex_memory::MemoryStore>>>,
+    lesson_store_mode: LessonStoreMode,
     rendered: &[RenderedLesson],
     call_log: &[String],
     signal: &crate::reflect::TurnSignal,
 ) {
     if rendered.is_empty() {
+        return;
+    }
+    // Off arm: no attribution at all (empty-store behaviour) — no
+    // store access, no log. ReadOnly arm below: frozen reads only.
+    if lesson_store_mode == LessonStoreMode::Off {
         return;
     }
     let Some(store) = profile_store else {
@@ -2153,6 +2378,28 @@ fn attribute_rendered_lessons(
     let Ok(guard) = store.lock() else {
         return;
     };
+    if lesson_store_mode.is_frozen() {
+        // Frozen store (Opus Runde 3): attribution is a READ-ONLY
+        // pass — `record_injection_frozen` fetches each rendered
+        // lesson without moving counters, probation or
+        // `last_used_at`, so the snapshot hash stamped into this
+        // turn's trace still describes the store afterwards.
+        // Logged once per turn so the freeze is never silent.
+        let mut frozen = 0usize;
+        for lesson in rendered {
+            if lesson.sent_at_call.is_some() {
+                let _ = guard.record_injection_frozen(&lesson.id);
+                frozen += 1;
+            }
+        }
+        if frozen > 0 {
+            eprintln!(
+                "primecortex: WARN lesson attribution frozen (lesson_store_mode=readonly): \
+                 {frozen} rendered lesson(s) read-only, counters unchanged"
+            );
+        }
+        return;
+    }
     let task_passed = signal.verified_success();
     for lesson in rendered {
         let Some(idx) = lesson.sent_at_call else {
@@ -2247,6 +2494,8 @@ async fn run_learning_after_turn(
     active_playbook_ids: Vec<String>,
     rendered_lessons: Vec<RenderedLesson>,
     lesson_call_log: Vec<String>,
+    lesson_store_mode: LessonStoreMode,
+    costly_success_p50_override: Option<usize>,
 ) {
     if signal.cancelled {
         return;
@@ -2257,9 +2506,20 @@ async fn run_learning_after_turn(
     // the task-class p50 worth doing. The effective label keeps
     // costly successes success-classified — marked via the
     // `costly_success` reflection trigger, NEVER pooled as failure.
-    if signal.verified_success() && signal.task_p50_steps.is_none() {
+    // Frozen p50 (Opus Runde 3): a configured override replaces the
+    // history-derived median outright — the history scan is not
+    // even run when the override is set.
+    if signal.verified_success() {
+        if costly_success_p50_override.is_none() && signal.task_p50_steps.is_none() {
+            signal.task_p50_steps = historical_task_p50_steps(
+                reflections_store.as_deref(),
+                &session_id,
+                &history,
+                &cwd,
+            );
+        }
         signal.task_p50_steps =
-            historical_task_p50_steps(reflections_store.as_deref(), &session_id, &history, &cwd);
+            resolve_costly_p50(costly_success_p50_override, signal.task_p50_steps);
     }
     let costly_reasons = crate::reflect::costly_success_reasons(&signal);
     let label = if costly_reasons.is_empty() {
@@ -2315,6 +2575,7 @@ async fn run_learning_after_turn(
         if let Some(text) = &distilled_lesson_text {
             write_distilled_lesson(
                 profile_store.as_ref(),
+                lesson_store_mode,
                 &session_id,
                 &cwd,
                 &history,
@@ -2345,6 +2606,7 @@ async fn run_learning_after_turn(
     // as task_passed (see `attribute_rendered_lessons`).
     attribute_rendered_lessons(
         profile_store.as_ref(),
+        lesson_store_mode,
         &rendered_lessons,
         &lesson_call_log,
         &signal,
@@ -2596,6 +2858,34 @@ impl Agent {
     #[must_use]
     pub fn profile(&self) -> HarnessProfile {
         self.cfg.profile
+    }
+
+    /// Canonical config hash of THIS agent as wired (Opus Runde 3):
+    /// offered (profile-filtered) toolset names, the cfg fields
+    /// (mode, budgets, frozen p50), the actual keepalive bit, the
+    /// verify-filter env bit, and the lesson-store snapshot hash
+    /// taken NOW (no store attached / unreadable → the empty-store
+    /// hash). `run_turn_cancellable` stamps this once per turn into
+    /// every step's [`ModelStepFacts::config_hash`]; hosts may call
+    /// it directly to assert/dedupe configurations before running.
+    #[must_use]
+    pub fn config_hash(&self) -> String {
+        let store_snapshot_hash = self
+            .cfg
+            .lesson_store_snapshot_hash()
+            .unwrap_or_else(|| primecortex_memory::lessons::lesson_store_snapshot_hash(&[]));
+        let tool_names: Vec<String> = self
+            .tools
+            .definitions()
+            .iter()
+            .map(|d| d.name.clone())
+            .collect();
+        self.cfg.config_hash_for(
+            &tool_names,
+            &store_snapshot_hash,
+            self.cache_keepalive_enabled,
+            verify_filter_enabled_from_env(),
+        )
     }
 
     /// Attach an optional persistence hook, called after every turn with
@@ -3315,6 +3605,11 @@ impl Agent {
         // stream and every keepalive). Long tool executions push the
         // next pre-call check over the threshold.
         let mut last_provider_touch = std::time::Instant::now();
+        // Config hash frozen at turn start (Opus Runde 3): snapshot
+        // hash + toolset + mode/budgets as of NOW, stamped into
+        // every step fact of this turn. Under ReadWrite the store
+        // may move during the turn; the trace asserts the start.
+        let turn_config_hash = self.config_hash();
 
         for step in 0..self.cfg.guardrails.max_steps {
             if cancel.is_cancelled() {
@@ -3577,6 +3872,7 @@ impl Agent {
                     finish_reason: finish_reason.clone(),
                     latency_ms: u64::try_from(model_call_started.elapsed().as_millis())
                         .unwrap_or(u64::MAX),
+                    config_hash: turn_config_hash.clone(),
                 });
             }
 
@@ -4784,6 +5080,12 @@ impl Agent {
         dynamic_context: &mut String,
         injection_plan: &mut Vec<InjectionPlanRow>,
     ) {
+        // Off arm (Opus Runde 3): no lesson injection at all — not
+        // even shadow/stale/budget log rows, exactly like an empty
+        // store. ReadOnly injects normally from the frozen snapshot.
+        if !self.cfg.lesson_store_mode.allows_injection() {
+            return;
+        }
         let Some(store) = &self.cfg.profile_store else {
             return;
         };
@@ -4860,6 +5162,11 @@ impl Agent {
         dynamic_context: &mut String,
         injection_plan: &mut Vec<InjectionPlanRow>,
     ) {
+        // Off arm (Opus Runde 3): on-failure injection is off too,
+        // like an empty store (see `inject_lessons_for_scope`).
+        if !self.cfg.lesson_store_mode.allows_injection() {
+            return;
+        }
         let signature = primecortex_memory::expel::normalize_error_string(raw_error);
         if signature.is_empty() || !state.served_error_signatures.insert(signature) {
             return;
@@ -4985,6 +5292,8 @@ impl Agent {
         let active_playbook_ids = active_playbook_ids.to_vec();
         let rendered_lessons = rendered_lessons.to_vec();
         let lesson_call_log = lesson_call_log.to_vec();
+        let lesson_store_mode = self.cfg.lesson_store_mode;
+        let costly_success_p50_override = self.cfg.costly_success_p50_override;
         if self.cfg.reflect_async {
             tokio::spawn(async move {
                 use futures::FutureExt as _;
@@ -5003,6 +5312,8 @@ impl Agent {
                     active_playbook_ids,
                     rendered_lessons,
                     lesson_call_log,
+                    lesson_store_mode,
+                    costly_success_p50_override,
                 );
                 if std::panic::AssertUnwindSafe(fut)
                     .catch_unwind()
@@ -5032,6 +5343,8 @@ impl Agent {
             active_playbook_ids,
             rendered_lessons,
             lesson_call_log,
+            lesson_store_mode,
+            costly_success_p50_override,
         )
         .await;
     }
@@ -9668,6 +9981,380 @@ mod tests {
             (lesson.helpful, lesson.harmful, lesson.injections),
             (0, 0, 0)
         );
+    }
+
+    #[tokio::test]
+    async fn lesson_store_modes_off_and_readonly_inject_and_freeze_semantics() {
+        // Opus Runde 3 store modes, first-touch path (same rig as
+        // `lesson_first_touch_injects_once_per_scope_and_attributes`):
+        // Off injects NOTHING (not even log rows) and moves no
+        // counters; ReadOnly injects+logs but the frozen store is
+        // byte-identical afterwards (counters + snapshot hash).
+        for (mode, label) in [
+            (LessonStoreMode::Off, "off"),
+            (LessonStoreMode::ReadOnly, "readonly"),
+        ] {
+            let store =
+                Arc::new(crate::session_store::SessionStore::in_memory().expect("session store"));
+            let memory = Arc::new(Mutex::new(
+                primecortex_memory::MemoryStore::in_memory().expect("memory"),
+            ));
+            let dir = temp_dir(&format!("lesson-mode-{label}"));
+            std::fs::create_dir_all(dir.join("crates/foo")).expect("fixture dirs");
+            std::fs::create_dir_all(dir.join("notes")).expect("fixture dirs");
+            std::fs::write(dir.join("crates/foo/widget.rs"), "widget body").expect("fixture");
+            std::fs::write(dir.join("notes/widget_check_symbol.txt"), "notes body")
+                .expect("fixture");
+            let lesson_id = seed_lesson(
+                &memory,
+                "LESSONMARKER crates/foo/widget.rs: verify widget_check_symbol passes before finishing",
+                "crates/foo/**",
+                primecortex_memory::LessonTrigger::FirstTouch,
+                None,
+                true,
+            );
+            let snapshot_before = memory
+                .lock()
+                .expect("lock")
+                .lesson_store_snapshot_hash()
+                .expect("snapshot before");
+            let cfg = AgentConfig {
+                reflections: Some(Arc::clone(&store)),
+                profile_store: Some(Arc::clone(&memory)),
+                lesson_store_mode: mode,
+                ..AgentConfig::default()
+            };
+            let agent = Agent::new(
+                Arc::new(round_scripted(vec![
+                    Some(call_req(
+                        "c1",
+                        "fs.read",
+                        serde_json::json!({ "path": "crates/foo/widget.rs" }),
+                    )),
+                    Some(call_req(
+                        "c2",
+                        "fs.read",
+                        serde_json::json!({ "path": "notes/widget_check_symbol.txt" }),
+                    )),
+                    None,
+                ])),
+                registry(),
+                cfg,
+            );
+            let ctx = ToolContext {
+                cwd: dir.to_string_lossy().into_owned(),
+                session_id: format!("s-lesson-mode-{label}"),
+            };
+            let mut history = Vec::new();
+            let out = agent
+                .run_turn(&mut history, "inspect the widget", &ctx)
+                .await
+                .expect("turn");
+            assert!(out.finished_cleanly, "{label}: {out:?}");
+            let rows = lesson_rows(&store, &format!("s-lesson-mode-{label}"));
+            let after = stored_lesson(&memory, &lesson_id);
+            let snapshot_after = memory
+                .lock()
+                .expect("lock")
+                .lesson_store_snapshot_hash()
+                .expect("snapshot after");
+            assert_eq!(
+                (after.injections, after.helpful, after.harmful),
+                (10, 10, 0),
+                "{label}: counters must not move (seed graduated at 10/10/0)"
+            );
+            assert_eq!(
+                snapshot_after, snapshot_before,
+                "{label}: frozen/off store stays byte-identical"
+            );
+            if mode == LessonStoreMode::Off {
+                assert!(
+                    rows.is_empty(),
+                    "off: no lesson injection log rows at all: {rows:?}"
+                );
+            } else {
+                assert!(
+                    rows.iter().any(|r| r.item_id == lesson_id && r.included),
+                    "readonly: lesson still injects from the frozen store: {rows:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn lesson_store_modes_off_and_readonly_refuse_distilled_writes() {
+        // Same costly rig as `costly_success_writes_verified_lesson_to_store`
+        // (recovered tool error -> costly reflection -> distilled
+        // lesson attempt): the reflection still fires under both
+        // non-writing modes, but NO lesson lands in the store.
+        // (ReadWrite regression stays green in the positive test.)
+        for (mode, label) in [
+            (LessonStoreMode::Off, "off"),
+            (LessonStoreMode::ReadOnly, "readonly"),
+        ] {
+            let store = Arc::new(
+                crate::session_store::SessionStore::in_memory().expect("reflection store"),
+            );
+            let memory = Arc::new(Mutex::new(
+                primecortex_memory::MemoryStore::in_memory().expect("memory"),
+            ));
+            let reviewer = costly_reviewer();
+            let mut cfg = costly_cfg(Arc::clone(&store), reviewer);
+            cfg.profile_store = Some(Arc::clone(&memory));
+            cfg.lesson_store_mode = mode;
+            let dir = temp_dir(&format!("lesson-write-mode-{label}"));
+            std::fs::create_dir_all(dir.join("notes")).expect("fixture dirs");
+            std::fs::write(dir.join("notes/note.txt"), "loop body").expect("fixture");
+            let agent = Agent::new(
+                Arc::new(round_scripted(vec![
+                    Some(call_req(
+                        "c1",
+                        "fs.read",
+                        serde_json::json!({ "path": "notes/note.txt" }),
+                    )),
+                    Some(call_req("c2", "nope.tool", serde_json::json!({}))),
+                    None,
+                ])),
+                registry(),
+                cfg,
+            );
+            let ctx = ToolContext {
+                cwd: dir.to_string_lossy().into_owned(),
+                session_id: format!("s-lesson-write-mode-{label}"),
+            };
+            let mut history = Vec::new();
+            let out = agent
+                .run_turn(&mut history, "read the note", &ctx)
+                .await
+                .expect("turn");
+            assert!(out.finished_cleanly, "{label}: {out:?}");
+            let stored = store
+                .list_reflections(&format!("s-lesson-write-mode-{label}"), 10)
+                .expect("list");
+            assert_eq!(
+                stored.len(),
+                1,
+                "{label}: costly reflection fired: {stored:?}"
+            );
+            let guard = memory.lock().expect("lock");
+            assert!(
+                guard
+                    .lessons_for_scope("notes/note.txt")
+                    .expect("scope")
+                    .is_empty(),
+                "{label}: distilled write refused by the mode gate"
+            );
+            assert!(
+                guard
+                    .lessons_for_scope("anything.rs")
+                    .expect("scope")
+                    .is_empty(),
+                "{label}: no lesson written anywhere"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn costly_p50_override_suppresses_steps_trigger_against_fallback() {
+        // Integration: 15 executed reads (the fallback-fires rig)
+        // with a frozen override of 100 — steps (16) are not over
+        // the frozen p50 and no other costly signal exists, so NO
+        // costly reflection fires. Without the override this exact
+        // rig fires (see `costly_success_steps_over_fallback_fires`).
+        let store =
+            Arc::new(crate::session_store::SessionStore::in_memory().expect("reflection store"));
+        let reviewer = costly_reviewer();
+        let mut cfg = costly_cfg(Arc::clone(&store), reviewer.clone());
+        cfg.costly_success_p50_override = Some(100);
+        let dir = temp_dir("costly-p50-override");
+        let mut rounds = Vec::new();
+        for i in 0..15 {
+            std::fs::write(dir.join(format!("note{i}.txt")), format!("body {i}")).expect("fixture");
+            rounds.push(Some(call_req(
+                &format!("c{i}"),
+                "fs.read",
+                serde_json::json!({ "path": format!("note{i}.txt") }),
+            )));
+        }
+        rounds.push(None);
+        let agent = Agent::new(Arc::new(round_scripted(rounds)), registry(), cfg);
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-costly-p50-override".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "read all the notes", &ctx)
+            .await
+            .expect("turn");
+        assert!(out.finished_cleanly, "{out:?}");
+        assert!(out.steps >= 15, "steps={}", out.steps);
+        let stored = store
+            .list_reflections("s-costly-p50-override", 10)
+            .expect("list");
+        assert!(
+            stored.is_empty(),
+            "frozen p50=100 beats the >=15 fallback: no costly reflection: {stored:?}"
+        );
+        assert_eq!(
+            reviewer.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no Reflector call on a non-costly cheap-by-frozen-p50 success"
+        );
+    }
+
+    #[test]
+    fn costly_p50_override_beats_history_p50() {
+        let signal = |history_p50: Option<usize>| crate::reflect::TurnSignal {
+            finished_cleanly: true,
+            tools_executed: 2,
+            steps: 11,
+            task_p50_steps: history_p50,
+            ..Default::default()
+        };
+        // History p50=10: 11 steps fires without an override.
+        assert_eq!(
+            crate::reflect::costly_success_reasons(&signal(Some(10))),
+            vec![crate::reflect::CostlySuccessReason::StepsOverP50]
+        );
+        // Override 20 wins over history 10: no fire.
+        let mut overridden = signal(Some(10));
+        overridden.task_p50_steps = resolve_costly_p50(Some(20), overridden.task_p50_steps);
+        assert!(
+            crate::reflect::costly_success_reasons(&overridden).is_empty(),
+            "override beats history (suppresses)"
+        );
+        // Override 5 wins over history 100: fires.
+        let mut overridden_low = signal(Some(100));
+        overridden_low.task_p50_steps = resolve_costly_p50(Some(5), overridden_low.task_p50_steps);
+        assert_eq!(
+            crate::reflect::costly_success_reasons(&overridden_low),
+            vec![crate::reflect::CostlySuccessReason::StepsOverP50],
+            "override beats history (fires)"
+        );
+        // No override: current value untouched (history / fallback).
+        assert_eq!(resolve_costly_p50(None, Some(7)), Some(7));
+        assert_eq!(resolve_costly_p50(None, None), None);
+        assert_eq!(resolve_costly_p50(Some(3), None), Some(3));
+    }
+
+    #[test]
+    fn config_hash_stable_and_sensitive_to_mode_store_and_knobs() {
+        fn inputs() -> ConfigHashInputs {
+            ConfigHashInputs {
+                tool_names: vec!["fs.read".to_owned(), "fs.write".to_owned()],
+                lesson_store_mode: LessonStoreMode::ReadWrite,
+                store_snapshot_hash: "snapshot-a".to_owned(),
+                max_steps: 25,
+                max_repeats: 3,
+                injection_budget_chars: MAX_LEARNED_CONTEXT_CHARS,
+                lesson_injection_max_chars: LESSON_INJECTION_MAX_CHARS,
+                stall_no_progress_steps: crate::guardrails::STALL_NO_PROGRESS_STEPS,
+                stall_identical_errors: crate::guardrails::STALL_IDENTICAL_ERRORS,
+                keepalive_enabled: false,
+                verify_filter_enabled: false,
+                costly_success_p50_override: None,
+            }
+        }
+        let base = compute_config_hash(&inputs());
+        assert_eq!(base.len(), 64, "sha256 hex: {base}");
+        assert_eq!(
+            compute_config_hash(&inputs()),
+            base,
+            "same config -> same hash"
+        );
+        // Tool order / duplicates never matter (sorted+deduplicated).
+        let mut shuffled = inputs();
+        shuffled.tool_names = vec![
+            "fs.write".to_owned(),
+            "fs.read".to_owned(),
+            "fs.read".to_owned(),
+        ];
+        assert_eq!(
+            compute_config_hash(&shuffled),
+            base,
+            "tool order/duplicates canonicalized away"
+        );
+        // Mode flip flips the hash (frozen arm != default arm).
+        let mut readonly = inputs();
+        readonly.lesson_store_mode = LessonStoreMode::ReadOnly;
+        assert_ne!(
+            compute_config_hash(&readonly),
+            base,
+            "mode change -> new hash"
+        );
+        let mut off = inputs();
+        off.lesson_store_mode = LessonStoreMode::Off;
+        assert_ne!(compute_config_hash(&off), base, "off -> new hash");
+        // A store change (snapshot) flips the hash.
+        let mut other_store = inputs();
+        other_store.store_snapshot_hash = "snapshot-b".to_owned();
+        assert_ne!(
+            compute_config_hash(&other_store),
+            base,
+            "store snapshot change -> new hash"
+        );
+        // Every other hashed knob flips it too (spot-check the set).
+        let mut m = inputs();
+        m.max_steps += 1;
+        assert_ne!(compute_config_hash(&m), base, "max_steps");
+        let mut m = inputs();
+        m.keepalive_enabled = true;
+        assert_ne!(compute_config_hash(&m), base, "keepalive");
+        let mut m = inputs();
+        m.verify_filter_enabled = true;
+        assert_ne!(compute_config_hash(&m), base, "verify filter");
+        let mut m = inputs();
+        m.costly_success_p50_override = Some(10);
+        assert_ne!(compute_config_hash(&m), base, "frozen p50");
+        let mut m = inputs();
+        m.stall_no_progress_steps += 1;
+        assert_ne!(compute_config_hash(&m), base, "stall threshold");
+        let mut m = inputs();
+        m.tool_names.push("shell.run".to_owned());
+        assert_ne!(compute_config_hash(&m), base, "toolset");
+        // Defaults: ReadWrite mode, no frozen p50 (previous behaviour).
+        let default = AgentConfig::default();
+        assert_eq!(default.lesson_store_mode, LessonStoreMode::ReadWrite);
+        assert_eq!(default.costly_success_p50_override, None);
+    }
+
+    #[test]
+    fn agent_config_hash_tracks_lesson_store_snapshot() {
+        let memory = Arc::new(Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        let lesson_id = seed_lesson(
+            &memory,
+            "hash-tracking advice",
+            "",
+            primecortex_memory::LessonTrigger::TaskStart,
+            None,
+            false,
+        );
+        let cfg = AgentConfig {
+            profile_store: Some(Arc::clone(&memory)),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(Arc::new(round_scripted(vec![None])), registry(), cfg);
+        let before = agent.config_hash();
+        memory
+            .lock()
+            .expect("lock")
+            .record_injection(&lesson_id, true, true)
+            .expect("counter move");
+        let after = agent.config_hash();
+        assert_ne!(
+            before, after,
+            "a counter move changes the snapshot inside the config hash"
+        );
+        // No store attached: config_hash still works (empty-store hash).
+        let storeless = Agent::new(
+            Arc::new(round_scripted(vec![None])),
+            registry(),
+            AgentConfig::default(),
+        );
+        assert_eq!(storeless.config_hash().len(), 64);
     }
 
     #[tokio::test]

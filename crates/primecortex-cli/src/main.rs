@@ -375,6 +375,22 @@ fn attach_learning(
     data: &Path,
     reviewer: Arc<dyn Provider>,
 ) {
+    // Lesson store mode + frozen costly p50 (Opus Runde 3): parsed
+    // BEFORE the learning opt-out so an explicit arm still lands in
+    // the config (and its hash) when learning is off — with no
+    // store attached the mode simply has nothing to gate. Unknown
+    // values keep the defaults (ReadWrite / no override), never a
+    // guessed arm flip.
+    if let Some(mode) =
+        lesson_store_mode_from_value(env_nonempty("PRIMECORTEX_LESSON_STORE").as_deref())
+    {
+        cfg.lesson_store_mode = mode;
+    }
+    if let Some(p50) =
+        costly_p50_override_from_value(env_nonempty("PRIMECORTEX_COSTLY_P50").as_deref())
+    {
+        cfg.costly_success_p50_override = Some(p50);
+    }
     if learning_disabled() {
         return;
     }
@@ -430,6 +446,30 @@ fn attach_learning(
             .and_then(|v| v.parse::<usize>().ok().filter(|b| *b > 0))
     });
     cfg.paging_budget = paging_budget;
+}
+
+/// Lesson-store mode from a `PRIMECORTEX_LESSON_STORE` value
+/// (`off|readonly|readwrite`, see
+/// [`primecortex_memory::lessons::LessonStoreMode::from_env_value`]):
+/// `None` (unset/unknown) keeps the `ReadWrite` default.
+fn lesson_store_mode_from_value(
+    value: Option<&str>,
+) -> Option<primecortex_memory::lessons::LessonStoreMode> {
+    primecortex_memory::lessons::LessonStoreMode::from_env_value(value)
+}
+
+/// Frozen costly-success p50 from a `PRIMECORTEX_COSTLY_P50` value:
+/// digits only (trimmed), parsed as `usize`, `0` rejected (a frozen
+/// baseline must be a positive step median; `Some(0)` remains
+/// available programmatically in `AgentConfig`). Anything else —
+/// unset, empty, signed, fractional, junk — is `None` (no override,
+/// historical p50 as before).
+fn costly_p50_override_from_value(value: Option<&str>) -> Option<usize> {
+    let raw = value?.trim();
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<usize>().ok().filter(|n| *n > 0)
 }
 
 /// Whether the learning layer is opted out for this invocation
@@ -5875,6 +5915,38 @@ mod learning_builder_tests {
             std::env::remove_var("PRIMECORTEX_API_KEY");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lesson_store_env_and_costly_p50_parse_pure() {
+        // Pure value parsing (no env mutation): the env spellings
+        // attach_learning wires in.
+        use primecortex_memory::lessons::LessonStoreMode;
+        assert_eq!(lesson_store_mode_from_value(None), None);
+        assert_eq!(lesson_store_mode_from_value(Some("")), None);
+        assert_eq!(lesson_store_mode_from_value(Some("bogus")), None);
+        assert_eq!(
+            lesson_store_mode_from_value(Some("off")),
+            Some(LessonStoreMode::Off)
+        );
+        assert_eq!(
+            lesson_store_mode_from_value(Some("readonly")),
+            Some(LessonStoreMode::ReadOnly)
+        );
+        assert_eq!(
+            lesson_store_mode_from_value(Some("READWRITE")),
+            Some(LessonStoreMode::ReadWrite)
+        );
+        // Costly p50: digits only, positive.
+        assert_eq!(costly_p50_override_from_value(None), None);
+        assert_eq!(costly_p50_override_from_value(Some("")), None);
+        assert_eq!(costly_p50_override_from_value(Some("42")), Some(42));
+        assert_eq!(costly_p50_override_from_value(Some(" 7 ")), Some(7));
+        assert_eq!(costly_p50_override_from_value(Some("0")), None);
+        assert_eq!(costly_p50_override_from_value(Some("-3")), None);
+        assert_eq!(costly_p50_override_from_value(Some("+3")), None);
+        assert_eq!(costly_p50_override_from_value(Some("3.5")), None);
+        assert_eq!(costly_p50_override_from_value(Some("abc")), None);
     }
 
     #[test]

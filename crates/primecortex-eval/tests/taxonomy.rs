@@ -38,6 +38,7 @@ fn rec(
         model_latency_ms: Some(1),
         tools,
         finish_reason: finish.to_owned(),
+        config_hash: String::new(),
     }
 }
 
