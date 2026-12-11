@@ -166,7 +166,26 @@ pub struct AgentConfig {
     /// caller). Required together with `reflections` for
     /// model-assisted reflection; without it a deterministic
     /// template reflection is written (honestly labelled).
+    ///
+    /// Side-call routing (Masterplan 2.3, a fixed rule — NOT a
+    /// learned router): when [`AgentConfig::side_provider`] is set,
+    /// post-turn reflection and profile extraction use that provider
+    /// instead of this one, and an attached [`Compactor`] summarizes
+    /// through it as well. `None` (default) keeps today behaviour
+    /// exactly: Reviewer role for reflection/profile, Compactor-role
+    /// chain for compaction.
     pub reflector_provider: Option<Arc<dyn primecortex_provider::Provider>>,
+    /// Cheap side-call provider (Masterplan 2.3): `Some` reroutes the
+    /// side-calls — post-turn Reflector, post-turn ProfileExtractor
+    /// and Compactor summarization (only when a [`Compactor`] is
+    /// already attached via [`Agent::with_compactor`]) — to this
+    /// provider, falling back to `reflector_provider` / the Compactor
+    /// chain when `None`. The CLI sets it only from a non-empty
+    /// `PRIMECORTEX_SIDE_MODEL` (model id for the side calls; empty
+    /// or unset = previous behaviour). A side provider alone does
+    /// NOT enable compaction: without an attached Compactor (known
+    /// token budget) the 60% compaction policy cannot fire.
+    pub side_provider: Option<Arc<dyn primecortex_provider::Provider>>,
     /// Playbook rendered into the system prompt at turn start
     /// (ACE). `Some(entries)` renders the section; `None` = none.
     pub playbook: Option<Vec<primecortex_memory::PlaybookEntry>>,
@@ -178,8 +197,10 @@ pub struct AgentConfig {
     /// Memory store for automatic user/infra profile extraction
     /// (see [`crate::profile`]). `Some` enables post-turn extraction
     /// of explicitly stated `Fact`/`Preference` entries (via the
-    /// SAME `reflector_provider`, never a second one). `None`
-    /// (default) = extraction off — behaviour identical to before.
+    /// side provider when [`AgentConfig::side_provider`] is set,
+    /// else the SAME `reflector_provider`, never a second one).
+    /// `None` (default) = extraction off — behaviour identical to
+    /// before.
     pub profile_store: Option<Arc<std::sync::Mutex<primecortex_memory::MemoryStore>>>,
     /// Hermes-style nudge interval for profile extraction: run the
     /// extractor only every Nth completed turn (failure turns always
@@ -247,6 +268,7 @@ impl std::fmt::Debug for AgentConfig {
             .field("reflections", &self.reflections.is_some())
             .field("effect_ledger_enabled", &self.effect_ledger_enabled)
             .field("reflector_provider", &self.reflector_provider.is_some())
+            .field("side_provider", &self.side_provider.is_some())
             .field("playbook", &self.playbook.as_ref().map(Vec::len))
             .field("harness_notes", &self.harness_notes.is_some())
             .field("profile_store", &self.profile_store.is_some())
@@ -295,6 +317,7 @@ Trust boundaries & memory:
             reflections: None,
             effect_ledger_enabled: true,
             reflector_provider: None,
+            side_provider: None,
             playbook: None,
             harness_notes: None,
             profile_store: None,
@@ -1912,6 +1935,26 @@ impl Agent {
         self
     }
 
+    /// Compactor to use for this step, with side-call routing applied
+    /// (Masterplan 2.3): when [`AgentConfig::side_provider`] is set
+    /// and a Compactor is attached, summarization runs through a
+    /// Compactor over just the side provider (same compaction config
+    /// — budget, keep-recent, summary cap — as the attached service).
+    /// Without a side provider this is the attached Compactor
+    /// unchanged (Compactor-role fallback chain). A side provider
+    /// alone never creates a Compactor: no attached service means
+    /// no known budget, so the 60% policy cannot fire.
+    fn effective_compactor(&self) -> Option<Arc<Compactor>> {
+        let compactor = self.compactor.as_ref()?;
+        match &self.cfg.side_provider {
+            Some(side) => Some(Arc::new(Compactor::with_providers(
+                vec![Arc::clone(side)],
+                compactor.config().clone(),
+            ))),
+            None => Some(Arc::clone(compactor)),
+        }
+    }
+
     /// Toggle spawned (async) post-turn learning. One-shot CLI paths
     /// (`run`, `batch`) must use `false`: the process exits right
     /// after the turn and would orphan the spawned reflection.
@@ -2580,8 +2623,15 @@ impl Agent {
             // budget, fail-safe truncation inside the Compactor), then
             // the hook-driven legacy path for message-count pressure.
             // Both are pre-model-call hooks; post_compact observes each.
-            if let Some(compactor) = &self.compactor
-                && compactor.config().over_budget(history)
+            // Side-call routing (2.3): `effective_compactor` swaps in
+            // the side provider when one is configured; the 60%
+            // trigger check itself is compaction policy (2.4) and
+            // reads the attached service's config either way.
+            if self
+                .compactor
+                .as_ref()
+                .is_some_and(|c| c.config().over_budget(history))
+                && let Some(compactor) = self.effective_compactor()
             {
                 let before = history.len();
                 let outcome = compactor
@@ -3964,7 +4014,17 @@ impl Agent {
             return;
         }
         let reflections_store = self.cfg.reflections.clone();
-        let reflector_provider = self.cfg.reflector_provider.clone();
+        // Side-call routing (Masterplan 2.3, fixed rule): the side
+        // provider, when configured, serves BOTH post-turn side-calls
+        // that flow through `run_learning_after_turn` — the Reflector
+        // and the ProfileExtractor (which historically share the
+        // Reviewer provider). Without one, the Reviewer provider is
+        // used exactly as before.
+        let reflector_provider = self
+            .cfg
+            .side_provider
+            .clone()
+            .or_else(|| self.cfg.reflector_provider.clone());
         let reflector_effort = self.cfg.reflector_reasoning_effort.clone();
         let profile_store = self.cfg.profile_store.clone();
         let counter = Arc::clone(&self.profile_turn_counter);
@@ -9947,5 +10007,237 @@ mod ledger_agent_tests {
             "after"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- pc16: side-call routing (Masterplan 2.3, fake counting only) ---
+    // (in this module: the `tests` module helpers above are not in
+    // scope here, so the counting fake is local and the scripted
+    // worker-side provider is this module's `OnceToolProvider`.)
+
+    use std::sync::Mutex;
+
+    /// Counting fake for side-call routing assertions: answers every
+    /// call with the same scripted text and records the call count.
+    struct SideCountingProvider {
+        text: String,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for SideCountingProvider {
+        fn slug(&self) -> &str {
+            "side-counting-fake"
+        }
+        fn default_model(&self) -> &str {
+            "side-counting-fake-model"
+        }
+        async fn stream(
+            &self,
+            _req: CompletionRequest,
+        ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>>
+        {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let events = vec![
+                Ok(ProviderEvent::TextDelta(self.text.clone())),
+                Ok(ProviderEvent::Done {
+                    finish_reason: "stop".to_owned(),
+                    prompt_tokens: Some(1),
+                    completion_tokens: Some(1),
+                }),
+            ];
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    /// Count profile-fact rows (local copy of the `tests`-module
+    /// helper, which is not visible from this module).
+    fn side_profile_row_count(memory: &Arc<Mutex<primecortex_memory::MemoryStore>>) -> usize {
+        memory
+            .lock()
+            .expect("lock")
+            .recall("", 100)
+            .expect("recall")
+            .iter()
+            .filter(|e| e.tags.iter().any(|t| t == crate::profile::PROFILE_TAG))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn side_provider_takes_reflection_and_profile_reviewer_without_it() {
+        use std::sync::atomic::Ordering::SeqCst;
+        // Scripted reply parseable as one profile fact; the reflector
+        // simply stores it as reflection text (content irrelevant).
+        let fact_reply = "[{\"kind\":\"fact\",\"text\":\"Host Side betreibt Stack Side\",\
+                          \"importance\":9}]"
+            .to_owned();
+        // Part A (side provider set — the `PRIMECORTEX_SIDE_MODEL` wiring
+        // outcome in `attach_learning`): a tool-error turn fires the
+        // Reflector AND (nudge interval 0) the ProfileExtractor; both
+        // must land on the SIDE provider, the Reviewer stays at zero.
+        let store =
+            Arc::new(crate::session_store::SessionStore::in_memory().expect("reflection store"));
+        let memory = Arc::new(Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        let reviewer = Arc::new(SideCountingProvider {
+            text: "REVIEWER-SHOULD-NOT-RUN".to_owned(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let side = Arc::new(SideCountingProvider {
+            text: fact_reply.clone(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let cfg = AgentConfig {
+            reflections: Some(Arc::clone(&store)),
+            reflector_provider: Some(reviewer.clone()),
+            side_provider: Some(side.clone()),
+            profile_store: Some(Arc::clone(&memory)),
+            profile_nudge_interval: 0,
+            ..AgentConfig::default()
+        };
+        let provider = OnceToolProvider {
+            done: AtomicBool::new(false),
+            name: "nope.tool",
+            arguments: serde_json::json!({}),
+        };
+        let agent = Agent::new(Arc::new(provider), Arc::new(ToolRegistry::new()), cfg);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-side-routing".into(),
+        };
+        let mut history = Vec::new();
+        agent
+            .run_turn(&mut history, "Host Side betreibt Stack Side", &ctx)
+            .await
+            .expect("turn");
+        assert!(
+            side.calls.load(SeqCst) >= 2,
+            "side provider must serve reflector + profile (>=2), got {}",
+            side.calls.load(SeqCst)
+        );
+        assert_eq!(
+            reviewer.calls.load(SeqCst),
+            0,
+            "reviewer must stay untouched while a side provider is set"
+        );
+        assert!(
+            side_profile_row_count(&memory) >= 1,
+            "profile fact from the side provider must persist"
+        );
+
+        // Part B (no side provider — env unset): identical turn, both
+        // side-calls go to the Reviewer exactly as before.
+        let store2 =
+            Arc::new(crate::session_store::SessionStore::in_memory().expect("reflection store"));
+        let memory2 = Arc::new(Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        let reviewer2 = Arc::new(SideCountingProvider {
+            text: fact_reply,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let cfg = AgentConfig {
+            reflections: Some(Arc::clone(&store2)),
+            reflector_provider: Some(reviewer2.clone()),
+            profile_store: Some(Arc::clone(&memory2)),
+            profile_nudge_interval: 0,
+            ..AgentConfig::default()
+        };
+        let provider = OnceToolProvider {
+            done: AtomicBool::new(false),
+            name: "nope.tool",
+            arguments: serde_json::json!({}),
+        };
+        let agent = Agent::new(Arc::new(provider), Arc::new(ToolRegistry::new()), cfg);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-no-side-routing".into(),
+        };
+        let mut history = Vec::new();
+        agent
+            .run_turn(&mut history, "Host Side betreibt Stack Side", &ctx)
+            .await
+            .expect("turn");
+        assert!(
+            reviewer2.calls.load(SeqCst) >= 2,
+            "without a side provider the reviewer serves both calls, got {}",
+            reviewer2.calls.load(SeqCst)
+        );
+        assert!(side_profile_row_count(&memory2) >= 1);
+    }
+
+    #[tokio::test]
+    async fn side_provider_routes_compaction_when_compactor_attached() {
+        use std::sync::atomic::Ordering::SeqCst;
+        // Attached Compactor chain counts on its own fake; the side
+        // provider must take the summarization call instead. Without
+        // `side_provider` the existing compactor-service test covers
+        // the unchanged Compactor-role path.
+        let compactor_fake = Arc::new(SideCountingProvider {
+            text: "compactor-role summary".to_owned(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let side = Arc::new(SideCountingProvider {
+            text: "side summary".to_owned(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let compactor = Arc::new(crate::Compactor::with_providers(
+            vec![compactor_fake.clone()],
+            crate::CompactionConfig::with_budget(200, 4),
+        ));
+        let cfg = AgentConfig {
+            side_provider: Some(side.clone()),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(
+            Arc::new(primecortex_provider::fake::FakeProvider::text_only("done")),
+            Arc::new(ToolRegistry::new()),
+            cfg,
+        )
+        .with_compactor(compactor);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-side-compaction".into(),
+        };
+        let filler = "wort ".repeat(30);
+        let mut history = vec![Message::system("Du bist PrimeCortex.")];
+        for i in 0..10 {
+            history.push(Message::user(format!("turn {i} {filler}")));
+            history.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentPart::Text {
+                    text: format!("antwort {i} {filler}"),
+                }],
+            });
+        }
+        let prefix_before = history[0].plain_text();
+        let out = agent
+            .run_turn(&mut history, "go", &ctx)
+            .await
+            .expect("turn");
+        assert_eq!(out.text, "done");
+        assert!(
+            side.calls.load(SeqCst) >= 1,
+            "side provider must summarize, got {}",
+            side.calls.load(SeqCst)
+        );
+        assert_eq!(
+            compactor_fake.calls.load(SeqCst),
+            0,
+            "attached compactor chain must stay untouched while side provider is set"
+        );
+        let joined = history
+            .iter()
+            .map(|m| m.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("side summary"), "{joined}");
+        assert!(
+            joined.contains("compacted summary of earlier conversation"),
+            "{joined}"
+        );
+        // Prefix unchanged by the routed compaction.
+        assert_eq!(history[0].plain_text(), prefix_before);
+        assert_eq!(history[0].role, Role::System);
     }
 }
