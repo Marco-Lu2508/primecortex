@@ -174,10 +174,14 @@ Live execution starts only when all hold:
 - G1. Bank mechanics fake-verified (this slice: builders, naive-fail /
   reference-pass controls, prompt-leak checks, fake turn — see the
   commit report tests).
-- G2. `taskbank:` scorer wired into the suite runner resolver (today
-  `run_suite` reports unknown-scorer honestly for bank tasks; the bank
-  scorer is invoked directly). Until then, live runs must use a runner
-  that calls `score_task` — never the unknown-scorer path.
+- G2. Done (pc19-pilot): `taskbank:` scorer wired into the suite runner
+  resolver (`taskbank:<instance>` and `taskbank:<family>:<instance>`
+  resolve against `builtin_taskbank`; known ids score binary 1/0 with
+  the mild verdict reason, unknown ids stay honest 0 with an
+  `unknown_scorer:` note). The paired pilot runner library API
+  (`run_pilot_paired`, fake-factory only in tests — no live calls)
+  ships with it; a live pilot still needs its CLI flag and
+  train-phase lesson supply (G5 remainder).
 - G3. Store modes off / read-only-frozen / read-write verified by test,
   including the withheld-arm injection assert (no included lesson for
   a withheld pair) and hash-on-(session, lineage) behaviour from the
