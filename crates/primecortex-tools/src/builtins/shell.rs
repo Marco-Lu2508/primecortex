@@ -15,9 +15,7 @@
 //!   (process group on Unix). Stdout/stderr are truncated with an
 //!   explicit marker so huge outputs cannot flood the context.
 
-use super::path::{
-    optional_string, optional_usize, required_string, resolve_confined, truncate_middle,
-};
+use super::path::{optional_string, optional_usize, required_string, resolve_confined};
 use crate::{Tool, ToolContext};
 use async_trait::async_trait;
 use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
@@ -29,8 +27,10 @@ use std::time::Duration;
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// Hard cap on `shell.run` timeout (seconds).
 const MAX_TIMEOUT_SECS: u64 = 600;
-/// Default cap on captured output (characters, stdout and stderr each).
-const DEFAULT_MAX_OUTPUT_CHARS: usize = 30_000;
+// Per-stream output budget lives centrally in `super::shape_stream_output`
+// (8000 visible chars head+tail; Cargo JSON diagnostics are shaped to
+// structured lines first). Shaping is presentation only — the exit code
+// below is always reported unchanged.
 
 /// `shell.run` — run a shell command in the workspace (foreground).
 pub struct ShellRunTool;
@@ -147,8 +147,8 @@ impl Tool for ShellRunTool {
 
         let stdout_text = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
-        let (stdout, stdout_cut) = truncate_middle(&stdout_text, DEFAULT_MAX_OUTPUT_CHARS);
-        let (stderr, stderr_cut) = truncate_middle(&stderr_text, DEFAULT_MAX_OUTPUT_CHARS);
+        let (stdout, stdout_cut) = super::shape_stream_output(&stdout_text);
+        let (stderr, stderr_cut) = super::shape_stream_output(&stderr_text);
         let exit_code = output.status.code();
         Ok(ToolOutput::ok(serde_json::json!({
             "command": command,

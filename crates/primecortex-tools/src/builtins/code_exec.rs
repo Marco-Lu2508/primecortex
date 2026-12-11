@@ -41,7 +41,7 @@
 //! those are not a replacement for a real container/VM boundary for
 //! hostile code. See `docs/THREAT-MODEL.md`.
 
-use super::path::{optional_bool, optional_usize, required_string, truncate_middle};
+use super::path::{optional_bool, optional_usize, required_string};
 use super::scrubbed_env;
 use crate::{Tool, ToolContext};
 use async_trait::async_trait;
@@ -58,8 +58,10 @@ pub(crate) const SANDBOX_ENV: &str = "PRIMECORTEX_CODE_SANDBOX";
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// Hard cap on the per-run timeout (seconds).
 const MAX_TIMEOUT_SECS: u64 = 300;
-/// Output cap per stream (characters), same order as `shell.run`.
-const MAX_OUTPUT_CHARS: usize = 30_000;
+// Per-stream output budget lives centrally in `super::shape_stream_output`
+// (8000 visible chars head+tail; Cargo JSON diagnostics from a `sh`
+// snippet running cargo are shaped to structured lines first). Shaping
+// is presentation only — exit codes are reported unchanged.
 /// Hard cap on snippet size (bytes).
 const MAX_CODE_BYTES: usize = 256 * 1024;
 /// `RLIMIT_CPU` for fallback runs (seconds; a hard SIGXCPU bound on
@@ -565,8 +567,8 @@ async fn run_sandboxed(
 
     let stdout_text = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
-    let (stdout, stdout_cut) = truncate_middle(&stdout_text, MAX_OUTPUT_CHARS);
-    let (stderr, stderr_cut) = truncate_middle(&stderr_text, MAX_OUTPUT_CHARS);
+    let (stdout, stdout_cut) = super::shape_stream_output(&stdout_text);
+    let (stderr, stderr_cut) = super::shape_stream_output(&stderr_text);
     Ok(ToolOutput::ok(serde_json::json!({
         "exit_code": output.status.code(),
         "timed_out": false,
