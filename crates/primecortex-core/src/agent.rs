@@ -42,6 +42,15 @@
 //! cancelled) with empty/whitespace-only text, no executed tool
 //! calls is classified `quiet_stop` — `finished_cleanly` is `false`
 //! for it, so reflection/ExpeL pool it as failure, never success.
+//!
+//! Costly successes (pc12): a verified clean success that still
+//! cost real signal — steps over the task-class p50 (or ≥15 without
+//! usable history), a recovered tool error, a user correction at
+//! turn start, or a loop-guard nudge with a clean finish — distils
+//! end-of-episode through the same Reflector path, but persists
+//! trigger `costly_success` (see
+//! [`crate::reflect::costly_success_reasons`]): the outcome stays
+//! success-classified and marked, never pooled as failure.
 //! Tool-effect ledger: when a session store is attached (the same
 //! `reflections` handle), every dispatched `mutates` tool is logged
 //! `pending` in the append-only ledger BEFORE it runs and finalized
@@ -652,6 +661,51 @@ fn expel_turn_summary(history: &[Message], label: &str) -> String {
     }
 }
 
+/// Historical task-class step median (p50) for the costly-success
+/// trigger (pc12 (a)), derived from the session store with its
+/// EXISTING api (`list` + `load` — no store schema change): for
+/// each persisted session (newest first, capped scan) whose task
+/// slug matches this turn's slug (same [`expel_task_slug`] rule),
+/// the sample is its assistant-message count — the persisted
+/// proxy for model rounds. Honest limits: final per-turn steps are
+/// not persisted anywhere, so a multi-turn session contributes its
+/// whole-transcript round count, not one episode's steps; the
+/// current session is excluded (the sink may already have saved
+/// this turn). Returns `None` (→ absolute fallback) when fewer
+/// than [`crate::reflect::COSTLY_SUCCESS_MIN_HISTORY_SAMPLES`]
+/// matching sessions exist or the store is unavailable.
+fn historical_task_p50_steps(
+    store: Option<&crate::session_store::SessionStore>,
+    current_session_id: &str,
+    history: &[Message],
+    cwd: &str,
+) -> Option<usize> {
+    const HISTORY_SCAN_LIMIT: usize = 50;
+    let store = store?;
+    let slug = expel_task_slug(history, cwd);
+    let sessions = store.list().ok()?;
+    let mut samples = Vec::new();
+    for session in sessions.iter().take(HISTORY_SCAN_LIMIT) {
+        if session.id.to_string() == current_session_id {
+            continue;
+        }
+        let Ok((_, persisted)) = store.load(session.id) else {
+            continue;
+        };
+        if expel_task_slug(&persisted, &session.cwd) != slug {
+            continue;
+        }
+        let rounds = persisted
+            .iter()
+            .filter(|m| m.role == Role::Assistant)
+            .count();
+        if rounds > 0 {
+            samples.push(rounds);
+        }
+    }
+    crate::reflect::task_p50_steps(&samples)
+}
+
 /// When the pool for `task` holds both a success and a failure
 /// entry, persist ONE deterministic insight via
 /// `apply_insight_op(Add)` — unless an identical insight already
@@ -780,12 +834,28 @@ async fn run_learning_after_turn(
     if signal.cancelled {
         return;
     }
-    let label = signal.label();
+    let mut signal = signal;
+    // Costly-success gate (pc12): only a verified success can be
+    // costly, and only then is the (bounded) store-history scan for
+    // the task-class p50 worth doing. The effective label keeps
+    // costly successes success-classified — marked via the
+    // `costly_success` reflection trigger, NEVER pooled as failure.
+    if signal.verified_success() && signal.task_p50_steps.is_none() {
+        signal.task_p50_steps =
+            historical_task_p50_steps(reflections_store.as_deref(), &session_id, &history, &cwd);
+    }
+    let costly_reasons = crate::reflect::costly_success_reasons(&signal);
+    let label = if costly_reasons.is_empty() {
+        signal.label()
+    } else {
+        "success"
+    };
     // Reflection ONLY on real signal — a normal clean turn (even a
     // verified success) makes no Reviewer call. A user correction
-    // opening this turn downgrades a success label to failure for
-    // the reflection text: the user just told us the previous
-    // approach was wrong, whatever this turn's own label says.
+    // opening a NON-costly success turn still downgrades the label
+    // for the reflection text (the user just told us the previous
+    // approach was wrong); a costly success keeps its honest
+    // success classification and is marked by its trigger instead.
     if crate::reflect::reflection_needed(&signal)
         && let Some(store) = &reflections_store
     {
@@ -797,14 +867,26 @@ async fn run_learning_after_turn(
         };
         let reflector = crate::reflect::Reflector::new(provider)
             .with_reasoning_effort(reflector_effort.clone());
-        let outcome = if signal.user_correction && label == "success" {
-            "failure"
+        if !costly_reasons.is_empty() {
+            let _ = reflector
+                .reflect_costly_success_on_turn(
+                    store,
+                    &session_id,
+                    &costly_reasons,
+                    &history,
+                    Vec::new(),
+                )
+                .await;
         } else {
-            label
-        };
-        let _ = reflector
-            .reflect_on_turn(store, &session_id, outcome, &history, Vec::new())
-            .await;
+            let outcome = if signal.user_correction && label == "success" {
+                "failure"
+            } else {
+                label
+            };
+            let _ = reflector
+                .reflect_on_turn(store, &session_id, outcome, &history, Vec::new())
+                .await;
+        }
     }
     // MemRL second half: reward/penalise the recall ids injected at
     // turn start (1.0 for a clean turn without tool errors, else 0).
@@ -1556,6 +1638,13 @@ impl Agent {
         // a user correction opening the turn.
         let user_correction = crate::reflect::is_user_correction(&user_text);
         let mut turn_tool_error = false;
+        // Costly-success inputs (pc12): a loop-guard NUDGE (the turn
+        // may still finish cleanly) vs a genuine tool error that the
+        // episode recovered from. The nudge branch below sets only
+        // `loop_guard_nudged`; every other error site sets
+        // `recovered_tool_error` alongside `turn_tool_error`.
+        let mut loop_guard_nudged = false;
+        let mut recovered_tool_error = false;
         // Tool-effect ledger coordinates for this turn: the turn index
         // is the 1-based count of user messages in the transcript
         // (current user message included, captured once here so
@@ -1934,6 +2023,10 @@ impl Agent {
                         quiet_stop,
                         explicit_outcome: self.cfg.explicit_outcome_signal,
                         user_correction,
+                        steps,
+                        loop_guard_nudged,
+                        recovered_tool_error,
+                        task_p50_steps: None,
                     },
                     &injected_memory_ids,
                     &active_playbook_ids,
@@ -2004,6 +2097,7 @@ impl Agent {
                 if let Some(raw_detail) = malformed_arguments_detail(&call.arguments) {
                     let shown: String = raw_detail.chars().take(200).collect();
                     turn_tool_error = true;
+                    recovered_tool_error = true;
                     let text = if shown.is_empty() {
                         format!(
                             "tool {} not dispatched: arguments missing or null \
@@ -2088,6 +2182,10 @@ impl Agent {
                             quiet_stop: false,
                             explicit_outcome: self.cfg.explicit_outcome_signal,
                             user_correction,
+                            steps: step + 1,
+                            loop_guard_nudged,
+                            recovered_tool_error,
+                            task_p50_steps: None,
                         },
                         &injected_memory_ids,
                         &active_playbook_ids,
@@ -2107,6 +2205,7 @@ impl Agent {
                 }
                 if loop_count >= LOOP_GUARD_NUDGE_AT {
                     turn_tool_error = true;
+                    loop_guard_nudged = true;
                     if let Some(observer) = &self.observer {
                         observer.on_loop_guard(&call.name, loop_count);
                     }
@@ -2323,6 +2422,7 @@ impl Agent {
                 }
                 if output.is_error {
                     turn_tool_error = true;
+                    recovered_tool_error = true;
                 }
                 // Executed-only `tools_run`: denied/blocked/unapproved/
                 // ledger-blocked/nudged calls never reach this list, so
@@ -2379,6 +2479,10 @@ impl Agent {
                     quiet_stop: false,
                     explicit_outcome: self.cfg.explicit_outcome_signal,
                     user_correction,
+                    steps,
+                    loop_guard_nudged,
+                    recovered_tool_error,
+                    task_p50_steps: None,
                 },
                 &injected_memory_ids,
                 &active_playbook_ids,
@@ -4783,6 +4887,325 @@ mod tests {
             stored[0].trigger,
             crate::reflect::ReflectionTrigger::TurnOutcome { outcome: "neutral" },
             "clean finish with tool errors labels neutral, not success"
+        );
+    }
+
+    // --- pc12: costly-success distillation (fake providers only) ---
+
+    fn costly_reviewer() -> Arc<CountingProvider> {
+        Arc::new(CountingProvider {
+            text: "COSTLY-DISTILLED: name the cheaper next move.".to_owned(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn costly_cfg(
+        store: Arc<crate::session_store::SessionStore>,
+        reviewer: Arc<CountingProvider>,
+    ) -> AgentConfig {
+        AgentConfig {
+            reflections: Some(store),
+            reflector_provider: Some(reviewer),
+            ..AgentConfig::default()
+        }
+    }
+
+    fn pool_count(memory: &Arc<Mutex<primecortex_memory::MemoryStore>>, tag: &str) -> usize {
+        let guard = memory.lock().expect("lock");
+        let mut q = primecortex_memory::RecallQuery::at("", chrono::Utc::now().timestamp());
+        q.tags = vec![tag.to_owned()];
+        guard.recall_scored(&q, 10).expect("recall").len()
+    }
+
+    #[tokio::test]
+    async fn costly_success_steps_over_fallback_fires() {
+        // (a) 15 executed reads + final text = 16 rounds, no store
+        // history -> absolute fallback (>=15) fires, success-marked.
+        let store =
+            Arc::new(crate::session_store::SessionStore::in_memory().expect("reflection store"));
+        let reviewer = costly_reviewer();
+        let cfg = costly_cfg(Arc::clone(&store), reviewer.clone());
+        let dir = temp_dir("costly-steps");
+        let mut rounds = Vec::new();
+        for i in 0..15 {
+            std::fs::write(dir.join(format!("note{i}.txt")), format!("body {i}")).expect("fixture");
+            rounds.push(Some(call_req(
+                &format!("c{i}"),
+                "fs.read",
+                serde_json::json!({ "path": format!("note{i}.txt") }),
+            )));
+        }
+        rounds.push(None);
+        let agent = Agent::new(Arc::new(round_scripted(rounds)), registry(), cfg);
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-costly-steps".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "read all the notes", &ctx)
+            .await
+            .expect("turn");
+        assert!(out.finished_cleanly, "{out:?}");
+        assert!(out.steps >= 15, "steps={}", out.steps);
+        assert_eq!(out.tools_run.len(), 15);
+        let stored = store.list_reflections("s-costly-steps", 10).expect("list");
+        assert_eq!(stored.len(), 1, "one costly reflection: {stored:?}");
+        assert_eq!(
+            stored[0].trigger,
+            crate::reflect::ReflectionTrigger::CostlySuccess {
+                reasons: vec![crate::reflect::CostlySuccessReason::StepsOverP50]
+            }
+        );
+        assert!(stored[0].text.contains("COSTLY-DISTILLED"));
+        assert!(
+            reviewer.calls.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "same Reflector path ran"
+        );
+    }
+
+    #[tokio::test]
+    async fn costly_success_recovered_tool_error_fires_and_pools_as_success() {
+        // (b) one executed read, one denied unknown tool, clean
+        // finish: verified success with a recovered error. Pools as
+        // success (never failure), trigger stays costly_success.
+        let store =
+            Arc::new(crate::session_store::SessionStore::in_memory().expect("reflection store"));
+        let memory = Arc::new(Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        let reviewer = costly_reviewer();
+        let mut cfg = costly_cfg(Arc::clone(&store), reviewer);
+        cfg.profile_store = Some(Arc::clone(&memory));
+        let dir = temp_dir("costly-recovered");
+        std::fs::write(dir.join("note.txt"), "loop body").expect("fixture");
+        let agent = Agent::new(
+            Arc::new(round_scripted(vec![
+                Some(call_req(
+                    "c1",
+                    "fs.read",
+                    serde_json::json!({ "path": "note.txt" }),
+                )),
+                Some(call_req("c2", "nope.tool", serde_json::json!({}))),
+                None,
+            ])),
+            registry(),
+            cfg,
+        );
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-costly-recovered".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "read the note", &ctx)
+            .await
+            .expect("turn");
+        assert!(out.finished_cleanly, "{out:?}");
+        assert_eq!(out.tools_run, vec!["fs.read".to_owned()]);
+        let stored = store
+            .list_reflections("s-costly-recovered", 10)
+            .expect("list");
+        assert_eq!(stored.len(), 1, "{stored:?}");
+        assert_eq!(
+            stored[0].trigger,
+            crate::reflect::ReflectionTrigger::CostlySuccess {
+                reasons: vec![crate::reflect::CostlySuccessReason::RecoveredToolError]
+            }
+        );
+        assert_eq!(
+            pool_count(&memory, primecortex_memory::expel::POOL_SUCCESS_TAG),
+            1,
+            "costly success pools as success"
+        );
+        assert_eq!(
+            pool_count(&memory, primecortex_memory::expel::POOL_FAILURE_TAG),
+            0,
+            "costly success is never pooled as failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn costly_success_user_correction_fires_not_failure() {
+        // (c) correction opening the turn + verified clean success:
+        // trigger costly_success/UserCorrection, NOT the legacy
+        // failure downgrade.
+        let store =
+            Arc::new(crate::session_store::SessionStore::in_memory().expect("reflection store"));
+        let reviewer = costly_reviewer();
+        let cfg = costly_cfg(Arc::clone(&store), reviewer);
+        let dir = temp_dir("costly-correction");
+        std::fs::write(dir.join("note.txt"), "body").expect("fixture");
+        let agent = Agent::new(
+            Arc::new(round_scripted(vec![
+                Some(call_req(
+                    "c1",
+                    "fs.read",
+                    serde_json::json!({ "path": "note.txt" }),
+                )),
+                None,
+            ])),
+            registry(),
+            cfg,
+        );
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-costly-correction".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "nein, lies zuerst die Datei note.txt", &ctx)
+            .await
+            .expect("turn");
+        assert!(out.finished_cleanly, "{out:?}");
+        let stored = store
+            .list_reflections("s-costly-correction", 10)
+            .expect("list");
+        assert_eq!(stored.len(), 1, "{stored:?}");
+        assert_eq!(
+            stored[0].trigger,
+            crate::reflect::ReflectionTrigger::CostlySuccess {
+                reasons: vec![crate::reflect::CostlySuccessReason::UserCorrection]
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn costly_success_loop_guard_nudge_but_clean_finish_fires() {
+        // (d) calls 1-2 execute, 3-4 are nudged, then the model
+        // changes approach and finishes cleanly.
+        let store =
+            Arc::new(crate::session_store::SessionStore::in_memory().expect("reflection store"));
+        let reviewer = costly_reviewer();
+        let cfg = costly_cfg(Arc::clone(&store), reviewer);
+        let dir = temp_dir("costly-loop");
+        std::fs::write(dir.join("note.txt"), "body").expect("fixture");
+        let same = |id: &str| {
+            Some(call_req(
+                id,
+                "fs.read",
+                serde_json::json!({ "path": "note.txt" }),
+            ))
+        };
+        let agent = Agent::new(
+            Arc::new(round_scripted(vec![
+                same("c1"),
+                same("c2"),
+                same("c3"),
+                same("c4"),
+                None,
+            ])),
+            registry(),
+            cfg,
+        );
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-costly-loop".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "read it", &ctx)
+            .await
+            .expect("turn");
+        assert!(out.finished_cleanly, "{out:?}");
+        assert!(!out.loop_guard_stopped, "{out:?}");
+        assert_eq!(out.tools_run.len(), 2, "only the first two calls executed");
+        let stored = store.list_reflections("s-costly-loop", 10).expect("list");
+        assert_eq!(stored.len(), 1, "{stored:?}");
+        assert_eq!(
+            stored[0].trigger,
+            crate::reflect::ReflectionTrigger::CostlySuccess {
+                reasons: vec![crate::reflect::CostlySuccessReason::LoopGuardHit]
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn cheap_clean_success_does_not_reflect() {
+        // 1 executed read + text, plain prompt: a cheap success —
+        // no Reviewer call, no stored reflection.
+        let store =
+            Arc::new(crate::session_store::SessionStore::in_memory().expect("reflection store"));
+        let reviewer = costly_reviewer();
+        let cfg = costly_cfg(Arc::clone(&store), Arc::clone(&reviewer));
+        let dir = temp_dir("costly-cheap");
+        std::fs::write(dir.join("note.txt"), "body").expect("fixture");
+        let agent = Agent::new(
+            Arc::new(round_scripted(vec![
+                Some(call_req(
+                    "c1",
+                    "fs.read",
+                    serde_json::json!({ "path": "note.txt" }),
+                )),
+                None,
+            ])),
+            registry(),
+            cfg,
+        );
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-costly-cheap".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "read the note", &ctx)
+            .await
+            .expect("turn");
+        assert!(out.finished_cleanly, "{out:?}");
+        assert_eq!(
+            reviewer.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "cheap success must not call the Reviewer"
+        );
+        assert!(
+            store
+                .list_reflections("s-costly-cheap", 10)
+                .expect("list")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn costly_success_cancel_never_fires() {
+        // Pre-cancelled turn whose script would otherwise be costly
+        // (tool rounds): no Reviewer call, no reflection, ever.
+        let store =
+            Arc::new(crate::session_store::SessionStore::in_memory().expect("reflection store"));
+        let reviewer = costly_reviewer();
+        let cfg = costly_cfg(Arc::clone(&store), Arc::clone(&reviewer));
+        let dir = temp_dir("costly-cancel");
+        std::fs::write(dir.join("note.txt"), "body").expect("fixture");
+        let agent = Agent::new(
+            Arc::new(round_scripted(vec![Some(call_req(
+                "c1",
+                "fs.read",
+                serde_json::json!({ "path": "note.txt" }),
+            ))])),
+            registry(),
+            cfg,
+        );
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-costly-cancel".into(),
+        };
+        let token = CancellationToken::new();
+        token.cancel();
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn_cancellable(&mut history, "nein, read it", &ctx, token)
+            .await
+            .expect("turn");
+        assert!(out.cancelled, "{out:?}");
+        assert_eq!(
+            reviewer.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "cancel must not call the Reviewer"
+        );
+        assert!(
+            store
+                .list_reflections("s-costly-cancel", 10)
+                .expect("list")
+                .is_empty()
         );
     }
 

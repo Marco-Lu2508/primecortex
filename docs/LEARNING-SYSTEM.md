@@ -214,6 +214,74 @@ evidence_json, created_at`).
 - Honest split: prompting is model-assisted (free text from the
   Reviewer); triggering (outcome signal, caps) is deterministic.
 
+### Costly successes (pc12)
+
+Beyond failures, a *verified* success that was expensive to reach
+also distils end-of-episode through the same Reflector path —
+learning from costly successes, not only from failures
+(`crates/primecortex-core/src/reflect.rs`:
+`TurnSignal::verified_success`, `costly_success_reasons`,
+`ReflectionTrigger::CostlySuccess`; wired in
+`agent.rs::run_learning_after_turn`).
+
+**Fires when** the turn is a verified success — clean finish, not
+cancelled/steps-exhausted/loop-guard-aborted/quiet, no explicit
+failure signal, and positive substance evidence (≥1 executed tool
+or an explicit success signal; never a model self-assessment) —
+**and** at least one costly signal held during the turn:
+
+- **(a) Steps over the task-class p50.** With ≥3 usable historical
+  samples the threshold is the (upper) median of final assistant-
+  message counts per persisted session under the same task slug
+  (newest 50 sessions scanned, current session excluded); the
+  turn fires only strictly *above* that median. Without usable
+  history an absolute floor applies: steps ≥ 15
+  (`COSTLY_SUCCESS_FALLBACK_MIN_STEPS`).
+- **(b) ≥1 recovered tool error**: a denied/blocked/malformed/
+  failed tool call occurred mid-turn and the episode still
+  finished cleanly. (Loop-guard nudges are (d), not (b).)
+- **(c) User correction at turn start** (`is_user_correction`) on
+  a verified success.
+- **(d) Loop-guard nudge but clean finish**: a repeated identical
+  call was nudged (≥3rd) and the turn later finished cleanly.
+
+**Does NOT fire:** cheap clean successes (few steps, no
+errors/correction/nudge — the normal read-edit-verify turn makes
+no Reviewer call); unverified clean text-only turns (no executed
+tool, no explicit signal — even at 99 steps); quiet stops;
+loop-guard *aborts* (a failure end state, reflected as failure);
+steps-exhausted turns; and **cancelled turns never fire** (the
+learning pass early-returns and `reflection_needed` is false).
+
+**Label honesty:** the persisted trigger is the distinguished
+`costly_success` (label column) with the fired reasons in
+`trigger_json` (`outcome: "success"`); it is never stored as
+`TurnOutcome{outcome:"failure"}`. The learning pass pools costly
+successes as **success** (ExpeL pool + playbook counters) — the
+legacy `TurnSignal::label()` still reads `neutral` for a
+recovered-error turn (tool errors block the plain success label);
+the costly trigger is the mark that carries the distinction. A
+user correction on a costly success no longer downgrades the
+reflection to `failure` (that legacy downgrade survives only for
+non-costly success turns). MemRL recall credit is unchanged: a
+turn with tool errors still rewards injected memories with 0.
+
+**Restgrenzen (p50 data basis):** final per-turn steps are not
+persisted anywhere in the session store (schema intentionally
+unchanged for this change), so the p50 derives from existing
+store data only (`list` + `load`): per-session assistant-message
+counts under the same ExpeL task slug, capped at the newest 50
+sessions. A multi-turn session therefore contributes its whole-
+transcript round count rather than one episode's steps, which
+inflates the median in long-lived sessions and makes (a) harder
+to fire there; <3 matching sessions fall back to the absolute
+15-step floor. Threshold choices: 15 sits above a cheap
+read-edit-verify turn (2–5 rounds) and below the default
+25-step budget; the 3-sample minimum keeps 1–2-session "medians"
+from firing spuriously; the upper median for even counts is the
+conservative direction. No live-model quality evidence: covered
+by fake-provider tests only.
+
 ## 2. ExpeL experience pool + insights
 
 `crates/primecortex-memory/src/expel.rs`.
