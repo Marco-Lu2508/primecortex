@@ -215,7 +215,7 @@ telegram-offset          `primecortex telegram` getUpdates offset (one integer; 
 
 ## Tools
 
-All registered by `builtin_registry()` (29 tools, counted from its
+All registered by `builtin_registry()` (30 tools, counted from its
 definitions). Paths are confined to the
 workspace cwd; `shell.run` and the PTY shell additionally scrub
 secret-looking environment variables and redact secrets in output.

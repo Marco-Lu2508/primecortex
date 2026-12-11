@@ -209,3 +209,5 @@ Meinung ohne Messung (die Eval-Ablation dazu ist Phase 3.5).
   (29 eindeutige Namen; `AUDIT`-Snapshot oben).
 - `cargo test -p primecortex-tools`, `cargo clippy -p primecortex-tools -p primecortex-core`,
   `cargo fmt --check` (Ergebnisse im Commit-Bericht).
+
+> Sync note (pc16): `repo.map` was added after this audit (30 builtins). The table below is the pc14 snapshot; re-audit required before any removal decision.

@@ -11438,6 +11438,7 @@ mod tests {
                 "git.commit",
                 "git.diff",
                 "git.status",
+                "repo.map",
                 "shell.run",
                 "web.fetch",
             ]
