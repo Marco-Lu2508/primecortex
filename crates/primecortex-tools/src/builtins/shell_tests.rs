@@ -258,3 +258,465 @@ async fn cancel_kills_grandchildren_not_just_the_leader() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// Fast verify loop (pc14): pure rewrite logic + stub-recording tests.
+// The stub `cargo` script records its argv and CARGO_TARGET_DIR to
+// files in the workspace cwd, so no real cargo run happens.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn verify_filter_switch_is_explicit_opt_in_only() {
+    assert!(verify_filter_enabled(Some("1")));
+    assert!(verify_filter_enabled(Some(" true ")));
+    assert!(verify_filter_enabled(Some("YES")));
+    assert!(!verify_filter_enabled(Some("0")));
+    assert!(!verify_filter_enabled(Some("")));
+    assert!(!verify_filter_enabled(Some("2")));
+    assert!(!verify_filter_enabled(None));
+}
+
+#[test]
+fn verify_marker_strips_only_a_leading_marker() {
+    assert_eq!(
+        strip_verify_marker("verify: cargo test -p x"),
+        Some("cargo test -p x")
+    );
+    assert_eq!(strip_verify_marker("verify:cargo test"), Some("cargo test"));
+    assert_eq!(
+        strip_verify_marker("  verify:  cargo test"),
+        Some("cargo test")
+    );
+    assert_eq!(strip_verify_marker("cargo test -p x"), None);
+    assert_eq!(strip_verify_marker("verifyx: cargo test"), None);
+    assert_eq!(strip_verify_marker("echo verify: hi"), None);
+}
+
+#[test]
+fn filtered_cargo_test_rewrite_is_simple_and_preserving() {
+    let f = |cmd: &str, nextest: bool| filtered_cargo_test_command(cmd, nextest);
+    assert_eq!(
+        f("cargo test -p primecortex-tools", false).as_deref(),
+        Some("cargo test --lib -p primecortex-tools")
+    );
+    assert_eq!(
+        f("cargo test -p primecortex-tools", true).as_deref(),
+        Some("cargo nextest run --lib -p primecortex-tools")
+    );
+    assert_eq!(f("cargo test", false).as_deref(), Some("cargo test --lib"));
+    // Other arguments (and the `--` test-binary section) survive verbatim.
+    assert_eq!(
+        f("cargo test -p x --nocapture", false).as_deref(),
+        Some("cargo test --lib -p x --nocapture")
+    );
+    assert_eq!(
+        f("cargo test -p x -- filter_name", false).as_deref(),
+        Some("cargo test --lib -p x -- filter_name")
+    );
+    // Existing --lib is deduplicated, all -p spellings understood,
+    // and only the first package mention is kept.
+    assert_eq!(
+        f("cargo test --lib -p x", false).as_deref(),
+        Some("cargo test --lib -p x")
+    );
+    assert_eq!(
+        f("cargo test --package=y", false).as_deref(),
+        Some("cargo test --lib -p y")
+    );
+    assert_eq!(
+        f("cargo test -p=y", false).as_deref(),
+        Some("cargo test --lib -p y")
+    );
+    assert_eq!(
+        f("cargo test -py", false).as_deref(),
+        Some("cargo test --lib -p y")
+    );
+    assert_eq!(
+        f("cargo test -p a -p b", false).as_deref(),
+        Some("cargo test --lib -p a")
+    );
+    assert_eq!(
+        f("/usr/bin/cargo test -p x", false).as_deref(),
+        Some("cargo test --lib -p x")
+    );
+}
+
+#[test]
+fn filtered_cargo_test_refuses_non_simple_or_complex_commands() {
+    let f = |cmd: &str| filtered_cargo_test_command(cmd, false);
+    assert_eq!(f("cargo check -p x"), None);
+    assert_eq!(f("echo cargo test -p x"), None);
+    assert_eq!(f("cargo test -p x | tail -1"), None);
+    assert_eq!(f("cargo test -p x && echo ok"), None);
+    assert_eq!(f("cargo test -p x; echo ok"), None);
+    assert_eq!(f("cargo test -p"), None, "dangling -p must not rewrite");
+    assert_eq!(f("cargo test --package="), None);
+}
+
+#[test]
+fn verify_plan_requires_both_marker_and_env_for_filtering() {
+    // No marker, no env: byte-identical.
+    let plan = plan_verify_command("cargo test -p x", false, false);
+    assert_eq!(plan.effective, "cargo test -p x");
+    assert!(!plan.marked && !plan.filtered);
+    // Env alone (no marker): still byte-identical — no silent scope change.
+    let plan = plan_verify_command("cargo test -p x", true, false);
+    assert_eq!(plan.effective, "cargo test -p x");
+    assert!(!plan.marked && !plan.filtered);
+    // Marker alone: marker consumed, run unfiltered.
+    let plan = plan_verify_command("verify: cargo test -p x", false, false);
+    assert_eq!(plan.effective, "cargo test -p x");
+    assert!(plan.marked && !plan.filtered);
+    // Both gates: filtered cargo-test form.
+    let plan = plan_verify_command("verify: cargo test -p x", true, false);
+    assert_eq!(plan.effective, "cargo test --lib -p x");
+    assert!(plan.marked && plan.filtered);
+    // Both gates + nextest present: nextest form.
+    let plan = plan_verify_command("verify: cargo test -p x", true, true);
+    assert_eq!(plan.effective, "cargo nextest run --lib -p x");
+    assert!(plan.marked && plan.filtered);
+    // Both gates but not a cargo test: marker consumed, rest unchanged.
+    let plan = plan_verify_command("verify: echo hi", true, false);
+    assert_eq!(plan.effective, "echo hi");
+    assert!(plan.marked && !plan.filtered);
+}
+
+#[test]
+fn shared_cargo_target_applies_only_when_explicitly_set() {
+    let base = || HashMap::from([("CARGO_TARGET_DIR".to_owned(), "/user/own".to_owned())]);
+    // Unset / empty: the user's inherited value passes through untouched.
+    assert_eq!(
+        with_shared_cargo_target(base(), None)["CARGO_TARGET_DIR"],
+        "/user/own"
+    );
+    assert_eq!(
+        with_shared_cargo_target(base(), Some(""))["CARGO_TARGET_DIR"],
+        "/user/own"
+    );
+    assert_eq!(
+        with_shared_cargo_target(base(), Some("  "))["CARGO_TARGET_DIR"],
+        "/user/own"
+    );
+    // Explicit opt-in sets (or replaces, for this child only) the target.
+    assert_eq!(
+        with_shared_cargo_target(base(), Some("/shared/target"))["CARGO_TARGET_DIR"],
+        "/shared/target"
+    );
+    let empty: HashMap<String, String> = HashMap::new();
+    assert_eq!(
+        with_shared_cargo_target(empty, Some("/shared/target"))["CARGO_TARGET_DIR"],
+        "/shared/target"
+    );
+}
+
+#[test]
+fn scrubbed_env_from_keeps_harness_switches_out_of_children() {
+    let vars = [
+        (
+            std::ffi::OsString::from("PRIMECORTEX_VERIFY_FILTER"),
+            std::ffi::OsString::from("1"),
+        ),
+        (
+            std::ffi::OsString::from("PRIMECORTEX_SHARED_CARGO_TARGET"),
+            std::ffi::OsString::from("/shared/target"),
+        ),
+        (
+            std::ffi::OsString::from("CARGO_TARGET_DIR"),
+            std::ffi::OsString::from("/user/own"),
+        ),
+    ];
+    let env = scrubbed_env_from(vars);
+    assert!(!env.contains_key("PRIMECORTEX_VERIFY_FILTER"));
+    assert!(!env.contains_key("PRIMECORTEX_SHARED_CARGO_TARGET"));
+    assert_eq!(env["CARGO_TARGET_DIR"], "/user/own");
+}
+
+#[test]
+fn path_search_finds_executable_entries() {
+    let path_var = std::env::join_paths([
+        std::path::Path::new("/nope"),
+        std::path::Path::new("/stubbin"),
+        std::path::Path::new("/bin"),
+    ])
+    .expect("join paths");
+    assert!(path_contains_executable(
+        Some(&path_var),
+        "cargo-nextest",
+        |p| { p == std::path::Path::new("/stubbin/cargo-nextest") }
+    ));
+    assert!(!path_contains_executable(
+        Some(&path_var),
+        "cargo-nextest",
+        |_| false
+    ));
+    assert!(!path_contains_executable(None, "cargo-nextest", |_| true));
+}
+
+#[test]
+fn definition_documents_verify_opt_in_and_final_gate() {
+    let desc = ShellRunTool.definition().description;
+    for needle in [
+        "PRIMECORTEX_VERIFY_FILTER=1",
+        "`verify:`",
+        "byte-identical",
+        "PRIMECORTEX_SHARED_CARGO_TARGET",
+        "never replace a full test run",
+        "cargo check",
+        "before `cargo test`",
+    ] {
+        assert!(
+            desc.contains(needle),
+            "description lacks {needle:?}:\n{desc}"
+        );
+    }
+}
+
+#[cfg(unix)]
+static VERIFY_ENV_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// Serialises the stub tests and restores every env var they touch.
+#[cfg(unix)]
+struct VerifyEnvGuard {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(unix)]
+impl VerifyEnvGuard {
+    async fn new() -> Self {
+        let lock = VERIFY_ENV_LOCK.lock().await;
+        let names: [&'static str; 4] = [
+            "PATH",
+            VERIFY_FILTER_ENV,
+            SHARED_CARGO_TARGET_ENV,
+            "CARGO_TARGET_DIR",
+        ];
+        let saved = names
+            .iter()
+            .map(|n| (*n, std::env::var_os(n)))
+            .collect::<Vec<_>>();
+        Self { saved, _lock: lock }
+    }
+
+    fn set(&self, name: &str, value: &str) {
+        // SAFETY: caller holds VERIFY_ENV_LOCK; restored on drop.
+        unsafe { std::env::set_var(name, value) }
+    }
+
+    fn remove(&self, name: &str) {
+        // SAFETY: caller holds VERIFY_ENV_LOCK; restored on drop.
+        unsafe { std::env::remove_var(name) }
+    }
+
+    fn prepend_path(&self, dir: &std::path::Path) {
+        let old = std::env::var("PATH").unwrap_or_default();
+        let joined = if old.is_empty() {
+            dir.display().to_string()
+        } else {
+            format!("{}:{old}", dir.display())
+        };
+        self.set("PATH", &joined);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for VerifyEnvGuard {
+    fn drop(&mut self) {
+        for (name, value) in &self.saved {
+            // SAFETY: restoring the values saved under VERIFY_ENV_LOCK.
+            unsafe {
+                match value {
+                    Some(v) => std::env::set_var(name, v),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_stub_cargo(stubbin: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::create_dir_all(stubbin).expect("stubbin");
+    let script = r#"#!/bin/sh
+printf '%s\n' "$@" > cargo-args.txt
+printf 'CARGO_TARGET_DIR=%s\n' "${CARGO_TARGET_DIR:-__UNSET__}" > cargo-env.txt
+"#;
+    let cargo = stubbin.join("cargo");
+    std::fs::write(&cargo, script).expect("stub cargo");
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod stub cargo");
+}
+
+#[cfg(unix)]
+fn write_nextest_stub(stubbin: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let nextest = stubbin.join("cargo-nextest");
+    std::fs::write(&nextest, "#!/bin/sh\nexit 0\n").expect("stub nextest");
+    std::fs::set_permissions(&nextest, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod stub nextest");
+}
+
+#[cfg(unix)]
+fn stub_recorded(dir: &std::path::Path, name: &str) -> Vec<String> {
+    std::fs::read_to_string(dir.join(name))
+        .expect("stub recording")
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(unix)]
+async fn run_stubbed(dir: &std::path::Path, command: &str) -> ToolOutput {
+    ShellRunTool
+        .run(&ctx(dir), serde_json::json!({"command": command}))
+        .await
+        .expect("stubbed shell.run must report")
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stub_cargo_test_without_opt_in_runs_byte_identical() {
+    let guard = VerifyEnvGuard::new().await;
+    let dir = temp_cwd("verify-unmarked");
+    let stubbin = dir.join("stubbin");
+    write_stub_cargo(&stubbin);
+    guard.prepend_path(&stubbin);
+    guard.remove(VERIFY_FILTER_ENV);
+    guard.remove(SHARED_CARGO_TARGET_ENV);
+    guard.remove("CARGO_TARGET_DIR");
+
+    let out = run_stubbed(&dir, "cargo test -p x").await;
+    assert_eq!(out.content["exit_code"], serde_json::json!(0));
+    assert_eq!(out.content["command"], serde_json::json!("cargo test -p x"));
+    assert_eq!(
+        stub_recorded(&dir, "cargo-args.txt"),
+        vec!["test", "-p", "x"],
+        "no --lib may be injected without opt-in"
+    );
+    assert_eq!(
+        stub_recorded(&dir, "cargo-env.txt"),
+        vec!["CARGO_TARGET_DIR=__UNSET__"]
+    );
+    assert!(
+        out.content.get("verify_filtered").is_none(),
+        "unmarked runs keep the historical output shape: {}",
+        out.content
+    );
+
+    // Env switch alone (no `verify:` marker) must NOT filter either.
+    guard.set(VERIFY_FILTER_ENV, "1");
+    let out = run_stubbed(&dir, "cargo test -p x").await;
+    assert_eq!(out.content["command"], serde_json::json!("cargo test -p x"));
+    assert_eq!(
+        stub_recorded(&dir, "cargo-args.txt"),
+        vec!["test", "-p", "x"]
+    );
+    assert!(out.content.get("verify_marked").is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stub_cargo_test_marker_needs_env_to_filter() {
+    let guard = VerifyEnvGuard::new().await;
+    let dir = temp_cwd("verify-filtered");
+    let stubbin = dir.join("stubbin");
+    write_stub_cargo(&stubbin);
+    guard.prepend_path(&stubbin);
+    guard.remove(SHARED_CARGO_TARGET_ENV);
+    guard.remove("CARGO_TARGET_DIR");
+
+    // Marker without env: consumed, but the run stays unfiltered.
+    guard.remove(VERIFY_FILTER_ENV);
+    let out = run_stubbed(&dir, "verify: cargo test -p x").await;
+    assert_eq!(out.content["exit_code"], serde_json::json!(0));
+    assert_eq!(out.content["command"], serde_json::json!("cargo test -p x"));
+    assert_eq!(
+        out.content["original_command"],
+        serde_json::json!("verify: cargo test -p x")
+    );
+    assert_eq!(out.content["verify_marked"], serde_json::json!(true));
+    assert_eq!(out.content["verify_filtered"], serde_json::json!(false));
+    assert_eq!(
+        stub_recorded(&dir, "cargo-args.txt"),
+        vec!["test", "-p", "x"]
+    );
+
+    // Marker + PRIMECORTEX_VERIFY_FILTER=1, no nextest: filtered cargo form.
+    guard.set(VERIFY_FILTER_ENV, "1");
+    let out = run_stubbed(&dir, "verify: cargo test -p x").await;
+    assert_eq!(
+        out.content["command"],
+        serde_json::json!("cargo test --lib -p x")
+    );
+    assert_eq!(out.content["verify_filtered"], serde_json::json!(true));
+    assert_eq!(
+        stub_recorded(&dir, "cargo-args.txt"),
+        vec!["test", "--lib", "-p", "x"]
+    );
+
+    // Same with a cargo-nextest stub on PATH: nextest form (`cargo`
+    // stub records `nextest run …` as its first arguments).
+    write_nextest_stub(&stubbin);
+    let out = run_stubbed(&dir, "verify: cargo test -p x").await;
+    assert_eq!(
+        out.content["command"],
+        serde_json::json!("cargo nextest run --lib -p x")
+    );
+    assert_eq!(out.content["verify_filtered"], serde_json::json!(true));
+    assert_eq!(
+        stub_recorded(&dir, "cargo-args.txt"),
+        vec!["nextest", "run", "--lib", "-p", "x"]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stub_shared_cargo_target_reaches_child_only_when_opted_in() {
+    let guard = VerifyEnvGuard::new().await;
+    let dir = temp_cwd("verify-shared");
+    let stubbin = dir.join("stubbin");
+    write_stub_cargo(&stubbin);
+    guard.prepend_path(&stubbin);
+    guard.remove(VERIFY_FILTER_ENV);
+
+    // Neither switch set: child sees no CARGO_TARGET_DIR at all.
+    guard.remove(SHARED_CARGO_TARGET_ENV);
+    guard.remove("CARGO_TARGET_DIR");
+    let _ = run_stubbed(&dir, "cargo test -p x").await;
+    assert_eq!(
+        stub_recorded(&dir, "cargo-env.txt"),
+        vec!["CARGO_TARGET_DIR=__UNSET__"]
+    );
+
+    // User's own CARGO_TARGET_DIR passes through unchanged.
+    guard.set("CARGO_TARGET_DIR", "/user/own-target");
+    let _ = run_stubbed(&dir, "cargo test -p x").await;
+    assert_eq!(
+        stub_recorded(&dir, "cargo-env.txt"),
+        vec!["CARGO_TARGET_DIR=/user/own-target"]
+    );
+
+    // Explicit shared-target opt-in wins for this child.
+    guard.set(SHARED_CARGO_TARGET_ENV, "/shared/target");
+    let _ = run_stubbed(&dir, "cargo test -p x").await;
+    assert_eq!(
+        stub_recorded(&dir, "cargo-env.txt"),
+        vec!["CARGO_TARGET_DIR=/shared/target"]
+    );
+
+    // Blank opt-in value counts as unset: user's value survives.
+    guard.set(SHARED_CARGO_TARGET_ENV, "  ");
+    let _ = run_stubbed(&dir, "cargo test -p x").await;
+    assert_eq!(
+        stub_recorded(&dir, "cargo-env.txt"),
+        vec!["CARGO_TARGET_DIR=/user/own-target"]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
