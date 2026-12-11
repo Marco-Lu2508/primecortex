@@ -17,6 +17,7 @@ pub mod promotion;
 pub mod rank_eval;
 pub mod scenario;
 pub mod suite;
+pub mod taxonomy;
 pub mod trace;
 
 pub use bench::{
@@ -47,5 +48,9 @@ pub use scenario::{
 pub use suite::{
     SeedObservation, SuiteOpts, SuiteReport, SuiteTask, TaskReport, WorktreeSeed, bootstrap_ci,
     fake_suite_provider, run_suite,
+};
+pub use taxonomy::{
+    ClassifiedEpisode, EpisodeKey, EpisodeOutcomeHint, FailureClass, TaxonomyConfig,
+    TaxonomyReport, classify_all, classify_all_with_hints, classify_episode,
 };
 pub use trace::{ToolTraceFact, TraceRecorder, TurnTraceRecord, parse_jsonl, records_to_jsonl};
