@@ -330,6 +330,11 @@ pub struct ModelStepFacts {
     pub input_tokens: Option<u32>,
     /// Completion (output) tokens reported on this step's `Done`.
     pub output_tokens: Option<u32>,
+    /// Prompt-cache read tokens reported for this step
+    /// (`cache_read_input_tokens` on the Anthropic wire), when the
+    /// provider reported cache usage for the step; `None` otherwise
+    /// (today every wire except Anthropic). Never estimated.
+    pub cache_read_tokens: Option<u32>,
     /// Canonical finish reason (`""` when the stream ended without
     /// a `Done` event — never silently upgraded to `stop`).
     pub finish_reason: String,
@@ -419,6 +424,51 @@ pub const LOOP_GUARD_ABORT_AT: usize = 5;
 /// 1.5): consecutive parallel-eligible calls of one batch run in
 /// chunks of at most this many concurrent tool executions.
 pub const MAX_PARALLEL_TOOL_CONCURRENCY: usize = 8;
+
+/// Prompt-cache keepalive threshold (Masterplan 1.3, Aider pattern):
+/// when no provider call has touched the cached prefix for this long
+/// (typically because a tool ran for minutes), a minimal keepalive
+/// request renews the Anthropic ephemeral cache TTL (5 minutes)
+/// before the next real model step pays a full cache creation.
+///
+/// Honest tradeoffs, documented at the seam:
+/// - Default **off** (`PRIMECORTEX_CACHE_KEEPALIVE=1` opts in, read
+///   at [`Agent::new`]): a keepalive is a real provider call that
+///   costs tokens (a cache read of the whole prefix plus up to 1
+///   output token), so it must never fire silently.
+/// - The free alternative would be a 1-hour TTL marker
+///   (`cache_control` with `"ttl": "1h"` on the Anthropic wire),
+///   which renews the breakpoint lifetime without any extra call;
+///   our wire writes the default 5-minute ephemeral marker when
+///   `PRIMECORTEX_PROMPT_CACHE=1`, so the opt-in keepalive stays the
+///   (explicitly paid) renewal path. Switching the marker to 1h is
+///   a wire-side decision left to a future change, not faked here.
+/// - 4 minutes < 5-minute TTL leaves margin for the next real call.
+pub const CACHE_KEEPALIVE_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(240);
+
+/// Whether a keepalive env value opts in (only exact `"1"` after
+/// trimming, mirroring the provider-side cache opt-ins).
+fn cache_keepalive_enabled_from(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// `PRIMECORTEX_CACHE_KEEPALIVE=1` read at [`Agent::new`].
+fn cache_keepalive_enabled_from_env() -> bool {
+    cache_keepalive_enabled_from(std::env::var("PRIMECORTEX_CACHE_KEEPALIVE").ok().as_deref())
+}
+
+/// Keepalive decision (pure seam, unit-tested without real sleeps):
+/// fire only when explicitly enabled, the provider actually writes
+/// TTL breakpoints at all, and the elapsed time since the last
+/// provider touch reached the threshold.
+fn cache_keepalive_due(
+    enabled: bool,
+    prompt_cache_enabled: bool,
+    elapsed_since_touch: std::time::Duration,
+    threshold: std::time::Duration,
+) -> bool {
+    enabled && prompt_cache_enabled && elapsed_since_touch >= threshold
+}
 
 /// Deterministic loop-guard nudge text fed to the model as the
 /// tool result for a repeated identical call.
@@ -1334,6 +1384,13 @@ async fn expel_and_curate_after_turn(
 /// The PrimeCortex agent loop.
 pub struct Agent {
     provider: Arc<dyn Provider>,
+    /// Prompt-cache keepalive opt-in (Masterplan 1.3): default from
+    /// `PRIMECORTEX_CACHE_KEEPALIVE=1` at construction, overridable
+    /// via [`Agent::with_cache_keepalive`] (the test/host seam).
+    cache_keepalive_enabled: bool,
+    /// Elapsed-since-last-provider-touch threshold for the keepalive
+    /// (default [`CACHE_KEEPALIVE_THRESHOLD`], 4 min < 5-min TTL).
+    cache_keepalive_threshold: std::time::Duration,
     /// MemGPT paging state for the in-flight turn (page_in/out tools).
     paged_state: std::sync::Mutex<Option<crate::paging::PagedHistory>>,
     /// Completed (non-cancelled) turns since the last profile
@@ -1367,6 +1424,8 @@ impl Agent {
         };
         Self {
             provider,
+            cache_keepalive_enabled: cache_keepalive_enabled_from_env(),
+            cache_keepalive_threshold: CACHE_KEEPALIVE_THRESHOLD,
             paged_state: std::sync::Mutex::new(None),
             profile_turn_counter: Arc::new(std::sync::Mutex::new(0)),
             tools,
@@ -1454,6 +1513,60 @@ impl Agent {
     pub fn with_reflect_async(mut self, async_: bool) -> Self {
         self.cfg.reflect_async = async_;
         self
+    }
+
+    /// Configure the prompt-cache keepalive (Masterplan 1.3): when
+    /// `enabled` and the provider reports
+    /// [`Provider::prompt_cache_enabled`], a minimal keepalive request
+    /// renews the cache TTL after `threshold` without a provider touch
+    /// (long tool runs). Default: enabled only via
+    /// `PRIMECORTEX_CACHE_KEEPALIVE=1`, threshold
+    /// [`CACHE_KEEPALIVE_THRESHOLD`]. This builder is the host/test
+    /// seam; CLI embedding sets neither and keeps the env default.
+    #[must_use]
+    pub fn with_cache_keepalive(mut self, enabled: bool, threshold: std::time::Duration) -> Self {
+        self.cache_keepalive_enabled = enabled;
+        self.cache_keepalive_threshold = threshold;
+        self
+    }
+
+    /// Send one minimal cache-keepalive request through the turn's own
+    /// provider (Masterplan 1.3): the same system/messages/tools prefix
+    /// as the upcoming real step, but output capped at 1 token and
+    /// reasoning off, so the Anthropic ephemeral breakpoints are
+    /// re-touched (TTL renewed) at cache-read prices. Best-effort by
+    /// design: open/stream errors and cancellation just skip the
+    /// renewal (worst case the next step pays a cache creation) —
+    /// a keepalive must never fail or stall the turn beyond its own
+    /// dispatch. Its usage is deliberately NOT folded into the turn's
+    /// [`UsageAccounting`]: the keepalive re-reads the same prefix the
+    /// following real step reports, so folding it would double-count
+    /// that read in the turn's cache rate.
+    async fn send_cache_keepalive(&self, req: &CompletionRequest, cancel: &CancellationToken) {
+        let mut keepalive = req.clone();
+        keepalive.max_tokens = Some(1);
+        keepalive.reasoning_effort = "none".to_owned();
+        keepalive.response_format = None;
+        let opened = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            opened = self.provider.stream(keepalive) => Some(opened),
+        };
+        let Some(Ok(mut stream)) = opened else {
+            return;
+        };
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                next = stream.next() => next,
+            };
+            match next {
+                Some(Ok(ProviderEvent::Done { .. })) | None => break,
+                Some(Ok(_)) => {}
+                Some(Err(_)) => break,
+            }
+        }
     }
 
     /// Run one user turn against `history` (mutated in place with the new
@@ -1996,6 +2109,11 @@ impl Agent {
             None
         };
         let mut usage = UsageAccounting::new();
+        // Prompt-cache keepalive (Masterplan 1.3): wall time of the
+        // last provider touch (turn start, then every finished model
+        // stream and every keepalive). Long tool executions push the
+        // next pre-call check over the threshold.
+        let mut last_provider_touch = std::time::Instant::now();
 
         for step in 0..self.cfg.guardrails.max_steps {
             if cancel.is_cancelled() {
@@ -2100,6 +2218,24 @@ impl Agent {
             if !cancel.is_cancelled() {
                 self.log_turn_injections(&injection_plan, &ctx.session_id, ledger_turn_index, step);
             }
+            // Cache keepalive (Masterplan 1.3, opt-in): if the tools of
+            // the previous step kept the provider untouched past the
+            // threshold, renew the prompt-cache TTL with one minimal
+            // request on the step's own prefix before the real call.
+            // Default off — see `CACHE_KEEPALIVE_THRESHOLD`.
+            if !cancel.is_cancelled()
+                && cache_keepalive_due(
+                    self.cache_keepalive_enabled,
+                    self.provider.prompt_cache_enabled(),
+                    last_provider_touch.elapsed(),
+                    self.cache_keepalive_threshold,
+                )
+            {
+                // No touch reset needed here: the real model stream
+                // below resets the clock when it finishes (and every
+                // early-return path ends the turn anyway).
+                self.send_cache_keepalive(&req, &cancel).await;
+            }
             let model_call_started = std::time::Instant::now();
             let mut stream = match tokio::select! {
                 biased;
@@ -2135,6 +2271,9 @@ impl Agent {
             // them — never estimated).
             let mut step_input_tokens: Option<u32> = None;
             let mut step_output_tokens: Option<u32> = None;
+            // Per-step cache-read count from this step's `CacheUsage`
+            // event (Masterplan 1.3; `None` until a wire reports it).
+            let mut step_cache_read_tokens: Option<u32> = None;
             let mut cancelled_mid_stream = false;
             while let Some(event) = tokio::select! {
                 biased;
@@ -2168,6 +2307,15 @@ impl Agent {
                             arguments: c.arguments,
                         });
                     }
+                    ProviderEvent::CacheUsage {
+                        cache_read_input_tokens,
+                        ..
+                    } => {
+                        // Creation count already folded into `usage` by
+                        // `usage.observe` above; the read count also
+                        // rides the step facts for the trace recorder.
+                        step_cache_read_tokens = cache_read_input_tokens;
+                    }
                     ProviderEvent::Done {
                         finish_reason: fr,
                         prompt_tokens,
@@ -2191,6 +2339,10 @@ impl Agent {
             if cancel.is_cancelled() {
                 cancelled_mid_stream = true;
             }
+            // The model stream touched the provider just now: the
+            // keepalive clock restarts here, so only the following
+            // tool execution (plus overhead) counts toward the TTL.
+            last_provider_touch = std::time::Instant::now();
 
             // Model call finished: hand over to hooks before any tool runs.
             self.hooks
@@ -2203,6 +2355,7 @@ impl Agent {
                     step,
                     input_tokens: step_input_tokens,
                     output_tokens: step_output_tokens,
+                    cache_read_tokens: step_cache_read_tokens,
                     finish_reason: finish_reason.clone(),
                     latency_ms: u64::try_from(model_call_started.elapsed().as_millis())
                         .unwrap_or(u64::MAX),
@@ -3477,7 +3630,9 @@ impl Agent {
                         observer.on_thinking_delta(&t);
                     }
                 }
-                ProviderEvent::ToolCall(_) | ProviderEvent::Done { .. } => {}
+                ProviderEvent::ToolCall(_)
+                | ProviderEvent::Done { .. }
+                | ProviderEvent::CacheUsage { .. } => {}
             }
         }
         if cancel.is_cancelled() {
@@ -4036,6 +4191,199 @@ mod tests {
 
     fn shell_provider() -> ShellOnceProvider {
         ShellOnceProvider(std::sync::atomic::AtomicBool::new(false))
+    }
+
+    #[test]
+    fn cache_keepalive_env_and_due_seams() {
+        assert!(!cache_keepalive_enabled_from(None));
+        assert!(!cache_keepalive_enabled_from(Some("0")));
+        assert!(!cache_keepalive_enabled_from(Some("true")));
+        assert!(!cache_keepalive_enabled_from(Some("")));
+        assert!(cache_keepalive_enabled_from(Some("1")));
+        assert!(cache_keepalive_enabled_from(Some(" 1 ")));
+
+        let threshold = std::time::Duration::from_secs(240);
+        let long = std::time::Duration::from_secs(300);
+        let short = std::time::Duration::from_secs(10);
+        // Enabled + cache breakpoints + long gap: due.
+        assert!(cache_keepalive_due(true, true, long, threshold));
+        assert!(cache_keepalive_due(true, true, threshold, threshold));
+        // Env opt-out or provider without TTL breakpoints: never due.
+        assert!(!cache_keepalive_due(false, true, long, threshold));
+        assert!(!cache_keepalive_due(true, false, long, threshold));
+        assert!(!cache_keepalive_due(false, false, long, threshold));
+        // Short gap (the normal case): no paid keepalive.
+        assert!(!cache_keepalive_due(true, true, short, threshold));
+        assert_eq!(CACHE_KEEPALIVE_THRESHOLD, threshold);
+    }
+
+    /// Counting provider for the keepalive seam: step 1 emits a slow
+    /// `stub.read` tool call, later real steps answer text; every real
+    /// step reports cache usage (read 800 / creation 50, uncached 100).
+    /// A keepalive request is recognized by its 1-token cap and
+    /// answered with a bare Done (its usage must stay uncounted).
+    struct CacheCountingProvider {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        keepalives: Arc<std::sync::atomic::AtomicUsize>,
+        real_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Provider for CacheCountingProvider {
+        fn slug(&self) -> &str {
+            "cache-counting"
+        }
+        fn default_model(&self) -> &str {
+            "cache-counting-model"
+        }
+        fn prompt_cache_enabled(&self) -> bool {
+            true
+        }
+        async fn stream(
+            &self,
+            req: CompletionRequest,
+        ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>>
+        {
+            use std::sync::atomic::Ordering;
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let done = |finish: &str| {
+                Ok(ProviderEvent::Done {
+                    finish_reason: finish.to_owned(),
+                    prompt_tokens: Some(100),
+                    completion_tokens: Some(1),
+                })
+            };
+            if req.max_tokens == Some(1) {
+                self.keepalives.fetch_add(1, Ordering::SeqCst);
+                return Ok(Box::pin(futures::stream::iter(vec![done("stop")])));
+            }
+            let seq = self.real_calls.fetch_add(1, Ordering::SeqCst);
+            let mut events = Vec::new();
+            if seq == 0 {
+                events.push(Ok(ProviderEvent::ToolCall(
+                    primecortex_provider::ToolCallRequest {
+                        id: "c1".to_owned(),
+                        name: "stub.read".to_owned(),
+                        arguments: serde_json::json!({"tag": "slow", "sleep_ms": 50}),
+                    },
+                )));
+            } else {
+                events.push(Ok(ProviderEvent::TextDelta("done".to_owned())));
+            }
+            events.push(Ok(ProviderEvent::CacheUsage {
+                cache_read_input_tokens: Some(800),
+                cache_creation_input_tokens: Some(50),
+            }));
+            events.push(done(if seq == 0 { "tool_calls" } else { "stop" }));
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    struct StepFactsRecorder {
+        steps: Arc<Mutex<Vec<ModelStepFacts>>>,
+    }
+
+    impl TurnObserver for StepFactsRecorder {
+        fn on_text_delta(&self, _delta: &str) {}
+        fn on_tool_started(&self, _tool: &str, _arguments: &serde_json::Value) {}
+        fn on_tool_finished(&self, _tool: &str, _is_error: bool) {}
+        fn on_model_step_finished(&self, facts: &ModelStepFacts) {
+            self.steps.lock().expect("steps lock").push(facts.clone());
+        }
+    }
+
+    struct CacheCountingRig {
+        agent: Agent,
+        calls: SharedCount,
+        keepalives: SharedCount,
+        steps: Arc<Mutex<Vec<ModelStepFacts>>>,
+    }
+
+    fn cache_counting_agent(keepalive_enabled: bool) -> CacheCountingRig {
+        let calls: SharedCount = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let keepalives: SharedCount = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = CacheCountingProvider {
+            calls: Arc::clone(&calls),
+            keepalives: Arc::clone(&keepalives),
+            real_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(SleepyReadTool {
+            log: Arc::new(Mutex::new(Vec::new())),
+            inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            cancel_token: None,
+            cancel_after_ms: 0,
+        }));
+        let steps = Arc::new(Mutex::new(Vec::new()));
+        let agent = Agent::new(Arc::new(provider), Arc::new(reg), AgentConfig::default())
+            .with_cache_keepalive(keepalive_enabled, std::time::Duration::from_millis(10))
+            .with_observer(Arc::new(StepFactsRecorder {
+                steps: Arc::clone(&steps),
+            }));
+        CacheCountingRig {
+            agent,
+            calls,
+            keepalives,
+            steps,
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_keepalive_fires_once_after_long_tool_when_enabled() {
+        use std::sync::atomic::Ordering;
+        let rig = cache_counting_agent(true);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s".into(),
+        };
+        let mut history = Vec::new();
+        let out = rig
+            .agent
+            .run_turn(&mut history, "hi", &ctx)
+            .await
+            .expect("turn");
+        assert!(out.finished_cleanly, "turn completes: {out:?}");
+        // 2 real model steps + exactly 1 keepalive before step 2
+        // (the 50 ms stub tool crossed the 10 ms test threshold).
+        assert_eq!(rig.keepalives.load(Ordering::SeqCst), 1);
+        assert_eq!(rig.calls.load(Ordering::SeqCst), 3);
+        // Cache accounting rides the real steps only: the keepalive's
+        // bare Done (prompt 100) is maintenance, not folded in.
+        assert_eq!(out.usage.prompt_tokens, 200);
+        assert_eq!(out.usage.cache_read_input_tokens, 1600);
+        assert_eq!(out.usage.cache_creation_input_tokens, 100);
+        assert_eq!(out.usage.cache_turns_reported, 2);
+        let rate = out.usage.cache_rate().expect("cache data present");
+        assert!((rate - 1600.0 / 1900.0).abs() < 1e-12, "rate {rate}");
+        // Both steps surface their cache read on the trace facts.
+        let steps = rig.steps.lock().expect("steps lock");
+        assert_eq!(steps.len(), 2, "{steps:?}");
+        assert_eq!(steps[0].cache_read_tokens, Some(800));
+        assert_eq!(steps[1].cache_read_tokens, Some(800));
+    }
+
+    #[tokio::test]
+    async fn cache_keepalive_sends_nothing_when_disabled() {
+        use std::sync::atomic::Ordering;
+        let rig = cache_counting_agent(false);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s".into(),
+        };
+        let mut history = Vec::new();
+        let out = rig
+            .agent
+            .run_turn(&mut history, "hi", &ctx)
+            .await
+            .expect("turn");
+        assert!(out.finished_cleanly, "turn completes: {out:?}");
+        // Same long tool, keepalive off (the default): zero extra
+        // provider calls — exactly the 2 real model steps.
+        assert_eq!(rig.keepalives.load(Ordering::SeqCst), 0);
+        assert_eq!(rig.calls.load(Ordering::SeqCst), 2);
+        // Cache accounting itself is independent of the keepalive.
+        assert_eq!(out.usage.cache_read_input_tokens, 1600);
     }
 
     #[tokio::test]

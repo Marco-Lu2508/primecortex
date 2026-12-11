@@ -1133,12 +1133,20 @@ fn print_turn(out: &primecortex_core::TurnOutcome) {
     if !out.tools_run.is_empty() {
         println!("[tools: {}]", out.tools_run.join(", "));
     }
+    // Adaptive cache suffix (Masterplan 1.3): shown only when a wire
+    // actually reported cache usage (`Usage::cache_rate` is Some);
+    // otherwise the usage line stays byte-identical to before.
+    let cache_suffix = match out.usage.cache_rate() {
+        Some(rate) => format!(" cache={:.0}%", rate * 100.0),
+        None => String::new(),
+    };
     println!(
-        "[usage: prompt={} completion={} total={} steps={}]",
+        "[usage: prompt={} completion={} total={} steps={}{}]",
         out.usage.prompt_tokens,
         out.usage.completion_tokens,
         out.usage.total(),
-        out.steps
+        out.steps,
+        cache_suffix
     );
 }
 

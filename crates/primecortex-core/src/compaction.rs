@@ -712,7 +712,9 @@ async fn summarize_with(
         match event? {
             ProviderEvent::TextDelta(delta) => text.push_str(&delta),
             ProviderEvent::Done { .. } => break,
-            ProviderEvent::ThinkingDelta(_) | ProviderEvent::ToolCall(_) => {}
+            ProviderEvent::ThinkingDelta(_)
+            | ProviderEvent::ToolCall(_)
+            | ProviderEvent::CacheUsage { .. } => {}
         }
     }
     let trimmed = text.trim();
