@@ -110,6 +110,70 @@ async fn times_out_and_truncates_output() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Cargo `--message-format=json` fixture line (minimal shape our parser
+/// needs; no real cargo run involved).
+fn cargo_jsonl_fixture() -> String {
+    let line = serde_json::json!({
+        "reason": "compiler-message",
+        "message": {
+            "level": "error",
+            "code": {"code": "E0308", "explanation": null},
+            "message": "mismatched types: expected integer, found &str",
+            "spans": [{
+                "file_name": "src/main.rs", "line_start": 10, "line_end": 10,
+                "column_start": 5, "column_end": 9, "is_primary": true
+            }],
+            "children": [{
+                "level": "help", "code": null,
+                "message": "try converting the value", "spans": [], "children": []
+            }]
+        }
+    })
+    .to_string();
+    // Same diagnostic twice: the duplicate must be deduped away.
+    format!("{line}\n{line}\n")
+}
+
+#[tokio::test]
+async fn shell_run_shapes_cargo_diagnostics_without_changing_exit_or_error_semantics() {
+    let dir = temp_cwd("cargo-shape");
+    std::fs::write(dir.join("cargo.jsonl"), cargo_jsonl_fixture()).expect("fixture");
+    let tool = ShellRunTool;
+    let out = tool
+        .run(
+            &ctx(&dir),
+            serde_json::json!({"command": "cat cargo.jsonl; exit 101"}),
+        )
+        .await
+        .expect("failing command still reports");
+    // Shaping is presentation only: exit code and is_error untouched.
+    assert_eq!(out.content["exit_code"], serde_json::json!(101));
+    assert!(!out.is_error, "shell.run keeps its ok-envelope semantics");
+    let stdout = out.content["stdout"].as_str().expect("stdout");
+    assert!(
+        stdout.contains(
+            "error[E0308] src/main.rs:10:5: mismatched types: expected integer, \
+             found &str [help: try converting the value]"
+        ),
+        "got: {stdout}"
+    );
+    assert_eq!(
+        stdout.matches("mismatched types").count(),
+        1,
+        "duplicate must be deduped: {stdout}"
+    );
+    assert!(
+        !stdout.contains("\"reason\""),
+        "raw JSON must not leak: {stdout}"
+    );
+    assert!(
+        stdout.contains("1 duplicate(s) removed"),
+        "summary: {stdout}"
+    );
+    assert_eq!(out.content["truncated"], serde_json::json!(true));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn definition_requires_approval() {
     let def = ShellRunTool.definition();

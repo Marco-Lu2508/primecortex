@@ -307,6 +307,65 @@ async fn code_exec_allow_net_runs_with_honest_isolation_label() {
     );
 }
 
+/// Cargo-shaped output through `code.exec` (via a `sh` snippet printing a
+/// `--message-format=json` fixture): structured lines, duplicate removed,
+/// exit code and `is_error` unchanged by the shaping.
+#[cfg(unix)]
+#[tokio::test]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "holding the env lock across the awaited run() is the point"
+)]
+async fn code_exec_shapes_cargo_like_output_without_changing_exit_code() {
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let previous = std::env::var(SANDBOX_ENV).ok();
+    // SAFETY: guarded by ENV_LOCK; restored before the lock drops.
+    unsafe { std::env::remove_var(SANDBOX_ENV) };
+    let line = serde_json::json!({
+        "reason": "compiler-message",
+        "message": {
+            "level": "error",
+            "code": {"code": "E0425", "explanation": null},
+            "message": "cannot find value `x` in this scope",
+            "spans": [{
+                "file_name": "src/lib.rs", "line_start": 7, "line_end": 7,
+                "column_start": 2, "column_end": 3, "is_primary": true
+            }],
+            "children": []
+        }
+    })
+    .to_string();
+    let code = format!("printf '%s\\n%s\\n' '{line}' '{line}'; exit 101");
+    let out = CodeExecTool
+        .run(
+            &ctx(),
+            serde_json::json!({"code": code, "language": "sh", "allow_net": true, "timeout_seconds": 10}),
+        )
+        .await;
+    if let Some(value) = previous {
+        // SAFETY: still under ENV_LOCK; restoring the original value.
+        unsafe { std::env::set_var(SANDBOX_ENV, value) };
+    } else {
+        // SAFETY: still under ENV_LOCK; clearing our own test value.
+        unsafe { std::env::remove_var(SANDBOX_ENV) };
+    }
+    let out = out.expect("allow_net=true must run on unix (namespace or fallback)");
+    assert!(!out.is_error, "got: {}", out.content);
+    assert_eq!(out.content["exit_code"], serde_json::json!(101));
+    let stdout = out.content["stdout"].as_str().expect("stdout");
+    assert!(
+        stdout.contains("error[E0425] src/lib.rs:7:2: cannot find value `x` in this scope"),
+        "got: {stdout}"
+    );
+    assert_eq!(
+        stdout.matches("cannot find value").count(),
+        1,
+        "got: {stdout}"
+    );
+    assert!(stdout.contains("1 duplicate(s) removed"), "got: {stdout}");
+    assert_eq!(out.content["truncated"], serde_json::json!(true));
+}
+
 #[tokio::test]
 #[allow(
     clippy::await_holding_lock,
