@@ -69,6 +69,7 @@ use crate::store::{MemoryStore, storage};
 use primecortex_types::{PrimeCortexError, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -155,6 +156,159 @@ impl LessonTrigger {
             _ => Self::TaskStart,
         }
     }
+}
+
+/// Store mode for the lesson store (Opus Runde 3, Punkte 1+5):
+/// frozen-store test arms must not let a test run write back into the
+/// store it reads. The mode lives beside the lessons (not in the
+/// profile/memory-entry paths, which share the same SQLite file but
+/// are a different surface) and is enforced by the agent loop:
+///
+/// - [`Off`](Self::Off): no lesson injection, no lesson writes, no
+///   attribution — behaves exactly like an empty store.
+/// - [`ReadOnly`](Self::ReadOnly): lessons inject (and are logged)
+///   from the frozen snapshot, but NOTHING is written: distilled
+///   lessons are refused and attribution is a frozen read
+///   ([`MemoryStore::record_injection_frozen`]) — counters and
+///   `last_used_at` never move, so the snapshot hash taken at turn
+///   start still describes the store at turn end. Probation never
+///   graduates under a frozen store (graduation is a counter write).
+/// - [`ReadWrite`](Self::ReadWrite, default): previous behaviour —
+///   inject, attribute (`record_injection` moves counters) and write
+///   verified distilled lessons.
+///
+/// Env spelling (`PRIMECORTEX_LESSON_STORE`, parsed by the CLI):
+/// `off` / `readonly` / `readwrite` (also `read-only` / `read_only`
+/// and `read-write` / `read_write`, case-insensitive, trimmed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LessonStoreMode {
+    /// No injection, no writes, no attribution (empty-store arm).
+    Off,
+    /// Inject from the frozen store; refuse every write, freeze all
+    /// counters (frozen-store arm).
+    ReadOnly,
+    /// Inject + attribute + write, as before this enum existed.
+    #[default]
+    ReadWrite,
+}
+
+impl LessonStoreMode {
+    /// Stable wire label: `off` / `readonly` / `readwrite` (the env
+    /// spelling). Note this deliberately differs from the serde
+    /// (`read_only` / `read_write`) spelling above.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::ReadOnly => "readonly",
+            Self::ReadWrite => "readwrite",
+        }
+    }
+
+    /// Parse an env value (`PRIMECORTEX_LESSON_STORE`): trimmed,
+    /// case-insensitive `off`, `readonly` (also `read-only` /
+    /// `read_only`) or `readwrite` (also `read-write` / `read_write`).
+    /// Unset/empty/unknown values return `None` so the caller keeps
+    /// its default (unknown values never silently flip an arm).
+    #[must_use]
+    pub fn from_env_value(value: Option<&str>) -> Option<Self> {
+        match value?.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "readonly" | "read-only" | "read_only" => Some(Self::ReadOnly),
+            "readwrite" | "read-write" | "read_write" => Some(Self::ReadWrite),
+            _ => None,
+        }
+    }
+
+    /// Whether lessons may be injected under this mode (`Off` never —
+    /// the empty-store arm).
+    #[must_use]
+    pub const fn allows_injection(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// Whether distilled lessons may be written under this mode
+    /// (only `ReadWrite` — `Off` and the frozen `ReadOnly` arm both
+    /// refuse).
+    #[must_use]
+    pub const fn allows_writes(self) -> bool {
+        matches!(self, Self::ReadWrite)
+    }
+
+    /// Whether attribution may move counters under this mode (only
+    /// `ReadWrite`; `ReadOnly` attributes through the frozen read,
+    /// `Off` not at all).
+    #[must_use]
+    pub const fn allows_attribution(self) -> bool {
+        matches!(self, Self::ReadWrite)
+    }
+
+    /// Whether this is the frozen-store arm (`ReadOnly`).
+    #[must_use]
+    pub const fn is_frozen(self) -> bool {
+        matches!(self, Self::ReadOnly)
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Content hash of one lesson: SHA-256 (hex) over the canonical JSON
+/// of its content fields (`text`, `scope_glob`, `trigger`,
+/// `error_signature`). Provenance, counters, probation and the
+/// store timestamps are deliberately NOT content: text edits change
+/// the hash, attribution (counters/probation) does not — the
+/// snapshot hash below carries those separately, so a content edit
+/// and a counter move are distinguishable in the snapshot inputs.
+#[must_use]
+pub fn lesson_content_hash(lesson: &Lesson) -> String {
+    let canonical = serde_json::json!({
+        "text": lesson.text,
+        "scope_glob": lesson.scope_glob,
+        "trigger": lesson.trigger.as_str(),
+        "error_signature": lesson.error_signature,
+    });
+    // serde_json without `preserve_order` sorts object keys (BTreeMap),
+    // so this serialization is canonical across processes.
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    sha256_hex(&bytes)
+}
+
+/// Store snapshot hash (Opus Runde 3, Punkt 5 — freeze + assert
+/// identity): SHA-256 (hex) over the canonical JSON of the lessons
+/// sorted by `id`, each row carrying `(id, content_hash, counters,
+/// probation)` — see [`lesson_content_hash`] for the content part.
+/// Deterministic: the same lessons in any input order give the same
+/// hash, and equal stores in two processes give equal hashes (no
+/// timestamps, no map iteration order). Any content edit, counter
+/// move, probation flip, insert or delete changes the hash; a
+/// purely re-ordered read does not. The empty store hashes the
+/// canonical empty list (a fixed, well-defined constant).
+#[must_use]
+pub fn lesson_store_snapshot_hash(lessons: &[Lesson]) -> String {
+    let mut sorted: Vec<&Lesson> = lessons.iter().collect();
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    let rows: Vec<serde_json::Value> = sorted
+        .iter()
+        .map(|l| {
+            serde_json::json!({
+                "id": l.id,
+                "content_hash": lesson_content_hash(l),
+                "helpful": l.helpful,
+                "harmful": l.harmful,
+                "injections": l.injections,
+                "probation": l.probation,
+            })
+        })
+        .collect();
+    let canonical = serde_json::json!({ "lessons": rows });
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    sha256_hex(&bytes)
 }
 
 /// Where a lesson came from and whether its source session's outcome
@@ -739,6 +893,31 @@ impl MemoryStore {
         })
     }
 
+    /// Frozen attribution read (Opus Runde 3 — `ReadOnly` store
+    /// mode): fetch the lesson exactly as stored WITHOUT moving any
+    /// counter, `last_used_at` or the probation flag. This is the
+    /// honest frozen twin of [`MemoryStore::record_injection`]: under
+    /// a frozen store a rendered lesson still "attributes" (the
+    /// caller can see what WOULD have been recorded against the
+    /// frozen counters), but the store stays byte-identical, so the
+    /// turn-start snapshot hash still matches at turn end and
+    /// probation never graduates mid-test. Unknown ids are the same
+    /// honest [`PrimeCortexError::NotFound`] as `record_injection`.
+    pub fn record_injection_frozen(&self, lesson_id: &str) -> Result<Lesson> {
+        self.get_lesson(lesson_id)?
+            .ok_or_else(|| PrimeCortexError::NotFound(format!("lesson not found: {lesson_id}")))
+    }
+
+    /// Deterministic snapshot hash of the whole lesson store:
+    /// [`lesson_store_snapshot_hash`] over every stored lesson
+    /// (loaded ordered by id, then hashed canonically — see that
+    /// fn for the exact preimage). Equal stores hash equal across
+    /// processes; any content/counter change flips the hash.
+    pub fn lesson_store_snapshot_hash(&self) -> Result<String> {
+        let lessons = load_all_lessons(self.conn())?;
+        Ok(lesson_store_snapshot_hash(&lessons))
+    }
+
     /// Prune lessons by attribution / staleness at the current instant.
     /// See [`MemoryStore::prune_lessons_at`] for the rules.
     pub fn prune_lessons(&self) -> Result<usize> {
@@ -1092,6 +1271,117 @@ mod tests {
             !row.probation,
             "replace must not re-probation a proven lesson"
         );
+    }
+
+    #[test]
+    fn lesson_store_mode_env_spelling_and_permissions() {
+        use LessonStoreMode::*;
+        assert_eq!(LessonStoreMode::from_env_value(None), None);
+        assert_eq!(LessonStoreMode::from_env_value(Some("")), None);
+        assert_eq!(LessonStoreMode::from_env_value(Some("bogus")), None);
+        assert_eq!(LessonStoreMode::from_env_value(Some("off")), Some(Off));
+        assert_eq!(LessonStoreMode::from_env_value(Some(" OFF ")), Some(Off));
+        assert_eq!(
+            LessonStoreMode::from_env_value(Some("readonly")),
+            Some(ReadOnly)
+        );
+        assert_eq!(
+            LessonStoreMode::from_env_value(Some("read-only")),
+            Some(ReadOnly)
+        );
+        assert_eq!(
+            LessonStoreMode::from_env_value(Some("Read_Only")),
+            Some(ReadOnly)
+        );
+        assert_eq!(
+            LessonStoreMode::from_env_value(Some("readwrite")),
+            Some(ReadWrite)
+        );
+        assert_eq!(
+            LessonStoreMode::from_env_value(Some("read-write")),
+            Some(ReadWrite)
+        );
+        assert_eq!(Off.as_str(), "off");
+        assert_eq!(ReadOnly.as_str(), "readonly");
+        assert_eq!(ReadWrite.as_str(), "readwrite");
+        assert_eq!(LessonStoreMode::default(), ReadWrite);
+        // Permission matrix: injection (off never), writes and
+        // attribution (only the default arm).
+        assert!(!Off.allows_injection());
+        assert!(ReadOnly.allows_injection());
+        assert!(ReadWrite.allows_injection());
+        assert!(!Off.allows_writes() && !ReadOnly.allows_writes());
+        assert!(ReadWrite.allows_writes());
+        assert!(!Off.allows_attribution() && !ReadOnly.allows_attribution());
+        assert!(ReadWrite.allows_attribution());
+        assert!(ReadOnly.is_frozen());
+        assert!(!Off.is_frozen() && !ReadWrite.is_frozen());
+    }
+
+    #[test]
+    fn snapshot_hash_stable_for_same_data_and_changes_with_counters() {
+        let store = MemoryStore::in_memory().expect("store");
+        let mut a = lesson("alpha advice", "");
+        a.id = "lesson-a".into();
+        let mut b = lesson("beta advice", "crates/foo/**");
+        b.id = "lesson-b".into();
+        store.upsert_lesson(&a).expect("a");
+        store.upsert_lesson(&b).expect("b");
+
+        let first = store.lesson_store_snapshot_hash().expect("snapshot");
+        let second = store.lesson_store_snapshot_hash().expect("snapshot again");
+        assert_eq!(first, second, "same data -> same snapshot hash");
+        assert_eq!(first.len(), 64, "sha256 hex");
+
+        // The free fn sorts by id: input order must not matter.
+        let rows = store
+            .lessons_for_scope("crates/foo/x.rs")
+            .expect("scope rows");
+        let fwd = lesson_store_snapshot_hash(&rows);
+        let mut rev = rows.clone();
+        rev.reverse();
+        assert_eq!(fwd, lesson_store_snapshot_hash(&rev));
+
+        // A counter move (real attribution) flips the snapshot.
+        store
+            .record_injection("lesson-a", true, true)
+            .expect("inject");
+        let after_counter = store.lesson_store_snapshot_hash().expect("snapshot");
+        assert_ne!(first, after_counter, "counter change -> new snapshot");
+
+        // A content edit (same id, counters preserved) flips it too.
+        let mut edited = lesson("alpha advice, revised", "");
+        edited.id = "lesson-a".into();
+        store.upsert_lesson(&edited).expect("edit");
+        let after_edit = store.lesson_store_snapshot_hash().expect("snapshot");
+        assert_ne!(after_counter, after_edit, "content edit -> new snapshot");
+
+        // Empty store: fixed canonical empty-list hash, stable.
+        let empty = MemoryStore::in_memory().expect("empty store");
+        assert_eq!(
+            empty.lesson_store_snapshot_hash().expect("empty snapshot"),
+            lesson_store_snapshot_hash(&[])
+        );
+    }
+
+    #[test]
+    fn frozen_attribution_read_never_moves_counters() {
+        let store = MemoryStore::in_memory().expect("store");
+        let id = store
+            .upsert_lesson(&lesson("frozen advice", ""))
+            .expect("insert");
+        let before = store.lesson_store_snapshot_hash().expect("snapshot");
+        for _ in 0..12 {
+            let row = store.record_injection_frozen(&id).expect("frozen read");
+            assert_eq!((row.helpful, row.harmful, row.injections), (0, 0, 0));
+            assert!(row.probation, "frozen reads never graduate probation");
+        }
+        let after = store.lesson_store_snapshot_hash().expect("snapshot");
+        assert_eq!(before, after, "frozen store stays byte-identical");
+        let err = store
+            .record_injection_frozen("lesson-does-not-exist")
+            .expect_err("unknown id must error like record_injection");
+        assert!(matches!(err, PrimeCortexError::NotFound(_)), "got {err:?}");
     }
 
     #[test]
