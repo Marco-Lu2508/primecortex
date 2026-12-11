@@ -31,5 +31,5 @@ pub use store::{DEDUP_BOOST, MemoryStore, REINFORCE_STEP};
 pub use playbook::{
     PLAYBOOK_MAX_CHARS, PLAYBOOK_MAX_ENTRIES, PlaybookEntry, curator_cycle, curator_merge,
     distill_lessons, load_playbook, needs_refine, persist_playbook, prune_playbook,
-    render_playbook, save_playbook_entry,
+    record_playbook_outcome, render_playbook, save_playbook_entry,
 };

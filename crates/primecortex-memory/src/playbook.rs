@@ -23,7 +23,7 @@
 //! the store round-trips them.
 
 use primecortex_types::{MemoryEntry, MemoryKind, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Playbook entries carry this tag.
 pub const PLAYBOOK_TAG: &str = "playbook";
@@ -147,6 +147,55 @@ pub fn save_playbook_entry(
     }
     memory.importance = Some(6);
     store.upsert(&memory)
+}
+
+/// Record a run outcome for the playbook bullets the agent actually
+/// used: bump the helpful (`helpful = true`) or harmful
+/// (`helpful = false`) counter encoded in each affected entry's text
+/// suffix (`[helpful=H harmful=X]`, see [`parse_counters`] /
+/// [`PlaybookEntry::render_line`]) and persist it.
+///
+/// Unknown (or empty) bullet ids are ignored; a duplicated id in
+/// `bullet_ids` counts once. All bumps of one call run in a single
+/// transaction — either every known bullet is updated or none is.
+/// Only the text suffix and `last_used_at` change; confidence,
+/// embedding, utility and validity fields of the stored entry are
+/// preserved (the loaded entry is re-upserted, not rebuilt).
+///
+/// Returns how many entries were updated. The raised counters feed
+/// the existing grow-and-refine logic: [`prune_playbook`] drops
+/// bullets at `harmful >= PLAYBOOK_HARMFUL_PRUNE` (or harmful >
+/// helpful), so harmful outcomes eventually prune bad bullets.
+pub fn record_playbook_outcome(
+    store: &crate::store::MemoryStore,
+    bullet_ids: &[String],
+    helpful: bool,
+) -> Result<usize> {
+    let now = chrono::Utc::now().timestamp();
+    let mut updated = 0usize;
+    store.with_tx(|_conn| {
+        let mut seen: HashSet<&str> = HashSet::new();
+        for id in bullet_ids {
+            if id.is_empty() || !seen.insert(id.as_str()) {
+                continue;
+            }
+            let Some(mut existing) = store.get(id)? else {
+                continue; // unknown bullet ids are ignored by design
+            };
+            let mut bullet = PlaybookEntry::parse(id, &existing.text, existing.last_used_at);
+            if helpful {
+                bullet.helpful += 1;
+            } else {
+                bullet.harmful += 1;
+            }
+            existing.text = bullet.render_line();
+            existing.last_used_at = now;
+            store.upsert(&existing)?;
+            updated += 1;
+        }
+        Ok(())
+    })?;
+    Ok(updated)
 }
 
 /// Render the playbook as a system-prompt section (grouped by heading,
@@ -461,5 +510,72 @@ mod tests {
         let section = render_playbook(&[e]);
         assert!(section.contains("## Playbook"), "{section}");
         assert!(section.contains("run it 20 times"), "{section}");
+    }
+
+    #[test]
+    fn record_playbook_outcome_bumps_counters_and_prune_reacts() {
+        let store = crate::store::MemoryStore::in_memory().expect("store");
+        let good_id = save_playbook_entry(
+            &store,
+            &entry("Testing", "run the failing test first", 0, 0),
+        )
+        .expect("save good");
+        let bad_id =
+            save_playbook_entry(&store, &entry("Deploy", "deploy blindly on friday", 0, 0))
+                .expect("save bad");
+
+        // Helpful outcome on the good bullet (duplicated id counts
+        // once, unknown id is ignored, empty id is ignored).
+        let unknown = "00000000-0000-0000-0000-000000000099".to_owned();
+        let updated = record_playbook_outcome(
+            &store,
+            &[
+                good_id.clone(),
+                good_id.clone(),
+                unknown.clone(),
+                String::new(),
+            ],
+            true,
+        )
+        .expect("record helpful");
+        assert_eq!(updated, 1, "only the known, de-duplicated bullet counts");
+
+        // Two harmful outcomes on the bad bullet.
+        assert_eq!(
+            record_playbook_outcome(&store, std::slice::from_ref(&bad_id), false)
+                .expect("harmful 1"),
+            1
+        );
+        assert_eq!(
+            record_playbook_outcome(&store, std::slice::from_ref(&bad_id), false)
+                .expect("harmful 2"),
+            1
+        );
+
+        let loaded = load_playbook(&store).expect("load");
+        let good = loaded
+            .iter()
+            .find(|b| b.id == good_id)
+            .expect("good loaded");
+        assert_eq!(good.helpful, 1);
+        assert_eq!(good.harmful, 0);
+        let bad = loaded.iter().find(|b| b.id == bad_id).expect("bad loaded");
+        assert_eq!(bad.helpful, 0);
+        assert_eq!(bad.harmful, 2);
+
+        // The prune threshold reacts to the recorded harmful count.
+        let (kept, removed) = prune_playbook(&loaded);
+        assert_eq!(removed, 1);
+        assert!(kept.iter().any(|b| b.id == good_id), "good bullet survives");
+        assert!(
+            !kept.iter().any(|b| b.id == bad_id),
+            "harmful >= 2 bullet is pruned"
+        );
+
+        // Unknown-only outcome is a no-op, not an error.
+        assert_eq!(
+            record_playbook_outcome(&store, &[unknown], true).expect("unknown only"),
+            0
+        );
     }
 }
