@@ -264,6 +264,42 @@ mod tests {
     }
 
     #[test]
+    fn builtin_registry_names_are_unique() {
+        // Opus 1.7 audit guard (docs/TOOL-AUDIT.md): the registry is a
+        // HashMap keyed by name, so a duplicate registration would
+        // silently shadow the earlier tool instead of failing. Pin the
+        // audited surface: 29 unique built-in names at audit time.
+        // Adding or removing a built-in must update this count together
+        // with docs/TOOL-AUDIT.md — and a removal additionally needs
+        // eval evidence (masterplan STOP rule 1), never this test alone.
+        let defs = builtin_registry().definitions();
+        let unique: std::collections::HashSet<&str> =
+            defs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(
+            unique.len(),
+            defs.len(),
+            "builtin_registry must not register a tool name twice: {defs:?}"
+        );
+        assert_eq!(
+            defs.len(),
+            29,
+            "audited built-in count changed; update docs/TOOL-AUDIT.md with the change"
+        );
+        // Audit snapshot for docs/TOOL-AUDIT.md (run with --nocapture):
+        // per-tool flags and definition sizes feeding the prefix cost.
+        for def in &defs {
+            println!(
+                "AUDIT {} mutates={} requires_approval={} desc_chars={} params_chars={}",
+                def.name,
+                def.mutates,
+                def.requires_approval,
+                def.description.chars().count(),
+                def.parameters.to_string().chars().count(),
+            );
+        }
+    }
+
+    #[test]
     fn minimal_profile_keeps_exact_coding_core() {
         let builtins = builtin_registry();
         let minimal = profiled_registry(&builtins, HarnessProfile::Minimal);
