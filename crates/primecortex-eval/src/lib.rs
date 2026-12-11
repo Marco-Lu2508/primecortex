@@ -17,6 +17,7 @@ pub mod promotion;
 pub mod rank_eval;
 pub mod scenario;
 pub mod suite;
+pub mod taskbank;
 pub mod taxonomy;
 pub mod trace;
 
@@ -48,6 +49,12 @@ pub use scenario::{
 pub use suite::{
     SeedObservation, SuiteOpts, SuiteReport, SuiteTask, TaskReport, WorktreeSeed, bootstrap_ci,
     fake_suite_provider, run_suite,
+};
+pub use taskbank::{
+    FakeMechanicsReport, ScorerVerdict, TaskBankTask, TaskFamily, TaskSplit, build_seed_workspace,
+    builtin_taskbank, convention_terms, naive_files, run_fake_taskbank_mechanics, score_config_key,
+    score_cwd_required, score_feature_flag, score_manifest, score_migration_name, score_task,
+    seed_files, solution_files, split_for_id, write_workspace_files,
 };
 pub use taxonomy::{
     ClassifiedEpisode, EpisodeKey, EpisodeOutcomeHint, FailureClass, TaxonomyConfig,
