@@ -170,7 +170,7 @@ pub async fn extract_insight_from_pair(
                     "Task: {task}\nSuccess: {success_summary}\nFailure: {failure_summary}"
                 ))],
                 tools: Vec::new(),
-                reasoning_effort: "max".to_owned(),
+                reasoning_effort: String::new(), // provider default (never hardcode max)
                 max_tokens: None,
                 response_format: None,
             };

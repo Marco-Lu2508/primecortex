@@ -600,7 +600,11 @@ pub fn persist_profile_facts(store: &MemoryStore, facts: &[ProfileFact]) -> (usi
         // Supersede contradicting olds (tag + decay, never delete).
         for old in &contradicting {
             let _ = store.add_relation(&row_id, RelationKind::Supersedes, &old.id.to_string(), 1.0);
-            let mut faded = (*old).clone();
+            let mut faded = store
+                .get(&old.id.to_string())
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| (*old).clone());
             if !faded.tags.iter().any(|t| t == SUPERSEDED_TAG) {
                 faded.tags.push(SUPERSEDED_TAG.to_owned());
             }

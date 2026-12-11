@@ -134,6 +134,11 @@ pub struct AgentConfig {
     /// Playbook rendered into the system prompt at turn start
     /// (ACE). `Some(entries)` renders the section; `None` = none.
     pub playbook: Option<Vec<primecortex_memory::PlaybookEntry>>,
+    /// Harness prompt notes rendered by the CLI attach path
+    /// (`HarnessState` prompt_notes component). Joined into the
+    /// playbook block of the per-turn dynamic context (user suffix,
+    /// never the stable system prefix). `None` = no notes.
+    pub harness_notes: Option<String>,
     /// Memory store for automatic user/infra profile extraction
     /// (see [`crate::profile`]). `Some` enables post-turn extraction
     /// of explicitly stated `Fact`/`Preference` entries (via the
@@ -207,6 +212,7 @@ impl std::fmt::Debug for AgentConfig {
             .field("effect_ledger_enabled", &self.effect_ledger_enabled)
             .field("reflector_provider", &self.reflector_provider.is_some())
             .field("playbook", &self.playbook.as_ref().map(Vec::len))
+            .field("harness_notes", &self.harness_notes.is_some())
             .field("profile_store", &self.profile_store.is_some())
             .field("profile_nudge_interval", &self.profile_nudge_interval)
             .field("self_refine_rounds", &self.self_refine_rounds)
@@ -237,6 +243,7 @@ impl Default for AgentConfig {
             effect_ledger_enabled: true,
             reflector_provider: None,
             playbook: None,
+            harness_notes: None,
             profile_store: None,
             profile_nudge_interval: crate::profile::DEFAULT_PROFILE_NUDGE_INTERVAL,
             self_refine_rounds: 0,
@@ -1192,6 +1199,13 @@ impl Agent {
                 }
             }
         }
+        // Harness prompt notes share the playbook block's budget
+        // slot (they are operator/harness-authored rules, rendered
+        // in the user suffix like every dynamic block).
+        let playbook_block = match &self.cfg.harness_notes {
+            Some(notes) if !notes.trim().is_empty() => format!("{notes}{playbook_block}"),
+            _ => playbook_block,
+        };
         // Assemble under the total dynamic cap, priority order:
         // prefs > skills > recall > playbook > reflections.
         let dynamic_context = assemble_dynamic_context(

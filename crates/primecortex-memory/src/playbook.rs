@@ -359,7 +359,7 @@ pub async fn distill_lessons(
                 "Outcome: {outcome}\nTranscript:\n{transcript_tail}"
             ))],
             tools: Vec::new(),
-            reasoning_effort: "max".to_owned(),
+            reasoning_effort: String::new(), // provider default (never hardcode max)
             max_tokens: None,
             response_format: None,
         };

@@ -322,6 +322,25 @@ fn attach_learning(
     }
     cfg.reflections = Some(Arc::clone(sessions));
     cfg.reflector_provider = Some(reviewer);
+    // Real CLI paths never make the user wait for the Reviewer:
+    // reflection/profile/ExpeL run in a spawned task.
+    cfg.reflect_async = true;
+    // Harness prompt notes join the per-turn dynamic context.
+    if let Ok(harness) = primecortex_core::HarnessState::open(data)
+        && let Ok(slugs) = harness.list_prompt_notes()
+    {
+        let mut notes = String::from("\n\n## Harness prompt notes\n");
+        let mut any = false;
+        for slug in &slugs {
+            if let Ok(Some(text)) = harness.read_prompt_note(slug) {
+                notes.push_str(&format!("- {slug}: {}\n", text.trim()));
+                any = true;
+            }
+        }
+        if any {
+            cfg.harness_notes = Some(notes);
+        }
+    }
     // One memory-store open serves both the playbook snapshot and
     // post-turn profile extraction (no second open). `Mutex` because
     // the rusqlite store is not `Sync` and the Agent is shared
