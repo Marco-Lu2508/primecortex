@@ -29,7 +29,10 @@
 //! No real AWS call is ever made by the test suite.
 
 use super::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper, retry};
-use super::{CompletionRequest, Provider, ProviderEvent, ToolCallRequest};
+use super::{
+    CompletionRequest, Provider, ProviderEvent, ToolCallRequest, canonical_finish_reason,
+    parse_tool_arguments,
+};
 use async_trait::async_trait;
 use futures::stream::{self, Stream, StreamExt};
 use hmac::{Hmac, Mac};
@@ -692,8 +695,7 @@ fn parse_converse_event(payload: &[u8], state: &mut ConverseState) -> Vec<Result
                 Some(tool) => vec![Ok(ProviderEvent::ToolCall(ToolCallRequest {
                     id: tool.id,
                     name: tool.name,
-                    arguments: serde_json::from_str(&tool.input_json)
-                        .unwrap_or(serde_json::Value::Null),
+                    arguments: parse_tool_arguments(&tool.input_json),
                 }))],
                 None => Vec::new(),
             }
@@ -719,7 +721,7 @@ fn parse_converse_event(payload: &[u8], state: &mut ConverseState) -> Vec<Result
             }
             if ty == "messageStop" {
                 vec![Ok(ProviderEvent::Done {
-                    finish_reason: stop.unwrap_or("stop").to_owned(),
+                    finish_reason: canonical_finish_reason(stop.unwrap_or("stop")),
                     prompt_tokens: state.input_tokens,
                     completion_tokens: state.output_tokens,
                 })]
@@ -1406,7 +1408,7 @@ mod tests {
             }) => Some((finish_reason.clone(), *prompt_tokens, *completion_tokens)),
             _ => None,
         });
-        assert_eq!(done, Some(("tool_use".to_owned(), None, None)));
+        assert_eq!(done, Some(("tool_calls".to_owned(), None, None)));
         // Stream tokens folded after the fact from the metadata event:
         assert_eq!(state.input_tokens, Some(21));
         assert_eq!(state.output_tokens, Some(9));
@@ -1428,7 +1430,7 @@ mod tests {
         assert!(matches!(
             &out[0],
             Ok(ProviderEvent::Done { finish_reason, prompt_tokens: Some(5), completion_tokens: Some(2) })
-            if finish_reason == "end_turn"
+            if finish_reason == "stop"
         ));
     }
 

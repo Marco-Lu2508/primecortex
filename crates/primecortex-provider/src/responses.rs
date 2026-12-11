@@ -15,7 +15,10 @@
 
 use super::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper, retry};
 use super::sse::{SseFrame, sse_frames};
-use super::{CompletionRequest, Provider, ProviderEvent, ToolCallRequest};
+use super::{
+    CompletionRequest, Provider, ProviderEvent, ToolCallRequest, canonical_finish_reason,
+    parse_tool_arguments,
+};
 use async_trait::async_trait;
 use futures::stream::{self, Stream, StreamExt};
 use primecortex_types::{ContentPart, Message, PrimeCortexError, Result, Role};
@@ -330,22 +333,25 @@ fn parse_payload(payload: &serde_json::Value, calls: &mut CallTable) -> Vec<Resu
                 return vec![Ok(ProviderEvent::ToolCall(ToolCallRequest {
                     id: partial.id,
                     name: partial.name,
-                    arguments: serde_json::from_str(&partial.arguments)
-                        .unwrap_or(serde_json::Value::Null),
+                    arguments: parse_tool_arguments(&partial.arguments),
                 }))];
             }
             Vec::new()
         }
-        "response.completed" => {
+        "response.completed" | "response.incomplete" => {
             let response = payload.get("response");
             let usage = response.and_then(|r| r.get("usage"));
             let finish = response
                 .and_then(|r| r.get("status"))
                 .and_then(|s| s.as_str())
-                .unwrap_or("stop")
+                .unwrap_or(if ty == "response.incomplete" {
+                    "incomplete"
+                } else {
+                    "stop"
+                })
                 .to_owned();
             vec![Ok(ProviderEvent::Done {
-                finish_reason: finish,
+                finish_reason: canonical_finish_reason(&finish),
                 prompt_tokens: usage_u32(usage, "input_tokens"),
                 completion_tokens: usage_u32(usage, "output_tokens"),
             })]
@@ -418,8 +424,7 @@ fn events_stream(
                                     pending.push(Ok(ProviderEvent::ToolCall(ToolCallRequest {
                                         id: partial.id,
                                         name: partial.name,
-                                        arguments: serde_json::from_str(&partial.arguments)
-                                            .unwrap_or(serde_json::Value::Null),
+                                        arguments: parse_tool_arguments(&partial.arguments),
                                     })));
                                 }
                             }
@@ -539,11 +544,41 @@ mod tests {
         assert!(matches!(
             &evts[0],
             Ok(ProviderEvent::Done { finish_reason, prompt_tokens: Some(11), completion_tokens: Some(7) })
-            if finish_reason == "completed"
+            if finish_reason == "stop"
         ));
         let unknown: serde_json::Value =
             serde_json::from_str(r#"{"type":"response.in_progress"}"#).expect("json");
         assert!(parse_payload(&unknown, &mut calls).is_empty());
+        // Incomplete is terminal but NOT clean: Done with the
+        // passthrough reason, never a silent no-event and never stop.
+        let incomplete: serde_json::Value = serde_json::from_str(
+            r#"{"type":"response.incomplete","response":{"status":"incomplete","usage":{"input_tokens":5,"output_tokens":2}}}"#,
+        )
+        .expect("json");
+        let evts = parse_payload(&incomplete, &mut calls);
+        assert!(matches!(
+            &evts[0],
+            Ok(ProviderEvent::Done { finish_reason, .. }) if finish_reason == "incomplete"
+        ));
+    }
+
+    #[test]
+    fn truncated_function_call_arguments_are_marked_not_null() {
+        let mut calls = no_calls();
+        let done_item: serde_json::Value = serde_json::from_str(
+            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"c9","name":"fs.read","arguments":"{\"path\":"}}"#,
+        )
+        .expect("json");
+        let evts = parse_payload(&done_item, &mut calls);
+        let call = evts.iter().find_map(|e| match e {
+            Ok(ProviderEvent::ToolCall(c)) => Some(c.clone()),
+            _ => None,
+        });
+        let call = call.expect("tool call");
+        assert_eq!(
+            call.arguments,
+            serde_json::json!({ crate::MALFORMED_ARGUMENTS_KEY: "{\"path\":" })
+        );
     }
 
     #[test]

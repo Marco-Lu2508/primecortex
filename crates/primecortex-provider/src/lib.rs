@@ -42,7 +42,11 @@ pub enum ProviderEvent {
     ThinkingDelta(String),
     /// A complete tool call was assembled.
     ToolCall(crate::ToolCallRequest),
-    /// The turn finished; `finish_reason` is provider wording (`stop`, ...).
+    /// The turn finished; `finish_reason` is canonical provider wording
+    /// (`stop` for every clean terminal reason, `tool_calls` when the
+    /// model stopped to call tools — see [`canonical_finish_reason`]).
+    /// Agents must treat a stream that ends WITHOUT a `Done` as not
+    /// cleanly finished, never as `stop`.
     Done {
         /// Provider finish reason.
         finish_reason: String,
@@ -62,6 +66,70 @@ pub struct ToolCallRequest {
     pub name: String,
     /// JSON arguments.
     pub arguments: serde_json::Value,
+}
+
+/// Object key marking tool arguments whose streamed JSON could not be
+/// parsed (truncated/corrupt fragments). The value is the raw argument
+/// text. Providers emit this marker instead of silently dispatching a
+/// fabricated `null`; the agent turns a marked call into a tool-error
+/// result WITHOUT dispatching it (see [`malformed_arguments_detail`]).
+pub const MALFORMED_ARGUMENTS_KEY: &str = "__primecortex_malformed_arguments";
+
+/// Canonicalise one wire-specific terminal finish reason.
+///
+/// Clean terminal reasons from every wire (`stop`, `end_turn`, `STOP`,
+/// `completed`, `complete`, Anthropic/Bedrock `stop_sequence`) map to
+/// the canonical `"stop"`. Tool-call terminals (`tool_calls`,
+/// `tool_use`, legacy `function_call`) stay distinct as `"tool_calls"`
+/// so callers can tell "model stopped to call tools" apart from a
+/// clean text stop. Everything else (truncation reasons such as
+/// `length`/`max_tokens`, safety stops, unknown wording) passes
+/// through trimmed+lowercased — never silently upgraded to `stop`.
+#[must_use]
+pub fn canonical_finish_reason(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "stop" | "end_turn" | "completed" | "complete" | "stop_sequence" => "stop".to_owned(),
+        "tool_calls" | "tool_use" | "function_call" => "tool_calls".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Parse one assembled tool-argument string.
+///
+/// Empty/whitespace-only input (a legitimate no-argument call) yields
+/// an empty object. Valid JSON passes through unchanged. Anything else
+/// (truncated or corrupt fragments) yields a marked object
+/// `{__primecortex_malformed_arguments: <raw>}` — never `null` — so the
+/// agent can refuse the dispatch honestly instead of running the tool
+/// with invented arguments.
+#[must_use]
+pub fn parse_tool_arguments(raw: &str) -> serde_json::Value {
+    if raw.trim().is_empty() {
+        return serde_json::json!({});
+    }
+    match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(_) => serde_json::json!({ MALFORMED_ARGUMENTS_KEY: raw }),
+    }
+}
+
+/// The malformed-arguments detail of a call's arguments, when the call
+/// must NOT be dispatched: the marked raw text for marker objects, or
+/// an empty detail for a literal `null` (missing/truncated arguments
+/// from a provider that did not go through [`parse_tool_arguments`]).
+/// `None` for ordinary arguments.
+#[must_use]
+pub fn malformed_arguments_detail(arguments: &serde_json::Value) -> Option<String> {
+    if let Some(raw) = arguments
+        .get(MALFORMED_ARGUMENTS_KEY)
+        .and_then(|v| v.as_str())
+    {
+        return Some(raw.to_owned());
+    }
+    if arguments.is_null() {
+        return Some(String::new());
+    }
+    None
 }
 
 /// Request handed to a provider for one model turn.
@@ -282,6 +350,55 @@ mod tests {
         assert_eq!(u.turns_reported, 2);
         a.reset();
         assert_eq!(a.usage().total(), 0);
+    }
+
+    #[test]
+    fn canonical_finish_reason_maps_every_wire() {
+        for raw in [
+            "stop",
+            "end_turn",
+            "STOP",
+            "completed",
+            "complete",
+            "stop_sequence",
+        ] {
+            assert_eq!(canonical_finish_reason(raw), "stop", "{raw}");
+        }
+        for raw in ["tool_calls", "tool_use", "function_call"] {
+            assert_eq!(canonical_finish_reason(raw), "tool_calls", "{raw}");
+        }
+        // Truncation / unknown wording is never upgraded to a clean stop.
+        assert_eq!(canonical_finish_reason("length"), "length");
+        assert_eq!(canonical_finish_reason("MAX_TOKENS"), "max_tokens");
+        assert_eq!(canonical_finish_reason(""), "");
+        assert_eq!(canonical_finish_reason("  Stop  "), "stop");
+    }
+
+    #[test]
+    fn parse_tool_arguments_marks_truncated_json_never_null() {
+        assert_eq!(
+            parse_tool_arguments(r#"{"path":"a.txt"}"#),
+            serde_json::json!({"path": "a.txt"})
+        );
+        assert_eq!(parse_tool_arguments(""), serde_json::json!({}));
+        assert_eq!(parse_tool_arguments("  "), serde_json::json!({}));
+        let marked = parse_tool_arguments(r#"{"path":"#);
+        assert_eq!(
+            marked,
+            serde_json::json!({ MALFORMED_ARGUMENTS_KEY: r#"{"path":"# })
+        );
+        assert_eq!(
+            malformed_arguments_detail(&marked).as_deref(),
+            Some(r#"{"path":"#)
+        );
+        assert_eq!(
+            malformed_arguments_detail(&serde_json::Value::Null),
+            Some(String::new())
+        );
+        assert_eq!(
+            malformed_arguments_detail(&serde_json::json!({"path": "a"})),
+            None
+        );
     }
 
     #[tokio::test]

@@ -12,7 +12,10 @@
 //! so a turn is never silently duplicated.
 
 use super::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper, retry};
-use super::{CompletionRequest, ModelInfo, Provider, ProviderEvent, ToolCallRequest};
+use super::{
+    CompletionRequest, ModelInfo, Provider, ProviderEvent, ToolCallRequest,
+    canonical_finish_reason, parse_tool_arguments,
+};
 use async_trait::async_trait;
 use futures::stream::{self, Stream, StreamExt};
 use primecortex_types::{ContentPart, Message, PrimeCortexError, Result, Role};
@@ -259,7 +262,7 @@ fn parse_chunk(
                 Ok(ProviderEvent::ToolCall(ToolCallRequest {
                     id,
                     name,
-                    arguments: serde_json::from_str(&args).unwrap_or(serde_json::Value::Null),
+                    arguments: parse_tool_arguments(&args),
                 }))
             })
             .collect();
@@ -274,8 +277,18 @@ fn parse_chunk(
         .and_then(|x| x.as_str())
     {
         let usage = v.get("usage");
+        // Assembled tool calls go out BEFORE `Done`: `Done` means the
+        // model turn is finished, so consumers that stop at `Done`
+        // must already hold every call of this step.
+        for (_, (id, name, args)) in assembling.drain() {
+            events.push(Ok(ProviderEvent::ToolCall(ToolCallRequest {
+                id,
+                name,
+                arguments: parse_tool_arguments(&args),
+            })));
+        }
         events.push(Ok(ProviderEvent::Done {
-            finish_reason: finish.to_owned(),
+            finish_reason: canonical_finish_reason(finish),
             prompt_tokens: usage
                 .and_then(|u| u.get("prompt_tokens"))
                 .and_then(|x| x.as_u64())
@@ -285,13 +298,6 @@ fn parse_chunk(
                 .and_then(|x| x.as_u64())
                 .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
         }));
-        for (_, (id, name, args)) in assembling.drain() {
-            events.push(Ok(ProviderEvent::ToolCall(ToolCallRequest {
-                id,
-                name,
-                arguments: serde_json::from_str(&args).unwrap_or(serde_json::Value::Null),
-            })));
-        }
         return events;
     }
     let Some(choice) = v.pointer("/choices/0") else {
@@ -568,6 +574,43 @@ mod tests {
         assert!(
             evts.iter()
                 .any(|e| matches!(e, Ok(ProviderEvent::ToolCall(_))))
+        );
+        // ToolCall precedes Done (Done = turn finished), with the
+        // canonical tool-terminal reason.
+        let call_pos = evts
+            .iter()
+            .position(|e| matches!(e, Ok(ProviderEvent::ToolCall(_))))
+            .expect("tool call");
+        let done_pos = evts
+            .iter()
+            .position(|e| matches!(e, Ok(ProviderEvent::Done { .. })))
+            .expect("done");
+        assert!(call_pos < done_pos, "tool call must precede Done: {evts:?}");
+        assert!(matches!(
+            &evts[done_pos],
+            Ok(ProviderEvent::Done { finish_reason, .. }) if finish_reason == "tool_calls"
+        ));
+    }
+
+    #[test]
+    fn truncated_tool_arguments_are_marked_not_null() {
+        let mut asm = HashMap::new();
+        parse_chunk(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"fs.read","arguments":"{\"path\":"}}]},"finish_reason":null}]}"#,
+            &mut asm,
+        );
+        let evts = parse_chunk(
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            &mut asm,
+        );
+        let call = evts.iter().find_map(|e| match e {
+            Ok(ProviderEvent::ToolCall(c)) => Some(c.clone()),
+            _ => None,
+        });
+        let call = call.expect("tool call");
+        assert_eq!(
+            call.arguments,
+            serde_json::json!({ crate::MALFORMED_ARGUMENTS_KEY: "{\"path\":" })
         );
     }
 

@@ -81,10 +81,10 @@ impl ReflectionTrigger {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(json) {
             return match v.get("kind").and_then(|k| k.as_str()) {
                 Some("turn_outcome") => Self::TurnOutcome {
-                    outcome: if v.get("outcome").and_then(|o| o.as_str()) == Some("success") {
-                        "success"
-                    } else {
-                        "failure"
+                    outcome: match v.get("outcome").and_then(|o| o.as_str()) {
+                        Some("success") => "success",
+                        Some("neutral") => "neutral",
+                        _ => "failure",
                     },
                 },
                 Some("importance_sum") => Self::ImportanceSum {
@@ -139,17 +139,135 @@ pub struct Reflection {
 
 /// Outcome signal for one finished turn (from eval/truth signal in
 /// `AgentConfig::outcome_signal` callers, or explicit marking).
+///
+/// Success is deliberately hard to earn (Neon crosscheck): a turn is
+/// `success` ONLY when it finished cleanly, saw no tool error, and
+/// has positive evidence of substance — at least one executed tool
+/// call or an explicit outcome signal. A clean text-only turn (the
+/// normal chat case) is `neutral`: neither a success to pool nor a
+/// failure to learn from — and it triggers NO reflection. Everything
+/// not-clean (truncation, quiet stop, loop guard, steps exhausted,
+/// cancelled) is `failure`.
 pub fn turn_outcome_label(
     finished_cleanly: bool,
     cancelled: bool,
     steps_exhausted: bool,
+    tool_errors: bool,
+    tools_executed: usize,
+    explicit_outcome: Option<bool>,
 ) -> &'static str {
-    if finished_cleanly && !cancelled {
+    if cancelled || steps_exhausted {
+        return "failure";
+    }
+    if explicit_outcome == Some(false) {
+        return "failure";
+    }
+    if tool_errors {
+        // Tool errors saw the turn fail partially: a clean finish
+        // with tool errors is evidence-poor (neutral, but it DOES
+        // trigger reflection via `reflection_needed`); a non-clean
+        // finish is a plain failure.
+        return if finished_cleanly {
+            "neutral"
+        } else {
+            "failure"
+        };
+    }
+    if finished_cleanly && (tools_executed > 0 || explicit_outcome == Some(true)) {
         "success"
+    } else if finished_cleanly {
+        "neutral"
     } else {
-        let _ = steps_exhausted; // exhausted turns count as failure too
         "failure"
     }
+}
+
+/// Everything the post-turn learning path needs to know about one
+/// finished turn: the honest outcome classification and whether a
+/// reflection is due at all. Built by the agent loop at each turn
+/// exit (clean finish, loop-guard abort, step exhaustion).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TurnSignal {
+    /// Model stopped cleanly (canonical `stop` seen via `Done`).
+    pub finished_cleanly: bool,
+    /// Caller cancelled the turn (learning is skipped entirely).
+    pub cancelled: bool,
+    /// Turn ended by exhausting the step budget.
+    pub steps_exhausted: bool,
+    /// At least one tool result in this turn was an error (denied,
+    /// blocked, malformed, nudged, or a failed dispatch).
+    pub tool_errors: bool,
+    /// Number of tools actually executed this turn (`tools_run` len).
+    pub tools_executed: usize,
+    /// Turn aborted by the loop guard.
+    pub loop_guard_stopped: bool,
+    /// Turn ended empty with nothing executed (quiet stop).
+    pub quiet_stop: bool,
+    /// Explicit caller outcome signal (`Some(true)` = verified
+    /// success evidence, `Some(false)` = verified failure).
+    pub explicit_outcome: Option<bool>,
+    /// The user's message opening this turn was a correction
+    /// (see [`is_user_correction`]): a real signal that the previous
+    /// approach failed, counted as a reflection trigger for this
+    /// turn's learning pass (its transcript tail includes the
+    /// correction, so the reflection can still name the bad move).
+    pub user_correction: bool,
+}
+
+impl TurnSignal {
+    /// `success` / `neutral` / `failure` for this turn.
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        turn_outcome_label(
+            self.finished_cleanly,
+            self.cancelled,
+            self.steps_exhausted,
+            self.tool_errors,
+            self.tools_executed,
+            self.explicit_outcome,
+        )
+    }
+}
+
+/// Whether a post-turn reflection is due for this signal. Reflection
+/// is an expensive Reviewer call and fires ONLY on real signal: a
+/// failure outcome, any tool error, a loop-guard abort, a quiet
+/// stop, or a user correction at turn start. A normal clean turn
+/// (even a `success` with executed tools) triggers NO reflector
+/// call — success is recorded (ExpeL pool / playbook counters) but
+/// not narrated.
+#[must_use]
+pub fn reflection_needed(signal: &TurnSignal) -> bool {
+    signal.label() == "failure"
+        || signal.tool_errors
+        || signal.loop_guard_stopped
+        || signal.quiet_stop
+        || signal.user_correction
+}
+
+/// Whether a user message OPENS with a correction marker (`nein`,
+/// `falsch`, `stop`, `wrong`, `no`, `nicht so` — case-insensitive,
+/// leading punctuation/whitespace ignored). Such a message means
+/// the previous approach failed: the agent counts it as a
+/// reflection trigger for the (still to be written) reflection of
+/// the turn it opens, whose transcript tail contains the corrected
+/// exchange. Keep this token list small and explicit — over-firing
+/// here costs a Reviewer call per turn.
+#[must_use]
+pub fn is_user_correction(text: &str) -> bool {
+    let normalized = text
+        .trim_start()
+        .trim_start_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase();
+    if let Some(rest) = normalized.strip_prefix("nicht so") {
+        // Word boundary after the two-word marker.
+        return rest.is_empty() || rest.starts_with(|c: char| !c.is_alphanumeric());
+    }
+    let first = normalized
+        .split(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or_default();
+    matches!(first, "nein" | "falsch" | "stop" | "wrong" | "no")
 }
 
 /// Sum of effective importance over the newest `window` entries.
@@ -179,8 +297,10 @@ pub fn reflection_due(
     }
 }
 
-/// Render recent reflections as a system-prompt section (newest last,
-/// capped at [`MAX_REFLECTION_CHARS`]). Empty input → empty string.
+/// Render recent reflections as a prompt section (newest last,
+/// capped at [`MAX_REFLECTION_CHARS`]; the agent injects it into the
+/// transient dynamic user suffix, not the stable system prompt).
+/// Empty input → empty string.
 #[must_use]
 pub fn render_reflections(reflections: &[Reflection]) -> String {
     if reflections.is_empty() {
@@ -209,6 +329,12 @@ pub fn render_reflections(reflections: &[Reflection]) -> String {
 /// template (honest: labelled as such in the text).
 pub struct Reflector {
     provider: Arc<dyn primecortex_provider::Provider>,
+    /// Reasoning effort for Reviewer calls. Empty (the default) =
+    /// provider default — deliberately NOT a hardcoded `max`:
+    /// reflection is a cheap narrating call and must not burn the
+    /// main turn's reasoning budget. Callers pass their configured
+    /// Reviewer effort via [`Reflector::with_reasoning_effort`].
+    reasoning_effort: String,
 }
 
 impl Reflector {
@@ -216,7 +342,18 @@ impl Reflector {
     /// role through routing; tests inject a fake).
     #[must_use]
     pub fn new(provider: Arc<dyn primecortex_provider::Provider>) -> Self {
-        Self { provider }
+        Self {
+            provider,
+            reasoning_effort: String::new(),
+        }
+    }
+
+    /// Set the reasoning effort sent on Reviewer calls (empty =
+    /// provider default). Returns `self` for chaining.
+    #[must_use]
+    pub fn with_reasoning_effort(mut self, reasoning_effort: impl Into<String>) -> Self {
+        self.reasoning_effort = reasoning_effort.into();
+        self
     }
 
     /// Reflect on one finished turn: prompt the provider with the
@@ -240,7 +377,7 @@ impl Reflector {
                 "Outcome: {outcome}\nTranscript tail:\n{tail}"
             ))],
             tools: Vec::new(),
-            reasoning_effort: "max".to_owned(),
+            reasoning_effort: self.reasoning_effort.clone(),
             max_tokens: None,
             response_format: None,
         };
@@ -273,10 +410,10 @@ impl Reflector {
         let reflection = Reflection {
             session_id: session_id.to_owned(),
             trigger: ReflectionTrigger::TurnOutcome {
-                outcome: if outcome == "success" {
-                    "success"
-                } else {
-                    "failure"
+                outcome: match outcome {
+                    "success" => "success",
+                    "neutral" => "neutral",
+                    _ => "failure",
                 },
             },
             text,
@@ -319,7 +456,7 @@ impl Reflector {
                 .to_owned(),
             messages: vec![Message::user(format!("Recent memories:\n{body}"))],
             tools: Vec::new(),
-            reasoning_effort: "max".to_owned(),
+            reasoning_effort: self.reasoning_effort.clone(),
             max_tokens: None,
             response_format: None,
         };
@@ -501,6 +638,11 @@ mod tests {
             ReflectionTrigger::from_json(&outcome.to_json(), outcome.label()),
             outcome
         );
+        let neutral = ReflectionTrigger::TurnOutcome { outcome: "neutral" };
+        assert_eq!(
+            ReflectionTrigger::from_json(&neutral.to_json(), neutral.label()),
+            neutral
+        );
         let sum = ReflectionTrigger::ImportanceSum {
             sum: 108,
             window: 12,
@@ -518,5 +660,171 @@ mod tests {
             ReflectionTrigger::from_label("manual"),
             ReflectionTrigger::Manual
         );
+    }
+
+    #[test]
+    fn outcome_label_success_needs_evidence_neutral_is_default_clean() {
+        // Clean text-only turn: no executed tool, no explicit signal.
+        assert_eq!(
+            turn_outcome_label(true, false, false, false, 0, None),
+            "neutral"
+        );
+        // Clean + executed tool -> success.
+        assert_eq!(
+            turn_outcome_label(true, false, false, false, 2, None),
+            "success"
+        );
+        // Clean + explicit signal -> success without tools.
+        assert_eq!(
+            turn_outcome_label(true, false, false, false, 0, Some(true)),
+            "success"
+        );
+        // Explicit failure signal wins over everything clean.
+        assert_eq!(
+            turn_outcome_label(true, false, false, false, 3, Some(false)),
+            "failure"
+        );
+        // Tool errors block success even with executed tools.
+        assert_eq!(
+            turn_outcome_label(true, false, false, true, 3, Some(true)),
+            "neutral"
+        );
+        // Not clean / cancelled / exhausted -> failure.
+        assert_eq!(
+            turn_outcome_label(false, false, false, false, 5, Some(true)),
+            "failure"
+        );
+        assert_eq!(
+            turn_outcome_label(true, true, false, false, 5, Some(true)),
+            "failure"
+        );
+        assert_eq!(
+            turn_outcome_label(true, false, true, false, 5, None),
+            "failure"
+        );
+    }
+
+    #[test]
+    fn reflection_needed_only_on_real_signal() {
+        let clean_text = TurnSignal {
+            finished_cleanly: true,
+            ..Default::default()
+        };
+        assert!(!reflection_needed(&clean_text), "normal chat: no reflect");
+        let clean_tool_success = TurnSignal {
+            finished_cleanly: true,
+            tools_executed: 2,
+            ..Default::default()
+        };
+        assert_eq!(clean_tool_success.label(), "success");
+        assert!(
+            !reflection_needed(&clean_tool_success),
+            "success is recorded, not narrated"
+        );
+        let tool_error = TurnSignal {
+            finished_cleanly: true,
+            tool_errors: true,
+            tools_executed: 1,
+            ..Default::default()
+        };
+        assert!(reflection_needed(&tool_error));
+        let quiet = TurnSignal {
+            quiet_stop: true,
+            ..Default::default()
+        };
+        assert!(reflection_needed(&quiet));
+        let loop_guard = TurnSignal {
+            loop_guard_stopped: true,
+            ..Default::default()
+        };
+        assert!(reflection_needed(&loop_guard));
+        let correction = TurnSignal {
+            finished_cleanly: true,
+            tools_executed: 1,
+            user_correction: true,
+            ..Default::default()
+        };
+        assert!(
+            reflection_needed(&correction),
+            "user correction is a signal even on a success turn"
+        );
+        let failure = TurnSignal::default();
+        assert_eq!(failure.label(), "failure");
+        assert!(reflection_needed(&failure));
+    }
+
+    #[test]
+    fn user_correction_prefix_detection() {
+        for yes in [
+            "nein, so nicht",
+            "Falsch gemacht",
+            "stop that",
+            "wrong approach",
+            "no, use the other file",
+            "nicht so, bitte anders",
+            "  Nein!",
+        ] {
+            assert!(is_user_correction(yes), "{yes}");
+        }
+        for no in [
+            "fix the parser",
+            "nobody panic",    // "no" must be a whole first word
+            "nichtsdestotroh", // "nicht so" needs its word boundary
+            "stopover in Berlin",
+            "",
+        ] {
+            assert!(!is_user_correction(no), "{no}");
+        }
+    }
+
+    /// Provider that records the reasoning effort of its request.
+    struct EffortCapture(std::sync::Mutex<Vec<String>>);
+    #[async_trait::async_trait]
+    impl primecortex_provider::Provider for EffortCapture {
+        fn slug(&self) -> &str {
+            "effort-cap"
+        }
+        fn default_model(&self) -> &str {
+            "effort-model"
+        }
+        async fn stream(
+            &self,
+            req: primecortex_provider::CompletionRequest,
+        ) -> primecortex_types::Result<
+            std::pin::Pin<
+                Box<
+                    dyn futures::Stream<
+                            Item = primecortex_types::Result<primecortex_provider::ProviderEvent>,
+                        > + Send,
+                >,
+            >,
+        > {
+            self.0
+                .lock()
+                .expect("lock")
+                .push(req.reasoning_effort.clone());
+            Ok(Box::pin(futures::stream::iter(vec![Ok(
+                primecortex_provider::ProviderEvent::TextDelta("drei Saetze.".to_owned()),
+            )])))
+        }
+    }
+
+    #[tokio::test]
+    async fn reflector_effort_defaults_empty_not_max() {
+        let store = crate::session_store::SessionStore::in_memory().expect("store");
+        let history = vec![Message::user("hi")];
+        let cap = Arc::new(EffortCapture(std::sync::Mutex::new(Vec::new())));
+        let reflector = Reflector::new(cap.clone());
+        let _ = reflector
+            .reflect_on_turn(&store, "s", "failure", &history, Vec::new())
+            .await
+            .expect("reflect");
+        let reflector = Reflector::new(cap.clone()).with_reasoning_effort("low".to_owned());
+        let _ = reflector
+            .reflect_on_turn(&store, "s", "failure", &history, Vec::new())
+            .await
+            .expect("reflect");
+        let seen = cap.0.lock().expect("lock").clone();
+        assert_eq!(seen, vec![String::new(), "low".to_owned()]);
     }
 }

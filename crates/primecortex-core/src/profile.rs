@@ -86,12 +86,24 @@ pub const MAX_PROFILE_PROMPT_CHARS: usize = 2_000;
 pub const DEFAULT_PROFILE_NUDGE_INTERVAL: usize = 10;
 
 /// Extract entity candidates from a fact text by pure heuristic
-/// (no LLM call): capitalized word sequences (German nouns count —
-/// that is fine, they are still specific terms) and quoted terms.
-/// Sentence-initial single words are skipped when they are the
-/// first token of the text (too likely a sentence opener, not a
-/// name); a capitalized run of ≥2 words always counts. Lowercased,
-/// deduplicated, capped at [`MAX_ENTITIES_PER_FACT`].
+/// (no LLM call), precision-first for German text:
+///
+/// - quoted terms always count (explicitly marked by the author);
+/// - multi-word capitalized sequences (2+ words) count as one phrase;
+/// - a SINGLE token counts only with a strong shape: it contains a
+///   digit (`Alpha-01`, `node18`), a hyphen (`well-known`), a
+///   CamelCase transition (`DockerEngine`, `myApp`), or is an acronym
+///   of ≥2 uppercase letters (`CPU`, `NASA`).
+///
+/// A lone capitalized word NEVER counts on its own: in German every
+/// noun is capitalized (`Server`, `Docker`, `Host`), so single-word
+/// capitalization carries almost no entity signal. Tradeoff, stated
+/// honestly: genuine single-word proper names (`Docker` as a product
+/// name mid-sentence) are now MISSED unless quoted or shaped as
+/// above — a few lost entity tags are cheaper than tagging every
+/// German noun in every fact (which flooded the entity space and
+/// poisoned entity-boost recall with non-discriminating tags).
+/// Lowercased, deduplicated, capped at [`MAX_ENTITIES_PER_FACT`].
 #[must_use]
 pub fn extract_entities(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -121,18 +133,20 @@ pub fn extract_entities(text: &str) -> Vec<String> {
             quoted.push(c);
         }
     }
-    // Capitalized sequences: consecutive words starting uppercase.
+    // Word runs: a capitalized run of ≥2 words is a phrase; a lone
+    // word only counts with a strong token shape (see above).
     let words: Vec<&str> = text.split_whitespace().collect();
     let mut i = 0usize;
     while i < words.len() {
-        let word = words[i].trim_matches(|c: char| !c.is_alphanumeric());
+        let word = words[i].trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
         let capitalized = word.chars().next().is_some_and(char::is_uppercase);
         if capitalized {
             // Extend the run while following words are capitalized.
             let mut j = i + 1;
             let mut phrase = word.to_owned();
             while j < words.len() {
-                let next = words[j].trim_matches(|c: char| !c.is_alphanumeric());
+                let next =
+                    words[j].trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
                 if next.chars().next().is_some_and(char::is_uppercase) {
                     phrase.push(' ');
                     phrase.push_str(next);
@@ -141,17 +155,45 @@ pub fn extract_entities(text: &str) -> Vec<String> {
                     break;
                 }
             }
-            // A lone sentence-initial word is likely just an opener;
-            // multi-word capitalized runs are names/phrases.
-            if j > i + 1 || i > 0 {
+            if j > i + 1 {
+                // Multi-word capitalized sequence: a name/phrase.
                 push(&phrase, &mut out);
+            } else if token_has_entity_shape(word) {
+                push(word, &mut out);
             }
             i = j;
         } else {
+            if token_has_entity_shape(word) {
+                push(word, &mut out);
+            }
             i += 1;
         }
     }
     out
+}
+
+/// Strong single-token entity shape (see [`extract_entities`]):
+/// digit, hyphen, CamelCase transition, or ≥2-uppercase acronym.
+fn token_has_entity_shape(word: &str) -> bool {
+    if word.len() < 2 {
+        return false;
+    }
+    if word.chars().any(|c| c.is_ascii_digit()) || word.contains('-') {
+        return true;
+    }
+    // CamelCase: an uppercase letter following a lowercase letter
+    // (`DockerEngine`, `myApp`).
+    let mut prev_lower = false;
+    for c in word.chars() {
+        if c.is_uppercase() && prev_lower {
+            return true;
+        }
+        prev_lower = c.is_lowercase();
+    }
+    // Acronym: at least two uppercase letters and no lowercase
+    // letter at all (`CPU`, `NASA`, `A1` has only one -> no).
+    let uppercase = word.chars().filter(|c| c.is_uppercase()).count();
+    uppercase >= 2 && !word.chars().any(|c| c.is_lowercase())
 }
 
 /// Top related existing fact/preference texts for the dedup prompt:
@@ -206,9 +248,11 @@ fn transcript_keywords(transcript_tail: &str) -> String {
         .join(" ")
 }
 
-/// Render stored profile preferences as a capped system-prompt
-/// block (Letta-light: preference entries only, newest first,
-/// [`MAX_PROFILE_PROMPT_CHARS`] cap). Empty → empty string.
+/// Render stored profile preferences as a capped prompt block
+/// (Letta-light: preference entries only, newest first,
+/// [`MAX_PROFILE_PROMPT_CHARS`] cap; the agent injects it into the
+/// transient dynamic user suffix, not the stable system prompt).
+/// Empty → empty string.
 /// Facts are deliberately NOT rendered here (they surface via
 /// ordinary recall); only standing preferences shape every turn.
 #[must_use]
@@ -358,6 +402,11 @@ pub fn transcript_tail(history: &[Message]) -> String {
 /// text deltas, parse). Provider errors yield an empty Vec.
 pub struct ProfileExtractor {
     provider: Arc<dyn primecortex_provider::Provider>,
+    /// Reasoning effort for extraction calls. Empty (the default) =
+    /// provider default — deliberately NOT a hardcoded `max`, same
+    /// Reviewer discipline as the reflector (see
+    /// [`crate::reflect::Reflector`]).
+    reasoning_effort: String,
 }
 
 impl ProfileExtractor {
@@ -365,7 +414,18 @@ impl ProfileExtractor {
     /// SAME provider as the reflector, never a second one).
     #[must_use]
     pub fn new(provider: Arc<dyn primecortex_provider::Provider>) -> Self {
-        Self { provider }
+        Self {
+            provider,
+            reasoning_effort: String::new(),
+        }
+    }
+
+    /// Set the reasoning effort sent on extraction calls (empty =
+    /// provider default). Returns `self` for chaining.
+    #[must_use]
+    pub fn with_reasoning_effort(mut self, reasoning_effort: impl Into<String>) -> Self {
+        self.reasoning_effort = reasoning_effort.into();
+        self
     }
 
     /// Extract profile facts from a transcript tail (rendered text,
@@ -396,7 +456,7 @@ impl ProfileExtractor {
                 "Existing facts (do not repeat):\n{existing_block}\n\nTranscript:\n{transcript_tail}"
             ))],
             tools: Vec::new(),
-            reasoning_effort: "max".to_owned(),
+            reasoning_effort: self.reasoning_effort.clone(),
             max_tokens: None,
             response_format: None,
         };
@@ -717,6 +777,38 @@ mod tests {
         // Cap respected.
         let many = extract_entities("Alpha Beta Gamma Delta Epsilon Zeta Eta Theta");
         assert!(many.len() <= MAX_ENTITIES_PER_FACT, "{many:?}");
+    }
+
+    #[test]
+    fn extract_entities_german_nouns_are_not_entities() {
+        // German nouns are capitalized by default: single capitalized
+        // words (Server, Docker, Ich at sentence start) must NOT be
+        // tagged as entities.
+        let ents = extract_entities("Ich habe den Server neu gestartet und Docker geprüft.");
+        assert!(
+            !ents.iter().any(|e| e.contains("server")),
+            "no server entity from a plain German noun: {ents:?}"
+        );
+        assert!(
+            !ents.iter().any(|e| e.contains("docker")),
+            "no docker entity from a plain German noun: {ents:?}"
+        );
+        assert!(
+            ents.is_empty(),
+            "no strong shapes in that sentence: {ents:?}"
+        );
+        // Strong shapes DO count: digit/hyphen token, acronym,
+        // CamelCase, and multi-word capitalized phrases.
+        let strong =
+            extract_entities("Alpha-01 hängt, die CPU von DockerEngine läuft auf Stack B.");
+        assert!(strong.contains(&"alpha-01".to_owned()), "{strong:?}");
+        assert!(strong.contains(&"cpu".to_owned()), "{strong:?}");
+        assert!(strong.contains(&"dockerengine".to_owned()), "{strong:?}");
+        assert!(strong.contains(&"stack b".to_owned()), "{strong:?}");
+        // Lowercase-start tokens with a strong shape count too.
+        let lower = extract_entities("node18 und myApp laufen");
+        assert!(lower.contains(&"node18".to_owned()), "{lower:?}");
+        assert!(lower.contains(&"myapp".to_owned()), "{lower:?}");
     }
 
     #[test]
