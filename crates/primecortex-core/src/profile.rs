@@ -1,8 +1,9 @@
 //! Automatic user/infra profile extraction: after a (non-cancelled)
 //! turn, the Reviewer provider is asked ONCE for explicitly stated,
 //! durable facts about the user/project/infrastructure (preferences,
-//! standing rules, hosts, stacks) as a small JSON array. Parsed
-//! facts are persisted as `Fact`/`Preference` [`MemoryEntry`]s in the
+//! standing rules, hosts, stacks) as a small JSON object
+//! `{"facts":[...]}` (legacy bare arrays `[{...}]` still parse).
+//! Parsed facts are persisted as `Fact`/`Preference` [`MemoryEntry`]s in the
 //! memory store (tag `profile`), deduplicated by the store's own
 //! normalized-text rule.
 //!
@@ -14,10 +15,12 @@
 //! - Before extraction, the top related existing memories (FTS over
 //!   transcript keywords, [`MemoryStore::recall_scored`]) are given
 //!   to the model as dedup context, so it does not re-emit them.
-//! - Entity tags: capitalized names/phrases and quoted terms from
-//!   the fact text (pure heuristic, [`extract_entities`], no extra
-//!   LLM call) become `entity:<name>` tags, so later entity-boost
-//!   recall can find the fact again. Links: at most 2 semantic
+//! - Entity tags: the model's own `entities[]` (canonicalized:
+//!   trimmed, lowercased, deduplicated, capped) become
+//!   `entity:<name>` tags, so later entity-boost recall can find
+//!   the fact again — any language/script works (CJK included).
+//!   Only when the model returns no entities does the pure
+//!   heuristic [`extract_entities`] run as fallback. Links: at most 2 semantic
 //!   links per new fact to existing entries sharing an entity tag
 //!   or high text overlap (`supports`, A-MEM-light — no evolution
 //!   of old texts).
@@ -84,6 +87,62 @@ pub const MAX_PROFILE_PROMPT_CHARS: usize = 2_000;
 /// Default Hermes-style nudge interval: extract every Nth completed
 /// turn (failure turns always extract; `0` = every turn).
 pub const DEFAULT_PROFILE_NUDGE_INTERVAL: usize = 10;
+
+/// Extractor system prompt (Neon P1 template, literal). Sent
+/// verbatim on every extraction call; on wires that ignore
+/// `response_format` (Anthropic/Bedrock/Gemini) this text is also
+/// the prompt-side instruction the plain-JSON parse relies on.
+pub const PROFILE_EXTRACTION_SYSTEM_PROMPT: &str = r#"Extract ONLY explicitly stated, durable facts or standing preferences from the conversation transcript (user context, preferences, rules, projects, tools, workflows, environment).
+Rules:
+- Keep each entry short, standalone, and in the user's language (preserving exact names, paths, and identifiers).
+- Include 0–5 canonical entity names in "entities" (any language/script; people, projects, tools, systems, places).
+- If a new fact directly updates or contradicts one of the listed existing facts, set "supersedes" to that existing fact's exact ID; otherwise null.
+- Never invent, infer unstated traits, save transient small talk, or store secrets, passwords, tokens, or private keys.
+- Importance: 9–10 critical rules/prohibitions, 6–8 durable preferences/constraints, 1–5 general background facts.
+- If nothing qualifies or everything is already covered in existing facts, return {"facts": []}."#;
+
+/// Strict JSON-schema `response_format` for the extractor (Neon P1
+/// template, literal): sent as [`primecortex_provider::CompletionRequest::response_format`]
+/// and honoured verbatim on the OpenAI-compatible / Responses
+/// wires; other wires ignore the field (see module docs).
+pub const PROFILE_FACTS_RESPONSE_FORMAT: &str = r#"{"name":"profile_facts_extraction","strict":true,"schema":{"type":"object","additionalProperties":false,"required":["facts"],"properties":{"facts":{"type":"array","maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["kind","text","entities","importance","supersedes"],"properties":{"kind":{"type":"string","enum":["fact","preference"]},"text":{"type":"string","minLength":1,"maxLength":500},"entities":{"type":"array","maxItems":5,"items":{"type":"string","minLength":1,"maxLength":80}},"importance":{"type":"integer","minimum":1,"maximum":10},"supersedes":{"type":["string","null"]}}}}}}}"#;
+
+/// The extractor `response_format` as a JSON value.
+#[must_use]
+pub fn profile_facts_response_format() -> serde_json::Value {
+    serde_json::from_str(PROFILE_FACTS_RESPONSE_FORMAT)
+        .expect("PROFILE_FACTS_RESPONSE_FORMAT is a static literal")
+}
+
+/// One existing fact/preference handed to the extractor for dedup:
+/// its store ID (the model may point `supersedes` at it) plus text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExistingProfileFact {
+    /// Store entry ID (`MemoryEntry::id` string form).
+    pub id: String,
+    /// Entry text.
+    pub text: String,
+}
+
+impl ExistingProfileFact {
+    /// Build from an ID and a text.
+    #[must_use]
+    pub fn new(id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            text: text.into(),
+        }
+    }
+}
+
+impl From<&MemoryEntry> for ExistingProfileFact {
+    fn from(entry: &MemoryEntry) -> Self {
+        Self {
+            id: entry.id.to_string(),
+            text: entry.text.clone(),
+        }
+    }
+}
 
 /// Extract entity candidates from a fact text by pure heuristic
 /// (no LLM call), precision-first for German text:
@@ -196,11 +255,17 @@ fn token_has_entity_shape(word: &str) -> bool {
     uppercase >= 2 && !word.chars().any(|c| c.is_lowercase())
 }
 
-/// Top related existing fact/preference texts for the dedup prompt:
-/// FTS recall over the transcript keywords (top [`MAX_DEDUP_CONTEXT`],
-/// newest-first fallback when FTS finds nothing).
+/// Top related existing fact/preference entries for the dedup
+/// prompt: FTS recall over the transcript keywords (top
+/// [`MAX_DEDUP_CONTEXT`], newest-first fallback when FTS finds
+/// nothing). Carries each entry's ID so the extractor prompt can
+/// list `- [<id>] <text>` and the model can point `supersedes` at
+/// an exact ID (validated against these IDs on return).
 #[must_use]
-pub fn related_profile_context(store: &MemoryStore, transcript_tail: &str) -> Vec<String> {
+pub fn related_profile_context(
+    store: &MemoryStore,
+    transcript_tail: &str,
+) -> Vec<ExistingProfileFact> {
     let query = transcript_keywords(transcript_tail);
     let query = if query.is_empty() {
         String::new()
@@ -208,18 +273,18 @@ pub fn related_profile_context(store: &MemoryStore, transcript_tail: &str) -> Ve
         query
     };
     let hits = store.recall(&query, MAX_DEDUP_CONTEXT).unwrap_or_default();
-    let mut out: Vec<String> = hits
-        .into_iter()
+    let mut out: Vec<ExistingProfileFact> = hits
+        .iter()
         .filter(|e| matches!(e.kind, MemoryKind::Fact | MemoryKind::Preference))
-        .map(|e| e.text)
+        .map(ExistingProfileFact::from)
         .collect();
     if out.is_empty() {
         out = store
             .recall("", MAX_DEDUP_CONTEXT)
             .unwrap_or_default()
-            .into_iter()
+            .iter()
             .filter(|e| matches!(e.kind, MemoryKind::Fact | MemoryKind::Preference))
-            .map(|e| e.text)
+            .map(ExistingProfileFact::from)
             .collect();
     }
     out.truncate(MAX_DEDUP_CONTEXT);
@@ -287,34 +352,72 @@ pub struct ProfileFact {
     pub text: String,
     /// Importance 1–10 (clamped).
     pub importance: i32,
+    /// Canonical entity names from the model (trimmed, lowercased,
+    /// deduplicated, ≤ [`MAX_ENTITIES_PER_FACT`]); when the model
+    /// returned none, the [`extract_entities`] heuristic fallback
+    /// fills this at parse time.
+    pub entities: Vec<String>,
+    /// ID of an existing fact this fact supersedes (validated
+    /// against the existing IDs handed to the extractor — unknown
+    /// or hallucinated IDs are dropped to `None`).
+    pub supersedes: Option<String>,
 }
 
-/// Robust JSON-array parse of an extractor reply.
+/// Canonicalize model-supplied entity names: trim, lowercase,
+/// drop empties, deduplicate, cap at [`MAX_ENTITIES_PER_FACT`].
+/// Empty result means the model supplied no usable entities.
+#[must_use]
+pub fn canonicalize_model_entities(entities: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for entity in entities {
+        let tag = entity.trim().to_lowercase();
+        if !tag.is_empty() && !out.contains(&tag) && out.len() < MAX_ENTITIES_PER_FACT {
+            out.push(tag);
+        }
+    }
+    out
+}
+
+/// Resolve a fact's entity list: the model's canonicalized
+/// entities when it supplied any, otherwise the
+/// [`extract_entities`] heuristic over the fact text.
+fn resolve_fact_entities(model_entities: &[String], text: &str) -> Vec<String> {
+    let canonical = canonicalize_model_entities(model_entities);
+    if canonical.is_empty() {
+        extract_entities(text)
+    } else {
+        canonical
+    }
+}
+
+/// Robust JSON parse of an extractor reply: BOTH the current
+/// object form `{"facts":[...]}` AND the legacy bare array
+/// `[{...}]` (existing transcripts/tests) parse.
 ///
 /// Tolerance: markdown code fences (```json … ```) are stripped;
 /// broken entries are skipped individually; unknown kinds discarded;
 /// empty texts discarded; text capped at [`MAX_PROFILE_FACT_CHARS`]
 /// chars; at most [`MAX_PROFILE_FACTS_PER_TURN`] facts returned;
-/// importance clamped to 1..=10 (missing → 5). Anything that is not
-/// a JSON array yields an empty Vec (no panic, no fabricated facts).
+/// importance clamped to 1..=10 (missing → 5); `entities` from the
+/// model are canonicalized (empty/missing → heuristic fallback);
+/// `supersedes` is kept trimmed (ID validation against the existing
+/// facts happens in the extractor / at persist time). Anything that
+/// is not one of the two JSON shapes yields an empty Vec (no panic,
+/// no fabricated facts).
 #[must_use]
 pub fn parse_profile_facts(raw: &str) -> Vec<ProfileFact> {
     let stripped = strip_code_fence(raw);
-    let Some(array_start) = stripped.find('[') else {
+    let Some(value) = extract_profile_json(&stripped) else {
         return Vec::new();
     };
-    let Some(array_end) = stripped.rfind(']') else {
-        return Vec::new();
-    };
-    if array_end <= array_start {
-        return Vec::new();
-    }
-    let slice = &stripped[array_start..=array_end];
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(slice) else {
-        return Vec::new();
-    };
-    let Some(items) = value.as_array() else {
-        return Vec::new();
+    let empty: &[serde_json::Value] = &[];
+    let items: &[serde_json::Value] = match &value {
+        serde_json::Value::Array(items) => items,
+        serde_json::Value::Object(map) => map
+            .get("facts")
+            .and_then(serde_json::Value::as_array)
+            .map_or(empty, |items| items.as_slice()),
+        _ => empty,
     };
     let mut out: Vec<ProfileFact> = Vec::new();
     for item in items {
@@ -339,13 +442,55 @@ pub fn parse_profile_facts(raw: &str) -> Vec<ProfileFact> {
         };
         let importance_raw = item.get("importance").and_then(|v| v.as_i64()).unwrap_or(5);
         let importance = i32::try_from(importance_raw).unwrap_or(5).clamp(1, 10);
+        let model_entities: Vec<String> = item
+            .get("entities")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|e| e.as_str().map(ToOwned::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let entities = resolve_fact_entities(&model_entities, &text);
+        let supersedes = item
+            .get("supersedes")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(ToOwned::to_owned);
         out.push(ProfileFact {
             kind,
             text,
             importance,
+            entities,
+            supersedes,
         });
     }
     out
+}
+
+/// Extract the first complete JSON value (array or object) from an
+/// extractor reply that may carry surrounding prose: parse the
+/// whole text first, else slice from the first `[`/`{` (whichever
+/// comes first) to the matching last `]`/`}`.
+fn extract_profile_json(stripped: &str) -> Option<serde_json::Value> {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(stripped) {
+        return Some(value);
+    }
+    let open_array = stripped.find('[');
+    let open_object = stripped.find('{');
+    let (open, close_char) = match (open_array, open_object) {
+        (Some(a), Some(o)) if a < o => (a, ']'),
+        (Some(_), None) => (open_array.expect("checked"), ']'),
+        (Some(_), Some(_)) => (open_object.expect("checked"), '}'),
+        (None, Some(_)) => (open_object.expect("checked"), '}'),
+        (None, None) => return None,
+    };
+    let close = stripped.rfind(close_char)?;
+    if close <= open {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(&stripped[open..=close]).ok()
 }
 
 /// Remove a surrounding markdown code fence if present.
@@ -402,10 +547,12 @@ pub fn transcript_tail(history: &[Message]) -> String {
 /// text deltas, parse). Provider errors yield an empty Vec.
 pub struct ProfileExtractor {
     provider: Arc<dyn primecortex_provider::Provider>,
-    /// Reasoning effort for extraction calls. Empty (the default) =
-    /// provider default — deliberately NOT a hardcoded `max`, same
-    /// Reviewer discipline as the reflector (see
-    /// [`crate::reflect::Reflector`]).
+    /// Reasoning effort for extraction calls. The Neon P1 template
+    /// pins extraction to `low` (a cheap, mechanical parse — never
+    /// `max`): [`Self::new`] defaults to `low`, and an empty value
+    /// (e.g. the agent wiring forwards an unset reflector effort)
+    /// also resolves to `low` in [`Self::extract`]. An explicitly
+    /// configured non-empty effort is honoured as-is.
     reasoning_effort: String,
 }
 
@@ -416,12 +563,12 @@ impl ProfileExtractor {
     pub fn new(provider: Arc<dyn primecortex_provider::Provider>) -> Self {
         Self {
             provider,
-            reasoning_effort: String::new(),
+            reasoning_effort: "low".to_owned(),
         }
     }
 
     /// Set the reasoning effort sent on extraction calls (empty =
-    /// provider default). Returns `self` for chaining.
+    /// `low`, the template pin). Returns `self` for chaining.
     #[must_use]
     pub fn with_reasoning_effort(mut self, reasoning_effort: impl Into<String>) -> Self {
         self.reasoning_effort = reasoning_effort.into();
@@ -429,36 +576,54 @@ impl ProfileExtractor {
     }
 
     /// Extract profile facts from a transcript tail (rendered text,
-    /// capped by the caller or here) given existing fact texts for
-    /// dedup. Never errors: any provider/parse failure → empty Vec.
-    pub async fn extract(&self, transcript_tail: &str, existing: &[String]) -> Vec<ProfileFact> {
-        let existing_block = if existing.is_empty() {
+    /// capped by the caller or here) given existing facts (ID +
+    /// text) for dedup. The existing block lists `- [<id>] <text>`
+    /// per line; a returned `supersedes` is validated against
+    /// exactly those IDs — unknown/hallucinated IDs are dropped to
+    /// `None` (the heuristic contradiction fallback at persist
+    /// time then still applies). Never errors: any provider/parse
+    /// failure → empty Vec.
+    pub async fn extract(
+        &self,
+        transcript_tail: &str,
+        existing: &[ExistingProfileFact],
+    ) -> Vec<ProfileFact> {
+        let shown: &[ExistingProfileFact] =
+            &existing[..existing.len().min(MAX_EXISTING_PROFILE_FACTS)];
+        let existing_block = if shown.is_empty() {
             "(none)".to_owned()
         } else {
-            existing
+            shown
                 .iter()
-                .take(MAX_EXISTING_PROFILE_FACTS)
-                .map(|t| format!("- {t}"))
+                .map(|e| {
+                    if e.id.trim().is_empty() {
+                        format!("- {}", e.text)
+                    } else {
+                        format!("- [{}] {}", e.id, e.text)
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        let known_ids: HashSet<&str> = shown
+            .iter()
+            .map(|e| e.id.trim())
+            .filter(|id| !id.is_empty())
+            .collect();
+        let reasoning_effort = if self.reasoning_effort.trim().is_empty() {
+            "low".to_owned()
+        } else {
+            self.reasoning_effort.clone()
+        };
         let req = primecortex_provider::CompletionRequest {
-            system: "You extract durable profile facts from a conversation transcript (Mem0 / Generative Agents style). \
-                     Extract ONLY explicitly stated, durable facts about the user, the project or the infrastructure \
-                     (preferences, standing rules, hosts, stacks) as a JSON array \
-                     [{\"kind\":\"fact|preference\",\"text\":\"...\",\"importance\":1-10}]. \
-                     If nothing is worth saving, return an empty JSON array. \
-                     Invent nothing, include no transient small talk, no secrets, no passwords or keys. \
-                     Importance: critical rules/prohibitions 9-10, stable preferences 6-8, fleeting facts 1-4. \
-                     Existing facts are listed to avoid duplicates. Output ONLY the JSON array; [] when nothing qualifies."
-                .to_owned(),
+            system: PROFILE_EXTRACTION_SYSTEM_PROMPT.to_owned(),
             messages: vec![Message::user(format!(
                 "Existing facts (do not repeat):\n{existing_block}\n\nTranscript:\n{transcript_tail}"
             ))],
             tools: Vec::new(),
-            reasoning_effort: self.reasoning_effort.clone(),
+            reasoning_effort,
             max_tokens: None,
-            response_format: None,
+            response_format: Some(profile_facts_response_format()),
         };
         let text = match self.provider.stream(req).await {
             Ok(mut stream) => {
@@ -482,7 +647,15 @@ impl ProfileExtractor {
         if text.trim().is_empty() {
             return Vec::new();
         }
-        parse_profile_facts(&text)
+        let mut facts = parse_profile_facts(&text);
+        for fact in &mut facts {
+            if let Some(id) = &fact.supersedes
+                && !known_ids.contains(id.as_str())
+            {
+                fact.supersedes = None;
+            }
+        }
+        facts
     }
 
     /// Convenience over a message history: renders the transcript
@@ -490,7 +663,7 @@ impl ProfileExtractor {
     pub async fn extract_from_history(
         &self,
         history: &[Message],
-        existing: &[String],
+        existing: &[ExistingProfileFact],
     ) -> Vec<ProfileFact> {
         let tail = transcript_tail(history);
         if tail.trim().is_empty() {
@@ -508,16 +681,26 @@ impl ProfileExtractor {
 /// it, but skipping keeps the counts honest and avoids a useless
 /// confidence boost per turn). New facts become
 /// [`MemoryEntry::new`] with `importance = Some(clamped)`, tags
-/// `["profile", "entity:<name>", …]` (entities from
-/// [`extract_entities`]), confidence [`PROFILE_FACT_CONFIDENCE`].
+/// `["profile", "entity:<name>", …]` (entities from the model,
+/// heuristic fallback only when the model returned none),
+/// confidence [`PROFILE_FACT_CONFIDENCE`].
 /// Existing entries are NEVER overwritten or deleted.
 ///
-/// Contradiction (ADD-only): when a new fact shares an `entity:` tag
-/// with an existing entry and their texts contradict ([`primecortex_memory::texts_contradict`]),
-/// the old entry is kept but tagged `superseded`, its confidence is
-/// multiplied by [`SUPERSEDED_CONFIDENCE_FACTOR`], and the new entry
-/// links `supersedes` → old. It is NOT deleted (no bi-temporal
-/// validity interval exists in this schema — see module docs).
+/// Supersedes (ADD-only), two paths:
+/// 1. Explicit: `fact.supersedes` naming an existing
+///    fact/preference ID (validated against the store; unknown or
+///    hallucinated IDs are ignored) — the old entry keeps its row
+///    but is tagged `superseded`, its confidence is multiplied by
+///    [`SUPERSEDED_CONFIDENCE_FACTOR`], and the new entry links
+///    `supersedes` → old. No shared entity or textual
+///    contradiction is required on this path.
+/// 2. Heuristic fallback (facts without a valid `supersedes`):
+///    when a new fact shares an `entity:` tag with an existing
+///    entry and their texts contradict
+///    ([`primecortex_memory::texts_contradict`]), the same
+///    tag + decay + edge is applied. Never deleted (no
+///    bi-temporal validity interval exists in this schema — see
+///    module docs).
 ///
 /// Links (A-MEM-light): each new fact gets at most
 /// [`MAX_LINKS_PER_FACT`] `supports` edges to existing entries that
@@ -563,7 +746,7 @@ pub fn persist_profile_facts(store: &MemoryStore, facts: &[ProfileFact]) -> (usi
             skipped += 1;
             continue;
         }
-        let entities = extract_entities(&fact.text);
+        let entities = resolve_fact_entities(&fact.entities, &fact.text);
         let mut entry = MemoryEntry::new(fact.kind, fact.text.clone());
         entry.importance = Some(fact.importance.clamp(1, 10));
         entry.tags = vec![PROFILE_TAG.to_owned()];
@@ -576,6 +759,24 @@ pub fn persist_profile_facts(store: &MemoryStore, facts: &[ProfileFact]) -> (usi
             continue;
         };
         added += 1;
+        // Explicit supersedes by ID (path 1): validated against the
+        // store — the target must exist and be a fact/preference.
+        // Unknown/hallucinated IDs are ignored; the heuristic path
+        // below remains the fallback for facts without a valid ID.
+        let mut faded_ids: HashSet<String> = HashSet::new();
+        if let Some(target_id) = fact
+            .supersedes
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            && let Ok(Some(old)) = store.get(target_id)
+            && matches!(old.kind, MemoryKind::Fact | MemoryKind::Preference)
+        {
+            let target_id = old.id.to_string();
+            let _ = store.add_relation(&row_id, RelationKind::Supersedes, &target_id, 1.0);
+            fade_superseded(store, &old);
+            faded_ids.insert(target_id);
+        }
         let entity_tags: HashSet<String> = entities
             .iter()
             .map(|e| format!("{ENTITY_TAG_PREFIX}{e}"))
@@ -585,6 +786,9 @@ pub fn persist_profile_facts(store: &MemoryStore, facts: &[ProfileFact]) -> (usi
         let mut contradicting: Vec<&MemoryEntry> = Vec::new();
         let mut supporters: Vec<(usize, &MemoryEntry)> = Vec::new();
         for cand in &existing {
+            if faded_ids.contains(&cand.id.to_string()) {
+                continue; // already superseded via explicit ID
+            }
             let shares_entity = cand.tags.iter().any(|t| entity_tags.contains(t));
             if !shares_entity {
                 continue;
@@ -600,16 +804,7 @@ pub fn persist_profile_facts(store: &MemoryStore, facts: &[ProfileFact]) -> (usi
         // Supersede contradicting olds (tag + decay, never delete).
         for old in &contradicting {
             let _ = store.add_relation(&row_id, RelationKind::Supersedes, &old.id.to_string(), 1.0);
-            let mut faded = store
-                .get(&old.id.to_string())
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| (*old).clone());
-            if !faded.tags.iter().any(|t| t == SUPERSEDED_TAG) {
-                faded.tags.push(SUPERSEDED_TAG.to_owned());
-            }
-            faded.confidence *= SUPERSEDED_CONFIDENCE_FACTOR;
-            let _ = store.upsert(&faded);
+            fade_superseded(store, old);
         }
         // A-MEM-light supports links (budget-capped).
         for (_, cand) in supporters.iter().take(MAX_LINKS_PER_FACT) {
@@ -617,6 +812,22 @@ pub fn persist_profile_facts(store: &MemoryStore, facts: &[ProfileFact]) -> (usi
         }
     }
     (added, skipped)
+}
+
+/// Fade a superseded old entry in place (ADD-only): reload the
+/// fresh row, tag `superseded`, multiply confidence by
+/// [`SUPERSEDED_CONFIDENCE_FACTOR`], upsert. Never deletes.
+fn fade_superseded(store: &MemoryStore, old: &MemoryEntry) {
+    let mut faded = store
+        .get(&old.id.to_string())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| old.clone());
+    if !faded.tags.iter().any(|t| t == SUPERSEDED_TAG) {
+        faded.tags.push(SUPERSEDED_TAG.to_owned());
+    }
+    faded.confidence *= SUPERSEDED_CONFIDENCE_FACTOR;
+    let _ = store.upsert(&faded);
 }
 
 /// Stable string key for a kind (dedup keys; `MemoryKind` has no `Hash`).
@@ -647,6 +858,11 @@ fn token_overlap(a: &str, b: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use primecortex_provider::fake::FakeProvider;
+    use primecortex_provider::{CompletionRequest, Provider, ProviderEvent};
+    use primecortex_types::Result as ProviderResult;
+    use std::sync::Mutex;
 
     #[test]
     fn parse_valid_json_array_two_facts() {
@@ -724,11 +940,15 @@ mod tests {
                 kind: MemoryKind::Fact,
                 text: "Host A betreibt Stack B".to_owned(),
                 importance: 7,
+                entities: Vec::new(),
+                supersedes: None,
             },
             ProfileFact {
                 kind: MemoryKind::Preference,
                 text: "Antworten auf Deutsch".to_owned(),
                 importance: 8,
+                entities: Vec::new(),
+                supersedes: None,
             },
         ];
         let (added, skipped) = persist_profile_facts(&store, &facts);
@@ -741,11 +961,15 @@ mod tests {
                 kind: MemoryKind::Fact,
                 text: "host a betreibt stack b!".to_owned(),
                 importance: 9,
+                entities: Vec::new(),
+                supersedes: None,
             },
             ProfileFact {
                 kind: MemoryKind::Preference,
                 text: "Antworten auf Deutsch".to_owned(),
                 importance: 8,
+                entities: Vec::new(),
+                supersedes: None,
             },
         ];
         let (added2, skipped2) = persist_profile_facts(&store, &dupes);
@@ -825,6 +1049,8 @@ mod tests {
                 kind: MemoryKind::Fact,
                 text: "Host A betreibt immer Stack B".to_owned(),
                 importance: 6,
+                entities: Vec::new(),
+                supersedes: None,
             }],
         );
         assert_eq!(a, 1);
@@ -849,6 +1075,8 @@ mod tests {
                 kind: MemoryKind::Fact,
                 text: "Host A betreibt niemals Stack B".to_owned(),
                 importance: 9,
+                entities: Vec::new(),
+                supersedes: None,
             }],
         );
         assert_eq!(a2, 1, "new contradicting fact added (ADD-only)");
@@ -889,6 +1117,8 @@ mod tests {
                 kind: MemoryKind::Fact,
                 text: "Host A betreibt Stack B stabil".to_owned(),
                 importance: 6,
+                entities: Vec::new(),
+                supersedes: None,
             }],
         );
         let first = store
@@ -903,6 +1133,8 @@ mod tests {
                 kind: MemoryKind::Fact,
                 text: "Host A nutzt Stack B täglich".to_owned(),
                 importance: 6,
+                entities: Vec::new(),
+                supersedes: None,
             }],
         );
         assert_eq!(a, 1);
@@ -938,5 +1170,290 @@ mod tests {
         pref.text = "x".repeat(MAX_PROFILE_PROMPT_CHARS * 2);
         let big = render_profile_preferences(&[pref]);
         assert!(big.len() <= MAX_PROFILE_PROMPT_CHARS, "cap: {}", big.len());
+    }
+
+    #[test]
+    fn parse_object_form_entities_supersedes_and_fallback() {
+        // New object form `{"facts":[...]}`: model entities are
+        // canonicalized (trim/lower/dedupe/cap/empty-filter) and a
+        // supersedes ID is retained trimmed. The legacy bare array
+        // form is covered by the parse_* tests above.
+        let raw = r#"{"facts":[
+            {"kind":"fact","text":"Host A betreibt Stack B","entities":[" Docker ","docker","Stack B","","CPU","A","B","C","D"],"importance":7,"supersedes":"  id-42 "},
+            {"kind":"preference","text":"Stack B läuft stabil","entities":[],"importance":8,"supersedes":null}
+        ]}"#;
+        let facts = parse_profile_facts(raw);
+        assert_eq!(facts.len(), 2);
+        assert_eq!(
+            facts[0].entities,
+            vec![
+                "docker".to_owned(),
+                "stack b".to_owned(),
+                "cpu".to_owned(),
+                "a".to_owned(),
+                "b".to_owned()
+            ],
+            "model entities canonicalized + capped at 5"
+        );
+        assert_eq!(facts[0].supersedes.as_deref(), Some("id-42"));
+        // No model entities -> heuristic fallback fills the list.
+        assert!(
+            !facts[1].entities.is_empty(),
+            "heuristic fallback expected: {:?}",
+            facts[1].entities
+        );
+        assert_eq!(facts[1].supersedes, None);
+        // Empty object form parses to nothing (valid output).
+        assert!(parse_profile_facts(r#"{"facts":[]}"#).is_empty());
+    }
+
+    /// Test fact builder for the persist-path tests below.
+    fn make_fact(text: &str, entities: Vec<String>, supersedes: Option<String>) -> ProfileFact {
+        ProfileFact {
+            kind: MemoryKind::Fact,
+            text: text.to_owned(),
+            importance: 7,
+            entities,
+            supersedes,
+        }
+    }
+
+    /// Recorder provider: captures every request, replies with a
+    /// fixed script (the extractor request-capture seam).
+    struct RecorderProvider {
+        reply: String,
+        captured: Arc<Mutex<Vec<CompletionRequest>>>,
+    }
+
+    #[async_trait]
+    impl Provider for RecorderProvider {
+        fn slug(&self) -> &str {
+            "recorder"
+        }
+        fn default_model(&self) -> &str {
+            "recorder-model"
+        }
+        async fn stream(
+            &self,
+            req: CompletionRequest,
+        ) -> ProviderResult<
+            std::pin::Pin<Box<dyn futures::Stream<Item = ProviderResult<ProviderEvent>> + Send>>,
+        > {
+            self.captured.lock().expect("capture lock").push(req);
+            let events = vec![
+                Ok(ProviderEvent::TextDelta(self.reply.clone())),
+                Ok(ProviderEvent::Done {
+                    finish_reason: "stop".to_owned(),
+                    prompt_tokens: Some(1),
+                    completion_tokens: Some(1),
+                }),
+            ];
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    #[tokio::test]
+    async fn extractor_request_pins_schema_low_and_existing_ids() {
+        let reply = r#"{"facts":[
+            {"kind":"fact","text":"Host A betreibt jetzt Stack C","entities":["Stack C"],"importance":8,"supersedes":"id-1"},
+            {"kind":"fact","text":"Host A nutzt zusaetzlich Werkzeug D","entities":[],"importance":6,"supersedes":"hallucinated-id"}
+        ]}"#;
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let recorder = RecorderProvider {
+            reply: reply.to_owned(),
+            captured: Arc::clone(&captured),
+        };
+        // Empty configured effort (agent wiring forwards an unset
+        // reflector effort) must still pin to "low", never "max".
+        let extractor = ProfileExtractor::new(Arc::new(recorder)).with_reasoning_effort("");
+        let existing = vec![
+            ExistingProfileFact::new("id-1", "Host A betreibt Stack B"),
+            ExistingProfileFact::new("id-2", "Antworten auf Deutsch"),
+        ];
+        let facts = extractor
+            .extract("[user] Host A betreibt jetzt Stack C", &existing)
+            .await;
+        // Valid supersedes ID kept, hallucinated ID dropped.
+        assert_eq!(facts.len(), 2);
+        assert_eq!(facts[0].supersedes.as_deref(), Some("id-1"));
+        assert_eq!(facts[1].supersedes, None, "hallucinated ID ignored");
+        let captured = captured.lock().expect("capture lock");
+        assert_eq!(captured.len(), 1);
+        let req = &captured[0];
+        assert_eq!(req.reasoning_effort, "low");
+        assert_eq!(req.system, PROFILE_EXTRACTION_SYSTEM_PROMPT);
+        let format = req
+            .response_format
+            .as_ref()
+            .expect("response_format schema sent");
+        assert_eq!(format["name"], "profile_facts_extraction");
+        assert_eq!(format["strict"], true);
+        let item_required = &format["schema"]["properties"]["facts"]["items"]["required"];
+        assert!(
+            item_required
+                .as_array()
+                .expect("required array")
+                .iter()
+                .any(|v| v == "entities"),
+            "schema requires entities: {item_required}"
+        );
+        assert!(
+            item_required
+                .as_array()
+                .expect("required array")
+                .iter()
+                .any(|v| v == "supersedes"),
+            "schema requires supersedes: {item_required}"
+        );
+        let user_text = req.messages[0].plain_text();
+        assert!(
+            user_text.contains("- [id-1] Host A betreibt Stack B"),
+            "existing block carries IDs: {user_text}"
+        );
+        assert!(
+            user_text.contains("- [id-2] Antworten auf Deutsch"),
+            "existing block carries IDs: {user_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cjk_transcript_yields_model_entities() {
+        // CJK text gives the heuristic nothing to latch onto; the
+        // model's own entities (any script) must survive verbatim
+        // (lowercased) into the fact and its entity tags.
+        let reply = r#"{"facts":[{"kind":"fact","text":"ユーザーは東京の PrimeCortex プロジェクトで働く","entities":["東京","PrimeCortex","東京"],"importance":7,"supersedes":null}]}"#;
+        let extractor = ProfileExtractor::new(Arc::new(FakeProvider::text_only(reply)));
+        let existing = vec![ExistingProfileFact::new("id-9", "Alte Notiz")];
+        let facts = extractor
+            .extract("[user] ユーザーは東京で働く", &existing)
+            .await;
+        assert_eq!(facts.len(), 1);
+        assert_eq!(
+            facts[0].entities,
+            vec!["東京".to_owned(), "primecortex".to_owned()],
+            "CJK model entities canonicalized (deduped)"
+        );
+        let store = MemoryStore::in_memory().expect("store");
+        let (added, _) = persist_profile_facts(&store, &facts);
+        assert_eq!(added, 1);
+        let row = store.recall("", 5).expect("recall").pop().expect("row");
+        assert!(
+            row.tags.iter().any(|t| t == "entity:東京"),
+            "CJK entity tag persisted: {:?}",
+            row.tags
+        );
+        assert!(row.tags.iter().any(|t| t == "entity:primecortex"));
+    }
+
+    #[test]
+    fn persist_supersedes_by_id_without_heuristic() {
+        let store = MemoryStore::in_memory().expect("store");
+        let (a, _) = persist_profile_facts(
+            &store,
+            &[make_fact("Werkstatt ist in Ulm", Vec::new(), None)],
+        );
+        assert_eq!(a, 1);
+        let old = store
+            .recall("", 5)
+            .expect("recall")
+            .into_iter()
+            .next()
+            .expect("old row");
+        let old_id = old.id.to_string();
+        let old_conf = old.confidence;
+        // No shared entity, no textual contradiction — the explicit
+        // ID alone must fade the old row (ADD-only).
+        let (a2, _) = persist_profile_facts(
+            &store,
+            &[make_fact(
+                "Die Werkstatt zieht nach Stuttgart um",
+                Vec::new(),
+                Some(old_id.clone()),
+            )],
+        );
+        assert_eq!(a2, 1);
+        assert_eq!(store.len().expect("len"), 2, "old row NOT deleted");
+        let faded = store.get(&old_id).expect("get").expect("old row kept");
+        assert!(
+            faded.tags.iter().any(|t| t == SUPERSEDED_TAG),
+            "{:?}",
+            faded.tags
+        );
+        assert!(
+            (faded.confidence - old_conf * SUPERSEDED_CONFIDENCE_FACTOR).abs() < 1e-6,
+            "confidence faded once: {} vs {old_conf}",
+            faded.confidence
+        );
+        let new_row = store
+            .recall("", 5)
+            .expect("recall")
+            .into_iter()
+            .find(|e| e.id.to_string() != old_id)
+            .expect("new row");
+        let edges = store.relations_of(&new_row.id.to_string()).expect("edges");
+        assert!(
+            edges
+                .iter()
+                .any(|r| r.relation == RelationKind::Supersedes && r.target_id == old_id),
+            "supersedes edge by ID expected: {edges:?}"
+        );
+    }
+
+    #[test]
+    fn persist_ignores_hallucinated_supersedes_id() {
+        let store = MemoryStore::in_memory().expect("store");
+        let _ = persist_profile_facts(
+            &store,
+            &[make_fact("Werkstatt ist in Ulm", Vec::new(), None)],
+        );
+        let old = store
+            .recall("", 5)
+            .expect("recall")
+            .into_iter()
+            .next()
+            .expect("old row");
+        let old_id = old.id.to_string();
+        let old_conf = old.confidence;
+        let (a2, _) = persist_profile_facts(
+            &store,
+            &[make_fact(
+                "Die Werkstatt zieht nach Stuttgart um",
+                Vec::new(),
+                Some("no-such-id".to_owned()),
+            )],
+        );
+        assert_eq!(a2, 1, "new fact still added (ADD-only)");
+        let kept = store.get(&old_id).expect("get").expect("old row kept");
+        assert!(
+            !kept.tags.iter().any(|t| t == SUPERSEDED_TAG),
+            "hallucinated ID must not fade anything: {:?}",
+            kept.tags
+        );
+        assert!((kept.confidence - old_conf).abs() < 1e-6);
+    }
+
+    #[test]
+    fn default_system_prompt_is_universal_rho0_and_turn_stable() {
+        let first = crate::agent::AgentConfig::default();
+        let second = crate::agent::AgentConfig::default();
+        // Byte-stable across turns/defaults (prompt-cache safe):
+        // the default carries no dynamic content.
+        assert_eq!(first.system, second.system);
+        assert!(
+            first
+                .system
+                .starts_with("You are PrimeCortex, an autonomous, tool-using assistant."),
+            "universal-rho0 opening: {}",
+            &first.system[..60]
+        );
+        assert!(
+            first
+                .system
+                .contains("Reply in the user's language unless asked otherwise."),
+            "language rule present"
+        );
+        assert!(first.system.contains("Never expose or log secrets"));
+        assert!(first.system.contains("output—not a plan or stub"));
+        assert!(!first.system.contains('{'), "no dynamic placeholders");
     }
 }

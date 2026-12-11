@@ -8,12 +8,18 @@ workspace. Muse Ember 1.1 via any OpenAI-compatible endpoint is the
 built-in live default; without an API key it runs on a deterministic fake
 provider, fully offline.
 
-> Status: **v0.1.0 tagged** (2026-12-10, tag `bdbc159`); `main` has since
-> gained the wave-4 surface described below (PTY/CDP/MCP-HTTP, SSRF DNS
-> pinning, parallel scheduler, full TUI) — that surface is **not** in the
-> v0.1.0 release tarballs yet and ships with the next release. APIs are
-> unstable. See `docs/ROADMAP.md`; this README claims nothing the tree on
-> `main` does not contain.
+> Status: **v0.7.0 tagged** (2026-12-11, tag `v0.7.0` on commit
+> `ef12d59`). That tree already contains the wave-4–6.5
+> surface described below: append-only tool-effect ledger
+> (`sessions ledger` / `sessions verify`), harness profiles
+> (Rich/Minimal/BashOnly toolsets), the identical-call loop guard,
+> MCP 2026-07-28 dual-stack (stateless `server/discover` with
+> legacy-session fallback) with deferred tools behind
+> `tool_search`, the Gemini wire (`wire = "gemini"`,
+> fixture-tested, no live verification yet), and Windows
+> (x86_64 MSVC) release assets alongside Linux x86_64/aarch64.
+> APIs are unstable. See `docs/ROADMAP.md`; this README claims
+> nothing the tree at `v0.7.0` does not contain.
 
 
 ## Learning systems (wave 6.5)
@@ -56,29 +62,37 @@ attach a learning layer by default — opt out with
   `memory.page_in`/`page_out` over the compaction service
   (compaction signatures unchanged). `eval` stays bit-stable unless
   a budget is set explicitly.
-- **Profile facts**: after each non-cancelled turn the Reviewer
-  also extracts explicitly stated, durable user/infra facts and
-  preferences (no secrets, no guesses) into the memory store as
-  tagged `fact`/`preference` entries — off with
-  `PRIMECORTEX_LEARNING=0`, a no-op in fake mode.
+- **Profile facts**: nudge-gated after non-cancelled turns the
+  Reviewer also extracts explicitly stated, durable user/infra facts
+  and preferences (no secrets, no guesses) into the memory store as
+  tagged `fact`/`preference` entries — structured extraction
+  (`response_format` JSON schema on wires that support it,
+  `reasoning_effort: low`) with model-supplied `entities[]` (any
+  script; heuristic fallback only when the model returns none) and
+  `supersedes` by exact existing-fact ID (validated; unknown IDs
+  ignored, heuristic contradiction detection remains the fallback).
+  Off with `PRIMECORTEX_LEARNING=0`, a no-op in fake mode.
 
 Detail, limits and the heuristic-vs-model split:
 [`docs/LEARNING-SYSTEM.md`](docs/LEARNING-SYSTEM.md).
 
 ## Install
 
-### Release binary (Linux x86_64 / aarch64, from a release tag)
+### Release binary (Linux x86_64 / aarch64 and Windows x86_64, from a release tag)
 
 Each release tag publishes
-`primecortex-v<version>-<target>.tar.gz` assets (for v0.1.0:
-`primecortex-v0.1.0-x86_64-unknown-linux-gnu.tar.gz` and the
-`aarch64-unknown-linux-gnu` counterpart), `THIRD_PARTY_LICENSES.html` and
+`primecortex-v<version>-<target>.tar.gz` assets (for v0.7.0:
+`primecortex-v0.7.0-x86_64-unknown-linux-gnu.tar.gz`, the
+`aarch64-unknown-linux-gnu` counterpart, and
+`primecortex-v0.7.0-x86_64-pc-windows-msvc.tar.gz` with `.exe`
+binaries), `THIRD_PARTY_LICENSES.html` and
 `SHA256SUMS.txt`. The tarball contains a folder
-`primecortex-v<version>-<target>/` with `primecortex`,
+`primecortex-v<version>-<target>/` with `primecortex`
+(`primecortex.exe` on Windows),
 `primecortex-mcp-fake` (a test fixture binary) and `LICENSE`.
 
 ```bash
-VERSION=v0.1.0
+VERSION=v0.7.0
 TARGET=x86_64-unknown-linux-gnu
 curl -fsSLO "https://github.com/Marco-Lu2508/primecortex/releases/download/$VERSION/primecortex-$VERSION-$TARGET.tar.gz"
 curl -fsSLO "https://github.com/Marco-Lu2508/primecortex/releases/download/$VERSION/SHA256SUMS.txt"
@@ -103,7 +117,7 @@ cargo build --release -p primecortex-cli --bin primecortex
 
 Dirigent users: add the binary to `PATH` (or `~/.local/bin` /
 `~/.cargo/bin`, which Dirigent probes) and Dirigent launches
-`primecortex acp`. Dirigent ≥ the v0.1.0 wiring also offers a managed
+`primecortex acp`. Dirigent also offers a managed
 binary install from the same release assets (see "Dirigent" below).
 
 ## Quick start
@@ -201,9 +215,15 @@ telegram-offset          `primecortex telegram` getUpdates offset (one integer; 
 
 ## Tools
 
-All registered by `builtin_registry()` (24 tools). Paths are confined to the
+All registered by `builtin_registry()` (29 tools, counted from its
+definitions). Paths are confined to the
 workspace cwd; `shell.run` and the PTY shell additionally scrub
 secret-looking environment variables and redact secrets in output.
+Harness profiles (`AgentConfig::profile`) filter the offered set:
+`Rich` = all built-ins, `Minimal` = coding core, `BashOnly` =
+`shell.run` only. The loop guard watches identical (tool,
+arguments) calls per turn: it nudges from the 3rd identical call
+(call not dispatched) and aborts the turn at the 5th.
 
 | Tool | Approval | Notes |
 | --- | --- | --- |
@@ -230,6 +250,7 @@ secret-looking environment variables and redact secrets in output.
 | `image.read` | — | Local image inspection: format/media type, pixel dimensions (header parse), byte size, capped base64 preview (default 64 KiB, max 1 MiB; 0 = none). The file stays local — no upload, no OCR/vision model. Non-images rejected by magic bytes; 16 MiB file cap. |
 | `diff.view` | — | Per-file read-only review diff (`path`, optional `staged`/`ref`) with additions/deletions counts; same argv-only `git diff` plumbing as `git.diff`. |
 | `code.exec` | **yes** | Snippet execution (python/sh/node) inside a **real probed OS sandbox**: operator launcher (`PRIMECORTEX_CODE_SANDBOX`), built-in Linux `unshare` namespaces (probed; EPERM hosts skip it honestly), built-in `bwrap` when present, or — only with `allow_net=true` — an rlimit fallback (CPU/file/process caps, temp CWD, scrubbed env; labelled `isolation: rlimit_fallback`). `allow_net=false` (default) requires a network-isolating backend; with none available: honest `Unsupported`, runs nothing — never faked. Approval-gated, timeout + output caps always apply. Residual risks: `docs/THREAT-MODEL.md`. |
+| `programmatic` | **yes** | RLM-style persistent `python3` REPL: variables survive across calls in the same agent session, with `rlm.spawn` and JSON-lines harness CRUD (audited as `rlm:programmatic`). Approval-gated and `mutates`, but **no OS sandbox** — it runs as the operator UID with a scrubbed env + temp CWD (stated in its own definition). Without a local `python3`: honest `Unsupported`, runs nothing. |
 
 ### MCP
 
@@ -237,9 +258,16 @@ secret-looking environment variables and redact secrets in output.
 HTTP** with a TOML config (`[servers.<name>]` tables: either `command`/`args`/`env`
 (stdio) or a `[servers.<name>.transport]` table with `kind = "http"`, `url` and
 an optional bearer `auth_header`, plus `exposure` and per-tool overrides).
-Tools of a server expose as `mcp.<server>.<tool>`. Only
-`exposure = "direct"` registers tools today; `deferred`, `codemode` and
-`hidden` parse and validate but are refused honestly at registration time.
+The client is dual-stack: it speaks the stateless MCP 2026-07-28
+lifecycle (`server/discover`, per-request `_meta`, no session id)
+and the legacy session lifecycle (2025-06-18 `initialize` handshake);
+`mode = "auto"` (default) probes stateless first and falls back to
+the session lifecycle when the server cannot answer discover.
+Tools of a server expose as `mcp.<server>.<tool>`.
+`exposure = "direct"` registers tools verbatim; `deferred` registers
+gated proxies whose full definitions are held back until the
+built-in `tool_search` activates them for the session (calls before
+activation are refused); `codemode` and `hidden` register nothing.
 The release tarball includes `primecortex-mcp-fake`, a fixture MCP server
 used by the client tests; the HTTP transport is tested against a real
 loopback streamable-HTTP fixture server.
@@ -286,19 +314,23 @@ Role routing is loaded by the binary: `--config FILE` >
 `$PRIMECORTEX_CONFIG` > `<data-dir>/routing.toml` (when present) resolve
 roles `planner` / `worker` / `reviewer` / `compactor` / `embedder` through
 `primecortex-provider::routing` — wires `chat_completions`, `responses`,
-`messages`, `bedrock`, `fake` with ordered fallbacks, parsed from TOML.
+`messages`, `bedrock`, `gemini`, `fake` with ordered fallbacks, parsed from TOML.
 Env overrides (`PRIMECORTEX_MODEL`/`_BASE_URL`/`_PROVIDER`/`_REASONING`)
 layer onto the worker route; `--fake` forces the deterministic fake
 unless a config is named (then the config decides). A named-but-broken
 config (missing file, unknown wire/provider) is a loud error — never a
 silent fake. Unconfigured roles resolve to the worker route (Muse Ember
-1.1, reasoning `max`). Native Anthropic Messages, OpenAI Responses and
+1.1, reasoning `max`). Native Anthropic Messages, OpenAI Responses,
 Amazon Bedrock Converse (SigV4-signed, `wire = "bedrock"`, credentials
 from `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN` +
-region from `AWS_REGION` or the route's `region`) implementations exist
+region from `AWS_REGION` or the route's `region`) and Google Gemini
+(`wire = "gemini"`, `streamGenerateContent` SSE, `x-goog-api-key`)
+implementations exist
 in the crate; the Bedrock transport is tested against synthetic
 event-stream fixtures and the official AWS SigV4 vectors only (no live
-AWS calls in tests). Full matrix: `docs/PROVIDER-MATRIX.md` (updated to
+AWS calls in tests), and the Gemini transport is fixture-tested only
+(no live verification yet; it does not send `response_format` or a
+thinking budget). Full matrix: `docs/PROVIDER-MATRIX.md` (updated to
 the same stand: the Bedrock wire exists in routing but has no live-AWS
 verification).
 
@@ -399,7 +431,14 @@ is the live default there. Details:
   rows untouched). With no edges/contradictions the ranking is bit-stable.
   Edges are manageable from the CLI (`memory link/unlink/edges`).
   **No vector/embeddings ranking in the default path** (`--vector` opt-in
-  exists).
+  exists). Mutating tool dispatches also land in an append-only
+  tool-effect ledger (a `pending` row with a deterministic effect key
+  before dispatch — the dispatch is fail-closed if that write fails —
+  finalized afterwards with a result hash; `PRIMECORTEX_EFFECT_LEDGER=0`
+  opts out, and without an attached session store there is nowhere to
+  log). Inspect/verify it per session with `sessions ledger <id>` and
+  `sessions verify <id>` (hash-chain check; leftover `pending` rows are
+  flagged).
 - **Skills**: `<name>/SKILL.md` documents with a candidate → active
   lifecycle. Promotion requires an eval score ≥ 0.7 that beats the
   incumbent (`skills promote --score`). Extraction from transcripts is a
@@ -492,8 +531,8 @@ load and caveats).
 ```text
 crates/
   primecortex-types       shared domain types (sessions, tools, memory, skills)
-  primecortex-provider    Provider trait; OpenAI-compatible, Responses, Anthropic Messages, fake; retries; role routing
-  primecortex-tools       Tool trait + built-ins (fs, shell incl. PTY sessions, git, web fetch/search with SSRF DNS pinning, CDP browser.fetch, voice hook) + MCP stdio/streamable-HTTP client bridge
+  primecortex-provider    Provider trait; OpenAI-compatible, Responses, Anthropic Messages, Bedrock, Gemini, fake; retries; role routing
+  primecortex-tools       Tool trait + built-ins (fs, shell incl. PTY sessions, git, web fetch/search with SSRF DNS pinning, CDP browser.fetch, voice hook) + MCP dual-stack (2026-07-28 stateless + legacy session) stdio/streamable-HTTP client bridge with deferred tools behind `tool_search`
   primecortex-memory      SQLite store: FTS5 hybrid recall + knowledge-graph edges
   primecortex-skills      SKILL.md format, heuristic extraction, eval-gated promotion
   primecortex-core        Think-Act-Observe loop, compaction, guardrails, approvals, session store
