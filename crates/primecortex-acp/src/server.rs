@@ -4880,6 +4880,8 @@ mod tests {
                 quiet_stop,
                 loop_guard_stopped,
                 stall_aborted: false,
+                stall_would_nudge: false,
+                stall_would_abort: false,
             }
         }
         // Unit mapping: every native label lands inside the ACP enum.

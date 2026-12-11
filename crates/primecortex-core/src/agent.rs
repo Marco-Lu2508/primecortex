@@ -59,6 +59,23 @@
 //! (timestamps/ids always look "new") are invisible to this
 //! progress definition — see the tracker docs.
 //!
+//! Stall modes (Opus Runde 3, Punkt 3): `PRIMECORTEX_STALL_MODE`
+//! selects `active` (default, the behaviour above) or `shadow`.
+//! In shadow mode a stall trigger neither nudges nor aborts: the
+//! would-be nudge/abort is reported via
+//! [`TurnObserver::on_stall_shadow`] and the additive
+//! `stall_would_nudge` / `stall_would_abort` fields on
+//! [`TurnOutcome`], and the turn runs on — so false aborts
+//! (`would_abort` on a turn that finishes verified-successfully)
+//! become measurable before aborts are trusted. Proof runs must
+//! use shadow until shadow data is green. Read observations are
+//! range-inclusive (an `offset`/`range`/line-range argument
+//! distinguishes slices, so chunked reads are progress), steps in
+//! which an executed tool ran ≥
+//! [`STALL_LONG_TOOL_EXEMPT`] (polling) never count as
+//! no-progress, and pure-reasoning (text-only) steps are never
+//! judged — they end the turn without reaching the tracker.
+//!
 //! Parallel read-only dispatch (Masterplan 1.5): read-only calls of
 //! one batch (definition `!mutates && !requires_approval`, composed
 //! decision Allow) run concurrently in bounded chunks; results land
@@ -645,6 +662,15 @@ pub trait TurnObserver: Send + Sync {
     /// `true` for the honest stall abort, `false` for the single
     /// replan nudge that precedes it. Default no-op.
     fn on_stall_detected(&self, _reason: &str, _aborted: bool) {}
+    /// Stall shadow fact (Opus Runde 3): in shadow mode a stall
+    /// trigger that WOULD have nudged (`would_abort == false`) or
+    /// aborted (`would_abort == true`) is reported here instead of
+    /// acting — no nudge text, no abort, the turn continues.
+    /// `reason` is `"no_progress_steps"` or `"repeated_error"`.
+    /// Fires once per trigger step; active mode never fires this
+    /// (it fires [`TurnObserver::on_stall_detected`] instead).
+    /// Default no-op.
+    fn on_stall_shadow(&self, _reason: &str, _would_abort: bool) {}
     /// The turn was classified as a quiet stop (empty text, no tool
     /// calls, normal end). Default no-op.
     fn on_quiet_stop(&self) {}
@@ -690,7 +716,9 @@ pub const LOOP_GUARD_ABORT_AT: usize = 5;
 /// [`STALL_NO_PROGRESS_STEPS`] consecutive no-progress steps, or
 /// [`STALL_IDENTICAL_ERRORS`] identical normalized errors in one
 /// no-progress window, declare the first stall.
-pub use crate::guardrails::{STALL_IDENTICAL_ERRORS, STALL_NO_PROGRESS_STEPS};
+pub use crate::guardrails::{
+    STALL_IDENTICAL_ERRORS, STALL_LONG_TOOL_EXEMPT, STALL_NO_PROGRESS_STEPS, StallMode,
+};
 /// Bounded concurrency for parallel read-only dispatch (Masterplan
 /// 1.5): consecutive parallel-eligible calls of one batch run in
 /// chunks of at most this many concurrent tool executions.
@@ -929,6 +957,37 @@ fn stall_content_signature(content: &serde_json::Value) -> String {
     }
 }
 
+/// Range key of a read call's arguments (Opus Runde 3, Punkt 3):
+/// the canonical rendering of any offset/range arguments present
+/// (`offset`, `range`, line-range keys and plain `start`/`end`),
+/// `""` when the call carries none. Chunked reads of one path
+/// therefore form distinct observations even when their result
+/// bytes coincide; re-reading the same range stays identical.
+/// Only argument keys are read — a chunking API that hides its
+/// range inside a nested object keyed differently is a documented
+/// limit (its result signature still distinguishes real slices).
+fn read_range_key(arguments: &serde_json::Value) -> String {
+    let Some(map) = arguments.as_object() else {
+        return String::new();
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for key in [
+        "offset",
+        "range",
+        "start_line",
+        "end_line",
+        "line_start",
+        "line_end",
+        "start",
+        "end",
+    ] {
+        if let Some(value) = map.get(key) {
+            parts.push(format!("{key}={}", canonical_arguments(value)));
+        }
+    }
+    parts.join(";")
+}
+
 fn stall_hash(material: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -974,10 +1033,11 @@ pub enum StallVerdict {
 ///   touched before — a new file changed is progress even when a
 ///   tool reports a generic `"ok"`.
 /// - read-only: the observation `(tool, normalized targets,
-///   result signature)` is new this turn. Re-reading an already-read
-///   path with varying offset/limit arguments whose result is the
-///   same content is therefore NOT progress; reading a different
-///   slice (different result) or a different path is.
+///   range key, result signature)` is new this turn. The range
+///   key (see [`read_range_key`]) makes chunked reads progress:
+///   a different offset/range on the same path is a new slice
+///   even when the returned bytes coincide, while re-reading the
+///   same range with the same content is NOT progress.
 ///
 /// Errors never count as progress. Identical normalized errors are
 /// counted inside the current no-progress window (reset by any
@@ -986,8 +1046,15 @@ pub enum StallVerdict {
 /// those patterns and runs before this tracker in every batch.
 ///
 /// Limits (documented, not hidden): pure model thinking between
-/// tool calls is invisible (a long reasoning phase with no tools is
-/// a clean finish, never a stall — only tool steps are judged);
+/// tool calls is invisible AND never judged — a text-only step
+/// (pure reasoning, no tool calls) ends the turn cleanly and never
+/// reaches [`StallTracker::finish_step`], so reasoning phases
+/// cannot stall a turn however long they run; a step in which an
+/// executed tool ran at least [`STALL_LONG_TOOL_EXEMPT`] is exempt
+/// (its window freezes — polling a long-running tool is work, not
+/// a stall; the exemption keys on the harness-measured dispatch
+/// latency fed via [`StallTracker::note_call_timed`], and a long
+/// tool that brings new information still counts as progress);
 /// non-deterministic results (timestamps, random ids, counters)
 /// always look new and can evade detection; a mutating tool that
 /// reports neither a diff nor distinguishable results is judged by
@@ -1001,6 +1068,7 @@ pub struct StallTracker {
     error_counts: std::collections::HashMap<String, usize>,
     nudged: bool,
     step_progress: bool,
+    step_long_tool: bool,
 }
 
 impl StallTracker {
@@ -1013,6 +1081,7 @@ impl StallTracker {
     /// Start a new model step: progress accumulates from its calls.
     pub fn begin_step(&mut self) {
         self.step_progress = false;
+        self.step_long_tool = false;
     }
 
     /// Record one finished tool result of the current step.
@@ -1028,6 +1097,36 @@ impl StallTracker {
         mutates: bool,
         cwd: &str,
     ) {
+        self.note_call_timed(
+            call,
+            content,
+            is_error,
+            executed,
+            mutates,
+            cwd,
+            Default::default(),
+        );
+    }
+
+    /// [`StallTracker::note_call`] with the call's measured dispatch
+    /// latency: an executed call at or over
+    /// [`STALL_LONG_TOOL_EXEMPT`] marks the step long-tool-exempt
+    /// (see the tracker docs); the call otherwise accounts exactly
+    /// as in `note_call`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn note_call_timed(
+        &mut self,
+        call: &ToolCall,
+        content: &serde_json::Value,
+        is_error: bool,
+        executed: bool,
+        mutates: bool,
+        cwd: &str,
+        latency: std::time::Duration,
+    ) {
+        if executed && latency >= STALL_LONG_TOOL_EXEMPT {
+            self.step_long_tool = true;
+        }
         if is_error {
             // Errors are never progress. Identical normalized
             // errors feed the stall trigger regardless of dispatch
@@ -1078,7 +1177,11 @@ impl StallTracker {
             }
             let mut targets: Vec<String> = Vec::new();
             paths_from_json_value(&call.arguments, cwd, &mut targets);
-            let target_key = targets.join("\0");
+            let target_key = format!(
+                "{}\0{}",
+                targets.join("\0"),
+                read_range_key(&call.arguments)
+            );
             let sig = stall_hash(&stall_content_signature(content));
             if self
                 .seen_observations
@@ -1096,6 +1199,13 @@ impl StallTracker {
             self.error_counts.clear();
             self.nudged = false;
             return StallVerdict::Progress;
+        }
+        if self.step_long_tool {
+            // Long-tool exemption (Opus Runde 3): a step whose tool
+            // ran ≥ STALL_LONG_TOOL_EXEMPT (polling) is not counted
+            // as no-progress — the window freezes (no increment, no
+            // reset) and no trigger fires on this step.
+            return StallVerdict::Continue;
         }
         self.steps_since_progress += 1;
         // Repeated-error trigger: most frequent normalized error in
@@ -2450,6 +2560,18 @@ pub struct TurnOutcome {
     /// progress. `finished_cleanly` is `false` in that case and
     /// `stop_reason()` returns `"stall_aborted"`.
     pub stall_aborted: bool,
+    /// Shadow mode only (Opus Runde 3): stall detection WOULD have
+    /// sent its single replan nudge at some step of this turn.
+    /// Always `false` in active mode, where the real nudge is
+    /// visible in the transcript / `on_stall_detected`.
+    pub stall_would_nudge: bool,
+    /// Shadow mode only (Opus Runde 3): stall detection WOULD have
+    /// aborted this turn. A turn with `stall_would_abort == true`
+    /// that still finishes (verified-)successfully is a measured
+    /// false abort — the denominator/numerator pair for the
+    /// ≤2%-false-abort proof gate. Always `false` in active mode
+    /// (see `stall_aborted`).
+    pub stall_would_abort: bool,
 }
 
 impl TurnOutcome {
@@ -2805,6 +2927,13 @@ pub struct Agent {
     /// Elapsed-since-last-provider-touch threshold for the keepalive
     /// (default [`CACHE_KEEPALIVE_THRESHOLD`], 4 min < 5-min TTL).
     cache_keepalive_threshold: std::time::Duration,
+    /// Stall-detection shadow mode (Opus Runde 3): default from
+    /// `PRIMECORTEX_STALL_MODE=shadow` at construction, overridable
+    /// via [`Agent::with_stall_shadow`] (the test/host seam). In
+    /// shadow mode stall triggers are only reported
+    /// ([`TurnObserver::on_stall_shadow`] + outcome fields), never
+    /// acted on.
+    stall_shadow: bool,
     /// MemGPT paging state for the in-flight turn (page_in/out tools).
     paged_state: std::sync::Mutex<Option<crate::paging::PagedHistory>>,
     /// Completed (non-cancelled) turns since the last profile
@@ -2840,6 +2969,7 @@ impl Agent {
             provider,
             cache_keepalive_enabled: cache_keepalive_enabled_from_env(),
             cache_keepalive_threshold: CACHE_KEEPALIVE_THRESHOLD,
+            stall_shadow: StallMode::from_env().is_shadow(),
             paged_state: std::sync::Mutex::new(None),
             profile_turn_counter: Arc::new(std::sync::Mutex::new(0)),
             tools,
@@ -2990,6 +3120,27 @@ impl Agent {
         self.cache_keepalive_enabled = enabled;
         self.cache_keepalive_threshold = threshold;
         self
+    }
+
+    /// Configure stall-detection shadow mode (Opus Runde 3): when
+    /// `shadow` is set, a stall trigger sends no replan nudge and
+    /// never aborts — it only records would-nudge/would-abort facts
+    /// ([`TurnObserver::on_stall_shadow`], `TurnOutcome::
+    /// stall_would_nudge` / `stall_would_abort`). Default:
+    /// `PRIMECORTEX_STALL_MODE=shadow` at [`Agent::new`], active
+    /// otherwise. This builder is the host/test seam; proof runs
+    /// set the env var (and assert the parsed mode in their config
+    /// hash) so no abort can contaminate a measurement arm.
+    #[must_use]
+    pub fn with_stall_shadow(mut self, shadow: bool) -> Self {
+        self.stall_shadow = shadow;
+        self
+    }
+
+    /// Whether this agent's stall detection is in shadow mode.
+    #[must_use]
+    pub fn stall_shadow(&self) -> bool {
+        self.stall_shadow
     }
 
     /// Send one minimal cache-keepalive request through the turn's own
@@ -3591,6 +3742,12 @@ impl Agent {
         // identical-call loop guard (which is evaluated in Phase 1
         // of each batch, before any dispatch).
         let mut stall_tracker = StallTracker::new();
+        // Stall shadow accounting (Opus Runde 3): would-trigger
+        // facts for this turn (shadow mode only; stay `false` in
+        // active mode and on every early-return path before a
+        // trigger fired).
+        let mut stall_would_nudge = false;
+        let mut stall_would_abort = false;
         // MemGPT paging tools (`memory.page_*`) are rich-only: under
         // minimal/bash-only paging stays off entirely instead of
         // swapping pages out that the model could never page back in.
@@ -3626,6 +3783,8 @@ impl Agent {
                     quiet_stop: false,
                     loop_guard_stopped: false,
                     stall_aborted: false,
+                    stall_would_nudge,
+                    stall_would_abort,
                 });
             }
             // MemGPT paging first (explicit, reversible): swap oldest
@@ -3772,6 +3931,8 @@ impl Agent {
                         quiet_stop: false,
                         loop_guard_stopped: false,
                         stall_aborted: false,
+                        stall_would_nudge,
+                        stall_would_abort,
                     });
                 }
             };
@@ -3925,6 +4086,8 @@ impl Agent {
                     quiet_stop: false,
                     loop_guard_stopped: false,
                     stall_aborted: false,
+                    stall_would_nudge,
+                    stall_would_abort,
                 });
             }
 
@@ -4058,6 +4221,8 @@ impl Agent {
                     quiet_stop,
                     loop_guard_stopped: false,
                     stall_aborted: false,
+                    stall_would_nudge,
+                    stall_would_abort,
                 });
             }
 
@@ -4434,6 +4599,8 @@ impl Agent {
                         quiet_stop: false,
                         loop_guard_stopped: false,
                         stall_aborted: false,
+                        stall_would_nudge,
+                        stall_would_abort,
                     });
                 }
                 match &prepared[idx] {
@@ -4479,6 +4646,7 @@ impl Agent {
                             &mut injected_memory_ids,
                             &mut provenance,
                             call_mutates,
+                            std::time::Duration::ZERO,
                             &mut stall_tracker,
                             &mut lesson_state,
                             &mut injection_plan,
@@ -4501,8 +4669,11 @@ impl Agent {
                         // cancel token via its own select, so a cancel
                         // drops every in-flight tool promptly — no
                         // orphan executions, no missing results.
-                        let mut outputs: Vec<(primecortex_types::ToolOutput, bool)> =
-                            Vec::with_capacity(run.len());
+                        let mut outputs: Vec<(
+                            primecortex_types::ToolOutput,
+                            bool,
+                            std::time::Duration,
+                        )> = Vec::with_capacity(run.len());
                         for chunk in run.chunks(MAX_PARALLEL_TOOL_CONCURRENCY) {
                             if cancel.is_cancelled() && !outputs.is_empty() {
                                 // Cancel landed between chunks: later
@@ -4516,6 +4687,7 @@ impl Agent {
                                             "tool {name} cancelled"
                                         )),
                                         false,
+                                        std::time::Duration::ZERO,
                                     ));
                                 }
                                 continue;
@@ -4527,8 +4699,8 @@ impl Agent {
                                     &cancel,
                                 )
                             });
-                            for output in futures::future::join_all(futs).await {
-                                outputs.push((output, true));
+                            for (output, latency) in futures::future::join_all(futs).await {
+                                outputs.push((output, true, latency));
                             }
                         }
                         if cancel.is_cancelled() {
@@ -4539,7 +4711,7 @@ impl Agent {
                             // are closed cancelled too. No result
                             // corpses, tools_run counts only entered
                             // dispatches.
-                            for (item, (output, executed)) in run.iter().zip(outputs.iter()) {
+                            for (item, (output, executed, _)) in run.iter().zip(outputs.iter()) {
                                 let call = &calls[prepared_call_idx(item)];
                                 if *executed {
                                     tools_run.push(call.name.clone());
@@ -4580,9 +4752,11 @@ impl Agent {
                                 quiet_stop: false,
                                 loop_guard_stopped: false,
                                 stall_aborted: false,
+                                stall_would_nudge,
+                                stall_would_abort,
                             });
                         }
-                        for (item, (output, executed)) in run.iter().zip(outputs) {
+                        for (item, (output, executed, tool_latency)) in run.iter().zip(outputs) {
                             let (call_idx, paths_len) = match item {
                                 Prepared::Parallel {
                                     call_idx,
@@ -4612,6 +4786,7 @@ impl Agent {
                                 &mut injected_memory_ids,
                                 &mut provenance,
                                 false,
+                                tool_latency,
                                 &mut stall_tracker,
                                 &mut lesson_state,
                                 &mut injection_plan,
@@ -4635,10 +4810,11 @@ impl Agent {
                         // must not land in `tools_run` / quiet-stop logic).
                         let mut dispatched = false;
                         let mut executed = false;
+                        let mut tool_latency = std::time::Duration::ZERO;
                         let output = match decision {
                             GuardrailDecision::Allow => {
                                 self.snapshot_before_dispatch(ctx, call, *mutates);
-                                let (out, ran) = self
+                                let (out, ran, latency) = self
                                     .dispatch_with_ledger(
                                         ctx,
                                         call,
@@ -4650,6 +4826,7 @@ impl Agent {
                                     .await;
                                 dispatched = ran;
                                 executed = ran;
+                                tool_latency = latency;
                                 out
                             }
                             GuardrailDecision::NeedsApproval => {
@@ -4678,11 +4855,13 @@ impl Agent {
                                         quiet_stop: false,
                                         loop_guard_stopped: false,
                                         stall_aborted: false,
+                                        stall_would_nudge,
+                                        stall_would_abort,
                                     });
                                 }
                                 if approved {
                                     self.snapshot_before_dispatch(ctx, call, *mutates);
-                                    let (out, ran) = self
+                                    let (out, ran, latency) = self
                                         .dispatch_with_ledger(
                                             ctx,
                                             call,
@@ -4694,6 +4873,7 @@ impl Agent {
                                         .await;
                                     dispatched = ran;
                                     executed = ran;
+                                    tool_latency = latency;
                                     out
                                 } else {
                                     primecortex_types::ToolOutput::error(format!(
@@ -4756,6 +4936,8 @@ impl Agent {
                                 quiet_stop: false,
                                 loop_guard_stopped: false,
                                 stall_aborted: false,
+                                stall_would_nudge,
+                                stall_would_abort,
                             });
                         }
                         self.finish_tool_result(
@@ -4779,6 +4961,7 @@ impl Agent {
                             &mut injected_memory_ids,
                             &mut provenance,
                             *mutates,
+                            tool_latency,
                             &mut stall_tracker,
                             &mut lesson_state,
                             &mut injection_plan,
@@ -4843,6 +5026,8 @@ impl Agent {
                             quiet_stop: false,
                             loop_guard_stopped: true,
                             stall_aborted: false,
+                            stall_would_nudge,
+                            stall_would_abort,
                         });
                     }
                     Prepared::CancelFrom { call_idx } => {
@@ -4877,6 +5062,8 @@ impl Agent {
                             quiet_stop: false,
                             loop_guard_stopped: false,
                             stall_aborted: false,
+                            stall_would_nudge,
+                            stall_would_abort,
                         });
                     }
                 }
@@ -4892,63 +5079,93 @@ impl Agent {
             match stall_tracker.finish_step() {
                 StallVerdict::Progress | StallVerdict::Continue => {}
                 StallVerdict::Nudge { reason, error } => {
-                    if let Some(observer) = &self.observer {
-                        observer.on_stall_detected(reason, false);
+                    if self.stall_shadow {
+                        // Shadow (Opus Runde 3): record the
+                        // would-nudge fact only — no hint text, the
+                        // model never sees a nudge that proof runs
+                        // must not contain.
+                        stall_would_nudge = true;
+                        if let Some(observer) = &self.observer {
+                            observer.on_stall_shadow(reason, false);
+                        }
+                    } else {
+                        if let Some(observer) = &self.observer {
+                            observer.on_stall_detected(reason, false);
+                        }
+                        append_tool_result_hint(
+                            history,
+                            &stall_nudge_text(reason, error.as_deref()),
+                        );
                     }
-                    append_tool_result_hint(history, &stall_nudge_text(reason, error.as_deref()));
                 }
                 StallVerdict::Abort { reason, error } => {
-                    if let Some(observer) = &self.observer {
-                        observer.on_stall_detected(reason, true);
-                    }
-                    let abort_text = stall_abort_text(reason, error.as_deref());
-                    append_tool_result_hint(history, &abort_text);
-                    if !all_text.is_empty() && !all_text.ends_with('\n') {
-                        all_text.push('\n');
-                    }
-                    all_text.push_str(&abort_text);
-                    self.notify_sink(history, ctx, step + 1)?;
-                    // NOTE: `TurnSignal` (reflect.rs, outside this
-                    // change's file scope) has no stall flag yet;
-                    // `finished_cleanly: false` + tool errors already
-                    // classify the episode as failure there, and the
-                    // stall label lives on the outcome itself.
-                    self.reflect_after_turn(
-                        history,
-                        ctx,
-                        crate::reflect::TurnSignal {
-                            finished_cleanly: false,
-                            cancelled: false,
-                            steps_exhausted: false,
-                            tool_errors: true,
-                            tools_executed: tools_run.len(),
-                            loop_guard_stopped: false,
-                            quiet_stop: false,
-                            explicit_outcome: self.cfg.explicit_outcome_signal,
-                            user_correction,
+                    if self.stall_shadow {
+                        // Shadow: record the would-abort fact and
+                        // let the turn run on (a verified success
+                        // after this point is a measured false
+                        // abort). The tracker keeps its nudged
+                        // state, so further no-progress steps keep
+                        // reporting would-abort facts until progress
+                        // resets the episode.
+                        stall_would_abort = true;
+                        if let Some(observer) = &self.observer {
+                            observer.on_stall_shadow(reason, true);
+                        }
+                    } else {
+                        if let Some(observer) = &self.observer {
+                            observer.on_stall_detected(reason, true);
+                        }
+                        let abort_text = stall_abort_text(reason, error.as_deref());
+                        append_tool_result_hint(history, &abort_text);
+                        if !all_text.is_empty() && !all_text.ends_with('\n') {
+                            all_text.push('\n');
+                        }
+                        all_text.push_str(&abort_text);
+                        self.notify_sink(history, ctx, step + 1)?;
+                        // NOTE: `TurnSignal` (reflect.rs, outside this
+                        // change's file scope) has no stall flag yet;
+                        // `finished_cleanly: false` + tool errors already
+                        // classify the episode as failure there, and the
+                        // stall label lives on the outcome itself.
+                        self.reflect_after_turn(
+                            history,
+                            ctx,
+                            crate::reflect::TurnSignal {
+                                finished_cleanly: false,
+                                cancelled: false,
+                                steps_exhausted: false,
+                                tool_errors: true,
+                                tools_executed: tools_run.len(),
+                                loop_guard_stopped: false,
+                                quiet_stop: false,
+                                explicit_outcome: self.cfg.explicit_outcome_signal,
+                                user_correction,
+                                steps: step + 1,
+                                loop_guard_nudged,
+                                recovered_tool_error,
+                                task_p50_steps: None,
+                            },
+                            &injected_memory_ids,
+                            &active_playbook_ids,
+                            &lesson_state.rendered,
+                            &lesson_call_log,
+                        )
+                        .await;
+                        return Ok(TurnOutcome {
+                            text: all_text,
+                            tools_run,
                             steps: step + 1,
-                            loop_guard_nudged,
-                            recovered_tool_error,
-                            task_p50_steps: None,
-                        },
-                        &injected_memory_ids,
-                        &active_playbook_ids,
-                        &lesson_state.rendered,
-                        &lesson_call_log,
-                    )
-                    .await;
-                    return Ok(TurnOutcome {
-                        text: all_text,
-                        tools_run,
-                        steps: step + 1,
-                        finished_cleanly: false,
-                        usage: usage.usage(),
-                        cancelled: false,
-                        self_refine_rounds: 0,
-                        quiet_stop: false,
-                        loop_guard_stopped: false,
-                        stall_aborted: true,
-                    });
+                            finished_cleanly: false,
+                            usage: usage.usage(),
+                            cancelled: false,
+                            self_refine_rounds: 0,
+                            quiet_stop: false,
+                            loop_guard_stopped: false,
+                            stall_aborted: true,
+                            stall_would_nudge,
+                            stall_would_abort,
+                        });
+                    }
                 }
             }
         }
@@ -4992,6 +5209,8 @@ impl Agent {
             quiet_stop: false,
             loop_guard_stopped: false,
             stall_aborted: false,
+            stall_would_nudge,
+            stall_would_abort,
         })
     }
 
@@ -5480,13 +5699,16 @@ impl Agent {
 
     /// Dispatch one tool call with observer notifications, honouring
     /// cancellation: a tool that is still running when the token fires
-    /// is dropped and reported as a cancelled error output.
+    /// is dropped and reported as a cancelled error output. Returns
+    /// the output plus the measured dispatch latency (the same
+    /// `dispatch_started` clock the trace facts use): the stall
+    /// tracker's long-tool exemption keys on it.
     async fn dispatch_observed(
         &self,
         ctx: &ToolContext,
         call: &ToolCall,
         cancel: &CancellationToken,
-    ) -> primecortex_types::ToolOutput {
+    ) -> (primecortex_types::ToolOutput, std::time::Duration) {
         if let Some(observer) = &self.observer {
             observer.on_tool_started(&call.name, &call.arguments);
         }
@@ -5527,7 +5749,7 @@ impl Agent {
                 observer.on_tool_finished(&call.name, output.is_error);
                 observer.on_tool_call_timed(&timed_facts(&output));
             }
-            return output;
+            return (output, dispatch_started.elapsed());
         }
         let output = tokio::select! {
             biased;
@@ -5544,7 +5766,7 @@ impl Agent {
             observer.on_tool_finished(&call.name, output.is_error);
             observer.on_tool_call_timed(&timed_facts(&output));
         }
-        output
+        (output, dispatch_started.elapsed())
     }
 
     /// Post-dispatch bookkeeping for one tool result, applied in
@@ -5579,6 +5801,7 @@ impl Agent {
         injected_memory_ids: &mut Vec<String>,
         provenance: &mut crate::guardrails::TurnProvenance,
         mutates: bool,
+        tool_latency: std::time::Duration,
         stall_tracker: &mut StallTracker,
         lesson_state: &mut LessonTurnState,
         injection_plan: &mut Vec<InjectionPlanRow>,
@@ -5587,7 +5810,15 @@ impl Agent {
         // Stall detection (Masterplan 2.6): feed the progress
         // tracker with the PRE-hook content and the authoritative
         // executed flag before any post-processing can replace it.
-        stall_tracker.note_call(call, &content, is_error, executed, mutates, &ctx.cwd);
+        stall_tracker.note_call_timed(
+            call,
+            &content,
+            is_error,
+            executed,
+            mutates,
+            &ctx.cwd,
+            tool_latency,
+        );
         // pc16: log this call's arguments for the followed proxy
         // (arguments only — never the tool name, see `lesson_followed`).
         lesson_call_log.push(call.arguments.to_string());
@@ -5722,7 +5953,7 @@ impl Agent {
     /// Non-mutating tools and the no-store/no-ledger case dispatch
     /// exactly as [`Agent::dispatch_observed`].
     ///
-    /// Returns `(output, executed)`: `executed` is `true` only when
+    /// Returns `(output, executed, latency)`: `executed` is `true` only when
     /// the dispatch function was actually entered — ledger-blocked
     /// calls (write failure / already-recorded key) return `false`
     /// so callers never count them as run.
@@ -5734,9 +5965,10 @@ impl Agent {
         mutates: bool,
         turn_index: i64,
         call_index: &mut i64,
-    ) -> (primecortex_types::ToolOutput, bool) {
+    ) -> (primecortex_types::ToolOutput, bool, std::time::Duration) {
         let Some(store) = (mutates).then(|| self.effect_ledger_store()).flatten() else {
-            return (self.dispatch_observed(ctx, call, cancel).await, true);
+            let (output, latency) = self.dispatch_observed(ctx, call, cancel).await;
+            return (output, true, latency);
         };
         let effect_key = format!("{}:{turn_index}:{}", ctx.session_id, *call_index);
         *call_index += 1;
@@ -5754,6 +5986,7 @@ impl Agent {
                     call.name
                 )),
                 false,
+                std::time::Duration::ZERO,
             ),
             Ok((existing, false)) => (
                 primecortex_types::ToolOutput::error(format!(
@@ -5763,9 +5996,10 @@ impl Agent {
                     call.name, existing.status, ctx.session_id
                 )),
                 false,
+                std::time::Duration::ZERO,
             ),
             Ok((_, true)) => {
-                let output = self.dispatch_observed(ctx, call, cancel).await;
+                let (output, latency) = self.dispatch_observed(ctx, call, cancel).await;
                 let status = if output.is_error {
                     crate::session_store::TOOL_EFFECT_FAILED
                 } else {
@@ -5781,7 +6015,7 @@ impl Agent {
                         call.name
                     );
                 }
-                (output, true)
+                (output, true, latency)
             }
         }
     }
@@ -11785,6 +12019,7 @@ mod tests {
     #[derive(Default)]
     struct StallRecorder {
         stalls: Mutex<Vec<(String, bool)>>,
+        shadow_stalls: Mutex<Vec<(String, bool)>>,
     }
 
     impl TurnObserver for StallRecorder {
@@ -11796,6 +12031,12 @@ mod tests {
                 .lock()
                 .expect("stall recorder lock")
                 .push((reason.to_owned(), aborted));
+        }
+        fn on_stall_shadow(&self, reason: &str, would_abort: bool) {
+            self.shadow_stalls
+                .lock()
+                .expect("stall shadow recorder lock")
+                .push((reason.to_owned(), would_abort));
         }
     }
 
@@ -11809,18 +12050,21 @@ mod tests {
     #[tokio::test]
     async fn stall_nudge_then_abort_on_rotating_reads_without_progress() {
         // Two genuinely new reads (progress), then rotating reads of
-        // the SAME two files with varying offset arguments: no new
-        // information, never an identical call (loop guard stays
+        // the SAME two files with a varying NON-RANGE marker
+        // argument: no new information (same target, same content,
+        // no range), never an identical call (loop guard stays
         // silent). K=6 such steps -> ONE replan nudge in a tool
-        // result; K more -> honest stall abort.
+        // result; K more -> honest stall abort. (Varying an actual
+        // offset/range is chunked-read progress since the
+        // range-inclusive signature — see the chunked test below.)
         let dir = temp_dir("stall-rotating-reads");
         std::fs::write(dir.join("a.txt"), "body a").expect("fixture a");
         std::fs::write(dir.join("b.txt"), "body b").expect("fixture b");
-        let read_round = |idx: usize, path: &str, offset: usize| {
+        let read_round = |idx: usize, path: &str, round: usize| {
             vec![primecortex_provider::ToolCallRequest {
                 id: format!("c{idx}"),
                 name: "fs.read".to_owned(),
-                arguments: serde_json::json!({ "path": path, "offset": offset }),
+                arguments: serde_json::json!({ "path": path, "round": round }),
             }]
         };
         let mut rounds = vec![read_round(0, "a.txt", 0), read_round(1, "b.txt", 0)];
@@ -11845,6 +12089,10 @@ mod tests {
             .await
             .expect("stall abort is an honest outcome, not Err/panic");
         assert!(out.stall_aborted, "{out:?}");
+        assert!(
+            !out.stall_would_nudge && !out.stall_would_abort,
+            "active mode reports real nudges/aborts, never would-facts: {out:?}"
+        );
         assert!(
             !out.loop_guard_stopped,
             "loop guard must stay silent: {out:?}"
@@ -11920,6 +12168,7 @@ mod tests {
             .expect("turn");
         assert!(out.finished_cleanly, "{out:?}");
         assert!(!out.stall_aborted);
+        assert!(!out.stall_would_nudge && !out.stall_would_abort);
         assert!(!out.loop_guard_stopped);
         assert_eq!(out.stop_reason(), "end_turn");
         assert_eq!(out.tools_run.len(), 8);
@@ -11938,6 +12187,136 @@ mod tests {
         assert!(
             observer.stalls.lock().expect("recorder lock").is_empty(),
             "no stall events on a productive turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn stall_shadow_mode_records_would_facts_and_lets_turn_finish() {
+        // Same rotating-reads shape as the active test (2 progress
+        // reads + 12 no-progress reads, non-range round marker),
+        // but in shadow mode: the would-nudge and would-abort are
+        // recorded as facts, NO nudge text reaches the model, the
+        // turn is not aborted, and it finishes cleanly when the
+        // script runs out — a would_abort on a finished turn is
+        // exactly a measured false abort (Opus Runde 3).
+        let dir = temp_dir("stall-shadow-rotating-reads");
+        std::fs::write(dir.join("a.txt"), "body a").expect("fixture a");
+        std::fs::write(dir.join("b.txt"), "body b").expect("fixture b");
+        let read_round = |idx: usize, path: &str, round: usize| {
+            vec![primecortex_provider::ToolCallRequest {
+                id: format!("c{idx}"),
+                name: "fs.read".to_owned(),
+                arguments: serde_json::json!({ "path": path, "round": round }),
+            }]
+        };
+        let mut rounds = vec![read_round(0, "a.txt", 0), read_round(1, "b.txt", 0)];
+        for i in 0..6 {
+            rounds.push(read_round(2 + i * 2, "a.txt", i + 1));
+            rounds.push(read_round(3 + i * 2, "b.txt", i + 1));
+        }
+        let observer = Arc::new(StallRecorder::default());
+        let agent = Agent::new(
+            Arc::new(StallScriptProvider::new(rounds)),
+            registry(),
+            AgentConfig::default(),
+        )
+        .with_observer(observer.clone())
+        .with_stall_shadow(true);
+        assert!(agent.stall_shadow());
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-stall-shadow".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "read everything", &ctx)
+            .await
+            .expect("shadow mode never aborts the turn");
+        assert!(out.finished_cleanly, "{out:?}");
+        assert!(!out.stall_aborted, "shadow must not abort: {out:?}");
+        assert!(!out.loop_guard_stopped, "{out:?}");
+        assert_eq!(out.stop_reason(), "end_turn");
+        assert!(
+            out.stall_would_nudge && out.stall_would_abort,
+            "both would-facts recorded: {out:?}"
+        );
+        assert_eq!(out.tools_run.len(), 14, "every scripted read ran");
+        assert!(out.text.contains("finished"), "{}", out.text);
+        let joined = history
+            .iter()
+            .map(|m| serde_json::to_string(m).unwrap_or_default())
+            .collect::<String>();
+        assert!(
+            !joined.contains("[stall-detection]"),
+            "shadow mode never shows stall text to the model: {joined}"
+        );
+        assert!(
+            observer.stalls.lock().expect("recorder lock").is_empty(),
+            "active-mode stall events never fire in shadow"
+        );
+        let shadow = observer
+            .shadow_stalls
+            .lock()
+            .expect("shadow recorder lock")
+            .clone();
+        assert_eq!(
+            shadow,
+            vec![
+                ("no_progress_steps".to_owned(), false),
+                ("no_progress_steps".to_owned(), true),
+            ],
+            "observer sees would-nudge, then would-abort"
+        );
+    }
+
+    #[tokio::test]
+    async fn stall_chunked_reads_with_distinct_ranges_never_trigger() {
+        // Chunked reads (Opus Runde 3): the SAME path read with a
+        // different offset each step is new-slice progress, not a
+        // stall — even though the real fs.read tool ignores the
+        // offset and returns identical bytes every time. Run in
+        // shadow mode so any trigger would surface as would-facts.
+        let dir = temp_dir("stall-chunked-reads");
+        std::fs::write(dir.join("a.txt"), "body a").expect("fixture a");
+        let mut rounds = Vec::new();
+        for i in 0..8 {
+            rounds.push(vec![primecortex_provider::ToolCallRequest {
+                id: format!("c{i}"),
+                name: "fs.read".to_owned(),
+                arguments: serde_json::json!({ "path": "a.txt", "offset": i }),
+            }]);
+        }
+        let observer = Arc::new(StallRecorder::default());
+        let agent = Agent::new(
+            Arc::new(StallScriptProvider::new(rounds)),
+            registry(),
+            AgentConfig::default(),
+        )
+        .with_observer(observer.clone())
+        .with_stall_shadow(true);
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-stall-chunked".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "read the file in chunks", &ctx)
+            .await
+            .expect("turn");
+        assert!(out.finished_cleanly, "{out:?}");
+        assert_eq!(out.tools_run.len(), 8);
+        assert!(
+            !out.stall_would_nudge && !out.stall_would_abort,
+            "chunked reads are progress, never a stall: {out:?}"
+        );
+        assert!(observer.stalls.lock().expect("recorder lock").is_empty());
+        assert!(
+            observer
+                .shadow_stalls
+                .lock()
+                .expect("shadow recorder lock")
+                .is_empty(),
+            "no shadow stall facts on chunked reads"
         );
     }
 
@@ -11974,6 +12353,10 @@ mod tests {
             .await
             .expect("stall abort is an honest outcome");
         assert!(out.stall_aborted, "{out:?}");
+        assert!(
+            !out.stall_would_nudge && !out.stall_would_abort,
+            "active mode reports real nudges/aborts, never would-facts: {out:?}"
+        );
         assert!(
             !out.loop_guard_stopped,
             "loop guard must stay silent: {out:?}"
@@ -12087,6 +12470,74 @@ mod tests {
             "/tmp/ws",
         );
         assert_eq!(tracker.finish_step(), StallVerdict::Progress);
+    }
+
+    #[test]
+    fn stall_tracker_range_inclusive_signature_and_long_tool_exemption() {
+        // Range-inclusive signature: same path + same content +
+        // a NEW offset each step is progress (chunked reads);
+        // repeating the same offset is not.
+        let mut tracker = StallTracker::new();
+        let content = serde_json::json!({ "path": "a.txt", "content": "body" });
+        for offset in 0..8 {
+            let call = ToolCall {
+                id: format!("c{offset}"),
+                name: "fs.read".to_owned(),
+                arguments: serde_json::json!({ "path": "a.txt", "offset": offset }),
+            };
+            tracker.begin_step();
+            tracker.note_call(&call, &content, false, true, false, "/tmp/ws");
+            assert_eq!(
+                tracker.finish_step(),
+                StallVerdict::Progress,
+                "offset {offset} is a new slice"
+            );
+        }
+        let repeat = ToolCall {
+            id: "c8".to_owned(),
+            name: "fs.read".to_owned(),
+            arguments: serde_json::json!({ "path": "a.txt", "offset": 7 }),
+        };
+        tracker.begin_step();
+        tracker.note_call(&repeat, &content, false, true, false, "/tmp/ws");
+        assert_eq!(
+            tracker.finish_step(),
+            StallVerdict::Continue,
+            "same range, same content: no progress"
+        );
+
+        // Long-tool exemption: rotating no-progress reads whose
+        // dispatch took 61s (polling a long-running tool) never
+        // accumulate toward a stall, however many steps pass.
+        let mut polling = StallTracker::new();
+        let long = std::time::Duration::from_secs(61);
+        for i in 0..10 {
+            let (path, body) = if i % 2 == 0 {
+                ("a.txt", "body a")
+            } else {
+                ("b.txt", "body b")
+            };
+            let call = ToolCall {
+                id: format!("p{i}"),
+                name: "fs.read".to_owned(),
+                arguments: serde_json::json!({ "path": path, "round": i }),
+            };
+            polling.begin_step();
+            polling.note_call_timed(
+                &call,
+                &serde_json::json!({ "path": path, "content": body }),
+                false,
+                true,
+                false,
+                "/tmp/ws",
+                long,
+            );
+            let verdict = polling.finish_step();
+            assert!(
+                matches!(verdict, StallVerdict::Progress | StallVerdict::Continue),
+                "step {i}: long-tool steps never nudge/abort, got {verdict:?}"
+            );
+        }
     }
 
     #[test]
