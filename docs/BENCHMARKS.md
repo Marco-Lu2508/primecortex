@@ -187,12 +187,16 @@ nothing about any model's quality, research faithfulness (no
 hallucination scoring exists against a script), or harness variants.
 There are **no live-model numbers in this section and none are
 claimed**. Two disclosed quirks: the shared `FakeProvider` re-emits
-its scripted tool calls every step until the step budget ends the
-turn (builtin scripts are idempotent against that; disclosure shows
-`agent_exit=not-clean-finish`, `steps=25` — this does not affect
-artifact scores), and the runner disables checkpoint snapshots
+its scripted tool calls every step until the turn ends (builtin
+scripts are idempotent against that; the identical-call loop guard
+nudges from the 3rd repeat and aborts at the 5th, so the disclosed
+agent state is `exit=not-clean-finish`, `steps=5`,
+`tool_error_seen=true` — the nudge/abort tool results count as tool
+errors in the trace — while the artifact scores still PASS), and
+the runner disables checkpoint snapshots
 inside rig workspaces so they cannot pollute the state under test.
 
 | Date | Machine | Command | Result |
 | --- | --- | --- | --- |
 | 2026-12-11 | shared Linux host (debug binary, this worktree) | `primecortex eval bench --fake` and `--fake --held-out --json` | Train 5/5 PASS, held-out 3/3 PASS (mean check score 1.000 per split), cheat flags 0, JSON parses. `--profile minimal` exited 2 with supported=false (pc9-profiles absent). Legacy `primecortex eval --fake` still 1.000. Fake rig-correctness only — no live-model numbers. |
+| 2026-12-11 | shared Linux host (`Linux 6.8.0-151-generic`, debug binary built from this worktree at `ef12d59` + pc11 P1 changes) | `primecortex eval bench --fake --profile minimal --json` and `primecortex eval bench --fake --json` (rich), both exit 0 | Supersedes the previous row's minimal claim: pc9 profiles are present in this tree, so `--profile minimal` runs for real (`profile_supported=true`, no profile note) — train 5/5 PASS, mean check score 1.000, cheat flags 0, identical artifact results under rich. Agent disclosure (honest, score-neutral): every run `exit=not-clean-finish`, `steps=5`, `tool_error_seen=true` (fake re-emission ended by the loop guard at the 5th identical call; see quirks above). Fake rig-correctness only — no live-model numbers. |
