@@ -573,6 +573,168 @@ fn expel_turn_summary(history: &[Message], label: &str) -> String {
     }
 }
 
+/// Paths mentioned in free text (prompt), normalized against `cwd`
+/// via the memory crate's heuristic ([`primecortex_memory::expel::normalize_touched_path`]).
+/// Whitespace tokens only — prose over-matching is bounded by the
+/// path-like filter there.
+fn paths_mentioned_in_text(text: &str, cwd: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for token in text.split_whitespace() {
+        let normalized = primecortex_memory::expel::normalize_touched_path(token, cwd);
+        if !normalized.is_empty() && !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    out
+}
+
+/// Path-like string values anywhere in a tool-call arguments JSON,
+/// normalized against `cwd` and deduplicated (first-seen order).
+fn paths_from_json_value(value: &serde_json::Value, cwd: &str, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(s) => {
+            let normalized = primecortex_memory::expel::normalize_touched_path(s, cwd);
+            if !normalized.is_empty() && !out.contains(&normalized) {
+                out.push(normalized);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                paths_from_json_value(item, cwd, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for item in map.values() {
+                paths_from_json_value(item, cwd, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Error text carried by a tool-result/output JSON payload: a bare
+/// string, or the `error` field of an object; anything else renders
+/// as compact JSON so classification still sees the wording.
+fn tool_content_error_text(content: &serde_json::Value) -> String {
+    match content {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Object(map) => map
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| content.to_string()),
+        other => other.to_string(),
+    }
+}
+
+/// Render state-retrieval hits as a dynamic-suffix block under a
+/// hard char cap (each entry whitespace-collapsed to 300 chars).
+/// Empty hits render `""` — the caller then changes nothing.
+fn render_state_hits(
+    hits: &[primecortex_types::MemoryEntry],
+    header: &str,
+    cap_chars: usize,
+) -> String {
+    if hits.is_empty() || cap_chars == 0 {
+        return String::new();
+    }
+    let mut out = format!("\n\n## {header}\n");
+    for hit in hits {
+        let collapsed: String = hit
+            .text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(300)
+            .collect();
+        let line = format!("- {collapsed}\n");
+        if out.chars().count() + line.chars().count() > cap_chars {
+            break;
+        }
+        out.push_str(&line);
+    }
+    if out.contains("\n- ") {
+        out.chars().take(cap_chars).collect()
+    } else {
+        String::new()
+    }
+}
+
+/// State signature of the turn that just finished, derived from
+/// the turn slice of the transcript (the messages from this turn's
+/// opening user message on — the last user message, since tool
+/// turns add no further user messages; documented heuristic):
+/// touched paths from tool-call arguments, falling back to paths
+/// named in the prompt when no tool ran; tool errors from error
+/// tool results, normalized + classified with the turn signal
+/// (`loop_guard`/`tool_error`/`correction`/`none` precedence in
+/// [`primecortex_memory::expel::error_class_from_parts`]).
+fn state_signature_for_turn(
+    history: &[Message],
+    cwd: &str,
+    signal: &crate::reflect::TurnSignal,
+) -> primecortex_memory::expel::StateSignature {
+    let start = history
+        .iter()
+        .rposition(|m| m.role == Role::User)
+        .unwrap_or(0);
+    let slice = &history[start..];
+    let mut touched_paths: Vec<String> = Vec::new();
+    for message in slice {
+        for part in &message.content {
+            if let ContentPart::ToolCall { arguments, .. } = part {
+                paths_from_json_value(arguments, cwd, &mut touched_paths);
+            }
+        }
+    }
+    if touched_paths.is_empty() {
+        for message in slice.iter().filter(|m| m.role == Role::User) {
+            for path in paths_mentioned_in_text(&message.plain_text(), cwd) {
+                if !touched_paths.contains(&path) {
+                    touched_paths.push(path);
+                }
+            }
+        }
+    }
+    let mut raw_errors: Vec<String> = Vec::new();
+    for message in slice {
+        for part in &message.content {
+            if let ContentPart::ToolResult {
+                content, is_error, ..
+            } = part
+                && *is_error
+            {
+                let text = tool_content_error_text(content);
+                if !text.trim().is_empty() && !raw_errors.contains(&text) {
+                    raw_errors.push(text);
+                }
+            }
+        }
+    }
+    let mut normalized_errors: Vec<String> = Vec::new();
+    for raw in &raw_errors {
+        let normalized = primecortex_memory::expel::normalize_error_string(raw);
+        if !normalized.is_empty() && !normalized_errors.contains(&normalized) {
+            normalized_errors.push(normalized);
+        }
+        if normalized_errors.len() >= 3 {
+            break;
+        }
+    }
+    primecortex_memory::expel::StateSignature {
+        repo_id: primecortex_memory::expel::normalize_repo_id(cwd),
+        touched_paths,
+        error_class: primecortex_memory::expel::error_class_from_parts(
+            signal.tool_errors || !raw_errors.is_empty(),
+            signal.loop_guard_stopped,
+            signal.user_correction,
+            &raw_errors,
+        ),
+        normalized_errors,
+    }
+}
+
 /// When the pool for `task` holds both a success and a failure
 /// entry, persist ONE deterministic insight via
 /// `apply_insight_op(Add)` — unless an identical insight already
@@ -616,11 +778,31 @@ fn maybe_add_expel_insight(store: &primecortex_memory::MemoryStore, task: &str) 
     {
         return; // identical insight already persisted — dedup over the store
     }
-    let _ = primecortex_memory::apply_insight_op(
+    if let Ok(Some(insight_id)) = primecortex_memory::apply_insight_op(
         store,
         None,
         primecortex_memory::InsightOp::Add { text },
-    );
+    ) {
+        // State propagation: the insight inherits the pair's `sig-…`
+        // tags (union) so state retrieval at turn start / on-error
+        // can surface the distilled lesson itself, not only the raw
+        // pool trajectories. Slug tags are NOT copied — the insight
+        // stays slug-free, retrievable by state (and by its text).
+        if let Ok(Some(mut entry)) = store.get(&insight_id) {
+            let mut tags = entry.tags.clone();
+            for tag in success.entry.tags.iter().chain(failure.entry.tags.iter()) {
+                if tag.to_lowercase().starts_with("sig-")
+                    && !tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
+                {
+                    tags.push(tag.clone());
+                }
+            }
+            if tags.len() != entry.tags.len() {
+                entry.tags = tags;
+                let _ = store.upsert(&entry);
+            }
+        }
+    }
 }
 
 /// Shared observer handle.
@@ -754,7 +936,7 @@ async fn run_learning_after_turn(
         signal.finished_cleanly,
     )
     .await;
-    expel_and_curate_after_turn(profile_store.as_ref(), &history, &cwd, label).await;
+    expel_and_curate_after_turn(profile_store.as_ref(), &history, &cwd, label, &signal).await;
 }
 
 /// Playbook counter attribution: verified-success turns bump
@@ -864,7 +1046,8 @@ async fn extract_profile_after_turn(
 /// deterministic, never fails the turn):
 ///
 /// - **ExpeL pool**: only `success`/`failure` labels pool (via
-///   `primecortex_memory::pool_add`) with a compact lesson summary
+///   `primecortex_memory::expel::pool_add_with_signature`, slug tag
+///   plus state-signature tags) with a compact lesson summary
 ///   derived from the turn itself — no provider call, so a
 ///   fake/scripted provider can never inject junk pool material.
 ///   Neutral turns (the normal clean chat case) are NOT pooled as
@@ -882,6 +1065,7 @@ async fn expel_and_curate_after_turn(
     history: &[Message],
     cwd: &str,
     label: &str,
+    signal: &crate::reflect::TurnSignal,
 ) {
     let Some(store) = profile_store else {
         return;
@@ -892,10 +1076,18 @@ async fn expel_and_curate_after_turn(
         _ => None, // neutral: never pooled
     };
     if let Some(success) = pool_success {
+        // Slug stays the pair-comparison key (fallback); the state
+        // signature (repo / touched paths / error class) rides along
+        // as `sig-…` tags so future turns retrieve this episode by
+        // situation — at turn start and on tool error — not by slug.
         let task = expel_task_slug(history, cwd);
         let summary = expel_turn_summary(history, label);
+        let signature = state_signature_for_turn(history, cwd, signal);
         if let Ok(guard) = store.lock()
-            && primecortex_memory::pool_add(&guard, &task, summary, success).is_ok()
+            && primecortex_memory::expel::pool_add_with_signature(
+                &guard, &task, summary, success, &signature,
+            )
+            .is_ok()
         {
             maybe_add_expel_insight(&guard, &task);
         }
@@ -1225,6 +1417,41 @@ impl Agent {
                 }
             }
         }
+        // State-based retrieval, point (a) turn start: prior pool
+        // episodes in a similar *state* (same repo id from the cwd,
+        // paths named in the prompt, task-token overlap) ride in
+        // the recall slot of the dynamic suffix — slug equality is
+        // NOT required (the slug stays only the pool-pairing
+        // fallback). Same dynamic cap as every other block; best
+        // effort (poisoned lock / store error renders nothing).
+        if let Some(store) = &self.cfg.profile_store
+            && let Ok(guard) = store.lock()
+        {
+            let query_signature = primecortex_memory::expel::StateSignature {
+                repo_id: primecortex_memory::expel::normalize_repo_id(&ctx.cwd),
+                touched_paths: paths_mentioned_in_text(&user_text, &ctx.cwd),
+                error_class: String::new(),
+                normalized_errors: Vec::new(),
+            };
+            let hits = primecortex_memory::expel::retrieve_at_start(
+                &guard,
+                &user_text,
+                &query_signature,
+                3,
+            );
+            if !hits.is_empty() {
+                let block = render_state_hits(&hits, "Prior episodes in a similar state", 1_200);
+                if !block.is_empty() {
+                    recall_block.push_str(&block);
+                    for hit in &hits {
+                        let id = hit.id.to_string();
+                        if !injected_memory_ids.contains(&id) {
+                            injected_memory_ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
         // Harness prompt notes share the playbook block's budget
         // slot (they are operator/harness-authored rules, rendered
         // in the user suffix like every dynamic block).
@@ -1234,7 +1461,7 @@ impl Agent {
         };
         // Assemble under the total dynamic cap, priority order:
         // prefs > skills > recall > playbook > reflections.
-        let dynamic_context = assemble_dynamic_context(
+        let mut dynamic_context = assemble_dynamic_context(
             &prefs_block,
             &skills_block,
             &recall_block,
@@ -1249,6 +1476,12 @@ impl Agent {
         // a user correction opening the turn.
         let user_correction = crate::reflect::is_user_correction(&user_text);
         let mut turn_tool_error = false;
+        // State retrieval, point (b) on-error: fired once, at the
+        // first tool error of the turn; `turn_touched_paths` feeds
+        // its query signature (paths from tool arguments seen so
+        // far this turn).
+        let mut state_on_error_done = false;
+        let mut turn_touched_paths: Vec<String> = Vec::new();
         // Tool-effect ledger coordinates for this turn: the turn index
         // is the 1-based count of user messages in the transcript
         // (current user message included, captured once here so
@@ -1701,6 +1934,16 @@ impl Agent {
                             call.name
                         )
                     };
+                    if !state_on_error_done {
+                        state_on_error_done = true;
+                        self.state_hint_for_error(
+                            &text,
+                            &ctx.cwd,
+                            &turn_touched_paths,
+                            &mut dynamic_context,
+                            &mut injected_memory_ids,
+                        );
+                    }
                     history.push(Message {
                         role: Role::Tool,
                         content: vec![ContentPart::ToolResult {
@@ -1712,6 +1955,7 @@ impl Agent {
                     });
                     continue;
                 }
+                paths_from_json_value(&call.arguments, &ctx.cwd, &mut turn_touched_paths);
                 let sig = (call.name.clone(), call.arguments.to_string());
                 if last_call_sig.as_ref() == Some(&sig) {
                     repeats += 1;
@@ -1791,6 +2035,16 @@ impl Agent {
                 }
                 if loop_count >= LOOP_GUARD_NUDGE_AT {
                     turn_tool_error = true;
+                    if !state_on_error_done {
+                        state_on_error_done = true;
+                        self.state_hint_for_error(
+                            &loop_guard_nudge_text(&call.name, loop_count),
+                            &ctx.cwd,
+                            &turn_touched_paths,
+                            &mut dynamic_context,
+                            &mut injected_memory_ids,
+                        );
+                    }
                     if let Some(observer) = &self.observer {
                         observer.on_loop_guard(&call.name, loop_count);
                     }
@@ -2007,6 +2261,17 @@ impl Agent {
                 }
                 if output.is_error {
                     turn_tool_error = true;
+                    if !state_on_error_done {
+                        state_on_error_done = true;
+                        let raw_error = tool_content_error_text(&output.content);
+                        self.state_hint_for_error(
+                            &raw_error,
+                            &ctx.cwd,
+                            &turn_touched_paths,
+                            &mut dynamic_context,
+                            &mut injected_memory_ids,
+                        );
+                    }
                 }
                 // Executed-only `tools_run`: denied/blocked/unapproved/
                 // ledger-blocked/nudged calls never reach this list, so
@@ -2080,6 +2345,65 @@ impl Agent {
             quiet_stop: false,
             loop_guard_stopped: false,
         })
+    }
+
+    /// State retrieval, point (b) on-error: at the FIRST tool error
+    /// of a turn, look up prior pool episodes whose normalized
+    /// error class matches this error (same class, different
+    /// wording still matches; different repo never matches) and
+    /// append them to the dynamic suffix — clipped to the
+    /// remaining [`MAX_DYNAMIC_CONTEXT_CHARS`] budget (no
+    /// pc12-injectlog budget exists on this basis, so the existing
+    /// total cap is the budget), capped at 1500 chars. The hit ids
+    /// join `injected_ids` for the MemRL outcome pass like every
+    /// other injected memory. Best effort: no store / poisoned lock
+    /// / no hit changes nothing and never fails the turn. Called
+    /// from the tool-error sites of the loop (malformed arguments,
+    /// loop-guard nudge, dispatched/denied error output); the
+    /// loop-guard *abort* ends the turn, so no next model call
+    /// could consume a hint there.
+    fn state_hint_for_error(
+        &self,
+        raw_error: &str,
+        cwd: &str,
+        touched_paths: &[String],
+        dynamic_context: &mut String,
+        injected_ids: &mut Vec<String>,
+    ) {
+        let Some(store) = &self.cfg.profile_store else {
+            return;
+        };
+        let query_signature = primecortex_memory::expel::StateSignature {
+            repo_id: primecortex_memory::expel::normalize_repo_id(cwd),
+            touched_paths: touched_paths.to_vec(),
+            error_class: String::new(),
+            normalized_errors: Vec::new(),
+        };
+        let hits = match store.lock() {
+            Ok(guard) => {
+                primecortex_memory::expel::retrieve_on_error(&guard, raw_error, &query_signature, 3)
+            }
+            Err(_) => Vec::new(),
+        };
+        if hits.is_empty() {
+            return;
+        }
+        let remaining = MAX_DYNAMIC_CONTEXT_CHARS.saturating_sub(dynamic_context.chars().count());
+        let block = render_state_hits(
+            &hits,
+            "Prior episodes with a similar error",
+            remaining.min(1_500),
+        );
+        if block.is_empty() {
+            return;
+        }
+        dynamic_context.push_str(&block);
+        for hit in &hits {
+            let id = hit.id.to_string();
+            if !injected_ids.contains(&id) {
+                injected_ids.push(id);
+            }
+        }
     }
 
     /// Post-turn learning (best effort, never fails the turn):
@@ -4867,6 +5191,346 @@ mod tests {
                 .any(|t| t == "expel:tmp-fix-the-flaky-test"),
             "task slug tag: {:?}",
             hits[0].entry.tags
+        );
+    }
+
+    fn state_sig(
+        repo: &str,
+        paths: &[&str],
+        class: &str,
+        errors: &[&str],
+    ) -> primecortex_memory::expel::StateSignature {
+        primecortex_memory::expel::StateSignature {
+            repo_id: repo.to_owned(),
+            touched_paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+            error_class: class.to_owned(),
+            normalized_errors: errors.iter().map(|e| (*e).to_owned()).collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn state_start_retrieval_injects_without_slug_equality() {
+        let memory = Arc::new(Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        {
+            let guard = memory.lock().expect("lock");
+            primecortex_memory::expel::pool_add_with_signature(
+                &guard,
+                "unrelated-old-slug",
+                "success: STATESTART-MARKER rendering fix verified by widget snapshot tests",
+                true,
+                &state_sig("tmp", &["src/widget.rs"], "none", &[]),
+            )
+            .expect("seed pool");
+        }
+        let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let cfg = AgentConfig {
+            profile_store: Some(Arc::clone(&memory)),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(Arc::new(CapSys(Arc::clone(&captured))), registry(), cfg);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-state-start".into(),
+        };
+        let mut history = Vec::new();
+        agent
+            .run_turn(
+                &mut history,
+                "widget rendering broken in src/widget.rs snapshot tests please",
+                &ctx,
+            )
+            .await
+            .expect("turn");
+        let seen = captured.lock().expect("captured").clone();
+        assert_eq!(seen.len(), 1);
+        assert!(
+            seen[0].1.contains("STATESTART-MARKER")
+                && seen[0].1.contains("Prior episodes in a similar state"),
+            "state hit rides in the user suffix at turn start: {}",
+            seen[0].1
+        );
+        assert!(
+            !seen[0].0.contains("STATESTART-MARKER"),
+            "state hit must not pollute the stable system: {}",
+            seen[0].0
+        );
+        // The seeded slug deliberately differs from the slug this
+        // turn computes — retrieval matched on state, not the slug.
+        assert_ne!(expel_task_slug(&history, "/tmp"), "unrelated-old-slug");
+        let persisted = history
+            .iter()
+            .map(|m| m.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !persisted.contains("STATESTART-MARKER"),
+            "persisted history stays clean: {persisted}"
+        );
+    }
+
+    #[tokio::test]
+    async fn state_on_error_retrieval_injects_after_first_tool_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct StateErrTool;
+        #[async_trait::async_trait]
+        impl primecortex_tools::Tool for StateErrTool {
+            fn definition(&self) -> primecortex_types::ToolDefinition {
+                primecortex_types::ToolDefinition {
+                    name: "state.err".to_owned(),
+                    description: "fake failing tool".to_owned(),
+                    parameters: serde_json::json!({}),
+                    requires_approval: false,
+                    mutates: false,
+                }
+            }
+            async fn run(
+                &self,
+                _ctx: &ToolContext,
+                _arguments: serde_json::Value,
+            ) -> Result<primecortex_types::ToolOutput> {
+                Ok(primecortex_types::ToolOutput::error(
+                    "read failed: No such file or directory (os error 2) \
+                     at /srv/deep/widget.rs:17",
+                ))
+            }
+        }
+        struct ErrThenTextProvider {
+            calls: AtomicUsize,
+            captured: Arc<Mutex<Vec<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl Provider for ErrThenTextProvider {
+            fn slug(&self) -> &str {
+                "err-then-text"
+            }
+            fn default_model(&self) -> &str {
+                "err-then-text-model"
+            }
+            async fn stream(
+                &self,
+                req: CompletionRequest,
+            ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>>
+            {
+                let joined: String = req
+                    .messages
+                    .iter()
+                    .map(|m| m.plain_text())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if let Ok(mut g) = self.captured.lock() {
+                    g.push(joined);
+                }
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let mut events = Vec::new();
+                if n == 0 {
+                    events.push(Ok(ProviderEvent::ToolCall(call_req(
+                        "e1",
+                        "state.err",
+                        serde_json::json!({"path": "src/widget.rs"}),
+                    ))));
+                    events.push(Ok(ProviderEvent::Done {
+                        finish_reason: "tool_calls".to_owned(),
+                        prompt_tokens: Some(1),
+                        completion_tokens: Some(1),
+                    }));
+                } else {
+                    events.push(Ok(ProviderEvent::TextDelta("recovered".to_owned())));
+                    events.push(Ok(ProviderEvent::Done {
+                        finish_reason: "stop".to_owned(),
+                        prompt_tokens: Some(1),
+                        completion_tokens: Some(1),
+                    }));
+                }
+                Ok(Box::pin(futures::stream::iter(events)))
+            }
+        }
+        // Seed: a not_found lesson (different wording, different
+        // slug) and the success half of THIS turn's slug pair, so
+        // the post-turn insight propagation path also fires.
+        let memory = Arc::new(Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        {
+            let guard = memory.lock().expect("lock");
+            primecortex_memory::expel::pool_add_with_signature(
+                &guard,
+                "seeded-old-slug",
+                "failure: ONERROR-MARKER the config file was missing; \
+                 create it before starting anything",
+                false,
+                &state_sig(
+                    "tmp",
+                    &["src/widget.rs"],
+                    "not_found",
+                    &["no such file or directory (os error <n>) at <path>"],
+                ),
+            )
+            .expect("seed lesson");
+            primecortex_memory::expel::pool_add_with_signature(
+                &guard,
+                "tmp-please-launch-everything-now",
+                "success: seeded prior win",
+                true,
+                &state_sig("tmp", &["src/widget.rs"], "none", &[]),
+            )
+            .expect("seed success");
+        }
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(StateErrTool));
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cfg = AgentConfig {
+            profile_store: Some(Arc::clone(&memory)),
+            explicit_outcome_signal: Some(false),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(
+            Arc::new(ErrThenTextProvider {
+                calls: AtomicUsize::new(0),
+                captured: Arc::clone(&captured),
+            }),
+            Arc::new(reg),
+            cfg,
+        );
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-state-onerror".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "please launch everything now", &ctx)
+            .await
+            .expect("turn");
+        assert_eq!(out.tools_run, vec!["state.err".to_owned()], "{out:?}");
+        let seen = captured.lock().expect("captured").clone();
+        assert_eq!(seen.len(), 2, "two model calls: {seen:?}");
+        assert!(
+            !seen[0].contains("ONERROR-MARKER"),
+            "no error yet at turn start, so no on-error hint: {}",
+            seen[0]
+        );
+        assert!(
+            seen[1].contains("ONERROR-MARKER")
+                && seen[1].contains("Prior episodes with a similar error"),
+            "same-class lesson injected after the first tool error: {}",
+            seen[1]
+        );
+        // The finished turn pooled as failure WITH its state
+        // signature (tool-arg path, classified error), and the
+        // pair insight inherited the sig tags (no slug tags).
+        let guard = memory.lock().expect("lock");
+        let mut failure_query =
+            primecortex_memory::RecallQuery::at("", chrono::Utc::now().timestamp());
+        failure_query.tags = vec![primecortex_memory::expel::POOL_FAILURE_TAG.to_owned()];
+        let failures = guard.recall_scored(&failure_query, 10).expect("failures");
+        let fresh = failures
+            .iter()
+            .find(|h| h.entry.text.contains("recovered"))
+            .expect("fresh failure pooled");
+        assert!(
+            fresh.entry.tags.contains(&"sig-repo-tmp".to_owned()),
+            "repo sig: {:?}",
+            fresh.entry.tags
+        );
+        assert!(
+            fresh
+                .entry
+                .tags
+                .contains(&"sig-path-src-widget-rs".to_owned()),
+            "path sig from tool args: {:?}",
+            fresh.entry.tags
+        );
+        assert!(
+            fresh
+                .entry
+                .tags
+                .contains(&"sig-err-class-not-found".to_owned()),
+            "error class sig: {:?}",
+            fresh.entry.tags
+        );
+        assert!(
+            fresh
+                .entry
+                .tags
+                .contains(&"expel:tmp-please-launch-everything-now".to_owned()),
+            "slug fallback tag kept: {:?}",
+            fresh.entry.tags
+        );
+        let insights = guard
+            .recall("Insight for tmp-please-launch-everything-now", 10)
+            .expect("insights");
+        let insight = insights
+            .iter()
+            .find(|e| e.kind == primecortex_types::MemoryKind::Insight)
+            .expect("pair insight persisted");
+        assert!(
+            insight.tags.contains(&"sig-err-class-not-found".to_owned())
+                && insight.tags.contains(&"sig-repo-tmp".to_owned()),
+            "insight inherits sig tags: {:?}",
+            insight.tags
+        );
+        assert!(
+            insight.tags.iter().all(|t| !t.starts_with("expel:")),
+            "insight carries no slug tag: {:?}",
+            insight.tags
+        );
+    }
+
+    #[tokio::test]
+    async fn state_signature_from_prompt_paths_pooled_after_text_turn() {
+        use primecortex_provider::fake::FakeProvider;
+        let memory = Arc::new(Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        let cfg = AgentConfig {
+            profile_store: Some(Arc::clone(&memory)),
+            explicit_outcome_signal: Some(true),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(
+            Arc::new(FakeProvider::text_only("fixed it")),
+            registry(),
+            cfg,
+        );
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-state-prompt-path".into(),
+        };
+        let mut history = Vec::new();
+        agent
+            .run_turn(&mut history, "fix src/widget.rs rendering please", &ctx)
+            .await
+            .expect("turn");
+        let guard = memory.lock().expect("lock");
+        let mut query = primecortex_memory::RecallQuery::at("", chrono::Utc::now().timestamp());
+        query.tags = vec![primecortex_memory::expel::POOL_SUCCESS_TAG.to_owned()];
+        let hits = guard.recall_scored(&query, 10).expect("pool");
+        let pooled = hits
+            .iter()
+            .find(|h| h.entry.text.contains("fixed it"))
+            .expect("pooled success");
+        assert!(
+            pooled.entry.tags.contains(&"sig-repo-tmp".to_owned()),
+            "repo sig: {:?}",
+            pooled.entry.tags
+        );
+        assert!(
+            pooled
+                .entry
+                .tags
+                .contains(&"sig-path-src-widget-rs".to_owned()),
+            "prompt path sig (no tool ran): {:?}",
+            pooled.entry.tags
+        );
+        assert!(
+            pooled
+                .entry
+                .tags
+                .iter()
+                .all(|t| !t.starts_with("sig-err-class-")),
+            "no error class on a clean turn: {:?}",
+            pooled.entry.tags
         );
     }
 

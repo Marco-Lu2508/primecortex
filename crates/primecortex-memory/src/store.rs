@@ -1911,6 +1911,50 @@ impl MemoryStore {
         Ok(scored.into_iter().map(|s| s.entry).collect())
     }
 
+    /// Additive explicit-tag lookup (state-signature retrieval):
+    /// every entry carrying at least one of `tags` (any-of,
+    /// case-insensitive, via `json_each` like the recall filter),
+    /// most recently used first, `limit` clamped to 1..=500.
+    ///
+    /// Unlike [`MemoryStore::recall_scored`] this helper applies NO
+    /// pool-visibility exclusion: it is an explicit caller-side tag
+    /// query, the same admissibility an `expel:`-filtered recall
+    /// already grants. Callers doing state retrieval filter/score
+    /// the rows themselves (repo hard filter, token overlap).
+    /// Corrupt `tags_json` rows simply never match (the `json_valid`
+    /// CASE mirrors [`sql_recall_filter`]).
+    pub fn entries_with_any_tag(&self, tags: &[String], limit: usize) -> Result<Vec<MemoryEntry>> {
+        let limit = i64::try_from(limit.clamp(1, 500)).unwrap_or(500);
+        if tags.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut ors: Vec<String> = Vec::new();
+        let mut params: Vec<Value> = Vec::new();
+        for tag in tags {
+            ors.push(
+                "EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(e.tags_json) \
+                 THEN e.tags_json ELSE '[]' END) je WHERE lower(je.value) = lower(?))"
+                    .to_owned(),
+            );
+            params.push(Value::Text(tag.clone()));
+        }
+        params.push(Value::Integer(limit));
+        let sql = format!(
+            "SELECT e.id, e.kind, e.text, e.tags_json, e.confidence, e.created_at, e.last_used_at, e.embedding_json, e.importance, e.insight_count, e.valid_from, e.valid_until, e.expired_at, e.source_text, e.state_key, e.q_utility \
+             FROM memory_entries e WHERE ({}) ORDER BY e.last_used_at DESC LIMIT ?",
+            ors.join(" OR ")
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(storage)?;
+        let rows = stmt
+            .query_map(params_from_iter(params), map_row_with_embedding)
+            .map_err(storage)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(row_to_entry(r.map_err(storage)?)?);
+        }
+        Ok(out)
+    }
+
     /// Number of stored entries.
     pub fn len(&self) -> Result<usize> {
         let n: i64 = self
