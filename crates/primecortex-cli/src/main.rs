@@ -303,10 +303,10 @@ fn build_compactor(flags: &Flags) -> Option<Arc<primecortex_core::Compactor>> {
 ///   matching active skills (progressive disclosure, capped —
 ///   see `primecortex_core::agent`). Loaded once per invocation;
 ///   attached only when non-empty (empty → no injection,
-///   bit-stable). A broken SKILL.md makes the load fail and
-///   leaves injection off for this invocation (`skills list`
-///   still reports the parse error loudly) — attach never fails
-///   the turn path. Opt-out above leaves it `None`.
+///   bit-stable). A broken SKILL.md is skipped with a stderr
+///   warning (counted) — valid skills still inject (`skills list`
+///   reports the same warnings). Attach never fails the turn path.
+///   Opt-out above leaves it `None`.
 /// - **Paging**: `--page-budget N` / `$PRIMECORTEX_PAGE_BUDGET`
 ///   (estimated tokens). Composes BEFORE compaction folding and is
 ///   reversible (`memory.page_in`); compaction signatures unchanged.
@@ -336,9 +336,10 @@ fn attach_learning(
             cfg.playbook = Some(entries);
         }
     }
-    // Skills registry (same dir as the `skills` commands). Best
-    // effort like the memory open above: a load failure (broken
-    // SKILL.md) leaves injection off instead of failing the turn.
+    // Skills registry (same unified store as the `skills` commands
+    // and the harness K component: `<data>/skills`). Broken files
+    // are skipped with warnings (see `load_skills`) — one bad
+    // SKILL.md never disables injection for the valid skills.
     if let Ok(registry) = load_skills(data)
         && !registry.is_empty()
     {
@@ -3312,7 +3313,51 @@ async fn cmd_playbook(args: &[String]) -> anyhow::Result<()> {
             // path the agent runs post-turn when the playbook
             // reports needs_refine (reflect_after_turn), triggered
             // manually here with store-lesson candidates.
-            let candidates = playbook_lesson_candidates(&store)?;
+            //
+            // Distillation fills the playbook: when a REAL reviewer
+            // provider is configured, `distill_lessons` asks it to
+            // draft bullets from the fresh lessons (real LLM
+            // distillation). Without one (fake/unconfigured), the
+            // deterministic path merges the store lessons directly
+            // — and says so. (The post-turn agent auto-loop stays
+            // deterministic; this is the manual CLI enrichment.)
+            let stored = playbook_lesson_candidates(&store)?;
+            let reviewer = pick_provider_for_review(&flags);
+            let (candidates, how) = if reviewer.slug() != "fake" && !stored.is_empty() {
+                let tail = stored
+                    .iter()
+                    .map(|e| format!("{}: {}", e.heading, e.bullet))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let distilled = primecortex_memory::distill_lessons(
+                    &tail,
+                    "manual playbook curate (fresh lessons)",
+                    Some(&reviewer),
+                )
+                .await;
+                let is_template_fallback = distilled.len() == 1
+                    && distilled[0].heading == "Lessons"
+                    && distilled[0].bullet.starts_with("Outcome was");
+                if is_template_fallback {
+                    (
+                        stored,
+                        "reviewer distillation unavailable/empty — deterministic store-lesson merge"
+                            .to_owned(),
+                    )
+                } else {
+                    (
+                        distilled,
+                        "reviewer-provider LLM distillation (distill_lessons)".to_owned(),
+                    )
+                }
+            } else {
+                (
+                    stored,
+                    "deterministic store-lesson merge (no real reviewer provider configured)"
+                        .to_owned(),
+                )
+            };
+            println!("[playbook] curate via {how}");
             let (kept, added, merged, pruned) =
                 primecortex_memory::curator_cycle(&store, &candidates)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -3363,12 +3408,35 @@ fn load_skills(dir: &Path) -> anyhow::Result<SkillRegistry> {
     if !root.exists() {
         return Ok(SkillRegistry::new());
     }
-    SkillRegistry::load_dir(&root).map_err(|e| anyhow::anyhow!("{e}"))
+    let reg = SkillRegistry::load_dir(&root).map_err(|e| anyhow::anyhow!("{e}"))?;
+    // Isolation is visible, never silent: broken/duplicate files are
+    // skipped by the loader; surface each warning plus the count so
+    // operators (and the turn path) can see what did not load.
+    if !reg.load_warnings().is_empty() {
+        for warning in reg.load_warnings() {
+            eprintln!("warning: skipped invalid skill file: {warning}");
+        }
+        eprintln!(
+            "warning: skipped {} invalid skill file(s) under {}",
+            reg.skipped_count(),
+            root.display()
+        );
+    }
+    Ok(reg)
 }
 
 async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("");
-    let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
+    let rest_all: &[String] = if args.is_empty() { &[] } else { &args[1..] };
+    // `--force` is scoped to `promote` here (audit-high override);
+    // peel it before the shared Flags parser rejects unknown flags.
+    let force_promote = rest_all.iter().any(|a| a == "--force");
+    let rest_owned: Vec<String> = rest_all
+        .iter()
+        .filter(|a| *a != "--force")
+        .cloned()
+        .collect();
+    let rest: &[String] = &rest_owned;
     let flags = parse_flags(rest)?;
     let dir = data_dir(&flags);
 
@@ -3421,11 +3489,25 @@ async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
                 .first()
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("usage: skills promote <name> [--score E]"))?;
+            // Name is a store slug: traversal/control names refused
+            // before any lookup or save touches a path.
+            if let Err(e) = primecortex_skills::validate_skill_name(&name) {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
             let score = flags.score.or_else(|| scan_score(rest));
             let Some(score) = score else {
                 eprintln!("pass --score <0..1> (eval score); promotion is refused without one");
                 std::process::exit(2);
             };
+            // The claimed score alone is never trusted: it must be a
+            // finite 0..=1 value (NaN/inf/999 refused here AND in the
+            // library gate `promote_if_better`), clear the threshold,
+            // and beat the incumbent (checked below).
+            if !primecortex_skills::is_valid_eval_score(score) {
+                eprintln!("invalid score {score}: must be finite and in 0..=1 (promotion refused)");
+                std::process::exit(2);
+            }
             let root = skills_dir(&dir);
             ensure_dir(&root)?;
             let mut reg = load_skills(&dir)?;
@@ -3433,6 +3515,34 @@ async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
                 eprintln!("skill {name:?} not found under {}", root.display());
                 std::process::exit(1);
             };
+            // Audit gate: a skill with high-severity prose-malware
+            // findings (front-matter or body) is not promoted on a
+            // claimed score alone — `--force` overrides explicitly.
+            let findings = primecortex_skills::audit_document(&existing, &name);
+            if primecortex_skills::has_high(&findings) && !force_promote {
+                eprintln!(
+                    "promotion refused: skill {name:?} has {} high-severity audit finding(s) \
+                     (front-matter + body scan); fix the skill or pass --force",
+                    findings
+                        .iter()
+                        .filter(|f| f.severity == primecortex_skills::AuditSeverity::High)
+                        .count()
+                );
+                for f in findings
+                    .iter()
+                    .filter(|f| f.severity == primecortex_skills::AuditSeverity::High)
+                {
+                    eprintln!(
+                        "{}:{}: [{}] {}: {}",
+                        f.file,
+                        f.line,
+                        f.severity.as_str(),
+                        f.pattern,
+                        f.excerpt
+                    );
+                }
+                std::process::exit(1);
+            }
             let mut skill = existing.to_skill();
             let incumbent = skill.clone();
             let promoted =
@@ -3475,13 +3585,8 @@ async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
             let name = flags.positional.first().cloned().ok_or_else(|| {
                 anyhow::anyhow!("usage: skills extract <name> [--text TEXT|--file PATH]")
             })?;
-            if name.trim().is_empty()
-                || name.contains('/')
-                || name.contains('\\')
-                || name == "."
-                || name == ".."
-            {
-                eprintln!("invalid skill name {name:?} (no path separators)");
+            if let Err(e) = primecortex_skills::validate_skill_name(&name) {
+                eprintln!("{e} (no path separators, control characters or '..')");
                 std::process::exit(2);
             }
             let transcript_text = if let Some(t) = &flags.text {
@@ -3531,6 +3636,23 @@ async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
             let root = skills_dir(&dir);
             ensure_dir(&root)?;
             let mut reg = load_skills(&dir)?;
+            // Never silently overwrite: an existing ACTIVE skill is a
+            // hard refusal (choose another name or promote/update via
+            // the gated paths); an existing candidate is overwritten
+            // only with a loud warning naming the loss.
+            if let Some(existing) = reg.get(&name) {
+                if existing.status == SkillStatus::Active {
+                    eprintln!(
+                        "refusing to extract over ACTIVE skill {name:?}: \
+                         extraction never overwrites an active skill \
+                         (pick a new name, or update/promote the existing skill explicitly)"
+                    );
+                    std::process::exit(1);
+                }
+                eprintln!(
+                    "warning: overwriting existing candidate skill {name:?} with a fresh extraction"
+                );
+            }
             let doc = primecortex_skills::SkillDocument::from_skill(&skill, Vec::new());
             let path = reg.save(&root, &doc).map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("candidate: {} (status: candidate, inactive)", skill.name);
@@ -3578,13 +3700,8 @@ async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
                     }
                 }
             } else {
-                if target.trim().is_empty()
-                    || target.contains('/')
-                    || target.contains('\\')
-                    || target == "."
-                    || target == ".."
-                {
-                    eprintln!("invalid skill name {target:?} (no path separators)");
+                if let Err(e) = primecortex_skills::validate_skill_name(&target) {
+                    eprintln!("{e}");
                     std::process::exit(2);
                 }
                 let folder = root.join(&target).join("SKILL.md");
@@ -3656,7 +3773,7 @@ async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
         }
         other => {
             eprintln!(
-                "unknown skills subcommand: {other}\nusage: primecortex skills list|select \"<prompt>\"|promote <name> --score E|show <name>|extract <name> [--text TEXT|--file PATH]|audit [<name>|all] [--context]"
+                "unknown skills subcommand: {other}\nusage: primecortex skills list|select \"<prompt>\"|promote <name> --score E [--force]|show <name>|extract <name> [--text TEXT|--file PATH]|audit [<name>|all] [--context]"
             );
             std::process::exit(2);
         }
@@ -4806,6 +4923,35 @@ async fn cmd_daemon(args: &[String]) -> anyhow::Result<()> {
 // harness / refine commands (wave 6.5: continual harness + /refine)
 // ---------------------------------------------------------------------------
 
+/// Print the unified skill-store + legacy-migration status. Legacy
+/// skills are migrated into `<data>/skills` on harness open; anything
+/// that could not migrate (name conflicts) is reported here instead
+/// of being silently invisible — the legacy files stay on disk.
+fn print_skill_store_report(harness: &primecortex_core::HarnessState) {
+    let report = harness.skill_store_report();
+    println!(
+        "skills store: {} (unified; legacy: {})",
+        report.unified_dir.display(),
+        report.legacy_dir.display()
+    );
+    if !report.migrated.is_empty() {
+        println!(
+            "skills store: migrated {} legacy skill(s) on open: {}",
+            report.migrated.len(),
+            report.migrated.join(", ")
+        );
+    }
+    if !report.legacy_conflicts.is_empty() {
+        println!(
+            "skills store: {} legacy skill(s) NOT migrated (name exists in unified store; \
+             legacy files left in {}): {}",
+            report.legacy_conflicts.len(),
+            report.legacy_dir.display(),
+            report.legacy_conflicts.join(", ")
+        );
+    }
+}
+
 /// `primecortex harness list|show <kind> [key]|rollback <audit-id>|audit`
 ///
 /// Views/edits the continual-harness state in `<data-dir>/harness/`
@@ -4842,6 +4988,7 @@ fn cmd_harness(args: &[String]) -> anyhow::Result<()> {
                 .list_skills()
                 .map_err(|e| anyhow::anyhow!("harness: {e}"))?;
             println!("skills ({}): {}", skills.len(), skills.join(", "));
+            print_skill_store_report(&harness);
             let subs = harness
                 .list_subagents()
                 .map_err(|e| anyhow::anyhow!("harness: {e}"))?;
@@ -4881,6 +5028,9 @@ fn cmd_harness(args: &[String]) -> anyhow::Result<()> {
                 None => {
                     println!("(no {} entry {key:?})", kind.as_str());
                 }
+            }
+            if kind == primecortex_core::ComponentKind::Skills {
+                print_skill_store_report(&harness);
             }
             Ok(())
         }
@@ -4935,30 +5085,97 @@ fn cmd_harness(args: &[String]) -> anyhow::Result<()> {
     }
 }
 
-/// `primecortex refine [--focus TEXT]` — two-phase harness refinement.
+/// Real held-out gate scorer for `refine --apply`: runs the
+/// primecortex-eval builtin scenarios through the configured
+/// provider (same provider family as the reflector turn) against
+/// the baseline and candidate system prompts and averages
+/// `Scenario::score`. With `--fake` the provider ignores prompts,
+/// so baseline == candidate — the CLI labels that state honestly
+/// as a weak gate instead of dressing it up as a real pass.
+struct EvalGateScorer {
+    provider: Arc<dyn Provider>,
+    scenarios: Vec<Scenario>,
+    cwd: String,
+}
+
+#[async_trait::async_trait]
+impl primecortex_core::RefineScorer for EvalGateScorer {
+    async fn score(
+        &self,
+        harness: &primecortex_core::HarnessState,
+        edit: Option<&primecortex_core::ProposedEdit>,
+    ) -> f32 {
+        if self.scenarios.is_empty() {
+            return 0.0;
+        }
+        let system = primecortex_core::refine::gate_candidate_system_prompt(harness, edit);
+        let agent = Agent::new(
+            self.provider.clone(),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig {
+                system,
+                ..AgentConfig::default()
+            },
+        );
+        let ctx = ToolContext {
+            cwd: self.cwd.clone(),
+            session_id: "refine-gate".to_owned(),
+        };
+        let mut total = 0.0f32;
+        for scenario in &self.scenarios {
+            let mut history: Vec<Message> = Vec::new();
+            match agent
+                .run_turn(&mut history, scenario.prompt.clone(), &ctx)
+                .await
+            {
+                Ok(outcome) => {
+                    total += scenario.score(&history, &outcome.text, &outcome.tools_run);
+                }
+                Err(_) => {
+                    // A failed scenario turn scores 0 — the gate
+                    // fails closed instead of skipping evidence.
+                }
+            }
+        }
+        total / self.scenarios.len() as f32
+    }
+}
+
+/// `primecortex refine [--focus TEXT] [--apply]` — two-phase harness refinement.
 ///
-/// **Plan** runs one reflector turn (proposes the smallest relevant
-/// edit, applies nothing). **Apply** runs immediately after at this
-/// turn boundary and applies exactly the proposed edit through the
-/// audited harness CRUD (trigger `refine:apply`). Both phases are
-/// printed; the audit log records the apply. Without a parseable
-/// proposal the command exits 1 honestly (nothing applied).
+/// **Plan** runs one reflector turn over a snapshot of the current
+/// harness (proposes the smallest relevant edit, applies nothing).
+/// **Default is plan-only**: exit 0 after printing the proposal.
+/// Pass `--apply` to run the held-out gate (real eval scenarios over
+/// the configured provider; baseline vs candidate) and apply exactly
+/// the proposed edit through the audited harness CRUD (trigger
+/// `refine:apply`) — a gate reject is audited without ever writing
+/// the edit. Without a parseable proposal the command exits 1
+/// honestly (nothing applied).
 async fn cmd_refine(args: &[String]) -> anyhow::Result<()> {
-    // `--no-gate` is scoped to this command (scanned here, not via the
-    // shared Flags parser): skip the held-out gate on apply. The env
-    // opt-out PRIMECORTEX_REFINE_GATE=0 is honoured by core as well.
+    // `--no-gate` / `--apply` are scoped to this command (scanned
+    // here, not via the shared Flags parser): `--apply` is the
+    // explicit opt-in to mutation; without it the command is
+    // plan-only. The env opt-out PRIMECORTEX_REFINE_GATE=0 is
+    // honoured by core as well and also requires --apply to write.
     let no_gate = args.iter().any(|a| a == "--no-gate");
-    let filtered: Vec<String> = args.iter().filter(|a| *a != "--no-gate").cloned().collect();
+    let apply = args.iter().any(|a| a == "--apply");
+    let filtered: Vec<String> = args
+        .iter()
+        .filter(|a| *a != "--no-gate" && *a != "--apply")
+        .cloned()
+        .collect();
     let flags = parse_flags(&filtered)?;
     let dir = data_dir(&flags);
     let harness = primecortex_core::HarnessState::open(&dir)
         .map_err(|e| anyhow::anyhow!("refine: open harness: {e}"))?;
     let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
+    let gate_is_fake = provider.slug() == "fake";
     let (tools, _mcp) = registry_with_mcp(&dir).await?;
-    let agent = primecortex_core::reflector_agent(provider, tools);
+    let agent = primecortex_core::reflector_agent(provider.clone(), tools);
     let cwd = cwd(&flags);
     let ctx = primecortex_tools::ToolContext {
-        cwd,
+        cwd: cwd.clone(),
         session_id: "refine".to_owned(),
     };
     let mut history: Vec<primecortex_types::Message> = Vec::new();
@@ -4966,6 +5183,16 @@ async fn cmd_refine(args: &[String]) -> anyhow::Result<()> {
     if no_gate {
         refiner.set_gate_enabled(false);
         println!("[refine:gate] held-out gate disabled (--no-gate)");
+    } else {
+        // Real gate: eval scenarios over the configured provider.
+        // No constant 1.0 — baseline and candidate each run the
+        // scenarios for real; with a fake provider the comparison
+        // is prompt-insensitive (labelled below, honestly weak).
+        refiner = refiner.with_gate_scorer(Arc::new(EvalGateScorer {
+            provider: provider.clone(),
+            scenarios: Scenario::builtin(),
+            cwd: cwd.clone(),
+        }));
     }
     let focus = flags
         .focus
@@ -4977,7 +5204,7 @@ async fn cmd_refine(args: &[String]) -> anyhow::Result<()> {
         Some(focus.trim().to_owned())
     };
     let plan = refiner
-        .plan(&agent, &mut history, &ctx, focusarg.as_deref())
+        .plan(&agent, &harness, &mut history, &ctx, focusarg.as_deref())
         .await
         .map_err(|e| anyhow::anyhow!("refine plan: {e}"))?;
     println!("[refine:plan] {}", plan.detail.trim().replace('\n', " | "));
@@ -4991,8 +5218,17 @@ async fn cmd_refine(args: &[String]) -> anyhow::Result<()> {
         edit.key,
         edit.value
     );
+    if !apply {
+        // Plan-only is the default: mutation requires the explicit
+        // --apply opt-in. Nothing was written (audit stays clean).
+        println!(
+            "[refine] plan-only (default): pass --apply to run the held-out gate and apply this edit"
+        );
+        return Ok(());
+    }
     let applied = refiner
         .apply_pending(&harness)
+        .await
         .map_err(|e| anyhow::anyhow!("refine apply: {e}"))?;
     if let Some(verdict) = &applied.gate {
         println!(
@@ -5006,6 +5242,12 @@ async fn cmd_refine(args: &[String]) -> anyhow::Result<()> {
             verdict.candidate,
             verdict.epsilon
         );
+        if gate_is_fake {
+            // A fake-provider pass must never look like a real pass:
+            // the fake ignores the prompt, so this verdict proves
+            // nothing about the edit's semantic effect.
+            println!("[refine:gate] weak gate (fake provider — semantic edits not verifiable)");
+        }
     }
     println!(
         "[refine:apply] {} (audit: {})",
@@ -5158,13 +5400,13 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   memory recall \"<query>\" [--limit N]|add [--kind fact|preference|lesson|procedure|insight] \"<text>\"|lessons|list|reflect [--force]|insight add|edit|upvote|downvote <id>\n\
   reflect list [--session ID]|show <n>   (episodic reflection buffer, newest first; positional = session id or --session)\n\
   playbook list|show <id>|prune|curate   (ACE evolving playbook: heading/bullet/helpful/harmful; curate = curator cycle over fresh lessons)\n\
-  skills list|select \"<prompt>\"|promote <name> --score E|show <name>|extract <name> [--text TEXT|--file PATH]|audit [<name>|all] [--context] (extract writes one inactive candidate; audit = heuristic prose-malware scan, exit 1 on high finding)\n\
+  skills list|select \"<prompt>\"|promote <name> --score E [--force]|show <name>|extract <name> [--text TEXT|--file PATH]|audit [<name>|all] [--context] (extract writes one inactive candidate and never overwrites an active skill; promote is eval-gated + audit-gated; audit = heuristic prose-malware scan of front-matter + body, exit 1 on high finding)\n\
   schedule list|next|add \"<label>\" \"<cron>\" \"<zone>\" \"<prompt>\"|run [--interval SECONDS] [--max-concurrent N] [--catch-up skip|once|catch-up] [--heartbeat SECONDS] [--approve-all|--deny-gated] [--data-dir DIR] [--fake]\n\
     wave <label=goal> [<label=goal> …] [--fake] [--cwd DIR] [--data-dir DIR]   (parallel subagents; bus transcript printed)\n\
   batch <prompts-file> [--output FILE|-] [--max-concurrent N] [--fake] [--cwd DIR] [--data-dir DIR]   (one prompt per line → JSONL)\n\
   daemon start|status|stop|attach [--data-dir DIR] [--interval SECONDS] [--daemon-heartbeat \"id|prompt|seconds\"]   (detached keep-alive; no systemd)\n\
-  harness list|show <kind> [key]|rollback <audit-id>|audit [--data-dir DIR]   (continual harness CRUD; base prompt immutable)\n\
-  refine [--focus TEXT] [--no-gate] [--fake] [--cwd DIR] [--data-dir DIR]   (two-phase harness refinement: plan + held-out-gated apply; PRIMECORTEX_REFINE_GATE=0 disables the gate)\n\
+  harness list|show <kind> [key]|rollback <audit-id>|audit [--data-dir DIR]   (continual harness CRUD over the unified stores — skills live in <data>/skills; base prompt immutable)\n\
+  refine [--focus TEXT] [--apply] [--no-gate] [--fake] [--cwd DIR] [--data-dir DIR]   (two-phase harness refinement: plan over a harness snapshot, plan-only by default; --apply runs the real eval gate and applies; PRIMECORTEX_REFINE_GATE=0 disables the gate)\n\
   schedule list|next|add \"<label>\" \"<cron>\" \"<zone>\" \"<prompt>\"|run [--interval SECONDS] [--max-concurrent N] [--catch-up skip|once|catch-up] [--heartbeat SECONDS] [--approve-all|--deny-gated] [--data-dir DIR] [--fake]\n\
   goal \"<text>\" [--session ID]|goal show [--session ID]|goal clear [--session ID]   (durable autonomy goal + goal turn)\n\
   wave \"<prompt>\" [--agents N] [--cwd DIR] [--data-dir DIR] [--fake] [--profile rich|minimal|bash-only]   (parallel subagent wave, JSON outcomes; Ctrl-C cancels)\n\
@@ -5425,7 +5667,7 @@ mod learning_builder_tests {
         std::fs::create_dir_all(&skill_root).expect("mkdir skill");
         std::fs::write(
             skill_root.join("SKILL.md"),
-            "---\nname: flaky-helper\ndescription: stabilize flaky tests\nwhen_to_use: flaky\nversion: 1\nstatus: active\n---\nReproduce races before patching.\n",
+            "---\nname: flaky-helper\ndescription: stabilize flaky tests\nwhen_to_use: flaky\nversion: 1\nstatus: active\neval_score: 0.9\n---\nReproduce races before patching.\n",
         )
         .expect("write skill");
         let mut cfg = primecortex_core::AgentConfig::default();

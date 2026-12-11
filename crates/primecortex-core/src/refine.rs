@@ -24,14 +24,30 @@
 //!
 //! **Held-out gate (apply hardening):** [`Refiner::apply_pending`]
 //! scores the pending edit *before* applying it: baseline (no edit)
-//! and candidate (edit overlaid) run through a [`RefineScorer`]; the
+//! and candidate (edit overlaid in memory — the real harness state
+//! is untouched while scoring) run through a [`RefineScorer`]; the
 //! edit is applied only when `candidate >= baseline - epsilon`,
 //! otherwise it is rejected with reason
-//! [`REFINE_GATE_REJECT_REASON`] and the rejection is audited
-//! (see [`Refiner::apply_pending`] for the apply+rollback audit
-//! mechanism — `HarnessState` exposes no append-only audit API).
+//! [`REFINE_GATE_REJECT_REASON`] and the rejection is recorded as an
+//! audit-only entry ([`HarnessState::append_audit_only`]) — the
+//! rejected edit is never written, not even transiently.
 //! Opt-out: `Refiner::set_gate_enabled(false)`, CLI `--no-gate`, or
 //! `PRIMECORTEX_REFINE_GATE=0`.
+//!
+//! **Plan honesty:** the plan prompt contains a snapshot of the
+//! current harness ([`harness_snapshot`]) — the planner no longer
+//! proposes edits blind. Applying still requires an explicit
+//! caller decision (the CLI applies only with `--apply`; the
+//! library `apply_pending` is the explicit step).
+//!
+//! **Prompt-notes wiring (honest status):**
+//! [`prompt_with_harness_notes`] renders harness prompt notes into a
+//! system prompt, but the default agent turn does **not** call it
+//! yet — notes currently take effect through the refine plan
+//! snapshot, the gate candidate prompt, and `harness show`. Wiring
+//! notes into the live turn (as a dynamic user suffix, not a system
+//! prefix) is owned by the parallel loop task (pc10-loop); until
+//! then this is documented here instead of being a silent no-op.
 //!
 //! **Gate strength — honestly weak by default:** the shipped
 //! [`FrozenTextTurnScorer`] mirrors the frozen eval builtin
@@ -90,8 +106,7 @@ pub struct RefineOutcome {
     /// leaves the harness net-unchanged, see `apply_pending`.)
     pub applied: bool,
     /// Audit id of the apply mutation (`None` for plan / no-op apply;
-    /// for a gate reject: the rollback audit id, the rejection entry
-    /// being its predecessor in the log).
+    /// for a gate reject: the audit-only rejection entry id).
     pub audit_id: Option<String>,
     /// Raw model text / status detail.
     pub detail: String,
@@ -130,10 +145,16 @@ pub struct RefineGateVerdict {
 /// edit, in `0.0..=1.0` (values are clamped; non-finite scores count
 /// as `0.0`). Implementations must be deterministic for a given
 /// (harness, edit) pair — baseline and candidate are compared within
-/// the same run. The production eval rig plugs in here.
+/// the same run. Scoring runs against an in-memory overlay
+/// ([`gate_candidate_system_prompt`]); implementations must not
+/// mutate the real harness. Async because a real scorer runs eval
+/// scenarios through a provider turn. The production CLI scorer
+/// (primecortex-eval scenarios over the configured provider) plugs
+/// in here.
+#[async_trait::async_trait]
 pub trait RefineScorer: Send + Sync {
     /// Mean scenario score (`0.0..=1.0`) for the given state.
-    fn score(&self, harness: &HarnessState, edit: Option<&ProposedEdit>) -> f32;
+    async fn score(&self, harness: &HarnessState, edit: Option<&ProposedEdit>) -> f32;
 }
 
 /// Default gate scorer: the frozen `text-turn` eval scenario
@@ -154,11 +175,30 @@ const FROZEN_TEXT_TURN_MIN_MESSAGES: usize = 2;
 /// Deterministic fake response (mirrors `FakeProvider::text_only("ready")`).
 const FROZEN_FAKE_RESPONSE: &str = "ready";
 
-/// Candidate system prompt: base prompt + prompt notes, with a
-/// prompt-notes `edit` overlaid in memory (other kinds do not reach
-/// the prompt in this code path and stay gate-neutral here).
-fn candidate_system_prompt(harness: &HarnessState, edit: Option<&ProposedEdit>) -> String {
+/// Clip text for snapshot/gate prompts (char cap, ellipsis marker).
+fn clip_chars(s: &str, max: usize) -> String {
+    let mut out: String = s.chars().take(max).collect();
+    if s.chars().count() > max {
+        out.push('…');
+    }
+    out
+}
+
+/// Candidate system prompt for gate scoring: base prompt + prompt
+/// notes, memory, skills and subagent sections, with the pending
+/// `edit` (if any) overlaid **in memory only** — the real harness
+/// state is never touched while scoring, so a gate check on a clone
+/// can never mutate the live store. Every editable kind is reflected
+/// in the candidate prompt (previously memory/skills/subagents edits
+/// were gate-neutral and always passed). Exported for the CLI's
+/// real eval scorer.
+#[must_use]
+pub fn gate_candidate_system_prompt(harness: &HarnessState, edit: Option<&ProposedEdit>) -> String {
     let base = harness.base_prompt().unwrap_or_default();
+    let overlay = |kind: ComponentKind| edit.filter(|e| e.kind == kind);
+    let mut out = base;
+
+    // Prompt notes (ρ).
     let mut notes: Vec<(String, String)> = harness
         .list_prompt_notes()
         .unwrap_or_default()
@@ -171,21 +211,101 @@ fn candidate_system_prompt(harness: &HarnessState, edit: Option<&ProposedEdit>) 
                 .map(|text| (slug, text))
         })
         .collect();
-    if let Some(edit) = edit.filter(|e| e.kind == ComponentKind::PromptNotes) {
-        match notes.iter_mut().find(|(slug, _)| *slug == edit.key) {
-            Some(slot) => slot.1.clone_from(&edit.value),
-            None => notes.push((edit.key.clone(), edit.value.clone())),
+    if let Some(e) = overlay(ComponentKind::PromptNotes) {
+        match notes.iter_mut().find(|(slug, _)| *slug == e.key) {
+            Some(slot) => slot.1.clone_from(&e.value),
+            None => notes.push((e.key.clone(), e.value.clone())),
         }
         notes.sort_by(|a, b| a.0.cmp(&b.0));
     }
-    if notes.is_empty() {
-        return base;
+    if !notes.is_empty() {
+        out.push_str("\n\n[harness prompt notes]");
+        for (slug, text) in &notes {
+            out.push_str(&format!("\n- {slug}: {}", clip_chars(text.trim(), 300)));
+        }
     }
-    let mut out = format!("{base}\n\n[harness prompt notes]");
-    for (slug, text) in &notes {
-        out.push_str(&format!("\n- {slug}: {}", text.trim()));
+
+    // Memory (M).
+    let mut memory: Vec<(String, String)> = harness
+        .list_memory()
+        .map(|m| m.into_iter().collect())
+        .unwrap_or_default();
+    if let Some(e) = overlay(ComponentKind::Memory) {
+        match memory.iter_mut().find(|(k, _)| *k == e.key) {
+            Some(slot) => slot.1.clone_from(&e.value),
+            None => memory.push((e.key.clone(), e.value.clone())),
+        }
+        memory.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    if !memory.is_empty() {
+        out.push_str("\n\n[harness memory]");
+        for (k, v) in memory.iter().take(20) {
+            out.push_str(&format!("\n- {k}: {}", clip_chars(v.trim(), 300)));
+        }
+    }
+
+    // Skills (K, unified store).
+    let mut skill_lines: Vec<(String, String)> = harness
+        .list_skills()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|name| {
+            let desc = harness
+                .read_skill(&name)
+                .ok()
+                .flatten()
+                .and_then(|t| primecortex_skills::parse_skill_md(&t).ok())
+                .map(|d| d.description)
+                .unwrap_or_default();
+            (name, desc)
+        })
+        .collect();
+    if let Some(e) = overlay(ComponentKind::Skills) {
+        let desc = primecortex_skills::parse_skill_md(&e.value)
+            .map(|d| d.description)
+            .unwrap_or_else(|_| clip_chars(e.value.trim(), 300));
+        match skill_lines.iter_mut().find(|(n, _)| *n == e.key) {
+            Some(slot) => slot.1.clone_from(&desc),
+            None => skill_lines.push((e.key.clone(), desc)),
+        }
+        skill_lines.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    if !skill_lines.is_empty() {
+        out.push_str("\n\n[harness skills]");
+        for (n, d) in skill_lines.iter().take(20) {
+            out.push_str(&format!("\n- {n}: {}", clip_chars(d.trim(), 300)));
+        }
+    }
+
+    // Subagents (G).
+    let mut subs: Vec<(String, String)> = harness
+        .list_subagents()
+        .map(|m| {
+            m.into_iter()
+                .map(|(label, spec)| (label, spec.goal))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(e) = overlay(ComponentKind::Subagents) {
+        match subs.iter_mut().find(|(k, _)| *k == e.key) {
+            Some(slot) => slot.1.clone_from(&e.value),
+            None => subs.push((e.key.clone(), e.value.clone())),
+        }
+        subs.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    if !subs.is_empty() {
+        out.push_str("\n\n[harness subagents]");
+        for (k, g) in subs.iter().take(20) {
+            out.push_str(&format!("\n- {k}: {}", clip_chars(g.trim(), 300)));
+        }
     }
     out
+}
+
+/// Back-compat internal name (prompt-notes-only view is gone: the
+/// candidate prompt now overlays every editable kind).
+fn candidate_system_prompt(harness: &HarnessState, edit: Option<&ProposedEdit>) -> String {
+    gate_candidate_system_prompt(harness, edit)
 }
 
 /// Score the frozen text-turn scenario exactly like eval's
@@ -217,8 +337,9 @@ fn frozen_text_turn_score(_scenario_prompt: &str, candidate_prompt: &str) -> f32
     hits as f32 / total as f32
 }
 
+#[async_trait::async_trait]
 impl RefineScorer for FrozenTextTurnScorer {
-    fn score(&self, harness: &HarnessState, edit: Option<&ProposedEdit>) -> f32 {
+    async fn score(&self, harness: &HarnessState, edit: Option<&ProposedEdit>) -> f32 {
         // The fake responder ignores both the scenario prompt and the
         // candidate system prompt — exactly the documented weakness.
         frozen_text_turn_score(
@@ -242,7 +363,92 @@ fn sanitize_score(score: f32) -> f32 {
 }
 
 /// System prompt for the reflector (plan-phase) agent.
-pub const REFLECTOR_SYSTEM: &str = "You are a harness reflector. A user may ask to refine one part of your own operating harness (prompt notes, memory, skills, or subagent goals). Propose the SMALLEST relevant edit only — never rewrite everything, never propose changing the base system prompt (it is immutable). Reply with exactly one block:\nREFINE-EDIT:\nkind: <prompt_notes|memory|skills|subagents>\nkey: <entry key>\nvalue: <full replacement text>\nrationale: <one line>\nEND-REFINE-EDIT\nIf no edit is warranted, reply with exactly: NO-EDIT";
+pub const REFLECTOR_SYSTEM: &str = "You are a harness reflector. A user may ask to refine one part of your own operating harness (prompt notes, memory, skills, or subagent goals). The user message includes a snapshot of the current harness — base your proposal on it. Propose the SMALLEST relevant edit only — never rewrite everything, never propose changing the base system prompt (it is immutable). Reply with exactly one block:\nREFINE-EDIT:\nkind: <prompt_notes|memory|skills|subagents>\nkey: <entry key>\nvalue: <full replacement text; may span multiple lines until the rationale: line>\nrationale: <one line>\nEND-REFINE-EDIT\nIf no edit is warranted, reply with exactly: NO-EDIT";
+
+/// Human-readable snapshot of the current harness state for the
+/// plan prompt: base prompt line, prompt notes, memory entries,
+/// skills (name + status + description from the unified store) and
+/// subagent specs, each value clipped. Deterministic ordering
+/// (sorted keys) so plans are reproducible for a given state.
+#[must_use]
+pub fn harness_snapshot(harness: &HarnessState) -> String {
+    let mut out = String::from("[harness snapshot]\n");
+    let base = harness.base_prompt().unwrap_or_default();
+    out.push_str(&format!(
+        "base_prompt (immutable): {}\n",
+        clip_chars(base.trim(), 200)
+    ));
+
+    out.push_str("prompt_notes:\n");
+    match harness.list_prompt_notes() {
+        Ok(notes) if !notes.is_empty() => {
+            for slug in &notes {
+                let text = harness
+                    .read_prompt_note(slug)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                out.push_str(&format!("- {slug}: {}\n", clip_chars(text.trim(), 300)));
+            }
+        }
+        _ => out.push_str("- (none)\n"),
+    }
+
+    out.push_str("memory:\n");
+    match harness.list_memory() {
+        Ok(map) if !map.is_empty() => {
+            for (k, v) in map.iter().take(30) {
+                out.push_str(&format!("- {k}: {}\n", clip_chars(v.trim(), 300)));
+            }
+        }
+        _ => out.push_str("- (none)\n"),
+    }
+
+    out.push_str("skills (unified store):\n");
+    let names = harness.list_skills().unwrap_or_default();
+    if names.is_empty() {
+        out.push_str("- (none)\n");
+    } else {
+        for name in &names {
+            let line = harness
+                .read_skill(name)
+                .ok()
+                .flatten()
+                .and_then(|t| primecortex_skills::parse_skill_md(&t).ok())
+                .map(|d| {
+                    format!(
+                        "{}: {}",
+                        status_label(d.status),
+                        clip_chars(d.description.trim(), 200)
+                    )
+                })
+                .unwrap_or_else(|| "unparseable".to_owned());
+            out.push_str(&format!("- {name}: {line}\n"));
+        }
+    }
+
+    out.push_str("subagents:\n");
+    match harness.list_subagents() {
+        Ok(map) if !map.is_empty() => {
+            for (label, spec) in map.iter().take(20) {
+                out.push_str(&format!(
+                    "- {label}: {}\n",
+                    clip_chars(spec.goal.trim(), 300)
+                ));
+            }
+        }
+        _ => out.push_str("- (none)\n"),
+    }
+    out
+}
+
+fn status_label(status: primecortex_types::SkillStatus) -> &'static str {
+    match status {
+        primecortex_types::SkillStatus::Candidate => "candidate",
+        primecortex_types::SkillStatus::Active => "active",
+        primecortex_types::SkillStatus::Archived => "archived",
+    }
+}
 
 /// Holds at most one pending proposal between plan and apply.
 pub struct Refiner {
@@ -319,22 +525,30 @@ impl Refiner {
 
     /// Run the **plan phase**: one reflector turn (no mutation).
     ///
-    /// `focus` optionally narrows the reflection (CLI `--focus`).
-    /// The parsed proposal (if any) becomes pending for
-    /// [`apply_pending`](Self::apply_pending).
+    /// The prompt contains a snapshot of the current harness
+    /// ([`harness_snapshot`]) so the planner sees the state it is
+    /// editing instead of proposing blind. `focus` optionally
+    /// narrows the reflection (CLI `--focus`). The parsed proposal
+    /// (if any) becomes pending for
+    /// [`apply_pending`](Self::apply_pending) — planning alone never
+    /// applies anything; the caller decides explicitly.
     pub async fn plan(
         &mut self,
         agent: &Agent,
+        harness: &HarnessState,
         history: &mut Vec<Message>,
         ctx: &ToolContext,
         focus: Option<&str>,
     ) -> Result<RefineOutcome> {
-        let prompt = match focus.filter(|f| !f.trim().is_empty()) {
-            Some(f) => {
-                format!("Reflect on the harness and propose the smallest relevant edit. Focus: {f}")
-            }
-            None => "Reflect on the harness and propose the smallest relevant edit.".to_owned(),
+        let snapshot = harness_snapshot(harness);
+        let focus_line = match focus.filter(|f| !f.trim().is_empty()) {
+            Some(f) => format!("\nFocus: {f}"),
+            None => String::new(),
         };
+        let prompt = format!(
+            "Reflect on the harness and propose the smallest relevant edit.{focus_line}\n\n\
+             Current harness snapshot:\n{snapshot}"
+        );
         let out: TurnOutcome = agent.run_turn(history, prompt, ctx).await?;
         self.last_plan_text.clone_from(&out.text);
         let edit = parse_proposed_edit(&out.text);
@@ -355,21 +569,18 @@ impl Refiner {
     /// (`applied: false`).
     ///
     /// **Gate:** baseline (`score(None)`) and candidate
-    /// (`score(Some(edit))`) are computed in this same run; the edit
-    /// is applied only when `candidate >= baseline - epsilon`.
+    /// (`score(Some(edit))`) are computed in this same run against
+    /// the in-memory overlay — the real harness is checked on the
+    /// clone/overlay first and written only on pass. The edit is
+    /// applied only when `candidate >= baseline - epsilon`.
     /// On a reject the outcome is `applied: false` with detail
     /// naming [`REFINE_GATE_REJECT_REASON`] and the verdict in
-    /// [`RefineOutcome::gate`]. The rejection is audited through the
-    /// harness: `HarnessState` has no append-only/audit-only API in
-    /// this crate's allowed surface, so the reject path applies the
-    /// edit under trigger `"refine:gate-reject"` and immediately
-    /// rolls that audit id back — the log shows both entries and the
-    /// harness ends net-unchanged (single-process assumption, see
-    /// `harness.rs`). If that audit apply itself fails, the error
-    /// propagates (the pending edit is consumed either way, exactly
-    /// like a failed apply). Opt-outs: [`Self::set_gate_enabled`],
+    /// [`RefineOutcome::gate`]; the rejection is recorded as an
+    /// audit-only entry (`refine:gate-reject`) and the edit is
+    /// **never** written to the harness — no transient apply, no
+    /// rollback window. Opt-outs: [`Self::set_gate_enabled`],
     /// CLI `--no-gate`, `PRIMECORTEX_REFINE_GATE=0`.
-    pub fn apply_pending(&mut self, harness: &HarnessState) -> Result<RefineOutcome> {
+    pub async fn apply_pending(&mut self, harness: &HarnessState) -> Result<RefineOutcome> {
         let Some(edit) = self.pending.take() else {
             return Ok(RefineOutcome {
                 phase: RefinePhase::Apply,
@@ -382,8 +593,8 @@ impl Refiner {
         };
         let mut gate: Option<RefineGateVerdict> = None;
         if self.gate_enabled() {
-            let baseline = sanitize_score(self.scorer.score(harness, None));
-            let candidate = sanitize_score(self.scorer.score(harness, Some(&edit)));
+            let baseline = sanitize_score(self.scorer.score(harness, None).await);
+            let candidate = sanitize_score(self.scorer.score(harness, Some(&edit)).await);
             let accepted = candidate + self.gate_epsilon >= baseline;
             let verdict = RefineGateVerdict {
                 baseline,
@@ -392,17 +603,28 @@ impl Refiner {
                 accepted,
             };
             if !accepted {
-                let entry = apply_edit(harness, &edit, "refine:gate-reject")?;
-                let rollback = harness.rollback(&entry.id, "refine:gate-reject")?;
+                // Audit-only reject: the edit was scored on the
+                // in-memory overlay and is never written — no
+                // transient mutation, no rollback window.
+                let entry = harness.append_audit_only(
+                    edit.kind,
+                    &edit.key,
+                    "refine:gate-reject",
+                    &format!(
+                        "rejected by held-out gate ({REFINE_GATE_REJECT_REASON}): \
+                         candidate {candidate:.2} < baseline {baseline:.2} - epsilon {:.2}",
+                        self.gate_epsilon
+                    ),
+                )?;
                 return Ok(RefineOutcome {
                     phase: RefinePhase::Apply,
                     edit: Some(edit),
                     applied: false,
-                    audit_id: Some(rollback.id),
+                    audit_id: Some(entry.id.clone()),
                     detail: format!(
                         "rejected by held-out gate ({REFINE_GATE_REJECT_REASON}): \
                          candidate {candidate:.2} < baseline {baseline:.2} - epsilon {:.2}; \
-                         edit not applied (audited as {}, rolled back — net harness state unchanged)",
+                         edit not applied (rejection audited as {} — harness state unchanged)",
                         self.gate_epsilon, entry.id
                     ),
                     gate: Some(verdict),
@@ -450,30 +672,72 @@ pub fn apply_edit(
 }
 
 /// Parse a `REFINE-EDIT:` block out of reflector text. Strict: a
-/// missing block, unknown kind, `base_prompt` kind, or empty
-/// key/value yields `None` (honest "no edit proposed", never a guess).
+/// missing block, unknown kind, `base_prompt` kind, empty key/value
+/// or a duplicated field yields `None` (honest "no edit proposed",
+/// never a guess). The `value:` field may span multiple lines
+/// (everything until the `rationale:` line) so full SKILL.md
+/// replacements survive parsing intact.
 pub fn parse_proposed_edit(text: &str) -> Option<ProposedEdit> {
     let start = text.find("REFINE-EDIT:")?;
     let rest = &text[start + "REFINE-EDIT:".len()..];
     let end = rest.find("END-REFINE-EDIT")?;
     let block = &rest[..end];
-    let mut kind = None;
+    let mut kind: Option<ComponentKind> = None;
     let mut key = String::new();
-    let mut value = String::new();
+    let mut value_lines: Vec<String> = Vec::new();
     let mut rationale = String::new();
+    let mut seen_kind = false;
+    let mut seen_key = false;
+    let mut seen_value = false;
+    let mut seen_rationale = false;
+    let mut in_value = false;
     for line in block.lines() {
-        let Some((k, v)) = line.split_once(':') else {
-            continue;
-        };
-        match k.trim().to_ascii_lowercase().as_str() {
-            "kind" => kind = ComponentKind::parse(v.trim()),
-            "key" => key = v.trim().to_owned(),
-            "value" => value = v.trim().to_owned(),
-            "rationale" => rationale = v.trim().to_owned(),
-            _ => {}
+        let field = line
+            .split_once(':')
+            .map(|(k, _)| k.trim().to_ascii_lowercase());
+        match field.as_deref() {
+            Some("kind") if !in_value || !seen_value => {
+                if seen_kind {
+                    return None;
+                }
+                seen_kind = true;
+                let v = line.split_once(':').map(|(_, v)| v).unwrap_or("");
+                kind = ComponentKind::parse(v.trim());
+                in_value = false;
+            }
+            Some("key") if !in_value || !seen_value => {
+                if seen_key {
+                    return None;
+                }
+                seen_key = true;
+                let v = line.split_once(':').map(|(_, v)| v).unwrap_or("");
+                key = v.trim().to_owned();
+                in_value = false;
+            }
+            Some("value") if !seen_value => {
+                seen_value = true;
+                in_value = true;
+                let v = line.split_once(':').map(|(_, v)| v).unwrap_or("");
+                value_lines.push(v.trim().to_owned());
+            }
+            Some("rationale") => {
+                if seen_rationale {
+                    return None;
+                }
+                seen_rationale = true;
+                in_value = false;
+                let v = line.split_once(':').map(|(_, v)| v).unwrap_or("");
+                rationale = v.trim().to_owned();
+            }
+            _ => {
+                if in_value {
+                    value_lines.push(line.to_owned());
+                }
+            }
         }
     }
     let kind = kind?;
+    let value = value_lines.join("\n").trim().to_owned();
     if kind == ComponentKind::BasePrompt || key.is_empty() || value.is_empty() {
         return None;
     }
@@ -505,16 +769,25 @@ pub fn reflector_agent(
 pub async fn plan_refine_edit(
     refiner: &mut Refiner,
     agent: &Agent,
+    harness: &HarnessState,
     history: &mut Vec<Message>,
     ctx: &ToolContext,
     focus: Option<&str>,
 ) -> Result<RefineOutcome> {
-    refiner.plan(agent, history, ctx, focus).await
+    refiner.plan(agent, harness, history, ctx, focus).await
 }
 
 /// Append current prompt notes to a system prompt (the way ρ edits
-/// reach the model honestly: as visible context, labelled as notes).
-/// Returns `system` unchanged when there are no notes.
+/// reach a model prompt honestly: as visible context, labelled as
+/// notes). Returns `system` unchanged when there are no notes.
+///
+/// **Wiring status (honest):** the default agent turn does not call
+/// this yet — harness prompt notes currently take effect through
+/// the refine plan snapshot, the gate candidate prompt
+/// ([`gate_candidate_system_prompt`]) and `harness show`. Turn-path
+/// wiring (as a dynamic user suffix, not a system prefix) is owned
+/// by the parallel loop task (pc10-loop); this helper is kept as
+/// the rendering seam for that wiring, not a silent no-op.
 #[must_use]
 pub fn prompt_with_harness_notes(system: &str, harness: &HarnessState) -> String {
     let Ok(slugs) = harness.list_prompt_notes() else {
@@ -576,7 +849,7 @@ mod tests {
         let mut refiner = Refiner::new();
         let mut history = Vec::new();
         let plan = refiner
-            .plan(&agent, &mut history, &ctx(), Some("be briefer"))
+            .plan(&agent, &harness, &mut history, &ctx(), Some("be briefer"))
             .await
             .expect("plan");
         assert_eq!(plan.phase, RefinePhase::Plan);
@@ -588,7 +861,7 @@ mod tests {
         // Nothing written yet.
         assert_eq!(harness.read_memory("style").expect("read"), None);
         // Apply at the turn boundary: exactly the proposed edit.
-        let applied = refiner.apply_pending(&harness).expect("apply");
+        let applied = refiner.apply_pending(&harness).await.expect("apply");
         assert_eq!(applied.phase, RefinePhase::Apply);
         assert!(applied.applied);
         assert!(applied.audit_id.is_some());
@@ -603,7 +876,7 @@ mod tests {
         assert_eq!(log[0].after.as_deref(), Some("prefer short answers"));
         assert!(refiner.last_plan_text().contains("REFINE-EDIT"));
         // Second apply is an honest no-op (proposal consumed).
-        let again = refiner.apply_pending(&harness).expect("apply again");
+        let again = refiner.apply_pending(&harness).await.expect("apply again");
         assert!(!again.applied);
         assert_eq!(harness.audit_log().expect("audit").len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
@@ -616,11 +889,11 @@ mod tests {
         let mut refiner = Refiner::new();
         let mut history = Vec::new();
         let plan = refiner
-            .plan(&agent, &mut history, &ctx(), None)
+            .plan(&agent, &harness, &mut history, &ctx(), None)
             .await
             .expect("plan");
         assert!(plan.edit.is_none());
-        let applied = refiner.apply_pending(&harness).expect("apply");
+        let applied = refiner.apply_pending(&harness).await.expect("apply");
         assert!(!applied.applied);
         assert!(harness.audit_log().expect("audit").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -655,8 +928,9 @@ mod tests {
         candidate: f32,
     }
 
+    #[async_trait::async_trait]
     impl RefineScorer for MapScorer {
-        fn score(&self, _harness: &HarnessState, edit: Option<&ProposedEdit>) -> f32 {
+        async fn score(&self, _harness: &HarnessState, edit: Option<&ProposedEdit>) -> f32 {
             match edit {
                 None => self.baseline,
                 Some(_) => self.candidate,
@@ -673,7 +947,7 @@ mod tests {
         let mut refiner = Refiner::new().with_gate_scorer(scorer);
         let mut history = Vec::new();
         refiner
-            .plan(&agent, &mut history, &ctx(), None)
+            .plan(&agent, &harness, &mut history, &ctx(), None)
             .await
             .expect("plan");
         (dir, harness, refiner)
@@ -689,7 +963,7 @@ mod tests {
             }),
         )
         .await;
-        let out = refiner.apply_pending(&harness).expect("apply");
+        let out = refiner.apply_pending(&harness).await.expect("apply");
         assert!(!out.applied, "regressing edit must not be applied");
         assert!(
             out.detail.contains(REFINE_GATE_REJECT_REASON),
@@ -701,16 +975,16 @@ mod tests {
         assert!(!verdict.accepted);
         assert_eq!(verdict.baseline, 1.0);
         assert_eq!(verdict.candidate, 0.5);
-        // Net harness state unchanged.
+        // Net harness state unchanged — and never transiently mutated:
+        // exactly ONE audit-only reject entry, no apply entry at all.
         assert_eq!(harness.read_memory("style").expect("read"), None);
-        // Audit shows the reject apply + its rollback, both triggered.
         let log = harness.audit_log().expect("audit");
-        assert_eq!(log.len(), 2, "{log:?}");
-        assert!(log.iter().all(|e| e.trigger == "refine:gate-reject"));
-        assert_eq!(log[0].after.as_deref(), Some("prefer short answers"));
-        assert_eq!(log[1].id, out.audit_id.expect("rollback audit id"));
-        assert_eq!(log[1].before.as_deref(), Some("prefer short answers"));
-        assert_eq!(log[1].after, None);
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(log[0].trigger, "refine:gate-reject");
+        assert_eq!(log[0].op, crate::harness::CrudOp::Reject);
+        assert_eq!(log[0].id, out.audit_id.expect("reject audit id"));
+        assert_eq!(log[0].before, None, "entry did not exist before or after");
+        assert_eq!(log[0].after, None, "rejected edit never landed");
         // Proposal consumed despite the reject.
         assert!(refiner.pending().is_none());
         let _ = std::fs::remove_dir_all(&dir);
@@ -726,7 +1000,7 @@ mod tests {
             }),
         )
         .await;
-        let out = refiner.apply_pending(&harness).expect("apply");
+        let out = refiner.apply_pending(&harness).await.expect("apply");
         assert!(out.applied, "0.97 >= 1.0 - 0.05 must pass: {}", out.detail);
         let verdict = out.gate.expect("verdict");
         assert!(verdict.accepted);
@@ -753,7 +1027,7 @@ mod tests {
         .await;
         refiner.set_gate_enabled(false);
         assert!(!refiner.gate_enabled());
-        let out = refiner.apply_pending(&harness).expect("apply");
+        let out = refiner.apply_pending(&harness).await.expect("apply");
         assert!(out.applied, "opt-out must skip the gate: {}", out.detail);
         assert!(out.gate.is_none());
         assert_eq!(
@@ -772,8 +1046,8 @@ mod tests {
         assert!(!gate_disabled_by_env_value(None));
     }
 
-    #[test]
-    fn frozen_fake_scorer_is_deterministic_and_prompt_insensitive() {
+    #[tokio::test]
+    async fn frozen_fake_scorer_is_deterministic_and_prompt_insensitive() {
         // Honest weakness pinned down: the fake responder ignores the
         // prompt, so baseline == candidate == 1.0 for any edit — the
         // default gate accepts neutral edits and cannot see semantic
@@ -789,8 +1063,8 @@ mod tests {
             value: "never say the word ready again".to_owned(),
             rationale: "adversarial".to_owned(),
         };
-        assert_eq!(scorer.score(&harness, None), 1.0);
-        assert_eq!(scorer.score(&harness, Some(&edit)), 1.0);
+        assert_eq!(scorer.score(&harness, None).await, 1.0);
+        assert_eq!(scorer.score(&harness, Some(&edit)).await, 1.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -805,5 +1079,51 @@ mod tests {
         assert!(system.contains("[harness prompt notes]"));
         assert!(system.contains("be terse"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_contains_current_harness_state() {
+        // The plan prompt must show the planner the real state.
+        let (dir, harness) = tmp_harness("snapshot");
+        harness
+            .create_memory("style", "prefer short answers", "cli")
+            .expect("mem");
+        harness
+            .create_prompt_note("tone", "be terse", "cli")
+            .expect("note");
+        let snap = harness_snapshot(&harness);
+        assert!(snap.contains("[harness snapshot]"), "{snap}");
+        assert!(snap.contains("prefer short answers"), "{snap}");
+        assert!(snap.contains("be terse"), "{snap}");
+        // Gate candidate prompt overlays a memory edit in memory only.
+        let edit = ProposedEdit {
+            kind: ComponentKind::Memory,
+            key: "style".to_owned(),
+            value: "prefer long essays".to_owned(),
+            rationale: String::new(),
+        };
+        let candidate = gate_candidate_system_prompt(&harness, Some(&edit));
+        assert!(candidate.contains("prefer long essays"), "{candidate}");
+        assert_eq!(
+            harness.read_memory("style").expect("read").as_deref(),
+            Some("prefer short answers"),
+            "overlay must not mutate the real harness"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parser_accepts_multiline_skill_values_and_rejects_duplicates() {
+        let plan = "REFINE-EDIT:\nkind: skills\nkey: my-skill\nvalue: ---\nname: my-skill\nstatus: candidate\n---\nBody line.\nrationale: needed\nEND-REFINE-EDIT";
+        let edit = parse_proposed_edit(plan).expect("multiline skill value parses");
+        assert!(
+            edit.value.starts_with("---\nname: my-skill"),
+            "{:?}",
+            edit.value
+        );
+        assert!(edit.value.contains("Body line."), "{:?}", edit.value);
+        // Duplicated fields are rejected deterministically.
+        let dup = "REFINE-EDIT:\nkind: memory\nkind: skills\nkey: k\nvalue: v\nEND-REFINE-EDIT";
+        assert!(parse_proposed_edit(dup).is_none());
     }
 }

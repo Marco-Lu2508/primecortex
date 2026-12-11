@@ -36,12 +36,20 @@ pub fn extract_candidate(name: impl Into<String>, transcript: &[Message]) -> Opt
 /// Promote `candidate` to Active when `score` clears the threshold and beats
 /// the incumbent score (if any). Returns whether promotion happened.
 pub fn promote_if_better(candidate: &mut Skill, incumbent: Option<&Skill>, score: f32) -> bool {
+    // Finite range gate first: `NaN` comparisons are always false
+    // (`NaN < threshold` and `NaN <= incumbent` both miss), so an
+    // unchecked NaN/inf/out-of-range score would sail through both
+    // the threshold and the incumbent win. Reject before anything.
+    if !crate::format::is_valid_eval_score(score) {
+        return false;
+    }
     if score < PROMOTION_THRESHOLD {
         return false;
     }
     if let Some(inc) = incumbent
         && inc.is_usable()
         && let Some(inc_score) = inc.eval_score
+        && crate::format::is_valid_eval_score(inc_score)
         && score <= inc_score
     {
         return false;
@@ -78,6 +86,30 @@ mod tests {
         assert!(!promote_if_better(&mut c, None, 0.69));
         assert!(promote_if_better(&mut c, None, 0.9));
         assert!(c.is_usable());
+    }
+
+    #[test]
+    fn promotion_rejects_nan_inf_and_out_of_range_scores() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 999.0, -1.0, 1.5] {
+            let mut c = Skill::candidate("x", "d", "i");
+            assert!(
+                !promote_if_better(&mut c, None, bad),
+                "score {bad} must never promote"
+            );
+            assert_eq!(c.status, SkillStatus::Candidate, "score {bad} untouched");
+            assert_eq!(c.eval_score, None, "score {bad} must not be recorded");
+            // …and must not beat a real incumbent either.
+            let mut inc = Skill::candidate("x", "d", "i");
+            inc.status = SkillStatus::Active;
+            inc.eval_score = Some(0.8);
+            let mut c2 = Skill::candidate("x", "d", "i");
+            assert!(!promote_if_better(&mut c2, Some(&inc), bad));
+        }
+        // Boundary values are valid scores (1.0 promotes, 0.0 is a
+        // valid-but-below-threshold score).
+        let mut c = Skill::candidate("x", "d", "i");
+        assert!(promote_if_better(&mut c, None, 1.0));
+        assert!(crate::format::is_valid_eval_score(0.0));
     }
 }
 
@@ -161,7 +193,13 @@ pub async fn extract_candidate_model_assisted(
 }
 
 fn apply_scope(skill: &mut Skill, scope: Option<String>) {
-    if let Some(scope) = scope.filter(|s| !s.is_empty()) {
+    // Invalid scopes (`/`, `..` segments, relative paths, control
+    // characters) are dropped fail-closed instead of stamped — an
+    // unchecked scope would otherwise leak or never apply (see
+    // `format::validate_scope`).
+    if let Some(scope) = scope.filter(|s| !s.is_empty())
+        && crate::format::validate_scope(&scope).is_ok()
+    {
         skill.scope = Some(scope);
     }
 }
