@@ -308,6 +308,45 @@ pub trait AsyncApprover: Send + Sync {
 /// Shared async approver handle.
 pub type SharedAsyncApprover = Arc<dyn AsyncApprover>;
 
+/// Facts about one finished main-loop model step (additive
+/// per-turn trace emission, Opus masterplan Phase 1.2).
+///
+/// Delivered via [`TurnObserver::on_model_step_finished`]. Token
+/// fields are `None` when the provider reported none on this step's
+/// `Done` event — they are never estimated from text lengths.
+/// `latency_ms` is harness-measured wall time from provider dispatch
+/// to stream end.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelStepFacts {
+    /// 0-based model-step index within the turn.
+    pub step: usize,
+    /// Prompt (input) tokens reported on this step's `Done` event.
+    pub input_tokens: Option<u32>,
+    /// Completion (output) tokens reported on this step's `Done`.
+    pub output_tokens: Option<u32>,
+    /// Canonical finish reason (`""` when the stream ended without
+    /// a `Done` event — never silently upgraded to `stop`).
+    pub finish_reason: String,
+    /// Wall-clock milliseconds from dispatch to stream end.
+    pub latency_ms: u64,
+}
+
+/// Facts about one finished tool dispatch (additive per-turn trace
+/// emission, Opus masterplan Phase 1.2). Delivered via
+/// [`TurnObserver::on_tool_call_timed`], complementing the existing
+/// `on_tool_started` / `on_tool_finished` boundary callbacks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCallFacts {
+    /// Tool name.
+    pub name: String,
+    /// Whether the result fed to the model was an error.
+    pub is_error: bool,
+    /// Wall-clock dispatch latency in milliseconds.
+    pub latency_ms: u64,
+    /// Byte length of the JSON-serialized result content.
+    pub bytes_returned: usize,
+}
+
 /// Live events of one turn, for transports that stream to a host.
 ///
 /// Synchronous callbacks (called with the turn in flight); keep them
@@ -334,6 +373,17 @@ pub trait TurnObserver: Send + Sync {
     /// The turn was classified as a quiet stop (empty text, no tool
     /// calls, normal end). Default no-op.
     fn on_quiet_stop(&self) {}
+    /// One main-loop model step finished (additive trace emission).
+    /// Default no-op so existing hosts are unaffected. Honest scope:
+    /// Self-Refine sub-calls (`collect_model_text`) and steps that
+    /// never dispatched (cancelled before the provider call, or a
+    /// provider open error) emit no step facts.
+    fn on_model_step_finished(&self, _facts: &ModelStepFacts) {}
+    /// One tool dispatch finished with timing/size facts (additive
+    /// trace emission; complements `on_tool_finished`). Default
+    /// no-op. Fires for every dispatch through the central observed
+    /// dispatch path, including paging tools and cancellations.
+    fn on_tool_call_timed(&self, _facts: &ToolCallFacts) {}
 }
 
 /// Hard cap on Self-Refine rounds per turn (`--self-refine N` is
@@ -2040,6 +2090,7 @@ impl Agent {
             if !cancel.is_cancelled() {
                 self.log_turn_injections(&injection_plan, &ctx.session_id, ledger_turn_index, step);
             }
+            let model_call_started = std::time::Instant::now();
             let mut stream = match tokio::select! {
                 biased;
                 _ = cancel.cancelled() => None,
@@ -2069,6 +2120,11 @@ impl Agent {
             let mut calls: Vec<ToolCall> = Vec::new();
             let mut finish_reason = String::new();
             let mut saw_done = false;
+            // Per-step token counts from this step's `Done` event
+            // (additive trace emission; `None` until a `Done` reports
+            // them — never estimated).
+            let mut step_input_tokens: Option<u32> = None;
+            let mut step_output_tokens: Option<u32> = None;
             let mut cancelled_mid_stream = false;
             while let Some(event) = tokio::select! {
                 biased;
@@ -2103,7 +2159,9 @@ impl Agent {
                         });
                     }
                     ProviderEvent::Done {
-                        finish_reason: fr, ..
+                        finish_reason: fr,
+                        prompt_tokens,
+                        completion_tokens,
                     } => {
                         // First Done terminates the step: canonicalise
                         // the wire wording here too (defense in depth
@@ -2114,6 +2172,8 @@ impl Agent {
                         // and is never a clean finish (see below).
                         saw_done = true;
                         finish_reason = canonical_finish_reason(&fr);
+                        step_input_tokens = prompt_tokens;
+                        step_output_tokens = completion_tokens;
                         break;
                     }
                 }
@@ -2125,6 +2185,19 @@ impl Agent {
             // Model call finished: hand over to hooks before any tool runs.
             self.hooks
                 .post_model_call(step, turn_text.len(), calls.len(), &finish_reason);
+            // Additive trace emission (Phase 1.2): one facts event per
+            // dispatched main-loop step, before any tool of this step
+            // runs (tool facts follow via `dispatch_observed`).
+            if let Some(observer) = &self.observer {
+                observer.on_model_step_finished(&ModelStepFacts {
+                    step,
+                    input_tokens: step_input_tokens,
+                    output_tokens: step_output_tokens,
+                    finish_reason: finish_reason.clone(),
+                    latency_ms: u64::try_from(model_call_started.elapsed().as_millis())
+                        .unwrap_or(u64::MAX),
+                });
+            }
 
             let mut assistant_parts: Vec<ContentPart> = Vec::new();
             if !turn_text.is_empty() {
@@ -3082,6 +3155,16 @@ impl Agent {
         if let Some(observer) = &self.observer {
             observer.on_tool_started(&call.name, &call.arguments);
         }
+        // Additive trace emission (Phase 1.2): dispatch timing starts
+        // here so both exits below (paging tools, normal/cancelled
+        // dispatch) report the same facts shape.
+        let dispatch_started = std::time::Instant::now();
+        let timed_facts = |output: &primecortex_types::ToolOutput| ToolCallFacts {
+            name: call.name.clone(),
+            is_error: output.is_error,
+            latency_ms: u64::try_from(dispatch_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            bytes_returned: serde_json::to_vec(&output.content).map_or(0, |v| v.len()),
+        };
         // MemGPT paging tools operate on the agent-local page state.
         if matches!(call.name.as_str(), "memory.page_in" | "memory.page_out") {
             let page_id = call
@@ -3107,6 +3190,7 @@ impl Agent {
             };
             if let Some(observer) = &self.observer {
                 observer.on_tool_finished(&call.name, output.is_error);
+                observer.on_tool_call_timed(&timed_facts(&output));
             }
             return output;
         }
@@ -3123,6 +3207,7 @@ impl Agent {
         };
         if let Some(observer) = &self.observer {
             observer.on_tool_finished(&call.name, output.is_error);
+            observer.on_tool_call_timed(&timed_facts(&output));
         }
         output
     }
@@ -4091,6 +4176,68 @@ mod tests {
             .expect("turn");
         let seen = observer.0.lock().expect("lock").clone();
         assert!(seen.iter().any(|s| s == "text:done"), "{seen:?}");
+    }
+
+    /// Additive trace emission (Phase 1.2): a tool round followed by
+    /// a text round must surface one `ModelStepFacts` per step (with
+    /// the provider-reported 1/1 tokens) and one `ToolCallFacts` for
+    /// the dispatched read, without disturbing the legacy boundary
+    /// callbacks.
+    #[tokio::test]
+    async fn observer_receives_step_and_tool_trace_facts() {
+        #[derive(Default)]
+        struct TraceRecorder {
+            steps: Mutex<Vec<ModelStepFacts>>,
+            tools: Mutex<Vec<ToolCallFacts>>,
+        }
+        impl TurnObserver for TraceRecorder {
+            fn on_text_delta(&self, _delta: &str) {}
+            fn on_tool_started(&self, _tool: &str, _arguments: &serde_json::Value) {}
+            fn on_tool_finished(&self, _tool: &str, _is_error: bool) {}
+            fn on_model_step_finished(&self, facts: &ModelStepFacts) {
+                if let Ok(mut g) = self.steps.lock() {
+                    g.push(facts.clone());
+                }
+            }
+            fn on_tool_call_timed(&self, facts: &ToolCallFacts) {
+                if let Ok(mut g) = self.tools.lock() {
+                    g.push(facts.clone());
+                }
+            }
+        }
+        let dir = temp_dir("trace-facts");
+        std::fs::write(dir.join("note.txt"), "trace me").expect("fixture");
+        let observer = Arc::new(TraceRecorder::default());
+        let agent = Agent::new(
+            Arc::new(round_scripted(vec![Some(call_req(
+                "c1",
+                "fs.read",
+                serde_json::json!({ "path": "note.txt" }),
+            ))])),
+            registry(),
+            AgentConfig::default(),
+        )
+        .with_observer(observer.clone());
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-trace".into(),
+        };
+        let mut history = Vec::new();
+        agent
+            .run_turn(&mut history, "read it", &ctx)
+            .await
+            .expect("turn");
+        let steps = observer.steps.lock().expect("steps lock").clone();
+        assert_eq!(steps.len(), 2, "{steps:?}");
+        assert_eq!(steps[0].step, 0);
+        assert_eq!(steps[0].input_tokens, Some(1));
+        assert_eq!(steps[0].output_tokens, Some(1));
+        assert_eq!(steps[1].step, 1);
+        let tools = observer.tools.lock().expect("tools lock").clone();
+        assert_eq!(tools.len(), 1, "{tools:?}");
+        assert_eq!(tools[0].name, "fs.read");
+        assert!(!tools[0].is_error, "{tools:?}");
+        assert!(tools[0].bytes_returned > 0, "{tools:?}");
     }
 
     /// Emits thinking + one text delta, then done.

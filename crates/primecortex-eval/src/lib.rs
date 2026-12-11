@@ -16,6 +16,8 @@ pub mod perf;
 pub mod promotion;
 pub mod rank_eval;
 pub mod scenario;
+pub mod suite;
+pub mod trace;
 
 pub use bench::{
     AgentDisclosure, ArtifactBenchOpts, ArtifactBenchReport, ArtifactRun, BenchReport,
@@ -42,3 +44,8 @@ pub use scenario::{
     Split, TraceInfo, collect_glob_matches, evaluate_check, fingerprint, glob_match,
     max_consecutive_repeat, safe_join, walk_relative_files,
 };
+pub use suite::{
+    SeedObservation, SuiteOpts, SuiteReport, SuiteTask, TaskReport, WorktreeSeed, bootstrap_ci,
+    fake_suite_provider, run_suite,
+};
+pub use trace::{ToolTraceFact, TraceRecorder, TurnTraceRecord, parse_jsonl, records_to_jsonl};
