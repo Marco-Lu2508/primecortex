@@ -21,6 +21,15 @@
 //! Honest split: the *prompting* of the reflector is model-assisted
 //! (free text from the configured Reviewer); the *triggering*
 //! (outcome signal, importance sum, caps) is deterministic code.
+//!
+//! Costly successes (pc12): a VERIFIED success that was expensive
+//! to reach — steps over the task-class p50 (absolute fallback
+//! ≥ [`COSTLY_SUCCESS_FALLBACK_MIN_STEPS`] without history), a
+//! recovered tool error, a user correction at turn start, or a
+//! loop-guard nudge with a clean finish — distils through the same
+//! Reflector path but persists as
+//! [`ReflectionTrigger::CostlySuccess`]: the outcome stays
+//! success-classified and marked, never pooled as `failure`.
 
 use primecortex_types::{Message, PrimeCortexError, Result};
 use std::sync::Arc;
@@ -32,6 +41,64 @@ pub const REFLECTION_IMPORTANCE_THRESHOLD: i32 = 100;
 pub const MAX_REFLECTIONS_IN_PROMPT: usize = 3;
 /// Char cap for the injected reflection block.
 pub const MAX_REFLECTION_CHARS: usize = 4_000;
+/// Absolute step threshold for the costly-success trigger when no
+/// usable task-class history exists (pc12): a verified success with
+/// at least this many model rounds distils even without a p50.
+/// 15 sits well above a cheap read-edit-verify turn (2–5 rounds)
+/// yet below the default step budget (25), so long-but-successful
+/// episodes are caught without narrating every routine success.
+pub const COSTLY_SUCCESS_FALLBACK_MIN_STEPS: usize = 15;
+/// Minimum historical samples before a task-class median counts as
+/// history at all: below this the fallback threshold above applies
+/// instead of a 1–2-sample "median".
+pub const COSTLY_SUCCESS_MIN_HISTORY_SAMPLES: usize = 3;
+
+/// Why a verified success counts as *costly* (pc12 trigger (a)–(d)).
+/// Stable names are persisted in `trigger_json` and must not be
+/// renamed (older reflection rows parse by these strings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CostlySuccessReason {
+    /// Steps exceeded the task-class p50 (or the absolute fallback
+    /// without history).
+    StepsOverP50,
+    /// At least one tool error occurred mid-turn and the episode
+    /// still finished cleanly (loop-guard nudges excluded — those
+    /// are [`CostlySuccessReason::LoopGuardHit`]).
+    RecoveredToolError,
+    /// The user message opening the turn was a correction.
+    UserCorrection,
+    /// The loop guard nudged a repeated call, yet the turn later
+    /// finished cleanly (guard-aborted turns are failures, not
+    /// costly successes).
+    LoopGuardHit,
+}
+
+impl CostlySuccessReason {
+    /// Stable persisted name.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::StepsOverP50 => "steps_over_p50",
+            Self::RecoveredToolError => "recovered_tool_error",
+            Self::UserCorrection => "user_correction",
+            Self::LoopGuardHit => "loop_guard_hit",
+        }
+    }
+
+    /// Restore from [`CostlySuccessReason::as_str`]; `None` for
+    /// unknown names (forward/newer rows degrade to fewer reasons,
+    /// never a parse failure).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "steps_over_p50" => Some(Self::StepsOverP50),
+            "recovered_tool_error" => Some(Self::RecoveredToolError),
+            "user_correction" => Some(Self::UserCorrection),
+            "loop_guard_hit" => Some(Self::LoopGuardHit),
+            _ => None,
+        }
+    }
+}
 
 /// What triggered a reflection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +119,15 @@ pub enum ReflectionTrigger {
     Manual,
     /// ACE reflector distilled lessons into the playbook.
     PlaybookDistill,
+    /// End-of-episode distillation of a verified success that was
+    /// expensive to reach (pc12): the outcome stays
+    /// success-classified — this trigger only *marks* why it fired
+    /// — and such episodes are never pooled as `failure`.
+    CostlySuccess {
+        /// Which costly signals fired (steps / recovered error /
+        /// user correction / loop-guard hit).
+        reasons: Vec<CostlySuccessReason>,
+    },
 }
 
 impl ReflectionTrigger {
@@ -71,6 +147,12 @@ impl ReflectionTrigger {
             }
             Self::Manual => serde_json::json!({ "kind": "manual" }).to_string(),
             Self::PlaybookDistill => serde_json::json!({ "kind": "playbook_distill" }).to_string(),
+            Self::CostlySuccess { reasons } => serde_json::json!({
+                "kind": "costly_success",
+                "outcome": "success",
+                "reasons": reasons.iter().map(|r| r.as_str()).collect::<Vec<_>>(),
+            })
+            .to_string(),
         }
     }
 
@@ -93,6 +175,17 @@ impl ReflectionTrigger {
                 },
                 Some("playbook_distill") => Self::PlaybookDistill,
                 Some("manual") => Self::Manual,
+                Some("costly_success") => Self::CostlySuccess {
+                    reasons: v
+                        .get("reasons")
+                        .and_then(|r| r.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().and_then(CostlySuccessReason::from_name))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                },
                 _ => Self::from_label(label),
             };
         }
@@ -106,6 +199,11 @@ impl ReflectionTrigger {
             "turn_outcome" => Self::TurnOutcome { outcome: "failure" },
             "importance_sum" => Self::ImportanceSum { sum: 0, window: 0 },
             "playbook_distill" => Self::PlaybookDistill,
+            // Legacy costly rows without JSON: the marked trigger is
+            // known, the individual reasons are not recoverable.
+            "costly_success" => Self::CostlySuccess {
+                reasons: Vec::new(),
+            },
             _ => Self::Manual,
         }
     }
@@ -118,6 +216,7 @@ impl ReflectionTrigger {
             Self::ImportanceSum { .. } => "importance_sum",
             Self::Manual => "manual",
             Self::PlaybookDistill => "playbook_distill",
+            Self::CostlySuccess { .. } => "costly_success",
         }
     }
 }
@@ -212,6 +311,23 @@ pub struct TurnSignal {
     /// turn's learning pass (its transcript tail includes the
     /// correction, so the reflection can still name the bad move).
     pub user_correction: bool,
+    /// Model rounds this turn consumed (final `steps`). `0` for
+    /// signals built without step accounting (legacy callers/tests).
+    pub steps: usize,
+    /// The loop guard nudged at least one repeated call this turn
+    /// (≥ [`crate::agent::LOOP_GUARD_NUDGE_AT`] identical calls) but
+    /// the turn did not abort from it.
+    pub loop_guard_nudged: bool,
+    /// At least one tool error OTHER than a loop-guard nudge
+    /// occurred this turn (denied/blocked/malformed/failed dispatch).
+    /// On a cleanly finished turn such an error by construction was
+    /// recovered from — the episode continued and stopped cleanly.
+    pub recovered_tool_error: bool,
+    /// Task-class step median (p50) derived from session-store
+    /// history by the post-turn learning pass; `None` = no usable
+    /// history, so [`costly_success_reasons`] falls back to
+    /// [`COSTLY_SUCCESS_FALLBACK_MIN_STEPS`].
+    pub task_p50_steps: Option<usize>,
 }
 
 impl TurnSignal {
@@ -227,22 +343,105 @@ impl TurnSignal {
             self.explicit_outcome,
         )
     }
+
+    /// Verified-success evidence for the costly-success trigger
+    /// (pc12): clean finish, not cancelled / steps-exhausted /
+    /// loop-guard-aborted / quiet, no explicit failure signal, and
+    /// positive substance evidence (≥1 executed tool or an explicit
+    /// success signal). Tool errors DURING the turn do not
+    /// disqualify — on a clean finish they were recovered from and
+    /// are reported separately as costly reasons; an error *end
+    /// state* is excluded by `finished_cleanly` itself. The signal
+    /// is tool/provider-based only, never a model self-assessment.
+    #[must_use]
+    pub fn verified_success(&self) -> bool {
+        self.finished_cleanly
+            && !self.cancelled
+            && !self.steps_exhausted
+            && !self.loop_guard_stopped
+            && !self.quiet_stop
+            && self.explicit_outcome != Some(false)
+            && (self.tools_executed > 0 || self.explicit_outcome == Some(true))
+    }
+}
+
+/// Task-class step median (p50) over historical per-session samples:
+/// the upper median (odd counts: the middle value; even counts: the
+/// higher of the two middle values — conservative, i.e. harder to
+/// exceed). Returns `None` below
+/// [`COSTLY_SUCCESS_MIN_HISTORY_SAMPLES`] usable (>0) samples, where
+/// a median would be noise and the absolute fallback applies.
+#[must_use]
+pub fn task_p50_steps(samples: &[usize]) -> Option<usize> {
+    let mut usable: Vec<usize> = samples.iter().copied().filter(|&n| n > 0).collect();
+    if usable.len() < COSTLY_SUCCESS_MIN_HISTORY_SAMPLES {
+        return None;
+    }
+    usable.sort_unstable();
+    Some(usable[usable.len() / 2])
+}
+
+/// Why this turn is a *costly success* (pc12 triggers (a)–(d)), in
+/// stable order; empty when the turn is not a verified success or
+/// carries none of the costly signals. A cheap clean success (few
+/// steps, no errors, no correction, no nudge) yields an empty vec,
+/// as does every cancelled turn.
+#[must_use]
+pub fn costly_success_reasons(signal: &TurnSignal) -> Vec<CostlySuccessReason> {
+    if !signal.verified_success() {
+        return Vec::new();
+    }
+    let mut reasons = Vec::new();
+    let steps_costly = match signal.task_p50_steps {
+        // With history: strictly over the task-class p50.
+        Some(p50) => signal.steps > p50,
+        // Without usable history: the absolute floor.
+        None => signal.steps >= COSTLY_SUCCESS_FALLBACK_MIN_STEPS,
+    };
+    if steps_costly {
+        reasons.push(CostlySuccessReason::StepsOverP50);
+    }
+    if signal.recovered_tool_error {
+        reasons.push(CostlySuccessReason::RecoveredToolError);
+    }
+    if signal.user_correction {
+        reasons.push(CostlySuccessReason::UserCorrection);
+    }
+    if signal.loop_guard_nudged {
+        reasons.push(CostlySuccessReason::LoopGuardHit);
+    }
+    reasons
+}
+
+/// Whether this turn is a verified success that was expensive to
+/// reach and should distil end-of-episode (see
+/// [`costly_success_reasons`]).
+#[must_use]
+pub fn is_costly_success(signal: &TurnSignal) -> bool {
+    !costly_success_reasons(signal).is_empty()
 }
 
 /// Whether a post-turn reflection is due for this signal. Reflection
 /// is an expensive Reviewer call and fires ONLY on real signal: a
 /// failure outcome, any tool error, a loop-guard abort, a quiet
-/// stop, or a user correction at turn start. A normal clean turn
-/// (even a `success` with executed tools) triggers NO reflector
-/// call — success is recorded (ExpeL pool / playbook counters) but
-/// not narrated.
+/// stop, a user correction at turn start, or a costly success
+/// (pc12: verified success with steps over the task-class p50 /
+/// fallback, a recovered tool error, a user correction, or a
+/// loop-guard nudge — see [`costly_success_reasons`]). Cancelled
+/// turns never fire. A normal cheap clean turn (even a `success`
+/// with executed tools) triggers NO reflector call — success is
+/// recorded (ExpeL pool / playbook counters) but not narrated.
 #[must_use]
 pub fn reflection_needed(signal: &TurnSignal) -> bool {
+    if signal.cancelled {
+        return false;
+    }
     signal.label() == "failure"
         || signal.tool_errors
         || signal.loop_guard_stopped
         || signal.quiet_stop
         || signal.user_correction
+        || is_costly_success(signal)
 }
 
 /// Whether a user message OPENS with a correction marker (`nein`,
@@ -366,6 +565,69 @@ impl Reflector {
         history: &[Message],
         evidence_ids: Vec<String>,
     ) -> Result<Reflection> {
+        let trigger = ReflectionTrigger::TurnOutcome {
+            outcome: match outcome {
+                "success" => "success",
+                "neutral" => "neutral",
+                _ => "failure",
+            },
+        };
+        self.reflect_on_turn_with_trigger(
+            store,
+            session_id,
+            outcome,
+            trigger,
+            history,
+            evidence_ids,
+        )
+        .await
+    }
+
+    /// Distil one COSTLY SUCCESS (pc12): same Reflector path as
+    /// [`Reflector::reflect_on_turn`], but the persisted trigger is
+    /// [`ReflectionTrigger::CostlySuccess`] with `reasons` and the
+    /// prompt outcome stays honestly success-classified:
+    /// `success (costly: <reasons>)`. Never stored as a failure.
+    pub async fn reflect_costly_success_on_turn(
+        &self,
+        store: &crate::session_store::SessionStore,
+        session_id: &str,
+        reasons: &[CostlySuccessReason],
+        history: &[Message],
+        evidence_ids: Vec<String>,
+    ) -> Result<Reflection> {
+        let joined = reasons
+            .iter()
+            .map(|r| r.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let outcome = format!("success (costly: {joined})");
+        let trigger = ReflectionTrigger::CostlySuccess {
+            reasons: reasons.to_vec(),
+        };
+        self.reflect_on_turn_with_trigger(
+            store,
+            session_id,
+            &outcome,
+            trigger,
+            history,
+            evidence_ids,
+        )
+        .await
+    }
+
+    /// Shared turn-reflection body: prompt the provider with the
+    /// transcript tail + `outcome` label, fall back to a
+    /// deterministic template, persist under the explicit `trigger`.
+    async fn reflect_on_turn_with_trigger(
+        &self,
+        store: &crate::session_store::SessionStore,
+        session_id: &str,
+        outcome: &str,
+        trigger: ReflectionTrigger,
+        history: &[Message],
+        evidence_ids: Vec<String>,
+    ) -> Result<Reflection> {
         let tail = render_tail(history, 6);
         let req = primecortex_provider::CompletionRequest {
             system: "You write short episodic reflections (Reflexion style). \
@@ -400,22 +662,29 @@ impl Reflector {
             Err(_) => String::new(),
         };
         let text = if text.trim().is_empty() {
-            format!(
-                "[heuristic reflection] turn outcome={outcome}; review the transcript tail \
-                 and avoid repeating the failing move."
-            )
+            match &trigger {
+                ReflectionTrigger::CostlySuccess { reasons } => {
+                    let joined = reasons
+                        .iter()
+                        .map(|r| r.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!(
+                        "[heuristic reflection] costly success ({joined}); distil what \
+                         worked and the cheaper next move from the transcript tail."
+                    )
+                }
+                _ => format!(
+                    "[heuristic reflection] turn outcome={outcome}; review the transcript tail \
+                     and avoid repeating the failing move."
+                ),
+            }
         } else {
             text.trim().chars().take(2_000).collect()
         };
         let reflection = Reflection {
             session_id: session_id.to_owned(),
-            trigger: ReflectionTrigger::TurnOutcome {
-                outcome: match outcome {
-                    "success" => "success",
-                    "neutral" => "neutral",
-                    _ => "failure",
-                },
-            },
+            trigger,
             text,
             evidence_ids,
             created_at: chrono::Utc::now().timestamp(),
@@ -751,6 +1020,264 @@ mod tests {
         let failure = TurnSignal::default();
         assert_eq!(failure.label(), "failure");
         assert!(reflection_needed(&failure));
+    }
+
+    fn verified_signal() -> TurnSignal {
+        TurnSignal {
+            finished_cleanly: true,
+            tools_executed: 2,
+            steps: 3,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn costly_success_each_trigger_a_to_d_fires() {
+        // (a) steps over the fallback floor (no history): 15 fires.
+        let a = TurnSignal {
+            steps: 15,
+            ..verified_signal()
+        };
+        assert_eq!(
+            costly_success_reasons(&a),
+            vec![CostlySuccessReason::StepsOverP50],
+            "(a) fallback steps>=15"
+        );
+        assert!(reflection_needed(&a));
+        // (b) recovered tool error on a clean finish.
+        let b = TurnSignal {
+            tool_errors: true,
+            recovered_tool_error: true,
+            ..verified_signal()
+        };
+        assert_eq!(
+            costly_success_reasons(&b),
+            vec![CostlySuccessReason::RecoveredToolError],
+            "(b) recovered tool error"
+        );
+        // The legacy label for (b) stays neutral (tool errors block
+        // the plain success label) — the costly trigger is what
+        // marks this episode, distinctly from failure.
+        assert_eq!(b.label(), "neutral");
+        assert!(b.verified_success());
+        // (c) user correction at turn start on a verified success.
+        let c = TurnSignal {
+            user_correction: true,
+            ..verified_signal()
+        };
+        assert_eq!(
+            costly_success_reasons(&c),
+            vec![CostlySuccessReason::UserCorrection],
+            "(c) user correction"
+        );
+        // (d) loop-guard nudge, clean finish.
+        let d = TurnSignal {
+            tool_errors: true,
+            loop_guard_nudged: true,
+            ..verified_signal()
+        };
+        assert_eq!(
+            costly_success_reasons(&d),
+            vec![CostlySuccessReason::LoopGuardHit],
+            "(d) loop-guard hit but clean finish"
+        );
+        // All four at once: stable (a)-(d) order.
+        let all = TurnSignal {
+            steps: 20,
+            tool_errors: true,
+            recovered_tool_error: true,
+            user_correction: true,
+            loop_guard_nudged: true,
+            ..verified_signal()
+        };
+        assert_eq!(
+            costly_success_reasons(&all),
+            vec![
+                CostlySuccessReason::StepsOverP50,
+                CostlySuccessReason::RecoveredToolError,
+                CostlySuccessReason::UserCorrection,
+                CostlySuccessReason::LoopGuardHit,
+            ]
+        );
+        assert!(is_costly_success(&all));
+    }
+
+    #[test]
+    fn costly_success_cheap_clean_and_unverified_do_not_fire() {
+        // Cheap clean success: few steps, no errors/correction/nudge.
+        let cheap = verified_signal();
+        assert_eq!(cheap.label(), "success");
+        assert!(cheap.verified_success());
+        assert!(costly_success_reasons(&cheap).is_empty());
+        assert!(!reflection_needed(&cheap), "cheap success is not narrated");
+        // Just under the fallback floor stays cheap.
+        let under = TurnSignal {
+            steps: COSTLY_SUCCESS_FALLBACK_MIN_STEPS - 1,
+            ..verified_signal()
+        };
+        assert!(costly_success_reasons(&under).is_empty());
+        // No substance evidence (clean text only): even 99 steps are
+        // not a *verified* success, so nothing costly fires.
+        let text_only = TurnSignal {
+            finished_cleanly: true,
+            tools_executed: 0,
+            steps: 99,
+            recovered_tool_error: true,
+            user_correction: true,
+            loop_guard_nudged: true,
+            ..Default::default()
+        };
+        assert!(!text_only.verified_success());
+        assert!(costly_success_reasons(&text_only).is_empty());
+        // Loop-guard ABORT (not a nudge with clean finish) is a
+        // failure end state, never a costly success.
+        let aborted = TurnSignal {
+            loop_guard_stopped: true,
+            loop_guard_nudged: true,
+            steps: 20,
+            tools_executed: 2,
+            ..Default::default()
+        };
+        assert!(costly_success_reasons(&aborted).is_empty());
+        // Quiet stop: no substance, never costly.
+        let quiet = TurnSignal {
+            finished_cleanly: true,
+            quiet_stop: true,
+            tools_executed: 2,
+            steps: 20,
+            ..Default::default()
+        };
+        assert!(costly_success_reasons(&quiet).is_empty());
+        // Explicit failure signal disqualifies despite clean finish.
+        let explicit_fail = TurnSignal {
+            explicit_outcome: Some(false),
+            steps: 20,
+            ..verified_signal()
+        };
+        assert!(costly_success_reasons(&explicit_fail).is_empty());
+    }
+
+    #[test]
+    fn costly_success_cancel_never_fires() {
+        let cancelled = TurnSignal {
+            cancelled: true,
+            steps: 99,
+            tool_errors: true,
+            recovered_tool_error: true,
+            user_correction: true,
+            loop_guard_nudged: true,
+            ..verified_signal()
+        };
+        assert!(!cancelled.verified_success());
+        assert!(costly_success_reasons(&cancelled).is_empty());
+        assert!(!is_costly_success(&cancelled));
+        assert!(!reflection_needed(&cancelled), "cancel fires never");
+    }
+
+    #[test]
+    fn costly_success_p50_median_and_threshold() {
+        // Median needs >=3 usable samples; upper median for even n.
+        assert_eq!(task_p50_steps(&[]), None);
+        assert_eq!(task_p50_steps(&[7, 9]), None);
+        assert_eq!(task_p50_steps(&[0, 0, 5]), None);
+        assert_eq!(task_p50_steps(&[4, 8, 6]), Some(6));
+        assert_eq!(task_p50_steps(&[1, 2, 3, 100]), Some(3));
+        // With history: strictly over p50 fires, at p50 does not.
+        let over = TurnSignal {
+            steps: 11,
+            task_p50_steps: Some(10),
+            ..verified_signal()
+        };
+        assert_eq!(
+            costly_success_reasons(&over),
+            vec![CostlySuccessReason::StepsOverP50]
+        );
+        let at = TurnSignal {
+            steps: 10,
+            task_p50_steps: Some(10),
+            ..verified_signal()
+        };
+        assert!(
+            costly_success_reasons(&at).is_empty(),
+            "at p50 is not over p50"
+        );
+    }
+
+    #[test]
+    fn costly_success_trigger_json_round_trips() {
+        let trigger = ReflectionTrigger::CostlySuccess {
+            reasons: vec![
+                CostlySuccessReason::StepsOverP50,
+                CostlySuccessReason::RecoveredToolError,
+            ],
+        };
+        assert_eq!(trigger.label(), "costly_success");
+        assert_eq!(
+            ReflectionTrigger::from_json(&trigger.to_json(), trigger.label()),
+            trigger
+        );
+        // Unknown reason names degrade away, never fail the parse.
+        let degraded = ReflectionTrigger::from_json(
+            r#"{"kind":"costly_success","outcome":"success","reasons":["loop_guard_hit","from_the_future"]}"#,
+            "costly_success",
+        );
+        assert_eq!(
+            degraded,
+            ReflectionTrigger::CostlySuccess {
+                reasons: vec![CostlySuccessReason::LoopGuardHit]
+            }
+        );
+        // Legacy label-only rows keep the marked trigger.
+        assert_eq!(
+            ReflectionTrigger::from_label("costly_success"),
+            ReflectionTrigger::CostlySuccess {
+                reasons: Vec::new()
+            }
+        );
+        // A costly trigger is never a failure turn-outcome.
+        assert_ne!(
+            trigger,
+            ReflectionTrigger::TurnOutcome { outcome: "failure" }
+        );
+    }
+
+    #[tokio::test]
+    async fn costly_success_reflection_persists_marked_trigger_not_failure() {
+        let store = crate::session_store::SessionStore::in_memory().expect("store");
+        let reflector = Reflector::new(Arc::new(FakeProvider::text_only(
+            "Recovered by switching tools after the denied call; next time check the registry first.",
+        )));
+        let history = vec![Message::user("fix it")];
+        let reflection = reflector
+            .reflect_costly_success_on_turn(
+                &store,
+                "s-costly",
+                &[
+                    CostlySuccessReason::RecoveredToolError,
+                    CostlySuccessReason::UserCorrection,
+                ],
+                &history,
+                Vec::new(),
+            )
+            .await
+            .expect("reflect");
+        let expected = ReflectionTrigger::CostlySuccess {
+            reasons: vec![
+                CostlySuccessReason::RecoveredToolError,
+                CostlySuccessReason::UserCorrection,
+            ],
+        };
+        assert_eq!(reflection.trigger, expected);
+        assert_ne!(
+            reflection.trigger,
+            ReflectionTrigger::TurnOutcome { outcome: "failure" },
+            "costly success must never be stored as failure"
+        );
+        // Store round-trip (trigger_json) restores the same trigger.
+        let listed = store.list_reflections("s-costly", 10).expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].trigger, expected);
+        assert!(listed[0].text.contains("Recovered by switching tools"));
     }
 
     #[test]
