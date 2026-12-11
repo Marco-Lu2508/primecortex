@@ -126,6 +126,13 @@ impl OpenAiCompatibleProvider {
                 })
             })
             .collect();
+        // `stream_options.include_usage` is load-bearing, not
+        // decoration: without it the wire emits no usage at all in
+        // streaming mode and every downstream token counter stays
+        // honestly `None`. With it, usage arrives on a final chunk
+        // with an empty `choices` array (parsed in `parse_chunk`).
+        // This body always streams (`"stream": true`), so the option
+        // always belongs here; there is no non-streaming variant.
         let mut body = serde_json::json!({
             "model": self.cfg.model,
             "messages": messages,
@@ -249,14 +256,63 @@ fn message_to_wire(m: &Message) -> serde_json::Value {
     v
 }
 
-/// Parse one SSE `data:` payload into provider events, updating the
-/// partial-tool-call assembly table keyed by streaming index.
-fn parse_chunk(
-    payload: &str,
-    assembling: &mut HashMap<i64, (String, String, String)>,
-) -> Vec<Result<ProviderEvent>> {
-    if payload.trim() == "[DONE]" {
-        return assembling
+/// Token counts carried by one chunk's `usage` object, when
+/// present. `(None, None)` when the chunk has no usage object (or
+/// it is `null`, as on the finish chunk of an `include_usage`
+/// stream) — absent usage stays honest `None` downstream, never a
+/// fabricated zero.
+fn usage_tokens(usage: Option<&serde_json::Value>) -> (Option<u32>, Option<u32>) {
+    let token = |key: &str| {
+        usage
+            .and_then(|u| u.get(key))
+            .and_then(|x| x.as_u64())
+            .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+    };
+    (token("prompt_tokens"), token("completion_tokens"))
+}
+
+/// A `Done` whose emission is deferred until its usage is known.
+///
+/// With `stream_options.include_usage` the wire sends the finish
+/// chunk (usage `null`) and then a *separate* final chunk with an
+/// empty `choices` array carrying the usage. Emitting `Done` at the
+/// finish chunk would lose that usage forever — consumers stop at
+/// the first `Done` — so the finish is remembered here and emitted
+/// once the usage chunk (or `[DONE]` / EOF, for wires that strip
+/// usage despite the request) settles it. `finish_reason` is `""`
+/// when only a usage chunk has been seen so far: unknown stays
+/// unknown, never upgraded to a fabricated `"stop"`.
+#[derive(Debug)]
+struct PendingDone {
+    finish_reason: String,
+    prompt_tokens: Option<u32>,
+    completion_tokens: Option<u32>,
+}
+
+impl PendingDone {
+    fn into_event(self) -> ProviderEvent {
+        ProviderEvent::Done {
+            finish_reason: self.finish_reason,
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+        }
+    }
+}
+
+/// Per-stream chunk-parser state: partial tool-call assembly plus
+/// the deferred-`Done` slot described on [`PendingDone`]. Exactly
+/// one `Done` is ever emitted per stream (`done_emitted` guards
+/// duplicate terminal/usage chunks from double-counting).
+#[derive(Debug, Default)]
+struct ChunkParserState {
+    assembling: HashMap<i64, (String, String, String)>,
+    pending_done: Option<PendingDone>,
+    done_emitted: bool,
+}
+
+impl ChunkParserState {
+    fn drain_tool_calls(&mut self) -> Vec<Result<ProviderEvent>> {
+        self.assembling
             .drain()
             .map(|(_, (id, name, args))| {
                 Ok(ProviderEvent::ToolCall(ToolCallRequest {
@@ -265,44 +321,114 @@ fn parse_chunk(
                     arguments: parse_tool_arguments(&args),
                 }))
             })
-            .collect();
+            .collect()
+    }
+
+    /// Flush at `[DONE]` / EOF: any unflushed tool calls first
+    /// (they must precede `Done`), then the deferred `Done` if one
+    /// is pending. A pending `Done` without usage keeps its honest
+    /// `None` counts — a router that strips usage despite
+    /// `include_usage` leaves `None`, never an estimate.
+    fn flush_pending_done(&mut self) -> Vec<Result<ProviderEvent>> {
+        let mut events = self.drain_tool_calls();
+        if !self.done_emitted
+            && let Some(pending) = self.pending_done.take()
+        {
+            self.done_emitted = true;
+            events.push(Ok(pending.into_event()));
+        }
+        events
+    }
+}
+
+/// Parse one SSE `data:` payload into provider events, updating
+/// the partial-tool-call assembly table keyed by streaming index
+/// and the deferred-`Done` state.
+fn parse_chunk(payload: &str, state: &mut ChunkParserState) -> Vec<Result<ProviderEvent>> {
+    if payload.trim() == "[DONE]" {
+        return state.flush_pending_done();
     }
     let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) else {
         return Vec::new();
     };
-    let mut events = Vec::new();
-    // Usage-only chunks (stream_options.include_usage) may carry no choice.
+    let (prompt_tokens, completion_tokens) = usage_tokens(v.get("usage"));
+    let has_usage = prompt_tokens.is_some() || completion_tokens.is_some();
     if let Some(finish) = v
         .pointer("/choices/0/finish_reason")
         .and_then(|x| x.as_str())
     {
-        let usage = v.get("usage");
         // Assembled tool calls go out BEFORE `Done`: `Done` means the
         // model turn is finished, so consumers that stop at `Done`
         // must already hold every call of this step.
-        for (_, (id, name, args)) in assembling.drain() {
-            events.push(Ok(ProviderEvent::ToolCall(ToolCallRequest {
-                id,
-                name,
-                arguments: parse_tool_arguments(&args),
-            })));
+        let mut events = state.drain_tool_calls();
+        if state.done_emitted {
+            return events;
         }
-        events.push(Ok(ProviderEvent::Done {
-            finish_reason: canonical_finish_reason(finish),
-            prompt_tokens: usage
-                .and_then(|u| u.get("prompt_tokens"))
-                .and_then(|x| x.as_u64())
-                .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
-            completion_tokens: usage
-                .and_then(|u| u.get("completion_tokens"))
-                .and_then(|x| x.as_u64())
-                .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
-        }));
+        let finish_reason = canonical_finish_reason(finish);
+        // A usage-only chunk seen earlier (non-spec order) may
+        // already have supplied (part of) the usage.
+        let prior = state.pending_done.take();
+        let prompt_tokens = prompt_tokens.or_else(|| prior.as_ref().and_then(|p| p.prompt_tokens));
+        let completion_tokens =
+            completion_tokens.or_else(|| prior.as_ref().and_then(|p| p.completion_tokens));
+        if prompt_tokens.is_some() && completion_tokens.is_some() {
+            // Usage rode along on the finish chunk itself: emit now.
+            state.done_emitted = true;
+            events.push(Ok(ProviderEvent::Done {
+                finish_reason,
+                prompt_tokens,
+                completion_tokens,
+            }));
+        } else {
+            // No (complete) usage yet — defer `Done` until the
+            // final usage chunk, `[DONE]`, or EOF settles it.
+            state.pending_done = Some(PendingDone {
+                finish_reason,
+                prompt_tokens,
+                completion_tokens,
+            });
+        }
         return events;
     }
+    // Usage-only final chunk (`stream_options.include_usage`): no
+    // choice, but a usage object. This is the chunk the old parser
+    // silently skipped, losing all token accounting on streams
+    // where the finish chunk carries `usage: null`.
+    if v.pointer("/choices/0").is_none() && has_usage {
+        if state.done_emitted {
+            // Duplicate final usage after `Done` already went out:
+            // absorb it so the stream still yields exactly one
+            // `Done` (no double-counting downstream).
+            return Vec::new();
+        }
+        return match state.pending_done.take() {
+            Some(mut pending) => {
+                pending.prompt_tokens = prompt_tokens.or(pending.prompt_tokens);
+                pending.completion_tokens = completion_tokens.or(pending.completion_tokens);
+                let mut events = state.drain_tool_calls();
+                state.done_emitted = true;
+                events.push(Ok(pending.into_event()));
+                events
+            }
+            None => {
+                // Usage before any finish chunk (non-spec order) or
+                // a lone usage chunk: remember it and let the later
+                // finish / `[DONE]` / EOF flush emit the single
+                // `Done`. The finish stays `""` (unknown) until a
+                // real finish chunk replaces it — never `"stop"`.
+                state.pending_done = Some(PendingDone {
+                    finish_reason: String::new(),
+                    prompt_tokens,
+                    completion_tokens,
+                });
+                Vec::new()
+            }
+        };
+    }
     let Some(choice) = v.pointer("/choices/0") else {
-        return events;
+        return Vec::new();
     };
+    let mut events = Vec::new();
     if let Some(reasoning) = choice
         .pointer("/delta/reasoning_content")
         .and_then(|x| x.as_str())
@@ -321,7 +447,8 @@ fn parse_chunk(
     {
         for call in calls {
             let idx = call.get("index").and_then(|i| i.as_i64()).unwrap_or(0);
-            let entry = assembling
+            let entry = state
+                .assembling
                 .entry(idx)
                 .or_insert_with(|| (String::new(), String::new(), String::new()));
             if let Some(id) = call.pointer("/id").and_then(|x| x.as_str()) {
@@ -361,7 +488,7 @@ type ByteStreamItem = std::result::Result<bytes::Bytes, reqwest::Error>;
 type SseState = (
     Pin<Box<dyn Stream<Item = ByteStreamItem> + Send>>,
     String,
-    HashMap<i64, (String, String, String)>,
+    ChunkParserState,
     std::collections::VecDeque<Result<ProviderEvent>>,
 );
 
@@ -372,20 +499,20 @@ fn sse_stream(
         (
             Box::pin(byte_stream) as Pin<Box<dyn Stream<Item = ByteStreamItem> + Send>>,
             String::new(),
-            HashMap::<i64, (String, String, String)>::new(),
+            ChunkParserState::default(),
             std::collections::VecDeque::new(),
         ),
-        |(mut inner, mut buffer, mut assembling, mut pending): SseState| async move {
+        |(mut inner, mut buffer, mut parser, mut pending): SseState| async move {
             loop {
                 if let Some(ev) = pending.pop_front() {
-                    return Some((ev, (inner, buffer, assembling, pending)));
+                    return Some((ev, (inner, buffer, parser, pending)));
                 }
                 if let Some(pos) = buffer.find("\n\n") {
                     let frame = buffer[..pos].to_owned();
                     buffer.drain(..pos + 2);
                     for line in frame.lines() {
                         if let Some(data) = line.strip_prefix("data:") {
-                            pending.extend(parse_chunk(data.trim(), &mut assembling));
+                            pending.extend(parse_chunk(data.trim(), &mut parser));
                         }
                     }
                     continue;
@@ -400,7 +527,7 @@ fn sse_stream(
                                 status: None,
                                 message: format!("stream error: {e}"),
                             }),
-                            (inner, buffer, assembling, pending),
+                            (inner, buffer, parser, pending),
                         ));
                     }
                     None => {
@@ -408,13 +535,22 @@ fn sse_stream(
                             let rest = std::mem::take(&mut buffer);
                             for line in rest.lines() {
                                 if let Some(data) = line.strip_prefix("data:") {
-                                    pending.extend(parse_chunk(data.trim(), &mut assembling));
+                                    pending.extend(parse_chunk(data.trim(), &mut parser));
                                 }
                             }
                             continue;
                         }
                         if pending.is_empty() {
-                            return None;
+                            // EOF flush: a stream that ends without
+                            // `[DONE]` (or without the usage chunk)
+                            // must still yield its deferred `Done`
+                            // and any unflushed tool calls instead
+                            // of silently dropping them.
+                            let flushed = parser.flush_pending_done();
+                            if flushed.is_empty() {
+                                return None;
+                            }
+                            pending.extend(flushed);
                         }
                     }
                 }
@@ -539,15 +675,15 @@ mod tests {
 
     #[test]
     fn parses_text_and_done_chunks() {
-        let mut asm = HashMap::new();
+        let mut state = ChunkParserState::default();
         let evts = parse_chunk(
             r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}"#,
-            &mut asm,
+            &mut state,
         );
         assert_eq!(evts.len(), 1);
         let evts = parse_chunk(
             r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#,
-            &mut asm,
+            &mut state,
         );
         assert_eq!(evts.len(), 1);
         assert!(matches!(
@@ -561,20 +697,135 @@ mod tests {
     }
 
     #[test]
-    fn assembles_tool_call_fragments() {
-        let mut asm = HashMap::new();
-        parse_chunk(
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"fs.read","arguments":"{\"path\":"}}]},"finish_reason":null}]}"#,
-            &mut asm,
+    fn build_body_requests_streaming_usage() {
+        // Pins the request side of the token fix: without
+        // `stream_options.include_usage` a streaming wire sends no
+        // usage at all, so removing the field must fail here.
+        let p = test_provider("http://127.0.0.1:9/v1".to_owned());
+        let req = CompletionRequest {
+            system: String::new(),
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            reasoning_effort: "max".to_owned(),
+            max_tokens: None,
+            response_format: None,
+        };
+        let body = p.build_body(&req);
+        assert_eq!(body["stream"], serde_json::json!(true));
+        assert_eq!(
+            body["stream_options"],
+            serde_json::json!({ "include_usage": true })
+        );
+    }
+
+    #[test]
+    fn final_empty_choices_usage_chunk_supplies_done_usage() {
+        // The `include_usage` wire shape: finish chunk with
+        // `usage: null`, then a final chunk with empty `choices`
+        // carrying the usage. The old parser skipped the second
+        // chunk (and had already emitted a usage-less `Done`).
+        let mut state = ChunkParserState::default();
+        let evts = parse_chunk(
+            r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":null}],"usage":null}"#,
+            &mut state,
+        );
+        assert_eq!(evts.len(), 1);
+        let evts = parse_chunk(
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":null}"#,
+            &mut state,
+        );
+        assert!(
+            evts.is_empty(),
+            "Done deferred until usage settles: {evts:?}"
         );
         let evts = parse_chunk(
+            r#"{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7}}"#,
+            &mut state,
+        );
+        assert_eq!(evts.len(), 1, "{evts:?}");
+        assert!(matches!(
+            &evts[0],
+            Ok(ProviderEvent::Done {
+                finish_reason,
+                prompt_tokens: Some(11),
+                completion_tokens: Some(7),
+            }) if finish_reason == "stop"
+        ));
+        // `[DONE]` after the usage chunk must not emit a second Done.
+        let evts = parse_chunk("[DONE]", &mut state);
+        assert!(evts.is_empty(), "exactly one Done per stream: {evts:?}");
+    }
+
+    #[test]
+    fn finish_without_usage_stays_honest_none_at_done_sentinel() {
+        // A router that strips usage despite `include_usage`: the
+        // deferred Done flushes at `[DONE]` with honest `None`
+        // counts — never estimated, never zero-filled.
+        let mut state = ChunkParserState::default();
+        let evts = parse_chunk(
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            &mut state,
+        );
+        assert!(evts.is_empty(), "Done deferred: {evts:?}");
+        let evts = parse_chunk("[DONE]", &mut state);
+        assert_eq!(evts.len(), 1, "{evts:?}");
+        assert!(matches!(
+            &evts[0],
+            Ok(ProviderEvent::Done {
+                finish_reason,
+                prompt_tokens: None,
+                completion_tokens: None,
+            }) if finish_reason == "stop"
+        ));
+    }
+
+    #[test]
+    fn lone_usage_chunk_is_never_upgraded_to_stop() {
+        // A usage chunk with no preceding finish chunk carries no
+        // finish information: it is remembered, and the flushed
+        // Done keeps finish_reason "" (unknown), never "stop".
+        let mut state = ChunkParserState::default();
+        let evts = parse_chunk(
+            r#"{"usage":{"prompt_tokens":5,"completion_tokens":2}}"#,
+            &mut state,
+        );
+        assert!(evts.is_empty(), "no finish seen yet: {evts:?}");
+        let evts = parse_chunk("[DONE]", &mut state);
+        assert_eq!(evts.len(), 1, "{evts:?}");
+        assert!(matches!(
+            &evts[0],
+            Ok(ProviderEvent::Done {
+                finish_reason,
+                prompt_tokens: Some(5),
+                completion_tokens: Some(2),
+            }) if finish_reason.is_empty()
+        ));
+    }
+
+    #[test]
+    fn assembles_tool_call_fragments() {
+        let mut state = ChunkParserState::default();
+        parse_chunk(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"fs.read","arguments":"{\"path\":"}}]},"finish_reason":null}]}"#,
+            &mut state,
+        );
+        let mut evts = parse_chunk(
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.txt\"}"}}]},"finish_reason":"tool_calls"}]}"#,
-            &mut asm,
+            &mut state,
         );
         assert!(
             evts.iter()
                 .any(|e| matches!(e, Ok(ProviderEvent::ToolCall(_))))
         );
+        // The finish chunk carried no usage, so `Done` is deferred
+        // until the `[DONE]` sentinel flushes it.
+        assert!(
+            !evts
+                .iter()
+                .any(|e| matches!(e, Ok(ProviderEvent::Done { .. }))),
+            "Done must wait for the usage settle: {evts:?}"
+        );
+        evts.extend(parse_chunk("[DONE]", &mut state));
         // ToolCall precedes Done (Done = turn finished), with the
         // canonical tool-terminal reason.
         let call_pos = evts
@@ -594,14 +845,14 @@ mod tests {
 
     #[test]
     fn truncated_tool_arguments_are_marked_not_null() {
-        let mut asm = HashMap::new();
+        let mut state = ChunkParserState::default();
         parse_chunk(
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"fs.read","arguments":"{\"path\":"}}]},"finish_reason":null}]}"#,
-            &mut asm,
+            &mut state,
         );
         let evts = parse_chunk(
             r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
-            &mut asm,
+            &mut state,
         );
         let call = evts.iter().find_map(|e| match e {
             Ok(ProviderEvent::ToolCall(c)) => Some(c.clone()),
@@ -754,6 +1005,49 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[tokio::test]
+    async fn stream_final_usage_chunk_reaches_done() {
+        // `include_usage` wire shape over real SSE framing: finish
+        // chunk with `usage: null`, final empty-`choices` chunk
+        // carrying usage, then `[DONE]`. Exactly one `Done` must
+        // carry the final chunk's usage.
+        let hits = Arc::new(Mutex::new(0u32));
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":null}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n";
+        let base = serve_once(Arc::clone(&hits), 0, 500, sse, "text/event-stream").await;
+        let p = test_provider(base);
+        let req = CompletionRequest {
+            system: String::new(),
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            reasoning_effort: "max".to_owned(),
+            max_tokens: None,
+            response_format: None,
+        };
+        let mut s = p.stream(req).await.expect("stream");
+        let mut events = Vec::new();
+        while let Some(ev) = s.next().await {
+            events.push(ev.expect("event"));
+        }
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ProviderEvent::TextDelta(t) if t == "hi"))
+        );
+        let dones: Vec<&ProviderEvent> = events
+            .iter()
+            .filter(|e| matches!(e, ProviderEvent::Done { .. }))
+            .collect();
+        assert_eq!(dones.len(), 1, "exactly one Done: {events:?}");
+        assert!(matches!(
+            dones[0],
+            ProviderEvent::Done {
+                finish_reason,
+                prompt_tokens: Some(11),
+                completion_tokens: Some(7),
+            } if finish_reason == "stop"
+        ));
     }
 
     #[tokio::test]
