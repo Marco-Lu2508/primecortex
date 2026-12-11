@@ -481,14 +481,17 @@ mod host_fs_transport_tests {
             .expect("write initialize");
         // Sequential round-trips (like a real client): session/new
         // answer first, then the prompt (the transport dispatches
-        // requests concurrently, so pipelining would race).
+        // requests concurrently, so pipelining would race). The
+        // bytes read here (initialize + session/new answers) are
+        // kept: the hostFs assertion below inspects them.
+        let mut got = String::new();
         client_write_end
             .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/new\",\"params\":{\"sessionId\":\"s1\",\"cwd\":\"/ws\"}}\n")
             .await
             .expect("write session/new");
         {
             let mut buf = vec![0u8; 8192];
-            let mut got = String::new();
+            got.clear();
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
             while !got.contains("\"id\":9") {
                 assert!(
@@ -519,7 +522,7 @@ mod host_fs_transport_tests {
                 .into_iter()
                 .collect(),
         );
-        let mut collected = String::new();
+        let mut collected = got.clone();
         let mut answered = false;
         let mut done = false;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
