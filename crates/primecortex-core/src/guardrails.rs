@@ -76,13 +76,40 @@ impl Default for Guardrails {
 
 impl Guardrails {
     /// Decide whether `def` may run at `step` (0-based) after `repeats`
-    /// identical consecutive calls.
+    /// identical consecutive calls. Argument-blind variant kept for
+    /// existing callers; prefer [`Guardrails::decide_with_args`] so
+    /// sensitive-path approvals (below) can fire.
     #[must_use]
     pub fn decide(&self, def: &ToolDefinition, step: usize, repeats: usize) -> GuardrailDecision {
+        self.decide_with_args(def, None, step, repeats)
+    }
+
+    /// Argument-aware decision: like [`Guardrails::decide`], plus a
+    /// mutating filesystem tool (`fs.*` with `mutates`) whose path
+    /// argument lands under `.git/` or `.primecortex/checkpoints/`
+    /// always needs a human yes ([`GuardrailDecision::NeedsApproval`]),
+    /// even though the tool definition itself is approval-free. A
+    /// repo config (`.git/config`) or a checkpoint snapshot must never
+    /// be writable on the model's say-so alone — that chain
+    /// (write `.git/config` + unapproved `git.status`) would otherwise
+    /// be approval-free code execution. Path matching is lexical
+    /// (`.`/`..` folded, both separators); symlink-based detours are
+    /// the resolver's job, this is the approval layer on top.
+    #[must_use]
+    pub fn decide_with_args(
+        &self,
+        def: &ToolDefinition,
+        arguments: Option<&serde_json::Value>,
+        step: usize,
+        repeats: usize,
+    ) -> GuardrailDecision {
         if step >= self.max_steps || repeats >= self.max_repeats {
             return GuardrailDecision::Deny;
         }
         if def.requires_approval {
+            return GuardrailDecision::NeedsApproval;
+        }
+        if def.mutates && arguments.is_some_and(|args| sensitive_path_in_args(&def.name, args)) {
             return GuardrailDecision::NeedsApproval;
         }
         GuardrailDecision::Allow
@@ -413,6 +440,56 @@ pub fn path_is_outside_workspace(cwd: &str, raw_path: &str) -> bool {
     target[..base.len()] != base[..]
 }
 
+/// Whether a lexical path argument names a sensitive workspace area:
+/// anywhere under a `.git/` directory, or under
+/// `.primecortex/checkpoints/`. Both `/` and `\` separators count;
+/// `.`/`..` segments are folded first, so `foo/../.git/config` is
+/// caught while `.git/../notes.txt` (which folds outside `.git`) is
+/// not. Absolute paths are caught by the same component scan (the
+/// workspace prefix is irrelevant — a `.git` component anywhere on
+/// the way is sensitive). Pure path math, no I/O.
+#[must_use]
+pub fn path_is_sensitive_workspace_path(raw_path: &str) -> bool {
+    let normalized = raw_path.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in normalized.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        if seg == ".." {
+            parts.pop();
+        } else {
+            parts.push(seg);
+        }
+    }
+    if parts.contains(&".git") {
+        return true;
+    }
+    parts
+        .windows(2)
+        .any(|w| w[0] == ".primecortex" && w[1] == "checkpoints")
+}
+
+/// Whether `args` for tool `tool` carries a sensitive path (above)
+/// in its `path` argument or any entry of a `paths` array. Only
+/// `fs.*` tools are classified here; the caller additionally
+/// requires `mutates`.
+#[must_use]
+pub fn sensitive_path_in_args(tool: &str, args: &serde_json::Value) -> bool {
+    if !tool.starts_with("fs.") {
+        return false;
+    }
+    if let Some(path) = args.get("path").and_then(serde_json::Value::as_str)
+        && path_is_sensitive_workspace_path(path)
+    {
+        return true;
+    }
+    if let Some(paths) = args.get("paths").and_then(serde_json::Value::as_array) {
+        return paths
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .any(path_is_sensitive_workspace_path);
+    }
+    false
+}
+
 /// Per-turn provenance flags driving the trifecta rule.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TurnProvenance {
@@ -651,6 +728,74 @@ mod tests {
         assert_eq!(g.decide(&def(true), 0, 0), GuardrailDecision::NeedsApproval);
         assert_eq!(g.decide(&def(false), 0, 0), GuardrailDecision::Allow);
         assert_eq!(g.decide(&def(false), 25, 0), GuardrailDecision::Deny);
+    }
+
+    fn fs_def(name: &str, mutates: bool) -> ToolDefinition {
+        ToolDefinition {
+            name: name.into(),
+            description: "d".into(),
+            parameters: serde_json::json!({}),
+            requires_approval: false,
+            mutates,
+        }
+    }
+
+    #[test]
+    fn sensitive_git_and_checkpoint_paths_need_approval_for_mutating_fs_tools() {
+        let g = Guardrails::default();
+        let write = fs_def("fs.write", true);
+        for path in [
+            ".git/config",
+            "./.git/config",
+            ".git/hooks/pre-commit",
+            "sub/../.git/config",
+            "/tmp/ws/.git/config",
+            ".primecortex/checkpoints/sess/1/entries/secret",
+            "a/.primecortex/checkpoints/x",
+            ".primecortex\\checkpoints\\x",
+        ] {
+            let args = serde_json::json!({"path": path, "content": "x"});
+            assert_eq!(
+                g.decide_with_args(&write, Some(&args), 0, 0),
+                GuardrailDecision::NeedsApproval,
+                "fs.write {path:?} must need approval"
+            );
+            assert!(sensitive_path_in_args("fs.write", &args), "{path:?}");
+            assert!(path_is_sensitive_workspace_path(path), "{path:?}");
+        }
+        // Ordinary workspace paths stay approval-free (the coding
+        // core), as do folds that leave the sensitive area again.
+        for path in ["src/main.rs", ".git/../notes.txt", ".primecortex/other/x"] {
+            let args = serde_json::json!({"path": path, "content": "x"});
+            assert_eq!(
+                g.decide_with_args(&write, Some(&args), 0, 0),
+                GuardrailDecision::Allow,
+                "fs.write {path:?} must stay allowed"
+            );
+        }
+        // Read-only fs tools and non-fs tools are not gated by this
+        // rule even on sensitive paths (confinement/read policy is
+        // separate); non-mutating defs never trigger it.
+        let read = fs_def("fs.read", false);
+        let args = serde_json::json!({"path": ".git/config"});
+        assert_eq!(
+            g.decide_with_args(&read, Some(&args), 0, 0),
+            GuardrailDecision::Allow
+        );
+        assert!(!sensitive_path_in_args("git.commit", &args));
+        // `paths` arrays are scanned too.
+        let args = serde_json::json!({"paths": ["ok.txt", ".git/config"]});
+        assert!(sensitive_path_in_args("fs.write", &args));
+        // Budget denies still win over the sensitive-path approval.
+        assert_eq!(
+            g.decide_with_args(
+                &write,
+                Some(&serde_json::json!({"path": ".git/config"})),
+                25,
+                0
+            ),
+            GuardrailDecision::Deny
+        );
     }
 
     #[test]

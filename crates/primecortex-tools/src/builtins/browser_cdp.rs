@@ -11,16 +11,23 @@
 //!
 //! Honest limits: one page per call (fresh browser process, killed and
 //! reaped after the call); no screenshots, no interaction, no cookie
-//! persistence. The SSRF guard of `web.fetch` applies to the start URL
-//! (redirects inside the browser are the renderer's, not re-guarded —
-//! documented residual risk, same class as `web_http`).
+//! persistence (scrubbed env + ephemeral `--user-data-dir` profile per
+//! call). The start URL is SSRF-guarded before launch, but Chromium
+//! resolves DNS itself and browser-internal redirects/subresources
+//! are **not** re-guarded or pinned like `web.fetch` — a public
+//! hostname resolving to a private address remains a documented
+//! residual risk (see the tool description).
 
 use super::path::truncate_middle;
+use super::scrubbed_env;
 use super::web_http::{guard_url, parse_http_url};
 use crate::{Tool, ToolContext};
 use async_trait::async_trait;
 use futures::{SinkExt, StreamExt};
 use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -69,64 +76,127 @@ pub(crate) fn page_ws_url(list: &serde_json::Value) -> Option<String> {
 }
 
 /// `browser.fetch` — JS-rendered fetch via local headless Chromium/CDP.
+///
+/// The production tool is a unit struct: no `allow_private_localhost`
+/// argument exists (a supplied one is ignored). Before Chromium is
+/// launched, the start URL passes the same lexical SSRF guard as
+/// `web.fetch` (`guard_url` with `allow_private=false`): `localhost`,
+/// `.local`/`.internal` names, non-global IP literals and
+/// non-80/443 ports are refused.
+///
+/// Honest residual DNS risk (unlike `web.fetch`, which pins DNS):
+/// Chromium resolves hostnames itself, so a *public-looking* name
+/// that resolves to a private/loopback address, and any redirect,
+/// subresource or script-initiated request inside the renderer,
+/// are **not** re-checked. The env scrub + ephemeral profile below
+/// limit what a hostile page can reach, but browser.fetch is not
+/// equivalent to web.fetch's pinned SSRF posture.
 pub struct BrowserFetchTool;
+
+impl BrowserFetchTool {
+    /// Test-only constructor: widens the start-URL lexical guard so
+    /// loopback fixture servers can be rendered. Never wired into
+    /// `builtin_registry`, unreachable from tool arguments.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn for_test_allow_private() -> BrowserFetchToolTestInner {
+        BrowserFetchToolTestInner {
+            allow_private: true,
+        }
+    }
+}
+
+/// Test-only `browser.fetch` (see [`BrowserFetchTool::for_test_allow_private`]).
+#[cfg(test)]
+pub(crate) struct BrowserFetchToolTestInner {
+    allow_private: bool,
+}
+
+fn browser_fetch_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: "browser.fetch".to_owned(),
+        description: "Fetch a URL through a real headless Chromium (JavaScript rendering \
+             via CDP) and return the rendered text (innerText + title). Requires a local \
+             Chromium binary named by PRIMECORTEX_CHROMIUM; without it this tool honestly \
+             returns Unsupported — use web.fetch for static pages. The start URL is \
+             SSRF-guarded before launch (private/loopback hostnames and IP literals \
+             and non-80/443 ports are refused); there is no argument to lift this. \
+             RESIDUAL RISK: Chromium resolves DNS itself and redirects/subresources \
+             inside the page are not re-guarded — a public hostname resolving to a \
+             private address can still be reached by the renderer, unlike the \
+             DNS pinning of web.fetch. Chromium runs with a scrubbed environment \
+             and an ephemeral per-call profile (no operator cookies/logins)."
+            .to_owned(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "http(s) URL to render in a browser."},
+                "timeout_seconds": {"type": "integer", "description": "Total budget in seconds (default 30, max 120)."}
+            },
+            "required": ["url"],
+            "additionalProperties": false
+        }),
+        requires_approval: false,
+        mutates: false,
+    }
+}
+
+/// Shared `browser.fetch` run; `allow_private` is an internal seam
+/// (production `false`, `#[cfg(test)]` constructors `true`). The
+/// lexical guard runs before any Chromium launch in both cases.
+async fn run_browser_fetch(
+    arguments: serde_json::Value,
+    allow_private: bool,
+) -> Result<ToolOutput> {
+    let url = super::path::required_string(&arguments, "url")?;
+    let timeout_secs = super::path::optional_usize(&arguments, "timeout_seconds")?
+        .unwrap_or(DEFAULT_TIMEOUT_SECS as usize)
+        .clamp(1, MAX_TIMEOUT_SECS as usize) as u64;
+
+    let parsed = parse_http_url(&url)?;
+    guard_url(&parsed, allow_private)?;
+    let target = parsed.to_string();
+
+    let binary = configured_chromium()?;
+    let budget = Duration::from_secs(timeout_secs);
+    let rendered = tokio::time::timeout(budget, fetch_rendered(&binary, &target, budget))
+        .await
+        .map_err(|_| {
+            PrimeCortexError::Tool(format!(
+                "browser.fetch: timed out after {timeout_secs}s rendering {url}"
+            ))
+        })??;
+
+    let (content, truncated) = truncate_middle(&rendered.text, MAX_CONTENT_CHARS);
+    Ok(ToolOutput::ok(serde_json::json!({
+        "url": target,
+        "title": rendered.title,
+        "content": content,
+        "truncated": truncated,
+        "engine": "chromium-cdp",
+    })))
+}
 
 #[async_trait]
 impl Tool for BrowserFetchTool {
     fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: "browser.fetch".to_owned(),
-            description: "Fetch a URL through a real headless Chromium (JavaScript rendering \
-                 via CDP) and return the rendered text (innerText + title). Requires a local \
-                 Chromium binary named by PRIMECORTEX_CHROMIUM; without it this tool honestly \
-                 returns Unsupported — use web.fetch for static pages. SSRF guard applies \
-                 (allow_private_localhost for local tests only)."
-                .to_owned(),
-            parameters: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "url": {"type": "string", "description": "http(s) URL to render in a browser."},
-                    "timeout_seconds": {"type": "integer", "description": "Total budget in seconds (default 30, max 120)."},
-                    "allow_private_localhost": {"type": "boolean", "description": "Allow private/loopback targets (default false; for local tests only)."}
-                },
-                "required": ["url"],
-                "additionalProperties": false
-            }),
-            requires_approval: false,
-            mutates: false,
-        }
+        browser_fetch_definition()
     }
 
     async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
-        let url = super::path::required_string(&arguments, "url")?;
-        let timeout_secs = super::path::optional_usize(&arguments, "timeout_seconds")?
-            .unwrap_or(DEFAULT_TIMEOUT_SECS as usize)
-            .clamp(1, MAX_TIMEOUT_SECS as usize) as u64;
-        let allow_private =
-            super::path::optional_bool(&arguments, "allow_private_localhost", false)?;
+        run_browser_fetch(arguments, false).await
+    }
+}
 
-        let parsed = parse_http_url(&url)?;
-        guard_url(&parsed, allow_private)?;
-        let target = parsed.to_string();
+#[cfg(test)]
+#[async_trait]
+impl Tool for BrowserFetchToolTestInner {
+    fn definition(&self) -> ToolDefinition {
+        browser_fetch_definition()
+    }
 
-        let binary = configured_chromium()?;
-        let budget = Duration::from_secs(timeout_secs);
-        let rendered = tokio::time::timeout(budget, fetch_rendered(&binary, &target, budget))
-            .await
-            .map_err(|_| {
-                PrimeCortexError::Tool(format!(
-                    "browser.fetch: timed out after {timeout_secs}s rendering {url}"
-                ))
-            })??;
-
-        let (content, truncated) = truncate_middle(&rendered.text, MAX_CONTENT_CHARS);
-        Ok(ToolOutput::ok(serde_json::json!({
-            "url": target,
-            "title": rendered.title,
-            "content": content,
-            "truncated": truncated,
-            "engine": "chromium-cdp",
-        })))
+    async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        run_browser_fetch(arguments, self.allow_private).await
     }
 }
 
@@ -157,33 +227,87 @@ struct Rendered {
     text: String,
 }
 
+static PROFILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Fresh per-call Chromium profile directory (under the system temp
+/// dir; caller creates and later removes it). Unpredictable enough
+/// (pid + counter + nanos) that a co-tenant cannot pre-plant a
+/// symlink farm for the next call.
+pub(crate) fn ephemeral_profile_dir() -> PathBuf {
+    let seq = PROFILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "primecortex-browser-{}-{seq}-{nanos}",
+        std::process::id()
+    ))
+}
+
+/// Chromium argv (pure; unit-tested). The `--user-data-dir` points at
+/// the ephemeral per-call profile: no operator cookies, logins,
+/// local storage or autofill are ever visible to (or written by)
+/// the rendered page, and the profile is deleted after the call.
+pub(crate) fn chromium_argv(binary: &str, port: u16, profile_dir: &Path) -> Vec<String> {
+    vec![
+        binary.to_owned(),
+        "--headless=new".to_owned(),
+        "--disable-gpu".to_owned(),
+        "--no-sandbox".to_owned(),
+        "--mute-audio".to_owned(),
+        format!("--remote-debugging-port={port}"),
+        "--remote-debugging-address=127.0.0.1".to_owned(),
+        format!("--user-data-dir={}", profile_dir.to_string_lossy()),
+        "about:blank".to_owned(),
+    ]
+}
+
+/// Environment handed to Chromium (pure-ish: reads the scrubbed
+/// parent env): secret-looking and `PRIMECORTEX_*`/`DIRIGENT_*`
+/// variables are stripped by [`scrubbed_env`], and `HOME` is pinned
+/// to the ephemeral profile so Chromium cannot fall back to the
+/// operator's real `~/.config` when the profile flag is ignored by
+/// some build.
+pub(crate) fn chromium_env(profile_dir: &Path) -> HashMap<String, String> {
+    let mut env = scrubbed_env();
+    let home = profile_dir.to_string_lossy().into_owned();
+    env.insert("HOME".to_owned(), home.clone());
+    env.insert("XDG_CACHE_HOME".to_owned(), format!("{home}/.cache"));
+    env.insert("XDG_CONFIG_HOME".to_owned(), format!("{home}/.config"));
+    env
+}
+
 /// Spawn Chromium headless on a free loopback debugging port, discover
 /// the page target, navigate, wait for load, extract text, and kill +
-/// reap the browser process (always, via the guard below).
+/// reap the browser process (always, via the guard below). The
+/// browser gets a scrubbed environment and an ephemeral per-call
+/// profile that is removed afterwards.
 async fn fetch_rendered(binary: &str, target: &str, budget: Duration) -> Result<Rendered> {
     let port = free_port().await?;
-    let mut child = tokio::process::Command::new(binary)
-        .args([
-            "--headless=new",
-            "--disable-gpu",
-            "--no-sandbox",
-            "--mute-audio",
-            &format!("--remote-debugging-port={port}"),
-            "--remote-debugging-address=127.0.0.1",
-            "about:blank",
-        ])
+    let profile_dir = ephemeral_profile_dir();
+    tokio::fs::create_dir_all(&profile_dir).await.map_err(|e| {
+        PrimeCortexError::Tool(format!("browser.fetch: create ephemeral profile: {e}"))
+    })?;
+    let argv = chromium_argv(binary, port, &profile_dir);
+    let mut cmd = tokio::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| {
-            PrimeCortexError::Tool(format!("browser.fetch: cannot spawn {binary:?}: {e}"))
-        })?;
+        .env_clear()
+        .kill_on_drop(true);
+    for (key, value) in chromium_env(&profile_dir) {
+        cmd.env(key, value);
+    }
+    let mut child = cmd.spawn().map_err(|e| {
+        PrimeCortexError::Tool(format!("browser.fetch: cannot spawn {binary:?}: {e}"))
+    })?;
 
     let result = render_over_cdp(port, target, budget).await;
     let _ = child.kill().await;
     let _ = child.wait().await; // reap: no zombie Chromium
+    let _ = tokio::fs::remove_dir_all(&profile_dir).await;
     result
 }
 
@@ -213,6 +337,10 @@ async fn discover_page(port: u16, budget: Duration) -> Result<String> {
             && resp.status().is_success()
             && let Ok(list) = resp.json::<serde_json::Value>().await
             && let Some(ws) = page_ws_url(&list)
+            // Only trust a debugger URL on the exact loopback port we
+            // launched Chromium on (guards the free-port race where a
+            // co-tenant binds the freed port first).
+            && ws.starts_with(&format!("ws://127.0.0.1:{port}/"))
         {
             return Ok(ws);
         }

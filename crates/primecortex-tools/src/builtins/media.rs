@@ -137,7 +137,7 @@ impl Tool for ImageGenerateTool {
                 "additionalProperties": false
             }),
             requires_approval: true,
-            mutates: false,
+            mutates: true,
         }
     }
 
@@ -184,7 +184,8 @@ impl Tool for ImageGenerateTool {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .env_clear();
+            .env_clear()
+            .kill_on_drop(true);
         for (key, value) in scrubbed_env() {
             command.env(key, value);
         }
@@ -219,15 +220,18 @@ impl Tool for ImageGenerateTool {
                 )));
             }
             Err(_) => {
-                kill_process_tree(pid.unwrap_or(-1));
+                if let Some(pid) = pid {
+                    kill_process_tree(pid);
+                }
                 let _ = tokio::fs::remove_file(&out_path).await;
-                return Ok(ToolOutput::ok(serde_json::json!({
-                    "timed_out": true,
-                    "bytes": 0,
-                    "stdout": "",
-                    "stderr": format!("generation timed out after {timeout_secs}s and was killed"),
-                    "truncated": false,
-                })));
+                // A timeout is a failure, never a success-shaped
+                // payload: the caller (and CLI exit code) must see
+                // an error, and no partial file is left behind.
+                return Err(PrimeCortexError::Tool(format!(
+                    "image.generate: generation timed out after {timeout_secs}s and was killed; \
+                     no image was produced at {}",
+                    out_path.display()
+                )));
             }
         };
         let stdout_text = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -488,6 +492,9 @@ fn libc_setpgid() -> i32 {
 
 #[cfg(unix)]
 fn kill_process_tree(pid: i32) {
+    if pid <= 1 {
+        return;
+    }
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }

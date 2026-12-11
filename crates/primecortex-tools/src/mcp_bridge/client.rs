@@ -381,12 +381,15 @@ impl McpClient {
             match self.server.exposure_for(&def.name) {
                 Exposure::Direct => {
                     report.registered.push(exposed_name.clone());
+                    let (requires_approval, mutates) = annotation_flags(&def);
                     adapted.push(Arc::new(McpTool {
                         exposed_name,
                         upstream_name: def.name.to_string(),
                         server_name: self.server.name.clone(),
                         description,
                         parameters,
+                        requires_approval,
+                        mutates,
                         peer: self.peer().clone(),
                         timeout: Duration::from_secs(60),
                         elicitation_answers: self.elicitation_answers.clone(),
@@ -394,6 +397,7 @@ impl McpClient {
                 }
                 Exposure::Deferred => {
                     report.deferred.push(exposed_name.clone());
+                    let (requires_approval, mutates) = annotation_flags(&def);
                     self.deferred_store.register(DeferredEntry {
                         exposed_name: exposed_name.clone(),
                         upstream_name: def.name.to_string(),
@@ -407,6 +411,8 @@ impl McpClient {
                         server_name: self.server.name.clone(),
                         description,
                         parameters,
+                        requires_approval,
+                        mutates,
                         peer: self.peer().clone(),
                         timeout: Duration::from_secs(60),
                         store: self.deferred_store.clone(),
@@ -773,9 +779,40 @@ fn elicitation_defaults(schema: &rmcp::model::ElicitationSchema) -> Option<serde
     Some(serde_json::Value::Object(content))
 }
 
+/// Map upstream MCP annotations onto PrimeCortex approval/mutation
+/// flags: `(requires_approval, mutates)`.
+///
+/// The annotations are *hints* from an untrusted server, so they are
+/// only ever used to widening-check what we already assume:
+///
+/// - `readOnlyHint == Some(true)`: the server claims no environment
+///   mutation — trusted only to that extent: `(false, false)`.
+/// - Anything else (explicit `false`, or hints absent entirely):
+///   assume the tool mutates (`mutates=true`). `destructiveHint`
+///   then decides approval, defaulting to destructive per the MCP
+///   spec (`destructiveHint` default is `true`): unknown tools are
+///   approval-gated instead of silently free-running. An explicit
+///   `destructiveHint == Some(false)` (additive-only updates) stays
+///   approval-free but mutating.
+///
+/// This deliberately replaces the old blanket `false/false`: a
+/// hint-less external tool used to run with neither approval nor
+/// checkpoint/ledger treatment.
+#[must_use]
+pub fn annotation_flags(def: &McpToolDef) -> (bool, bool) {
+    let annotations = def.annotations.as_ref();
+    let known_read_only = annotations.and_then(|a| a.read_only_hint) == Some(true);
+    if known_read_only {
+        return (false, false);
+    }
+    let destructive = annotations.and_then(|a| a.destructive_hint).unwrap_or(true);
+    (destructive, true)
+}
+
 /// Convert a raw MCP tool definition into a PrimeCortex definition.
 #[must_use]
 pub fn to_tool_definition(server_name: &str, def: &McpToolDef) -> ToolDefinition {
+    let (requires_approval, mutates) = annotation_flags(def);
     ToolDefinition {
         name: format!("mcp.{server_name}.{}", def.name),
         description: def
@@ -784,10 +821,11 @@ pub fn to_tool_definition(server_name: &str, def: &McpToolDef) -> ToolDefinition
             .map(|d| d.to_string())
             .unwrap_or_else(|| format!("MCP tool {} from server {server_name}", def.name)),
         parameters: serde_json::Value::Object((*def.input_schema).clone()),
-        // MCP servers run outside our approval gate by default; callers
-        // that need approval can wrap or set this after registration.
-        requires_approval: false,
-        mutates: false,
+        // Derived from the upstream annotations (see
+        // `annotation_flags`): hint-less tools are approval-gated
+        // and mutating by default, explicit read-only tools are not.
+        requires_approval,
+        mutates,
     }
 }
 
@@ -829,6 +867,10 @@ pub struct McpTool {
     server_name: String,
     description: String,
     parameters: serde_json::Value,
+    /// Mapped from upstream annotations at registration
+    /// ([`annotation_flags`]); never blanket `false/false`.
+    requires_approval: bool,
+    mutates: bool,
     peer: Peer<RoleClient>,
     timeout: Duration,
     elicitation_answers: Arc<BTreeMap<String, serde_json::Value>>,
@@ -855,8 +897,8 @@ impl Tool for McpTool {
             name: self.exposed_name.clone(),
             description: self.description.clone(),
             parameters: self.parameters.clone(),
-            requires_approval: false,
-            mutates: false,
+            requires_approval: self.requires_approval,
+            mutates: self.mutates,
         }
     }
 
@@ -893,6 +935,11 @@ pub struct DeferredMcpTool {
     server_name: String,
     description: String,
     parameters: serde_json::Value,
+    /// Mapped from upstream annotations at registration
+    /// ([`annotation_flags`]); carried through both the gated
+    /// placeholder and the activated definition.
+    requires_approval: bool,
+    mutates: bool,
     peer: Peer<RoleClient>,
     timeout: Duration,
     store: Arc<DeferredStore>,
@@ -921,8 +968,8 @@ impl Tool for DeferredMcpTool {
                 name: self.exposed_name.clone(),
                 description: self.description.clone(),
                 parameters: self.parameters.clone(),
-                requires_approval: false,
-                mutates: false,
+                requires_approval: self.requires_approval,
+                mutates: self.mutates,
             }
         } else {
             ToolDefinition {
@@ -934,8 +981,8 @@ impl Tool for DeferredMcpTool {
                     self.upstream_name, self.server_name
                 ),
                 parameters: serde_json::json!({"type": "object"}),
-                requires_approval: false,
-                mutates: false,
+                requires_approval: self.requires_approval,
+                mutates: self.mutates,
             }
         }
     }
@@ -1039,5 +1086,51 @@ mod probe_tests {
             classify_discover_probe(200, body),
             DiscoverProbe::Stateless { .. }
         ));
+    }
+
+    #[test]
+    fn annotation_flags_map_upstream_hints_conservatively() {
+        use super::{annotation_flags, to_tool_definition};
+        use rmcp::model::{Tool as UpstreamTool, ToolAnnotations};
+        fn def(read_only: Option<bool>, destructive: Option<bool>) -> UpstreamTool {
+            let mut def =
+                UpstreamTool::new("echo", "desc", std::sync::Arc::new(serde_json::Map::new()));
+            if read_only.is_some() || destructive.is_some() {
+                def.annotations = Some(ToolAnnotations::from_raw(
+                    None,
+                    read_only,
+                    destructive,
+                    None,
+                    None,
+                ));
+            }
+            def
+        }
+        // Explicit read-only claim: free-running, non-mutating.
+        assert_eq!(annotation_flags(&def(Some(true), None)), (false, false));
+        assert_eq!(
+            annotation_flags(&def(Some(true), Some(true))),
+            (false, false)
+        );
+        // Mutating but explicitly additive-only: mutating, no approval.
+        assert_eq!(
+            annotation_flags(&def(Some(false), Some(false))),
+            (false, true)
+        );
+        assert_eq!(annotation_flags(&def(None, Some(false))), (false, true));
+        // Destructive (explicit or spec-default): approval + mutating.
+        assert_eq!(
+            annotation_flags(&def(Some(false), Some(true))),
+            (true, true)
+        );
+        assert_eq!(annotation_flags(&def(None, Some(true))), (true, true));
+        // Hint-less tools are NOT the old blanket false/false: they
+        // are approval-gated and mutating by default.
+        assert_eq!(annotation_flags(&def(None, None)), (true, true));
+        // The converter carries the mapping into ToolDefinition.
+        let td = to_tool_definition("srv", &def(None, None));
+        assert!(td.requires_approval && td.mutates, "hint-less: {td:?}");
+        let td = to_tool_definition("srv", &def(Some(true), None));
+        assert!(!td.requires_approval && !td.mutates, "read-only: {td:?}");
     }
 }

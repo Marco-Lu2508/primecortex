@@ -500,7 +500,11 @@ async fn run_sandboxed(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env_clear();
+        .env_clear()
+        // Cancel path: see shell.run — kill_on_drop kills the leader
+        // when the awaiting future is dropped; the ProcessGroupGuard
+        // below SIGKILLs the whole group (grandchildren included).
+        .kill_on_drop(true);
     for (key, value) in sandbox_env(workdir) {
         cmd.env(key, value);
     }
@@ -528,6 +532,10 @@ async fn run_sandboxed(
         .spawn()
         .map_err(|e| PrimeCortexError::Tool(format!("code.exec spawn failed: {e}")))?;
     let pid: Option<i32> = child.id().map(|v| v as i32);
+    // Cancel/Drop guard (see shell.run): dropping the awaiting
+    // future SIGKILLs the whole process group, leaving no orphan
+    // grandchildren behind.
+    let mut group_guard = ProcessGroupGuard(pid);
 
     let output =
         match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
@@ -538,7 +546,9 @@ async fn run_sandboxed(
                 return Err(PrimeCortexError::Tool(format!("code.exec failed: {e}")));
             }
             Err(_elapsed) => {
-                kill_process_tree(pid.unwrap_or(-1));
+                if let Some(pid) = pid {
+                    kill_process_tree(pid);
+                }
                 return Ok(ToolOutput::ok(serde_json::json!({
                     "exit_code": serde_json::Value::Null,
                     "timed_out": true,
@@ -550,6 +560,8 @@ async fn run_sandboxed(
                 })));
             }
         };
+    // Child exited and was reaped: disarm the drop guard.
+    group_guard.0 = None;
 
     let stdout_text = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -636,8 +648,30 @@ fn apply_fallback_rlimits() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Kills the child's process group when dropped (cancel path). The
+/// `pid > 1` guard in [`kill_process_tree`] keeps a missing pid from
+/// ever signalling init/a broadcast (`kill(-1)`).
+#[cfg(unix)]
+struct ProcessGroupGuard(Option<i32>);
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            kill_process_tree(pid);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+#[allow(dead_code)]
+struct ProcessGroupGuard(Option<i32>);
+
 #[cfg(unix)]
 fn kill_process_tree(pid: i32) {
+    if pid <= 1 {
+        return;
+    }
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }

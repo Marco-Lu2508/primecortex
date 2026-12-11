@@ -55,7 +55,7 @@ impl Tool for ShellRunTool {
                 "additionalProperties": false
             }),
             requires_approval: true,
-            mutates: false,
+            mutates: true,
         }
     }
 
@@ -84,7 +84,12 @@ impl Tool for ShellRunTool {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .env_clear();
+            .env_clear()
+            // Cancel path: dropping this future (agent cancel) drops
+            // the child, and tokio then kills the leader. The
+            // ProcessGroupGuard below additionally SIGKILLs the whole
+            // group (grandchildren included) on drop.
+            .kill_on_drop(true);
         for (key, value) in scrubbed_env() {
             cmd.env(key, value);
         }
@@ -107,6 +112,11 @@ impl Tool for ShellRunTool {
             .spawn()
             .map_err(|e| PrimeCortexError::Tool(format!("shell.run spawn failed: {e}")))?;
         let pid: Option<i32> = child.id().map(|v| v as i32);
+        // Cancel/Drop guard: if the awaiting future is dropped
+        // (operator cancel), this guard SIGKILLs the child's whole
+        // process group — `kill_on_drop` alone only reaches the
+        // leader, and grandchildren would survive as orphans.
+        let mut group_guard = ProcessGroupGuard(pid);
 
         let (output, timed_out) =
             match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
@@ -117,10 +127,9 @@ impl Tool for ShellRunTool {
                     return Err(PrimeCortexError::Tool(format!("shell.run failed: {e}")));
                 }
                 Err(_elapsed) => {
-                    kill_process_tree(pid.unwrap_or(-1));
-                    // Best-effort reap: the timed-out future dropped the
-                    // child handle; SIGKILL to the process group above is
-                    // the cleanup (reaping is left to init).
+                    if let Some(pid) = pid {
+                        kill_process_tree(pid);
+                    }
                     return Ok(ToolOutput::ok(serde_json::json!({
                         "command": command,
                         "cwd": super::path::relative_display(&base, &workdir),
@@ -132,6 +141,9 @@ impl Tool for ShellRunTool {
                     })));
                 }
             };
+        // Child exited and was reaped by wait_with_output: disarm so
+        // the drop guard can never signal a recycled pid.
+        group_guard.0 = None;
 
         let stdout_text = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -231,8 +243,30 @@ fn libc_setpgid() -> i32 {
     unsafe { setpgid(0, 0) }
 }
 
+/// Kills the child's process group when dropped (cancel path). The
+/// `pid > 1` guard in [`kill_process_tree`] keeps a missing pid from
+/// ever signalling init/a broadcast (`kill(-1)`).
+#[cfg(unix)]
+struct ProcessGroupGuard(Option<i32>);
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            kill_process_tree(pid);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+#[allow(dead_code)]
+struct ProcessGroupGuard(Option<i32>);
+
 #[cfg(unix)]
 fn kill_process_tree(pid: i32) {
+    if pid <= 1 {
+        return;
+    }
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }

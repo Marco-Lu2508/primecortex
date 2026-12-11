@@ -115,4 +115,82 @@ fn definition_requires_approval() {
     let def = ShellRunTool.definition();
     assert_eq!(def.name, "shell.run");
     assert!(def.requires_approval);
+    assert!(
+        def.mutates,
+        "shell.run executes in the workspace -> mutates"
+    );
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: i32) -> bool {
+    // `kill -0 <pid>` succeeds iff the process exists (and we may
+    // signal it); a reaped orphan is gone, a survivor is not.
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancel_kills_grandchildren_not_just_the_leader() {
+    // The shell backgrounds a `sleep` grandchild in its own process
+    // group, records its pid, then waits. Aborting the tool future
+    // (the agent-cancel path) must kill the WHOLE group via
+    // kill_on_drop + the drop guard — the grandchild must not
+    // survive as an orphan.
+    let dir = temp_cwd("cancel");
+    let pidfile = dir.join("grandchild.pid");
+    let command = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
+    let cwd = dir.to_string_lossy().into_owned();
+    let handle = tokio::spawn(async move {
+        let ctx = crate::ToolContext {
+            cwd,
+            session_id: "test-session".into(),
+        };
+        ShellRunTool
+            .run(&ctx, serde_json::json!({"command": command}))
+            .await
+    });
+    // Wait until the grandchild exists and recorded its pid.
+    let mut grandchild: Option<i32> = None;
+    for _ in 0..100 {
+        if let Ok(text) = std::fs::read_to_string(&pidfile)
+            && let Ok(pid) = text.trim().parse::<i32>()
+            && pid > 1
+        {
+            grandchild = Some(pid);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let grandchild = grandchild.expect("grandchild must have recorded its pid");
+    assert!(
+        pid_alive(grandchild),
+        "grandchild must be alive before cancel"
+    );
+
+    handle.abort();
+    let _ = handle.await;
+
+    let mut dead = false;
+    for _ in 0..100 {
+        if !pid_alive(grandchild) {
+            dead = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // Cleanup regardless (a survivor would otherwise linger 30s).
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &grandchild.to_string()])
+        .status();
+    assert!(
+        dead,
+        "grandchild {grandchild} survived tool-future cancellation (orphan)"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

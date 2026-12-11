@@ -18,6 +18,7 @@ fn programmatic_definition_is_approval_gated() {
     let def = ProgrammaticTool.definition();
     assert_eq!(def.name, "programmatic");
     assert!(def.requires_approval, "programmatic must require approval");
+    assert!(def.mutates, "programmatic runs arbitrary Python -> mutates");
     let params = def.parameters.to_string();
     assert!(params.contains("code"), "params: {params}");
 }

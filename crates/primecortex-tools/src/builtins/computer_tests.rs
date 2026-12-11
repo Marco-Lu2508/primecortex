@@ -84,6 +84,10 @@ async fn screenshot_without_env_is_honest_unsupported() {
     assert!(message.contains("DISPLAY"), "got: {message}");
     assert_eq!(tool.definition().name, "computer.screenshot");
     assert!(tool.definition().requires_approval);
+    assert!(
+        tool.definition().mutates,
+        "computer.screenshot writes a PNG -> mutates"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -108,6 +112,10 @@ async fn click_and_type_without_backend_are_honest_unsupported() {
     assert!(format!("{err}").contains("DISPLAY"), "got: {err}");
     assert_eq!(click.definition().name, "computer.click");
     assert!(click.definition().requires_approval);
+    assert!(
+        click.definition().mutates,
+        "computer.click mutates (desktop effect)"
+    );
 
     let typer = ComputerTypeTool::without_backend();
     let err = typer
@@ -123,6 +131,10 @@ async fn click_and_type_without_backend_are_honest_unsupported() {
     );
     assert_eq!(typer.definition().name, "computer.type");
     assert!(typer.definition().requires_approval);
+    assert!(
+        typer.definition().mutates,
+        "computer.type mutates (desktop effect)"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -380,7 +392,7 @@ async fn click_and_type_with_stub_xdotool_record_argv() {
             .expect("stub xdotool must have recorded its argv")
     };
     let click = ComputerClickTool::with_xdotool(bin.clone());
-    assert!(!click.definition().mutates);
+    assert!(click.definition().mutates);
     assert!(click.definition().requires_approval);
     let out = click
         .run(
@@ -397,7 +409,7 @@ async fn click_and_type_with_stub_xdotool_record_argv() {
     std::fs::remove_file(dir.join("xdotool-argv.txt")).expect("clear side file");
 
     let typer = ComputerTypeTool::with_xdotool(bin.clone());
-    assert!(!typer.definition().mutates);
+    assert!(typer.definition().mutates);
     let out = typer
         .run(
             &ctx(&dir.to_string_lossy()),
@@ -424,5 +436,42 @@ async fn click_and_type_with_stub_xdotool_record_argv() {
         "got: {err:?}"
     );
     assert!(!dir.join("xdotool-argv.txt").exists(), "nothing may spawn");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn screenshot_timeout_is_an_error_and_runner_reports_timeouts() {
+    // End-to-end: a sleeping screenshot backend with a 1s budget is
+    // an Err (never an ok payload) and leaves no partial PNG.
+    let dir = temp_dir("shot-timeout");
+    let stub = write_stub_tool(&dir, "grim-sleep", "#!/bin/sh\nsleep 5\n");
+    let tool = ComputerScreenshotTool::with_backend(ScreenshotBackend::Grim {
+        bin: stub.to_string_lossy().into_owned(),
+    });
+    let err = tool
+        .run(
+            &ctx(&dir.to_string_lossy()),
+            serde_json::json!({"output_path": "shot.png", "timeout_seconds": 1}),
+        )
+        .await
+        .expect_err("screenshot timeout must be an error, never an ok payload");
+    assert!(
+        matches!(err, PrimeCortexError::Tool(_)) && format!("{err}").contains("timed out"),
+        "got: {err:?}"
+    );
+    assert!(!dir.join("shot.png").exists(), "no partial PNG may remain");
+
+    // The shared runner (click/type/screenshot) reports timeouts
+    // faithfully, which each caller maps to Err above.
+    let run = run_local_command(
+        "computer.click",
+        &["sleep".to_owned(), "5".to_owned()],
+        &dir.to_string_lossy(),
+        1,
+    )
+    .await
+    .expect("runner must report its timeout, not hang");
+    assert!(run.timed_out && !run.success, "got: {run:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

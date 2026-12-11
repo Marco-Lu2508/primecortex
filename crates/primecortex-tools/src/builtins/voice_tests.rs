@@ -166,6 +166,10 @@ async fn speak_without_backend_is_honest_unsupported() {
     assert!(message.contains(TTS_FLITE_BIN_ENV), "got: {message}");
     assert_eq!(tool.definition().name, "voice.speak");
     assert!(!tool.definition().requires_approval);
+    assert!(
+        tool.definition().mutates,
+        "voice.speak writes a WAV file -> mutates"
+    );
 }
 
 #[test]
@@ -377,5 +381,158 @@ async fn speak_with_stub_flite_writes_a_wav_and_passes_text() {
     // argument carried the exact spoken text.
     let spoken = std::fs::read_to_string(dir.join("flite-text.txt")).expect("text side file");
     assert_eq!(spoken, "Hallo aus flite");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+fn write_voice_stub(dir: &Path, name: &str, script: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let stub = dir.join(name);
+    std::fs::write(&stub, script).expect("write stub");
+    let mut perms = std::fs::metadata(&stub).expect("stub meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&stub, perms).expect("chmod stub");
+    stub
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn speak_timeout_is_an_error_not_a_success() {
+    let dir = temp_dir("speak-timeout");
+    let stub = write_voice_stub(&dir, "espeak-timeout", "#!/bin/sh\nsleep 5\n");
+    let tool = VoiceSpeakTool::with_backend(TtsBackend::Espeak {
+        bin: stub.to_string_lossy().into_owned(),
+    });
+    let ctx2 = ToolContext {
+        cwd: dir.to_string_lossy().into_owned(),
+        session_id: "voice-timeout".into(),
+    };
+    let err = tool
+        .run(
+            &ctx2,
+            serde_json::json!({"text": "hallo", "output_path": "out.wav", "timeout_seconds": 1}),
+        )
+        .await
+        .expect_err("speak timeout must be an error, never an ok payload");
+    assert!(
+        matches!(err, PrimeCortexError::Tool(_)) && format!("{err}").contains("timed out"),
+        "got: {err:?}"
+    );
+    assert!(!dir.join("out.wav").exists(), "no partial WAV may remain");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn speak_non_wav_and_empty_outputs_are_errors() {
+    // Backend exits 0 but writes (a) garbage bytes, (b) an empty
+    // file: both must be errors with the file removed — never a
+    // success-shaped `wav_magic_ok` report.
+    let cases: [(&str, &str); 2] = [
+        (
+            "garbage",
+            "#!/bin/sh\nout=\"\"\nprev=\"\"\nfor a in \"$@\"; do if [ \"$prev\" = \"-w\" ]; then out=\"$a\"; fi; prev=\"$a\"; done\nprintf 'not a wav at all' > \"$out\"\n",
+        ),
+        (
+            "empty",
+            "#!/bin/sh\nout=\"\"\nprev=\"\"\nfor a in \"$@\"; do if [ \"$prev\" = \"-w\" ]; then out=\"$a\"; fi; prev=\"$a\"; done\n: > \"$out\"\n",
+        ),
+    ];
+    for (tag, script) in cases {
+        let dir = temp_dir(&format!("speak-{tag}"));
+        let stub = write_voice_stub(&dir, &format!("espeak-{tag}"), script);
+        let tool = VoiceSpeakTool::with_backend(TtsBackend::Espeak {
+            bin: stub.to_string_lossy().into_owned(),
+        });
+        let ctx2 = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "voice-bad-wav".into(),
+        };
+        let err = tool
+            .run(
+                &ctx2,
+                serde_json::json!({"text": "hallo", "output_path": "out.wav"}),
+            )
+            .await
+            .expect_err("non-WAV/empty backend output must be an error");
+        assert!(
+            matches!(err, PrimeCortexError::Tool(_)) && format!("{err}").contains("no valid WAV"),
+            "{tag}: got: {err:?}"
+        );
+        assert!(
+            !dir.join("out.wav").exists(),
+            "{tag}: bad WAV must be removed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "holding the env lock across the awaited run() is the point"
+)]
+async fn transcribe_confines_to_workspace_and_scrubs_env() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = clear_voice_env();
+    let previous_key = std::env::var("PRIMECORTEX_API_KEY").ok();
+    let dir = temp_dir("transcribe");
+    std::fs::write(dir.join("clip.wav"), b"fake audio").expect("audio fixture");
+    std::fs::write(dir.join("model.bin"), b"fake model").expect("model fixture");
+    let env_record = dir.join("whisper-env.txt");
+    let script = format!(
+        "#!/bin/sh\nenv > \"{}\"\nout=\"\"\nprev=\"\"\nfor a in \"$@\"; do if [ \"$prev\" = \"-of\" ]; then out=\"$a\"; fi; prev=\"$a\"; done\nprintf 'hello transcript\\n' > \"$out.txt\"\n",
+        env_record.display()
+    );
+    let stub = write_voice_stub(&dir, "whisper-stub", &script);
+    // SAFETY: ENV_LOCK held; all restored below.
+    unsafe {
+        std::env::set_var(WHISPER_BIN_ENV, stub.to_string_lossy().as_ref());
+        std::env::set_var(
+            WHISPER_MODEL_ENV,
+            dir.join("model.bin").to_string_lossy().into_owned(),
+        );
+        std::env::set_var("PRIMECORTEX_API_KEY", "fake-secret-for-test");
+    }
+    let ctx2 = ToolContext {
+        cwd: dir.to_string_lossy().into_owned(),
+        session_id: "voice-transcribe-stub".into(),
+    };
+    let tool = VoiceTranscribeTool;
+
+    // Outside-workspace inputs are refused by confinement before
+    // any spawn (absolute passthrough is gone).
+    for outside in ["/etc/hosts", "../outside.wav"] {
+        let err = tool
+            .run(&ctx2, serde_json::json!({"audio_path": outside}))
+            .await
+            .expect_err("outside-workspace audio must be refused");
+        assert!(
+            matches!(err, PrimeCortexError::PermissionDenied(_)),
+            "{outside}: got: {err:?}"
+        );
+    }
+
+    let out = tool
+        .run(&ctx2, serde_json::json!({"audio_path": "clip.wav"}))
+        .await
+        .expect("stub whisper must transcribe the confined clip");
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(out.content["text"], serde_json::json!("hello transcript"));
+
+    let recorded = std::fs::read_to_string(&env_record).expect("whisper env record");
+    restore_voice_env(previous);
+    // SAFETY: still under ENV_LOCK; restoring the original value.
+    unsafe {
+        match previous_key {
+            Some(v) => std::env::set_var("PRIMECORTEX_API_KEY", v),
+            None => std::env::remove_var("PRIMECORTEX_API_KEY"),
+        }
+    }
+    assert!(
+        !recorded.contains("PRIMECORTEX_API_KEY") && !recorded.contains("fake-secret-for-test"),
+        "whisper child env must be scrubbed, recorded:\n{recorded}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

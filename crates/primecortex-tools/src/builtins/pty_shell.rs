@@ -321,7 +321,10 @@ impl Tool for ShellOpenTool {
                 "additionalProperties": false
             }),
             requires_approval: true,
-            mutates: false,
+            // Opening a shell grants arbitrary workspace mutation for
+            // the session's lifetime (checkpoint/ledger treat it as
+            // mutating), even though no single path argument exists.
+            mutates: true,
         }
     }
 
@@ -386,7 +389,8 @@ impl Tool for ShellWriteTool {
                 "additionalProperties": false
             }),
             requires_approval: true,
-            mutates: false,
+            // Input executes in the shell: arbitrary mutation.
+            mutates: true,
         }
     }
 

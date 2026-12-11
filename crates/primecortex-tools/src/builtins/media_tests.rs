@@ -116,6 +116,10 @@ async fn generate_without_backend_is_honest_unsupported() {
     assert!(format!("{err}").contains(IMAGE_CMD_ENV), "got: {err}");
     assert_eq!(tool.definition().name, "image.generate");
     assert!(tool.definition().requires_approval);
+    assert!(
+        tool.definition().mutates,
+        "image.generate writes a file -> mutates"
+    );
 }
 
 #[tokio::test]
@@ -233,4 +237,50 @@ fn generate_rejects_non_image_stub_output() {
     // None for text so the rejection path is real.
     assert!(detect_image(b"hello, not an image").is_none());
     assert!(detect_image(&png_1x1()).is_some());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "holding the env lock across the awaited run() is the point"
+)]
+async fn generate_timeout_is_an_error_not_a_success() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = clear_media_env();
+    let dir = temp_dir("gen-timeout");
+    let stub = dir.join("stub-sleep");
+    std::fs::write(&stub, "#!/bin/sh\nsleep 5\n").expect("write stub");
+    let mut perms = std::fs::metadata(&stub).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&stub, perms).expect("chmod");
+    // SAFETY: ENV_LOCK held; restored below.
+    unsafe {
+        std::env::set_var(
+            IMAGE_CMD_ENV,
+            format!("{} --out {{output}} {{prompt}}", stub.display()),
+        );
+    }
+    let tool = ImageGenerateTool;
+    let ctx = ToolContext {
+        cwd: dir.to_string_lossy().into_owned(),
+        session_id: "media-timeout".into(),
+    };
+    let err = tool
+        .run(
+            &ctx,
+            serde_json::json!({"prompt": "a cat", "output_path": "cat.png", "timeout_seconds": 1}),
+        )
+        .await
+        .expect_err("generate timeout must be an error, never an ok payload");
+    restore_media_env(previous);
+    assert!(
+        matches!(err, PrimeCortexError::Tool(_)) && format!("{err}").contains("timed out"),
+        "got: {err:?}"
+    );
+    assert!(
+        !dir.join("cat.png").exists(),
+        "no partial image may remain after a timeout"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

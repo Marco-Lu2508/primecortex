@@ -119,11 +119,11 @@ async fn browser_fetch_renders_js_text_end_to_end() {
         }
     });
     let url = format!("http://{addr}/page");
-    let tool = BrowserFetchTool;
+    let tool = BrowserFetchTool::for_test_allow_private();
     let out = tool
         .run(
             &ctx(),
-            serde_json::json!({"url": url, "allow_private_localhost": true, "timeout_seconds": 30}),
+            serde_json::json!({"url": url, "timeout_seconds": 30}),
         )
         .await
         .expect("chromium render must succeed when PRIMECORTEX_CHROMIUM is set");
@@ -132,5 +132,117 @@ async fn browser_fetch_renders_js_text_end_to_end() {
     assert!(
         content.contains("rendered-by-javascript"),
         "JS-rendered text expected, got: {content:?}"
+    );
+}
+
+#[test]
+fn browser_schema_has_no_allow_private_escape_hatch() {
+    let def = BrowserFetchTool.definition();
+    let props = def.parameters["properties"]
+        .as_object()
+        .expect("browser.fetch properties");
+    assert!(
+        !props.contains_key("allow_private_localhost"),
+        "browser.fetch schema must not offer allow_private_localhost: {props:?}"
+    );
+    // The residual DNS risk must be named in the tool description.
+    assert!(
+        def.description.contains("RESIDUAL RISK"),
+        "description must honestly name the DNS residual risk: {}",
+        def.description
+    );
+    assert!(
+        def.description.contains("Chromium resolves DNS itself"),
+        "description must state Chromium resolves DNS itself: {}",
+        def.description
+    );
+}
+
+#[tokio::test]
+async fn browser_fetch_refuses_private_start_urls_before_launch() {
+    // Guard runs before the Chromium-config check, so these fail
+    // with PermissionDenied (not Unsupported) even unconfigured —
+    // proving refusal happens before any launch. A model-supplied
+    // allow_private_localhost argument is ignored.
+    let tool = BrowserFetchTool;
+    for url in [
+        "http://127.0.0.1:2379/v2/keys/",
+        "http://127.0.0.1/page",
+        "http://localhost/admin",
+        "http://printer.local/",
+        "http://svc.internal/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::1]/",
+    ] {
+        let err = tool
+            .run(
+                &ctx(),
+                serde_json::json!({
+                    "url": url,
+                    "allow_private_localhost": true,
+                }),
+            )
+            .await
+            .expect_err("private/loopback start URL must be refused before launch");
+        assert!(
+            matches!(err, PrimeCortexError::PermissionDenied(_)),
+            "{url} -> {err:?}"
+        );
+    }
+}
+
+#[test]
+fn chromium_argv_pins_ephemeral_profile_and_dirs_are_unique() {
+    let profile = ephemeral_profile_dir();
+    let argv = chromium_argv("/usr/bin/chromium", 9222, &profile);
+    let expected = format!("--user-data-dir={}", profile.to_string_lossy());
+    assert!(
+        argv.iter().any(|a| a == &expected),
+        "argv must carry the ephemeral profile: {argv:?}"
+    );
+    assert!(
+        argv.iter().any(|a| a == "--remote-debugging-port=9222"),
+        "argv must carry the debug port: {argv:?}"
+    );
+    // Per call: two calls never share a profile (no cookie persistence
+    // across calls, no ambient operator profile).
+    assert_ne!(
+        ephemeral_profile_dir(),
+        ephemeral_profile_dir(),
+        "ephemeral profile dirs must be unique per call"
+    );
+}
+
+#[test]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "test holds the env lock for its whole body"
+)]
+fn chromium_env_is_scrubbed_and_home_is_ephemeral() {
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let previous = std::env::var("PRIMECORTEX_API_KEY").ok();
+    // SAFETY: ENV_LOCK held; restored before it drops.
+    unsafe { std::env::set_var("PRIMECORTEX_API_KEY", "fake-secret-for-test") };
+    let profile = ephemeral_profile_dir();
+    let env = chromium_env(&profile);
+    if let Some(value) = previous {
+        // SAFETY: still under ENV_LOCK; restoring the original value.
+        unsafe { std::env::set_var("PRIMECORTEX_API_KEY", value) };
+    } else {
+        // SAFETY: still under ENV_LOCK.
+        unsafe { std::env::remove_var("PRIMECORTEX_API_KEY") };
+    }
+    assert!(
+        !env.contains_key("PRIMECORTEX_API_KEY"),
+        "Chromium env must not carry provider keys: {env:?}"
+    );
+    assert!(
+        env.values().all(|v| !v.contains("fake-secret-for-test")),
+        "secret value must not leak into any Chromium env var"
+    );
+    assert_eq!(
+        env.get("HOME").map(String::as_str),
+        Some(profile.to_string_lossy().as_ref()),
+        "HOME must be pinned to the ephemeral profile"
     );
 }

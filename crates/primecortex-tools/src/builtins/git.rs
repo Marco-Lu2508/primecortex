@@ -52,19 +52,81 @@ fn checked_arg(value: Option<String>, name: &str) -> Result<Option<String>> {
 }
 
 /// Run `git` with `args` (each a single argv entry) in `cwd`.
+///
+/// Hardening (repo config must never become a code channel):
+/// - `env_clear` + minimal allowlist: `PATH` (interpreter lookup),
+///   `HOME` pinned to the workspace `cwd` (never the operator's
+///   real home), `GIT_TERMINAL_PROMPT=0`, `GIT_CONFIG_NOSYSTEM=1`.
+///   Parent `GIT_DIR`/`GIT_WORK_TREE`/`GIT_EXTERNAL_DIFF`/`LD_*`/
+///   secret-bearing variables never reach the child (or any hook /
+///   filter git might still spawn).
+/// - `-c` overrides precede every subcommand and outrank all config
+///   files: `core.fsmonitor=` and `diff.external=` blank the two
+///   config-driven command channels (`diff` additionally gets
+///   `--no-ext-diff`, see below), `core.hooksPath=/dev/null`
+///   neutralizes repo hooks (including for `git.commit`),
+///   `core.pager=cat` disables pagers.
+/// - Own process group + `kill_on_drop`: a timeout kills the whole
+///   group (git plus any fsmonitor/hook grandchildren), and a
+///   dropped/cancelled future kills the leader.
 async fn run_git(cwd: &Path, args: &[String]) -> Result<(i32, String, String)> {
+    const GIT_CONFIG_OVERRIDES: &[&str] = &[
+        "-c",
+        "core.fsmonitor=",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "diff.external=",
+        "-c",
+        "core.pager=cat",
+    ];
     let mut cmd = tokio::process::Command::new("git");
-    cmd.args(args)
-        .current_dir(cwd)
+    cmd.args(GIT_CONFIG_OVERRIDES);
+    // `-c diff.external=` alone is NOT a disable: git then tries to
+    // run the empty string as the external-diff command and dies.
+    // `--no-ext-diff` directly behind the `diff` subcommand wins over
+    // both the repo config and the empty override — verified against
+    // a poisoned scratch repo — so poisoned `diff.external` can
+    // neither execute nor break the diff.
+    if args.first().map(String::as_str) == Some("diff") {
+        cmd.arg("diff").arg("--no-ext-diff").args(&args[1..]);
+    } else {
+        cmd.args(args);
+    }
+    cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .env_clear()
+        .env("HOME", cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1");
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .kill_on_drop(true);
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY (process-group): `pre_exec` only calls `setpgid`,
+        // which is async-signal-safe; no Rust object state is touched.
+        unsafe {
+            cmd.as_std_mut().pre_exec(|| {
+                if libc_setpgid() != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     let child = cmd
         .spawn()
         .map_err(|e| PrimeCortexError::Tool(format!("failed to spawn git: {e}")))?;
-    let _pid: Option<i32> = child.id().map(|v| v as i32);
+    let pid: Option<i32> = child.id().map(|v| v as i32);
+    // Drop guard: cancelling the awaiting future drops this stack,
+    // and the guard SIGKILLs the whole process group (not just the
+    // leader `kill_on_drop` reaches).
+    let mut _guard = ProcessGroupGuard(pid);
     let wait = child.wait_with_output();
     let output = match tokio::time::timeout(GIT_TIMEOUT, wait).await {
         Ok(Ok(output)) => output,
@@ -72,8 +134,9 @@ async fn run_git(cwd: &Path, args: &[String]) -> Result<(i32, String, String)> {
             return Err(PrimeCortexError::Tool(format!("git failed: {e}")));
         }
         Err(_elapsed) => {
-            // child future dropped: abort via pid fallback below
-            let _ = _pid;
+            if let Some(pid) = pid {
+                kill_process_tree(pid);
+            }
             return Err(PrimeCortexError::Tool(format!(
                 "git {:?} timed out after {}s",
                 args.first().map(String::as_str).unwrap_or(""),
@@ -81,11 +144,62 @@ async fn run_git(cwd: &Path, args: &[String]) -> Result<(i32, String, String)> {
             )));
         }
     };
+    // Child exited and was reaped: disarm so the drop guard can never
+    // signal a recycled pid.
+    _guard.0 = None;
     Ok((
         output.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&output.stdout).into_owned(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
     ))
+}
+
+#[cfg(unix)]
+fn libc_setpgid() -> i32 {
+    unsafe extern "C" {
+        fn setpgid(pid: i32, pgid: i32) -> i32;
+    }
+    // SAFETY: plain FFI call with constant args; no Rust state touched.
+    unsafe { setpgid(0, 0) }
+}
+
+/// Kills the child's process group when dropped (cancel path). The
+/// `pid > 1` guard in [`kill_process_tree`] keeps a missing pid from
+/// ever signalling init/a broadcast.
+#[cfg(unix)]
+struct ProcessGroupGuard(Option<i32>);
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            kill_process_tree(pid);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+#[allow(dead_code)]
+struct ProcessGroupGuard(Option<i32>);
+
+#[cfg(unix)]
+fn kill_process_tree(pid: i32) {
+    if pid <= 1 {
+        return;
+    }
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: FFI kill with constant signal numbers; ESRCH tolerated.
+    unsafe {
+        let _ = kill(-pid, 9);
+        let _ = kill(pid, 9);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_tree(pid: i32) {
+    let _ = pid;
 }
 
 /// Workspace root as `PathBuf` plus canonical base for display.
