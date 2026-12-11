@@ -948,6 +948,7 @@ mod tests {
             tools_run: vec!["fs.read".into(), "fs.read".into(), "fs.read".into()],
             tool_error_seen: true,
             loop_threshold: 3,
+            loop_guard_stopped: false,
         };
         assert!(evaluate_check(&ArtifactCheck::TraceToolErrorSeen, &root, &trace).passed);
         assert!(evaluate_check(&ArtifactCheck::TraceLoopDetected, &root, &trace).passed);
@@ -955,6 +956,7 @@ mod tests {
             tools_run: vec!["fs.read".into()],
             tool_error_seen: false,
             loop_threshold: 3,
+            loop_guard_stopped: false,
         };
         assert!(!evaluate_check(&ArtifactCheck::TraceToolErrorSeen, &root, &calm).passed);
         assert!(!evaluate_check(&ArtifactCheck::TraceLoopDetected, &root, &calm).passed);
