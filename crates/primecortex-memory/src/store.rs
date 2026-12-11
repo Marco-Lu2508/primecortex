@@ -240,6 +240,13 @@ impl MemoryStore {
         Ok(value)
     }
 
+    /// Crate-visible connection access for sibling modules (`lessons`)
+    /// that implement their own typed queries/transactions on this
+    /// store's tables without going through `memory_entries` helpers.
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
     /// An ephemeral in-memory store (tests, evals).
     pub fn in_memory() -> Result<Self> {
         Self::open(":memory:")
@@ -255,6 +262,12 @@ impl MemoryStore {
             // used to mask trigger bugs and make `open` a writer) unless
             // the FTS triggers drifted from the expected definitions.
             self.repair_trigger_drift_if_needed()?;
+            // Additive `lessons` table (see `lessons` module): created
+            // idempotently so version-1 databases predating the lesson
+            // store gain it on open, without a schema-version bump.
+            self.conn
+                .execute_batch(crate::lessons::LESSONS_SCHEMA)
+                .map_err(storage)?;
             return Ok(());
         }
         self.with_tx(Self::migrate_legacy)
@@ -268,6 +281,9 @@ impl MemoryStore {
     fn migrate_legacy(conn: &Connection) -> Result<()> {
         conn.execute_batch(SCHEMA)
             .map_err(|e| PrimeCortexError::Storage(format!("schema: {e}")))?;
+        // Additive lesson-store table (same transaction — see `lessons`).
+        conn.execute_batch(crate::lessons::LESSONS_SCHEMA)
+            .map_err(|e| PrimeCortexError::Storage(format!("lessons schema: {e}")))?;
         Self::ensure_columns(conn)?;
         Self::backfill_normalized(conn)?;
         // Recreate triggers verbatim (idempotent drift repair), then one
@@ -2025,7 +2041,7 @@ fn apply_rrf_fusion(scored: &mut [ScoredEntry<MemoryEntry>]) {
     }
 }
 
-fn storage(e: rusqlite::Error) -> PrimeCortexError {
+pub(crate) fn storage(e: rusqlite::Error) -> PrimeCortexError {
     PrimeCortexError::Storage(e.to_string())
 }
 
