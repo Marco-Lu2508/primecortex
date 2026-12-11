@@ -3,8 +3,20 @@
 //! A [`SuiteTask`] is `(id, prompt, worktree seed, scorer name)`; the
 //! scorer name resolves against the *existing* scenario sets
 //! (`artifact:<name>` → [`ArtifactScenario::builtin_v2`],
-//! `text:<name>` → [`Scenario::builtin`]) and scoring reuses those
+//! `text:<name>` → [`Scenario::builtin`],
+//! `taskbank:<instance>` / `taskbank:<family>:<instance>` →
+//! [`crate::taskbank::builtin_taskbank`] with its family scorer,
+//! G2 of `docs/PROOF-DESIGN.md`) and scoring reuses those
 //! checks unchanged — this module adds no new judging of its own.
+//!
+//! The paired proof pilot ([`run_pilot_paired`]) reuses the same
+//! resolver/scoring per run, additionally randomizing arm order per
+//! `(task, seed)`, giving every `(arm, task, seed)` a fresh data
+//! directory (lesson store + session/injection-log store) and a
+//! fresh workspace, and aggregating paired arm-vs-off deltas with
+//! the same bootstrap plus the §7 leading indicator. It also
+//! constructs no provider: the factory is the caller's (fake in
+//! tests; a live factory is a follow-up CLI flag, not this module).
 //!
 //! Execution is over a caller-supplied provider factory. The rig is
 //! designed for the deterministic fake provider (see
@@ -43,18 +55,23 @@
 //!   rates with CI `[0, 0]`; a single observation reports CI
 //!   `[x, x]` (no variance estimable from n=1).
 
-use primecortex_core::{Agent, AgentConfig};
+use primecortex_core::{Agent, AgentConfig, SessionStore};
+use primecortex_memory::MemoryStore;
+use primecortex_memory::lessons::{Lesson, LessonStoreMode};
 use primecortex_provider::{Provider, fake::FakeProvider};
 use primecortex_tools::{ToolContext, ToolRegistry};
 use primecortex_types::{ContentPart, Message};
 use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::time::Instant;
 
 use crate::scenario::{
     ArtifactScenario, FixtureFile, Scenario, Split as ScenarioSplit, TraceInfo, safe_join,
 };
+use crate::taskbank::{TaskBankTask, score_task, taskbank_task_for_scorer};
 use crate::trace::{TraceRecorder, TurnTraceRecord};
 
 /// How a task's fresh workspace is seeded before its turn.
@@ -89,7 +106,10 @@ pub struct SuiteTask {
     pub seed: WorktreeSeed,
     /// Scorer name: `artifact:<scenario>` reuses that
     /// [`ArtifactScenario`]'s checks; `text:<scenario>` reuses that
-    /// [`Scenario`]'s score. Unknown names score 0 with an explicit
+    /// [`Scenario`]'s score; `taskbank:<instance>` or
+    /// `taskbank:<family>:<instance>` runs the task-bank family
+    /// scorer (see `crate::taskbank::taskbank_task_for_scorer`).
+    /// Unknown names score 0 with an explicit
     /// `unknown_scorer:` note — never a silent pass.
     pub scorer: String,
 }
@@ -396,6 +416,7 @@ fn stddev_pp(scores: &[f64]) -> f64 {
 enum ResolvedScorer {
     Artifact(ArtifactScenario),
     Text(Scenario),
+    TaskBank(TaskBankTask),
     Unknown,
 }
 
@@ -412,7 +433,62 @@ fn resolve_scorer(name: &str) -> ResolvedScorer {
     {
         return ResolvedScorer::Text(s);
     }
+    // G2: `taskbank:<instance>` / `taskbank:<family>:<instance>`
+    // against the built-in task bank. Unknown ids (or a family
+    // mismatch) fall through to the honest unknown-scorer zero.
+    if let Some(task) = taskbank_task_for_scorer(name) {
+        return ResolvedScorer::TaskBank(task);
+    }
     ResolvedScorer::Unknown
+}
+
+/// `(score, passed, note)` for one finished turn, shared by
+/// [`run_one_seed`] and the pilot runner so both resolve/score
+/// identically. `turn_error` short-circuits to the honest zero;
+/// a taskbank verdict always carries its reason as the note (the
+/// mild counted-language evidence is the point of the scorer),
+/// artifact/text verdicts stay note-free on a clean turn.
+#[allow(clippy::too_many_arguments)]
+fn score_turn(
+    resolved: &ResolvedScorer,
+    root: &std::path::Path,
+    history: &[Message],
+    text: &str,
+    tools_run: &[String],
+    loop_guard_stopped: bool,
+    loop_threshold: usize,
+    turn_error: Option<String>,
+) -> (f64, bool, Option<String>) {
+    if let Some(e) = turn_error {
+        return (0.0, false, Some(format!("turn error: {e}")));
+    }
+    match resolved {
+        ResolvedScorer::Artifact(scenario) => {
+            let trace = trace_info_from(history, tools_run, loop_guard_stopped, loop_threshold);
+            let results = scenario.evaluate(root, &trace);
+            let total = results.len();
+            let hits = results.iter().filter(|r| r.passed).count();
+            let score = if total == 0 {
+                0.0
+            } else {
+                hits as f64 / total as f64
+            };
+            (score, total > 0 && hits == total, None)
+        }
+        ResolvedScorer::Text(scenario) => {
+            let score = f64::from(scenario.score(history, text, tools_run));
+            (score, score >= 1.0, None)
+        }
+        ResolvedScorer::TaskBank(task) => {
+            let verdict = score_task(task, root);
+            (
+                f64::from(verdict.passed),
+                verdict.passed,
+                Some(format!("taskbank: {}", verdict.reason)),
+            )
+        }
+        ResolvedScorer::Unknown => unreachable!("unknown scorer handled by caller"),
+    }
 }
 
 /// Deterministic fake provider factory for [`run_suite`]: the
@@ -555,30 +631,27 @@ where
         .await;
     let traces = recorder.finish();
 
-    let (score, passed, note) = match (&outcome, resolved) {
-        (Ok(out), ResolvedScorer::Artifact(scenario)) => {
-            let trace = trace_info_from(
-                &history,
-                &out.tools_run,
-                out.loop_guard_stopped,
-                cfg.guardrails.max_repeats,
-            );
-            let results = scenario.evaluate(&root, &trace);
-            let total = results.len();
-            let hits = results.iter().filter(|r| r.passed).count();
-            let score = if total == 0 {
-                0.0
-            } else {
-                hits as f64 / total as f64
-            };
-            (score, total > 0 && hits == total, None)
-        }
-        (Ok(out), ResolvedScorer::Text(scenario)) => {
-            let score = f64::from(scenario.score(&history, &out.text, &out.tools_run));
-            (score, score >= 1.0, None)
-        }
-        (Err(e), _) => (0.0, false, Some(format!("turn error: {e}"))),
-        (Ok(_), ResolvedScorer::Unknown) => unreachable!("unknown scorer handled above"),
+    let (score, passed, note) = match &outcome {
+        Ok(out) => score_turn(
+            resolved,
+            &root,
+            &history,
+            &out.text,
+            &out.tools_run,
+            out.loop_guard_stopped,
+            cfg.guardrails.max_repeats,
+            None,
+        ),
+        Err(e) => score_turn(
+            resolved,
+            &root,
+            &history,
+            "",
+            &[],
+            false,
+            cfg.guardrails.max_repeats,
+            Some(e.to_string()),
+        ),
     };
     let _ = std::fs::remove_dir_all(&root);
     SeedObservation {
@@ -663,5 +736,762 @@ where
         overall_ci95_low: overall_low,
         overall_ci95_high: overall_high,
         tasks: task_reports,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paired pilot runner (G2 follow-through, PROOF-DESIGN §1/§2/§4/§7).
+// Library only: the provider factory is the caller's, so tests run
+// fake/local and no live call can originate here.
+// ---------------------------------------------------------------------------
+
+/// One arm of the paired pilot (§2 of `docs/PROOF-DESIGN.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PilotArm {
+    /// Lesson store disabled (empty-store baseline).
+    Off,
+    /// Frozen foreign lessons, length-matched in intent. Honest
+    /// placeholder when the caller supplies no foreign lessons:
+    /// byte-identical to `off` (mode `Off`, empty store) but logged
+    /// as its own arm; [`PilotReport::placebo_placeholder`] says so.
+    /// The store API has no "foreign family" selector (lessons carry
+    /// scope/trigger, no family), so foreign content must arrive
+    /// pre-selected in [`PilotOpts::placebo_lessons`].
+    Placebo,
+    /// Store written only from the injected train-phase lessons
+    /// ([`PilotOpts::frozen_lessons`]), then read-only frozen.
+    Frozen,
+}
+
+impl PilotArm {
+    /// All three pilot arms, in canonical (pre-shuffle) order.
+    #[must_use]
+    pub fn all() -> [Self; 3] {
+        [Self::Off, Self::Placebo, Self::Frozen]
+    }
+
+    /// Stable wire label (`off` / `placebo` / `frozen`).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Placebo => "placebo",
+            Self::Frozen => "frozen",
+        }
+    }
+
+    /// Parse a wire label.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::all().into_iter().find(|a| a.as_str() == s)
+    }
+
+    /// Lesson-store mode this arm runs with, given whether foreign
+    /// lessons were supplied for the placebo arm. `Frozen` is always
+    /// read-only; `Placebo` is read-only only with supplied lessons
+    /// (otherwise the documented byte-identical-off placeholder).
+    #[must_use]
+    pub fn lesson_store_mode(self, placebo_lessons_supplied: bool) -> LessonStoreMode {
+        match self {
+            Self::Off => LessonStoreMode::Off,
+            Self::Frozen => LessonStoreMode::ReadOnly,
+            Self::Placebo => {
+                if placebo_lessons_supplied {
+                    LessonStoreMode::ReadOnly
+                } else {
+                    LessonStoreMode::Off
+                }
+            }
+        }
+    }
+}
+
+/// Options for [`run_pilot_paired`].
+#[derive(Debug, Clone)]
+pub struct PilotOpts {
+    /// Arms to run per `(task, seed)` (deduplicated, first-seen
+    /// order kept before the per-pair shuffle). Empty = no runs.
+    pub arms: Vec<PilotArm>,
+    /// Seed labels run per task, in order. May be empty (honest
+    /// zero-record report).
+    pub seeds: Vec<u64>,
+    /// Master seed for the per-`(task, seed)` arm-order shuffle
+    /// (see [`pilot_arm_order`]); recorded in the report so the
+    /// execution order is reproducible offline.
+    pub order_seed: u64,
+    /// Bootstrap resamples per paired-delta CI. Floored at 200.
+    pub bootstrap_resamples: usize,
+    /// Bootstrap PRNG seed (deltas xor in their arm discriminant).
+    pub bootstrap_seed: u64,
+    /// Honest provider label stamped into the report (`fake` for a
+    /// fake factory; the runner cannot verify what it built).
+    pub provider_label: String,
+    /// Train-phase lessons written into each frozen run's fresh
+    /// store before its turn (mode read-only; upserts that the
+    /// store refuses — e.g. unverified provenance — are recorded
+    /// in the run's note, never silently dropped). Empty = frozen
+    /// runs against an empty (but still read-only) store.
+    pub frozen_lessons: Vec<Lesson>,
+    /// Foreign-family lessons for the placebo arm, pre-selected by
+    /// the caller (see [`PilotArm::Placebo`]). Empty = placeholder
+    /// placebo, byte-identical to `off` and flagged as such.
+    pub placebo_lessons: Vec<Lesson>,
+}
+
+impl Default for PilotOpts {
+    fn default() -> Self {
+        Self {
+            arms: PilotArm::all().to_vec(),
+            seeds: vec![1, 2, 3],
+            order_seed: 42,
+            bootstrap_resamples: 1000,
+            bootstrap_seed: 42,
+            provider_label: "fake".to_owned(),
+            frozen_lessons: Vec::new(),
+            placebo_lessons: Vec::new(),
+        }
+    }
+}
+
+impl PilotOpts {
+    /// Effective bootstrap resamples (documented floor of 200).
+    #[must_use]
+    pub fn effective_resamples(&self) -> usize {
+        self.bootstrap_resamples.max(200)
+    }
+
+    /// Whether the placebo arm is the byte-identical-off placeholder
+    /// (no foreign lessons supplied and the arm was requested).
+    #[must_use]
+    pub fn placebo_is_placeholder(&self) -> bool {
+        self.arms.contains(&PilotArm::Placebo) && self.placebo_lessons.is_empty()
+    }
+}
+
+/// One `(arm, task, seed)` pilot run, in execution order.
+#[derive(Debug, Clone)]
+pub struct PilotRecord {
+    /// Task id.
+    pub task: String,
+    /// Arm that ran.
+    pub arm: PilotArm,
+    /// Seed label.
+    pub seed: u64,
+    /// Scorer passed outright.
+    pub passed: bool,
+    /// Scorer output in `[0, 1]` (0 on infra/unknown-scorer).
+    pub score: f64,
+    /// Model steps in the turn trace (0 when no turn ran).
+    pub steps: usize,
+    /// Summed provider-reported prompt tokens; `None` when no step
+    /// reported any (never estimated).
+    pub prompt_tokens: Option<u64>,
+    /// Summed provider-reported completion tokens; `None` likewise.
+    pub completion_tokens: Option<u64>,
+    /// Summed provider-reported cached-input tokens; `None` when no
+    /// step reported cache reads (honest absent, not 0).
+    pub cache_tokens: Option<u64>,
+    /// Harness wall time of the agent turn, milliseconds.
+    pub wall_ms: u64,
+    /// Turn config hash from the trace; `""` with an explanatory
+    /// note when no trace record carried one.
+    pub config_hash: String,
+    /// Distinct lesson ids considered at injection time for this
+    /// session (injection-log rows `kind = lesson`, included or
+    /// excluded — shadow/stale/budget drops included, §7 facts).
+    pub eligible_lessons: usize,
+    /// Subset of `eligible_lessons` actually injected
+    /// (`included = true` rows: eligible, non-stale, in-budget).
+    pub included_lessons: usize,
+    /// Global execution sequence number (0-based, report order).
+    pub order_index: usize,
+    /// Randomized arm order used for this `(task, seed)` pair.
+    pub arm_order: Vec<PilotArm>,
+    /// Disclosure for this run (`None` on a clean artifact/text run;
+    /// taskbank verdict reasons, placeholder/config-hash/seed notes
+    /// and infra failures appear here).
+    pub note: Option<String>,
+}
+
+/// Paired arm-vs-off delta over complete `(task, seed)` pairs
+/// (both arms ran the same pair), with the suite bootstrap CI.
+#[derive(Debug, Clone)]
+pub struct PairedDelta {
+    /// Treatment arm (`frozen` / `placebo`).
+    pub arm: PilotArm,
+    /// Baseline arm (always `off` here).
+    pub baseline: PilotArm,
+    /// Complete pairs contributing.
+    pub pairs: usize,
+    /// Mean of per-pair `passed(arm) − passed(off)` in `[-1, 1]`.
+    pub mean_delta: f64,
+    /// Bootstrap 95% CI lower bound on `mean_delta`.
+    pub ci95_low: f64,
+    /// Bootstrap 95% CI upper bound on `mean_delta`.
+    pub ci95_high: f64,
+    /// Pairs where the two arms disagreed (discordant pairs).
+    pub discordant_pairs: usize,
+    /// Pass rate of `arm` over the contributing pairs.
+    pub arm_pass_rate: f64,
+    /// Pass rate of `off` over the contributing pairs.
+    pub baseline_pass_rate: f64,
+}
+
+/// §7 leading indicator for one arm: share of the arm's sessions
+/// with ≥1 lesson eligible + included + non-stale at injection
+/// time (injection-log facts: an `included = true` lesson row).
+#[derive(Debug, Clone)]
+pub struct LeadingIndicator {
+    /// Arm measured.
+    pub arm: PilotArm,
+    /// Sessions (records) of this arm.
+    pub sessions: usize,
+    /// Sessions with `included_lessons ≥ 1`.
+    pub with_included: usize,
+    /// `with_included / sessions` (0.0 when sessions is 0 — such
+    /// arms are omitted from the report list instead).
+    pub share: f64,
+}
+
+/// Whole-pilot report. Serializes via [`PilotReport::to_json`].
+#[derive(Debug, Clone)]
+pub struct PilotReport {
+    /// Provider label from opts (honesty stamp).
+    pub provider_label: String,
+    /// Arms run (deduplicated), pre-shuffle.
+    pub arms: Vec<PilotArm>,
+    /// Seed labels run.
+    pub seeds: Vec<u64>,
+    /// Arm-order shuffle master seed used.
+    pub order_seed: u64,
+    /// Effective bootstrap resamples used.
+    pub bootstrap_resamples: usize,
+    /// Bootstrap PRNG seed used.
+    pub bootstrap_seed: u64,
+    /// One record per run, in execution (shuffled) order.
+    pub records: Vec<PilotRecord>,
+    /// Paired deltas vs `off`, one per non-off arm that ran with it
+    /// (arm order preserved).
+    pub deltas: Vec<PairedDelta>,
+    /// Leading indicator per arm that produced ≥1 record.
+    pub leading_indicators: Vec<LeadingIndicator>,
+    /// True when placebo ran as the byte-identical-off placeholder
+    /// (no foreign lessons supplied; see [`PilotArm::Placebo`]).
+    pub placebo_placeholder: bool,
+    /// Report-level disclosures (skipped deltas, placeholder).
+    pub notes: Vec<String>,
+}
+
+impl PilotReport {
+    /// Records of one arm, in execution order.
+    #[must_use]
+    pub fn records_for_arm(&self, arm: PilotArm) -> Vec<&PilotRecord> {
+        self.records.iter().filter(|r| r.arm == arm).collect()
+    }
+
+    /// Paired delta for one treatment arm vs `off`, if computed.
+    #[must_use]
+    pub fn delta_for(&self, arm: PilotArm) -> Option<&PairedDelta> {
+        self.deltas.iter().find(|d| d.arm == arm)
+    }
+
+    /// Leading indicator for one arm, if it produced records.
+    #[must_use]
+    pub fn leading_indicator_for(&self, arm: PilotArm) -> Option<&LeadingIndicator> {
+        self.leading_indicators.iter().find(|l| l.arm == arm)
+    }
+
+    /// JSON view (stable keys; records carry wall times by design —
+    /// a pilot report is a run artifact, not a reproducibility rig).
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        let arm_json = |a: &PilotArm| a.as_str();
+        serde_json::json!({
+            "rig": "pilot-paired-v1",
+            "provider_mode": self.provider_label,
+            "arms": self.arms.iter().map(arm_json).collect::<Vec<_>>(),
+            "seeds": self.seeds,
+            "order_seed": self.order_seed,
+            "bootstrap": {
+                "resamples": self.bootstrap_resamples,
+                "seed": self.bootstrap_seed,
+            },
+            "placebo_placeholder": self.placebo_placeholder,
+            "notes": self.notes,
+            "records": self.records.iter().map(|r| {
+                serde_json::json!({
+                    "task": r.task,
+                    "arm": r.arm.as_str(),
+                    "seed": r.seed,
+                    "passed": r.passed,
+                    "score": r.score,
+                    "steps": r.steps,
+                    "tokens": {
+                        "prompt": r.prompt_tokens,
+                        "completion": r.completion_tokens,
+                        "cache": r.cache_tokens,
+                    },
+                    "wall_ms": r.wall_ms,
+                    "config_hash": r.config_hash,
+                    "eligible_lessons": r.eligible_lessons,
+                    "included_lessons": r.included_lessons,
+                    "order_index": r.order_index,
+                    "arm_order": r.arm_order.iter().map(arm_json).collect::<Vec<_>>(),
+                    "note": r.note,
+                })
+            }).collect::<Vec<_>>(),
+            "deltas": self.deltas.iter().map(|d| {
+                serde_json::json!({
+                    "arm": d.arm.as_str(),
+                    "baseline": d.baseline.as_str(),
+                    "pairs": d.pairs,
+                    "mean_delta": d.mean_delta,
+                    "ci95": [d.ci95_low, d.ci95_high],
+                    "discordant_pairs": d.discordant_pairs,
+                    "arm_pass_rate": d.arm_pass_rate,
+                    "baseline_pass_rate": d.baseline_pass_rate,
+                })
+            }).collect::<Vec<_>>(),
+            "leading_indicators": self.leading_indicators.iter().map(|l| {
+                serde_json::json!({
+                    "arm": l.arm.as_str(),
+                    "sessions": l.sessions,
+                    "with_included": l.with_included,
+                    "share": l.share,
+                })
+            }).collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// FNV-1a 64 (same local construction as the task bank; no `rand`).
+fn fnv1a64(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Randomized-but-reproducible arm order for one `(task, seed)`
+/// pair: Fisher–Yates over a SplitMix64 stream seeded from
+/// `(order_seed, task id, seed)`. Same inputs → same order, in any
+/// process; the order is a permutation of `arms` (duplicates in
+/// `arms` are preserved here — [`run_pilot_paired`] deduplicates
+/// before calling).
+#[must_use]
+pub fn pilot_arm_order(
+    arms: &[PilotArm],
+    task_id: &str,
+    seed: u64,
+    order_seed: u64,
+) -> Vec<PilotArm> {
+    let mut order: Vec<PilotArm> = arms.to_vec();
+    if order.len() < 2 {
+        return order;
+    }
+    let mut rng =
+        SplitMix64(order_seed ^ fnv1a64(task_id) ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    for i in (1..order.len()).rev() {
+        let j = rng.below(i + 1);
+        order.swap(i, j);
+    }
+    order
+}
+
+fn dedupe_arms(arms: &[PilotArm]) -> Vec<PilotArm> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for arm in arms {
+        if seen.insert(*arm) {
+            out.push(*arm);
+        }
+    }
+    out
+}
+
+static PILOT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn sum_token(traces: &[TurnTraceRecord], pick: fn(&TurnTraceRecord) -> Option<u64>) -> Option<u64> {
+    let mut any = false;
+    let mut total = 0u64;
+    for trace in traces {
+        if let Some(v) = pick(trace) {
+            any = true;
+            total = total.saturating_add(v);
+        }
+    }
+    any.then_some(total)
+}
+
+/// Distinct lesson ids from this session's injection log:
+/// `(eligible, included)` = all `kind = lesson` ids / those with
+/// an `included = true` row. Errors degrade to `(0, 0)` plus the
+/// caller's note — counts are never fabricated from the store.
+fn injection_lesson_counts(store: &SessionStore, session_id: &str) -> (usize, usize) {
+    let Ok(rows) = store.turn_injections(session_id) else {
+        return (0, 0);
+    };
+    let mut eligible: BTreeSet<&str> = BTreeSet::new();
+    let mut included: BTreeSet<&str> = BTreeSet::new();
+    for row in rows.iter().filter(|r| r.kind == "lesson") {
+        eligible.insert(row.item_id.as_str());
+        if row.included {
+            included.insert(row.item_id.as_str());
+        }
+    }
+    (eligible.len(), included.len())
+}
+
+/// Seed `lessons` into a fresh store; per-lesson refusals become
+/// notes (the run continues against whatever actually landed).
+fn seed_lessons(
+    store: &std::sync::Mutex<MemoryStore>,
+    lessons: &[Lesson],
+    arm_label: &str,
+    notes: &mut Vec<String>,
+) {
+    let Ok(guard) = store.lock() else {
+        notes.push(format!(
+            "{arm_label} lesson seed skipped: store lock poisoned"
+        ));
+        return;
+    };
+    for lesson in lessons {
+        if let Err(e) = guard.upsert_lesson(lesson) {
+            notes.push(format!("{arm_label} lesson seed refused: {e}"));
+        }
+    }
+}
+
+/// One pilot run: fresh data dir + fresh workspace, arm-scoped
+/// store mode/content, one traced turn, bank/artifact/text scoring
+/// via [`score_turn`], counts lifted from traces + injection log.
+/// The data dir and workspace are removed afterwards (records are
+/// the durable artifact); a setup failure is a noted zero record,
+/// never a panic or a silent skip.
+#[allow(clippy::too_many_arguments)]
+async fn run_pilot_one<F>(
+    task: &SuiteTask,
+    arm: PilotArm,
+    seed: u64,
+    opts: &PilotOpts,
+    tools: &Arc<ToolRegistry>,
+    cfg: &AgentConfig,
+    make_provider: &F,
+    order_index: usize,
+    arm_order: Vec<PilotArm>,
+) -> PilotRecord
+where
+    F: Fn(&SuiteTask, PilotArm, u64) -> Arc<dyn Provider>,
+{
+    let mut notes: Vec<String> = Vec::new();
+    let resolved = resolve_scorer(&task.scorer);
+    let session_id = format!(
+        "pilot-{}-{}-seed{seed}",
+        sanitize_tag(&task.id),
+        arm.as_str()
+    );
+
+    let seq = PILOT_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let data_dir = std::env::temp_dir().join(format!(
+        "pc-eval-pilot-data-{}-{seq}-{}-{}-seed{seed}",
+        std::process::id(),
+        sanitize_tag(&task.id),
+        arm.as_str()
+    ));
+    let setup = (|| -> Result<(Arc<std::sync::Mutex<MemoryStore>>, Arc<SessionStore>), String> {
+        std::fs::create_dir_all(&data_dir)
+            .map_err(|e| format!("create {}: {e}", data_dir.display()))?;
+        let memory = MemoryStore::open(data_dir.join("memory.db"))
+            .map_err(|e| format!("open memory store: {e}"))?;
+        let sessions = SessionStore::open(data_dir.join("sessions.db"))
+            .map_err(|e| format!("open session store: {e}"))?;
+        Ok((Arc::new(std::sync::Mutex::new(memory)), Arc::new(sessions)))
+    })();
+
+    let (mut score, mut passed) = (0.0f64, false);
+    let (mut traces, mut eligible, mut included) = (Vec::new(), 0usize, 0usize);
+    let mut wall_ms = 0u64;
+
+    match setup {
+        Err(e) => notes.push(format!("infra: {e}")),
+        Ok((memory_store, session_store)) => {
+            let placebo_supplied = !opts.placebo_lessons.is_empty();
+            match arm {
+                PilotArm::Frozen => {
+                    seed_lessons(&memory_store, &opts.frozen_lessons, "frozen", &mut notes)
+                }
+                PilotArm::Placebo if placebo_supplied => {
+                    seed_lessons(&memory_store, &opts.placebo_lessons, "placebo", &mut notes)
+                }
+                _ => {}
+            }
+            if arm == PilotArm::Placebo && !placebo_supplied {
+                notes.push(
+                    "placebo placeholder: byte-identical to off (no foreign lessons supplied)"
+                        .to_owned(),
+                );
+            }
+
+            if matches!(resolved, ResolvedScorer::Unknown) {
+                notes.push(format!("unknown_scorer:{}", task.scorer));
+            } else if let Ok(root) = make_suite_workspace(task, seed) {
+                let provider = make_provider(task, arm, seed);
+                let recorder = Arc::new(TraceRecorder::new(
+                    session_id.clone(),
+                    0,
+                    provider.default_model().to_owned(),
+                ));
+                let mut run_cfg = cfg.clone();
+                run_cfg.checkpoints = false;
+                run_cfg.lesson_store_mode = arm.lesson_store_mode(placebo_supplied);
+                run_cfg.profile_store = Some(Arc::clone(&memory_store));
+                run_cfg.reflections = Some(Arc::clone(&session_store));
+                let agent = Agent::new(provider, Arc::clone(tools), run_cfg)
+                    .with_observer(recorder.clone());
+                let ctx = ToolContext {
+                    cwd: root.to_string_lossy().into_owned(),
+                    session_id: session_id.clone(),
+                };
+                let mut history: Vec<Message> = Vec::new();
+                let started = Instant::now();
+                let outcome = agent
+                    .run_turn(&mut history, task.prompt.clone(), &ctx)
+                    .await;
+                wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                traces = recorder.finish();
+                let (s, p, note) = match &outcome {
+                    Ok(out) => score_turn(
+                        &resolved,
+                        &root,
+                        &history,
+                        &out.text,
+                        &out.tools_run,
+                        out.loop_guard_stopped,
+                        cfg.guardrails.max_repeats,
+                        None,
+                    ),
+                    Err(e) => score_turn(
+                        &resolved,
+                        &root,
+                        &history,
+                        "",
+                        &[],
+                        false,
+                        cfg.guardrails.max_repeats,
+                        Some(e.to_string()),
+                    ),
+                };
+                score = s;
+                passed = p;
+                if let Some(note) = note {
+                    notes.push(note);
+                }
+                let _ = std::fs::remove_dir_all(&root);
+            } else {
+                notes.push("infra: workspace seed failed".to_owned());
+            }
+            (eligible, included) = injection_lesson_counts(&session_store, &session_id);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&data_dir);
+
+    let config_hash = traces
+        .iter()
+        .map(|t| t.config_hash.clone())
+        .find(|h| !h.is_empty())
+        .unwrap_or_default();
+    if config_hash.is_empty() && (!traces.is_empty() || notes.is_empty()) {
+        notes.push("config_hash absent in trace".to_owned());
+    }
+
+    PilotRecord {
+        task: task.id.clone(),
+        arm,
+        seed,
+        passed,
+        score,
+        steps: traces.len(),
+        prompt_tokens: sum_token(&traces, |t| t.input_tokens),
+        completion_tokens: sum_token(&traces, |t| t.output_tokens),
+        cache_tokens: sum_token(&traces, |t| t.cached_input_tokens),
+        wall_ms,
+        config_hash,
+        eligible_lessons: eligible,
+        included_lessons: included,
+        order_index,
+        arm_order,
+        note: (!notes.is_empty()).then(|| notes.join("; ")),
+    }
+}
+
+fn paired_deltas(
+    records: &[PilotRecord],
+    arms: &[PilotArm],
+    resamples: usize,
+    bootstrap_seed: u64,
+) -> (Vec<PairedDelta>, Vec<String>) {
+    let mut notes = Vec::new();
+    let mut deltas = Vec::new();
+    if !arms.contains(&PilotArm::Off) {
+        if arms.iter().any(|a| *a != PilotArm::Off) {
+            notes.push("paired deltas skipped: off arm not run".to_owned());
+        }
+        return (deltas, notes);
+    }
+    let by_pair = |arm: PilotArm| -> BTreeMap<(String, u64), bool> {
+        records
+            .iter()
+            .filter(|r| r.arm == arm)
+            .map(|r| ((r.task.clone(), r.seed), r.passed))
+            .collect()
+    };
+    let off = by_pair(PilotArm::Off);
+    for arm in arms.iter().copied().filter(|a| *a != PilotArm::Off) {
+        let treatment = by_pair(arm);
+        let mut diffs: Vec<f64> = Vec::new();
+        let mut arm_passed = 0usize;
+        let mut base_passed = 0usize;
+        let mut discordant = 0usize;
+        for (key, arm_ok) in &treatment {
+            let Some(off_ok) = off.get(key) else {
+                continue;
+            };
+            let diff = f64::from(*arm_ok) - f64::from(*off_ok);
+            if diff != 0.0 {
+                discordant += 1;
+            }
+            arm_passed += usize::from(*arm_ok);
+            base_passed += usize::from(*off_ok);
+            diffs.push(diff);
+        }
+        let pairs = diffs.len();
+        let discriminant = u64::from(arm as u8);
+        let (lo, hi) = bootstrap_ci(&diffs, resamples, bootstrap_seed ^ (discriminant + 1));
+        deltas.push(PairedDelta {
+            arm,
+            baseline: PilotArm::Off,
+            pairs,
+            mean_delta: mean_score(&diffs),
+            ci95_low: lo,
+            ci95_high: hi,
+            discordant_pairs: discordant,
+            arm_pass_rate: if pairs == 0 {
+                0.0
+            } else {
+                arm_passed as f64 / pairs as f64
+            },
+            baseline_pass_rate: if pairs == 0 {
+                0.0
+            } else {
+                base_passed as f64 / pairs as f64
+            },
+        });
+    }
+    (deltas, notes)
+}
+
+fn leading_indicators(records: &[PilotRecord], arms: &[PilotArm]) -> Vec<LeadingIndicator> {
+    arms.iter()
+        .filter_map(|arm| {
+            let sessions = records.iter().filter(|r| r.arm == *arm).count();
+            if sessions == 0 {
+                return None;
+            }
+            let with_included = records
+                .iter()
+                .filter(|r| r.arm == *arm && r.included_lessons >= 1)
+                .count();
+            Some(LeadingIndicator {
+                arm: *arm,
+                sessions,
+                with_included,
+                share: with_included as f64 / sessions as f64,
+            })
+        })
+        .collect()
+}
+
+/// Run the paired proof pilot: every task × every seed in every
+/// arm, arms interleaved in a per-`(task, seed)` randomized (but
+/// seeded, reproducible) order, each run isolated in a fresh data
+/// directory and workspace (see module docs). Scoring goes through
+/// the same resolver as [`run_suite`] — `taskbank:` names included.
+///
+/// Arms: `off` = lesson store disabled; `frozen` = the injected
+/// train lessons ([`PilotOpts::frozen_lessons`]) pre-written into
+/// the fresh store, mode read-only; `placebo` = the injected
+/// foreign lessons ([`PilotOpts::placebo_lessons`]) read-only, or
+/// — when none are supplied — the honest placeholder that is
+/// byte-identical to `off` but logged as its own arm and flagged
+/// in the report. The store API offers no foreign-family selector,
+/// so foreign content must be pre-selected by the caller.
+///
+/// `make_provider` is called once per run with `(task, arm, seed)`;
+/// this function constructs no provider and makes no network calls
+/// (a live factory + CLI flag are follow-ups, see `docs/BENCHMARKS.md`
+/// / PROOF-DESIGN G5). Caller config knobs that must be identical
+/// across arms (stall/keepalive/verify per PROOF-DESIGN §6) stay
+/// the caller's responsibility; the turn `config_hash` in each
+/// record exposes any drift.
+pub async fn run_pilot_paired<F>(
+    tasks: &[SuiteTask],
+    opts: &PilotOpts,
+    tools: Arc<ToolRegistry>,
+    cfg: AgentConfig,
+    make_provider: F,
+) -> PilotReport
+where
+    F: Fn(&SuiteTask, PilotArm, u64) -> Arc<dyn Provider>,
+{
+    let arms = dedupe_arms(&opts.arms);
+    let resamples = opts.effective_resamples();
+    let mut records: Vec<PilotRecord> = Vec::new();
+    for task in tasks {
+        for seed in &opts.seeds {
+            let arm_order = pilot_arm_order(&arms, &task.id, *seed, opts.order_seed);
+            for arm in arm_order.clone() {
+                let order_index = records.len();
+                records.push(
+                    run_pilot_one(
+                        task,
+                        arm,
+                        *seed,
+                        opts,
+                        &tools,
+                        &cfg,
+                        &make_provider,
+                        order_index,
+                        arm_order.clone(),
+                    )
+                    .await,
+                );
+            }
+        }
+    }
+    let (deltas, mut notes) = paired_deltas(&records, &arms, resamples, opts.bootstrap_seed);
+    let placebo_placeholder = opts.placebo_is_placeholder();
+    if placebo_placeholder {
+        notes.push(
+            "placebo arm is a placeholder byte-identical to off: \
+             no foreign lessons supplied (PilotOpts::placebo_lessons empty)"
+                .to_owned(),
+        );
+    }
+    let leading = leading_indicators(&records, &arms);
+    PilotReport {
+        provider_label: opts.provider_label.clone(),
+        arms,
+        seeds: opts.seeds.clone(),
+        order_seed: opts.order_seed,
+        bootstrap_resamples: resamples,
+        bootstrap_seed: opts.bootstrap_seed,
+        leading_indicators: leading,
+        records,
+        deltas,
+        placebo_placeholder,
+        notes,
     }
 }

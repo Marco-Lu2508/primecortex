@@ -34,10 +34,11 @@
 //! provider through build -> turn -> score to prove the mechanics;
 //! a text-only fake writes nothing, so its scorer verdict is a fail
 //! with a reason — that is the expected, honest mechanics outcome,
-//! not learning evidence. Wiring the `taskbank:` scorer into
-//! `run_suite`'s resolver is a follow-up outside this slice (see
-//! `docs/PROOF-DESIGN.md`); [`TaskBankTask::to_suite_task`] prepares
-//! the envelope.
+//! not learning evidence. The `taskbank:` scorer is wired into
+//! `run_suite`'s resolver (G2, see `docs/PROOF-DESIGN.md`):
+//! [`taskbank_task_for_scorer`] resolves a scorer name against
+//! [`builtin_taskbank`] and [`score_taskbank_scorer`] dispatches to
+//! [`score_task`]; unknown names stay honest zeros.
 
 use primecortex_core::{Agent, AgentConfig};
 use primecortex_provider::{Provider, fake::FakeProvider};
@@ -173,12 +174,12 @@ pub struct TaskBankTask {
 }
 
 impl TaskBankTask {
-    /// Suite envelope for a future proof runner: seed fixtures are
+    /// Suite envelope for proof runners: seed fixtures are
     /// the bank seed files; the scorer name is
-    /// `taskbank:<family>:<id>`. Note: `run_suite`'s scorer resolver
-    /// does not resolve `taskbank:` names yet (unknown-scorer honest
-    /// zero) — wiring it is the documented follow-up; score bank
-    /// workspaces with [`score_task`] today.
+    /// `taskbank:<family>:<id>`, resolved by `run_suite`'s scorer
+    /// resolver against [`builtin_taskbank`] (G2) and scored with
+    /// [`score_task`]. The bare form `taskbank:<id>` resolves too
+    /// (see [`taskbank_task_for_scorer`]).
     #[must_use]
     pub fn to_suite_task(&self) -> SuiteTask {
         SuiteTask {
@@ -1230,6 +1231,45 @@ pub fn score_task(task: &TaskBankTask, root: &Path) -> ScorerVerdict {
         TaskFamily::FeatureFlag => score_feature_flag(task, root),
         TaskFamily::CwdRequired => score_cwd_required(task, root),
         TaskFamily::ConfigKey => score_config_key(task, root),
+    }
+}
+
+/// Resolve a `taskbank:` scorer name against [`builtin_taskbank`]
+/// (the G2 suite-resolver dispatch). Accepted forms:
+/// `taskbank:<instance-id>` and `taskbank:<family>:<instance-id>`
+/// (the form [`TaskBankTask::to_suite_task`] emits). A family part
+/// that does not match the instance's family resolves to `None`,
+/// exactly like an unknown id or a malformed name — callers score
+/// `None` as honest 0 with an `unknown_scorer:` note, never a pass.
+#[must_use]
+pub fn taskbank_task_for_scorer(name: &str) -> Option<TaskBankTask> {
+    let rest = name.strip_prefix("taskbank:")?;
+    let (want_family, want_id) = match rest.split_once(':') {
+        Some((family, id)) => (Some(TaskFamily::parse(family)?), id),
+        None => (None, rest),
+    };
+    if want_id.is_empty() {
+        return None;
+    }
+    builtin_taskbank()
+        .into_iter()
+        .find(|t| t.id == want_id && want_family.is_none_or(|f| f == t.family))
+}
+
+/// Score a workspace by a `taskbank:` scorer name: resolves via
+/// [`taskbank_task_for_scorer`], then runs the family scorer
+/// ([`score_task`]) and maps the binary verdict to
+/// `(score, passed, reason)` with score `1.0`/`0.0`. Unknown names
+/// answer `(0.0, false, "unknown_scorer:<name>")` — the existing
+/// suite pattern, never a silent pass.
+#[must_use]
+pub fn score_taskbank_scorer(name: &str, root: &Path) -> (f64, bool, String) {
+    match taskbank_task_for_scorer(name) {
+        Some(task) => {
+            let verdict = score_task(&task, root);
+            (f64::from(verdict.passed), verdict.passed, verdict.reason)
+        }
+        None => (0.0, false, format!("unknown_scorer:{name}")),
     }
 }
 
