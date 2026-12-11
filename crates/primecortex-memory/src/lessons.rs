@@ -1,0 +1,1115 @@
+//! Scoped lesson store (Opus masterplan phase 2.1 pre-stage, Q6.5–Q6.7):
+//! provenance-gated lesson writes, scope- and error-signature retrieval
+//! ranked by attributed outcomes, a probation flag for unverified-by-use
+//! lessons, and negative-attribution pruning. This is the *store +
+//! API + tests* foundation only: nothing injects lessons automatically
+//! yet — wiring into the agent loop is a follow-up task, and the caller
+//! decides per injection whether probation lessons are eligible (see
+//! [`ScopeOptions::include_probation`]).
+//!
+//! ## Schema decision: dedicated `lessons` table (not tags)
+//!
+//! Lessons live in their own `lessons` table on the same SQLite file as
+//! [`crate::store::MemoryStore`], created additively with
+//! `CREATE TABLE IF NOT EXISTS` (the `memory_entries` schema and
+//! `PRAGMA user_version` are untouched — a version-1 database gains the
+//! table on next `open`, a fresh database gets it in the legacy
+//! migration). A dedicated table — rather than encoding lessons as
+//! tagged `memory_entries` rows like the playbook does — because
+//! lessons carry structured, queryable state the ranking and pruning
+//! rules need in SQL: attribution counters (`helpful`/`harmful`/
+//! `injections`) that must update atomically, a normalized
+//! `error_signature` column, a `scope_glob`, trigger, provenance and
+//! probation. Encoding counters in entry-text suffixes (playbook
+//! style) would force read-modify-write parsing on every outcome and
+//! make scope/error scans parse text; the table keeps every hot path
+//! a typed row operation and leaves `memory_entries` recall untouched.
+//!
+//! ## Write gate (Q6.7)
+//!
+//! [`MemoryStore::upsert_lesson`] refuses any lesson whose
+//! `provenance.verified_outcome` is false: only sessions with a verified
+//! outcome may write lessons. Counters and the probation flag are
+//! store-owned: an insert always starts at 0/0/0 with `probation = true`
+//! regardless of what the caller passed, and a replace (same id)
+//! preserves the stored counters, probation state and `created_at` —
+//! callers can edit text/scope/trigger/signature/provenance, never seed
+//! or reset their own track record.
+//!
+//! ## Ranking (Q6.5 adaptation)
+//!
+//! Opus ranks scoped injection by
+//! `(followed & passed − injected & failed) / injected` with recency
+//! decay. Here the counters are stored directly:
+//! [`Lesson::attribution_score`] is `(helpful − harmful) / injections`
+//! (neutral 0.0 with no injections yet), and [`Lesson::rank_score`]
+//! adds a small recency term (`LESSON_RECENCY_WEIGHT` ×
+//! [`crate::rank::recency_score`] over `last_used_at`, 30-day half-life)
+//! so recency only breaks near-ties — it can never outrank a proven
+//! attribution gap. [`MemoryStore::record_injection`] is the single
+//! place counters move: `injections` always grows; `helpful` grows iff
+//! `followed && task_passed`; `harmful` grows iff
+//! `followed && !task_passed`. An injected-but-not-followed lesson is
+//! the probation A/B control arm — without a causal path from lesson
+//! to outcome it must count neither way.
+//!
+//! ## Probation (Q6.7)
+//!
+//! New lessons are on probation. The store only *flags* them; whether a
+//! probation lesson may be injected (and at what fraction — Opus
+//! suggests ≤ ½ randomized) is the caller's decision via
+//! [`ScopeOptions`]. Probation graduates inside
+//! [`MemoryStore::record_injection`] once the lesson has at least
+//! `LESSON_PROBATION_MIN_INJECTIONS` injections with strictly positive
+//! attribution (`helpful > harmful`).
+
+use crate::expel::normalize_error_string;
+use crate::rank::recency_score;
+use crate::store::{MemoryStore, storage};
+use primecortex_types::{PrimeCortexError, Result};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Injections a lesson needs before negative attribution can prune it
+/// (Q6.7: auto-delete on negative attribution from n ≥ 10).
+pub const LESSON_PRUNE_MIN_INJECTIONS: i64 = 10;
+/// Injections (with positive attribution) needed to leave probation.
+pub const LESSON_PROBATION_MIN_INJECTIONS: i64 = 10;
+/// A never-injected lesson is pruned once it has been unused this long
+/// (90 days): probation lessons nobody ever injected must not
+/// accumulate without bound.
+pub const LESSON_TTL_SECS: i64 = 90 * 24 * 60 * 60;
+/// Minimum Jaccard similarity (over normalized-signature tokens) for a
+/// non-exact error-signature match to count as a near match.
+pub const LESSON_ERROR_NEAR_JACCARD: f64 = 0.6;
+/// Weight of the recency tie-break term in [`Lesson::rank_score`].
+/// Deliberately small: attribution decides, recency only orders
+/// near-equal lessons (and fresh zero-injection lessons among
+/// themselves).
+pub const LESSON_RECENCY_WEIGHT: f32 = 0.1;
+/// Half-life (seconds) of the recency term in [`Lesson::rank_score`].
+pub const LESSON_RECENCY_HALF_LIFE_SECS: i64 = 30 * 24 * 60 * 60;
+
+/// `lessons` table DDL (additive, idempotent). Created by
+/// `MemoryStore::open` on both the legacy-migration and the
+/// current-version fast path, so pre-existing version-1 databases gain
+/// the table without a schema-version bump or any change to
+/// `memory_entries`.
+pub(crate) const LESSONS_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS lessons (
+    id TEXT PRIMARY KEY,
+    text TEXT NOT NULL,
+    scope_glob TEXT NOT NULL DEFAULT '',
+    trigger TEXT NOT NULL DEFAULT 'task_start',
+    error_signature TEXT,
+    trace_ref TEXT NOT NULL DEFAULT '',
+    source_session TEXT NOT NULL DEFAULT '',
+    verified_outcome INTEGER NOT NULL DEFAULT 0,
+    provenance_created_at INTEGER NOT NULL DEFAULT 0,
+    helpful INTEGER NOT NULL DEFAULT 0,
+    harmful INTEGER NOT NULL DEFAULT 0,
+    injections INTEGER NOT NULL DEFAULT 0,
+    probation INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_lessons_scope ON lessons (scope_glob);
+CREATE INDEX IF NOT EXISTS idx_lessons_error ON lessons (error_signature);
+CREATE INDEX IF NOT EXISTS idx_lessons_last_used ON lessons (last_used_at);
+";
+
+/// When a lesson becomes eligible for retrieval (Q6.5/Q6.6 triggers).
+/// Stored as `task_start` / `first_touch` / `on_failure`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LessonTrigger {
+    /// Retrieve at task start (task + repo scope known).
+    TaskStart,
+    /// Retrieve on first touch of a path matching the lesson's scope.
+    FirstTouch,
+    /// Retrieve when a failure matches the lesson's error signature.
+    OnFailure,
+}
+
+impl LessonTrigger {
+    /// Stable storage string.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TaskStart => "task_start",
+            Self::FirstTouch => "first_touch",
+            Self::OnFailure => "on_failure",
+        }
+    }
+
+    /// Parse a storage string. Unknown values (e.g. written by a newer
+    /// schema) fall back to [`Self::TaskStart`] so reads never fail on
+    /// a foreign trigger label.
+    #[must_use]
+    pub fn parse(stored: &str) -> Self {
+        match stored {
+            "first_touch" => Self::FirstTouch,
+            "on_failure" => Self::OnFailure,
+            _ => Self::TaskStart,
+        }
+    }
+}
+
+/// Where a lesson came from and whether its source session's outcome
+/// was verified. Only verified outcomes may enter the store (Q6.7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LessonProvenance {
+    /// Trace/session-trace reference of the run that produced the lesson.
+    pub trace_ref: String,
+    /// Source session identifier.
+    pub source_session: String,
+    /// Unix seconds when the source session produced the lesson.
+    pub created_at: i64,
+    /// True only when the source session ended in a verified outcome.
+    pub verified_outcome: bool,
+}
+
+impl LessonProvenance {
+    /// Provenance for a verified-outcome session.
+    #[must_use]
+    pub fn verified(
+        trace_ref: impl Into<String>,
+        source_session: impl Into<String>,
+        created_at: i64,
+    ) -> Self {
+        Self {
+            trace_ref: trace_ref.into(),
+            source_session: source_session.into(),
+            created_at,
+            verified_outcome: true,
+        }
+    }
+}
+
+/// One scoped, provenance-carrying lesson with attribution counters.
+///
+/// `scope_glob` is a path glob: `""` (or `"**"`) is global,
+/// `crates/foo/**` matches a subtree, a pattern without `/` such as
+/// `*.sql` matches against the file name at any depth, otherwise `*`
+/// matches within one path segment and `**` matches zero or more
+/// segments (see the module docs / `scope_matches`). Backslashes are
+/// normalized to `/` on write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lesson {
+    /// Lesson id; empty on a fresh candidate (the store generates one
+    /// on insert). Re-upserting an existing id replaces the lesson's
+    /// content fields but preserves counters/probation/`created_at`.
+    pub id: String,
+    /// Lesson text (the actual guidance).
+    pub text: String,
+    /// Path glob this lesson applies to; empty = global.
+    pub scope_glob: String,
+    /// Retrieval trigger.
+    pub trigger: LessonTrigger,
+    /// Normalized error signature ([`normalize_error_string`], the pc12
+    /// normalization) for `on_failure` lessons; `None` otherwise.
+    /// Normalization happens on write — callers pass the raw error.
+    pub error_signature: Option<String>,
+    /// Origin + verified-outcome gate.
+    pub provenance: LessonProvenance,
+    /// Times injected, followed and the task passed.
+    pub helpful: i64,
+    /// Times injected, followed and the task failed.
+    pub harmful: i64,
+    /// Total injections recorded via
+    /// [`MemoryStore::record_injection`].
+    pub injections: i64,
+    /// True until the lesson graduates by positive attribution (see
+    /// module docs). Store-owned: forced `true` on insert, preserved
+    /// on replace.
+    pub probation: bool,
+    /// Unix seconds the lesson entered the store (preserved on replace).
+    pub created_at: i64,
+    /// Unix seconds of last injection (insert time until first use).
+    pub last_used_at: i64,
+}
+
+impl Lesson {
+    /// A fresh candidate lesson: empty id (store-generated on upsert),
+    /// global scope, `task_start` trigger, zeroed counters, on
+    /// probation. Zero timestamps are filled by the store on insert.
+    #[must_use]
+    pub fn new(text: impl Into<String>, provenance: LessonProvenance) -> Self {
+        let created_at = provenance.created_at;
+        Self {
+            id: String::new(),
+            text: text.into(),
+            scope_glob: String::new(),
+            trigger: LessonTrigger::TaskStart,
+            error_signature: None,
+            provenance,
+            helpful: 0,
+            harmful: 0,
+            injections: 0,
+            probation: true,
+            created_at,
+            last_used_at: created_at,
+        }
+    }
+
+    /// Attributed quality: `(helpful − harmful) / injections`, the
+    /// stored-counter form of Opus Q6.5's
+    /// `(followed & passed − injected & failed) / injected`. Neutral
+    /// 0.0 before the first injection.
+    #[must_use]
+    pub fn attribution_score(&self) -> f32 {
+        if self.injections <= 0 {
+            0.0
+        } else {
+            (self.helpful - self.harmful) as f32 / self.injections as f32
+        }
+    }
+
+    /// Scope ranking score at instant `now`: attribution plus a small
+    /// recency term over `last_used_at` (see module docs).
+    #[must_use]
+    pub fn rank_score(&self, now: i64) -> f32 {
+        self.attribution_score()
+            + LESSON_RECENCY_WEIGHT
+                * recency_score(self.last_used_at, now, LESSON_RECENCY_HALF_LIFE_SECS)
+    }
+}
+
+/// Options for [`MemoryStore::lessons_for_scope_opts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScopeOptions {
+    /// Whether probation lessons are eligible. This is the caller's
+    /// probation gate (Opus Q6.7 suggests injecting probation lessons
+    /// at a randomized fraction ≤ ½ for A/B attribution): the store
+    /// returns probation lessons flagged and lets the caller decide —
+    /// `false` excludes them outright, `true` admits all of them.
+    pub include_probation: bool,
+    /// Maximum lessons returned; 0 = no cap.
+    pub limit: usize,
+}
+
+impl Default for ScopeOptions {
+    fn default() -> Self {
+        Self {
+            include_probation: true,
+            limit: 0,
+        }
+    }
+}
+
+/// Counter for generated lesson ids (uniqueness within the process;
+/// combined with a nanosecond timestamp + text hash across processes).
+static LESSON_ID_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn generate_lesson_id(text: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = LESSON_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    nanos.hash(&mut hasher);
+    seq.hash(&mut hasher);
+    format!("lesson-{nanos:x}-{seq:x}-{:x}", hasher.finish())
+}
+
+fn row_to_lesson(row: &rusqlite::Row<'_>) -> rusqlite::Result<Lesson> {
+    Ok(Lesson {
+        id: row.get(0)?,
+        text: row.get(1)?,
+        scope_glob: row.get(2)?,
+        trigger: LessonTrigger::parse(&row.get::<_, String>(3)?),
+        error_signature: row.get(4)?,
+        provenance: LessonProvenance {
+            trace_ref: row.get(5)?,
+            source_session: row.get(6)?,
+            verified_outcome: row.get::<_, i64>(7)? != 0,
+            created_at: row.get(8)?,
+        },
+        helpful: row.get(9)?,
+        harmful: row.get(10)?,
+        injections: row.get(11)?,
+        probation: row.get::<_, i64>(12)? != 0,
+        created_at: row.get(13)?,
+        last_used_at: row.get(14)?,
+    })
+}
+
+const LESSON_COLUMNS: &str = "id, text, scope_glob, trigger, error_signature, \
+    trace_ref, source_session, verified_outcome, provenance_created_at, \
+    helpful, harmful, injections, probation, created_at, last_used_at";
+
+fn load_all_lessons(conn: &Connection) -> Result<Vec<Lesson>> {
+    let sql = format!("SELECT {LESSON_COLUMNS} FROM lessons ORDER BY id");
+    let mut stmt = conn.prepare(&sql).map_err(storage)?;
+    let rows = stmt.query_map([], row_to_lesson).map_err(storage)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(storage)?);
+    }
+    Ok(out)
+}
+
+/// Normalize a candidate path for glob matching: forward slashes, no
+/// leading `./` or `/`.
+fn normalize_path(raw: &str) -> String {
+    let mut p = raw.trim().replace('\\', "/");
+    while let Some(rest) = p.strip_prefix("./") {
+        p = rest.to_owned();
+    }
+    p.trim_start_matches('/').to_owned()
+}
+
+/// Match one path segment against a pattern segment with `*` (any run)
+/// and `?` (exactly one char). Classic greedy wildcard matching.
+fn segment_matches(pattern: &str, segment: &str) -> bool {
+    let pat: Vec<char> = pattern.chars().collect();
+    let seg: Vec<char> = segment.chars().collect();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let (mut star, mut retry) = (usize::MAX, 0usize);
+    while si < seg.len() {
+        if pi < pat.len() && (pat[pi] == '?' || pat[pi] == seg[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < pat.len() && pat[pi] == '*' {
+            star = pi;
+            retry = si;
+            pi += 1;
+        } else if star != usize::MAX {
+            pi = star + 1;
+            retry += 1;
+            si = retry;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+/// Segment-wise path match: `**` matches zero or more whole segments,
+/// every other pattern segment must match exactly one path segment via
+/// [`segment_matches`].
+fn segments_match(pattern: &[&str], path: &[&str]) -> bool {
+    if pattern.is_empty() {
+        return path.is_empty();
+    }
+    if pattern[0] == "**" {
+        // `**` consumes 0..=remaining segments; try shortest first.
+        return (0..=path.len()).any(|skip| segments_match(&pattern[1..], &path[skip..]));
+    }
+    !path.is_empty()
+        && segment_matches(pattern[0], path[0])
+        && segments_match(&pattern[1..], &path[1..])
+}
+
+/// Whether `path` falls under `scope_glob`. Rules: empty pattern =
+/// global; a pattern without `/` matches the file name (last segment)
+/// at any depth (`*.sql`); otherwise segment-wise matching with `**`
+/// (`crates/foo/**`, `**/*.sql`).
+fn scope_matches(scope_glob: &str, path: &str) -> bool {
+    let pattern = normalize_path(scope_glob);
+    if pattern.is_empty() {
+        return true;
+    }
+    let path = normalize_path(path);
+    if !pattern.contains('/') {
+        let file_name = path.rsplit('/').next().unwrap_or(&path);
+        return segment_matches(&pattern, file_name);
+    }
+    let pat_segs: Vec<&str> = pattern.split('/').collect();
+    let path_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    segments_match(&pat_segs, &path_segs)
+}
+
+/// Deduplicated whitespace tokens of a normalized error signature.
+fn error_tokens(normalized: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for token in normalized.split_whitespace() {
+        if !out.iter().any(|t| t == token) {
+            out.push(token.to_owned());
+        }
+    }
+    out
+}
+
+/// Jaccard similarity of two token sets (0.0 when both are empty — an
+/// empty signature must never near-match).
+fn jaccard(a: &[String], b: &[String]) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let intersection = a.iter().filter(|t| b.contains(t)).count();
+    let union = a.len() + b.len() - intersection;
+    intersection as f64 / union as f64
+}
+
+impl MemoryStore {
+    /// Insert or replace a lesson. Returns the id of the stored row
+    /// (generated when the caller left it empty).
+    ///
+    /// Honest gate: a lesson whose provenance is not
+    /// `verified_outcome` is rejected with
+    /// [`PrimeCortexError::InvalidInput`] — unverified sessions cannot
+    /// write lessons (Q6.7), and a rejected write is an error, never a
+    /// silent no-op or a downgrade. Empty text is rejected the same way.
+    ///
+    /// Store-owned fields (see module docs): insert forces counters to
+    /// zero and `probation = true`; replace by id preserves counters,
+    /// probation and `created_at`. `error_signature` is normalized with
+    /// the pc12 [`normalize_error_string`] rule (empty after
+    /// normalization stores as `None`). Zero timestamps default to the
+    /// provenance instant / now. The whole write is one transaction.
+    pub fn upsert_lesson(&self, lesson: &Lesson) -> Result<String> {
+        if !lesson.provenance.verified_outcome {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "lesson refused: provenance is not verified_outcome \
+                 (trace_ref={:?}, source_session={:?}); \
+                 only verified sessions may write lessons",
+                lesson.provenance.trace_ref, lesson.provenance.source_session
+            )));
+        }
+        if lesson.text.trim().is_empty() {
+            return Err(PrimeCortexError::InvalidInput(
+                "lesson refused: text is empty".into(),
+            ));
+        }
+        let now = chrono::Utc::now().timestamp();
+        let scope_glob = normalize_path(&lesson.scope_glob);
+        let error_signature = lesson
+            .error_signature
+            .as_deref()
+            .map(normalize_error_string)
+            .filter(|s| !s.is_empty());
+        let id = if lesson.id.trim().is_empty() {
+            generate_lesson_id(&lesson.text)
+        } else {
+            lesson.id.clone()
+        };
+        let trigger = lesson.trigger.as_str();
+        self.with_tx(|conn| {
+            // (probation, created_at, last_used_at) of an existing row.
+            let existing: Option<(i64, i64, i64)> = conn
+                .query_row(
+                    "SELECT probation, created_at, last_used_at FROM lessons WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(storage)?;
+            match existing {
+                Some((probation, created_at, last_used_at)) => {
+                    let new_last_used = if lesson.last_used_at != 0 {
+                        lesson.last_used_at
+                    } else {
+                        last_used_at
+                    };
+                    conn.execute(
+                        "UPDATE lessons SET text = ?1, scope_glob = ?2, trigger = ?3, \
+                         error_signature = ?4, trace_ref = ?5, source_session = ?6, \
+                         verified_outcome = 1, provenance_created_at = ?7, last_used_at = ?8 \
+                         WHERE id = ?9",
+                        params![
+                            lesson.text,
+                            scope_glob,
+                            trigger,
+                            error_signature,
+                            lesson.provenance.trace_ref,
+                            lesson.provenance.source_session,
+                            lesson.provenance.created_at,
+                            new_last_used,
+                            id,
+                        ],
+                    )
+                    .map_err(storage)?;
+                    let _ = (probation, created_at); // preserved, not rewritten
+                }
+                None => {
+                    let created_eff = if lesson.created_at != 0 {
+                        lesson.created_at
+                    } else if lesson.provenance.created_at != 0 {
+                        lesson.provenance.created_at
+                    } else {
+                        now
+                    };
+                    let provenance_created = if lesson.provenance.created_at != 0 {
+                        lesson.provenance.created_at
+                    } else {
+                        created_eff
+                    };
+                    let last_used = if lesson.last_used_at != 0 {
+                        lesson.last_used_at
+                    } else {
+                        created_eff
+                    };
+                    conn.execute(
+                        &format!(
+                            "INSERT INTO lessons ({LESSON_COLUMNS}) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, 0, 0, 0, 1, ?9, ?10)"
+                        ),
+                        params![
+                            id,
+                            lesson.text,
+                            scope_glob,
+                            trigger,
+                            error_signature,
+                            lesson.provenance.trace_ref,
+                            lesson.provenance.source_session,
+                            provenance_created,
+                            created_eff,
+                            last_used,
+                        ],
+                    )
+                    .map_err(storage)?;
+                }
+            }
+            Ok(id.clone())
+        })
+    }
+
+    /// Fetch one lesson by id.
+    pub fn get_lesson(&self, id: &str) -> Result<Option<Lesson>> {
+        let sql = format!("SELECT {LESSON_COLUMNS} FROM lessons WHERE id = ?1");
+        let row = self
+            .conn()
+            .query_row(&sql, params![id], row_to_lesson)
+            .optional()
+            .map_err(storage)?;
+        Ok(row)
+    }
+
+    /// All lessons whose `scope_glob` matches `path` (empty/global
+    /// scope matches everything), ranked by
+    /// [`Lesson::rank_score`] (attribution first, recency as
+    /// tie-break). Probation lessons are included and flagged — the
+    /// caller decides eligibility; use
+    /// [`MemoryStore::lessons_for_scope_opts`] to filter them out.
+    pub fn lessons_for_scope(&self, path: &str) -> Result<Vec<Lesson>> {
+        self.lessons_for_scope_opts(path, &ScopeOptions::default())
+    }
+
+    /// [`MemoryStore::lessons_for_scope`] with probation filtering and
+    /// a result cap (`opts.limit == 0` = no cap). Lessons are sorted
+    /// best-first; each row's `probation` flag rides along so callers
+    /// can apply their own probation fraction (e.g. inject probation
+    /// lessons only every other time) without a second query.
+    pub fn lessons_for_scope_opts(&self, path: &str, opts: &ScopeOptions) -> Result<Vec<Lesson>> {
+        let now = chrono::Utc::now().timestamp();
+        let mut matched: Vec<Lesson> = load_all_lessons(self.conn())?
+            .into_iter()
+            .filter(|l| scope_matches(&l.scope_glob, path))
+            .filter(|l| opts.include_probation || !l.probation)
+            .collect();
+        matched.sort_by(|a, b| {
+            b.rank_score(now)
+                .partial_cmp(&a.rank_score(now))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.injections.cmp(&a.injections))
+                .then_with(|| b.last_used_at.cmp(&a.last_used_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        if opts.limit > 0 {
+            matched.truncate(opts.limit);
+        }
+        Ok(matched)
+    }
+
+    /// Failure-triggered retrieval (Q6.6): lessons whose stored error
+    /// signature matches the raw `signature` error string.
+    ///
+    /// Match rule (documented, deterministic): the query is normalized
+    /// with the same pc12 [`normalize_error_string`] rule used on
+    /// write, then
+    /// 1. exact matches (identical normalized signatures) rank first;
+    /// 2. near matches follow: Jaccard similarity over normalized
+    ///    tokens ≥ [`LESSON_ERROR_NEAR_JACCARD`] (0.6), best overlap
+    ///    first.
+    ///
+    /// Within a tier, higher [`Lesson::rank_score`] wins. Lessons
+    /// without an error signature never match, scope/trigger are not
+    /// filtered here (the caller combines this with scope and trigger
+    /// policy), and an empty normalized query matches nothing.
+    pub fn lessons_for_error(&self, signature: &str) -> Result<Vec<Lesson>> {
+        let query = normalize_error_string(signature);
+        let Some(query) = (!query.is_empty()).then_some(query) else {
+            return Ok(Vec::new());
+        };
+        let now = chrono::Utc::now().timestamp();
+        let query_tokens = error_tokens(&query);
+        let mut hits: Vec<(u8, f64, Lesson)> = Vec::new();
+        for lesson in load_all_lessons(self.conn())? {
+            let Some(stored) = &lesson.error_signature else {
+                continue;
+            };
+            if *stored == query {
+                hits.push((0, 1.0, lesson));
+                continue;
+            }
+            let sim = jaccard(&error_tokens(stored), &query_tokens);
+            if sim >= LESSON_ERROR_NEAR_JACCARD {
+                hits.push((1, sim, lesson));
+            }
+        }
+        hits.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| {
+                    b.2.rank_score(now)
+                        .partial_cmp(&a.2.rank_score(now))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.2.id.cmp(&b.2.id))
+        });
+        Ok(hits.into_iter().map(|(_, _, lesson)| lesson).collect())
+    }
+
+    /// Record one injection outcome and update the attribution
+    /// counters in a single transaction (SELECT + UPDATE under
+    /// `BEGIN IMMEDIATE`, so concurrent writers cannot lose updates):
+    ///
+    /// - `injections += 1`, `last_used_at = now`;
+    /// - `helpful += 1` iff `followed && task_passed`;
+    /// - `harmful += 1` iff `followed && !task_passed` (an
+    ///   injected-but-not-followed lesson is the control arm and
+    ///   counts neither way — see module docs);
+    /// - probation graduates when the new injection count reaches
+    ///   [`LESSON_PROBATION_MIN_INJECTIONS`] with `helpful > harmful`.
+    ///
+    /// Returns the updated lesson. Unknown ids are an honest
+    /// [`PrimeCortexError::NotFound`] and change nothing.
+    pub fn record_injection(
+        &self,
+        lesson_id: &str,
+        followed: bool,
+        task_passed: bool,
+    ) -> Result<Lesson> {
+        let now = chrono::Utc::now().timestamp();
+        self.with_tx(|conn| {
+            let current: Option<(String, i64, i64, i64, i64)> = conn
+                .query_row(
+                    "SELECT id, helpful, harmful, injections, probation \
+                     FROM lessons WHERE id = ?1",
+                    params![lesson_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()
+                .map_err(storage)?;
+            let Some((id, helpful, harmful, injections, probation)) = current else {
+                return Err(PrimeCortexError::NotFound(format!(
+                    "lesson not found: {lesson_id}"
+                )));
+            };
+            let new_helpful = helpful + i64::from(followed && task_passed);
+            let new_harmful = harmful + i64::from(followed && !task_passed);
+            let new_injections = injections + 1;
+            let new_probation = if probation != 0
+                && new_injections >= LESSON_PROBATION_MIN_INJECTIONS
+                && new_helpful > new_harmful
+            {
+                0
+            } else {
+                probation
+            };
+            conn.execute(
+                "UPDATE lessons SET helpful = ?1, harmful = ?2, injections = ?3, \
+                 probation = ?4, last_used_at = ?5 WHERE id = ?6",
+                params![
+                    new_helpful,
+                    new_harmful,
+                    new_injections,
+                    new_probation,
+                    now,
+                    id,
+                ],
+            )
+            .map_err(storage)?;
+            let sql = format!("SELECT {LESSON_COLUMNS} FROM lessons WHERE id = ?1");
+            let updated: Option<Lesson> = conn
+                .query_row(&sql, params![id], row_to_lesson)
+                .optional()
+                .map_err(storage)?;
+            updated.ok_or_else(|| {
+                PrimeCortexError::NotFound(format!("lesson vanished mid-update: {id}"))
+            })
+        })
+    }
+
+    /// Prune lessons by attribution / staleness at the current instant.
+    /// See [`MemoryStore::prune_lessons_at`] for the rules.
+    pub fn prune_lessons(&self) -> Result<usize> {
+        self.prune_lessons_at(chrono::Utc::now().timestamp())
+    }
+
+    /// Delete, in one transaction, every lesson that either
+    /// - has negative attribution after enough evidence
+    ///   (`injections >= LESSON_PRUNE_MIN_INJECTIONS` (10) and
+    ///   `harmful > helpful`), or
+    /// - was never injected and has been unused for
+    ///   `LESSON_TTL_SECS` (90 days: `injections == 0` and
+    ///   `last_used_at < now − TTL`).
+    ///
+    /// Lessons at exactly `helpful == harmful` are kept (only strictly
+    /// negative attribution prunes), as are positive lessons at any
+    /// injection count. Returns how many lessons were deleted.
+    pub fn prune_lessons_at(&self, now: i64) -> Result<usize> {
+        let cutoff = now - LESSON_TTL_SECS;
+        self.with_tx(|conn| {
+            let n = conn
+                .execute(
+                    "DELETE FROM lessons \
+                     WHERE (injections >= ?1 AND harmful > helpful) \
+                        OR (injections = 0 AND last_used_at < ?2)",
+                    params![LESSON_PRUNE_MIN_INJECTIONS, cutoff],
+                )
+                .map_err(storage)?;
+            Ok(n)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: i64 = 1_700_000_000;
+
+    fn verified_provenance() -> LessonProvenance {
+        LessonProvenance::verified("trace-1", "session-1", BASE)
+    }
+
+    fn lesson(text: &str, scope: &str) -> Lesson {
+        let mut l = Lesson::new(text, verified_provenance());
+        l.scope_glob = scope.to_owned();
+        l
+    }
+
+    fn inject(store: &MemoryStore, id: &str, followed: bool, passed: bool, n: i64) {
+        for _ in 0..n {
+            store
+                .record_injection(id, followed, passed)
+                .expect("inject");
+        }
+    }
+
+    #[test]
+    fn upsert_without_verified_outcome_is_rejected() {
+        let store = MemoryStore::in_memory().expect("store");
+        let mut unverified = lesson("always run clippy first", "");
+        unverified.provenance.verified_outcome = false;
+        let err = store
+            .upsert_lesson(&unverified)
+            .expect_err("unverified provenance must be refused");
+        assert!(
+            matches!(err, PrimeCortexError::InvalidInput(_)),
+            "expected InvalidInput, got {err:?}"
+        );
+        // Nothing was written.
+        assert!(
+            store
+                .lessons_for_scope("src/main.rs")
+                .expect("scope")
+                .is_empty()
+        );
+
+        // Empty text is refused the same honest way.
+        let mut empty = lesson("   ", "");
+        empty.id = "lesson-empty".into();
+        assert!(store.upsert_lesson(&empty).is_err());
+        assert!(store.get_lesson("lesson-empty").expect("get").is_none());
+
+        // The verified twin lands.
+        let id = store
+            .upsert_lesson(&lesson("always run clippy first", ""))
+            .expect("verified lesson lands");
+        assert!(!id.is_empty(), "store generated an id");
+        assert!(store.get_lesson(&id).expect("get").is_some());
+    }
+
+    #[test]
+    fn scope_ranking_puts_good_lesson_first() {
+        let store = MemoryStore::in_memory().expect("store");
+        let stamp = |l: &mut Lesson| {
+            l.created_at = BASE;
+            l.last_used_at = BASE;
+            l.provenance.created_at = BASE;
+        };
+        let mut good = lesson("scoped good advice", "crates/foo/**");
+        stamp(&mut good);
+        let good_id = store.upsert_lesson(&good).expect("good");
+        let mut bad = lesson("scoped bad advice", "crates/foo/**");
+        stamp(&mut bad);
+        let bad_id = store.upsert_lesson(&bad).expect("bad");
+        let mut other = lesson("other crate advice", "crates/other/**");
+        stamp(&mut other);
+        let other_id = store.upsert_lesson(&other).expect("other");
+        let mut global = lesson("global advice", "");
+        stamp(&mut global);
+        let global_id = store.upsert_lesson(&global).expect("global");
+        let mut sql = lesson("sql migration advice", "*.sql");
+        stamp(&mut sql);
+        let sql_id = store.upsert_lesson(&sql).expect("sql");
+
+        inject(&store, &good_id, true, true, 3); // helpful 3/3
+        inject(&store, &bad_id, true, false, 3); // harmful 3/3
+
+        let ranked = store
+            .lessons_for_scope("crates/foo/bar.rs")
+            .expect("scope query");
+        let ids: Vec<&str> = ranked.iter().map(|l| l.id.as_str()).collect();
+        assert_eq!(ids[0], good_id, "good lesson ranks first: {ids:?}");
+        assert!(
+            ids.contains(&bad_id.as_str()),
+            "bad lesson still listed, last: {ids:?}"
+        );
+        assert!(
+            ids.contains(&global_id.as_str()),
+            "global lesson matches any path"
+        );
+        assert!(
+            !ids.contains(&other_id.as_str()),
+            "other-crate lesson out of scope"
+        );
+        assert!(
+            !ids.contains(&sql_id.as_str()),
+            "*.sql lesson must not match .rs"
+        );
+
+        let sql_hits = store
+            .lessons_for_scope("a/b/migration.sql")
+            .expect("sql scope");
+        assert!(
+            sql_hits.iter().any(|l| l.id == sql_id),
+            "*.sql matches the file name at any depth"
+        );
+        assert!(!sql_hits.iter().any(|l| l.id == good_id));
+
+        // Ranking math: attribution dominates the recency tie-break.
+        let good_row = store.get_lesson(&good_id).expect("get good").expect("row");
+        let bad_row = store.get_lesson(&bad_id).expect("get bad").expect("row");
+        assert!((good_row.attribution_score() - 1.0).abs() < 1e-6);
+        assert!((bad_row.attribution_score() + 1.0).abs() < 1e-6);
+        assert!(good_row.rank_score(BASE) > bad_row.rank_score(BASE));
+    }
+
+    #[test]
+    fn error_match_finds_only_the_matching_signature() {
+        let store = MemoryStore::in_memory().expect("store");
+        let mut enoent = lesson("create the missing handler file", "");
+        enoent.trigger = LessonTrigger::OnFailure;
+        enoent.error_signature = Some("ENOENT crates/foo.rs:42 missing handler".into());
+        let enoent_id = store.upsert_lesson(&enoent).expect("enoent lesson");
+        let mut mismatch = lesson("fix the mismatched types", "");
+        mismatch.trigger = LessonTrigger::OnFailure;
+        mismatch.error_signature =
+            Some("type mismatch expected integer found string in assignment".into());
+        let mismatch_id = store.upsert_lesson(&mismatch).expect("mismatch lesson");
+        let plain_id = store
+            .upsert_lesson(&lesson("no signature", ""))
+            .expect("plain");
+
+        // Stored signature is the pc12-normalized form.
+        let stored = store.get_lesson(&enoent_id).expect("get").expect("row");
+        assert_eq!(
+            stored.error_signature.as_deref(),
+            Some("enoent <path> missing handler")
+        );
+
+        // Exact after normalization: different path/line, same failure.
+        let exact = store
+            .lessons_for_error("ENOENT crates/bar.rs:99 missing handler")
+            .expect("exact query");
+        assert_eq!(exact.len(), 1, "only the matching lesson: {exact:?}");
+        assert_eq!(exact[0].id, enoent_id);
+
+        // Near match: subset wording, Jaccard 6/8 = 0.75 >= 0.6.
+        let near = store
+            .lessons_for_error("type mismatch expected integer found string")
+            .expect("near query");
+        assert_eq!(near.len(), 1);
+        assert_eq!(near[0].id, mismatch_id);
+
+        // Unrelated failure matches nothing — in particular not the
+        // signature-less lesson.
+        let none = store
+            .lessons_for_error("permission denied when opening config file")
+            .expect("unrelated query");
+        assert!(
+            none.is_empty(),
+            "unrelated error must match nothing: {none:?}"
+        );
+        assert!(!none.iter().any(|l| l.id == plain_id));
+    }
+
+    #[test]
+    fn counter_updates_are_exact_and_transactional() {
+        let store = MemoryStore::in_memory().expect("store");
+        let id = store
+            .upsert_lesson(&lesson("counter lesson", ""))
+            .expect("insert");
+
+        let after = store
+            .record_injection(&id, true, true)
+            .expect("followed+passed");
+        assert_eq!((after.helpful, after.harmful, after.injections), (1, 0, 1));
+
+        let after = store
+            .record_injection(&id, true, false)
+            .expect("followed+failed");
+        assert_eq!((after.helpful, after.harmful, after.injections), (1, 1, 2));
+
+        // Control arm: injected but not followed counts neither way.
+        let after = store
+            .record_injection(&id, false, true)
+            .expect("not followed, passed");
+        assert_eq!((after.helpful, after.harmful, after.injections), (1, 1, 3));
+        let after = store
+            .record_injection(&id, false, false)
+            .expect("not followed, failed");
+        assert_eq!((after.helpful, after.harmful, after.injections), (1, 1, 4));
+
+        // Unknown id: honest NotFound, and the existing row is untouched
+        // (the failed call is all-or-nothing).
+        let err = store
+            .record_injection("lesson-does-not-exist", true, true)
+            .expect_err("unknown lesson must error");
+        assert!(matches!(err, PrimeCortexError::NotFound(_)), "got {err:?}");
+        let row = store.get_lesson(&id).expect("get").expect("row");
+        assert_eq!((row.helpful, row.harmful, row.injections), (1, 1, 4));
+    }
+
+    #[test]
+    fn prune_removes_negative_after_min_injections_and_keeps_positive() {
+        let store = MemoryStore::in_memory().expect("store");
+        let bad_id = store
+            .upsert_lesson(&lesson("harmful advice", ""))
+            .expect("bad");
+        inject(&store, &bad_id, true, false, 10); // harmful 10, injections 10
+        let good_id = store
+            .upsert_lesson(&lesson("helpful advice", ""))
+            .expect("good");
+        inject(&store, &good_id, true, true, 10); // helpful 10, injections 10
+        let borderline_id = store
+            .upsert_lesson(&lesson("not enough evidence yet", ""))
+            .expect("borderline");
+        inject(&store, &borderline_id, true, false, 9); // harmful 9 < n=10
+        let tied_id = store
+            .upsert_lesson(&lesson("perfectly average", ""))
+            .expect("tied");
+        inject(&store, &tied_id, true, true, 5);
+        inject(&store, &tied_id, true, false, 5); // 5 vs 5 at n=10: not strictly negative
+
+        let removed = store.prune_lessons_at(BASE).expect("prune");
+        assert_eq!(removed, 1, "only the strictly negative, proven lesson goes");
+        assert!(store.get_lesson(&bad_id).expect("get bad").is_none());
+        assert!(store.get_lesson(&good_id).expect("get good").is_some());
+        assert!(
+            store
+                .get_lesson(&borderline_id)
+                .expect("get borderline")
+                .is_some(),
+            "below n=10 negative attribution is kept"
+        );
+        assert!(
+            store.get_lesson(&tied_id).expect("get tied").is_some(),
+            "harmful == helpful is not negative attribution"
+        );
+    }
+
+    #[test]
+    fn prune_removes_never_used_lessons_after_ttl() {
+        let store = MemoryStore::in_memory().expect("store");
+        let now = 1_800_000_000;
+        let mut stale = lesson("never injected, ancient", "");
+        stale.created_at = now - LESSON_TTL_SECS - 1;
+        stale.last_used_at = stale.created_at;
+        stale.provenance.created_at = stale.created_at;
+        let stale_id = store.upsert_lesson(&stale).expect("stale");
+        let mut fresh = lesson("never injected, fresh", "");
+        fresh.created_at = now;
+        fresh.last_used_at = now;
+        fresh.provenance.created_at = now;
+        let fresh_id = store.upsert_lesson(&fresh).expect("fresh");
+
+        let removed = store.prune_lessons_at(now).expect("prune");
+        assert_eq!(removed, 1);
+        assert!(store.get_lesson(&stale_id).expect("get stale").is_none());
+        assert!(store.get_lesson(&fresh_id).expect("get fresh").is_some());
+    }
+
+    #[test]
+    fn probation_is_set_on_insert_and_graduates_on_proof() {
+        let store = MemoryStore::in_memory().expect("store");
+        // Even a caller passing probation=false gets a probation lesson:
+        // probation is store-owned on insert.
+        let mut candidate = lesson("probation candidate", "");
+        candidate.probation = false;
+        let id = store.upsert_lesson(&candidate).expect("insert");
+        let row = store.get_lesson(&id).expect("get").expect("row");
+        assert!(row.probation, "new lessons start on probation");
+        assert_eq!((row.helpful, row.harmful, row.injections), (0, 0, 0));
+
+        // Caller-side probation gate: excluded when probation off.
+        let gated = store
+            .lessons_for_scope_opts(
+                "anything.rs",
+                &ScopeOptions {
+                    include_probation: false,
+                    limit: 0,
+                },
+            )
+            .expect("gated scope");
+        assert!(
+            gated.is_empty(),
+            "probation lesson filtered out by caller gate"
+        );
+
+        inject(&store, &id, true, true, 9);
+        let row = store.get_lesson(&id).expect("get").expect("row");
+        assert!(
+            row.probation,
+            "still on probation below the proof threshold"
+        );
+        let after = store
+            .record_injection(&id, true, true)
+            .expect("10th injection");
+        assert!(!after.probation, "graduates at n=10 with helpful > harmful");
+        assert_eq!((after.helpful, after.injections), (10, 10));
+
+        // Replace preserves counters and the graduated flag: editing the
+        // text cannot reset the track record.
+        let mut edit = lesson("probation candidate, revised", "");
+        edit.id = id.clone();
+        store.upsert_lesson(&edit).expect("replace");
+        let row = store.get_lesson(&id).expect("get").expect("row");
+        assert_eq!(row.text, "probation candidate, revised");
+        assert_eq!((row.helpful, row.harmful, row.injections), (10, 0, 10));
+        assert!(
+            !row.probation,
+            "replace must not re-probation a proven lesson"
+        );
+    }
+
+    #[test]
+    fn scope_glob_matching_rules() {
+        assert!(scope_matches("", "crates/foo/bar.rs"));
+        assert!(scope_matches("crates/foo/**", "crates/foo/bar.rs"));
+        assert!(scope_matches("crates/foo/**", "crates/foo/deep/nested.rs"));
+        assert!(scope_matches("crates/foo/**", "crates/foo"));
+        assert!(!scope_matches("crates/foo/**", "crates/foobar.rs"));
+        assert!(!scope_matches("crates/foo/**", "crates/other/bar.rs"));
+        assert!(scope_matches("*.sql", "migration.sql"));
+        assert!(scope_matches("*.sql", "db/migrations/001.sql"));
+        assert!(!scope_matches("*.sql", "db/migrations/001.rs"));
+        assert!(scope_matches("**/*.sql", "001.sql"));
+        assert!(scope_matches("**/*.sql", "a/b/001.sql"));
+        assert!(scope_matches("crates/*/lib.rs", "crates/foo/lib.rs"));
+        assert!(!scope_matches("crates/*/lib.rs", "crates/foo/bar/lib.rs"));
+        assert!(scope_matches("crates\\foo\\**", "crates/foo/bar.rs"));
+        assert!(scope_matches("./crates/foo/**", "crates/foo/bar.rs"));
+    }
+}
