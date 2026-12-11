@@ -9,7 +9,8 @@
 //! (local whisper.cpp, honest `Unsupported` when unconfigured),
 //! `voice.speak` (local espeak/piper/flite TTS, honest `Unsupported` without
 //! a backend), `image.read` (local image inspection + capped base64 preview),
-//! `diff.view` (per-file read-only diff review), `code.exec`
+//! `diff.view` (per-file read-only diff review), `repo.map`
+//! (cheap read-only Rust symbol index, line-heuristic on-demand scan), `code.exec`
 //! (probed built-in sandbox execution) and `programmatic`
 //! (RLM-style persistent python3 REPL — no sandbox promises).
 //! All registered by [`builtin_registry`] so callers wire them with one
@@ -23,7 +24,7 @@ pub mod registry;
 pub use builtins::{
     BrowserFetchTool, CodeExecTool, ComputerClickTool, ComputerScreenshotTool, ComputerTypeTool,
     DiffViewTool, EditFileTool, GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool, GrepTool,
-    ImageGenerateTool, ImageReadTool, ListDirTool, ProgrammaticTool, ReadFileTool,
+    ImageGenerateTool, ImageReadTool, ListDirTool, ProgrammaticTool, ReadFileTool, RepoMapTool,
     ScreenshotBackend, ShellKillTool, ShellOpenTool, ShellReadTool, ShellRunTool, ShellWriteTool,
     VisionAnalyzeTool, VoiceSpeakTool, VoiceStatus, VoiceTranscribeTool, WebFetchTool,
     WebSearchTool, WriteFileTool, voice_status,
@@ -36,8 +37,8 @@ pub use registry::ToolRegistry;
 
 /// Build a [`ToolRegistry`] pre-populated with every built-in:
 /// `fs.read`, `fs.write`, `fs.edit`, `fs.ls`, `fs.grep`, `shell.run`,
-/// `git.status`, `git.diff`, `git.log`, `git.commit`, `web.fetch`,
-/// `web.search`, `browser.fetch`, `shell.open`/`write`/`read`/`kill`,
+/// `git.status`, `git.diff`, `git.log`, `git.commit`, `repo.map`,
+/// `web.fetch`, `web.search`, `browser.fetch`, `shell.open`/`write`/`read`/`kill`,
 /// `voice.transcribe`, `voice.speak`, `image.read`, `diff.view`,
 /// `code.exec`, `programmatic`, `image.generate`, `vision.analyze`,
 /// `computer.screenshot`/`click`/`type`.
@@ -64,6 +65,10 @@ pub fn builtin_registry() -> ToolRegistry {
     registry.register(std::sync::Arc::new(DiffViewTool));
     registry.register(std::sync::Arc::new(GitLogTool));
     registry.register(std::sync::Arc::new(GitCommitTool));
+    // repo.map is the cheap read-only Rust symbol index (masterplan
+    // 2.2): on-demand line-heuristic scan, hard-capped output; also
+    // part of the minimal coding core (cheap exploration).
+    registry.register(std::sync::Arc::new(RepoMapTool));
     registry.register(std::sync::Arc::new(WebFetchTool));
     registry.register(std::sync::Arc::new(WebSearchTool));
     registry.register(std::sync::Arc::new(ImageReadTool));
@@ -117,10 +122,10 @@ pub fn builtin_registry() -> ToolRegistry {
 ///   before (`builtin_registry` unchanged).
 /// - [`HarnessProfile::Minimal`]: the coding core only —
 ///   `fs.read`, `fs.write`, `fs.edit`, `fs.ls`, `shell.run`,
-///   `git.status`, `git.diff`, `git.commit`, `web.fetch`, plus
-///   `memory.recall` when a registry provides it (no built-in of that
-///   name exists today, so the filtered built-in registry yields the
-///   other nine). Note the list tool is named `fs.ls`, not `fs.list`.
+///   `git.status`, `git.diff`, `git.commit`, `repo.map`, `web.fetch`,
+///   plus `memory.recall` when a registry provides it (no built-in of
+///   that name exists today, so the filtered built-in registry yields
+///   the other ten). Note the list tool is named `fs.ls`, not `fs.list`.
 /// - [`HarnessProfile::BashOnly`]: only `shell.run` (skills injection
 ///   in the core loop is prompt-side and stays active).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -148,6 +153,7 @@ pub const MINIMAL_PROFILE_TOOLS: &[&str] = &[
     "git.status",
     "git.diff",
     "git.commit",
+    "repo.map",
     "web.fetch",
     "memory.recall",
 ];
@@ -268,7 +274,7 @@ mod tests {
         // Opus 1.7 audit guard (docs/TOOL-AUDIT.md): the registry is a
         // HashMap keyed by name, so a duplicate registration would
         // silently shadow the earlier tool instead of failing. Pin the
-        // audited surface: 29 unique built-in names at audit time.
+        // audited surface: 30 unique built-in names at audit time.
         // Adding or removing a built-in must update this count together
         // with docs/TOOL-AUDIT.md — and a removal additionally needs
         // eval evidence (masterplan STOP rule 1), never this test alone.
@@ -282,7 +288,7 @@ mod tests {
         );
         assert_eq!(
             defs.len(),
-            29,
+            30,
             "audited built-in count changed; update docs/TOOL-AUDIT.md with the change"
         );
         // Audit snapshot for docs/TOOL-AUDIT.md (run with --nocapture):
@@ -313,6 +319,7 @@ mod tests {
                 "git.commit",
                 "git.diff",
                 "git.status",
+                "repo.map",
                 "shell.run",
                 "web.fetch",
             ],

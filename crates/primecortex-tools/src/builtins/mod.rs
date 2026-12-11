@@ -11,7 +11,8 @@
 //! `voice.speak` (local espeak/piper/flite TTS, honest
 //! `Unsupported` without a backend binary),
 //! `image.read` (local image inspection + capped base64 preview),
-//! `diff.view` (per-file read-only diff review), `code.exec`
+//! `diff.view` (per-file read-only diff review), `repo.map`
+//! (cheap read-only Rust symbol index, line-heuristic scan), `code.exec`
 //! (probed built-in sandbox snippet execution) and `programmatic`
 //! (RLM-style persistent python3 REPL, no sandbox promises),
 //! `image.generate`/`vision.analyze` (operator-backend hooks only)
@@ -34,6 +35,7 @@ pub(crate) mod media;
 pub(crate) mod path;
 pub mod programmatic;
 pub mod pty_shell;
+pub mod repo_map;
 pub mod shell;
 pub mod voice;
 pub(crate) mod walk;
@@ -322,6 +324,7 @@ pub use image::ImageReadTool;
 pub use media::{ImageGenerateTool, VisionAnalyzeTool};
 pub use programmatic::ProgrammaticTool;
 pub use pty_shell::{ShellKillTool, ShellOpenTool, ShellReadTool, ShellWriteTool};
+pub use repo_map::RepoMapTool;
 pub use shell::ShellRunTool;
 pub use voice::{
     TtsBackend, VoiceSpeakTool, VoiceStatus, VoiceTranscribeTool, detect_tts_backend,
