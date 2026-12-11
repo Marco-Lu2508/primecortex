@@ -23,6 +23,7 @@ async-trait.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 chrono.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 futures.workspace = true
