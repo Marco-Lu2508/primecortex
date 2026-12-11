@@ -8,6 +8,7 @@
 //!   PRIMECORTEX_BASE_URL (default https://openrouter.ai/api/v1)
 //!   PRIMECORTEX_API_KEY  (required for live mode)
 //!   PRIMECORTEX_MODEL    (default meta/muse-ember-1.1)
+//!   PRIMECORTEX_SIDE_MODEL (optional cheap model id for side-calls — reflection/profile/compaction; empty/unset = Reviewer/Compactor role routing unchanged)
 //!   PRIMECORTEX_PROVIDER (default openrouter; use lutzrouter with your router URL)
 //!   PRIMECORTEX_REASONING (default max)
 //!   PRIMECORTEX_DATA_DIR (session/memory/skills/schedule storage root)
@@ -277,6 +278,53 @@ fn build_compactor(flags: &Flags) -> Option<Arc<primecortex_core::Compactor>> {
     )))
 }
 
+/// Side-call provider (Masterplan 2.3): built only when
+/// `PRIMECORTEX_SIDE_MODEL` is non-empty; empty/unset = `None` =
+/// previous behaviour (Reviewer role for reflection/profile,
+/// Compactor-role chain for compaction). This is a fixed routing
+/// rule, not a learned router, and it introduces no new provider
+/// wire — the model id is layered onto the existing resolution
+/// paths:
+/// - routing config present → the Reviewer route (existing wire,
+///   base URL and key env) with its model overridden to the side id;
+/// - else env-live → the live provider with the side model;
+/// - fake/offline (no key or `--fake`) → the same deterministic
+///   fake wire the reviewer pick falls back to (a model id has no
+///   live meaning offline).
+///
+/// Never errors (like [`pick_provider_for_review`]): side-calls are
+/// learning, not control flow, so a broken routing config degrades
+/// to the live/fake fallback instead of failing the invocation.
+fn pick_side_provider(flags: &Flags) -> Option<Arc<dyn Provider>> {
+    let side_model = env_nonempty("PRIMECORTEX_SIDE_MODEL")?;
+    if let Ok(Some(mut cfg)) = load_routing_config(flags) {
+        let provider_slug = cfg
+            .roles
+            .get("reviewer")
+            .map(|r| r.provider.clone())
+            .or_else(|| cfg.roles.get("worker").map(|r| r.provider.clone()))
+            .unwrap_or_else(|| "openai-compatible".to_owned());
+        cfg.roles
+            .entry("reviewer".to_owned())
+            .or_insert_with(|| RoleRoute {
+                provider: provider_slug,
+                model: String::new(),
+                fallbacks: Vec::new(),
+                reasoning_effort: None,
+            })
+            .model = side_model.clone();
+        if let Ok(provider) = ProviderRegistry::new(cfg).provider_for(ModelRole::Reviewer) {
+            return Some(provider);
+        }
+    }
+    if !flags.fake
+        && let Some(cfg) = live_config(Some(&side_model))
+    {
+        return Some(live_provider(&cfg));
+    }
+    Some(Arc::new(FakeProvider::text_only("ready")))
+}
+
 /// Attach the learning layer (Reflexion buffer + ACE playbook +
 /// MemGPT paging) to an [`AgentConfig`] for one invocation.
 ///
@@ -290,6 +338,14 @@ fn build_compactor(flags: &Flags) -> Option<Arc<primecortex_core::Compactor>> {
 ///   reflector provider is the Reviewer role through the SAME
 ///   routing path (`pick_provider_for_role`) — fake mode uses the
 ///   fake wire, never a live model.
+/// - **Side-call routing (2.3)**: when `PRIMECORTEX_SIDE_MODEL` is
+///   set/non-empty, [`pick_side_provider`] builds the cheap side
+///   provider here and it is attached as `side_provider` — the
+///   Reflector, the ProfileExtractor and (via the agent's effective
+///   compactor) compaction summarization then use it instead of the
+///   Reviewer/Compactor routes. Empty/unset leaves `side_provider`
+///   `None` (previous behaviour, byte-identical). Fixed rule, no
+///   learned router, no new wire.
 /// - **Playbook**: loaded once from the memory store
 ///   (`load_playbook`); empty → no section (bit-stable for users
 ///   without playbook entries).
@@ -324,6 +380,9 @@ fn attach_learning(
     }
     cfg.reflections = Some(Arc::clone(sessions));
     cfg.reflector_provider = Some(reviewer);
+    // Side-call routing (2.3): cheap side provider only when
+    // `PRIMECORTEX_SIDE_MODEL` is set; `None` = previous behaviour.
+    cfg.side_provider = pick_side_provider(flags);
     // Real CLI paths never make the user wait for the Reviewer:
     // reflection/profile/ExpeL run in a spawned task.
     cfg.reflect_async = true;
@@ -1311,6 +1370,7 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
     let (
         learn_reflections,
         learn_reviewer,
+        learn_side,
         learn_playbook,
         learn_paging,
         learn_profile,
@@ -1328,6 +1388,7 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
         (
             probe.reflections,
             probe.reflector_provider,
+            probe.side_provider,
             probe.playbook,
             probe.paging_budget,
             probe.profile_store,
@@ -1380,6 +1441,7 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
                     .clone()
                     .or_else(|| Some(Arc::clone(&store_for_factory_learning))),
                 reflector_provider: learn_reviewer.clone(),
+                side_provider: learn_side.clone(),
                 playbook: learn_playbook.clone(),
                 profile_store: learn_profile.clone(),
                 skill_registry: learn_skills.clone(),
@@ -1390,6 +1452,7 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
             if learning_disabled() {
                 agent_cfg.reflections = None;
                 agent_cfg.reflector_provider = None;
+                agent_cfg.side_provider = None;
                 agent_cfg.playbook = None;
                 agent_cfg.profile_store = None;
                 agent_cfg.skill_registry = None;
@@ -5689,6 +5752,7 @@ mod learning_builder_tests {
         unsafe {
             std::env::remove_var("PRIMECORTEX_LEARNING");
             std::env::remove_var("PRIMECORTEX_PAGE_BUDGET");
+            std::env::remove_var("PRIMECORTEX_SIDE_MODEL");
         }
         let dir = crate::data_dir(&Flags::default());
         let sessions = primecortex_cli::open_session_store(&dir).expect("sessions");
@@ -5732,10 +5796,55 @@ mod learning_builder_tests {
         assert_eq!(playbook.len(), 1);
         assert_eq!(playbook[0].heading, "Testing");
         assert!(
+            cfg.side_provider.is_none(),
+            "PRIMECORTEX_SIDE_MODEL unset -> no side provider (previous behaviour)"
+        );
+        assert!(
             cfg.skill_registry.is_some(),
             "learning on -> skill registry attached (same data dir as `skills` commands)"
         );
-        // Opt-out in same serial test
+        // Side-call routing (2.3): non-empty PRIMECORTEX_SIDE_MODEL
+        // attaches a side provider built on the existing live path
+        // (dummy key: building a provider never touches network and
+        // the provider is never called here); empty = unset = None.
+        unsafe {
+            std::env::set_var("PRIMECORTEX_API_KEY", "test-key-never-used");
+            std::env::set_var("PRIMECORTEX_SIDE_MODEL", "");
+        }
+        let mut cfg_empty_side = primecortex_core::AgentConfig::default();
+        attach_learning(
+            &mut cfg_empty_side,
+            &flags,
+            &sessions,
+            &dir,
+            Arc::new(FakeProvider::text_only("ready")),
+        );
+        assert!(
+            cfg_empty_side.side_provider.is_none(),
+            "PRIMECORTEX_SIDE_MODEL='' -> no side provider (previous behaviour)"
+        );
+        unsafe {
+            std::env::set_var("PRIMECORTEX_SIDE_MODEL", "cheap-side-model");
+        }
+        let mut cfg_side = primecortex_core::AgentConfig::default();
+        attach_learning(
+            &mut cfg_side,
+            &flags,
+            &sessions,
+            &dir,
+            Arc::new(FakeProvider::text_only("ready")),
+        );
+        let side = cfg_side
+            .side_provider
+            .expect("PRIMECORTEX_SIDE_MODEL set -> side provider attached");
+        assert!(
+            side.default_model() == "cheap-side-model" || side.slug() == "fake",
+            "side provider must carry the side model (fake wire ignores model ids), got slug={} model={}",
+            side.slug(),
+            side.default_model()
+        );
+        // Opt-out in same serial test (SIDE_MODEL still set: learning
+        // off must still leave the side provider unset).
         unsafe {
             std::env::set_var("PRIMECORTEX_LEARNING", "0");
         }
@@ -5749,6 +5858,7 @@ mod learning_builder_tests {
         );
         assert!(cfg2.reflections.is_none());
         assert!(cfg2.reflector_provider.is_none());
+        assert!(cfg2.side_provider.is_none());
         assert!(cfg2.playbook.is_none());
         assert!(
             cfg2.profile_store.is_none(),
@@ -5761,6 +5871,8 @@ mod learning_builder_tests {
         assert_eq!(cfg2.paging_budget, None);
         unsafe {
             std::env::remove_var("PRIMECORTEX_LEARNING");
+            std::env::remove_var("PRIMECORTEX_SIDE_MODEL");
+            std::env::remove_var("PRIMECORTEX_API_KEY");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

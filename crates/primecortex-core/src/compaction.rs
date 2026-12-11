@@ -6,12 +6,16 @@
 //!   message that quotes the middle turns verbatim (each capped). No I/O,
 //!   kept for the hook-only path (`pre_compact` → target message count)
 //!   and existing tests.
-//! - [`Compactor`] (service): when the estimated token count exceeds
-//!   [`CompactionConfig::max_context_tokens`], the older messages are
-//!   sent to the Compactor-role provider (fallback chain ending at the
-//!   Worker route, via [`ProviderRegistry`]) and replaced by ONE summary
-//!   message. Head (leading system messages) + the newest
-//!   [`CompactionConfig::keep_recent`] messages stay verbatim.
+//! - [`Compactor`] (service): when the estimated token count reaches
+//!   [`COMPACTION_TRIGGER_PERCENT`]% (60%, Masterplan 2.4) of
+//!   [`CompactionConfig::max_context_tokens`] (the full context
+//!   budget), the older messages are sent to the Compactor-role
+//!   provider (fallback chain ending at the Worker route, via
+//!   [`ProviderRegistry`]) and replaced by ONE summary message. Head
+//!   (leading system messages — the in-history prefix; tool
+//!   definitions live on the request, never in history) + the newest
+//!   [`CompactionConfig::keep_recent`] messages stay verbatim, so the
+//!   prefix bytes are identical before and after a compaction.
 //!
 //! Fail-safe contract: ANY provider failure (build, stream open, stream
 //! error, empty summary) falls back to pure truncation — the newest
@@ -78,12 +82,23 @@ pub fn estimate_tokens(history: &[Message]) -> usize {
     history.iter().map(estimate_message_tokens).sum()
 }
 
+/// Compaction trigger (Masterplan 2.4): service compaction runs when
+/// the estimated history reaches this percent of
+/// [`CompactionConfig::max_context_tokens`]. The config field is the
+/// *full* context budget, not the trigger point: with a known budget
+/// of e.g. 200k tokens, compaction fires at ~120k estimated tokens.
+/// `max_context_tokens == 0` means "budget unknown" and the policy
+/// never fires — no invented threshold.
+pub const COMPACTION_TRIGGER_PERCENT: usize = 60;
+
 /// Compaction knobs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionConfig {
-    /// Token budget: compaction triggers when the estimated history
-    /// size exceeds this. `0` disables service compaction entirely
-    /// (legacy [`compact`] via hooks still applies).
+    /// Full context budget in estimated tokens. Service compaction
+    /// triggers at [`COMPACTION_TRIGGER_PERCENT`]% of this value
+    /// (see [`CompactionConfig::compaction_threshold_tokens`]).
+    /// `0` disables service compaction entirely (budget unknown:
+    /// honest no-op; legacy [`compact`] via hooks still applies).
     pub max_context_tokens: usize,
     /// Newest messages kept verbatim after a compaction.
     pub keep_recent: usize,
@@ -104,8 +119,9 @@ impl Default for CompactionConfig {
 }
 
 impl CompactionConfig {
-    /// Enabled service compaction with the given budget (tests, CLI
-    /// `--max-context-tokens`).
+    /// Enabled service compaction with the given full context budget
+    /// (tests, CLI `--max-context-tokens`); compaction itself triggers
+    /// at [`COMPACTION_TRIGGER_PERCENT`%] of this budget.
     #[must_use]
     pub fn with_budget(max_context_tokens: usize, keep_recent: usize) -> Self {
         Self {
@@ -121,10 +137,30 @@ impl CompactionConfig {
         self.max_context_tokens > 0
     }
 
-    /// Whether `history` is over budget and compaction should run.
+    /// Estimated-token trigger point: [`COMPACTION_TRIGGER_PERCENT`]%
+    /// of the full budget (rounded up; `0` when the budget is unknown).
+    #[must_use]
+    pub fn compaction_threshold_tokens(&self) -> usize {
+        self.max_context_tokens
+            .saturating_mul(COMPACTION_TRIGGER_PERCENT)
+            .div_ceil(100)
+    }
+
+    /// Whether `tokens` estimated tokens reach the compaction trigger
+    /// (Masterplan 2.4: ~60% of the known budget). An unknown budget
+    /// (`max_context_tokens == 0`) never triggers.
+    #[must_use]
+    pub fn over_budget_tokens(&self, tokens: usize) -> bool {
+        self.max_context_tokens > 0 && tokens >= self.compaction_threshold_tokens()
+    }
+
+    /// Whether `history` is at/over the compaction trigger and
+    /// compaction should run. Name kept for existing callers; the
+    /// trigger is the 60% point, not the full budget (see
+    /// [`CompactionConfig::compaction_threshold_tokens`]).
     #[must_use]
     pub fn over_budget(&self, history: &[Message]) -> bool {
-        self.max_context_tokens > 0 && estimate_tokens(history) > self.max_context_tokens
+        self.over_budget_tokens(estimate_tokens(history))
     }
 }
 
@@ -473,10 +509,10 @@ impl Compactor {
         &self.cfg
     }
 
-    /// Compact `history` if it is over the token budget.
+    /// Compact `history` if it has reached the compaction trigger.
     ///
-    /// - Under budget (or disabled): returns the history unchanged with
-    ///   [`CompactionMode::None`].
+    /// - Under the trigger (or disabled / budget unknown): returns
+    ///   the history unchanged with [`CompactionMode::None`].
     /// - Nothing foldable (head + tail already cover everything):
     ///   `None` as well — a summary of nothing helps no one.
     /// - Provider summary succeeds: head verbatim + ONE summary message
@@ -530,7 +566,7 @@ impl Compactor {
             fallback_reason: None,
             bookmarks: bookmarks.clone(),
         };
-        if !self.cfg.enabled() || tokens_before <= self.cfg.max_context_tokens {
+        if !self.cfg.enabled() || !self.cfg.over_budget_tokens(tokens_before) {
             return unchanged(history);
         }
         let (head, middle, tail) = split_history(&history, self.cfg.keep_recent);
@@ -1131,5 +1167,83 @@ mod tests {
         let out = compact(h, 6);
         assert!(out.len() <= 6, "got {}", out.len());
         assert!(out.iter().any(|m| m.plain_text().contains("compacted")));
+    }
+
+    #[test]
+    fn sixty_percent_threshold_boundary() {
+        let cfg = CompactionConfig::with_budget(1_000, 4);
+        assert_eq!(COMPACTION_TRIGGER_PERCENT, 60);
+        assert_eq!(cfg.compaction_threshold_tokens(), 600);
+        assert!(!cfg.over_budget_tokens(599), "599/1000 is under 60%");
+        assert!(cfg.over_budget_tokens(600), "600/1000 reaches the trigger");
+        assert!(cfg.over_budget_tokens(1_000));
+        // Unknown budget (0): threshold 0 but the policy never fires.
+        let unknown = CompactionConfig::default();
+        assert_eq!(unknown.compaction_threshold_tokens(), 0);
+        assert!(!unknown.over_budget_tokens(usize::MAX / 2));
+        assert!(!unknown.over_budget(&long_history(10, 30)));
+    }
+
+    #[tokio::test]
+    async fn compaction_triggers_at_sixty_percent_prefix_unchanged() {
+        // Fixture at ~71% of a 1000-token budget: above the new 60%
+        // trigger (600) but below the full budget (1000), so the old
+        // >100% policy would NOT have compacted here. Each user turn
+        // is 400 chars ≈ 100 estimated tokens.
+        let cfg = CompactionConfig::with_budget(1_000, 2);
+        let mut history = vec![
+            Message::system("PREFIX-SYSTEM-ONE: stable system prefix."),
+            Message::system("PREFIX-SYSTEM-TWO: tool definitions ride on the request."),
+        ];
+        for i in 0..7 {
+            history.push(Message::user(format!("turn {i} {}", "x".repeat(390))));
+        }
+        let tokens_before = estimate_tokens(&history);
+        assert!(
+            tokens_before >= cfg.compaction_threshold_tokens()
+                && tokens_before < cfg.max_context_tokens,
+            "fixture must sit in the 60%-100% band, tokens={tokens_before}"
+        );
+        assert!(cfg.over_budget(&history));
+        let prefix_before: Vec<String> = history[..2].iter().map(|m| m.plain_text()).collect();
+
+        let compactor = Compactor::with_providers(
+            vec![Arc::new(FakeProvider::text_only("sixty-percent summary"))],
+            cfg,
+        );
+        let out = compactor.compact_if_needed(history.clone()).await;
+        assert_eq!(out.mode, CompactionMode::Summarized, "{out:?}");
+        assert_eq!(out.tokens_before, tokens_before);
+        // Prefix (leading system messages) byte-identical before/after:
+        // same messages, same order, same text — only the middle was
+        // folded (head + summary + newest tail).
+        assert_eq!(out.history[..2], history[..2]);
+        let prefix_after: Vec<String> = out.history[..2].iter().map(|m| m.plain_text()).collect();
+        assert_eq!(prefix_after, prefix_before);
+        assert!(
+            out.history[2]
+                .plain_text()
+                .contains("compacted summary of earlier conversation"),
+            "index 2 must be the summary, right after the untouched prefix: {:?}",
+            out.history
+                .iter()
+                .map(|m| m.plain_text())
+                .collect::<Vec<_>>()
+        );
+        assert!(out.tokens_after < out.tokens_before, "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn unknown_budget_never_compacts_even_when_huge() {
+        // No max_context budget known (0) -> the 60% policy cannot
+        // fire, honestly: history returns unchanged.
+        let compactor = Compactor::with_providers(
+            vec![Arc::new(FakeProvider::text_only("must not run"))],
+            CompactionConfig::default(),
+        );
+        let history = long_history(10, 30);
+        let out = compactor.compact_if_needed(history.clone()).await;
+        assert_eq!(out.mode, CompactionMode::None, "{out:?}");
+        assert_eq!(out.history, history);
     }
 }
