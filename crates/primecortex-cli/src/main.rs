@@ -1536,7 +1536,7 @@ async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
     let (tools, _mcp) = registry_with_mcp_for(&dir, profile).await?;
     let cwd = cwd(&flags);
     let session = new_session(&provider, &cwd);
-    let agent = build_agent(provider, tools, &flags, &store, &session);
+    let agent = build_agent(provider, tools, &flags, &store, &session).with_reflect_async(false);
     let ctx = ToolContext {
         cwd: cwd.clone(),
         session_id: session.id.to_string(),

@@ -1017,6 +1017,15 @@ impl Agent {
         self
     }
 
+    /// Toggle spawned (async) post-turn learning. One-shot CLI paths
+    /// (`run`, `batch`) must use `false`: the process exits right
+    /// after the turn and would orphan the spawned reflection.
+    #[must_use]
+    pub fn with_reflect_async(mut self, async_: bool) -> Self {
+        self.cfg.reflect_async = async_;
+        self
+    }
+
     /// Run one user turn against `history` (mutated in place with the new
     /// user message, assistant replies and tool results).
     ///

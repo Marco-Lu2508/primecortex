@@ -2021,7 +2021,17 @@ fn learning_systems_cli_round_trip() {
     let data = temp_data("learning");
 
     // 1) run turn -> post-turn reflection persisted (fake reviewer).
-    let out = run(&data, &["run", "--fake", "fix the flaky thing"]);
+    // Reflection is gated (Neon fix): it fires on a user-correction
+    // signal, a tool error, or a non-clean finish — a plain clean
+    // fake turn writes none, by design.
+    let out = run(
+        &data,
+        &[
+            "run",
+            "--fake",
+            "no, that is wrong: fix the flaky thing properly",
+        ],
+    );
     assert!(
         out.status.success(),
         "run failed: {}",
@@ -2208,12 +2218,20 @@ fn learning_opt_out_and_page_budget_cli() {
     let data = temp_data("learning-optout");
 
     // Paging budget set -> turn runs, reflection still written (learning on).
+    // The prompt opens with a correction marker: reflection is gated
+    // on failure/correction signals, not fired per clean turn.
     let mut cmd = Command::new(bin());
     cmd.env_remove("PRIMECORTEX_API_KEY")
         .env_remove("PRIMECORTEX_DATA_DIR")
         .env_remove("XDG_DATA_HOME")
         .env_remove("PRIMECORTEX_LEARNING")
-        .args(["run", "--fake", "--page-budget", "200", "paged turn"])
+        .args([
+            "run",
+            "--fake",
+            "--page-budget",
+            "200",
+            "no, wrong approach: paged turn",
+        ])
         .args(["--data-dir", data.to_str().expect("utf8")])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
