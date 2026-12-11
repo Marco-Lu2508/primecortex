@@ -4879,6 +4879,7 @@ mod tests {
                 self_refine_rounds: 0,
                 quiet_stop,
                 loop_guard_stopped,
+                stall_aborted: false,
             }
         }
         // Unit mapping: every native label lands inside the ACP enum.
