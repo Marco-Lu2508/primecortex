@@ -36,6 +36,25 @@
 //!   against the off-vs-off noise floor Opus measured at ~12%
 //!   of pairs.
 //!
+//! # Offline audit (Opus round 5, Q2 a–d)
+//!
+//! Four further free measurements over the Phase-2 pilot,
+//! implemented at the bottom of this module as small pure
+//! functions over caller-supplied passages/counts (no live
+//! calls, no store reads): [`audit_inclusion`] (whose family
+//! was included, as far as eligible/included counts plus the
+//! caller's pool composition can prove it),
+//! [`classify_token_diff`] (literal checker tokens vs oracle /
+//! distilled / seed texts), [`analyze_acted_on`]
+//! (transcript-based: did post-inclusion actions ever use the
+//! lesson's load-bearing token), and [`diff_train_test`]
+//! (train vs test checker dimensions). Absent evidence stays
+//! `None` / `NotDerivable` with a reason — in particular the
+//! Phase-2 distilled lesson texts and transcripts were not
+//! persisted (temp stores deleted), so the distilled side of
+//! the token diff and the whole acted-on test are honest
+//! `None` for that pilot, never reconstructed.
+//!
 //! # Matching traces / injections to records
 //!
 //! Neither [`TurnTraceRecord`] nor `TurnInjection` knows the
@@ -894,5 +913,639 @@ pub fn analyze_phase0(
         discordant_frozen_only,
         discordant_off_only,
         notes,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Offline audit (Opus round 5, Q2 a–d). Pure functions over
+// caller-supplied counts/passages; absent evidence is an honest
+// `None` / `NotDerivable` with a reason, never a reconstruction.
+// ---------------------------------------------------------------------------
+
+/// Why family attribution of inclusions is unavailable from
+/// pilot records alone: `PilotRecord` carries eligible/included
+/// distinct-id *counts* per session, never ids or families, and
+/// the Phase-2 per-run session stores (the `turn_injections`
+/// rows with ids) were deleted after the run.
+pub const INCLUSION_FAMILY_UNAVAILABLE_REASON: &str = "family of included lessons not derivable: PilotRecord carries eligible/included counts only (never lesson ids) and the Phase-2 session stores were deleted (temp stores gone); only count bounds from the caller's pool composition are provable";
+
+/// Why the acted-on test (Q2c) is unavailable for the Phase-2
+/// pilot: no transcripts were persisted — neither the per-run
+/// `SessionStore` (messages / `turn_injections`) nor tool-call
+/// arguments (`ToolTraceFact` carries tool names only). The
+/// next pilot must persist both (see [`analyze_acted_on`]).
+pub const ACTED_ON_UNAVAILABLE_REASON: &str = "acted-on test not derivable: no transcripts persisted for the Phase-2 pilot (per-run SessionStores deleted; ToolTraceFact records tool names only, never arguments/target paths). Instrumentation needed for the next pilot: persist each run's SessionStore (injection rows + messages/tool calls with arguments) keyed by (task, arm, seed), then re-run analyze_acted_on over post-inclusion action texts";
+
+/// Per-seed eligible/included distinct-lesson counts of one
+/// frozen session (see [`audit_inclusion`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InclusionSessionCount {
+    /// Seed label of the session.
+    pub seed: u64,
+    /// Distinct eligible lesson ids (`PilotRecord` count).
+    pub eligible: usize,
+    /// Distinct included lesson ids (`PilotRecord` count).
+    pub included: usize,
+}
+
+/// What the eligible/included record counts prove about which
+/// family the frozen inclusions belonged to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InclusionVerdict {
+    /// The pool contained only own-family lessons and at least
+    /// one inclusion happened: every inclusion was own-family.
+    FamilyProven,
+    /// The pool contained zero own-family lessons but inclusions
+    /// happened: every inclusion was necessarily foreign.
+    ForeignOnlyProven,
+    /// Some own-family inclusions are forced by the counts
+    /// (a session included more distinct lessons than the whole
+    /// foreign pool holds), but the exact attribution per
+    /// session/lesson is not derivable.
+    PartiallyProven,
+    /// Frozen sessions exist and none included anything.
+    NoInclusions,
+    /// Records carry counts only and the pool premise cannot
+    /// force any attribution (or no frozen records / an invalid
+    /// pool premise was supplied).
+    NotDerivable,
+}
+
+/// Q2a inclusion audit for one task's frozen arm, from record
+/// counts plus the caller's pool composition (lesson counts per
+/// family in the frozen pool, e.g. from the pilot report's
+/// train notes). `PilotRecord` eligible/included are distinct
+/// lesson-id counts per session (see `injection_lesson_counts`
+/// in `suite.rs`), so per session at most `foreign` of the
+/// included can be foreign and at most `own` can be own-family —
+/// which yields the provable bounds reported here. Exact
+/// per-session family attribution needs lesson ids
+/// ([`INCLUSION_FAMILY_UNAVAILABLE_REASON`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InclusionAudit {
+    /// Task id audited.
+    pub task: String,
+    /// Arm audited (always `frozen`: the inclusion question).
+    pub arm: String,
+    /// Frozen records of this task in the input.
+    pub sessions: usize,
+    /// Sessions with `eligible ≥ 1`.
+    pub sessions_with_eligible: usize,
+    /// Sessions with `included ≥ 1`.
+    pub sessions_with_included: usize,
+    /// Sum of eligible distinct-id counts over the sessions.
+    pub eligible_sum: usize,
+    /// Sum of included distinct-id counts over the sessions.
+    pub included_sum: usize,
+    /// Own-family lessons in the frozen pool (caller premise).
+    pub own_family_lessons_in_pool: usize,
+    /// All lessons in the frozen pool (caller premise).
+    pub pool_lessons: usize,
+    /// Foreign (other-family) lessons in the pool:
+    /// `pool_lessons − own_family_lessons_in_pool`, saturating.
+    pub foreign_lessons_in_pool: usize,
+    /// Lower bound on own-family inclusion events, forced by
+    /// the counts (`Σ max(0, includedᵢ − foreign)`). When the
+    /// pool premise is invalid this is the trivial bound 0.
+    pub min_family_included_sum: usize,
+    /// Upper bound on own-family inclusion events
+    /// (`Σ min(includedᵢ, own)`). When the pool premise is
+    /// invalid this is the trivial bound `included_sum`.
+    pub max_family_included_sum: usize,
+    /// Per-seed counts, seed order.
+    pub per_seed: Vec<InclusionSessionCount>,
+    /// Attribution verdict (see [`InclusionVerdict`]).
+    pub verdict: InclusionVerdict,
+    /// Why this verdict — and what would be needed for more.
+    pub reason: String,
+}
+
+/// Run the Q2a inclusion audit for `task` over `records`
+/// (frozen arm only), given the frozen pool composition:
+/// `own_family_lessons` lessons of this task's family out of
+/// `pool_lessons` pooled lessons in total. Empty input (or no
+/// frozen record for the task) yields zero counts and
+/// [`InclusionVerdict::NotDerivable`], never a fabricated zero
+/// attribution.
+#[must_use]
+pub fn audit_inclusion(
+    records: &[PilotRecord],
+    task: &str,
+    own_family_lessons: usize,
+    pool_lessons: usize,
+) -> InclusionAudit {
+    let foreign = pool_lessons.saturating_sub(own_family_lessons);
+    let premise_valid = pool_lessons >= own_family_lessons;
+    let mut per_seed: Vec<InclusionSessionCount> = records
+        .iter()
+        .filter(|r| r.arm == PilotArm::Frozen && r.task == task)
+        .map(|r| InclusionSessionCount {
+            seed: r.seed,
+            eligible: r.eligible_lessons,
+            included: r.included_lessons,
+        })
+        .collect();
+    per_seed.sort_by_key(|s| s.seed);
+    let sessions = per_seed.len();
+    let eligible_sum: usize = per_seed.iter().map(|s| s.eligible).sum();
+    let included_sum: usize = per_seed.iter().map(|s| s.included).sum();
+    let sessions_with_eligible = per_seed.iter().filter(|s| s.eligible > 0).count();
+    let sessions_with_included = per_seed.iter().filter(|s| s.included > 0).count();
+    let (min_family, max_family) = if premise_valid {
+        (
+            per_seed
+                .iter()
+                .map(|s| s.included.saturating_sub(foreign))
+                .sum(),
+            per_seed
+                .iter()
+                .map(|s| s.included.min(own_family_lessons))
+                .sum(),
+        )
+    } else {
+        (0, included_sum)
+    };
+    let (verdict, reason) = if !premise_valid {
+        (
+            InclusionVerdict::NotDerivable,
+            format!(
+                "pool premise invalid: own_family_lessons ({own_family_lessons}) exceeds \
+                 pool_lessons ({pool_lessons}); family attribution not derivable \
+                 ({INCLUSION_FAMILY_UNAVAILABLE_REASON})"
+            ),
+        )
+    } else if sessions == 0 {
+        (
+            InclusionVerdict::NotDerivable,
+            format!(
+                "no frozen records for task {task} in input; {INCLUSION_FAMILY_UNAVAILABLE_REASON}"
+            ),
+        )
+    } else if included_sum == 0 {
+        (
+            InclusionVerdict::NoInclusions,
+            format!(
+                "{sessions} frozen session(s) for {task} included nothing \
+                 (eligible sum {eligible_sum}); no family attribution arises"
+            ),
+        )
+    } else if own_family_lessons == 0 {
+        (
+            InclusionVerdict::ForeignOnlyProven,
+            format!(
+                "pool holds 0 own-family lessons for {task} but {included_sum} inclusion \
+                 event(s) happened over {sessions_with_included}/{sessions} session(s): \
+                 every inclusion was necessarily a foreign-family lesson \
+                 ({INCLUSION_FAMILY_UNAVAILABLE_REASON})"
+            ),
+        )
+    } else if foreign == 0 {
+        (
+            InclusionVerdict::FamilyProven,
+            format!(
+                "pool holds only the {own_family_lessons} own-family lesson(s) for {task} \
+                 and {included_sum} inclusion event(s) happened: every inclusion was \
+                 own-family by pool composition"
+            ),
+        )
+    } else if min_family > 0 {
+        (
+            InclusionVerdict::PartiallyProven,
+            format!(
+                "own-family inclusions forced by counts: at least {min_family} and at most \
+                 {max_family} of {included_sum} inclusion event(s) for {task} were \
+                 own-family (pool: {own_family_lessons} own + {foreign} foreign); exact \
+                 per-session attribution {INCLUSION_FAMILY_UNAVAILABLE_REASON}"
+            ),
+        )
+    } else {
+        (
+            InclusionVerdict::NotDerivable,
+            format!(
+                "counts cannot force any own-family inclusion for {task}: own-family \
+                 inclusions lie between {min_family} and {max_family} of {included_sum} \
+                 event(s) (pool: {own_family_lessons} own + {foreign} foreign); \
+                 {INCLUSION_FAMILY_UNAVAILABLE_REASON}"
+            ),
+        )
+    };
+    InclusionAudit {
+        task: task.to_owned(),
+        arm: PilotArm::Frozen.as_str().to_owned(),
+        sessions,
+        sessions_with_eligible,
+        sessions_with_included,
+        eligible_sum,
+        included_sum,
+        own_family_lessons_in_pool: own_family_lessons,
+        pool_lessons,
+        foreign_lessons_in_pool: foreign,
+        min_family_included_sum: min_family,
+        max_family_included_sum: max_family,
+        per_seed,
+        verdict,
+        reason,
+    }
+}
+
+/// Opus Q2b diagnosis from which side carries the literal
+/// checker tokens. `Contains` means *all* supplied tokens are
+/// present in that side's text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenDiffClassification {
+    /// Oracle and distilled texts both carry every token.
+    BothContain,
+    /// Oracle carries every token, the distilled text misses
+    /// some: Opus's "distillation lost the specific" (and the
+    /// oracle is near-literal on those tokens).
+    OracleContainsDistilledMisses,
+    /// Distilled text carries every token, the oracle misses
+    /// some: the learned lesson is at least as specific as the
+    /// hand-written one.
+    DistilledContainsOracleMisses,
+    /// Neither side carries every token.
+    NeitherContains,
+    /// Oracle carries every token; the distilled side is
+    /// unknown (texts not supplied / not persisted), so
+    /// distillation-vs-leak cannot be separated on this data.
+    OracleContainsDistilledUnknown,
+    /// Oracle misses tokens; distilled side unknown.
+    OracleMissesDistilledUnknown,
+    /// No (non-empty) tokens supplied: nothing to grep for.
+    NotDerivable,
+}
+
+/// Q2b load-bearing token diff result. Present/missing lists
+/// preserve the caller's token strings (trimmed); matching is
+/// case-insensitive substring search. The distilled and seed
+/// lists are `None` exactly when that side was not supplied —
+/// an absent text is never reported as "contains nothing".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenDiffReport {
+    /// Literal checker tokens grepped for (trimmed, non-empty).
+    pub tokens: Vec<String>,
+    /// Tokens found in the oracle text.
+    pub oracle_present: Vec<String>,
+    /// Tokens missing from the oracle text.
+    pub oracle_missing: Vec<String>,
+    /// Tokens found in the distilled text(s); `None` when no
+    /// distilled text was supplied.
+    pub distilled_present: Option<Vec<String>>,
+    /// Tokens missing from the distilled text(s); `None` when
+    /// no distilled text was supplied.
+    pub distilled_missing: Option<Vec<String>>,
+    /// Tokens found in the seed workspace text(s); `None` when
+    /// no seed text was supplied.
+    pub seed_present: Option<Vec<String>>,
+    /// Tokens missing from the seed workspace text(s); `None`
+    /// when no seed text was supplied.
+    pub seed_missing: Option<Vec<String>>,
+    /// Opus Q2b classification (see [`TokenDiffClassification`]).
+    pub classification: TokenDiffClassification,
+    /// Why this classification — including what evidence is
+    /// missing when a side is unknown.
+    pub reason: String,
+}
+
+fn split_present_missing(tokens: &[String], haystack_lower: &str) -> (Vec<String>, Vec<String>) {
+    let mut present = Vec::new();
+    let mut missing = Vec::new();
+    for token in tokens {
+        if haystack_lower.contains(&token.to_ascii_lowercase()) {
+            present.push(token.clone());
+        } else {
+            missing.push(token.clone());
+        }
+    }
+    (present, missing)
+}
+
+/// Q2b load-bearing token diff: grep the literal `tokens`
+/// (extracted by the caller from the checker conditions, e.g.
+/// a file name, a gate literal, a required entry) in the
+/// oracle lesson text, the distilled lesson text(s) and the
+/// seed workspace text(s). `distilled = None` means the
+/// distilled texts are unavailable (e.g. Phase-2 temp stores
+/// deleted) — reported as unknown, never as empty. An empty
+/// `seed_texts` likewise means "no seed text supplied".
+/// Empty/blank tokens yield [`TokenDiffClassification::NotDerivable`].
+#[must_use]
+pub fn classify_token_diff(
+    tokens: &[&str],
+    oracle_text: &str,
+    distilled_text: Option<&str>,
+    seed_texts: &[&str],
+) -> TokenDiffReport {
+    let tokens: Vec<String> = tokens
+        .iter()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let (oracle_present, oracle_missing) =
+        split_present_missing(&tokens, &oracle_text.to_ascii_lowercase());
+    let (distilled_present, distilled_missing) = match distilled_text {
+        Some(text) => {
+            let (present, missing) = split_present_missing(&tokens, &text.to_ascii_lowercase());
+            (Some(present), Some(missing))
+        }
+        None => (None, None),
+    };
+    let (seed_present, seed_missing) = if seed_texts.is_empty() {
+        (None, None)
+    } else {
+        let joined = seed_texts.join("\n").to_ascii_lowercase();
+        let (present, missing) = split_present_missing(&tokens, &joined);
+        (Some(present), Some(missing))
+    };
+    if tokens.is_empty() {
+        return TokenDiffReport {
+            tokens,
+            oracle_present,
+            oracle_missing,
+            distilled_present,
+            distilled_missing,
+            seed_present,
+            seed_missing,
+            classification: TokenDiffClassification::NotDerivable,
+            reason: "no load-bearing tokens supplied: token diff not derivable".to_owned(),
+        };
+    }
+    let oracle_all = oracle_missing.is_empty();
+    let classification = match &distilled_missing {
+        Some(missing) => {
+            let distilled_all = missing.is_empty();
+            match (oracle_all, distilled_all) {
+                (true, true) => TokenDiffClassification::BothContain,
+                (true, false) => TokenDiffClassification::OracleContainsDistilledMisses,
+                (false, true) => TokenDiffClassification::DistilledContainsOracleMisses,
+                (false, false) => TokenDiffClassification::NeitherContains,
+            }
+        }
+        None => {
+            if oracle_all {
+                TokenDiffClassification::OracleContainsDistilledUnknown
+            } else {
+                TokenDiffClassification::OracleMissesDistilledUnknown
+            }
+        }
+    };
+    let reason = match classification {
+        TokenDiffClassification::BothContain => format!(
+            "oracle and distilled both carry all {} token(s): no distillation loss on \
+             these tokens",
+            tokens.len()
+        ),
+        TokenDiffClassification::OracleContainsDistilledMisses => format!(
+            "oracle carries all {} token(s) but the distilled text misses {}: \
+             distillation lost the specific (oracle is near-literal on these tokens)",
+            tokens.len(),
+            distilled_missing.as_ref().map_or(0, Vec::len)
+        ),
+        TokenDiffClassification::DistilledContainsOracleMisses => format!(
+            "distilled text carries all {} token(s) but the oracle misses {}",
+            tokens.len(),
+            oracle_missing.len()
+        ),
+        TokenDiffClassification::NeitherContains => format!(
+            "neither oracle nor distilled carries all {} token(s) (oracle misses {}, \
+             distilled misses {})",
+            tokens.len(),
+            oracle_missing.len(),
+            distilled_missing.as_ref().map_or(0, Vec::len)
+        ),
+        TokenDiffClassification::OracleContainsDistilledUnknown => format!(
+            "oracle carries all {} token(s) (near-literal on these tokens) but the \
+             distilled texts are unavailable, so distillation loss cannot be assessed; \
+             seed presence: {}",
+            tokens.len(),
+            seed_presence_text(&seed_present)
+        ),
+        TokenDiffClassification::OracleMissesDistilledUnknown => format!(
+            "oracle misses {} of {} token(s) and the distilled texts are unavailable, so \
+             neither side's specificity is established; seed presence: {}",
+            oracle_missing.len(),
+            tokens.len(),
+            seed_presence_text(&seed_present)
+        ),
+        TokenDiffClassification::NotDerivable => {
+            "no load-bearing tokens supplied: token diff not derivable".to_owned()
+        }
+    };
+    TokenDiffReport {
+        tokens,
+        oracle_present,
+        oracle_missing,
+        distilled_present,
+        distilled_missing,
+        seed_present,
+        seed_missing,
+        classification,
+        reason,
+    }
+}
+
+fn seed_presence_text(seed_present: &Option<Vec<String>>) -> String {
+    match seed_present {
+        None => "unknown (no seed text supplied)".to_owned(),
+        Some(present) => format!("{} token(s) present in seed text", present.len()),
+    }
+}
+
+/// One session's post-inclusion action passages for the Q2c
+/// acted-on test: the load-bearing tokens the included lesson
+/// carried and the agent's action/tool-argument texts after
+/// the inclusion, as persisted by a future pilot run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActedOnSession {
+    /// Session id (pilot convention, see [`pilot_session_id`]).
+    pub session_id: String,
+    /// Load-bearing tokens of the included lesson(s).
+    pub tokens: Vec<String>,
+    /// Action texts after inclusion (tool names + arguments,
+    /// written file contents, commands) — never supplied for
+    /// the Phase-2 pilot, which persisted no transcripts.
+    pub action_texts: Vec<String>,
+}
+
+/// Q2c acted-on census. The `Option` counts are `None` (with
+/// [`reason`](Self::reason) set) whenever no transcript
+/// evidence was supplied — for the Phase-2 pilot that is the
+/// only honest answer ([`ACTED_ON_UNAVAILABLE_REASON`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActedOnReport {
+    /// Sessions in the input (0 for `None`/empty input).
+    pub sessions_total: usize,
+    /// Sessions whose post-inclusion actions use ≥1 token;
+    /// `None` without transcript evidence.
+    pub sessions_with_token_action: Option<usize>,
+    /// Sessions with supplied evidence but no token use;
+    /// `None` without transcript evidence.
+    pub sessions_without_token_action: Option<usize>,
+    /// `sessions_with_token_action / sessions_total`;
+    /// `None` without evidence or sessions.
+    pub acted_share: Option<f64>,
+    /// Why the test is unavailable; `None` when computed.
+    pub reason: Option<String>,
+}
+
+/// Whether one supplied session's post-inclusion actions
+/// reference any of its load-bearing tokens (case-insensitive
+/// substring over the joined action texts). A session with no
+/// tokens cannot have acted on a token: `false`.
+#[must_use]
+pub fn session_acted_on(session: &ActedOnSession) -> bool {
+    if session.tokens.is_empty() {
+        return false;
+    }
+    let joined = session.action_texts.join("\n").to_ascii_lowercase();
+    session
+        .tokens
+        .iter()
+        .filter(|t| !t.trim().is_empty())
+        .any(|t| joined.contains(&t.trim().to_ascii_lowercase()))
+}
+
+/// Q2c acted-on test over transcript passages a future pilot
+/// persisted per run (session store + tool arguments; see
+/// [`ACTED_ON_UNAVAILABLE_REASON`] for the instrumentation the
+/// next pilot must add). `None` (or an empty slice) yields the
+/// honest unavailable report — this is the Phase-2 pilot's
+/// case, where no transcripts exist.
+#[must_use]
+pub fn analyze_acted_on(sessions: Option<&[ActedOnSession]>) -> ActedOnReport {
+    let sessions = sessions.unwrap_or(&[]);
+    if sessions.is_empty() {
+        return ActedOnReport {
+            sessions_total: 0,
+            sessions_with_token_action: None,
+            sessions_without_token_action: None,
+            acted_share: None,
+            reason: Some(ACTED_ON_UNAVAILABLE_REASON.to_owned()),
+        };
+    }
+    let acted = sessions.iter().filter(|s| session_acted_on(s)).count();
+    ActedOnReport {
+        sessions_total: sessions.len(),
+        sessions_with_token_action: Some(acted),
+        sessions_without_token_action: Some(sessions.len() - acted),
+        acted_share: Some(acted as f64 / sessions.len() as f64),
+        reason: None,
+    }
+}
+
+/// Train-vs-test verdict on the checker-relevant dimension
+/// (Q2d, Opus: differ exactly on the tested convention →
+/// task-design problem; share the dimension → transfer was
+/// possible).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrainTestVerdict {
+    /// Every test-checked dimension is also checked in train:
+    /// transfer was possible in principle.
+    SameDimension,
+    /// The test checks a dimension no train instance checks:
+    /// train lessons are correct for train and irrelevant for
+    /// test — a task-design problem.
+    DifferOnCheckedDimension,
+    /// Dimensions missing on either side: no diff derivable.
+    NotDerivable,
+}
+
+/// Q2d train-vs-test checker diff result. Dimensions are the
+/// caller's normalized descriptions of what the checker
+/// verifies (compared case-insensitively, trimmed, deduped);
+/// literal tokens are the instance-specific instantiations
+/// (names/paths/values), reported separately because equal
+/// dimensions routinely carry different literals per instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrainTestDiffReport {
+    /// Normalized train-checker dimensions.
+    pub train_dimensions: Vec<String>,
+    /// Normalized test-checker dimensions.
+    pub test_dimensions: Vec<String>,
+    /// Dimensions checked on both sides.
+    pub shared_dimensions: Vec<String>,
+    /// Dimensions only the test checks (the Q2d gap).
+    pub test_only_dimensions: Vec<String>,
+    /// Dimensions only train checks.
+    pub train_only_dimensions: Vec<String>,
+    /// Whether the literal token sets differ (instance names,
+    /// paths, values) — expected even on the same dimension.
+    pub literal_tokens_differ: bool,
+    /// Verdict (see [`TrainTestVerdict`]).
+    pub verdict: TrainTestVerdict,
+    /// Why this verdict.
+    pub reason: String,
+}
+
+fn normalize_set(values: &[&str]) -> BTreeSet<String> {
+    values
+        .iter()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+/// Q2d diff: compare the dimensions the train-instance
+/// checkers verify against the dimensions the test-task
+/// checker verifies. `SameDimension` when the test dimensions
+/// are a subset of the train dimensions (transfer possible,
+/// even if `literal_tokens_differ`); `DifferOnCheckedDimension`
+/// when the test checks something train never pressed.
+#[must_use]
+pub fn diff_train_test(
+    train_dimensions: &[&str],
+    test_dimensions: &[&str],
+    train_literal_tokens: &[&str],
+    test_literal_tokens: &[&str],
+) -> TrainTestDiffReport {
+    let train = normalize_set(train_dimensions);
+    let test = normalize_set(test_dimensions);
+    let shared: Vec<String> = train.intersection(&test).cloned().collect();
+    let test_only: Vec<String> = test.difference(&train).cloned().collect();
+    let train_only: Vec<String> = train.difference(&test).cloned().collect();
+    let literal_tokens_differ =
+        normalize_set(train_literal_tokens) != normalize_set(test_literal_tokens);
+    let (verdict, reason) = if train.is_empty() || test.is_empty() {
+        (
+            TrainTestVerdict::NotDerivable,
+            "checker dimensions missing on at least one side: train-vs-test diff not \
+             derivable"
+                .to_owned(),
+        )
+    } else if test_only.is_empty() {
+        (
+            TrainTestVerdict::SameDimension,
+            format!(
+                "test checker verifies only dimension(s) the train checkers also verify \
+                 (shared: {}): transfer was possible in principle; literal tokens \
+                 differ: {} (instance names/paths/values routinely differ within one \
+                 dimension)",
+                shared.join("; "),
+                if literal_tokens_differ { "yes" } else { "no" }
+            ),
+        )
+    } else {
+        (
+            TrainTestVerdict::DifferOnCheckedDimension,
+            format!(
+                "test checker verifies dimension(s) no train checker verifies ({}): \
+                 lessons correct for train are irrelevant for test on exactly the \
+                 checked dimension — task-design problem",
+                test_only.join("; ")
+            ),
+        )
+    };
+    TrainTestDiffReport {
+        train_dimensions: train.into_iter().collect(),
+        test_dimensions: test.into_iter().collect(),
+        shared_dimensions: shared,
+        test_only_dimensions: test_only,
+        train_only_dimensions: train_only,
+        literal_tokens_differ,
+        verdict,
+        reason,
     }
 }

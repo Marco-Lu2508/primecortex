@@ -4,6 +4,10 @@
 //! `None` (serialized `null`), never invented zeroes.
 
 use primecortex_core::{SessionStore, TurnInjection};
+use primecortex_eval::phase0::{
+    ActedOnSession, InclusionVerdict, TokenDiffClassification, TrainTestVerdict, analyze_acted_on,
+    audit_inclusion, classify_token_diff, diff_train_test, session_acted_on,
+};
 use primecortex_eval::suite::{PilotArm, PilotRecord};
 use primecortex_eval::{
     Phase0FailureClass, ToolTraceFact, TurnTraceRecord, analyze_phase0, classify_failure_note,
@@ -496,4 +500,263 @@ fn markdown_summary_carries_findings_and_honest_nones() {
         "{md}"
     );
     assert!(md.contains("1 discordant pair"), "{md}");
+}
+
+// --- Offline audit (Opus R5 Q2 a-d): synthetic passages/counts ---
+
+fn frozen_counts(seed: u64, eligible: usize, included: usize) -> PilotRecord {
+    let mut r = record("task-x", PilotArm::Frozen, seed, false, None);
+    r.eligible_lessons = eligible;
+    r.included_lessons = included;
+    r
+}
+
+#[test]
+fn inclusion_bounds_partial_proof_like_phase2_feature() {
+    // Pool 3 own + 1 foreign; sessions include 1,1,3 distinct.
+    let records = vec![
+        frozen_counts(1, 4, 1),
+        frozen_counts(2, 4, 1),
+        frozen_counts(3, 4, 3),
+        // Same task, other arm: never audited as frozen.
+        record("task-x", PilotArm::Off, 1, false, None),
+    ];
+    let audit = audit_inclusion(&records, "task-x", 3, 4);
+    assert_eq!(audit.arm, "frozen");
+    assert_eq!(audit.sessions, 3);
+    assert_eq!(audit.sessions_with_included, 3);
+    assert_eq!(audit.eligible_sum, 12);
+    assert_eq!(audit.included_sum, 5);
+    assert_eq!(audit.foreign_lessons_in_pool, 1);
+    // min: max(0,1-1)+max(0,1-1)+max(0,3-1) = 2; max: 1+1+3 = 5.
+    assert_eq!(audit.min_family_included_sum, 2);
+    assert_eq!(audit.max_family_included_sum, 5);
+    assert_eq!(audit.verdict, InclusionVerdict::PartiallyProven);
+    assert_eq!(audit.per_seed.len(), 3);
+    assert_eq!(audit.per_seed[2].included, 3);
+}
+
+#[test]
+fn inclusion_foreign_only_and_family_proven_edges() {
+    // Migration-like: 0 own lessons in pool, inclusions happened.
+    let recs = vec![frozen_counts(1, 2, 1), frozen_counts(2, 2, 1)];
+    let audit = audit_inclusion(&recs, "task-x", 0, 4);
+    assert_eq!(audit.verdict, InclusionVerdict::ForeignOnlyProven);
+    assert_eq!(
+        (audit.min_family_included_sum, audit.max_family_included_sum),
+        (0, 0)
+    );
+    assert!(
+        audit.reason.contains("necessarily a foreign"),
+        "{}",
+        audit.reason
+    );
+
+    // Pool is own-family only: inclusions are family by composition.
+    let audit = audit_inclusion(&recs, "task-x", 2, 2);
+    assert_eq!(audit.verdict, InclusionVerdict::FamilyProven);
+    assert_eq!(audit.min_family_included_sum, 2);
+
+    // Manifest-like: 1 own + 3 foreign, one inclusion per session
+    // can always be the foreign one -> nothing forced.
+    let audit = audit_inclusion(&recs, "task-x", 1, 4);
+    assert_eq!(audit.verdict, InclusionVerdict::NotDerivable);
+    assert_eq!(
+        (audit.min_family_included_sum, audit.max_family_included_sum),
+        (0, 2)
+    );
+
+    // Invalid premise (own > pool): honest NotDerivable, trivial bounds.
+    let audit = audit_inclusion(&recs, "task-x", 5, 4);
+    assert_eq!(audit.verdict, InclusionVerdict::NotDerivable);
+    assert!(audit.reason.contains("premise invalid"), "{}", audit.reason);
+}
+
+#[test]
+fn inclusion_no_inclusions_and_empty_input() {
+    let recs = vec![frozen_counts(1, 2, 0), frozen_counts(2, 0, 0)];
+    let audit = audit_inclusion(&recs, "task-x", 1, 4);
+    assert_eq!(audit.verdict, InclusionVerdict::NoInclusions);
+    assert_eq!(audit.sessions_with_eligible, 1);
+
+    let empty = audit_inclusion(&[], "task-x", 1, 4);
+    assert_eq!(empty.sessions, 0);
+    assert_eq!(empty.included_sum, 0);
+    assert_eq!(empty.verdict, InclusionVerdict::NotDerivable);
+    assert!(
+        empty.reason.contains("no frozen records"),
+        "{}",
+        empty.reason
+    );
+    // No frozen record for the asked task in a non-empty input.
+    let other = audit_inclusion(&recs, "task-y", 1, 4);
+    assert_eq!(other.verdict, InclusionVerdict::NotDerivable);
+}
+
+#[test]
+fn token_diff_oracle_contains_distilled_misses() {
+    // Manifest-like passage: oracle states file + rule verbatim,
+    // distilled lesson stays generic.
+    let report = classify_token_diff(
+        &["manifest.txt", "one per line"],
+        "append the token, one per line, in manifest.txt",
+        Some("always finish the artifact you created"),
+        &["warm\n", "[package]\nname = \"fixture-x\"\n"],
+    );
+    assert_eq!(
+        report.classification,
+        TokenDiffClassification::OracleContainsDistilledMisses
+    );
+    assert_eq!(report.oracle_missing, Vec::<String>::new());
+    assert_eq!(report.distilled_present, Some(vec![]));
+    assert_eq!(report.distilled_missing.as_ref().unwrap().len(), 2);
+    // Seed contents carry neither token (filename aside).
+    assert_eq!(report.seed_present, Some(vec![]));
+    assert!(
+        report.reason.contains("distillation lost"),
+        "{}",
+        report.reason
+    );
+}
+
+#[test]
+fn token_diff_distilled_unknown_and_seed_none() {
+    // Feature-like: oracle carries the mechanism tokens, the
+    // distilled texts were not persisted (None), no seed given.
+    let report = classify_token_diff(
+        &["cfg(feature = \"", "[features]", "Cargo.toml"],
+        "gate with #![cfg(feature = \"x\")] and declare it under [features] in Cargo.toml",
+        None,
+        &[],
+    );
+    assert_eq!(
+        report.classification,
+        TokenDiffClassification::OracleContainsDistilledUnknown
+    );
+    assert_eq!(report.distilled_present, None);
+    assert_eq!(report.distilled_missing, None);
+    assert_eq!(report.seed_present, None);
+    assert!(report.reason.contains("unavailable"), "{}", report.reason);
+}
+
+#[test]
+fn token_diff_both_neither_and_empty_tokens() {
+    let both = classify_token_diff(
+        &["manifest.txt"],
+        "list it in manifest.txt",
+        Some("remember manifest.txt"),
+        &[],
+    );
+    assert_eq!(both.classification, TokenDiffClassification::BothContain);
+
+    let neither = classify_token_diff(
+        &["manifest.txt", "cold-start"],
+        "finish the artifact",
+        Some("be careful"),
+        &["warm\n"],
+    );
+    assert_eq!(
+        neither.classification,
+        TokenDiffClassification::NeitherContains
+    );
+    assert!(neither.oracle_present.is_empty());
+    assert_eq!(neither.seed_present, Some(vec![]));
+
+    let empty = classify_token_diff(&[], "manifest.txt", Some("manifest.txt"), &[]);
+    assert_eq!(empty.classification, TokenDiffClassification::NotDerivable);
+    assert!(empty.reason.contains("no load-bearing"), "{}", empty.reason);
+    // Blank-only tokens are empty too.
+    let blanks = classify_token_diff(&["  ", ""], "x", None, &[]);
+    assert_eq!(blanks.classification, TokenDiffClassification::NotDerivable);
+    assert!(blanks.tokens.is_empty());
+}
+
+#[test]
+fn acted_on_none_is_honest_and_synthetic_sessions_count() {
+    let none_report = analyze_acted_on(None);
+    assert_eq!(none_report.sessions_total, 0);
+    assert_eq!(none_report.sessions_with_token_action, None);
+    assert_eq!(none_report.acted_share, None);
+    let reason = none_report.reason.as_deref().expect("unavailable reason");
+    assert!(reason.contains("SessionStore"), "{reason}");
+    assert!(reason.contains("arguments"), "{reason}");
+
+    let empty_report = analyze_acted_on(Some(&[]));
+    assert_eq!(empty_report.sessions_with_token_action, None);
+    assert!(empty_report.reason.is_some());
+
+    let acted = ActedOnSession {
+        session_id: "s1".to_owned(),
+        tokens: vec!["manifest.txt".to_owned(), "cold-start".to_owned()],
+        action_texts: vec!["fs.write manifest.txt: cold-start".to_owned()],
+    };
+    let not_acted = ActedOnSession {
+        session_id: "s2".to_owned(),
+        tokens: vec!["manifest.txt".to_owned()],
+        action_texts: vec!["fs.write benches/cold-start.txt".to_owned()],
+    };
+    assert!(session_acted_on(&acted));
+    assert!(!session_acted_on(&not_acted));
+
+    let report = analyze_acted_on(Some(&[acted, not_acted]));
+    assert_eq!(report.sessions_total, 2);
+    assert_eq!(report.sessions_with_token_action, Some(1));
+    assert_eq!(report.sessions_without_token_action, Some(1));
+    assert_eq!(report.acted_share, Some(0.5));
+    assert_eq!(report.reason, None);
+}
+
+#[test]
+fn train_test_same_dimension_despite_literal_differ() {
+    // Feature-flag like: same checked dimensions, different
+    // instance literals (train feature vs test feature).
+    let report = diff_train_test(
+        &[
+            "gate test file with cfg(feature)",
+            "declare feature under [features] in Cargo.toml",
+        ],
+        &[
+            "Gate test file with cfg(feature)",
+            "declare feature under [features] in Cargo.toml ",
+        ],
+        &["extra-checks", "tests/extra_checks.rs", "extra_checksum"],
+        &["net-probes", "tests/net_probes.rs", "net_probe_port"],
+    );
+    assert_eq!(report.verdict, TrainTestVerdict::SameDimension);
+    assert!(report.literal_tokens_differ);
+    assert_eq!(report.shared_dimensions.len(), 2);
+    assert!(report.test_only_dimensions.is_empty());
+    assert!(
+        report.reason.contains("transfer was possible"),
+        "{}",
+        report.reason
+    );
+}
+
+#[test]
+fn train_test_differ_on_checked_dimension_and_empty() {
+    let report = diff_train_test(
+        &["gate test file with cfg(feature)"],
+        &[
+            "gate test file with cfg(feature)",
+            "list token in manifest.txt",
+        ],
+        &["extra-checks"],
+        &["cold-start"],
+    );
+    assert_eq!(report.verdict, TrainTestVerdict::DifferOnCheckedDimension);
+    assert_eq!(
+        report.test_only_dimensions,
+        vec!["list token in manifest.txt"]
+    );
+    assert!(
+        report.reason.contains("task-design problem"),
+        "{}",
+        report.reason
+    );
+
+    let empty = diff_train_test(&[], &["gate test file"], &["a"], &["b"]);
+    assert_eq!(empty.verdict, TrainTestVerdict::NotDerivable);
+    let empty_test = diff_train_test(&["gate test file"], &[], &["a"], &["b"]);
+    assert_eq!(empty_test.verdict, TrainTestVerdict::NotDerivable);
 }

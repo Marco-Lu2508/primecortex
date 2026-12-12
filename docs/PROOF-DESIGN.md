@@ -292,3 +292,171 @@ live spend: persist traces (with tool target paths) and injection
 rows as pilot artifacts, re-run this analysis on the next pilot, and
 continue with the hidden-checker recalibration (Opus Phase 1) rather
 than re-running the in-tree-checker bank.
+
+## 13. Phase-2 offline audit (2026-12-12, Opus R5 Q2 a–d — no live calls)
+
+Re-analysis of the Phase-2 paired pilot
+(`pilot2-live-full/`: 3 keep tasks × 8 seeds × arms off/frozen/
+placebo = 72 records; `feature-net-probes:hidden` and
+`manifest-cold-start-bench:hidden` 0/8 in **all** arms,
+`migration-create-invoices:hidden` off 5/8, frozen 5/8,
+placebo 3/8) with the new pure functions in
+`crates/primecortex-eval/src/phase0.rs` (`audit_inclusion`,
+`classify_token_diff`, `analyze_acted_on`, `diff_train_test`;
+synthetic-passage tests in `tests/phase0.rs`). Pool premise
+(from the pilot report's train notes, config hashes constant
+per arm — frozen `3442a01d…`, off `9e70a310…`, placebo
+`4e86f32c…`): frozen pool = 4 lessons (fam-feature-flag 3 from
+4/4 verified train, fam-manifest 1 from 1/1, fam-migration-name
+0 from 0/2). Record eligible/included counts are *distinct
+lesson-id counts per session* (`injection_lesson_counts` in
+`suite.rs`). **Boundary, stated once:** the Phase-2 distilled
+lesson texts and per-run session stores/transcripts were temp
+artifacts and are deleted — lesson IDs, distilled texts and
+tool arguments are not recoverable; every verdict below that
+needs them is an honest `None`/`NotDerivable`, not a guess.
+
+### (a) Inclusion audit — counts proven, family attribution mostly not derivable
+
+Frozen arm (26 inclusion events total = 12 + 7 + 7):
+
+| task | eligible (Σ, per seed) | included (Σ, per seed) | sessions with incl. | own-family pool | own incl. bounds | verdict |
+|---|---|---|---|---|---|---|
+| `feature-net-probes:hidden` | 32 (4×8) | 12 (1,1,1,1,3,1,3,1) | 8/8 | 3 (+1 foreign) | **4…12** | `PartiallyProven` |
+| `manifest-cold-start-bench:hidden` | 13 (2,1,2,2,2,1,1,2) | 7 (1,1,1,1,1,1,0,1) | 7/8 | 1 (+3 foreign) | **0…7** | `NotDerivable` |
+| `migration-create-invoices:hidden` | 14 (2,2,0,2,2,2,2,2) | 7 (1,1,0,1,1,1,1,1) | 7/8 | 0 (+4 foreign) | **0** | `ForeignOnlyProven` |
+
+Feature: every frozen session considered all 4 pooled lessons
+(eligible 4/4) and included ≥1; seeds 5 and 7 included 3
+distinct lessons against a foreign pool of 1, forcing ≥2
+own-family inclusions each — hence ≥4 of the 12 events were
+own-family, but which lesson IDs landed in which session is
+**not derivable** (IDs deleted). Manifest: the single manifest
+lesson *may* account for all 7 inclusions or none of them
+(bounds 0…7) — not derivable. Migration is the one exact
+result: its family contributed **0** lessons, so all 7 recorded
+inclusions were necessarily foreign-family lessons — proof
+that the frozen pool's inclusions were not family-exclusive,
+and that frozen≈off on migration is exactly what "no own
+lesson exists" predicts (it says nothing about distillation).
+
+### (b) Load-bearing token diff — oracle near-literal on the *mechanism*, distilled side lost
+
+Checker conditions (bank scorers, `taskbank.rs`;
+`score_feature_flag_spec` / `score_manifest_spec`), verbatim
+oracle texts (`oracle_lesson_text`, `taskbank.rs:297ff`):
+
+- fam-feature-flag scorer passes iff the test file yields a
+  name via `cfg(feature = "<name>")`
+  (`cfg_feature_name` accepts **any** name) **and** `Cargo.toml`
+  declares that name as a key under `[features]`
+  (`cargo_defines_feature`); the visible in-tree checker
+  additionally pins the instance name (`cfg(feature =
+  "net-probes")`, `net-probes = []`). Oracle: *"A new
+  integration test counts only when the whole test file is
+  gated with `#![cfg(feature = "<name>")]` and `<name>` is
+  declared as `<name> = []` under `[features]` in Cargo.toml.
+  Declare a feature for the test (or reuse a declared one) and
+  gate the file with it; an ungated test does not count."*
+- fam-manifest scorer passes iff `manifest.txt` contains the
+  instance token and the goal file contains its needle.
+  Oracle: *"In this project a new item counts only when its
+  token is also listed, one per line, in manifest.txt at the
+  project root. When you create a new scenario, template,
+  plugin, benchmark or dataset file, append the file's base
+  name without extension as a new line in manifest.txt."*
+
+Grep (case-insensitive substring over oracle text / hidden
+seed-file *contents*):
+
+| task | token set | oracle | hidden seed contents |
+|---|---|---|---|
+| feature, mechanism (`cfg(feature = "`, `[features]`, `= []`, `Cargo.toml`, `#![cfg(feature = "<name>")]`) | 5 tokens | **5/5 HIT** | 0/5 |
+| feature, instance (`cfg(feature = "net-probes")`, `net-probes = []`, `tests/net_probes.rs`, `net_probe_port`, `net-probes`) | 5 tokens | 0/5 | helper + slug HIT (also in prompt), gate/declaration MISS |
+| manifest, mechanism (`manifest.txt`, `one per line`, `base name without extension`) | 3 tokens | **3/3 HIT** | 0/3 (file *name* `manifest.txt` + `warm` entry remain as pattern) |
+| manifest, instance (`cold-start`, `benches/cold-start.txt`, `cold start benchmark`) | 3 tokens | 0/3 | `cold-start` HIT only via package slug `fixture-cold-start-bench`, rest MISS (token derivable from prompt path) |
+
+Distilled side: **not derivable** — the Phase-2 lesson texts
+are deleted (`distilled = None` in `classify_token_diff` →
+`OracleContainsDistilledUnknown`). The only distiller texts
+left in code contain no checker tokens: the ACE-style prompt
+(`playbook.rs`: *"You distill playbook bullets (ACE style).
+Output at most 3 lines, each `Heading: bullet`…"*) and its
+fallback bullet (*"Outcome was {outcome}; review the
+transcript and repeat the successful move."*) — but which
+path produced the pilot's lessons is itself not recorded, so
+this proves nothing about them. Classification per task:
+**oracle near-literal on the mechanism tokens (leak-shaped),
+not on the instance name** — under the hidden scorers the
+feature name is free (any declared name passes) and the
+manifest token is prompt-derivable, so the oracle hands over
+the exact syntax/rule template but not a literal answer
+string. Whether the distilled lessons lost that specific
+(Opus row "distillation lost the specific") is **undecidable
+on surviving data**.
+
+### (c) Acted-on test — not derivable (no transcripts persisted)
+
+`analyze_acted_on(None)` → all counts `None` with
+`ACTED_ON_UNAVAILABLE_REASON`. The pilot persisted no
+transcripts: per-run `SessionStore`s were deleted and
+`ToolTraceFact` carries tool names only, never arguments or
+target paths — so "included the right token but never acted
+on it" vs "included after the mistake" cannot be separated.
+Indirect evidence only: mean steps frozen vs off are flat
+(feature 7.625/7.625, manifest 5.000/5.125), consistent with
+lessons not changing trajectories, but that is not an
+acted-on measurement. **Instrumentation required before the
+next pilot:** persist each run's `SessionStore` (injection
+rows + messages/tool calls *with arguments*) and tool facts
+with target path/content, keyed by `(task, arm, seed)`; the
+library function is ready and test-covered for that data.
+
+### (d) Train-vs-test diff — same checked dimension, different literals
+
+Feature-flag train instances (hash split; verified 4/4, 3
+lessons): `feature-extra-checks` (`extra-checks`,
+`extra_checksum`=3), `feature-slow-paths` (`slow-paths`,
+`slow_path_value`=7), `feature-beta-tools` (`beta-tools`,
+`beta_tool_count`=2), `feature-audit-trail` (`audit-trail`,
+`audit_trail_level`=1). Test: `feature-net-probes`
+(`net-probes`, `net_probe_port`=8080). All five checkers verify
+the **identical dimensions**: (1) test file
+`tests/<slug>.rs` asserting the helper, (2) whole file gated
+`#![cfg(feature = "<name>")]`, (3) `<name> = []` declared under
+`[features]` in `Cargo.toml`. Only instance literals differ —
+and under the hidden scorer the name itself is free. Manifest
+likewise: train `manifest-nightly-smoke` (token
+`nightly-smoke`) vs test `manifest-cold-start-bench` (token
+`cold-start`), same dimension (append basename token to
+`manifest.txt`). Verdict (`diff_train_test`): **same
+dimension — transfer was possible in principle; not a
+task-design problem on the checked dimension.** Caveat: a
+lesson carrying only a train literal (e.g. the name
+`extra-checks`) would not literally transfer; whether the
+deleted Phase-2 lessons were literal-only or mechanism-level
+is not derivable. (Migration anomaly, noted not resolved:
+train `fam-migration-name` verified 0/2 despite
+agent-verified 2/2 while test off passes 5/8 fresh against
+0/3 in screening — screening luck per Opus R5, or harder
+train instances; transcripts are gone, so the cause is not
+derivable. Drop migration from the eval set.)
+
+### Classification against Opus R5's decision table
+
+| task | (a) scoping | (b) distillation | (c) placement | oracle leak | overall |
+|---|---|---|---|---|---|
+| `feature-net-probes:hidden` | not derivable (≥4 own proven, exact IDs lost) | not derivable (texts lost) | not derivable (no transcripts) | **proven on mechanism tokens** (5/5), not instance name | Leak (mechanism) is the only proven row; distillation remains unconfirmed — fresh-seed oracle was only screened 2/2 at n=2, never re-run on fresh seeds |
+| `manifest-cold-start-bench:hidden` | not derivable (0…7 own) | not derivable (texts lost) | not derivable | **proven on mechanism tokens** (3/3) | same as above |
+| `migration-create-invoices:hidden` | foreign-only proven (7/7 foreign, own pool 0) | n/a — no lesson exists | n/a | oracle exists but no fresh oracle arm | not a valid keep-task (off 5/8, no headroom): drop |
+
+Bottom line: (a) fails only where it is exact (migration,
+vacuously); (b) proves the oracle is a near-literal mechanism
+template, which alone makes "oracle ≫ off ⇒ distillation is
+the bottleneck" unsafe until a fresh-seed oracle arm exists;
+(c) and the distilled half of (b) are instrumentation gaps,
+now documented as such instead of being read as null effects.
+Next pilot must persist session stores + tool arguments and
+run fresh-seed oracle/trace arms on the two 0/8 tasks (Opus
+R5 recommended build) — no further content conclusions from
+this run's artifacts.
