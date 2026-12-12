@@ -7,10 +7,12 @@ use primecortex_provider::catalog::{PROVIDER_CATALOG, find_provider, mask_key};
 use primecortex_types::{Message, Session, SessionId};
 
 /// One logical key press (mapped from crossterm by the runtime).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Key {
     /// Printable character (composer text or filter/shortcut letter).
     Char(char),
+    /// Atomic bracketed paste text.
+    Paste(String),
     /// Enter: submit the composer or confirm a selection.
     Enter,
     /// Backspace: delete one char before cursor.
@@ -804,19 +806,26 @@ impl TuiState {
             return Vec::new();
         }
         if matches!(key, Key::CtrlC) {
-            let mut effects = Vec::new();
+            self.quit = true;
             if self.pending_approval.take().is_some() {
-                effects.push(Effect::AnswerApproval(false));
+                return vec![Effect::AnswerApproval(false), Effect::Quit];
             }
             if self.running {
                 self.running = false;
-                effects.push(Effect::CancelTurn);
+                return vec![Effect::CancelTurn, Effect::Quit];
             }
-            self.quit = true;
-            effects.push(Effect::Quit);
-            return effects;
+            return vec![Effect::Quit];
         }
-
+        if let Some(id) = self.pending_delete {
+            self.pending_delete = None;
+            return if matches!(key, Key::Char('y' | 'Y')) {
+                vec![Effect::DeleteSession(id)]
+            } else {
+                self.lines
+                    .push(TranscriptLine::System("delete cancelled".to_owned()));
+                Vec::new()
+            };
+        }
         if self.pending_approval.is_some() {
             return match key {
                 Key::Char('y' | 'Y') => {
@@ -830,18 +839,8 @@ impl TuiState {
                 _ => Vec::new(),
             };
         }
-
-        if let Some(id) = self.pending_delete {
-            return match key {
-                Key::Char('y' | 'Y') => {
-                    self.pending_delete = None;
-                    vec![Effect::DeleteSession(id)]
-                }
-                _ => {
-                    self.pending_delete = None;
-                    Vec::new()
-                }
-            };
+        if let Key::Paste(text) = key {
+            return self.apply_paste(&text);
         }
 
         // Global modal shortcuts
@@ -921,6 +920,57 @@ impl TuiState {
             Focus::SessionList => self.apply_key_session_list(key),
             Focus::Transcript => self.apply_key_transcript(key),
             Focus::Composer => self.apply_key_composer(key),
+        }
+    }
+
+    fn apply_paste(&mut self, raw: &str) -> Vec<Effect> {
+        let clean: String = raw
+            .replace("\r\n", "\n")
+            .chars()
+            .filter(|c| *c == '\n' || !c.is_control())
+            .collect();
+        let single_line: String = clean
+            .chars()
+            .map(|c| if c == '\n' { ' ' } else { c })
+            .collect();
+        match self.active_modal {
+            Some(ModalKind::ProviderConnect) => {
+                match self.connect_form.field {
+                    0 => self.connect_form.api_key.push_str(single_line.trim()),
+                    1 => self.connect_form.base_url.push_str(single_line.trim()),
+                    _ => self.connect_form.default_model.push_str(single_line.trim()),
+                }
+                Vec::new()
+            }
+            Some(ModalKind::CustomProvider) => {
+                match self.custom_form.field {
+                    0 => self.custom_form.id.push_str(single_line.trim()),
+                    2 => self.custom_form.base_url.push_str(single_line.trim()),
+                    3 => self.custom_form.api_key.push_str(single_line.trim()),
+                    4 => self.custom_form.default_model.push_str(single_line.trim()),
+                    _ => {}
+                }
+                Vec::new()
+            }
+            Some(ModalKind::Hub(_)) if self.hub_draft_kind != HubDraftKind::None => {
+                self.hub_draft_input.push_str(&single_line);
+                Vec::new()
+            }
+            Some(ModalKind::Hub(HubTab::Memory)) if self.memory_draft_mode => {
+                self.memory_draft_text.push_str(&single_line);
+                Vec::new()
+            }
+            Some(_) => {
+                self.modal_query.push_str(&single_line);
+                self.modal_selected = 0;
+                Vec::new()
+            }
+            None => {
+                self.focus = Focus::Composer;
+                self.insert_str_at_cursor(&clean);
+                self.autocomplete_selected = 0;
+                Vec::new()
+            }
         }
     }
 
@@ -1053,6 +1103,17 @@ impl TuiState {
             }
             Key::Char('a') if matches!(modal, ModalKind::Hub(_)) && self.modal_query.is_empty() => {
                 self.start_hub_draft();
+                Vec::new()
+            }
+            Key::Char('x') if modal == ModalKind::Providers && self.modal_query.is_empty() => {
+                let filtered = self.filtered_provider_indices();
+                if let Some(&idx) = filtered.get(self.modal_selected)
+                    && let Some(p) = self.providers.get(idx)
+                {
+                    let id = p.id.clone();
+                    self.modal_status = format!("removed `{id}`");
+                    return vec![Effect::RemoveProvider(id)];
+                }
                 Vec::new()
             }
             Key::Char('x')

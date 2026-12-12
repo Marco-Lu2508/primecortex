@@ -962,6 +962,7 @@ pub fn router(state: Arc<WebState>) -> Router {
             "/api/sessions/{id}",
             get(get_session).delete(delete_session),
         )
+        .route("/api/sessions/{id}/fork", post(fork_session))
         .route("/api/sessions/{id}/chat", post(chat))
         .route("/api/sessions/{id}/approve", post(approve))
         .route("/api/agents", get(list_agents))
@@ -999,6 +1000,7 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/providers/{id}/models", get(fetch_provider_models))
         .route("/api/workspace/files", get(workspace_files_handler))
         .route("/api/workspace/file", get(read_workspace_file))
+        .route("/api/workspace/diff", get(workspace_diff_handler))
         .route("/api/memory", get(list_memory).post(add_memory))
         .route("/api/memory/graph", get(get_memory_graph))
         .route("/api/memory/link", post(link_memory_nodes))
@@ -1123,6 +1125,15 @@ async fn delete_session(
     let id = parse_id(&id)?;
     state.store.delete(id).map_err(|e| store_err(&e))?;
     Ok(Json(serde_json::json!({"deleted": id.to_string()})))
+}
+
+async fn fork_session(
+    State(state): State<Arc<WebState>>,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let id = parse_id(&id)?;
+    let (forked, _) = state.store.fork(id, None).map_err(|e| store_err(&e))?;
+    Ok(Json(serde_json::json!({"session": session_json(&forked)})))
 }
 
 fn store_err(e: &PrimeCortexError) -> (StatusCode, Json<serde_json::Value>) {
@@ -1440,11 +1451,19 @@ async fn list_mentions(State(state): State<Arc<WebState>>) -> Json<serde_json::V
     let sessions = state.store.list().unwrap_or_default();
     let files = list_workspace_files(&state.cwd);
     let commits = list_recent_commits(&state.cwd);
+    let skills: Vec<String> = state
+        .skills_dir
+        .as_deref()
+        .filter(|d| d.is_dir())
+        .and_then(|d| primecortex_skills::SkillRegistry::load_dir(d).ok())
+        .map(|r| r.names())
+        .unwrap_or_default();
     Json(serde_json::json!({
         "tabs": {
             "agents": agents.iter().map(|e| e.to_json()).collect::<Vec<_>>(),
             "assistants": assistants.iter().map(|a| a.to_json()).collect::<Vec<_>>(),
             "files": files,
+            "skills": skills,
             "sessions": sessions.iter().map(|s| serde_json::json!({
                 "id": s.id.to_string(),
                 "title": s.title,
@@ -2792,6 +2811,19 @@ async fn read_workspace_file(
         "content": content,
         "truncated": truncated,
     })))
+}
+
+async fn workspace_diff_handler(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+    let root = std::path::Path::new(&state.cwd);
+    let out = std::process::Command::new("git")
+        .args(["diff", "HEAD"])
+        .current_dir(root)
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let capped: String = out.chars().take(65_536).collect();
+    Json(serde_json::json!({ "diff": capped }))
 }
 
 #[derive(Deserialize)]

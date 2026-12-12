@@ -628,4 +628,13 @@ fn autocomplete_steer_tool_output_and_custom_provider_flow() {
         effects.as_slice(),
         [Effect::SaveCustomProvider { id, .. }] if id == "local-vllm"
     ));
+
+    // 6. Bracketed paste inserts atomically into composer and provider connect form.
+    st.apply_key(Key::Paste("pasted line 1\npasted line 2".to_owned()));
+    assert!(st.composer.contains("pasted line 1\npasted line 2"));
+    st.open_modal(ModalKind::Providers);
+    st.apply_key(Key::Enter);
+    assert_eq!(st.active_modal, Some(ModalKind::ProviderConnect));
+    st.apply_key(Key::Paste("sk-pasted-key\n".to_owned()));
+    assert_eq!(st.connect_form.api_key, "sk-pasted-key");
 }

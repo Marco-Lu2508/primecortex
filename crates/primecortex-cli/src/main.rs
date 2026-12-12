@@ -1875,7 +1875,8 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
     if let Err(e) = execute!(
         stdout,
         EnterAlternateScreen,
-        crossterm::event::EnableMouseCapture
+        crossterm::event::EnableMouseCapture,
+        crossterm::event::EnableBracketedPaste
     ) {
         let _ = disable_raw_mode();
         return Err(anyhow::anyhow!("enter alternate screen: {e}"));
@@ -1921,6 +1922,12 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
                                 dirty = true;
                             }
                         }
+                        Some(Ok(Event::Paste(text))) => {
+                            if !text.is_empty() {
+                                runtime.handle_key(TuiKey::Paste(text));
+                                dirty = true;
+                            }
+                        }
                         Some(Ok(Event::Resize(_, _))) => {
                             dirty = true;
                         }
@@ -1957,7 +1964,8 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
     let _ = execute!(
         terminal.backend_mut(),
         LeaveAlternateScreen,
-        crossterm::event::DisableMouseCapture
+        crossterm::event::DisableMouseCapture,
+        crossterm::event::DisableBracketedPaste
     );
     let _ = terminal.show_cursor();
     loop_result
@@ -2872,6 +2880,13 @@ async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
     let workdir = cwd(&flags);
     let token = primecortex_cli::web::web_token_from_env();
     let mut web_cfg = with_self_refine(agent_config(flags.reasoning.as_deref()), flags.self_refine);
+    attach_learning(
+        &mut web_cfg,
+        &flags,
+        &store,
+        &dir,
+        pick_provider_for_review(&flags),
+    );
     if let Ok(rules) =
         primecortex_core::PolicyRuleSet::load_default(Some(&dir), Some(Path::new(&workdir)))
         && !rules.rules.is_empty()
