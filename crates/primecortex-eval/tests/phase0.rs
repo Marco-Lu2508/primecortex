@@ -25,6 +25,8 @@ fn record(task: &str, arm: PilotArm, seed: u64, passed: bool, note: Option<&str>
         prompt_tokens: None,
         completion_tokens: None,
         cache_tokens: None,
+        cache_read_tokens: None,
+        cache_creation_tokens: None,
         wall_ms: 100,
         config_hash: "cfg".to_owned(),
         eligible_lessons: 0,
@@ -32,6 +34,7 @@ fn record(task: &str, arm: PilotArm, seed: u64, passed: bool, note: Option<&str>
         order_index: 0,
         arm_order: PilotArm::all().to_vec(),
         note: note.map(str::to_owned),
+        ..Default::default()
     }
 }
 
@@ -41,6 +44,7 @@ fn tool(name: &str) -> ToolTraceFact {
         latency_ms: 1,
         is_error: false,
         bytes_returned: 10,
+        command: String::new(),
     }
 }
 
@@ -52,6 +56,7 @@ fn trace(session_id: &str, step: u64, tools: &[&str]) -> TurnTraceRecord {
         model: "fake".to_owned(),
         input_tokens: None,
         cached_input_tokens: None,
+        cache_creation_tokens: None,
         output_tokens: None,
         model_latency_ms: Some(1),
         tools: tools.iter().map(|n| tool(n)).collect(),

@@ -14,9 +14,21 @@
 //!   the Anthropic wire reports them (surfaced on
 //!   [`ModelStepFacts::cache_read_tokens`]); every other wire emits
 //!   no cache event, so those records carry honest `None`.
+//! - `cache_creation_tokens` (additive pc28) is the creation half of
+//!   the same report, surfaced on
+//!   [`ModelStepFacts::cache_creation_tokens`]; `None` likewise, so
+//!   the cache-read share denominator
+//!   (`prompt + cache_read + cache_creation`) is computable from
+//!   trace records alone.
 //! - `model_latency_ms` is harness wall time (dispatch → stream end),
 //!   `Option` only for records constructed by hand without a
 //!   measurement; recorder-built records always carry `Some`.
+//! - A tool fact's `command` (pc28, additive) is the requested shell
+//!   command for `shell.run` / `code.exec` dispatches and `""` for
+//!   every other tool (and for pre-pc28 trace files): it is the
+//!   fact that lets efficiency reporting classify cargo/verify
+//!   dispatches from measured facts instead of guessing from the
+//!   tool name alone.
 //! - `finish_reason` is the canonical provider finish reason, or `""`
 //!   when the stream ended without a `Done` event (never upgraded).
 //!
@@ -41,6 +53,13 @@ pub struct ToolTraceFact {
     pub is_error: bool,
     /// Byte length of the JSON-serialized result content.
     pub bytes_returned: u64,
+    /// Requested shell command for `shell.run` / `code.exec`
+    /// dispatches (additive pc28 field, carried from
+    /// [`ToolCallFacts::command`]); `""` for every other tool.
+    /// `#[serde(default)]`: pre-pc28 trace files without the field
+    /// parse as `""` (unclassifiable), never as a guessed command.
+    #[serde(default)]
+    pub command: String,
 }
 
 /// Trace of one model step within one turn (Phase 1.2 schema).
@@ -61,6 +80,12 @@ pub struct TurnTraceRecord {
     /// Cached-input tokens when the provider reports them; `None`
     /// otherwise (all wires except Anthropic today, see module docs).
     pub cached_input_tokens: Option<u64>,
+    /// Cache-creation input tokens when the provider reports them
+    /// (additive pc28, beside `cached_input_tokens`); `None`
+    /// otherwise. `#[serde(default)]`: pre-pc28 trace files parse
+    /// as `None` (unknown), never as a fabricated 0.
+    #[serde(default)]
+    pub cache_creation_tokens: Option<u64>,
     /// Completion tokens reported by the provider for this step;
     /// `None` when reported none (never estimated).
     pub output_tokens: Option<u64>,
@@ -135,12 +160,171 @@ pub fn parse_jsonl(text: &str) -> Result<Vec<TurnTraceRecord>, String> {
     Ok(records)
 }
 
+/// Shell-like tool names whose dispatches carry a `command` fact
+/// (mirrors the core loop's [`ToolCallFacts::command`] fill rule).
+const SHELL_TOOL_NAMES: [&str; 2] = ["shell.run", "code.exec"];
+
+/// Write-shaped tool names: a turn step counts as changing a file
+/// when it dispatched one of these (turn-decomposition heuristic,
+/// see [`trace_retry_rate`]). `code.exec` is deliberately absent:
+/// a shell command may or may not write, and the trace facts carry
+/// no write flag for it — guessing would fabricate the retry rate.
+const FILE_WRITE_TOOL_NAMES: [&str; 3] = ["fs.write", "fs.edit", "fs.mkdir"];
+
+/// Whether one tool fact is a shell dispatch that ran cargo (or a
+/// `verify:`-marked verification command): the tool is shell-like
+/// AND its recorded command's first token is `cargo` (path prefixes
+/// such as `/usr/bin/cargo` count), or the command carries a leading
+/// `verify:` marker ([`strip_verify_marker`] semantics of the shell
+/// tool: `verify: cargo test …` counts whatever follows the marker).
+///
+/// Facts without a recorded command (non-shell tools, pre-pc28
+/// records) never classify — `false`, never a guess from the name.
+#[must_use]
+pub fn is_cargo_tool_fact(fact: &ToolTraceFact) -> bool {
+    if !SHELL_TOOL_NAMES.contains(&fact.name.as_str()) || fact.command.trim().is_empty() {
+        return false;
+    }
+    let stripped = fact
+        .command
+        .trim()
+        .strip_prefix("verify:")
+        .map_or(fact.command.trim(), |rest| rest.trim_start());
+    let first = stripped.split_whitespace().next().unwrap_or("");
+    let binary = first.rsplit('/').next().unwrap_or(first);
+    binary == "cargo"
+}
+
+/// Wall-time decomposition of one turn's trace records (pc28,
+/// Opus R7 Q5): how much of the traced time was model streaming
+/// (`model_latency_ms`, summed over steps that carry one), how much
+/// tool dispatch (`ToolTraceFact::latency_ms`, summed over every
+/// dispatch), and how much of the *tool* time ran cargo/verify
+/// ([`is_cargo_tool_fact`]). The residual against the turn's
+/// harness wall time (loop overhead the trace does not time) is
+/// derived by callers that know the wall time — this struct only
+/// reports measured components, never a residual share.
+///
+/// Honest `None`s: a component with no contributing fact at all is
+/// `None`, not 0 — 0 ms of tool time means "no tool facts were
+/// recorded", which is a different claim from "tools took 0 ms".
+/// `cargo_share_of_tool_time` is `None` whenever the denominator is
+/// absent or zero (the [`CARGO_SHARE_UNAVAILABLE_REASON`] case); note
+/// it is also `None` for an arm whose shell facts predate the pc28
+/// `command` field — those dispatches are unclassifiable, not
+/// cargo-free, and the reason string says so.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct TurnDecomposition {
+    /// Sum of `model_latency_ms` over steps carrying one; `None`
+    /// when no step carried a measurement.
+    pub model_latency_ms: Option<u64>,
+    /// Sum of `latency_ms` over every recorded tool dispatch;
+    /// `None` when no tool fact was recorded at all.
+    pub tool_latency_ms: Option<u64>,
+    /// Subset of `tool_latency_ms` spent in cargo/verify shell
+    /// dispatches ([`is_cargo_tool_fact`]); `Some(0)` when shell
+    /// dispatches carried commands (classifiable) but none ran
+    /// cargo, `None` only when no shell dispatch carried a command
+    /// fact at all (see the module reason constant) — never
+    /// silently 0 for unclassifiable input.
+    pub cargo_tool_latency_ms: Option<u64>,
+    /// `cargo_tool_latency_ms / tool_latency_ms`; `None` when
+    /// either side is absent or the denominator is 0.
+    pub cargo_share_of_tool_time: Option<f64>,
+    /// Number of recorded tool dispatches.
+    pub tool_dispatches: u64,
+    /// Number of cargo/verify shell dispatches.
+    pub cargo_dispatches: u64,
+}
+
+/// Why `cargo_share…` is `None` for a record/arm without classifiable
+/// shell facts (pc28). Surfaced verbatim in efficiency reports so a
+/// reader never has to guess whether "no cargo share" means "no
+/// cargo ran" (it does not).
+pub const CARGO_SHARE_UNAVAILABLE_REASON: &str = "no shell.run/code.exec dispatch carried a \
+command fact; cargo share is unclassifiable (pre-pc28 traces record no command), not zero";
+
+/// Decompose one turn's trace records into model/tool/cargo time
+/// (see [`TurnDecomposition`] for the exact rules). Pure: no I/O,
+/// records in, numbers out.
+#[must_use]
+pub fn turn_decomposition(records: &[TurnTraceRecord]) -> TurnDecomposition {
+    let mut model_latency_ms: Option<u64> = None;
+    let mut tool_latency_ms: Option<u64> = None;
+    let mut cargo_sum: u64 = 0;
+    let mut saw_classifiable_shell = false;
+    let mut tool_dispatches: u64 = 0;
+    let mut cargo_dispatches: u64 = 0;
+    for record in records {
+        if let Some(latency) = record.model_latency_ms {
+            model_latency_ms = Some(model_latency_ms.unwrap_or(0).saturating_add(latency));
+        }
+        for tool in &record.tools {
+            tool_dispatches = tool_dispatches.saturating_add(1);
+            tool_latency_ms = Some(tool_latency_ms.unwrap_or(0).saturating_add(tool.latency_ms));
+            if SHELL_TOOL_NAMES.contains(&tool.name.as_str()) && !tool.command.trim().is_empty() {
+                saw_classifiable_shell = true;
+            }
+            if is_cargo_tool_fact(tool) {
+                cargo_dispatches = cargo_dispatches.saturating_add(1);
+                cargo_sum = cargo_sum.saturating_add(tool.latency_ms);
+            }
+        }
+    }
+    // cargo ⊆ tool total by construction (summed from the same
+    // facts); "classifiable shell, no cargo" is a measured Some(0),
+    // while no classifiable shell fact at all stays honest None.
+    let cargo_tool_latency_ms = saw_classifiable_shell.then_some(cargo_sum);
+    let cargo_share_of_tool_time = match (cargo_tool_latency_ms, tool_latency_ms) {
+        (Some(cargo), Some(total)) if total > 0 => Some(cargo as f64 / total as f64),
+        _ => None,
+    };
+    TurnDecomposition {
+        model_latency_ms,
+        tool_latency_ms,
+        cargo_tool_latency_ms,
+        cargo_share_of_tool_time,
+        tool_dispatches,
+        cargo_dispatches,
+    }
+}
+
+/// Whether one trace step changed a file, by its dispatch facts:
+/// it dispatched a write-shaped tool ([`FILE_WRITE_TOOL_NAMES`]).
+/// Shell dispatches never count (no write fact exists for them).
+fn step_changed_file(record: &TurnTraceRecord) -> bool {
+    record
+        .tools
+        .iter()
+        .any(|t| FILE_WRITE_TOOL_NAMES.contains(&t.name.as_str()))
+}
+
+/// Retry rate of one turn's trace records (pc28): share of steps
+/// after the first that dispatched no file-changing tool — steps
+/// spent reading, searching, thinking or re-running commands
+/// without moving a file. `None` with fewer than 2 steps (no retry
+/// opportunity exists to measure) or when no step facts exist at
+/// all. Steps are taken in record order. Heuristic, documented as
+/// such: a step whose shell command writes via redirection is
+/// misread as a retry — the trace facts carry no shell-write flag,
+/// and inventing one would be worse than the disclosed heuristic.
+#[must_use]
+pub fn trace_retry_rate(records: &[TurnTraceRecord]) -> Option<f64> {
+    if records.len() < 2 {
+        return None;
+    }
+    let tail = &records[1..];
+    let without_change = tail.iter().filter(|r| !step_changed_file(r)).count();
+    Some(without_change as f64 / tail.len() as f64)
+}
+
 /// A step whose tool dispatches are still arriving (internal state).
 #[derive(Debug)]
 struct PendingStep {
     step: usize,
     input_tokens: Option<u32>,
     cache_read_tokens: Option<u32>,
+    cache_creation_tokens: Option<u32>,
     output_tokens: Option<u32>,
     finish_reason: String,
     latency_ms: u64,
@@ -221,6 +405,7 @@ impl TraceRecorder {
                 // Cache reads ride the step facts (Anthropic today);
                 // absent report stays honest None, never derived.
                 cached_input_tokens: pending.cache_read_tokens.map(u64::from),
+                cache_creation_tokens: pending.cache_creation_tokens.map(u64::from),
                 output_tokens: pending.output_tokens.map(u64::from),
                 model_latency_ms: Some(pending.latency_ms),
                 tools: pending.tools,
@@ -259,6 +444,7 @@ impl TurnObserver for TraceRecorder {
             step: facts.step,
             input_tokens: facts.input_tokens,
             cache_read_tokens: facts.cache_read_tokens,
+            cache_creation_tokens: facts.cache_creation_tokens,
             output_tokens: facts.output_tokens,
             finish_reason: facts.finish_reason.clone(),
             latency_ms: facts.latency_ms,
@@ -275,6 +461,7 @@ impl TurnObserver for TraceRecorder {
                 latency_ms: facts.latency_ms,
                 is_error: facts.is_error,
                 bytes_returned: u64::try_from(facts.bytes_returned).unwrap_or(u64::MAX),
+                command: facts.command.clone(),
             });
         }
         // No pending step: a tool dispatch outside a model step
@@ -296,6 +483,7 @@ mod tests {
             model: "fake-model".to_owned(),
             input_tokens: Some(42),
             cached_input_tokens: None,
+            cache_creation_tokens: None,
             output_tokens: Some(9),
             model_latency_ms: Some(3),
             tools: vec![ToolTraceFact {
@@ -303,6 +491,7 @@ mod tests {
                 latency_ms: 1,
                 is_error: false,
                 bytes_returned: 57,
+                command: String::new(),
             }],
             finish_reason: "tool_calls".to_owned(),
             config_hash: "cfg-hash-sample".to_owned(),
@@ -320,6 +509,7 @@ mod tests {
         // explicit null, not 0.
         let value: serde_json::Value = serde_json::from_str(&line).expect("json");
         assert_eq!(value["cached_input_tokens"], serde_json::Value::Null);
+        assert_eq!(value["cache_creation_tokens"], serde_json::Value::Null);
         assert_eq!(value["input_tokens"], 42);
     }
 
@@ -361,18 +551,21 @@ mod tests {
             finish_reason: "tool_calls".to_owned(),
             latency_ms: 2,
             config_hash: "turn-cfg-hash".to_owned(),
+            cache_creation_tokens: Some(5),
         });
         recorder.on_tool_call_timed(&ToolCallFacts {
             name: "fs.read".to_owned(),
             is_error: false,
             latency_ms: 1,
             bytes_returned: 12,
+            command: String::new(),
         });
         recorder.on_tool_call_timed(&ToolCallFacts {
             name: "fs.write".to_owned(),
             is_error: true,
             latency_ms: 5,
             bytes_returned: 30,
+            command: String::new(),
         });
         recorder.on_model_step_finished(&ModelStepFacts {
             step: 1,
@@ -382,6 +575,7 @@ mod tests {
             finish_reason: "stop".to_owned(),
             latency_ms: 1,
             config_hash: "turn-cfg-hash".to_owned(),
+            cache_creation_tokens: None,
         });
         let records = recorder.finish();
         assert_eq!(records.len(), 2, "{records:?}");
@@ -391,6 +585,8 @@ mod tests {
         assert_eq!(records[0].output_tokens, Some(4));
         // Reported cache read maps through; unreported stays None.
         assert_eq!(records[0].cached_input_tokens, Some(7));
+        // Creation count maps through too (pc28); unreported stays None.
+        assert_eq!(records[0].cache_creation_tokens, Some(5));
         assert_eq!(records[0].model_latency_ms, Some(2));
         assert_eq!(records[0].tools.len(), 2);
         assert_eq!(records[0].tools[1].name, "fs.write");
@@ -399,8 +595,12 @@ mod tests {
         // Second step: unreported tokens stay None, no tools carried over.
         assert_eq!(records[1].input_tokens, None);
         assert_eq!(records[1].cached_input_tokens, None);
+        assert_eq!(records[1].cache_creation_tokens, None);
         assert!(records[1].tools.is_empty());
         assert_eq!(records[1].finish_reason, "stop");
+        // Additive pc28 fields: non-shell facts carry no command and
+        // the (unreported) creation count stays honest None.
+        assert_eq!(records[0].tools[1].command, "");
         // The facts-carried turn config hash rides every record.
         assert_eq!(records[0].config_hash, "turn-cfg-hash");
         assert_eq!(records[1].config_hash, "turn-cfg-hash");
@@ -431,6 +631,7 @@ mod tests {
             finish_reason: "stop".to_owned(),
             latency_ms: 1,
             config_hash: hash.to_owned(),
+            cache_creation_tokens: None,
         };
         // Empty facts hash -> recorder fallback.
         let rec = TraceRecorder::new("s", 0, "m").with_config_hash("fallback-hash");
@@ -445,5 +646,157 @@ mod tests {
         let rec3 = TraceRecorder::new("s", 0, "m");
         rec3.on_model_step_finished(&facts(""));
         assert_eq!(rec3.finish()[0].config_hash, "");
+    }
+
+    #[test]
+    fn cache_creation_missing_in_old_jsonl_parses_as_unknown() {
+        // Pre-pc28 trace lines (no cache_creation_tokens / command
+        // keys) stay readable: creation = None (unknown), command =
+        // "" (unclassifiable), never fabricated values.
+        let mut value: serde_json::Value =
+            serde_json::from_str(&sample_record().to_jsonl_line()).expect("json");
+        let obj = value.as_object_mut().expect("object");
+        obj.remove("cache_creation_tokens");
+        obj.remove("command");
+        let line = serde_json::to_string(&value).expect("reserialize");
+        let parsed = TurnTraceRecord::from_jsonl_line(&line).expect("old line parses");
+        assert_eq!(parsed.cache_creation_tokens, None);
+        assert_eq!(parsed.tools[0].command, "");
+    }
+
+    #[test]
+    fn cargo_classification_keys_on_shell_name_and_command() {
+        let fact = |name: &str, command: &str| ToolTraceFact {
+            name: name.to_owned(),
+            latency_ms: 1,
+            is_error: false,
+            bytes_returned: 0,
+            command: command.to_owned(),
+        };
+        assert!(is_cargo_tool_fact(&fact("shell.run", "cargo test -p x")));
+        assert!(is_cargo_tool_fact(&fact("shell.run", "verify: cargo test")));
+        assert!(is_cargo_tool_fact(&fact(
+            "code.exec",
+            "/usr/bin/cargo check"
+        )));
+        assert!(is_cargo_tool_fact(&fact("shell.run", "cargo")));
+        // Classifiable shell, but not cargo.
+        assert!(!is_cargo_tool_fact(&fact("shell.run", "ls -la")));
+        assert!(!is_cargo_tool_fact(&fact("shell.run", "echo cargo test")));
+        assert!(!is_cargo_tool_fact(&fact("shell.run", "verify: ls")));
+        // No command fact: never a guess from the tool name.
+        assert!(!is_cargo_tool_fact(&fact("shell.run", "")));
+        // A cargo-looking string on a non-shell tool never counts.
+        assert!(!is_cargo_tool_fact(&fact("fs.grep", "cargo test")));
+    }
+
+    #[test]
+    fn turn_decomposition_sums_model_tool_and_cargo_time() {
+        let mut first = sample_record();
+        first.model_latency_ms = Some(100);
+        first.tools = vec![
+            ToolTraceFact {
+                name: "shell.run".to_owned(),
+                latency_ms: 900,
+                is_error: false,
+                bytes_returned: 10,
+                command: "cargo test -p x".to_owned(),
+            },
+            ToolTraceFact {
+                name: "fs.read".to_owned(),
+                latency_ms: 100,
+                is_error: false,
+                bytes_returned: 10,
+                command: String::new(),
+            },
+        ];
+        let mut second = sample_record();
+        second.model_latency_ms = Some(50);
+        second.tools = vec![ToolTraceFact {
+            name: "shell.run".to_owned(),
+            latency_ms: 300,
+            is_error: false,
+            bytes_returned: 10,
+            command: "ls".to_owned(),
+        }];
+        let d = turn_decomposition(&[first, second]);
+        assert_eq!(d.model_latency_ms, Some(150));
+        assert_eq!(d.tool_latency_ms, Some(1300));
+        assert_eq!(d.cargo_tool_latency_ms, Some(900));
+        assert_eq!(d.tool_dispatches, 3);
+        assert_eq!(d.cargo_dispatches, 1);
+        let share = d.cargo_share_of_tool_time.expect("share present");
+        assert!((share - 900.0 / 1300.0).abs() < 1e-12, "share {share}");
+    }
+
+    #[test]
+    fn turn_decomposition_honest_none_without_facts() {
+        // No records at all: every component unknown, not zero.
+        let d = turn_decomposition(&[]);
+        assert_eq!(d.model_latency_ms, None);
+        assert_eq!(d.tool_latency_ms, None);
+        assert_eq!(d.cargo_tool_latency_ms, None);
+        assert_eq!(d.cargo_share_of_tool_time, None);
+        assert_eq!(d.tool_dispatches, 0);
+        // Tool facts but no shell command fact (pre-pc28 shape):
+        // cargo stays None — unclassifiable, not measured zero.
+        let mut rec = sample_record();
+        rec.tools = vec![ToolTraceFact {
+            name: "shell.run".to_owned(),
+            latency_ms: 40,
+            is_error: false,
+            bytes_returned: 1,
+            command: String::new(),
+        }];
+        let d = turn_decomposition(&[rec]);
+        assert_eq!(d.tool_latency_ms, Some(40));
+        assert_eq!(d.cargo_tool_latency_ms, None);
+        assert_eq!(d.cargo_share_of_tool_time, None);
+        // Classifiable shell command, but not cargo: measured zero.
+        let mut rec = sample_record();
+        rec.tools = vec![ToolTraceFact {
+            name: "shell.run".to_owned(),
+            latency_ms: 40,
+            is_error: false,
+            bytes_returned: 1,
+            command: "ls".to_owned(),
+        }];
+        let d = turn_decomposition(&[rec]);
+        assert_eq!(d.cargo_tool_latency_ms, Some(0));
+        assert_eq!(d.cargo_share_of_tool_time, Some(0.0));
+    }
+
+    #[test]
+    fn trace_retry_rate_counts_steps_without_file_change() {
+        // <2 steps: no retry opportunity -> None.
+        assert_eq!(trace_retry_rate(&[]), None);
+        assert_eq!(trace_retry_rate(&[sample_record()]), None);
+        let step = |tools: Vec<ToolTraceFact>| TurnTraceRecord {
+            tools,
+            ..sample_record()
+        };
+        let tool = |name: &str| ToolTraceFact {
+            name: name.to_owned(),
+            latency_ms: 1,
+            is_error: false,
+            bytes_returned: 1,
+            command: String::new(),
+        };
+        // Step 1 writes with fs.write (not counted: tail-only),
+        // step 2 only reads (retry), step 3 runs shell (retry:
+        // shell never counts as a file change by fact).
+        let records = vec![
+            step(vec![tool("fs.write")]),
+            step(vec![tool("fs.read")]),
+            step(vec![tool("shell.run")]),
+        ];
+        assert_eq!(trace_retry_rate(&records), Some(1.0));
+        // A writing tail step lowers the rate: 1 of 2 retries.
+        let records = vec![
+            step(vec![tool("fs.read")]),
+            step(vec![tool("fs.edit")]),
+            step(vec![tool("fs.grep")]),
+        ];
+        assert_eq!(trace_retry_rate(&records), Some(0.5));
     }
 }

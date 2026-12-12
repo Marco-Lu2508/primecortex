@@ -690,6 +690,14 @@ pub struct ModelStepFacts {
     /// provider reported cache usage for the step; `None` otherwise
     /// (today every wire except Anthropic). Never estimated.
     pub cache_read_tokens: Option<u32>,
+    /// Prompt-cache creation tokens reported for this step
+    /// (`cache_creation_input_tokens` on the Anthropic wire; additive
+    /// pc28 field beside `cache_read_tokens`, from the same
+    /// `CacheUsage` event the loop already observes). `None` when the
+    /// step reported no cache usage — the honest denominator input
+    /// for the cache-read share (`read / (prompt + read + creation)`),
+    /// never estimated.
+    pub cache_creation_tokens: Option<u32>,
     /// Canonical finish reason (`""` when the stream ended without
     /// a `Done` event — never silently upgraded to `stop`).
     pub finish_reason: String,
@@ -718,6 +726,14 @@ pub struct ToolCallFacts {
     pub latency_ms: u64,
     /// Byte length of the JSON-serialized result content.
     pub bytes_returned: usize,
+    /// Shell command text for shell-like dispatches (`shell.run` /
+    /// `code.exec` `command` argument; `""` for every other tool and
+    /// when the argument is absent or not a string — additive
+    /// efficiency instrumentation, pc28: the tool *name* alone
+    /// cannot say whether the dispatch ran cargo, so the trace
+    /// carries the command the provider asked for. Never derived
+    /// from the tool output.)
+    pub command: String,
 }
 
 /// Live events of one turn, for transports that stream to a host.
@@ -4932,6 +4948,9 @@ impl Agent {
             // Per-step cache-read count from this step's `CacheUsage`
             // event (Masterplan 1.3; `None` until a wire reports it).
             let mut step_cache_read_tokens: Option<u32> = None;
+            // Per-step cache-creation count from the same event
+            // (additive pc28; completes the cache-share denominator).
+            let mut step_cache_creation_tokens: Option<u32> = None;
             let mut cancelled_mid_stream = false;
             while let Some(event) = tokio::select! {
                 biased;
@@ -4967,12 +4986,13 @@ impl Agent {
                     }
                     ProviderEvent::CacheUsage {
                         cache_read_input_tokens,
-                        ..
+                        cache_creation_input_tokens,
                     } => {
                         // Creation count already folded into `usage` by
-                        // `usage.observe` above; the read count also
-                        // rides the step facts for the trace recorder.
+                        // `usage.observe` above; read + creation also
+                        // ride the step facts for the trace recorder.
                         step_cache_read_tokens = cache_read_input_tokens;
+                        step_cache_creation_tokens = cache_creation_input_tokens;
                     }
                     ProviderEvent::Done {
                         finish_reason: fr,
@@ -5014,6 +5034,7 @@ impl Agent {
                     input_tokens: step_input_tokens,
                     output_tokens: step_output_tokens,
                     cache_read_tokens: step_cache_read_tokens,
+                    cache_creation_tokens: step_cache_creation_tokens,
                     finish_reason: finish_reason.clone(),
                     latency_ms: u64::try_from(model_call_started.elapsed().as_millis())
                         .unwrap_or(u64::MAX),
@@ -6741,6 +6762,20 @@ impl Agent {
             is_error: output.is_error,
             latency_ms: u64::try_from(dispatch_started.elapsed().as_millis()).unwrap_or(u64::MAX),
             bytes_returned: serde_json::to_vec(&output.content).map_or(0, |v| v.len()),
+            // Additive (pc28): carry the requested shell command so
+            // downstream efficiency reporting can classify cargo /
+            // verify dispatches from facts, not from tool names.
+            // Non-shell tools and missing/non-string arguments stay
+            // honestly empty; the string is never derived from output.
+            command: if matches!(call.name.as_str(), "shell.run" | "code.exec") {
+                call.arguments
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            },
         };
         // MemGPT paging tools operate on the agent-local page state.
         if matches!(call.name.as_str(), "memory.page_in" | "memory.page_out") {
@@ -7498,6 +7533,9 @@ mod tests {
         assert_eq!(steps.len(), 2, "{steps:?}");
         assert_eq!(steps[0].cache_read_tokens, Some(800));
         assert_eq!(steps[1].cache_read_tokens, Some(800));
+        // Additive pc28: the creation count rides the same event.
+        assert_eq!(steps[0].cache_creation_tokens, Some(50), "{steps:?}");
+        assert_eq!(steps[1].cache_creation_tokens, Some(50), "{steps:?}");
     }
 
     #[tokio::test]
@@ -8564,6 +8602,8 @@ mod tests {
         assert_eq!(tools[0].name, "fs.read");
         assert!(!tools[0].is_error, "{tools:?}");
         assert!(tools[0].bytes_returned > 0, "{tools:?}");
+        // Non-shell tools carry no command (additive pc28 field).
+        assert_eq!(tools[0].command, "", "{tools:?}");
     }
 
     /// Emits thinking + one text delta, then done.
