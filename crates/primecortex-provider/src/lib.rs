@@ -186,10 +186,18 @@ fn prompt_cache_key_from_env() -> Option<String> {
     cache_key_from(std::env::var("PRIMECORTEX_PROMPT_CACHE_KEY").ok())
 }
 
-/// Whether `PRIMECORTEX_PROMPT_CACHE=1` opts the Anthropic wire into
-/// `cache_control: ephemeral` markers. Read once at construction.
+/// Whether `PRIMECORTEX_PROMPT_CACHE=1` opts the Anthropic/Bedrock wires into
+/// prompt-caching markers (`cache_control` / `cachePoint`). Read once at construction.
 fn prompt_cache_enabled_from_env() -> bool {
     cache_enabled_from(std::env::var("PRIMECORTEX_PROMPT_CACHE").ok().as_deref())
+}
+
+/// Optional `PRIMECORTEX_PROMPT_CACHE_TTL` value (`"1h"` or `"5m"`), trimmed.
+fn prompt_cache_ttl_from_env() -> Option<String> {
+    std::env::var("PRIMECORTEX_PROMPT_CACHE_TTL")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| v == "1h" || v == "5m")
 }
 
 fn cache_key_from(value: Option<String>) -> Option<String> {

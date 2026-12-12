@@ -28,7 +28,7 @@ pub use client::{
     ResolvedProtocolMode, call_result_to_output, list_tools_once, to_tool_definition,
 };
 pub use config::{Exposure, McpConfig, McpServerConfig, McpTransport, ProtocolMode};
-pub use deferred::{DeferredEntry, DeferredStore, ToolSearchTool};
+pub use deferred::{DeferredBuiltinTool, DeferredEntry, DeferredStore, ToolSearchTool};
 pub use fake_server::FakeMcpServer;
 pub use load_mcp::{
     LoadedMcp, load_mcp_config, load_mcp_config_into, load_mcp_into, mcp_config_path,

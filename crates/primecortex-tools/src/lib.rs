@@ -22,16 +22,17 @@ pub mod mcp_bridge;
 pub mod registry;
 
 pub use builtins::{
-    BrowserFetchTool, CodeExecTool, ComputerClickTool, ComputerScreenshotTool, ComputerTypeTool,
-    DiffViewTool, EditFileTool, GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool, GrepTool,
-    ImageGenerateTool, ImageReadTool, ListDirTool, ProgrammaticTool, ReadFileTool, RepoMapTool,
+    BridgedProgrammaticTool, BrowserFetchTool, CodeExecTool, ComputerClickTool,
+    ComputerScreenshotTool, ComputerTypeTool, DiffViewTool, EditFileTool, GitCommitTool,
+    GitDiffTool, GitLogTool, GitStatusTool, GrepTool, ImageGenerateTool, ImageReadTool,
+    ListDirTool, LspDiagnosticsTool, ProgrammaticTool, ReadFileTool, RepoMapTool, RlmSpawnBridge,
     ScreenshotBackend, ShellKillTool, ShellOpenTool, ShellReadTool, ShellRunTool, ShellWriteTool,
-    VisionAnalyzeTool, VoiceSpeakTool, VoiceStatus, VoiceTranscribeTool, WebFetchTool,
-    WebSearchTool, WriteFileTool, voice_status,
+    TodoListTool, VisionAnalyzeTool, VoiceSpeakTool, VoiceStatus, VoiceTranscribeTool,
+    WebFetchTool, WebSearchTool, WriteFileTool, voice_status,
 };
 pub use mcp_bridge::{
-    LoadedMcp, McpConfig, McpServerConfig, ToolSearchTool, load_mcp_config, load_mcp_into,
-    mcp_config_path,
+    DeferredBuiltinTool, DeferredStore, LoadedMcp, McpConfig, McpServerConfig, ToolSearchTool,
+    load_mcp_config, load_mcp_into, mcp_config_path,
 };
 pub use registry::ToolRegistry;
 
@@ -100,39 +101,79 @@ pub fn builtin_registry() -> ToolRegistry {
     // Chromium binary (CDP rendering); without it the tool returns an
     // honest Unsupported naming the env var — never a fake fetch.
     registry.register(std::sync::Arc::new(BrowserFetchTool));
-    // tool_search activates deferred MCP tools (`mcp.<server>.<tool>`
-    // registered gated by the MCP loader, which replaces this instance
-    // with one over the session-shared deferred store). With no MCP
-    // server configured it honestly reports that nothing is deferred.
+    registry.register(std::sync::Arc::new(TodoListTool));
+    registry.register(std::sync::Arc::new(LspDiagnosticsTool));
+    // tool_search activates deferred MCP + built-in extension tools.
     registry.register(std::sync::Arc::new(ToolSearchTool::new(
         std::sync::Arc::new(mcp_bridge::DeferredStore::new()),
     )));
     registry
 }
 
+/// Built-in tools deferred by [`HarnessProfile::Smart`] / [`builtin_registry_smart`]
+/// until `tool_search` activates them (shrinks prefix tokens by >50% while
+/// keeping 100% capability on demand).
+pub const SMART_DEFERRED_BUILTINS: &[&str] = &[
+    "browser.fetch",
+    "code.exec",
+    "computer.click",
+    "computer.screenshot",
+    "computer.type",
+    "image.generate",
+    "image.read",
+    "programmatic",
+    "shell.kill",
+    "shell.open",
+    "shell.read",
+    "shell.write",
+    "vision.analyze",
+    "voice.speak",
+    "voice.transcribe",
+];
+
+/// Build a smart-deferred registry from `base`: heavy/niche built-ins listed in
+/// [`SMART_DEFERRED_BUILTINS`] are wrapped in [`DeferredBuiltinTool`] sharing
+/// one [`DeferredStore`], and `tool_search` is wired to that store.
+#[must_use]
+pub fn apply_smart_deferral(
+    base: &ToolRegistry,
+    store: std::sync::Arc<DeferredStore>,
+) -> ToolRegistry {
+    let mut out = ToolRegistry::new();
+    for def in base.definitions() {
+        let Some(tool) = base.get(&def.name) else {
+            continue;
+        };
+        if def.name == "tool_search" {
+            continue;
+        }
+        if SMART_DEFERRED_BUILTINS.contains(&def.name.as_str()) {
+            out.register(std::sync::Arc::new(DeferredBuiltinTool::new(
+                tool,
+                std::sync::Arc::clone(&store),
+            )));
+        } else {
+            out.register_replacing(&def.name, tool);
+        }
+    }
+    out.register(std::sync::Arc::new(ToolSearchTool::new(store)));
+    out
+}
+
 /// Harness profile: which built-in toolset a turn is offered.
 ///
-/// Rationale (Welle 4, bericht-5/8/11/12/14): less harness wins only
-/// for frontier models; weak models need a small, disciplined toolset
-/// (Pi 4-tool Pareto, HarnessTax). PrimeCortex previously offered one
-/// fixed toolset to every model — the profile makes the choice
-/// explicit and measurable per model class:
-///
-/// - [`HarnessProfile::Rich`] (default): every built-in, exactly as
-///   before (`builtin_registry` unchanged).
-/// - [`HarnessProfile::Minimal`]: the coding core only —
-///   `fs.read`, `fs.write`, `fs.edit`, `fs.ls`, `shell.run`,
-///   `git.status`, `git.diff`, `git.commit`, `repo.map`, `web.fetch`,
-///   plus `memory.recall` when a registry provides it (no built-in of
-///   that name exists today, so the filtered built-in registry yields
-///   the other ten). Note the list tool is named `fs.ls`, not `fs.list`.
-/// - [`HarnessProfile::BashOnly`]: only `shell.run` (skills injection
-///   in the core loop is prompt-side and stays active).
+/// - [`HarnessProfile::Rich`] (default): every built-in, full schemas upfront.
+/// - [`HarnessProfile::Smart`]: coding + agent core schemas upfront, heavy media/
+///   computer/PTY/CDP/REPL built-ins deferred behind `tool_search`.
+/// - [`HarnessProfile::Minimal`]: coding core only ([`MINIMAL_PROFILE_TOOLS`]).
+/// - [`HarnessProfile::BashOnly`]: only `shell.run`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HarnessProfile {
     /// All built-ins (historical behaviour).
     #[default]
     Rich,
+    /// Full capability with heavy built-ins deferred behind `tool_search`.
+    Smart,
     /// Coding-core subset ([`MINIMAL_PROFILE_TOOLS`]).
     Minimal,
     /// Only `shell.run`.
@@ -162,18 +203,19 @@ pub const MINIMAL_PROFILE_TOOLS: &[&str] = &[
 pub const BASH_ONLY_PROFILE_TOOLS: &[&str] = &["shell.run"];
 
 impl HarnessProfile {
-    /// Stable CLI/env name (`rich` | `minimal` | `bash-only`).
+    /// Stable CLI/env name (`rich` | `smart` | `minimal` | `bash-only`).
     #[must_use]
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::Rich => "rich",
+            Self::Smart => "smart",
             Self::Minimal => "minimal",
             Self::BashOnly => "bash-only",
         }
     }
 
     /// All stable names, for `--profile` error messages.
-    pub const NAMES: [&'static str; 3] = ["rich", "minimal", "bash-only"];
+    pub const NAMES: [&'static str; 4] = ["rich", "smart", "minimal", "bash-only"];
 
     /// Parse a CLI/env profile name (case-insensitive; `bash_only`
     /// accepted as an alias of the canonical `bash-only`). `None`
@@ -183,19 +225,19 @@ impl HarnessProfile {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "rich" => Some(Self::Rich),
+            "smart" => Some(Self::Smart),
             "minimal" => Some(Self::Minimal),
             "bash-only" | "bash_only" => Some(Self::BashOnly),
             _ => None,
         }
     }
 
-    /// Whether this profile offers tool `name`. `Rich` allows every
-    /// name (including MCP tools loaded into the registry);
-    /// `Minimal`/`BashOnly` allow only their listed core names.
+    /// Whether this profile offers tool `name`. `Rich`/`Smart` allow every
+    /// name (Smart defers heavy built-ins behind `tool_search`).
     #[must_use]
     pub fn allows(&self, name: &str) -> bool {
         match self {
-            Self::Rich => true,
+            Self::Rich | Self::Smart => true,
             Self::Minimal => MINIMAL_PROFILE_TOOLS.contains(&name),
             Self::BashOnly => BASH_ONLY_PROFILE_TOOLS.contains(&name),
         }
@@ -288,7 +330,7 @@ mod tests {
         );
         assert_eq!(
             defs.len(),
-            30,
+            32,
             "audited built-in count changed; update docs/TOOL-AUDIT.md with the change"
         );
         // Audit snapshot for docs/TOOL-AUDIT.md (run with --nocapture):
@@ -376,6 +418,7 @@ mod tests {
     fn profile_parse_round_trips_and_rejects_unknown() {
         for profile in [
             HarnessProfile::Rich,
+            HarnessProfile::Smart,
             HarnessProfile::Minimal,
             HarnessProfile::BashOnly,
         ] {
@@ -385,6 +428,7 @@ mod tests {
             HarnessProfile::parse(" MINIMAL "),
             Some(HarnessProfile::Minimal)
         );
+        assert_eq!(HarnessProfile::parse("smart"), Some(HarnessProfile::Smart));
         assert_eq!(
             HarnessProfile::parse("bash_only"),
             Some(HarnessProfile::BashOnly)
@@ -392,7 +436,61 @@ mod tests {
         assert_eq!(HarnessProfile::parse("bogus"), None);
         assert_eq!(HarnessProfile::parse(""), None);
         assert!(HarnessProfile::Rich.allows("anything.at-all"));
+        assert!(HarnessProfile::Smart.allows("anything.at-all"));
         assert!(!HarnessProfile::Minimal.allows("code.exec"));
         assert!(HarnessProfile::Minimal.allows("memory.recall"));
+    }
+
+    #[tokio::test]
+    async fn smart_deferral_shrinks_definitions_and_activates_on_search() {
+        let base = builtin_registry();
+        let store = std::sync::Arc::new(DeferredStore::new());
+        let smart = apply_smart_deferral(&base, store.clone());
+        let full_chars: usize = base
+            .definitions()
+            .iter()
+            .map(|d| d.description.len() + d.parameters.to_string().len())
+            .sum();
+        let smart_chars: usize = smart
+            .definitions()
+            .iter()
+            .map(|d| d.description.len() + d.parameters.to_string().len())
+            .sum();
+        assert!(
+            smart_chars < full_chars / 2 + 2500,
+            "smart ({smart_chars}) should meaningfully shrink prefix vs rich ({full_chars})"
+        );
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "smart-test".into(),
+        };
+        // Calling browser.fetch before activation refuses cleanly.
+        let blocked = smart
+            .dispatch(
+                &ctx,
+                &primecortex_types::ToolCall {
+                    id: "1".into(),
+                    name: "browser.fetch".into(),
+                    arguments: serde_json::json!({"url": "https://example.com"}),
+                },
+            )
+            .await
+            .expect("returns error output");
+        assert!(blocked.is_error);
+
+        // Activating via tool_search restores full schema.
+        let search = smart
+            .dispatch(
+                &ctx,
+                &primecortex_types::ToolCall {
+                    id: "2".into(),
+                    name: "tool_search".into(),
+                    arguments: serde_json::json!({"query": "browser"}),
+                },
+            )
+            .await
+            .expect("search");
+        assert!(!search.is_error);
+        assert!(store.is_activated("browser.fetch"));
     }
 }

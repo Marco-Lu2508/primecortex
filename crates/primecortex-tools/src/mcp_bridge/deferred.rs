@@ -197,13 +197,17 @@ impl Tool for ToolSearchTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "tool_search".to_owned(),
-            description: "Search deferred MCP-server tools by keywords (matching tool name and description) and activate the matches for this session. Activated tools become callable under their full mcp.<server>.<tool> name from the next step, with the schema returned here. Use when a needed MCP tool is not in the tool list yet.".to_owned(),
+            description: "Search deferred tools (MCP or built-in extension tools) by keywords \
+                 (matching tool name and description) and activate the matches for this session. \
+                 Activated tools become callable under their full name from the next step, with \
+                 the schema returned here. Use when a needed tool is not active in the tool list yet."
+                .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Keywords to match against deferred tool names and descriptions, e.g. \"echo text\" or the exact tool name"
+                        "description": "Keywords to match against deferred tool names and descriptions, e.g. \"echo text\" or \"browser\" or \"image\""
                     },
                     "limit": {
                         "type": "integer",
@@ -237,7 +241,7 @@ impl Tool for ToolSearchTool {
             .clamp(1, 20) as usize;
         if self.store.is_empty() {
             return Ok(ToolOutput::error(
-                "tool_search: no deferred MCP tools are configured in this session (no MCP server declared deferred tools)",
+                "tool_search: no deferred tools are configured in this session",
             ));
         }
         let hits = self.store.search_and_activate(&query, limit);
@@ -281,6 +285,65 @@ impl Tool for ToolSearchTool {
             content: serde_json::json!({ "text": text, "tools": tools_json }),
             is_error: false,
         })
+    }
+}
+
+/// Gated proxy around any [`Tool`] whose full schema is held in [`DeferredStore`]
+/// until `tool_search` activates it (used by `HarnessProfile::Smart` to cut
+/// prefix bloat by ~60% without removing capabilities).
+pub struct DeferredBuiltinTool {
+    inner: Arc<dyn Tool>,
+    store: Arc<DeferredStore>,
+    full_def: ToolDefinition,
+}
+
+impl DeferredBuiltinTool {
+    /// Register `inner`'s schema into `store` and return a deferred wrapper.
+    #[must_use]
+    pub fn new(inner: Arc<dyn Tool>, store: Arc<DeferredStore>) -> Self {
+        let full_def = inner.definition();
+        store.register(DeferredEntry {
+            exposed_name: full_def.name.clone(),
+            upstream_name: full_def.name.clone(),
+            server_name: "builtin".to_owned(),
+            description: full_def.description.clone(),
+            parameters: full_def.parameters.clone(),
+        });
+        Self {
+            inner,
+            store,
+            full_def,
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for DeferredBuiltinTool {
+    fn definition(&self) -> ToolDefinition {
+        if self.store.is_activated(&self.full_def.name) {
+            self.full_def.clone()
+        } else {
+            ToolDefinition {
+                name: self.full_def.name.clone(),
+                description: format!(
+                    "Deferred built-in tool. Activate via `tool_search` with query {:?} before calling.",
+                    self.full_def.name
+                ),
+                parameters: serde_json::json!({ "type": "object" }),
+                requires_approval: self.full_def.requires_approval,
+                mutates: self.full_def.mutates,
+            }
+        }
+    }
+
+    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        if !self.store.is_activated(&self.full_def.name) {
+            return Ok(ToolOutput::error(format!(
+                "tool `{}` is deferred; call `tool_search` with query {:?} first to activate it",
+                self.full_def.name, self.full_def.name
+            )));
+        }
+        self.inner.run(ctx, arguments).await
     }
 }
 

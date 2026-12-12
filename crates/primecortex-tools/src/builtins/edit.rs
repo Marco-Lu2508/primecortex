@@ -5,12 +5,14 @@
 //! silently patch the wrong location. The write-back is atomic (same
 //! tmp+rename path as `fs.write`).
 
-use super::path::{atomic_write, relative_display, required_string, resolve_confined};
+use super::path::{
+    atomic_write, optional_bool, relative_display, required_string, resolve_confined,
+};
 use crate::{Tool, ToolContext};
 use async_trait::async_trait;
 use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
 
-/// `fs.edit` — replace one unique occurrence of `old_string`.
+/// `fs.edit` — replace one unique occurrence of `old_string` (or atomic batch `edits`).
 pub struct EditFileTool;
 
 #[async_trait]
@@ -18,17 +20,33 @@ impl Tool for EditFileTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "fs.edit".to_owned(),
-            description: "Replace exactly one occurrence of `old_string` with `new_string` in a \
-                 workspace file. Fails when the old string occurs zero times or more than once."
+            description: "Edit a workspace file atomically. Pass `old_string` + `new_string` \
+                 (unique match, or `replace_all: true`) OR an atomic `edits` list of \
+                 `{old_string, new_string}` patches applied in sequence. Falls back to unique \
+                 trimmed-line indentation matching when an exact match is missing."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Workspace-relative file path."},
-                    "old_string": {"type": "string", "description": "Exact text to replace (must occur exactly once)."},
-                    "new_string": {"type": "string", "description": "Replacement text."}
+                    "old_string": {"type": "string", "description": "Exact text to replace (must occur once unless replace_all=true)."},
+                    "new_string": {"type": "string", "description": "Replacement text."},
+                    "replace_all": {"type": "boolean", "description": "Replace every exact occurrence of old_string (default: false)."},
+                    "edits": {
+                        "type": "array",
+                        "description": "Atomic sequence of {old_string, new_string} replacements.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "old_string": {"type": "string"},
+                                "new_string": {"type": "string"}
+                            },
+                            "required": ["old_string", "new_string"],
+                            "additionalProperties": false
+                        }
+                    }
                 },
-                "required": ["path", "old_string", "new_string"],
+                "required": ["path"],
                 "additionalProperties": false
             }),
             requires_approval: false,
@@ -38,13 +56,58 @@ impl Tool for EditFileTool {
 
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
         let path_arg = required_string(&arguments, "path")?;
-        let old_string = required_string(&arguments, "old_string")?;
-        let new_string = required_string(&arguments, "new_string")?;
-        if old_string.is_empty() {
-            return Err(PrimeCortexError::InvalidInput(
-                "fs.edit `old_string` must not be empty".to_owned(),
-            ));
+        let replace_all = optional_bool(&arguments, "replace_all", false)?;
+
+        let mut patches: Vec<(String, String)> = Vec::new();
+        if let Some(edits) = arguments.get("edits").and_then(|v| v.as_array()) {
+            if arguments.get("old_string").is_some() || arguments.get("new_string").is_some() {
+                return Err(PrimeCortexError::InvalidInput(
+                    "fs.edit: specify either `edits` or `old_string`/`new_string`, not both"
+                        .to_owned(),
+                ));
+            }
+            if edits.is_empty() {
+                return Err(PrimeCortexError::InvalidInput(
+                    "fs.edit `edits` must not be empty".to_owned(),
+                ));
+            }
+            for (idx, e) in edits.iter().enumerate() {
+                let old = e
+                    .get("old_string")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        PrimeCortexError::InvalidInput(format!(
+                            "fs.edit edits[{idx}] missing `old_string`"
+                        ))
+                    })?
+                    .to_owned();
+                let new = e
+                    .get("new_string")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        PrimeCortexError::InvalidInput(format!(
+                            "fs.edit edits[{idx}] missing `new_string`"
+                        ))
+                    })?
+                    .to_owned();
+                if old.is_empty() {
+                    return Err(PrimeCortexError::InvalidInput(format!(
+                        "fs.edit edits[{idx}] `old_string` must not be empty"
+                    )));
+                }
+                patches.push((old, new));
+            }
+        } else {
+            let old_string = required_string(&arguments, "old_string")?;
+            let new_string = required_string(&arguments, "new_string")?;
+            if old_string.is_empty() {
+                return Err(PrimeCortexError::InvalidInput(
+                    "fs.edit `old_string` must not be empty".to_owned(),
+                ));
+            }
+            patches.push((old_string, new_string));
         }
+
         let full = resolve_confined(&ctx.cwd, &path_arg)?;
         let original = tokio::fs::read_to_string(&full).await.map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -53,32 +116,114 @@ impl Tool for EditFileTool {
                 PrimeCortexError::Tool(format!("fs.edit {path_arg}: {e}"))
             }
         })?;
-        let occurrences = count_overlapping(&original, &old_string);
-        match occurrences {
-            0 => {
-                return Err(PrimeCortexError::InvalidInput(format!(
-                    "fs.edit: old_string not found in {path_arg}"
-                )));
-            }
-            1 => {}
-            n => {
-                return Err(PrimeCortexError::InvalidInput(format!(
-                    "fs.edit: old_string occurs {n} times in {path_arg}; \
-                     include more context to make it unique"
-                )));
-            }
+
+        let mut current = original;
+        let mut total_replacements = 0usize;
+        for (old_string, new_string) in &patches {
+            let (next, replaced) =
+                apply_one_edit(&current, old_string, new_string, replace_all, &path_arg)?;
+            current = next;
+            total_replacements += replaced;
         }
-        let edited = original.replacen(&old_string, &new_string, 1);
-        atomic_write(&full, edited.as_bytes()).await?;
+
+        atomic_write(&full, current.as_bytes()).await?;
         let base = std::path::Path::new(&ctx.cwd)
             .canonicalize()
             .unwrap_or_else(|_| std::path::PathBuf::from(&ctx.cwd));
         Ok(ToolOutput::ok(serde_json::json!({
             "path": relative_display(&base, &full),
-            "replacements": 1,
-            "bytes": edited.len(),
+            "replacements": total_replacements,
+            "bytes": current.len(),
         })))
     }
+}
+
+fn apply_one_edit(
+    source: &str,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+    path_arg: &str,
+) -> Result<(String, usize)> {
+    let occurrences = count_overlapping(source, old_string);
+    if replace_all {
+        if occurrences == 0 {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "fs.edit: old_string not found in {path_arg}"
+            )));
+        }
+        return Ok((source.replace(old_string, new_string), occurrences));
+    }
+    match occurrences {
+        1 => Ok((source.replacen(old_string, new_string, 1), 1)),
+        0 => {
+            if let Some(edited) = replace_unique_trimmed_lines(source, old_string, new_string) {
+                Ok((edited, 1))
+            } else {
+                Err(PrimeCortexError::InvalidInput(format!(
+                    "fs.edit: old_string not found in {path_arg}"
+                )))
+            }
+        }
+        n => Err(PrimeCortexError::InvalidInput(format!(
+            "fs.edit: old_string occurs {n} times in {path_arg}; \
+             include more context to make it unique"
+        ))),
+    }
+}
+
+/// Safe fallback: match multi-line or single-line blocks by per-line trimmed
+/// content ONLY when there is strictly 1 match in the file.
+fn replace_unique_trimmed_lines(
+    source: &str,
+    old_string: &str,
+    new_string: &str,
+) -> Option<String> {
+    let needle_lines: Vec<&str> = old_string.lines().map(str::trim).collect();
+    if needle_lines.is_empty() || needle_lines.iter().all(|l| l.is_empty()) {
+        return None;
+    }
+    let src_spans = line_byte_spans(source);
+    if needle_lines.len() > src_spans.len() {
+        return None;
+    }
+    let mut match_span: Option<(usize, usize)> = None;
+    for i in 0..=(src_spans.len() - needle_lines.len()) {
+        let all_match = (0..needle_lines.len()).all(|k| {
+            let (s, e) = src_spans[i + k];
+            source[s..e].trim_end_matches(['\r', '\n']).trim() == needle_lines[k]
+        });
+        if all_match {
+            if match_span.is_some() {
+                return None; // ambiguous trimmed match
+            }
+            let start = src_spans[i].0;
+            let end_raw = src_spans[i + needle_lines.len() - 1].1;
+            let end_trimmed = source[start..end_raw].trim_end_matches(['\r', '\n']).len() + start;
+            let trailing = if old_string.ends_with('\n') {
+                end_raw
+            } else {
+                end_trimmed
+            };
+            match_span = Some((start, trailing));
+        }
+    }
+    let (start, end) = match_span?;
+    let mut out = String::with_capacity(source.len() + new_string.len());
+    out.push_str(&source[..start]);
+    out.push_str(new_string);
+    out.push_str(&source[end..]);
+    Some(out)
+}
+
+fn line_byte_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut pos = 0usize;
+    for part in text.split_inclusive('\n') {
+        spans.push((pos, pos + part.len()));
+        pos += part.len();
+    }
+    spans
 }
 
 /// Count occurrences of `needle`, including overlapping matches
@@ -213,6 +358,73 @@ mod tests {
             .await
             .expect_err("escape must fail");
         assert!(matches!(err, PrimeCortexError::PermissionDenied(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn supports_atomic_batch_edits_replace_all_and_trimmed_fallback() {
+        let dir = temp_cwd("batch");
+        std::fs::write(
+            dir.join("code.rs"),
+            "fn main() {\n    let x = 1;\n    let y = 1;\n}\n",
+        )
+        .expect("fixture");
+        let tool = EditFileTool;
+
+        // Batch edits apply atomically in sequence.
+        let out = tool
+            .run(
+                &ctx(&dir),
+                serde_json::json!({
+                    "path": "code.rs",
+                    "edits": [
+                        {"old_string": "let x = 1;", "new_string": "let x = 2;"},
+                        {"old_string": "let y = 1;", "new_string": "let y = 3;"}
+                    ]
+                }),
+            )
+            .await
+            .expect("batch edit succeeds");
+        assert_eq!(out.content["replacements"], serde_json::json!(2));
+
+        // Unique trimmed-line indentation fallback when indent differs.
+        let out2 = tool
+            .run(
+                &ctx(&dir),
+                serde_json::json!({
+                    "path": "code.rs",
+                    "old_string": "let x = 2;",
+                    "new_string": "    let x = 42;"
+                }),
+            )
+            .await
+            .expect("trimmed fallback succeeds");
+        assert_eq!(out2.content["replacements"], serde_json::json!(1));
+        assert!(
+            std::fs::read_to_string(dir.join("code.rs"))
+                .unwrap()
+                .contains("    let x = 42;")
+        );
+
+        // replace_all replaces every exact occurrence.
+        std::fs::write(dir.join("dup.txt"), "foo bar foo baz foo\n").expect("fixture");
+        let out3 = tool
+            .run(
+                &ctx(&dir),
+                serde_json::json!({
+                    "path": "dup.txt",
+                    "old_string": "foo",
+                    "new_string": "qux",
+                    "replace_all": true
+                }),
+            )
+            .await
+            .expect("replace_all succeeds");
+        assert_eq!(out3.content["replacements"], serde_json::json!(3));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("dup.txt")).unwrap(),
+            "qux bar qux baz qux\n"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

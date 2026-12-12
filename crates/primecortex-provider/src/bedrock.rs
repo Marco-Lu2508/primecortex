@@ -588,6 +588,9 @@ struct ConverseState {
     block_tools: HashMap<i64, PartialTool>,
     input_tokens: Option<u32>,
     output_tokens: Option<u32>,
+    cache_read_input_tokens: Option<u32>,
+    cache_creation_input_tokens: Option<u32>,
+    pending_stop: Option<String>,
 }
 
 /// Map one Converse stream event payload (JSON) into provider events.
@@ -718,13 +721,45 @@ fn parse_converse_event(payload: &[u8], state: &mut ConverseState) -> Vec<Result
                 if let Some(n) = usage_u32(usage, "outputTokens") {
                     state.output_tokens = Some(n);
                 }
+                if let Some(n) = usage_u32(usage, "cacheReadInputTokens") {
+                    state.cache_read_input_tokens = Some(n);
+                }
+                if let Some(n) = usage_u32(usage, "cacheWriteInputTokens") {
+                    state.cache_creation_input_tokens = Some(n);
+                }
             }
             if ty == "messageStop" {
-                vec![Ok(ProviderEvent::Done {
+                let mut evs = Vec::new();
+                if state.cache_read_input_tokens.is_some()
+                    || state.cache_creation_input_tokens.is_some()
+                {
+                    evs.push(Ok(ProviderEvent::CacheUsage {
+                        cache_read_input_tokens: state.cache_read_input_tokens,
+                        cache_creation_input_tokens: state.cache_creation_input_tokens,
+                    }));
+                }
+                evs.push(Ok(ProviderEvent::Done {
                     finish_reason: canonical_finish_reason(stop.unwrap_or("stop")),
                     prompt_tokens: state.input_tokens,
                     completion_tokens: state.output_tokens,
-                })]
+                }));
+                evs
+            } else if let Some(pending) = state.pending_stop.take() {
+                let mut evs = Vec::new();
+                if state.cache_read_input_tokens.is_some()
+                    || state.cache_creation_input_tokens.is_some()
+                {
+                    evs.push(Ok(ProviderEvent::CacheUsage {
+                        cache_read_input_tokens: state.cache_read_input_tokens,
+                        cache_creation_input_tokens: state.cache_creation_input_tokens,
+                    }));
+                }
+                evs.push(Ok(ProviderEvent::Done {
+                    finish_reason: canonical_finish_reason(&pending),
+                    prompt_tokens: state.input_tokens,
+                    completion_tokens: state.output_tokens,
+                }));
+                evs
             } else {
                 Vec::new()
             }
@@ -816,6 +851,7 @@ pub struct BedrockProvider {
     client: Client,
     sleeper: Arc<dyn Sleeper>,
     jitter: Arc<dyn JitterSource>,
+    prompt_cache_enabled: bool,
 }
 
 impl BedrockProvider {
@@ -842,6 +878,7 @@ impl BedrockProvider {
             client,
             sleeper,
             jitter,
+            prompt_cache_enabled: super::prompt_cache_enabled_from_env(),
         }
     }
 
@@ -852,7 +889,13 @@ impl BedrockProvider {
                 messages.push(wire);
             }
         }
-        let tools: Vec<serde_json::Value> = req
+        if self.prompt_cache_enabled
+            && let Some(last) = messages.last_mut()
+            && let Some(blocks) = last.get_mut("content").and_then(|c| c.as_array_mut())
+        {
+            blocks.push(serde_json::json!({ "cachePoint": { "type": "default" } }));
+        }
+        let mut tools: Vec<serde_json::Value> = req
             .tools
             .iter()
             .map(|t| {
@@ -865,6 +908,9 @@ impl BedrockProvider {
                 })
             })
             .collect();
+        if self.prompt_cache_enabled && !tools.is_empty() {
+            tools.push(serde_json::json!({ "cachePoint": { "type": "default" } }));
+        }
         let mut body = serde_json::json!({
             "messages": messages,
             "inferenceConfig": {
@@ -872,7 +918,11 @@ impl BedrockProvider {
             },
         });
         if !req.system.is_empty() {
-            body["system"] = serde_json::json!([{ "text": req.system }]);
+            let mut sys_blocks = vec![serde_json::json!({ "text": req.system })];
+            if self.prompt_cache_enabled {
+                sys_blocks.push(serde_json::json!({ "cachePoint": { "type": "default" } }));
+            }
+            body["system"] = serde_json::json!(sys_blocks);
         }
         if !tools.is_empty() {
             body["toolConfig"] = serde_json::json!({ "tools": tools });
@@ -1109,6 +1159,10 @@ impl Provider for BedrockProvider {
 
     fn default_model(&self) -> &str {
         &self.cfg.model
+    }
+
+    fn prompt_cache_enabled(&self) -> bool {
+        self.prompt_cache_enabled
     }
 
     async fn stream(
@@ -1501,6 +1555,46 @@ mod tests {
             serde_json::json!("t1")
         );
         assert_eq!(body["messages"][2]["role"], serde_json::json!("user"));
+
+        let mut p_cached = BedrockProvider::new(BedrockConfig::default());
+        p_cached.prompt_cache_enabled = true;
+        let cached_body = p_cached.build_body(&req);
+        assert_eq!(
+            cached_body["system"][1]["cachePoint"]["type"],
+            serde_json::json!("default")
+        );
+        assert_eq!(
+            cached_body["toolConfig"]["tools"][1]["cachePoint"]["type"],
+            serde_json::json!("default")
+        );
+        assert_eq!(
+            cached_body["messages"][2]["content"][1]["cachePoint"]["type"],
+            serde_json::json!("default")
+        );
+    }
+
+    #[test]
+    fn bedrock_metadata_parses_cache_usage_tokens() {
+        let mut state = ConverseState::default();
+        let out = parse_converse_event(
+            br#"{"messageStop":{"stopReason":"end_turn"},"metadata":{"usage":{"inputTokens":10,"outputTokens":4,"cacheReadInputTokens":500,"cacheWriteInputTokens":120}}}"#,
+            &mut state,
+        );
+        assert!(out.iter().any(|e| matches!(
+            e,
+            Ok(ProviderEvent::CacheUsage {
+                cache_read_input_tokens: Some(500),
+                cache_creation_input_tokens: Some(120),
+            })
+        )));
+        assert!(out.iter().any(|e| matches!(
+            e,
+            Ok(ProviderEvent::Done {
+                prompt_tokens: Some(10),
+                completion_tokens: Some(4),
+                ..
+            })
+        )));
     }
 
     struct NoopSleeper;

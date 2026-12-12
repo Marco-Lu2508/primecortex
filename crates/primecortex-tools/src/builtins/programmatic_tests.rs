@@ -152,3 +152,72 @@ async fn programmatic_rejects_empty_code() {
         "got: {err:?}"
     );
 }
+
+#[tokio::test]
+async fn programmatic_bridged_rlm_spawn_send_observe_and_context() {
+    if find_python3().is_none() {
+        return;
+    }
+    struct FakeBridge;
+    #[async_trait::async_trait]
+    impl RlmSpawnBridge for FakeBridge {
+        async fn spawn(
+            &self,
+            _ctx: &ToolContext,
+            kind: &str,
+            task: &str,
+            persistent: bool,
+        ) -> std::result::Result<serde_json::Value, String> {
+            Ok(serde_json::json!({
+                "agent_id": "sub-1",
+                "kind": kind,
+                "task": task,
+                "persistent": persistent,
+                "reply": "done-spawn",
+            }))
+        }
+        async fn send(
+            &self,
+            _ctx: &ToolContext,
+            agent_id: &str,
+            message: &str,
+        ) -> std::result::Result<serde_json::Value, String> {
+            Ok(serde_json::json!({"agent_id": agent_id, "reply": format!("ack:{message}")}))
+        }
+        async fn observe(
+            &self,
+            _ctx: &ToolContext,
+            agent_id: &str,
+        ) -> std::result::Result<serde_json::Value, String> {
+            Ok(serde_json::json!({"agent_id": agent_id, "status": "idle"}))
+        }
+        async fn list_agents(
+            &self,
+            _ctx: &ToolContext,
+        ) -> std::result::Result<serde_json::Value, String> {
+            Ok(serde_json::json!([{"agent_id": "sub-1"}]))
+        }
+    }
+
+    let tool = ProgrammaticTool::with_bridge(std::sync::Arc::new(FakeBridge));
+    let out = tool
+        .run(
+            &ctx(&format!("rlm-bridge-{}", std::process::id())),
+            serde_json::json!({
+                "context": {"ticket": "PC-99"},
+                "code": "r = rlm.spawn('scout', 'scan', persistent=True)\n\
+                         s = rlm.send(r['ok']['agent_id'], 'follow up')\n\
+                         o = rlm.observe(r['ok']['agent_id'])\n\
+                         l = rlm.list_agents()\n\
+                         print(rlm.context['ticket'], r['ok']['reply'], s['ok']['reply'], o['ok']['status'], len(l['ok']))"
+            }),
+        )
+        .await
+        .expect("bridged run");
+    let stdout = out.content["stdout"].as_str().unwrap_or("");
+    assert!(
+        stdout.contains("PC-99 done-spawn ack:follow up idle 1"),
+        "stdout: {stdout} stderr: {}",
+        out.content["stderr"]
+    );
+}

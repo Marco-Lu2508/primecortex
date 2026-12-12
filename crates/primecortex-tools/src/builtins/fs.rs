@@ -31,7 +31,15 @@ const DEFAULT_LS_LIMIT: usize = 500;
 /// Hard cap on `fs.ls` entries.
 const MAX_LS_LIMIT: usize = 5_000;
 
-/// `fs.read` — read a UTF-8 text file inside the workspace.
+/// Default line limit for `fs.read` when a file exceeds this line count or
+/// when `offset`/`limit` is passed (keeps giant files from flooding context).
+const DEFAULT_READ_LINE_LIMIT: usize = 400;
+/// Hard cap on lines returned by one `fs.read` call.
+const MAX_READ_LINE_LIMIT: usize = 2_000;
+/// Hard byte cap per `fs.read` payload (64 KiB).
+const MAX_READ_BYTES: usize = 64 * 1024;
+
+/// `fs.read` — read a UTF-8 text file (or line range) inside the workspace.
 pub struct ReadFileTool;
 
 #[async_trait]
@@ -39,10 +47,17 @@ impl Tool for ReadFileTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "fs.read".to_owned(),
-            description: "Read a UTF-8 text file inside the workspace.".to_owned(),
+            description: "Read a UTF-8 text file inside the workspace. Supports optional 1-based \
+                 `offset` (start line) and `limit` (max lines, default 400, max 2000) to read \
+                 large files incrementally without wasting context tokens."
+                .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
-                "properties": {"path": {"type": "string"}},
+                "properties": {
+                    "path": {"type": "string", "description": "Workspace-relative file path."},
+                    "offset": {"type": "integer", "description": "1-based starting line number (default: 1)."},
+                    "limit": {"type": "integer", "description": "Maximum lines to return (default: 400 when bounded, max: 2000)."}
+                },
                 "required": ["path"],
                 "additionalProperties": false
             }),
@@ -53,13 +68,94 @@ impl Tool for ReadFileTool {
 
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
         let path = required_string(&arguments, "path")?;
+        let req_offset = optional_usize(&arguments, "offset")?;
+        let req_limit = optional_usize(&arguments, "limit")?;
         let full = resolve_confined(&ctx.cwd, &path)?;
         let text = tokio::fs::read_to_string(&full)
             .await
             .map_err(|e| PrimeCortexError::Tool(format!("fs.read {path}: {e}")))?;
-        Ok(ToolOutput::ok(
-            serde_json::json!({"path": path, "content": text}),
-        ))
+        if req_offset == Some(0) {
+            return Err(PrimeCortexError::InvalidInput(
+                "fs.read `offset` is 1-based and must be >= 1".to_owned(),
+            ));
+        }
+        if req_limit == Some(0) {
+            return Err(PrimeCortexError::InvalidInput(
+                "fs.read `limit` must be >= 1".to_owned(),
+            ));
+        }
+
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let total_lines = lines.len();
+        // Fast path: small files requested without explicit range return exact text
+        // (100% backwards-compatible with every existing caller).
+        if req_offset.is_none()
+            && req_limit.is_none()
+            && total_lines <= DEFAULT_READ_LINE_LIMIT
+            && text.len() <= MAX_READ_BYTES
+        {
+            return Ok(ToolOutput::ok(serde_json::json!({
+                "path": path,
+                "content": text,
+                "total_lines": total_lines,
+                "truncated": false,
+            })));
+        }
+
+        let start_line = req_offset.unwrap_or(1);
+        let start_idx = start_line.saturating_sub(1);
+        if start_idx >= total_lines && total_lines > 0 {
+            return Ok(ToolOutput::ok(serde_json::json!({
+                "path": path,
+                "content": "",
+                "start_line": start_line,
+                "end_line": total_lines,
+                "total_lines": total_lines,
+                "truncated": false,
+            })));
+        }
+        let limit = req_limit
+            .unwrap_or(DEFAULT_READ_LINE_LIMIT)
+            .clamp(1, MAX_READ_LINE_LIMIT);
+
+        let mut sliced = String::new();
+        let mut taken_lines = 0usize;
+        for line in lines.iter().skip(start_idx).take(limit) {
+            if !sliced.is_empty() && sliced.len() + line.len() > MAX_READ_BYTES {
+                break;
+            }
+            if sliced.is_empty() && line.len() > MAX_READ_BYTES {
+                // Single huge line: cap cleanly at a char boundary.
+                let mut end = MAX_READ_BYTES;
+                while !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                sliced.push_str(&line[..end]);
+                taken_lines += 1;
+                break;
+            }
+            sliced.push_str(line);
+            taken_lines += 1;
+        }
+        let end_line = if taken_lines == 0 {
+            start_line.saturating_sub(1)
+        } else {
+            start_line + taken_lines - 1
+        };
+        let truncated = end_line < total_lines
+            || (sliced.len() < text.len() && start_idx == 0 && end_line == total_lines);
+        let mut payload = serde_json::json!({
+            "path": path,
+            "content": sliced,
+            "start_line": start_line,
+            "end_line": end_line,
+            "total_lines": total_lines,
+            "truncated": truncated,
+        });
+        if truncated && end_line < total_lines {
+            payload["next_offset"] = serde_json::json!(end_line + 1);
+        }
+        Ok(ToolOutput::ok(payload))
     }
 }
 

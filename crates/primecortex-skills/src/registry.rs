@@ -128,6 +128,11 @@ impl SkillRegistry {
         self.docs.insert(doc.name.clone(), doc);
     }
 
+    /// Remove a skill document by name.
+    pub fn remove(&mut self, name: &str) -> Option<SkillDocument> {
+        self.docs.remove(name)
+    }
+
     /// All registered skill names, sorted.
     #[must_use]
     pub fn names(&self) -> Vec<String> {

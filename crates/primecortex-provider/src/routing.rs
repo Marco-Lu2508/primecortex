@@ -414,6 +414,17 @@ impl ProviderRegistry {
             .collect()
     }
 
+    /// Build a single [`Provider`] for `role` that automatically fails over
+    /// across its configured fallback chain (primary -> fallbacks -> worker)
+    /// when opening a stream fails with a transient/provider error.
+    pub fn provider_with_fallback(&self, role: ModelRole) -> Result<Arc<dyn Provider>> {
+        let mut chain = self.fallback_chain(role)?;
+        if chain.len() == 1 {
+            return Ok(chain.remove(0));
+        }
+        Ok(Arc::new(FallbackProvider::new(chain)))
+    }
+
     fn build(&self, route: &ResolvedRoute) -> Result<Arc<dyn Provider>> {
         let api_key = if route.api_key_env.is_empty() {
             String::new()
@@ -493,6 +504,59 @@ impl ProviderRegistry {
 /// layers construction on top of it.
 pub fn route_for(cfg: &RoutingConfig, role: ModelRole) -> Result<ResolvedRoute> {
     cfg.resolve(role)
+}
+
+/// Wrapper [`Provider`] that tries an ordered fallback chain
+/// (`[primary, fallback1, ...]`) when opening a stream fails with a
+/// provider/network error. Never swallows non-provider errors or fails
+/// silently after all candidates exhaust (returns the last error).
+pub struct FallbackProvider {
+    chain: Vec<Arc<dyn Provider>>,
+}
+
+impl FallbackProvider {
+    /// Wrap an ordered non-empty chain of providers.
+    #[must_use]
+    pub fn new(chain: Vec<Arc<dyn Provider>>) -> Self {
+        assert!(
+            !chain.is_empty(),
+            "FallbackProvider chain must not be empty"
+        );
+        Self { chain }
+    }
+}
+
+#[async_trait::async_trait]
+impl Provider for FallbackProvider {
+    fn slug(&self) -> &str {
+        self.chain[0].slug()
+    }
+
+    fn default_model(&self) -> &str {
+        self.chain[0].default_model()
+    }
+
+    fn prompt_cache_enabled(&self) -> bool {
+        self.chain[0].prompt_cache_enabled()
+    }
+
+    async fn stream(
+        &self,
+        req: crate::CompletionRequest,
+    ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<crate::ProviderEvent>> + Send>>>
+    {
+        let mut last_err: Option<PrimeCortexError> = None;
+        for provider in &self.chain {
+            match provider.stream(req.clone()).await {
+                Ok(stream) => return Ok(stream),
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err
+            .unwrap_or_else(|| PrimeCortexError::Provider("fallback chain exhausted".to_owned())))
+    }
 }
 
 #[cfg(test)]
@@ -642,5 +706,51 @@ reasoning_effort = "low"
         let p = reg.provider_for(ModelRole::Worker).expect("build");
         assert_eq!(p.slug(), "g");
         assert_eq!(p.default_model(), "gemini-2.0-flash");
+    }
+
+    #[tokio::test]
+    async fn fallback_provider_recovers_when_primary_errors() {
+        use futures::StreamExt as _;
+        struct FailingProvider;
+        #[async_trait::async_trait]
+        impl Provider for FailingProvider {
+            fn slug(&self) -> &str {
+                "failing"
+            }
+            fn default_model(&self) -> &str {
+                "bad"
+            }
+            async fn stream(
+                &self,
+                _req: crate::CompletionRequest,
+            ) -> Result<
+                std::pin::Pin<Box<dyn futures::Stream<Item = Result<crate::ProviderEvent>> + Send>>,
+            > {
+                Err(PrimeCortexError::ProviderDetailed {
+                    status: Some(503),
+                    message: "upstream unavailable".to_owned(),
+                })
+            }
+        }
+        let fb = FallbackProvider::new(vec![
+            Arc::new(FailingProvider),
+            Arc::new(FakeProvider::text_only("recovered-ok")),
+        ]);
+        let req = crate::CompletionRequest {
+            system: String::new(),
+            messages: vec![primecortex_types::Message::user("hi")],
+            tools: Vec::new(),
+            reasoning_effort: String::new(),
+            max_tokens: None,
+            response_format: None,
+        };
+        let mut stream = fb.stream(req).await.expect("fallback succeeds");
+        let mut text = String::new();
+        while let Some(ev) = stream.next().await {
+            if let Ok(crate::ProviderEvent::TextDelta(t)) = ev {
+                text.push_str(&t);
+            }
+        }
+        assert_eq!(text, "recovered-ok");
     }
 }

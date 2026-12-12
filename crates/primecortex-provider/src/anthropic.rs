@@ -82,6 +82,8 @@ pub struct AnthropicProvider {
     /// `PRIMECORTEX_PROMPT_CACHE=1` captured at construction; `false`
     /// writes no `cache_control` marker anywhere.
     prompt_cache_enabled: bool,
+    /// Optional `PRIMECORTEX_PROMPT_CACHE_TTL` (`"1h"` or `"5m"`).
+    prompt_cache_ttl: Option<String>,
 }
 
 impl AnthropicProvider {
@@ -109,6 +111,14 @@ impl AnthropicProvider {
             sleeper,
             jitter,
             prompt_cache_enabled: super::prompt_cache_enabled_from_env(),
+            prompt_cache_ttl: super::prompt_cache_ttl_from_env(),
+        }
+    }
+
+    fn cache_control_value(&self) -> serde_json::Value {
+        match self.prompt_cache_ttl.as_deref() {
+            Some(ttl) => serde_json::json!({ "type": "ephemeral", "ttl": ttl }),
+            None => serde_json::json!({ "type": "ephemeral" }),
         }
     }
 
@@ -129,15 +139,16 @@ impl AnthropicProvider {
             && let Some(last) = messages.last_mut()
             && let Some(content) = last.get_mut("content")
         {
+            let cc = self.cache_control_value();
             if content.is_array() {
                 if let Some(block) = content.as_array_mut().and_then(|b| b.last_mut()) {
-                    block["cache_control"] = serde_json::json!({ "type": "ephemeral" });
+                    block["cache_control"] = cc;
                 }
             } else if let serde_json::Value::String(text) = content.take() {
                 *content = serde_json::json!([{
                     "type": "text",
                     "text": text,
-                    "cache_control": { "type": "ephemeral" },
+                    "cache_control": cc,
                 }]);
             }
         }
@@ -161,7 +172,7 @@ impl AnthropicProvider {
         if self.prompt_cache_enabled
             && let Some(last) = tools.last_mut()
         {
-            last["cache_control"] = serde_json::json!({ "type": "ephemeral" });
+            last["cache_control"] = self.cache_control_value();
         }
         let mut body = serde_json::json!({
             "model": self.cfg.model,
@@ -177,7 +188,7 @@ impl AnthropicProvider {
                     {
                         "type": "text",
                         "text": req.system,
-                        "cache_control": { "type": "ephemeral" },
+                        "cache_control": self.cache_control_value(),
                     }
                 ]);
             } else {
@@ -858,6 +869,13 @@ mod tests {
             "tools + system + history breakpoints, within Anthropic's limit of 4: {body}"
         );
         assert!(body.get("response_format").is_none());
+
+        p.prompt_cache_ttl = Some("1h".to_owned());
+        let body_1h = p.build_body(&req);
+        assert_eq!(
+            body_1h["system"][0]["cache_control"],
+            serde_json::json!({ "type": "ephemeral", "ttl": "1h" })
+        );
     }
 
     #[test]

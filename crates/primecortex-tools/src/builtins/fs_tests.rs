@@ -180,3 +180,54 @@ async fn grep_truncates_long_lines() {
     assert!(text.ends_with('…'));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn read_supports_line_offset_limit_and_caps_large_files() {
+    let dir = temp_cwd("read-range");
+    let mut big = String::new();
+    for i in 1..=500 {
+        big.push_str(&format!("line-{i}\n"));
+    }
+    std::fs::write(dir.join("big.txt"), &big).expect("fixture");
+    let tool = ReadFileTool;
+
+    // Default read on a 500-line file caps at 400 lines with next_offset=401.
+    let out = tool
+        .run(&ctx(&dir), serde_json::json!({"path": "big.txt"}))
+        .await
+        .expect("default capped read");
+    assert_eq!(out.content["total_lines"], serde_json::json!(500));
+    assert_eq!(out.content["end_line"], serde_json::json!(400));
+    assert_eq!(out.content["truncated"], serde_json::json!(true));
+    assert_eq!(out.content["next_offset"], serde_json::json!(401));
+
+    // Explicit range read returns exact slice.
+    let slice = tool
+        .run(
+            &ctx(&dir),
+            serde_json::json!({"path": "big.txt", "offset": 401, "limit": 10}),
+        )
+        .await
+        .expect("ranged read");
+    assert_eq!(slice.content["start_line"], serde_json::json!(401));
+    assert_eq!(slice.content["end_line"], serde_json::json!(410));
+    assert_eq!(slice.content["truncated"], serde_json::json!(true));
+    assert_eq!(slice.content["next_offset"], serde_json::json!(411));
+    assert!(
+        slice.content["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("line-401\n")
+    );
+
+    // Offset 0 is rejected cleanly.
+    let err = tool
+        .run(
+            &ctx(&dir),
+            serde_json::json!({"path": "big.txt", "offset": 0}),
+        )
+        .await
+        .expect_err("offset 0 rejected");
+    assert!(matches!(err, PrimeCortexError::InvalidInput(_)));
+    let _ = std::fs::remove_dir_all(&dir);
+}

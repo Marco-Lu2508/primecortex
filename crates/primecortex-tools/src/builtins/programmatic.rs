@@ -52,6 +52,47 @@ const MAX_SPAWNS_PER_CALL: usize = 8;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Host bridge for real recursive subagent execution from the `programmatic`
+/// Python REPL (Prime Agent RLM parity).
+///
+/// `primecortex-tools` sits below `primecortex-core` and `primecortex-orchestrate`
+/// in the crate graph, so callers in higher crates implement this trait and attach
+/// it via [`ProgrammaticTool::with_bridge`]. When no bridge is attached,
+/// `rlm.spawn` falls back to queuing requests in `spawns`.
+#[async_trait]
+pub trait RlmSpawnBridge: Send + Sync {
+    /// Spawn a child subagent turn for `(kind, task)` and return JSON metadata
+    /// (typically `{session_id, status, text, ...}`).
+    async fn spawn(
+        &self,
+        ctx: &ToolContext,
+        kind: &str,
+        task: &str,
+        persistent: bool,
+    ) -> std::result::Result<serde_json::Value, String>;
+
+    /// Send a follow-up message to an existing persistent child subagent.
+    async fn send(
+        &self,
+        ctx: &ToolContext,
+        agent_id: &str,
+        message: &str,
+    ) -> std::result::Result<serde_json::Value, String>;
+
+    /// Inspect live/persisted state and transcript summary of a child subagent.
+    async fn observe(
+        &self,
+        ctx: &ToolContext,
+        agent_id: &str,
+    ) -> std::result::Result<serde_json::Value, String>;
+
+    /// List child subagents spawned from this session.
+    async fn list_agents(
+        &self,
+        ctx: &ToolContext,
+    ) -> std::result::Result<serde_json::Value, String>;
+}
+
 /// The Python prelude installed at REPL start (defines `rlm`, the
 /// JSON-lines harness shim, and the marker protocol with the host).
 pub const REPL_PRELUDE: &str = r#"
@@ -67,10 +108,20 @@ def _pc_send(obj):
 class _Rlm:
     def __init__(self):
         self.spawns = []
-    def spawn(self, kind, task):
+        self.context = {}
+        self._has_bridge = False
+    def spawn(self, kind, task, persistent=False):
+        if self._has_bridge:
+            return _pc_send({"op": "rlm_spawn", "kind": str(kind), "key": "persistent" if persistent else "oneshot", "value": str(task)})
         req = {"queued": str(kind), "task": str(task)}
         self.spawns.append(req)
         return req
+    def send(self, agent_id, message):
+        return _pc_send({"op": "rlm_send", "kind": "subagents", "key": str(agent_id), "value": str(message)})
+    def observe(self, agent_id):
+        return _pc_send({"op": "rlm_observe", "kind": "subagents", "key": str(agent_id), "value": ""})
+    def list_agents(self):
+        return _pc_send({"op": "rlm_list_agents", "kind": "subagents", "key": "", "value": ""})
     def harness_create(self, kind, key, value):
         return _pc_send({"op": "create", "kind": kind, "key": key, "value": value})
     def harness_read(self, kind, key):
@@ -98,6 +149,10 @@ while True:
         _REAL_OUT.write("__PC_END_%d__\n" % _n)
         _REAL_OUT.flush()
         continue
+    if "context" in _req and isinstance(_req["context"], dict):
+        rlm.context.update(_req["context"])
+    if "has_bridge" in _req:
+        rlm._has_bridge = bool(_req["has_bridge"])
     _code = _req.get("code", "")
     _buf = io.StringIO()
     try:
@@ -283,84 +338,129 @@ fn kill_child(child: &mut Child) {
 /// `programmatic` — RLM-style persistent Python REPL (approval-gated).
 pub struct ProgrammaticTool;
 
-#[async_trait]
-impl Tool for ProgrammaticTool {
-    fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: "programmatic".to_owned(),
-            description: "Evaluate Python code inside a PERSISTENT python3 REPL (RLM-style: \
-                 variables survive across calls in the same session). The REPL prelude \
-                 defines rlm.spawn(kind, task) (host-drained after each call, reported in \
-                 `spawns`) and rlm.harness_create/read/update/delete/list (JSON-lines \
-                 harness CRUD, audited as trigger rlm:programmatic). Requires approval. \
-                 HONEST LIMITS: this is NOT an OS sandbox (no kernel isolation, runs as \
-                 the operator UID with a scrubbed env + temp CWD) — the same caveat Prime \
-                 states for RLM. Without a local python3 it returns Unsupported and runs \
-                 nothing. Sessions are keyed by agent session; restarting a dead REPL \
-                 loses its variables (reported via restart_note)."
-                .to_owned(),
-            parameters: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "code": {"type": "string", "description": "Python snippet to evaluate in the persistent REPL session."},
-                    "timeout_seconds": {"type": "integer", "description": "Per-call timeout in seconds (default 30, max 300)."},
-                    "restart": {"type": "boolean", "description": "Kill and restart the REPL session before evaluating (default false; variables are lost)."}
-                },
-                "required": ["code"],
-                "additionalProperties": false
-            }),
-            requires_approval: true,
-            // Arbitrary Python in the REPL can mutate the workspace
-            // (and, unsandboxed, beyond it). `mutates=true` makes the
-            // checkpoint/ledger machinery treat the call as mutating;
-            // no argument path exists to snapshot, so the operator
-            // approval remains the real gate — the flag must still
-            // not lie about the effect.
-            mutates: true,
+impl ProgrammaticTool {
+    /// Attach a real subagent spawn/send/observe bridge (used by CLI/core).
+    #[must_use]
+    pub fn with_bridge(bridge: Arc<dyn RlmSpawnBridge>) -> BridgedProgrammaticTool {
+        BridgedProgrammaticTool { bridge }
+    }
+}
+
+/// `programmatic` wired with an [`RlmSpawnBridge`] for synchronous
+/// recursive subagent execution (`rlm.spawn`/`send`/`observe`/`list_agents`).
+pub struct BridgedProgrammaticTool {
+    bridge: Arc<dyn RlmSpawnBridge>,
+}
+
+fn programmatic_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: "programmatic".to_owned(),
+        description: "Evaluate Python code inside a PERSISTENT python3 REPL (RLM-style: \
+             variables survive across calls in the same session). The REPL prelude \
+             defines rlm.context, rlm.spawn(kind, task, persistent=False), \
+             rlm.send(agent_id, message), rlm.observe(agent_id), rlm.list_agents(), \
+             and rlm.harness_create/read/update/delete/list (audited as trigger \
+             rlm:programmatic). Requires approval. HONEST LIMITS: this is NOT an OS \
+             sandbox (no kernel isolation, runs as operator UID with scrubbed env + \
+             temp CWD). Without a local python3 it returns Unsupported."
+            .to_owned(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "code": {"type": "string", "description": "Python snippet to evaluate in the persistent REPL session."},
+                "context": {"type": "object", "description": "Optional dictionary merged into rlm.context before running."},
+                "timeout_seconds": {"type": "integer", "description": "Per-call timeout in seconds (default 30, max 300)."},
+                "restart": {"type": "boolean", "description": "Kill and restart the REPL session before evaluating (default false; variables are lost)."}
+            },
+            "required": ["code"],
+            "additionalProperties": false
+        }),
+        requires_approval: true,
+        mutates: true,
+    }
+}
+
+async fn run_programmatic(
+    ctx: &ToolContext,
+    arguments: serde_json::Value,
+    bridge: Option<Arc<dyn RlmSpawnBridge>>,
+) -> Result<ToolOutput> {
+    let code = required_string(&arguments, "code")?;
+    if code.trim().is_empty() {
+        return Err(PrimeCortexError::InvalidInput(
+            "programmatic `code` must not be empty".to_owned(),
+        ));
+    }
+    if code.len() > MAX_CODE_BYTES {
+        return Err(PrimeCortexError::InvalidInput(format!(
+            "programmatic `code` is {} bytes, over the {MAX_CODE_BYTES}-byte cap",
+            code.len()
+        )));
+    }
+    let timeout_secs = optional_usize(&arguments, "timeout_seconds")?
+        .unwrap_or(DEFAULT_TIMEOUT_SECS as usize)
+        .clamp(1, MAX_TIMEOUT_SECS as usize) as u64;
+    let restart = optional_bool(&arguments, "restart", false)?;
+    let mut rlm_context = serde_json::json!({
+        "cwd": ctx.cwd,
+        "session_id": ctx.session_id,
+    });
+    if let Some(extra) = arguments.get("context").and_then(|v| v.as_object())
+        && let Some(map) = rlm_context.as_object_mut()
+    {
+        for (k, v) in extra {
+            map.insert(k.clone(), v.clone());
         }
     }
 
+    let Some(python) = find_python3() else {
+        return Err(PrimeCortexError::Unsupported(
+            "programmatic: no local python3 executable found on PATH — the RLM REPL \
+             needs python3; reinstall python3 or use code.exec (python) with a sandbox \
+             backend instead. Nothing was spawned."
+                .to_owned(),
+        ));
+    };
+
+    let ctx_owned = ctx.clone();
+    let harness_dir = harness_dir_for(ctx);
+    let rt_handle = tokio::runtime::Handle::try_current().ok();
+    tokio::task::spawn_blocking(move || {
+        run_in_repl(
+            &ctx_owned,
+            &python,
+            &harness_dir,
+            &code,
+            rlm_context,
+            Duration::from_secs(timeout_secs),
+            restart,
+            bridge.as_deref(),
+            rt_handle.as_ref(),
+        )
+    })
+    .await
+    .map_err(|e| PrimeCortexError::Tool(format!("programmatic: repl task failed: {e}")))?
+}
+
+#[async_trait]
+impl Tool for ProgrammaticTool {
+    fn definition(&self) -> ToolDefinition {
+        programmatic_definition()
+    }
+
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
-        let code = required_string(&arguments, "code")?;
-        if code.trim().is_empty() {
-            return Err(PrimeCortexError::InvalidInput(
-                "programmatic `code` must not be empty".to_owned(),
-            ));
-        }
-        if code.len() > MAX_CODE_BYTES {
-            return Err(PrimeCortexError::InvalidInput(format!(
-                "programmatic `code` is {} bytes, over the {MAX_CODE_BYTES}-byte cap",
-                code.len()
-            )));
-        }
-        let timeout_secs = optional_usize(&arguments, "timeout_seconds")?
-            .unwrap_or(DEFAULT_TIMEOUT_SECS as usize)
-            .clamp(1, MAX_TIMEOUT_SECS as usize) as u64;
-        let restart = optional_bool(&arguments, "restart", false)?;
+        run_programmatic(ctx, arguments, None).await
+    }
+}
 
-        let Some(python) = find_python3() else {
-            return Err(PrimeCortexError::Unsupported(
-                "programmatic: no local python3 executable found on PATH — the RLM REPL \
-                 needs python3; reinstall python3 or use code.exec (python) with a sandbox \
-                 backend instead. Nothing was spawned."
-                    .to_owned(),
-            ));
-        };
+#[async_trait]
+impl Tool for BridgedProgrammaticTool {
+    fn definition(&self) -> ToolDefinition {
+        programmatic_definition()
+    }
 
-        let session_key = ctx.session_id.clone();
-        let harness_dir = harness_dir_for(ctx);
-        tokio::task::spawn_blocking(move || {
-            run_in_repl(
-                &session_key,
-                &python,
-                &harness_dir,
-                &code,
-                Duration::from_secs(timeout_secs),
-                restart,
-            )
-        })
-        .await
-        .map_err(|e| PrimeCortexError::Tool(format!("programmatic: repl task failed: {e}")))?
+    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        run_programmatic(ctx, arguments, Some(Arc::clone(&self.bridge))).await
     }
 }
 
@@ -378,15 +478,20 @@ fn harness_dir_for(_ctx: &ToolContext) -> PathBuf {
 }
 
 /// Evaluate `code` in the session's REPL (blocking; runs on the
-/// spawn_blocking pool). Applies host harness requests as they arrive.
+/// spawn_blocking pool). Applies host harness and RLM spawn requests as they arrive.
+#[allow(clippy::too_many_arguments)]
 fn run_in_repl(
-    session_key: &str,
+    ctx: &ToolContext,
     python: &PathBuf,
     harness_dir: &Path,
     code: &str,
+    rlm_context: serde_json::Value,
     timeout: Duration,
     restart: bool,
+    bridge: Option<&dyn RlmSpawnBridge>,
+    rt_handle: Option<&tokio::runtime::Handle>,
 ) -> Result<ToolOutput> {
+    let session_key = ctx.session_id.as_str();
     let mut restart_note = String::new();
     let session = {
         let mut sessions = SESSIONS.lock().expect("repl sessions lock");
@@ -431,7 +536,12 @@ fn run_in_repl(
     let n = guard.marker_seq;
     let end = format!("__PC_END_{n}__");
     // One JSON command line per call (the prelude's eval loop).
-    let command = serde_json::json!({"code": code}).to_string();
+    let command = serde_json::json!({
+        "code": code,
+        "context": rlm_context,
+        "has_bridge": bridge.is_some(),
+    })
+    .to_string();
     if let Err(e) = guard
         .stdin
         .write_all(format!("{command}\n").as_bytes())
@@ -461,8 +571,8 @@ fn run_in_repl(
             Ok(line) => {
                 let trimmed = line.trim_end_matches(['\n', '\r']);
                 if trimmed.contains("__pc_host__") {
-                    // Harness request: apply + reply on stdin.
-                    let reply = apply_host_request(&harness, trimmed);
+                    // Harness or RLM spawn request: apply + reply on stdin.
+                    let reply = apply_host_request(&harness, ctx, bridge, rt_handle, trimmed);
                     let _ = guard.stdin.write_all(format!("{reply}\n").as_bytes());
                     let _ = guard.stdin.flush();
                     continue;
@@ -857,10 +967,16 @@ fn chrono_secs() -> i64 {
 }
 
 /// Apply one `__pc_host__` JSON-lines request against the local
-/// harness bridge and return the JSON reply line for the REPL
+/// harness or RLM spawn bridge and return the JSON reply line for the REPL
 /// (never panics: errors are returned as `{"error": "..."}` so
 /// Python sees them as values).
-fn apply_host_request(harness: &LocalHarness, line: &str) -> String {
+fn apply_host_request(
+    harness: &LocalHarness,
+    ctx: &ToolContext,
+    bridge: Option<&dyn RlmSpawnBridge>,
+    rt_handle: Option<&tokio::runtime::Handle>,
+    line: &str,
+) -> String {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
         return "{\"error\": \"unparseable host request\"}".to_owned();
     };
@@ -870,6 +986,30 @@ fn apply_host_request(harness: &LocalHarness, line: &str) -> String {
     let Ok(req) = serde_json::from_value::<HostRequest>(req_value.clone()) else {
         return "{\"error\": \"malformed host request\"}".to_owned();
     };
+    if matches!(
+        req.op.as_str(),
+        "rlm_spawn" | "rlm_send" | "rlm_observe" | "rlm_list_agents"
+    ) {
+        let (Some(bridge), Some(handle)) = (bridge, rt_handle) else {
+            return "{\"error\": \"rlm subagent bridge not attached on this host\"}".to_owned();
+        };
+        let res = match req.op.as_str() {
+            "rlm_spawn" => {
+                let persistent = req.key == "persistent";
+                handle.block_on(bridge.spawn(ctx, &req.kind, &req.value, persistent))
+            }
+            "rlm_send" => handle.block_on(bridge.send(ctx, &req.key, &req.value)),
+            "rlm_observe" => handle.block_on(bridge.observe(ctx, &req.key)),
+            "rlm_list_agents" => handle.block_on(bridge.list_agents(ctx)),
+            _ => unreachable!(),
+        };
+        return match res {
+            Ok(val) => serde_json::to_string(&serde_json::json!({"ok": val}))
+                .unwrap_or_else(|_| "{\"ok\": null}".to_owned()),
+            Err(err) => serde_json::to_string(&serde_json::json!({"error": err}))
+                .unwrap_or_else(|_| "{\"error\": \"bridge error\"}".to_owned()),
+        };
+    }
     // Normalize kind spellings to the harness tags.
     let kind_tag = match req.kind.trim().to_ascii_lowercase().as_str() {
         "prompt_notes" | "prompts" | "prompt" => "prompt_notes",

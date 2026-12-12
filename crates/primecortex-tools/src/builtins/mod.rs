@@ -31,12 +31,14 @@ pub mod git;
 pub(crate) mod glob;
 pub(crate) mod grep_match;
 pub mod image;
+pub mod lsp;
 pub(crate) mod media;
 pub(crate) mod path;
 pub mod programmatic;
 pub mod pty_shell;
 pub mod repo_map;
 pub mod shell;
+pub mod todo;
 pub mod voice;
 pub(crate) mod walk;
 pub mod web;
@@ -745,11 +747,13 @@ pub use edit::EditFileTool;
 pub use fs::{GrepTool, ListDirTool, ReadFileTool};
 pub use git::{GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool};
 pub use image::ImageReadTool;
+pub use lsp::LspDiagnosticsTool;
 pub use media::{ImageGenerateTool, VisionAnalyzeTool};
-pub use programmatic::ProgrammaticTool;
+pub use programmatic::{BridgedProgrammaticTool, ProgrammaticTool, RlmSpawnBridge};
 pub use pty_shell::{ShellKillTool, ShellOpenTool, ShellReadTool, ShellWriteTool};
 pub use repo_map::RepoMapTool;
 pub use shell::ShellRunTool;
+pub use todo::TodoListTool;
 pub use voice::{
     TtsBackend, VoiceSpeakTool, VoiceStatus, VoiceTranscribeTool, detect_tts_backend,
     detect_tts_backend_with, voice_status,

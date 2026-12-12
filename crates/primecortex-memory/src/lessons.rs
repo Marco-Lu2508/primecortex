@@ -1172,6 +1172,123 @@ impl MemoryStore {
     }
 }
 
+/// Outcome of the lesson specificity check (Opus Round 7 priority #3):
+/// verifies that an auto-distilled lesson carries concrete, grounded
+/// mechanism/artifact tokens instead of generic boilerplate prose.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecificityVerdict {
+    /// True iff the lesson passes the specificity gate.
+    pub passed: bool,
+    /// Concrete artifact/mechanism tokens found in the lesson text.
+    pub grounded_tokens: Vec<String>,
+    /// Short explanation when rejected (`"ok"` when passed).
+    pub reason: String,
+}
+
+const BOILERPLATE_PHRASES: &[&str] = &[
+    "[heuristic reflection]",
+    "review the transcript",
+    "repeat what worked",
+    "avoid repeating the failing move",
+    "read files carefully",
+    "check the error carefully",
+    "outcome was ",
+];
+
+/// Check whether a candidate lesson is concrete and mechanism-specific enough
+/// to enter the production lesson store (prevents generic/inert prose from
+/// consuming the 1.5k-token injection budget).
+#[must_use]
+pub fn check_lesson_specificity(
+    text: &str,
+    _scope_glob: &str,
+    error_signature: Option<&str>,
+) -> SpecificityVerdict {
+    let trimmed = text.trim();
+    if trimmed.chars().count() < 25 {
+        return SpecificityVerdict {
+            passed: false,
+            grounded_tokens: Vec::new(),
+            reason: "too_short (< 25 chars)".to_owned(),
+        };
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for phrase in BOILERPLATE_PHRASES {
+        if lower.contains(phrase) {
+            return SpecificityVerdict {
+                passed: false,
+                grounded_tokens: Vec::new(),
+                reason: format!("boilerplate_phrase: {phrase}"),
+            };
+        }
+    }
+
+    let mut grounded: Vec<String> = Vec::new();
+    for raw_tok in trimmed.split_whitespace() {
+        let tok = raw_tok.trim_matches(|c: char| {
+            matches!(
+                c,
+                ',' | ';' | '(' | ')' | '"' | '\'' | ':' | '.' | '!' | '?'
+            )
+        });
+        if tok.is_empty() {
+            continue;
+        }
+        let has_backtick = raw_tok.contains('`');
+        let has_path_sep = tok.contains('/') && tok.len() >= 4;
+        let has_ext = [
+            ".rs", ".toml", ".json", ".yaml", ".yml", ".sql", ".txt", ".md", ".py", ".sh", ".ts",
+            ".js",
+        ]
+        .iter()
+        .any(|ext| tok.to_ascii_lowercase().ends_with(ext));
+        let has_syntax_marker = tok.contains("#![")
+            || tok.contains("cfg(")
+            || tok.contains("::")
+            || tok.starts_with("--")
+            || (tok.starts_with('[') && tok.ends_with(']'))
+            || tok.contains("= []");
+        let is_cargo_or_err = tok == "cargo"
+            || (tok.starts_with('E')
+                && tok.len() == 5
+                && tok[1..].bytes().all(|b| b.is_ascii_digit()))
+            || tok.contains('_') && tok.len() >= 5;
+
+        if has_backtick || has_path_sep || has_ext || has_syntax_marker || is_cargo_or_err {
+            let clean = tok.trim_matches('`').to_owned();
+            if !clean.is_empty() && !grounded.contains(&clean) {
+                grounded.push(clean);
+            }
+        }
+    }
+
+    if let Some(sig) = error_signature
+        && !sig.trim().is_empty()
+        && grounded.is_empty()
+    {
+        // Even with an error signature, the lesson body itself must name a
+        // concrete fix mechanism or file/command rather than generic prose.
+        return SpecificityVerdict {
+            passed: false,
+            grounded_tokens: Vec::new(),
+            reason: "no_concrete_mechanism_tokens".to_owned(),
+        };
+    }
+    if grounded.is_empty() {
+        return SpecificityVerdict {
+            passed: false,
+            grounded_tokens: Vec::new(),
+            reason: "no_concrete_mechanism_tokens".to_owned(),
+        };
+    }
+
+    SpecificityVerdict {
+        passed: true,
+        grounded_tokens: grounded,
+        reason: "ok".to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1943,5 +2060,28 @@ mod tests {
         assert!(back.provenance.sub_trajectory);
         assert!(!back.provenance.verified_outcome);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn specificity_gate_rejects_boilerplate_and_accepts_grounded_rules() {
+        let bad1 = check_lesson_specificity(
+            "[heuristic reflection] costly success; distil what worked.",
+            "",
+            None,
+        );
+        assert!(!bad1.passed, "{bad1:?}");
+        let bad2 = check_lesson_specificity(
+            "Make sure to read the files carefully and check tests next time.",
+            "",
+            None,
+        );
+        assert!(!bad2.passed, "{bad2:?}");
+        let good = check_lesson_specificity(
+            "Gate integration test files with `#![cfg(feature = \"net-probes\")]` and declare `net-probes = []` under `[features]` in `Cargo.toml`.",
+            "tests/**",
+            None,
+        );
+        assert!(good.passed, "{good:?}");
+        assert!(!good.grounded_tokens.is_empty());
     }
 }

@@ -17,6 +17,7 @@ pub mod phase0;
 pub mod promotion;
 pub mod rank_eval;
 pub mod scenario;
+pub mod specificity;
 pub mod suite;
 pub mod taskbank;
 pub mod taxonomy;
@@ -53,6 +54,7 @@ pub use scenario::{
     Split, TraceInfo, collect_glob_matches, evaluate_check, fingerprint, glob_match,
     max_consecutive_repeat, safe_join, walk_relative_files,
 };
+pub use specificity::{LessonAuditRow, SpecificityGateSummary, evaluate_lesson_specificity_batch};
 pub use suite::{
     ArmEfficiency, PilotArm, RecordEfficiency, SeedObservation, SuiteOpts, SuiteReport, SuiteTask,
     TaskReport, TokenPricesUsd, TurnDecompositionFacts, WorktreeSeed, bootstrap_ci,
