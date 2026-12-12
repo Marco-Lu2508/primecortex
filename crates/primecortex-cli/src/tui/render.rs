@@ -1,6 +1,6 @@
 //! OpenCode-style ratatui rendering of [`crate::tui::state::TuiState`]:
-//! responsive 3-column layout (Sessions | Chat/Welcome | Context Inspector),
-//! rounded borders, semantic colors, and a Ctrl-K Command Palette modal.
+//! responsive 3-column layout (Sessions | Chat | Context Inspector),
+//! crisp ASCII/box-drawing chrome (zero emojis), and a Ctrl-K Command Palette.
 //!
 //! Layout constants (`SESSION_LIST_WIDTH`, `HEADER_HEIGHT`, `composer_height`)
 //! are exported so mouse hit-testing stays aligned with rendering.
@@ -15,7 +15,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragr
 
 /// Width of the session-list column.
 pub const SESSION_LIST_WIDTH: u16 = 28;
-/// Width of the right-hand OpenCode Context Inspector column (when terminal >= 112 cols).
+/// Width of the right-hand Context Inspector column (when terminal >= 112 cols).
 pub const CONTEXT_SIDEBAR_WIDTH: u16 = 30;
 /// Minimum terminal width to show the right-hand Context Inspector.
 pub const CONTEXT_SIDEBAR_MIN_COLS: u16 = 112;
@@ -26,18 +26,18 @@ pub const STATUS_HEIGHT: u16 = 1;
 /// Hard cap for the auto-sized composer (content rows).
 pub const MAX_COMPOSER_ROWS: u16 = 6;
 
-/// OpenCode-inspired terminal color palette.
+/// Terminal color tokens aligned with `design-system/primecortex/MASTER.md`.
 pub mod theme {
     use ratatui::style::{Color, Modifier, Style};
-    /// Primary brand accent (cyan/blue).
-    pub const ACCENT: Color = Color::Cyan;
-    /// Secondary highlight (indigo/blue).
-    pub const BRAND: Color = Color::LightBlue;
-    /// Warning / approval / active running highlight.
+    /// Rust-copper primary brand accent.
+    pub const ACCENT: Color = Color::Rgb(200, 109, 68);
+    /// Secondary highlight for model/active identifiers.
+    pub const BRAND: Color = Color::White;
+    /// Warning / approval / in-progress highlight.
     pub const WARN: Color = Color::Yellow;
     /// Muted chrome / secondary labels.
     pub const MUTED: Color = Color::DarkGray;
-    /// Success / user accent.
+    /// Success / completed.
     pub const OK: Color = Color::Green;
     /// Error / denied.
     pub const ERR: Color = Color::Red;
@@ -104,7 +104,7 @@ pub fn draw(frame: &mut Frame<'_>, state: &TuiState) {
             .rsplit('\n')
             .next()
             .map_or(0, |s: &str| s.chars().count()) as u16;
-        let prompt_len = 2u16; // "⏳ " / "❯ " both render width 2 incl. space
+        let prompt_len = 2u16; // "> " and ". " both render width 2 incl. space
         let x = rows[2].x.saturating_add(1 + prompt_len + col_in_line);
         let max_x = rows[2].x.saturating_add(rows[2].width.saturating_sub(1));
         let y = rows[2].y.saturating_add(1 + line_offset);
@@ -117,28 +117,28 @@ fn draw_header(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
     let model = if state.model.is_empty() {
         state
             .selected_session()
-            .map_or_else(|| "—".to_owned(), |s| s.model.clone())
+            .map_or_else(|| "-".to_owned(), |s| s.model.clone())
     } else {
         state.model.clone()
     };
     let status = if state.pending_approval.is_some() {
         Span::styled(
-            "● approval?",
+            "approval?",
             Style::new().fg(theme::WARN).add_modifier(Modifier::BOLD),
         )
     } else if state.running {
         Span::styled(
-            "● streaming",
+            "streaming",
             Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
         )
     } else {
-        Span::styled("● ready", Style::new().fg(theme::OK))
+        Span::styled("ready", Style::new().fg(theme::OK))
     };
     let mut parts = vec![
         Span::styled(
             " PrimeCortex ",
             Style::new()
-                .fg(Color::Black)
+                .fg(Color::White)
                 .bg(theme::ACCENT)
                 .add_modifier(Modifier::BOLD),
         ),
@@ -151,19 +151,19 @@ fn draw_header(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
             format!("  [{}]", state.profile),
             Style::new().fg(theme::MUTED),
         ),
-        Span::styled("  │  ", Style::new().fg(theme::BORDER)),
+        Span::styled("  |  ", Style::new().fg(theme::BORDER)),
         status,
     ];
     if !state.reasoning_effort.is_empty() {
         parts.push(Span::styled(
-            format!("  ·  reasoning:{}", state.reasoning_effort),
+            format!("  |  reasoning: {}", state.reasoning_effort),
             Style::new().fg(theme::MUTED),
         ));
     }
     if !state.cwd.is_empty() && area.width >= 90 {
         let short_cwd = shorten_path(&state.cwd, 28);
         parts.push(Span::styled(
-            format!("  ·  {short_cwd}"),
+            format!("  |  {short_cwd}"),
             Style::new().fg(theme::MUTED),
         ));
     }
@@ -198,9 +198,9 @@ fn draw_sessions(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
             .enumerate()
             .map(|(i, session)| {
                 let marker = if Some(session.id) == state.active_session {
-                    "●"
+                    "*"
                 } else if i == state.selected {
-                    "▸"
+                    ">"
                 } else {
                     " "
                 };
@@ -234,7 +234,7 @@ fn draw_context_sidebar(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
         .border_style(Style::new().fg(theme::BORDER));
     let mut lines: Vec<Line<'static>> = Vec::new();
     let model = if state.model.is_empty() {
-        "—"
+        "-"
     } else {
         state.model.as_str()
     };
@@ -282,7 +282,7 @@ fn draw_context_sidebar(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
     }
     for name in shown {
         lines.push(Line::from(Span::styled(
-            format!(" · {name}"),
+            format!(" - {name}"),
             Style::new().fg(theme::MUTED),
         )));
     }
@@ -424,7 +424,7 @@ fn transcript_lines(state: &TuiState) -> Vec<Line<'static>> {
                 }
                 for (i, md) in parse_lines(text).into_iter().enumerate() {
                     let mut row: Vec<Span<'static>> = vec![Span::styled(
-                        if i == 0 { "◆ pc   " } else { "       " }.to_owned(),
+                        if i == 0 { "┃ pc   " } else { "┃      " }.to_owned(),
                         Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
                     )];
                     for s in md {
@@ -450,7 +450,7 @@ fn transcript_lines(state: &TuiState) -> Vec<Line<'static>> {
                         continue;
                     }
                     for (i, part) in text.split('\n').enumerate() {
-                        let prefix = if i == 0 { "  💭 " } else { "     " };
+                        let prefix = if i == 0 { "  think " } else { "        " };
                         lines.push(Line::from(vec![
                             Span::styled(prefix.to_owned(), theme::thinking()),
                             Span::styled(part.to_owned(), theme::thinking()),
@@ -458,16 +458,16 @@ fn transcript_lines(state: &TuiState) -> Vec<Line<'static>> {
                     }
                 } else if !text.trim().is_empty() {
                     lines.push(Line::from(Span::styled(
-                        "  💭 thinking hidden (Ctrl-T)".to_owned(),
+                        "  think hidden (Ctrl-T)".to_owned(),
                         theme::thinking(),
                     )));
                 }
             }
             TranscriptLine::Tool { name, status, args } => {
-                let (icon, color) = tool_icon(status);
+                let (marker, color) = tool_marker(status);
                 lines.push(Line::from(vec![
                     Span::styled(
-                        format!("  {icon} {name} "),
+                        format!("  {marker} {name} "),
                         Style::new().fg(color).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(format!("[{status}]"), Style::new().fg(color)),
@@ -505,13 +505,13 @@ fn draw_transcript(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
     frame.render_widget(paragraph, area);
 }
 
-fn tool_icon(status: &str) -> (&'static str, Color) {
+fn tool_marker(status: &str) -> (&'static str, Color) {
     match status {
-        "running" => ("⚡", theme::WARN),
-        "ok" => ("✓", theme::OK),
-        "error" => ("✗", theme::ERR),
-        "denied" => ("⊘", theme::ERR),
-        _ => ("·", theme::MUTED),
+        "running" => ("*", theme::WARN),
+        "ok" => ("+", theme::OK),
+        "error" => ("!", theme::ERR),
+        "denied" => ("x", theme::ERR),
+        _ => ("-", theme::MUTED),
     }
 }
 
@@ -554,7 +554,7 @@ fn draw_composer(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
                 Style::new().fg(theme::WARN),
             ),
             None => {
-                let prompt = if state.running { "⏳ " } else { "❯ " };
+                let prompt = if state.running { ". " } else { "> " };
                 (format!("{prompt}{}", state.composer), Style::new())
             }
         },
@@ -576,7 +576,7 @@ fn draw_palette_modal(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
     let modal = Rect::new(x, y, w, h);
     frame.render_widget(Clear, modal);
     let block = Block::default()
-        .title(" Command Palette (Enter: run · Esc: close) ")
+        .title(" Command Palette (Enter: run, Esc: close) ")
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(theme::ACCENT));
@@ -587,7 +587,7 @@ fn draw_palette_modal(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
             let mut style = Style::new();
             if i == state.palette_selected {
                 style = style
-                    .fg(Color::Black)
+                    .fg(Color::White)
                     .bg(theme::ACCENT)
                     .add_modifier(Modifier::BOLD);
             }
@@ -599,17 +599,17 @@ fn draw_palette_modal(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
 
 fn draw_status(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
     let text = if state.pending_approval.is_some() {
-        "y allow · n/Esc deny · Ctrl-C quit"
+        "y allow, n/Esc deny, Ctrl-C quit"
     } else if state.pending_delete.is_some() {
-        "y delete · any other key cancel"
+        "y delete, any other key cancel"
     } else if state.palette_open {
-        "↑/↓ select command · Enter execute · Esc/Ctrl-K close"
+        "Up/Down select, Enter execute, Esc/Ctrl-K close"
     } else if state.running {
-        "streaming… · Enter/Esc cancel · Ctrl-K palette · Ctrl-T thinking · Ctrl-C quit"
+        "streaming... Enter/Esc cancel, Ctrl-K palette, Ctrl-T thinking, Ctrl-C quit"
     } else if state.focus == Focus::SessionList {
-        "↑/↓ select · Enter open · n new · Tab/Esc composer · Ctrl-K palette · q quit"
+        "Up/Down select, Enter open, n new, Tab/Esc composer, Ctrl-K palette, q quit"
     } else {
-        "Enter send · Shift+Enter newline · Ctrl-K palette · Ctrl-T thinking · Tab sessions · /help"
+        "Enter send, Shift+Enter newline, Ctrl-K palette, Ctrl-T thinking, Tab sessions, /help"
     };
     frame.render_widget(
         Paragraph::new(Span::styled(
@@ -632,7 +632,7 @@ fn shorten_path(path: &str, max_chars: usize) -> String {
         .chars()
         .rev()
         .collect();
-    format!("…{tail}")
+    format!("~{tail}")
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {
@@ -640,7 +640,7 @@ fn truncate(text: &str, max_chars: usize) -> String {
         return text.to_owned();
     }
     let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-    out.push('…');
+    out.push('~');
     out
 }
 
