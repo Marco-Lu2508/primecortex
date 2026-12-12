@@ -454,6 +454,21 @@ impl PluginStore {
         Ok(by_name.into_values().collect())
     }
 
+    /// Create and enable a custom user plugin manifest under `<data_dir>/plugins/<slug>/plugin.toml`.
+    pub fn create_custom(data_dir: &Path, name: &str, description: &str) -> Result<PluginManifest> {
+        let slug = Self::validate_slug(name)?;
+        let manifest = PluginManifest {
+            name: slug,
+            version: "0.1.0".to_owned(),
+            description: description.trim().to_owned(),
+            prompt_addendum: String::new(),
+            skills: Vec::new(),
+            enabled: true,
+        };
+        Self::write_manifest(data_dir, &manifest)?;
+        Ok(manifest)
+    }
+
     /// Install a curated catalog plugin by name into `<data_dir>/plugins/<name>/plugin.toml`.
     pub fn install_from_catalog(data_dir: &Path, name: &str) -> Result<PluginManifest> {
         let needle = name.trim();

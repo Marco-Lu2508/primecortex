@@ -106,6 +106,9 @@ pub struct RemoteHub {
     /// turn (consumed at the next step boundary by the runner
     /// wrapper; when no turn runs they persist as the next prompt).
     steer_inbox: Mutex<HashMap<SessionId, Vec<SteerMessage>>>,
+    /// Active mid-turn steering queues per running session.
+    live_queues:
+        Mutex<HashMap<SessionId, Arc<std::sync::Mutex<std::collections::VecDeque<String>>>>>,
 }
 
 /// One steer message from a paired device (or the primary tab).
@@ -234,6 +237,32 @@ impl RemoteHub {
             .unwrap_or_default()
     }
 
+    /// Register the active `steer_queue` of a running turn.
+    pub async fn register_live_queue(
+        &self,
+        session_id: SessionId,
+        q: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+    ) {
+        self.live_queues.lock().await.insert(session_id, q);
+    }
+
+    /// Unregister the active `steer_queue` after a turn completes.
+    pub async fn unregister_live_queue(&self, session_id: SessionId) {
+        self.live_queues.lock().await.remove(&session_id);
+    }
+
+    /// Inject a steering message directly into the running turn if active.
+    pub async fn push_live_steer(&self, session_id: SessionId, text: &str) -> bool {
+        let q_opt = self.live_queues.lock().await.get(&session_id).cloned();
+        if let Some(q) = q_opt
+            && let Ok(mut guard) = q.lock()
+        {
+            guard.push_back(text.to_owned());
+            return true;
+        }
+        false
+    }
+
     /// Pending pairing code cell (one at a time, handler-owned via
     /// [`WebState::pending_pairing_code`]).
     #[must_use]
@@ -273,6 +302,8 @@ pub trait TurnRunner: Send + Sync {
 pub enum TurnUiEvent {
     /// Assistant text delta from the provider.
     TextDelta(String),
+    /// Reasoning/thinking delta from the provider.
+    ThinkingDelta(String),
     /// A tool call started (approved/allowed).
     ToolStarted {
         /// Tool name.
@@ -286,6 +317,15 @@ pub enum TurnUiEvent {
         tool: String,
         /// Whether the tool reported failure.
         is_error: bool,
+    },
+    /// Truncated tool execution output preview.
+    ToolResult {
+        /// Tool name.
+        tool: String,
+        /// Whether the tool reported failure.
+        is_error: bool,
+        /// Output preview text.
+        preview: String,
     },
     /// A gated tool waits for the user's answer.
     ApprovalRequested {
@@ -362,6 +402,8 @@ pub struct AgentTurnRunner {
     pub store: Option<Arc<SessionStore>>,
     /// Optional remote hub for live fan-out to paired devices.
     pub remote: Option<Arc<RemoteHub>>,
+    /// Optional data directory for live provider/plugin switching.
+    pub data_dir: Option<std::path::PathBuf>,
 }
 
 impl AgentTurnRunner {
@@ -378,7 +420,15 @@ impl AgentTurnRunner {
             cfg,
             store: None,
             remote: None,
+            data_dir: None,
         }
+    }
+
+    /// Attach a data dir so Web-UI provider/plugin switches apply live per turn.
+    #[must_use]
+    pub fn with_data_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.data_dir = Some(dir);
+        self
     }
 
     /// Attach the remote hub so turn events fan out to paired
@@ -427,6 +477,37 @@ impl TurnObserver for SseObserver {
         let ev = TurnUiEvent::ToolFinished {
             tool: tool.to_owned(),
             is_error,
+        };
+        let _ = self.tx.try_send(ev.clone());
+        if let Some((hub, sid)) = &self.remote {
+            hub.broadcast_blocking(*sid, ev);
+        }
+    }
+
+    fn on_thinking_delta(&self, delta: &str) {
+        let ev = TurnUiEvent::ThinkingDelta(delta.to_owned());
+        let _ = self.tx.try_send(ev.clone());
+        if let Some((hub, sid)) = &self.remote {
+            hub.broadcast_blocking(*sid, ev);
+        }
+    }
+
+    fn on_tool_result(&self, tool: &str, is_error: bool, output_preview: &str) {
+        let ev = TurnUiEvent::ToolResult {
+            tool: tool.to_owned(),
+            is_error,
+            preview: output_preview.to_owned(),
+        };
+        let _ = self.tx.try_send(ev.clone());
+        if let Some((hub, sid)) = &self.remote {
+            hub.broadcast_blocking(*sid, ev);
+        }
+    }
+
+    fn on_steer_applied(&self, steer_text: &str) {
+        let ev = TurnUiEvent::RemoteSteer {
+            from: "applied".to_owned(),
+            text: steer_text.to_owned(),
         };
         let _ = self.tx.try_send(ev.clone());
         if let Some((hub, sid)) = &self.remote {
@@ -516,18 +597,46 @@ impl TurnRunner for AgentTurnRunner {
         persist: bool,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<TurnOutcome, String>> + Send + 'a>> {
         Box::pin(async move {
-            let mut agent = Agent::new(
-                Arc::clone(&self.provider),
-                Arc::clone(&self.tools),
-                self.cfg.clone(),
-            );
+            let mut active_provider = Arc::clone(&self.provider);
+            let mut cfg = self.cfg.clone();
+            if self.provider.slug() != "fake"
+                && let Some(dir) = &self.data_dir
+            {
+                if let Ok(pcfg) = primecortex_provider::catalog::ProvidersConfig::load(dir)
+                    && let Some(r) = pcfg.resolve_active_any(None)
+                {
+                    active_provider = primecortex_provider::catalog::build_provider_for_wire(
+                        &r.id,
+                        r.wire,
+                        r.api_key,
+                        r.base_url,
+                        r.model,
+                        r.region.as_deref(),
+                    );
+                }
+                let addendum = primecortex_orchestrate::PluginStore::active_prompt_addendum(dir);
+                if !addendum.is_empty() {
+                    if cfg.system.is_empty() {
+                        cfg.system = addendum;
+                    } else {
+                        cfg.system = format!("{}\n\n{addendum}", cfg.system);
+                    }
+                }
+            }
+            let mut agent = Agent::new(Arc::clone(&active_provider), Arc::clone(&self.tools), cfg);
+            let steer_queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+            if let Some(hub) = &self.remote {
+                hub.register_live_queue(session_id, Arc::clone(&steer_queue))
+                    .await;
+            }
+            agent = agent.with_steer_queue(steer_queue);
             if persist && let Some(store) = &self.store {
                 let session = Session {
                     id: session_id,
                     title: None,
                     state: SessionState::Running,
-                    provider: self.provider.slug().to_owned(),
-                    model: self.provider.default_model().to_owned(),
+                    provider: active_provider.slug().to_owned(),
+                    model: active_provider.default_model().to_owned(),
                     cwd: cwd.to_owned(),
                     created_at: i64::MIN,
                     updated_at: i64::MIN,
@@ -551,10 +660,14 @@ impl TurnRunner for AgentTurnRunner {
                 cwd: cwd.to_owned(),
                 session_id: session_id.to_string(),
             };
-            agent
+            let res = agent
                 .run_turn(history, text, &ctx)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string());
+            if let Some(hub) = &self.remote {
+                hub.unregister_live_queue(session_id).await;
+            }
+            res
         })
     }
 }
@@ -878,10 +991,23 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/teams", get(list_teams).post(upsert_team))
         .route("/api/teams/{name}/run", post(run_team_handler))
         .route("/api/routines", get(list_routines).post(upsert_routine))
-        .route("/api/plugins", get(list_plugins))
+        .route("/api/plugins", get(list_plugins).post(manage_plugins))
+        .route("/api/providers", get(list_providers))
+        .route("/api/providers/connect", post(connect_provider))
+        .route("/api/providers/custom", post(save_custom_provider))
+        .route("/api/providers/use", post(use_provider))
+        .route("/api/providers/{id}/models", get(fetch_provider_models))
+        .route("/api/workspace/files", get(workspace_files_handler))
+        .route("/api/workspace/file", get(read_workspace_file))
         .route("/api/memory", get(list_memory).post(add_memory))
+        .route("/api/memory/graph", get(get_memory_graph))
+        .route("/api/memory/link", post(link_memory_nodes))
         .route("/api/memory/{id}", delete(delete_memory))
         .route("/api/skills", get(list_skills).post(save_skill))
+        .route(
+            "/api/skills/catalog",
+            get(list_skills_catalog).post(install_skill_template),
+        )
         .route("/api/skills/{name}", get(get_skill))
         .route("/api/schedules", get(list_schedules).post(create_schedule))
         .route("/api/schedules/{id}/toggle", post(toggle_schedule))
@@ -1220,12 +1346,15 @@ async fn steer_session(
             "invalid or revoked device credential",
         ));
     }
-    let msg = SteerMessage {
-        from: from.clone(),
-        text: body.text.clone(),
-        at: chrono::Utc::now().timestamp(),
-    };
-    state.remote.queue_steer(id, msg.clone()).await;
+    let injected_live = state.remote.push_live_steer(id, &body.text).await;
+    if !injected_live {
+        let msg = SteerMessage {
+            from: from.clone(),
+            text: body.text.clone(),
+            at: chrono::Utc::now().timestamp(),
+        };
+        state.remote.queue_steer(id, msg).await;
+    }
     state
         .remote
         .broadcast(
@@ -1236,9 +1365,11 @@ async fn steer_session(
             },
         )
         .await;
-    Ok(Json(
-        serde_json::json!({"queued": true, "session_id": id.to_string()}),
-    ))
+    Ok(Json(serde_json::json!({
+        "queued": true,
+        "live": injected_live,
+        "session_id": id.to_string(),
+    })))
 }
 
 // ---------------------------------------------------------------------------
@@ -1568,6 +1699,7 @@ async fn approve(
 fn sse_frame(event: &TurnUiEvent) -> String {
     let (name, payload) = match event {
         TurnUiEvent::TextDelta(t) => ("text_delta", serde_json::json!({"text": t})),
+        TurnUiEvent::ThinkingDelta(t) => ("thinking_delta", serde_json::json!({"text": t})),
         TurnUiEvent::ToolStarted { tool, arguments } => (
             "tool_started",
             serde_json::json!({"tool": tool, "arguments": arguments}),
@@ -1575,6 +1707,14 @@ fn sse_frame(event: &TurnUiEvent) -> String {
         TurnUiEvent::ToolFinished { tool, is_error } => (
             "tool_finished",
             serde_json::json!({"tool": tool, "is_error": is_error}),
+        ),
+        TurnUiEvent::ToolResult {
+            tool,
+            is_error,
+            preview,
+        } => (
+            "tool_result",
+            serde_json::json!({"tool": tool, "is_error": is_error, "preview": preview}),
         ),
         TurnUiEvent::ApprovalRequested {
             approval_id,
@@ -1998,6 +2138,8 @@ async fn openai_chat_completions(
                         let c = chunk_json(&model, serde_json::json!({"content": t}), None);
                         format!("data: {c}\n\n")
                     }
+                    TurnUiEvent::ThinkingDelta(_) => String::new(),
+                    TurnUiEvent::ToolResult { .. } => String::new(),
                     TurnUiEvent::SelfRefineFeedback { feedback, .. } => {
                         let c = chunk_json(
                             &model,
@@ -2080,6 +2222,7 @@ async fn openai_chat_completions(
                 TurnUiEvent::TextDelta(t) => {
                     full.push_str(&t);
                 }
+                TurnUiEvent::ThinkingDelta(_) | TurnUiEvent::ToolResult { .. } => {}
                 TurnUiEvent::Done {
                     prompt_tokens,
                     completion_tokens,
@@ -2316,7 +2459,468 @@ async fn list_plugins(
         Some(dir) => PluginStore::list(dir).map_err(|e| store_err(&e))?,
         None => PluginStore::bundled(),
     };
-    Ok(Json(serde_json::json!({ "plugins": plugins })))
+    let catalog = PluginStore::catalog();
+    Ok(Json(
+        serde_json::json!({ "plugins": plugins, "catalog": catalog }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct PluginActionBody {
+    action: String,
+    name: String,
+    description: Option<String>,
+    enabled: Option<bool>,
+}
+
+async fn manage_plugins(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<PluginActionBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(dir) = &state.data_dir else {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "data_dir not attached",
+        ));
+    };
+    match body.action.as_str() {
+        "install" => {
+            let m =
+                PluginStore::install_from_catalog(dir, &body.name).map_err(|e| store_err(&e))?;
+            Ok(Json(serde_json::json!({"ok": true, "plugin": m})))
+        }
+        "create" => {
+            let desc = body
+                .description
+                .unwrap_or_else(|| "Custom plugin".to_owned());
+            let m =
+                PluginStore::create_custom(dir, &body.name, &desc).map_err(|e| store_err(&e))?;
+            Ok(Json(serde_json::json!({"ok": true, "plugin": m})))
+        }
+        "toggle" => {
+            let en = body.enabled.unwrap_or(true);
+            let m = PluginStore::set_enabled(dir, &body.name, en).map_err(|e| store_err(&e))?;
+            Ok(Json(serde_json::json!({"ok": true, "plugin": m})))
+        }
+        "remove" => {
+            let removed = PluginStore::remove(dir, &body.name).map_err(|e| store_err(&e))?;
+            Ok(Json(serde_json::json!({"ok": true, "removed": removed})))
+        }
+        other => Err(err_json(
+            StatusCode::BAD_REQUEST,
+            &format!("unknown plugin action `{other}`"),
+        )),
+    }
+}
+
+async fn list_providers(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    use primecortex_provider::catalog::{PROVIDER_CATALOG, ProvidersConfig, mask_key};
+    let cfg = state
+        .data_dir
+        .as_deref()
+        .and_then(|d| ProvidersConfig::load(d).ok())
+        .unwrap_or_default();
+    let active_resolved = cfg.resolve_active_any(None);
+    let active_provider = cfg
+        .active_provider
+        .clone()
+        .or_else(|| active_resolved.as_ref().map(|r| r.id.clone()))
+        .unwrap_or_else(|| state.provider_slug.clone());
+    let active_model = cfg
+        .active_model
+        .clone()
+        .or_else(|| active_resolved.as_ref().map(|r| r.model.clone()))
+        .unwrap_or_else(|| state.model.clone());
+    let mut list: Vec<serde_json::Value> = cfg
+        .custom_providers
+        .values()
+        .map(|c| {
+            serde_json::json!({
+                "id": c.id,
+                "name": c.name,
+                "category": "Custom",
+                "wire": c.wire.as_str(),
+                "status": if c.api_key.is_empty() { "local" } else { "saved" },
+                "masked_key": mask_key(&c.api_key),
+                "base_url": c.base_url,
+                "default_model": c.default_model,
+                "models": [c.default_model],
+                "key_optional": true,
+                "is_custom": true,
+                "active": active_provider == c.id,
+            })
+        })
+        .collect();
+    for spec in PROVIDER_CATALOG {
+        let key = cfg.effective_key(spec).unwrap_or_default();
+        list.push(serde_json::json!({
+            "id": spec.id,
+            "name": spec.name,
+            "category": spec.category.label(),
+            "wire": spec.wire.as_str(),
+            "status": cfg.status_label(spec),
+            "masked_key": mask_key(&key),
+            "base_url": cfg.effective_base_url(spec),
+            "default_model": cfg.effective_model(spec),
+            "models": spec.models,
+            "key_optional": spec.key_optional,
+            "is_custom": false,
+            "note": spec.note,
+            "active": active_provider == spec.id,
+        }));
+    }
+    Ok(Json(serde_json::json!({
+        "active_provider": active_provider,
+        "active_model": active_model,
+        "theme": cfg.theme.unwrap_or_else(|| "copper-graphite".to_owned()),
+        "providers": list,
+    })))
+}
+
+#[derive(Deserialize)]
+struct ConnectProviderBody {
+    id: String,
+    #[serde(default)]
+    api_key: String,
+    base_url: Option<String>,
+    default_model: Option<String>,
+    #[serde(default = "default_true_web")]
+    activate: bool,
+}
+const fn default_true_web() -> bool {
+    true
+}
+
+async fn connect_provider(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<ConnectProviderBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(dir) = &state.data_dir else {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "data_dir not attached",
+        ));
+    };
+    let mut cfg = primecortex_provider::catalog::ProvidersConfig::load(dir).unwrap_or_default();
+    let spec = cfg
+        .connect_provider(
+            &body.id,
+            body.api_key,
+            body.base_url.filter(|s| !s.trim().is_empty()),
+            body.default_model.filter(|s| !s.trim().is_empty()),
+            body.activate,
+        )
+        .map_err(|e| store_err(&e))?;
+    cfg.save(dir).map_err(|e| store_err(&e))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "provider": spec.id,
+        "model": cfg.effective_model(spec),
+    })))
+}
+
+#[derive(Deserialize)]
+struct CustomProviderBody {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    wire: String,
+    base_url: String,
+    #[serde(default)]
+    api_key: String,
+    #[serde(default)]
+    default_model: String,
+}
+
+async fn save_custom_provider(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<CustomProviderBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    use primecortex_provider::catalog::{CustomProviderSpec, ProvidersConfig, WireKind};
+    let Some(dir) = &state.data_dir else {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "data_dir not attached",
+        ));
+    };
+    let wire = match body.wire.as_str() {
+        "responses" => WireKind::Responses,
+        "messages" => WireKind::Messages,
+        "gemini" => WireKind::Gemini,
+        _ => WireKind::ChatCompletions,
+    };
+    let mut cfg = ProvidersConfig::load(dir).unwrap_or_default();
+    let id = body.id.clone();
+    let model = if body.default_model.trim().is_empty() {
+        "default".to_owned()
+    } else {
+        body.default_model
+    };
+    cfg.save_custom_provider(
+        CustomProviderSpec {
+            id: body.id,
+            name: body.name,
+            wire,
+            base_url: body.base_url,
+            api_key: body.api_key,
+            default_model: model.clone(),
+            enabled: true,
+        },
+        true,
+    )
+    .map_err(|e| store_err(&e))?;
+    cfg.save(dir).map_err(|e| store_err(&e))?;
+    Ok(Json(
+        serde_json::json!({"ok": true, "provider": id, "model": model}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct UseProviderBody {
+    provider: Option<String>,
+    model: Option<String>,
+    theme: Option<String>,
+}
+
+async fn use_provider(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<UseProviderBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(dir) = &state.data_dir else {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "data_dir not attached",
+        ));
+    };
+    let mut cfg = primecortex_provider::catalog::ProvidersConfig::load(dir).unwrap_or_default();
+    if let Some(p) = body.provider.filter(|s| !s.trim().is_empty()) {
+        cfg.active_provider = Some(p);
+    }
+    if let Some(m) = body.model.filter(|s| !s.trim().is_empty()) {
+        cfg.active_model = Some(m);
+    }
+    if let Some(t) = body.theme.filter(|s| !s.trim().is_empty()) {
+        cfg.theme = Some(t);
+    }
+    cfg.save(dir).map_err(|e| store_err(&e))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "active_provider": cfg.active_provider,
+        "active_model": cfg.active_model,
+        "theme": cfg.theme,
+    })))
+}
+
+async fn fetch_provider_models(
+    State(state): State<Arc<WebState>>,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let cfg = state
+        .data_dir
+        .as_deref()
+        .and_then(|d| primecortex_provider::catalog::ProvidersConfig::load(d).ok())
+        .unwrap_or_default();
+    let models = cfg.fetch_models_for(&id).await.map_err(|e| store_err(&e))?;
+    Ok(Json(
+        serde_json::json!({ "provider": id, "models": models }),
+    ))
+}
+
+async fn workspace_files_handler(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+    let root = std::path::Path::new(&state.cwd);
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if matches!(name, ".git" | "target" | "node_modules" | ".venv" | "dist") {
+                continue;
+            }
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(rel) = p.strip_prefix(root) {
+                files.push(rel.to_string_lossy().into_owned());
+                if files.len() >= 500 {
+                    break;
+                }
+            }
+        }
+        if files.len() >= 500 {
+            break;
+        }
+    }
+    files.sort();
+    let git_status = std::process::Command::new("git")
+        .args(["status", "-s"])
+        .current_dir(root)
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    Json(serde_json::json!({ "cwd": state.cwd, "files": files, "git_status": git_status }))
+}
+
+#[derive(Deserialize)]
+struct WorkspaceFileQuery {
+    path: String,
+}
+
+async fn read_workspace_file(
+    State(state): State<Arc<WebState>>,
+    Query(q): Query<WorkspaceFileQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let root = std::fs::canonicalize(&state.cwd)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let target = std::fs::canonicalize(root.join(&q.path))
+        .map_err(|_| err_json(StatusCode::NOT_FOUND, "file not found"))?;
+    if !target.starts_with(&root) {
+        return Err(err_json(StatusCode::FORBIDDEN, "path escapes workspace"));
+    }
+    let bytes = std::fs::read(&target)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let truncated = bytes.len() > 65_536;
+    let content = String::from_utf8_lossy(&bytes[..bytes.len().min(65_536)]).into_owned();
+    Ok(Json(serde_json::json!({
+        "path": q.path,
+        "content": content,
+        "truncated": truncated,
+    })))
+}
+
+#[derive(Deserialize)]
+struct MemoryGraphQuery {
+    id: Option<String>,
+}
+
+async fn get_memory_graph(
+    State(state): State<Arc<WebState>>,
+    Query(q): Query<MemoryGraphQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(mem) = &state.memory else {
+        return Ok(Json(serde_json::json!({ "nodes": [], "relations": [] })));
+    };
+    let guard = mem
+        .lock()
+        .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "memory mutex poisoned"))?;
+    let nodes = guard
+        .recent_entries(40)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let mut relations = Vec::new();
+    let targets: Vec<String> = if let Some(id) = q.id.filter(|s| !s.trim().is_empty()) {
+        vec![id]
+    } else {
+        nodes.iter().take(15).map(|n| n.id.to_string()).collect()
+    };
+    for nid in targets {
+        if let Ok(rels) = guard.relations_of(&nid) {
+            for r in rels {
+                relations.push(serde_json::json!({
+                    "from_id": r.entry_id,
+                    "to_id": r.target_id,
+                    "kind": r.relation.as_str(),
+                    "weight": r.weight,
+                }));
+            }
+        }
+    }
+    let node_rows: Vec<serde_json::Value> = nodes
+        .into_iter()
+        .map(|n| {
+            serde_json::json!({
+                "id": n.id,
+                "kind": format!("{:?}", n.kind).to_lowercase(),
+                "text": n.text,
+                "confidence": n.confidence,
+            })
+        })
+        .collect();
+    Ok(Json(
+        serde_json::json!({ "nodes": node_rows, "relations": relations }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct MemoryLinkBody {
+    from_id: String,
+    to_id: String,
+    #[serde(default = "default_supports")]
+    kind: String,
+    #[serde(default = "default_weight")]
+    weight: f32,
+}
+fn default_supports() -> String {
+    "supports".to_owned()
+}
+const fn default_weight() -> f32 {
+    1.0
+}
+
+async fn link_memory_nodes(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<MemoryLinkBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(mem) = &state.memory else {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "memory store not attached",
+        ));
+    };
+    let kind = primecortex_memory::RelationKind::from_str_lossy(&body.kind);
+    let guard = mem
+        .lock()
+        .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "memory mutex poisoned"))?;
+    guard
+        .add_relation(&body.from_id, kind, &body.to_id, body.weight)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn list_skills_catalog() -> Json<serde_json::Value> {
+    let cat: Vec<serde_json::Value> = primecortex_skills::SkillRegistry::curated_catalog()
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "name": s.name,
+                "description": s.description,
+                "when_to_use": s.when_to_use,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({ "catalog": cat }))
+}
+
+#[derive(Deserialize)]
+struct InstallSkillBody {
+    name: String,
+}
+
+async fn install_skill_template(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<InstallSkillBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(dir) = &state.skills_dir else {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "skills_dir not attached",
+        ));
+    };
+    let tpl = primecortex_skills::SkillRegistry::curated_catalog()
+        .iter()
+        .find(|s| s.name == body.name)
+        .ok_or_else(|| err_json(StatusCode::NOT_FOUND, "skill template not found"))?;
+    let _ = std::fs::create_dir_all(dir);
+    let mut reg = primecortex_skills::SkillRegistry::load_dir(dir).unwrap_or_default();
+    let wtu = tpl.when_to_use.iter().map(|s| (*s).to_owned()).collect();
+    reg.create_template(dir, tpl.name, tpl.description, wtu, tpl.instructions)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "name": tpl.name })))
 }
 
 async fn trigger_webhook(

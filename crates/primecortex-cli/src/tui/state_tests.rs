@@ -555,3 +555,77 @@ fn mouse_and_keyboard_drive_providers_connect_hub_and_approvals() {
     assert_eq!(effects, vec![Effect::AnswerApproval(true)]);
     assert!(st.pending_approval.is_none());
 }
+
+#[test]
+fn autocomplete_steer_tool_output_and_custom_provider_flow() {
+    use super::state::{ModalKind, MouseKind};
+    let mut st = TuiState::new();
+    st.apply_event(TurnEvent::WorkspaceFilesLoaded(vec![
+        "src/main.rs".to_owned(),
+        "README.md".to_owned(),
+    ]));
+
+    // 1. Slash autocomplete popup & Tab completion.
+    type_str(&mut st, "/co");
+    let ac = st.autocomplete_items();
+    assert!(ac.iter().any(|(c, _)| c == "/connect"));
+    st.apply_key(Key::Tab);
+    assert_eq!(st.composer, "/connect");
+    st.apply_key(Key::Esc);
+    assert!(st.composer.is_empty());
+
+    // 2. `@file` autocomplete popup & click insertion.
+    type_str(&mut st, "check @main");
+    let ac = st.autocomplete_items();
+    assert!(ac.iter().any(|(c, _)| c == "@file:src/main.rs"));
+    st.apply_mouse(MouseKind::ClickAutocomplete(0));
+    assert!(st.composer.contains("@file:src/main.rs"));
+
+    // 3. Running turn: non-empty Enter steers live instead of cancelling!
+    st.composer.clear();
+    st.cursor = 0;
+    type_str(&mut st, "start turn");
+    let eff = st.apply_key(Key::Enter);
+    assert_eq!(eff, vec![Effect::SubmitTurn("start turn".to_owned())]);
+    assert!(st.running);
+    type_str(&mut st, "focus on tests");
+    let eff = st.apply_key(Key::Enter);
+    assert_eq!(eff, vec![Effect::SteerTurn("focus on tests".to_owned())]);
+    assert!(st.running, "steering must keep turn running");
+
+    // Empty Enter during running turn cancels cleanly.
+    let eff = st.apply_key(Key::Enter);
+    assert_eq!(eff, vec![Effect::CancelTurn]);
+    assert!(!st.running);
+
+    // 4. Tool output preview & click/Ctrl-O collapse toggle.
+    st.apply_event(TurnEvent::ToolStarted {
+        name: "shell.run".to_owned(),
+        args_summary: "cargo test".to_owned(),
+    });
+    st.apply_event(TurnEvent::ToolOutput {
+        name: "shell.run".to_owned(),
+        output: "all 42 tests ok".to_owned(),
+    });
+    let tool_idx = st
+        .lines
+        .iter()
+        .position(|l| matches!(l, TranscriptLine::Tool { .. }))
+        .expect("tool line");
+    assert_eq!(st.tool_outputs.get(&tool_idx).map(|x| x.1), Some(false));
+    st.apply_mouse(MouseKind::ClickToolRow(tool_idx));
+    assert_eq!(st.tool_outputs.get(&tool_idx).map(|x| x.1), Some(true));
+    st.apply_key(Key::CtrlO);
+    assert_eq!(st.tool_outputs.get(&tool_idx).map(|x| x.1), Some(true));
+
+    // 5. Custom provider modal saves custom endpoint.
+    st.open_modal(ModalKind::Providers);
+    st.apply_key(Key::Char('c'));
+    assert_eq!(st.active_modal, Some(ModalKind::CustomProvider));
+    type_str(&mut st, "local-vllm");
+    let effects = st.apply_key(Key::Enter);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::SaveCustomProvider { id, .. }] if id == "local-vllm"
+    ));
+}

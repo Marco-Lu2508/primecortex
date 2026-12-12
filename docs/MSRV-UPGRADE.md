@@ -44,7 +44,7 @@
 ## Schrittfolge
 
 Alle Schritte in einem eigenen Branch/Worktree, nie direkt auf `main`.
-Vor jedem `cargo`: `source /opt/data/projects/dirigent-env.sh`.
+Vor jedem `cargo` mit eigenem Target-Dir ggf. das lokale Build-Environment-Skript sourcen.
 
 ### 1. MSRV anheben (Workspace ist die einzige Wahrheit)
 
@@ -125,9 +125,9 @@ cargo deny check        # MUSS grün werden: 0457/0462/0459 sind weg, keine neue
 ### 7. Commit
 
 - Ein Commit (oder getrennte Commits je Crate-Linie: `deps(rmcp): …`,
-  `deps(rusqlite): …`, `chore(msrv): raise workspace MSRV to 1.89`), Autor
-  Marco Lutz. Vor dem Merge: vollständiger Workspace-Test + Deny-Lauf im
-  selben Worktree protocolieren.
+  `deps(rusqlite): …`, `chore(msrv): raise workspace MSRV to 1.89`).
+  Vor dem Merge: vollständiger Workspace-Test + Deny-Lauf im
+  selben Worktree protokollieren.
 
 ## Was bricht voraussichtlich (ehrliche Liste)
 

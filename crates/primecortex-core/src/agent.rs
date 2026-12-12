@@ -782,6 +782,10 @@ pub trait TurnObserver: Send + Sync {
     /// never dispatched (cancelled before the provider call, or a
     /// provider open error) emit no step facts.
     fn on_model_step_finished(&self, _facts: &ModelStepFacts) {}
+    /// Optional compact tool output preview after `on_tool_finished`.
+    fn on_tool_result(&self, _tool: &str, _is_error: bool, _output_preview: &str) {}
+    /// Live mid-turn user steering message injected before a step.
+    fn on_steer_applied(&self, _text: &str) {}
     /// One tool dispatch finished with timing/size facts (additive
     /// trace emission; complements `on_tool_finished`). Default
     /// no-op. Fires for every dispatch through the central observed
@@ -1475,6 +1479,8 @@ async fn dispatch_tool_speculative(
     };
     if let Some(obs) = &observer {
         obs.on_tool_finished(&call.name, output.is_error);
+        let preview: String = output.content.to_string().chars().take(600).collect();
+        obs.on_tool_result(&call.name, output.is_error, &preview);
         let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let bytes_returned = serde_json::to_vec(&output.content).map_or(0, |v| v.len());
         obs.on_tool_call_timed(&ToolCallFacts {
@@ -4028,6 +4034,7 @@ pub struct Agent {
     sink: Option<Arc<dyn SessionSink>>,
     hooks: HookNotifier,
     compactor: Option<Arc<Compactor>>,
+    steer_queue: Option<Arc<std::sync::Mutex<std::collections::VecDeque<String>>>>,
     cfg: AgentConfig,
 }
 
@@ -4061,6 +4068,7 @@ impl Agent {
             sink: None,
             hooks: HookNotifier::noop(),
             compactor: None,
+            steer_queue: None,
             cfg,
         }
     }
@@ -4098,6 +4106,16 @@ impl Agent {
             self.cache_keepalive_enabled,
             verify_filter_enabled_from_env(),
         )
+    }
+
+    /// Attach a persistence sink, called after every turn.
+    #[must_use]
+    pub fn with_steer_queue(
+        mut self,
+        queue: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+    ) -> Self {
+        self.steer_queue = Some(queue);
+        self
     }
 
     /// Attach an optional persistence hook, called after every turn with
@@ -4874,6 +4892,22 @@ impl Agent {
                     stall_would_nudge,
                     stall_would_abort,
                 });
+            }
+            // Live mid-turn user steering: drain any messages queued while
+            // tools or earlier steps ran and append them to the history
+            // before the next model step.
+            if let Some(q) = &self.steer_queue
+                && let Ok(mut guard) = q.lock()
+            {
+                while let Some(steer_text) = guard.pop_front() {
+                    let trimmed = steer_text.trim();
+                    if !trimmed.is_empty() {
+                        history.push(Message::user(format!("[USER STEERING] {trimmed}")));
+                        if let Some(obs) = &self.observer {
+                            obs.on_steer_applied(trimmed);
+                        }
+                    }
+                }
             }
             // MemGPT paging first (explicit, reversible): swap oldest
             // non-head pages out as stubs to fit the budget, BEFORE
@@ -7065,6 +7099,8 @@ impl Agent {
         };
         if let Some(observer) = &self.observer {
             observer.on_tool_finished(&call.name, output.is_error);
+            let preview: String = output.content.to_string().chars().take(600).collect();
+            observer.on_tool_result(&call.name, output.is_error, &preview);
             observer.on_tool_call_timed(&timed_facts(&output));
         }
         (output, dispatch_started.elapsed())

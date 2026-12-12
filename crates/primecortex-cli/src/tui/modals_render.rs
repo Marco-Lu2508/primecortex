@@ -4,8 +4,8 @@
 //! Tools Inspector, Theme Switcher, and Help.
 
 use super::state::{
-    ModalKind, PALETTE_ITEMS, THEME_ITEMS, TuiMcpItem, TuiMemoryItem, TuiPluginItem,
-    TuiScheduleItem, TuiSkillItem, TuiState,
+    CustomProviderForm, HubDraftKind, ModalKind, PALETTE_ITEMS, THEME_ITEMS, TuiMcpItem,
+    TuiMemoryItem, TuiPluginItem, TuiScheduleItem, TuiSkillItem, TuiState,
 };
 use super::theme::{HubTab, LayoutHitboxes, ModalButton, ThemePalette};
 use primecortex_provider::catalog::mask_key;
@@ -28,8 +28,10 @@ pub fn draw_modal(
         ModalKind::Palette => draw_palette_modal(frame, state, area, pal, hb),
         ModalKind::Providers => draw_providers_modal(frame, state, area, pal, hb),
         ModalKind::ProviderConnect => draw_provider_connect_modal(frame, state, area, pal, hb),
+        ModalKind::CustomProvider => draw_custom_provider_modal(frame, state, area, pal, hb),
         ModalKind::Models => draw_models_modal(frame, state, area, pal, hb),
         ModalKind::Hub(tab) => draw_hub_modal(frame, state, tab, area, pal, hb),
+        ModalKind::Files => draw_files_modal(frame, state, area, pal, hb),
         ModalKind::Tools => draw_tools_modal(frame, state, area, pal, hb),
         ModalKind::Theme => draw_theme_modal(frame, state, area, pal, hb),
         ModalKind::Help => draw_help_modal(frame, area, pal, hb),
@@ -293,8 +295,94 @@ fn draw_providers_modal(
         hb,
         &[
             ("Connect / Edit", ModalButton::Primary, pal.ok),
+            ("+ Custom (c)", ModalButton::Secondary, pal.accent),
             ("Refresh /models", ModalButton::Refresh, pal.accent),
             ("Close", ModalButton::Close, pal.muted),
+        ],
+        &state.modal_status,
+    );
+}
+
+fn draw_custom_provider_modal(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    area: Rect,
+    pal: ThemePalette,
+    hb: &mut LayoutHitboxes,
+) {
+    let modal = centered_rect(area, 78, 20);
+    hb.modal_rect = Some(modal);
+    frame.render_widget(Clear, modal);
+    let block = Block::default()
+        .title(" Add Custom Provider Endpoint (OpenAI / Responses / Anthropic / Gemini) ")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(pal.accent));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+    let parts = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Length(3),
+        Constraint::Length(3),
+        Constraint::Length(3),
+        Constraint::Length(3),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+
+    let key_masked = if state.custom_form.api_key.is_empty() {
+        "(optional — leave empty if local)".to_owned()
+    } else {
+        mask_key(&state.custom_form.api_key)
+    };
+    let wire_display = format!(
+        "{}   (Space/Click to cycle: {})",
+        state.custom_form.wire_str(),
+        CustomProviderForm::WIRES.join(" | ")
+    );
+    let fields: [(&str, String); 5] = [
+        (
+            " 1. Slug (e.g. my-vllm, llama-local) ",
+            state.custom_form.id.clone(),
+        ),
+        (" 2. Wire Protocol ", wire_display),
+        (
+            " 3. Base URL (e.g. http://127.0.0.1:8000/v1) ",
+            state.custom_form.base_url.clone(),
+        ),
+        (" 4. API Key (optional) ", key_masked),
+        (
+            " 5. Default Model ",
+            state.custom_form.default_model.clone(),
+        ),
+    ];
+    for (idx, (label, val)) in fields.iter().enumerate() {
+        hb.modal_fields.push((parts[idx], idx));
+        let active = state.custom_form.field == idx;
+        let b = Block::default()
+            .title(*label)
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(if active {
+                Style::new().fg(pal.accent)
+            } else {
+                Style::new().fg(pal.border)
+            });
+        let text = if active && idx != 1 {
+            format!("{val}_")
+        } else {
+            val.clone()
+        };
+        frame.render_widget(Paragraph::new(text).block(b), parts[idx]);
+    }
+    draw_button_row(
+        frame,
+        parts[5],
+        pal,
+        hb,
+        &[
+            ("Save & Activate", ModalButton::Primary, pal.ok),
+            ("Back", ModalButton::Close, pal.muted),
         ],
         &state.modal_status,
     );
@@ -521,7 +609,16 @@ fn draw_hub_modal(
     }
     frame.render_widget(Paragraph::new(Line::from(tab_spans)), parts[0]);
 
-    if tab == HubTab::Memory && state.memory_draft_mode {
+    if state.hub_draft_kind != HubDraftKind::None {
+        let placeholder = match state.hub_draft_kind {
+            HubDraftKind::Plugin => "new plugin: name|description (Enter saves)",
+            HubDraftKind::Skill => "new skill: name|description (Enter saves)",
+            HubDraftKind::Mcp => "add MCP: name|command_or_url (Enter saves)",
+            HubDraftKind::Cron => "add cron: label|0 * * * *|prompt (Enter saves)",
+            HubDraftKind::Memory | HubDraftKind::None => "new fact...",
+        };
+        draw_filter_bar(frame, &state.hub_draft_input, placeholder, parts[1], pal);
+    } else if tab == HubTab::Memory && state.memory_draft_mode {
         draw_filter_bar(
             frame,
             &state.memory_draft_text,
@@ -690,6 +787,7 @@ fn draw_hub_modal(
             hb,
             &[
                 ("Install / Toggle", ModalButton::Primary, pal.ok),
+                ("+ New (a)", ModalButton::Secondary, pal.accent),
                 ("Remove (x)", ModalButton::Danger, pal.err),
                 ("Refresh", ModalButton::Refresh, pal.accent),
                 ("Close", ModalButton::Close, pal.muted),
@@ -703,6 +801,7 @@ fn draw_hub_modal(
             hb,
             &[
                 ("Install Template", ModalButton::Primary, pal.ok),
+                ("+ New (a)", ModalButton::Secondary, pal.accent),
                 ("Remove (x)", ModalButton::Danger, pal.err),
                 ("Refresh", ModalButton::Refresh, pal.accent),
                 ("Close", ModalButton::Close, pal.muted),
@@ -728,12 +827,97 @@ fn draw_hub_modal(
             pal,
             hb,
             &[
+                ("+ Add (a)", ModalButton::Secondary, pal.ok),
                 ("Refresh", ModalButton::Refresh, pal.accent),
                 ("Close", ModalButton::Close, pal.muted),
             ],
             &state.modal_status,
         ),
     }
+}
+
+fn draw_files_modal(
+    frame: &mut Frame<'_>,
+    state: &TuiState,
+    area: Rect,
+    pal: ThemePalette,
+    hb: &mut LayoutHitboxes,
+) {
+    let modal = centered_rect(area, 96, 26);
+    hb.modal_rect = Some(modal);
+    frame.render_widget(Clear, modal);
+    let block = Block::default()
+        .title(" Workspace Files & Git Status (Enter/Click: preview or insert @file) ")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(pal.accent));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+    let parts = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(5),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+    draw_filter_bar(
+        frame,
+        &state.modal_query,
+        "filter workspace files...",
+        parts[0],
+        pal,
+    );
+
+    let cols = Layout::horizontal([Constraint::Percentage(42), Constraint::Percentage(58)])
+        .split(parts[1]);
+    let files = state.filtered_files();
+    let count = files.len();
+    let rows: Vec<ListItem<'static>> = files
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let active = p == &state.file_preview_path;
+            row_item(format!(" {p}"), i == state.modal_selected, active, pal)
+        })
+        .collect();
+    render_scrolled_list(frame, cols[0], rows, state.modal_selected, count, hb);
+
+    let preview_title = if state.file_preview_path.is_empty() {
+        " Git Status & Preview ".to_owned()
+    } else {
+        format!(" {} ", state.file_preview_path)
+    };
+    let preview_block = Block::default()
+        .title(preview_title)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(pal.border));
+    let body = if !state.file_preview_content.is_empty() {
+        state.file_preview_content.clone()
+    } else if !state.file_git_status.is_empty() {
+        format!("Git status:\n{}", state.file_git_status)
+    } else {
+        "Select a file on the left (Enter/Click) to inspect or insert @file reference.".to_owned()
+    };
+    frame.render_widget(
+        Paragraph::new(body)
+            .block(preview_block)
+            .wrap(Wrap { trim: false }),
+        cols[1],
+    );
+
+    draw_button_row(
+        frame,
+        parts[2],
+        pal,
+        hb,
+        &[
+            ("Preview / Insert", ModalButton::Primary, pal.ok),
+            ("Insert @file", ModalButton::Secondary, pal.accent),
+            ("Refresh", ModalButton::Refresh, pal.accent),
+            ("Close", ModalButton::Close, pal.muted),
+        ],
+        &state.modal_status,
+    );
 }
 
 fn row_item(line: String, selected: bool, active: bool, pal: ThemePalette) -> ListItem<'static> {

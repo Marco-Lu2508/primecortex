@@ -4,14 +4,14 @@
 //! These tools live in `primecortex-core` (above `primecortex-memory`,
 //! `primecortex-skills`, and `primecortex-tools`) so the model itself can call
 //! them mid-turn without creating crate cycles:
-//! - `memory.recall` / `memory.add` / `memory.forget`
+//! - `memory.recall` / `memory.add` / `memory.forget` / `memory.link` / `memory.graph`
 //! - `session.search`
 //! - `skill.list` / `skill.view` / `skill.manage`
 //! - `clarify`
 
 use crate::session_store::SessionStore;
 use async_trait::async_trait;
-use primecortex_memory::{MemoryStore, RecallQuery};
+use primecortex_memory::{MemoryStore, RecallQuery, RelationKind};
 use primecortex_skills::{SkillDocument, SkillRegistry};
 use primecortex_tools::{Tool, ToolContext, ToolRegistry};
 use primecortex_types::{
@@ -44,6 +44,12 @@ pub fn register_core_agent_tools(registry: &mut ToolRegistry, deps: &CoreToolDep
             store: Arc::clone(mem),
         }));
         registry.register(Arc::new(MemoryForgetTool {
+            store: Arc::clone(mem),
+        }));
+        registry.register(Arc::new(MemoryLinkTool {
+            store: Arc::clone(mem),
+        }));
+        registry.register(Arc::new(MemoryGraphTool {
             store: Arc::clone(mem),
         }));
     }
@@ -260,6 +266,155 @@ impl Tool for MemoryForgetTool {
         Ok(ToolOutput::ok(
             serde_json::json!({ "id": id_str, "deleted": deleted }),
         ))
+    }
+}
+
+/// `memory.link` — connect two memory entries in the knowledge graph.
+pub struct MemoryLinkTool {
+    store: Arc<Mutex<MemoryStore>>,
+}
+
+#[async_trait]
+impl Tool for MemoryLinkTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "memory.link".to_owned(),
+            description: "Link two memory entries in the persistent knowledge graph (`supports`, `contradicts`, `supersedes`, `derived_from`, `extends`)."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "entry_id": {"type": "string", "description": "Source memory UUID."},
+                    "relation": {"type": "string", "enum": ["supports", "contradicts", "supersedes", "derived_from", "extends"], "description": "Graph edge kind."},
+                    "target_id": {"type": "string", "description": "Target memory UUID."},
+                    "weight": {"type": "number", "description": "Optional edge weight 0..1 (default 1.0)."}
+                },
+                "required": ["entry_id", "relation", "target_id"],
+                "additionalProperties": false
+            }),
+            requires_approval: false,
+            mutates: false,
+        }
+    }
+
+    async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let entry_id = arguments
+            .get("entry_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                PrimeCortexError::InvalidInput("memory.link requires `entry_id`".into())
+            })?;
+        let target_id = arguments
+            .get("target_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                PrimeCortexError::InvalidInput("memory.link requires `target_id`".into())
+            })?;
+        let rel_str = arguments
+            .get("relation")
+            .and_then(|v| v.as_str())
+            .unwrap_or("supports");
+        let relation = RelationKind::from_str_lossy(rel_str);
+        let weight = arguments
+            .get("weight")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0) as f32;
+        let guard = self
+            .store
+            .lock()
+            .map_err(|_| PrimeCortexError::Storage("memory store lock poisoned".into()))?;
+        guard.add_relation(entry_id, relation, target_id, weight)?;
+        Ok(ToolOutput::ok(serde_json::json!({
+            "linked": true,
+            "entry_id": entry_id,
+            "relation": relation.as_str(),
+            "target_id": target_id,
+            "weight": weight,
+        })))
+    }
+}
+
+/// `memory.graph` — inspect outgoing/incoming knowledge graph relations for a memory entry (or recent entries).
+pub struct MemoryGraphTool {
+    store: Arc<Mutex<MemoryStore>>,
+}
+
+#[async_trait]
+impl Tool for MemoryGraphTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "memory.graph".to_owned(),
+            description: "Inspect knowledge graph relations (`relations_of` and `relations_to`) for a memory `id`, or list recent entries with their graph edges."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "Optional memory UUID to inspect."},
+                    "limit": {"type": "integer", "description": "Max recent entries when `id` is omitted (default 15, max 50)."}
+                },
+                "additionalProperties": false
+            }),
+            requires_approval: false,
+            mutates: false,
+        }
+    }
+
+    async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let guard = self
+            .store
+            .lock()
+            .map_err(|_| PrimeCortexError::Storage("memory store lock poisoned".into()))?;
+        if let Some(id) = arguments
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let outgoing = guard.relations_of(id)?;
+            let incoming = guard.relations_to(id)?;
+            let map_rel = |r: &primecortex_memory::Relation| {
+                serde_json::json!({
+                    "entry_id": r.entry_id,
+                    "relation": r.relation.as_str(),
+                    "target_id": r.target_id,
+                    "weight": r.weight,
+                })
+            };
+            return Ok(ToolOutput::ok(serde_json::json!({
+                "id": id,
+                "outgoing": outgoing.iter().map(map_rel).collect::<Vec<_>>(),
+                "incoming": incoming.iter().map(map_rel).collect::<Vec<_>>(),
+            })));
+        }
+        let limit = arguments
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(15)
+            .clamp(1, 50) as usize;
+        let recent = guard.recent_entries(limit)?;
+        let mut nodes = Vec::with_capacity(recent.len());
+        for entry in recent {
+            let eid = entry.id.to_string();
+            let outgoing = guard.relations_of(&eid).unwrap_or_default();
+            let incoming = guard.relations_to(&eid).unwrap_or_default();
+            nodes.push(serde_json::json!({
+                "id": eid,
+                "kind": format!("{:?}", entry.kind).to_lowercase(),
+                "text": entry.text,
+                "tags": entry.tags,
+                "outgoing_count": outgoing.len(),
+                "incoming_count": incoming.len(),
+            }));
+        }
+        Ok(ToolOutput::ok(serde_json::json!({
+            "nodes": nodes,
+            "count": nodes.len(),
+        })))
     }
 }
 
@@ -667,6 +822,8 @@ mod tests {
             "memory.recall",
             "memory.add",
             "memory.forget",
+            "memory.link",
+            "memory.graph",
             "session.search",
             "skill.list",
             "skill.view",
@@ -689,6 +846,58 @@ mod tests {
             .expect("add");
         let id = add.content["id"].as_str().unwrap().to_owned();
 
+        let rec_before = reg
+            .dispatch(
+                &ctx(),
+                &primecortex_types::ToolCall {
+                    id: "1a".into(),
+                    name: "memory.recall".into(),
+                    arguments: serde_json::json!({"query": "cargo check"}),
+                },
+            )
+            .await
+            .expect("recall before link");
+        assert_eq!(rec_before.content["count"], serde_json::json!(1));
+
+        let add2 = reg
+            .dispatch(
+                &ctx(),
+                &primecortex_types::ToolCall {
+                    id: "1b".into(),
+                    name: "memory.add".into(),
+                    arguments: serde_json::json!({"text": "Run clippy -D warnings before push", "kind": "procedure"}),
+                },
+            )
+            .await
+            .expect("add2");
+        let id2 = add2.content["id"].as_str().unwrap().to_owned();
+
+        let linked = reg
+            .dispatch(
+                &ctx(),
+                &primecortex_types::ToolCall {
+                    id: "1c".into(),
+                    name: "memory.link".into(),
+                    arguments: serde_json::json!({"entry_id": id2, "relation": "extends", "target_id": id}),
+                },
+            )
+            .await
+            .expect("link");
+        assert_eq!(linked.content["linked"], serde_json::json!(true));
+
+        let graph = reg
+            .dispatch(
+                &ctx(),
+                &primecortex_types::ToolCall {
+                    id: "1d".into(),
+                    name: "memory.graph".into(),
+                    arguments: serde_json::json!({"id": id}),
+                },
+            )
+            .await
+            .expect("graph");
+        assert_eq!(graph.content["incoming"].as_array().unwrap().len(), 1);
+
         let rec = reg
             .dispatch(
                 &ctx(),
@@ -700,7 +909,7 @@ mod tests {
             )
             .await
             .expect("recall");
-        assert_eq!(rec.content["count"], serde_json::json!(1));
+        assert_eq!(rec.content["count"], serde_json::json!(2));
 
         let forget = reg
             .dispatch(

@@ -16,7 +16,7 @@ use crate::openai_compatible::{OpenAiCompatibleConfig, OpenAiCompatibleProvider}
 use crate::probe::{probe_ollama, probe_openai_models};
 use crate::responses::{ResponsesConfig, ResponsesProvider};
 use crate::retry::RetryConfig;
-use crate::routing::WireKind;
+pub use crate::routing::WireKind;
 use primecortex_types::{PrimeCortexError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -548,6 +548,41 @@ const fn default_true() -> bool {
     true
 }
 
+/// One user-defined custom provider saved inside `<data-dir>/providers.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomProviderSpec {
+    /// Stable slug (`my-vllm`, `local-proxy`, ...).
+    pub id: String,
+    /// Display name shown in TUI/Web.
+    pub name: String,
+    /// Wire protocol spoken (`chat_completions`, `responses`, `messages`, `gemini`).
+    #[serde(default)]
+    pub wire: WireKind,
+    /// Endpoint base URL (e.g. `http://127.0.0.1:8000/v1`).
+    pub base_url: String,
+    /// Optional API key.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub api_key: String,
+    /// Default model ID.
+    pub default_model: String,
+    /// Enabled flag.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Resolved provider configuration ready to instantiate a [`Provider`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedProvider {
+    pub id: String,
+    pub name: String,
+    pub wire: WireKind,
+    pub api_key: String,
+    pub base_url: String,
+    pub model: String,
+    pub region: Option<String>,
+    pub is_custom: bool,
+}
+
 /// Persisted credential & UI preference document (`<data-dir>/providers.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProvidersConfig {
@@ -563,6 +598,9 @@ pub struct ProvidersConfig {
     /// Saved provider credentials/overrides keyed by catalog ID.
     #[serde(default)]
     pub providers: BTreeMap<String, SavedProviderEntry>,
+    /// User-defined custom endpoints keyed by custom slug.
+    #[serde(default)]
+    pub custom_providers: BTreeMap<String, CustomProviderSpec>,
 }
 
 impl ProvidersConfig {
@@ -648,15 +686,62 @@ impl ProvidersConfig {
         Ok(spec)
     }
 
-    /// Remove stored credentials for a provider.
+    /// Save or update a named custom provider and optionally set it active.
+    pub fn save_custom_provider(
+        &mut self,
+        mut custom: CustomProviderSpec,
+        activate: bool,
+    ) -> Result<()> {
+        let slug = custom.id.trim().to_ascii_lowercase();
+        if slug.is_empty()
+            || !slug
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "invalid custom provider slug `{}` (use a-z, 0-9, -, _)",
+                custom.id
+            )));
+        }
+        if custom.base_url.trim().is_empty() {
+            return Err(PrimeCortexError::InvalidInput(
+                "custom provider requires a non-empty base_url".into(),
+            ));
+        }
+        if custom.default_model.trim().is_empty() {
+            custom.default_model = "default".to_owned();
+        }
+        if custom.name.trim().is_empty() {
+            custom.name = slug.clone();
+        }
+        custom.id = slug.clone();
+        custom.base_url = custom.base_url.trim().to_owned();
+        custom.api_key = custom.api_key.trim().to_owned();
+        custom.default_model = custom.default_model.trim().to_owned();
+        custom.enabled = true;
+        if activate {
+            self.active_provider = Some(slug.clone());
+            self.active_model = Some(custom.default_model.clone());
+        }
+        self.custom_providers.insert(slug, custom);
+        Ok(())
+    }
+
+    /// Remove stored credentials for a built-in or custom provider.
     pub fn remove_provider(&mut self, id: &str) -> bool {
         let canonical = find_provider(id).map_or(id, |s| s.id);
-        let removed = self.providers.remove(canonical).is_some();
-        if self.active_provider.as_deref() == Some(canonical) {
+        let removed_builtin = self.providers.remove(canonical).is_some();
+        let removed_custom = self
+            .custom_providers
+            .remove(&id.trim().to_ascii_lowercase())
+            .is_some();
+        if self.active_provider.as_deref() == Some(canonical)
+            || self.active_provider.as_deref() == Some(id.trim())
+        {
             self.active_provider = None;
             self.active_model = None;
         }
-        removed
+        removed_builtin || removed_custom
     }
 
     /// Effective API key for `spec` (saved entry wins over env vars).
@@ -771,6 +856,199 @@ impl ProvidersConfig {
             }
         }
         None
+    }
+
+    /// Resolve active provider across both built-in catalog entries and user custom providers.
+    #[must_use]
+    pub fn resolve_active_any(&self, model_override: Option<&str>) -> Option<ResolvedProvider> {
+        if let Some(id) = self.active_provider.as_deref() {
+            if let Some(custom) = self.custom_providers.get(id)
+                && custom.enabled
+            {
+                let model = model_override
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| self.active_model.clone())
+                    .unwrap_or_else(|| custom.default_model.clone());
+                return Some(ResolvedProvider {
+                    id: custom.id.clone(),
+                    name: custom.name.clone(),
+                    wire: custom.wire,
+                    api_key: custom.api_key.clone(),
+                    base_url: custom.base_url.clone(),
+                    model,
+                    region: None,
+                    is_custom: true,
+                });
+            }
+            if let Some(spec) = find_provider(id) {
+                let key = self.effective_key(spec).unwrap_or_default();
+                if !key.is_empty() || spec.key_optional {
+                    let base_url = self.effective_base_url(spec);
+                    let model = model_override
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| self.effective_model(spec));
+                    let region = self.providers.get(spec.id).and_then(|s| s.region.clone());
+                    return Some(ResolvedProvider {
+                        id: spec.id.to_owned(),
+                        name: spec.name.to_owned(),
+                        wire: spec.wire,
+                        api_key: key,
+                        base_url,
+                        model,
+                        region,
+                        is_custom: false,
+                    });
+                }
+            }
+        }
+        if let Some((spec, key, base_url, model)) = self.resolve_active(model_override) {
+            let region = self.providers.get(spec.id).and_then(|s| s.region.clone());
+            return Some(ResolvedProvider {
+                id: spec.id.to_owned(),
+                name: spec.name.to_owned(),
+                wire: spec.wire,
+                api_key: key,
+                base_url,
+                model,
+                region,
+                is_custom: false,
+            });
+        }
+        for custom in self.custom_providers.values() {
+            if custom.enabled {
+                let model = model_override
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| custom.default_model.clone());
+                return Some(ResolvedProvider {
+                    id: custom.id.clone(),
+                    name: custom.name.clone(),
+                    wire: custom.wire,
+                    api_key: custom.api_key.clone(),
+                    base_url: custom.base_url.clone(),
+                    model,
+                    region: None,
+                    is_custom: true,
+                });
+            }
+        }
+        None
+    }
+
+    /// Resolve and instantiate any configured provider (built-in or custom) for `id`.
+    #[must_use]
+    pub fn build_provider_for(
+        &self,
+        id: &str,
+        model_override: Option<&str>,
+    ) -> Option<Arc<dyn Provider>> {
+        if let Some(custom) = self.custom_providers.get(id) {
+            let model = model_override
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| custom.default_model.clone());
+            return Some(build_provider_for_wire(
+                &custom.id,
+                custom.wire,
+                custom.api_key.clone(),
+                custom.base_url.clone(),
+                model,
+                None,
+            ));
+        }
+        let spec = find_provider(id)?;
+        let key = self
+            .effective_key(spec)
+            .or_else(|| spec.key_optional.then(String::new))?;
+        let base = self.effective_base_url(spec);
+        let model = model_override
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| self.effective_model(spec));
+        let region = self
+            .providers
+            .get(spec.id)
+            .and_then(|s| s.region.as_deref());
+        Some(build_catalog_provider(spec, key, base, model, region))
+    }
+
+    /// Fetch models for any built-in or custom provider ID (free `GET /models` or static list).
+    pub async fn fetch_models_for(&self, id: &str) -> Result<Vec<String>> {
+        if let Some(custom) = self.custom_providers.get(id) {
+            return match custom.wire {
+                WireKind::ChatCompletions | WireKind::Responses => {
+                    probe_openai_models(&custom.base_url, &custom.api_key).await
+                }
+                _ => Ok(vec![custom.default_model.clone()]),
+            };
+        }
+        let spec = find_provider(id)
+            .ok_or_else(|| PrimeCortexError::NotFound(format!("unknown provider `{id}`")))?;
+        let key = self.effective_key(spec).unwrap_or_default();
+        let base = self.effective_base_url(spec);
+        fetch_catalog_models(spec, &key, &base).await
+    }
+}
+
+/// Build a concrete [`Provider`] directly from wire + credentials.
+#[must_use]
+pub fn build_provider_for_wire(
+    slug: &str,
+    wire: WireKind,
+    api_key: String,
+    base_url: String,
+    model: String,
+    region: Option<&str>,
+) -> Arc<dyn Provider> {
+    match wire {
+        WireKind::Messages => Arc::new(AnthropicProvider::new(AnthropicConfig {
+            base_url,
+            api_key,
+            model,
+            slug: slug.to_owned(),
+            retry: RetryConfig::default(),
+        })),
+        WireKind::Responses => Arc::new(ResponsesProvider::new(ResponsesConfig {
+            base_url,
+            api_key,
+            model,
+            slug: slug.to_owned(),
+            retry: RetryConfig::default(),
+        })),
+        WireKind::Gemini => Arc::new(GeminiProvider::new(GeminiConfig {
+            base_url,
+            api_key,
+            model,
+            slug: slug.to_owned(),
+            retry: RetryConfig::default(),
+        })),
+        WireKind::Bedrock => {
+            let mut bcfg = BedrockConfig::from_env(model);
+            bcfg.slug = slug.to_owned();
+            if let Some(r) = region.filter(|r| !r.trim().is_empty()) {
+                bcfg.region = r.to_owned();
+            }
+            if !base_url.trim().is_empty() {
+                bcfg.base_url = Some(base_url);
+            }
+            Arc::new(BedrockProvider::new(bcfg))
+        }
+        WireKind::ChatCompletions | WireKind::Fake => {
+            Arc::new(OpenAiCompatibleProvider::new(OpenAiCompatibleConfig {
+                base_url,
+                api_key,
+                model,
+                slug: slug.to_owned(),
+                retry: RetryConfig::default(),
+            }))
+        }
     }
 }
 
@@ -938,5 +1216,31 @@ mod tests {
 
         assert!(loaded.clone().remove_provider("openrouter"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_provider_roundtrip_and_resolve_any() {
+        let mut cfg = ProvidersConfig::default();
+        cfg.save_custom_provider(
+            CustomProviderSpec {
+                id: "my-vllm".to_owned(),
+                name: "Local vLLM".to_owned(),
+                wire: WireKind::ChatCompletions,
+                base_url: "http://127.0.0.1:8000/v1".to_owned(),
+                api_key: String::new(),
+                default_model: "qwen3-coder".to_owned(),
+                enabled: true,
+            },
+            true,
+        )
+        .expect("save custom");
+        let resolved = cfg.resolve_active_any(None).expect("resolve custom");
+        assert!(resolved.is_custom);
+        assert_eq!(resolved.id, "my-vllm");
+        assert_eq!(resolved.base_url, "http://127.0.0.1:8000/v1");
+        assert_eq!(resolved.model, "qwen3-coder");
+        assert!(cfg.build_provider_for("my-vllm", None).is_some());
+        assert!(cfg.remove_provider("my-vllm"));
+        assert!(cfg.resolve_active_any(None).is_none());
     }
 }

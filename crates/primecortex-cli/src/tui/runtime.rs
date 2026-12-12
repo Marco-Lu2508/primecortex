@@ -12,14 +12,14 @@ use primecortex_core::{Agent, AsyncApprover, SessionSink, SessionStore, TurnObse
 use primecortex_memory::MemoryStore;
 use primecortex_orchestrate::PluginStore;
 use primecortex_provider::catalog::{
-    PROVIDER_CATALOG, ProvidersConfig, fetch_catalog_models, find_provider, mask_key,
+    CustomProviderSpec, PROVIDER_CATALOG, ProvidersConfig, WireKind, find_provider, mask_key,
 };
 use primecortex_skills::SkillRegistry;
 use primecortex_tools::McpConfig;
 use primecortex_types::{MemoryEntry, MemoryKind, Message, Session, SessionId};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -69,6 +69,19 @@ impl TurnObserver for ChannelObserver {
         let _ = self
             .tx
             .try_send(WorkerMsg::Event(TurnEvent::ThinkingDelta(delta.to_owned())));
+    }
+
+    fn on_tool_result(&self, tool: &str, _is_error: bool, output_preview: &str) {
+        let _ = self.tx.try_send(WorkerMsg::Event(TurnEvent::ToolOutput {
+            name: tool.to_owned(),
+            output: output_preview.to_owned(),
+        }));
+    }
+
+    fn on_steer_applied(&self, steer_text: &str) {
+        let _ = self.tx.try_send(WorkerMsg::Event(TurnEvent::SteerApplied(
+            steer_text.to_owned(),
+        )));
     }
 }
 
@@ -166,6 +179,7 @@ pub struct TuiRuntime {
     history: Vec<Message>,
     pending_responder: Option<oneshot::Sender<bool>>,
     turn_cancel: Option<CancellationToken>,
+    steer_queue: Option<Arc<Mutex<VecDeque<String>>>>,
     tx: mpsc::Sender<WorkerMsg>,
     rx: mpsc::Receiver<WorkerMsg>,
     quit_requested: bool,
@@ -202,6 +216,7 @@ impl TuiRuntime {
             history: initial_history,
             pending_responder: None,
             turn_cancel: None,
+            steer_queue: None,
             tx,
             rx,
             quit_requested: false,
@@ -330,6 +345,7 @@ impl TuiRuntime {
             } => {
                 self.history = history;
                 self.turn_cancel = None;
+                self.steer_queue = None;
                 if ok {
                     self.state.apply_event(TurnEvent::TurnFinished { summary });
                 } else {
@@ -347,6 +363,16 @@ impl TuiRuntime {
         for effect in effects {
             match effect {
                 Effect::SubmitTurn(text) => self.spawn_turn(text),
+                Effect::SteerTurn(text) => {
+                    if let Some(q) = &self.steer_queue
+                        && let Ok(mut guard) = q.lock()
+                    {
+                        guard.push_back(text);
+                    } else {
+                        self.state
+                            .apply_event(TurnEvent::Notice("no active turn to steer".to_owned()));
+                    }
+                }
                 Effect::CancelTurn => {
                     if let Some(token) = self.turn_cancel.take() {
                         token.cancel();
@@ -526,6 +552,38 @@ impl TuiRuntime {
                         let _ = cfg.save(dir);
                     }
                 }
+                Effect::SaveCustomProvider {
+                    id,
+                    name,
+                    wire,
+                    base_url,
+                    api_key,
+                    default_model,
+                } => self.save_custom_provider(id, name, wire, base_url, api_key, default_model),
+                Effect::PluginCreate { name, description } => {
+                    if let Some(dir) = &self.data_dir {
+                        match PluginStore::create_custom(dir, &name, &description) {
+                            Ok(m) => {
+                                self.state.modal_status = format!("created plugin `{}`", m.name);
+                            }
+                            Err(e) => {
+                                self.state.modal_status = format!("plugin error: {e}");
+                            }
+                        }
+                        self.refresh_hub_data();
+                    }
+                }
+                Effect::McpAddServer {
+                    name,
+                    command_or_url,
+                } => self.add_mcp_server(name, command_or_url),
+                Effect::ScheduleAddJob {
+                    label,
+                    cron,
+                    prompt,
+                } => self.add_schedule_job(label, cron, prompt),
+                Effect::LoadFilePreview(path) => self.load_file_preview(&path),
+                Effect::ExportTranscript => self.export_transcript(),
                 Effect::Quit => {
                     self.quit_requested = true;
                     if let Some(token) = self.turn_cancel.take() {
@@ -580,6 +638,190 @@ impl TuiRuntime {
         }
     }
 
+    fn save_custom_provider(
+        &mut self,
+        id: String,
+        name: String,
+        wire: String,
+        base_url: String,
+        api_key: String,
+        default_model: String,
+    ) {
+        let Some(dir) = &self.data_dir else {
+            return;
+        };
+        let wire_kind = match wire.as_str() {
+            "responses" => WireKind::Responses,
+            "messages" => WireKind::Messages,
+            "gemini" => WireKind::Gemini,
+            _ => WireKind::ChatCompletions,
+        };
+        let mut cfg = ProvidersConfig::load(dir).unwrap_or_default();
+        let spec = CustomProviderSpec {
+            id: id.clone(),
+            name,
+            wire: wire_kind,
+            base_url,
+            api_key: api_key.clone(),
+            default_model: default_model.clone(),
+            enabled: true,
+        };
+        match cfg.save_custom_provider(spec, true) {
+            Ok(()) => {
+                if let Err(e) = cfg.save(dir) {
+                    self.state.apply_event(TurnEvent::Notice(format!(
+                        "save providers.json failed: {e}"
+                    )));
+                    return;
+                }
+                self.provider_override = Some(id.clone());
+                self.model_override = Some(default_model.clone());
+                self.current_session.provider = id.clone();
+                self.current_session.model = default_model.clone();
+                self.state.provider_slug = id;
+                self.state.provider_key_status = if api_key.is_empty() {
+                    "custom".to_owned()
+                } else {
+                    "saved".to_owned()
+                };
+                self.state.model = default_model;
+                self.state.modal_status = "custom provider saved & activated".to_owned();
+                self.refresh_hub_data();
+            }
+            Err(e) => {
+                self.state
+                    .apply_event(TurnEvent::Notice(format!("custom provider error: {e}")));
+            }
+        }
+    }
+
+    fn add_mcp_server(&mut self, name: String, command_or_url: String) {
+        let Some(dir) = &self.data_dir else {
+            return;
+        };
+        let slug = name.trim().replace(' ', "-");
+        if slug.is_empty() {
+            return;
+        }
+        let path = dir.join("mcp.toml");
+        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let entry =
+            if command_or_url.starts_with("http://") || command_or_url.starts_with("https://") {
+                format!("\n[servers.{slug}]\nurl = {:?}\n", command_or_url)
+            } else {
+                let mut parts = command_or_url.split_whitespace();
+                let cmd = parts.next().unwrap_or("");
+                let args: Vec<&str> = parts.collect();
+                format!("\n[servers.{slug}]\ncommand = {cmd:?}\nargs = {args:?}\n")
+            };
+        let mut next = existing;
+        next.push_str(&entry);
+        match std::fs::write(&path, next) {
+            Ok(()) => {
+                self.state.modal_status = format!("added MCP `{slug}` to mcp.toml");
+                self.refresh_hub_data();
+            }
+            Err(e) => {
+                self.state.modal_status = format!("mcp save error: {e}");
+            }
+        }
+    }
+
+    fn add_schedule_job(&mut self, label: String, cron: String, prompt: String) {
+        let Some(dir) = &self.data_dir else {
+            return;
+        };
+        let path = dir.join("schedule.json");
+        let mut doc: serde_json::Value = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| serde_json::json!({ "jobs": [] }));
+        if let Some(arr) = doc.get_mut("jobs").and_then(|j| j.as_array_mut()) {
+            arr.push(serde_json::json!({
+                "id": uuid::Uuid::new_v4().to_string(),
+                "label": label,
+                "cron": cron,
+                "timezone": "UTC",
+                "prompt": prompt,
+                "last_status": "scheduled"
+            }));
+        }
+        match serde_json::to_string_pretty(&doc).map(|s| std::fs::write(&path, s)) {
+            Ok(Ok(())) => {
+                self.state.modal_status = format!("added cron job `{label}`");
+                self.refresh_hub_data();
+            }
+            Ok(Err(e)) => self.state.modal_status = format!("schedule write error: {e}"),
+            Err(e) => self.state.modal_status = format!("schedule json error: {e}"),
+        }
+    }
+
+    fn load_file_preview(&mut self, rel: &str) {
+        let base = std::path::Path::new(&self.cwd);
+        let full = base.join(rel);
+        let content = match std::fs::read(&full) {
+            Ok(bytes) => {
+                let slice = &bytes[..bytes.len().min(16_384)];
+                String::from_utf8_lossy(slice).into_owned()
+            }
+            Err(e) => format!("failed to read {}: {e}", full.display()),
+        };
+        let git_status = std::process::Command::new("git")
+            .args(["status", "-s"])
+            .current_dir(base)
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        self.state.apply_event(TurnEvent::FilePreviewLoaded {
+            path: rel.to_owned(),
+            content,
+            git_status,
+        });
+    }
+
+    fn export_transcript(&mut self) {
+        let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+        let fname = format!("primecortex-transcript-{ts}.md");
+        let path = std::path::Path::new(&self.cwd).join(&fname);
+        let mut md = format!(
+            "# PrimeCortex Transcript\n\nModel: `{}` ({})\n\n",
+            self.state.model, self.state.provider_slug
+        );
+        for line in &self.state.lines {
+            match line {
+                super::state::TranscriptLine::User(t) => {
+                    md.push_str("## User\n\n");
+                    md.push_str(t);
+                    md.push_str("\n\n");
+                }
+                super::state::TranscriptLine::Assistant(t) => {
+                    md.push_str("## Assistant\n\n");
+                    md.push_str(t);
+                    md.push_str("\n\n");
+                }
+                super::state::TranscriptLine::Tool { name, status, args } => {
+                    md.push_str(&format!("- Tool `{name}` [{status}]: `{args}`\n"));
+                }
+                super::state::TranscriptLine::Thinking(t) => {
+                    md.push_str(&format!("> thinking: {t}\n\n"));
+                }
+                super::state::TranscriptLine::System(t) => {
+                    md.push_str(&format!("_{t}_\n\n"));
+                }
+            }
+        }
+        match std::fs::write(&path, md) {
+            Ok(()) => self.state.apply_event(TurnEvent::Notice(format!(
+                "exported transcript to {}",
+                path.display()
+            ))),
+            Err(e) => self
+                .state
+                .apply_event(TurnEvent::Notice(format!("export failed: {e}"))),
+        }
+    }
+
     fn remove_provider(&mut self, id: String) {
         let Some(dir) = &self.data_dir else {
             return;
@@ -610,32 +852,29 @@ impl TuiRuntime {
             cfg.active_model = Some(model);
             if let Some(spec) = find_provider(&provider_id) {
                 self.state.provider_key_status = cfg.status_label(spec).to_owned();
+            } else if cfg.custom_providers.contains_key(&provider_id) {
+                self.state.provider_key_status = "custom".to_owned();
             }
             let _ = cfg.save(dir);
         }
     }
 
     fn spawn_fetch_models(&self, provider_id: String) {
-        let Some(spec) = find_provider(&provider_id) else {
-            return;
-        };
         let cfg = self
             .data_dir
             .as_deref()
             .and_then(|d| ProvidersConfig::load(d).ok())
             .unwrap_or_default();
-        let key = cfg.effective_key(spec).unwrap_or_default();
-        let base_url = cfg.effective_base_url(spec);
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let msg = match fetch_catalog_models(spec, &key, &base_url).await {
+            let msg = match cfg.fetch_models_for(&provider_id).await {
                 Ok(models) => TurnEvent::LiveModelsFetched {
-                    provider_id: spec.id.to_owned(),
+                    provider_id,
                     models,
                     error: None,
                 },
                 Err(e) => TurnEvent::LiveModelsFetched {
-                    provider_id: spec.id.to_owned(),
+                    provider_id,
                     models: Vec::new(),
                     error: Some(e.to_string()),
                 },
@@ -649,27 +888,46 @@ impl TuiRuntime {
             return;
         };
         let cfg = ProvidersConfig::load(&dir).unwrap_or_default();
-        let providers: Vec<TuiProviderItem> = PROVIDER_CATALOG
-            .iter()
-            .map(|spec| {
-                let status = cfg.status_label(spec).to_owned();
-                let key = cfg.effective_key(spec).unwrap_or_default();
-                TuiProviderItem {
-                    id: spec.id.to_owned(),
-                    name: spec.name.to_owned(),
-                    category: spec.category.label().to_owned(),
-                    wire: spec.wire.as_str().to_owned(),
-                    status,
-                    masked_key: mask_key(&key),
-                    base_url: cfg.effective_base_url(spec),
-                    default_model: cfg.effective_model(spec),
-                    note: spec.note.to_owned(),
-                    active: self.state.provider_slug == spec.id
-                        || cfg.active_provider.as_deref() == Some(spec.id),
-                    key_optional: spec.key_optional,
-                }
+        let mut providers: Vec<TuiProviderItem> = cfg
+            .custom_providers
+            .values()
+            .map(|c| TuiProviderItem {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                category: "Custom".to_owned(),
+                wire: c.wire.as_str().to_owned(),
+                status: if c.api_key.is_empty() {
+                    "local".to_owned()
+                } else {
+                    "saved".to_owned()
+                },
+                masked_key: mask_key(&c.api_key),
+                base_url: c.base_url.clone(),
+                default_model: c.default_model.clone(),
+                note: "User custom endpoint".to_owned(),
+                active: self.state.provider_slug == c.id
+                    || cfg.active_provider.as_deref() == Some(c.id.as_str()),
+                key_optional: true,
             })
             .collect();
+        providers.extend(PROVIDER_CATALOG.iter().map(|spec| {
+            let status = cfg.status_label(spec).to_owned();
+            let key = cfg.effective_key(spec).unwrap_or_default();
+            TuiProviderItem {
+                id: spec.id.to_owned(),
+                name: spec.name.to_owned(),
+                category: spec.category.label().to_owned(),
+                wire: spec.wire.as_str().to_owned(),
+                status,
+                masked_key: mask_key(&key),
+                base_url: cfg.effective_base_url(spec),
+                default_model: cfg.effective_model(spec),
+                note: spec.note.to_owned(),
+                active: self.state.provider_slug == spec.id
+                    || cfg.active_provider.as_deref() == Some(spec.id),
+                key_optional: spec.key_optional,
+            }
+        }));
 
         // Plugins: installed/bundled merged with curated catalog
         let installed_plugins = PluginStore::list(&dir).unwrap_or_default();
@@ -819,6 +1077,9 @@ impl TuiRuntime {
             mcp_servers,
             schedules,
         });
+        let files = collect_workspace_files(std::path::Path::new(&self.cwd), 400);
+        self.state
+            .apply_event(TurnEvent::WorkspaceFilesLoaded(files));
     }
 
     fn load_session(&mut self, id: SessionId) {
@@ -880,7 +1141,10 @@ impl TuiRuntime {
 
     fn spawn_turn(&mut self, text: String) {
         let session = self.current_session.clone();
-        let agent = (self.agent_factory)(session.clone(), self.tx.clone());
+        let steer_queue = Arc::new(Mutex::new(VecDeque::new()));
+        self.steer_queue = Some(Arc::clone(&steer_queue));
+        let agent =
+            (self.agent_factory)(session.clone(), self.tx.clone()).with_steer_queue(steer_queue);
         let tx = self.tx.clone();
         let token = CancellationToken::new();
         self.turn_cancel = Some(token.clone());
@@ -922,6 +1186,34 @@ impl TuiRuntime {
                 .await;
         });
     }
+}
+
+fn collect_workspace_files(root: &std::path::Path, limit: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if matches!(name, ".git" | "target" | "node_modules" | ".venv" | "dist") {
+                continue;
+            }
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(rel) = p.strip_prefix(root) {
+                out.push(rel.to_string_lossy().into_owned());
+                if out.len() >= limit {
+                    out.sort();
+                    return out;
+                }
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 #[cfg(test)]

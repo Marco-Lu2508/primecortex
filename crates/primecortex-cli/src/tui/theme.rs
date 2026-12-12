@@ -175,6 +175,7 @@ pub enum TopMenuAction {
     Providers,
     Models,
     Hub,
+    Files,
     Tools,
     Theme,
     Help,
@@ -249,6 +250,8 @@ pub struct LayoutHitboxes {
     pub modal_rows: Vec<(Rect, usize)>,
     pub modal_fields: Vec<(Rect, usize)>,
     pub modal_buttons: Vec<(Rect, ModalButton)>,
+    pub autocomplete_rows: Vec<(Rect, usize)>,
+    pub tool_rows: Vec<(Rect, usize)>,
 }
 
 impl LayoutHitboxes {
@@ -271,6 +274,8 @@ impl LayoutHitboxes {
         self.modal_rows.clear();
         self.modal_fields.clear();
         self.modal_buttons.clear();
+        self.autocomplete_rows.clear();
+        self.tool_rows.clear();
     }
 }
 

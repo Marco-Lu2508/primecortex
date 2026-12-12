@@ -199,14 +199,25 @@
   .tok-str { color: #8ec9a4; }
   .tok-cm { color: #7c8596; font-style: italic; }
 
-  .tool-card, .task-card, .refine, .steer-card {
+  .tool-card, .task-card, .refine, .steer-card, .thinking-card {
     background: var(--bg-elev); border: 1px solid var(--border); border-left: 2px solid var(--accent);
     border-radius: 7px; padding: 7px 11px; font-family: var(--mono); font-size: 12px;
   }
+  .thinking-card { border-left-color: var(--muted); color: var(--muted); }
+  .thinking-card summary, .tool-card summary { cursor: pointer; font-weight: 500; color: var(--text); outline: none; }
   .tool-card.ok { border-left-color: var(--green); }
   .tool-card.err { border-left-color: var(--red); }
   .tool-head { font-weight: 500; color: var(--text); }
-  .tool-args { color: var(--text-dim); margin-top: 4px; white-space: pre-wrap; max-height: 120px; overflow: auto; }
+  .tool-args { color: var(--text-dim); margin-top: 4px; white-space: pre-wrap; max-height: 180px; overflow: auto; }
+  .tool-out { color: var(--muted); margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border); white-space: pre-wrap; max-height: 220px; overflow: auto; }
+  .files-split { display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 12px; min-height: 440px; }
+  .file-item { padding: 5px 8px; border-radius: 5px; cursor: pointer; font-family: var(--mono); font-size: 12px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .file-item:hover, .file-item.active { background: var(--bg-hover); color: var(--text); }
+  .prov-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
+  .prov-card { background: var(--bg-elev); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; cursor: pointer; display: flex; flex-direction: column; gap: 4px; }
+  .prov-card:hover { border-color: var(--border-strong); background: var(--bg-hover); }
+  .prov-card.active { border-color: var(--accent); background: var(--accent-soft); }
+  .top-select { height: 28px; width: auto; max-width: 210px; font-size: 12px; padding: 0 8px; background: var(--bg-elev); }
   .approval {
     background: var(--accent-soft); border: 1px solid color-mix(in oklab, var(--accent) 40%, transparent);
     border-radius: 8px; padding: 10px 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
@@ -273,6 +284,14 @@
       <svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
       <span>Chat</span>
     </button>
+    <button class="rail-btn" data-view="files" title="Workspace Files & Git">
+      <svg viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+      <span>Files</span>
+    </button>
+    <button class="rail-btn" data-view="providers" title="Providers & Models">
+      <svg viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
+      <span>Models</span>
+    </button>
     <button class="rail-btn" data-view="teams" title="Teams">
       <svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
       <span>Teams</span>
@@ -327,10 +346,19 @@
           <svg viewBox="0 0 24 24"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
         </button>
         <span class="topbar-title">PrimeCortex</span>
-        <span class="meta-pill" id="model-pill">model: default</span>
+        <button id="provider-pill" class="meta-pill" type="button" style="cursor:pointer;" title="Switch provider">provider: default</button>
+        <select id="model-select" class="input top-select" title="Active model"></select>
+        <span class="meta-pill" id="model-pill" style="display:none;">model: default</span>
         <span class="meta-pill" id="session-pill">draft</span>
       </div>
       <div class="topbar-right">
+        <select id="theme-select" class="input top-select" title="Color theme">
+          <option value="copper-graphite">Copper Graphite</option>
+          <option value="tokyo-night">Tokyo Night</option>
+          <option value="catppuccin-mocha">Catppuccin Mocha</option>
+          <option value="gruvbox-dark">Gruvbox Dark</option>
+          <option value="monochrome">Monochrome</option>
+        </select>
         <button id="otel-btn" class="btn secondary" type="button" title="Inspect session OTel trace">
           <svg viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
           OTel
@@ -372,6 +400,69 @@
           </button>
           <button id="send" class="btn accent" type="submit">Send</button>
         </form>
+      </div>
+    </section>
+
+    <section id="view-files" class="view">
+      <div class="panel-scroll">
+        <div class="card">
+          <h3>Workspace Explorer &amp; Git Status <button id="files-refresh" class="btn secondary" type="button">Reload</button></h3>
+          <div class="row">
+            <input id="files-filter" class="input" placeholder="Filter workspace files...">
+            <button id="file-insert-ref" class="btn accent" type="button">Insert @file in chat</button>
+          </div>
+          <div class="files-split">
+            <div id="files-list" style="overflow:auto;border:1px solid var(--border);border-radius:7px;padding:6px;background:var(--bg-rail);max-height:480px;">Loading...</div>
+            <div style="display:flex;flex-direction:column;gap:8px;min-width:0;">
+              <pre id="git-status-box" class="mono" style="margin:0;padding:8px 10px;background:var(--bg-rail);border:1px solid var(--border);border-radius:7px;max-height:110px;overflow:auto;"></pre>
+              <pre id="file-preview-box" class="mono" style="margin:0;padding:10px 12px;background:var(--bg-rail);border:1px solid var(--border);border-radius:7px;flex:1;overflow:auto;max-height:360px;">Select a file to inspect.</pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-providers" class="view">
+      <div class="panel-scroll">
+        <div class="grid-2">
+          <div class="card">
+            <h3>Connect built-in provider</h3>
+            <div class="row">
+              <input id="prov-id" class="input" placeholder="Provider slug (e.g. openrouter, anthropic, groq)">
+              <button id="prov-fetch-models" class="btn secondary" type="button">Fetch /models</button>
+            </div>
+            <input id="prov-key" class="input" type="password" placeholder="API Key (stored 0600 locally; blank keeps existing)">
+            <input id="prov-url" class="input" placeholder="Base URL override (optional)">
+            <input id="prov-model" class="input" placeholder="Default model ID">
+            <div class="row">
+              <button id="prov-save" class="btn accent" type="button">Save &amp; Activate</button>
+              <span id="prov-status" class="hint"></span>
+            </div>
+          </div>
+          <div class="card">
+            <h3>Add simple custom endpoint</h3>
+            <div class="row">
+              <input id="cust-id" class="input" placeholder="Slug (e.g. my-vllm, llama-local)">
+              <select id="cust-wire" class="input">
+                <option value="chat_completions">OpenAI Chat (/v1/chat/completions)</option>
+                <option value="responses">OpenAI Responses (/v1/responses)</option>
+                <option value="messages">Anthropic Messages (/v1/messages)</option>
+                <option value="gemini">Google Gemini</option>
+              </select>
+            </div>
+            <input id="cust-url" class="input" placeholder="Base URL (e.g. http://127.0.0.1:8000/v1)">
+            <div class="row">
+              <input id="cust-key" class="input" type="password" placeholder="API Key (optional)">
+              <input id="cust-model" class="input" placeholder="Default model">
+            </div>
+            <button id="cust-save" class="btn accent" type="button">Save Custom Provider</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3>All 28 OpenCode + custom providers</h3>
+          <input id="prov-filter" class="input" placeholder="Search providers...">
+          <div id="providers-grid" class="prov-grid">Loading...</div>
+        </div>
       </div>
     </section>
 
@@ -459,6 +550,22 @@
             <div id="memory-list" class="hint">Loading...</div>
           </div>
         </div>
+        <div class="card">
+          <h3>Knowledge Graph relations <button id="graph-refresh" class="btn secondary" type="button">Reload Graph</button></h3>
+          <div class="row">
+            <input id="link-from" class="input" placeholder="From memory ID">
+            <select id="link-kind" class="input">
+              <option value="supports">supports</option>
+              <option value="contradicts">contradicts</option>
+              <option value="supersedes">supersedes</option>
+              <option value="derived_from">derived_from</option>
+              <option value="extends">extends</option>
+            </select>
+            <input id="link-to" class="input" placeholder="To memory ID">
+            <button id="link-save" class="btn accent" type="button">Link nodes</button>
+          </div>
+          <div id="graph-list" class="hint">Click Reload Graph to view edges.</div>
+        </div>
       </div>
     </section>
 
@@ -471,8 +578,10 @@
             <button id="skill-save" class="btn accent" type="button">Save skill</button>
           </div>
           <div class="card">
-            <h3>Installed skills</h3>
+            <h3>Installed skills &amp; catalog templates</h3>
             <div id="skills-list" class="hint">Loading...</div>
+            <h4 style="margin:8px 0 0;font-size:12.5px;color:var(--muted);">Curated skill templates</h4>
+            <div id="skills-catalog" class="hint">Loading...</div>
           </div>
         </div>
       </div>
@@ -481,7 +590,15 @@
     <section id="view-plugins" class="view">
       <div class="panel-scroll">
         <div class="card">
-          <h3>Installed and bundled plugins</h3>
+          <h3>Create custom plugin</h3>
+          <div class="row">
+            <input id="plug-name" class="input" placeholder="Plugin slug (e.g. my-workflow)">
+            <input id="plug-desc" class="input" placeholder="Short description">
+            <button id="plug-create" class="btn accent" type="button">Create</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Installed, bundled &amp; catalog plugins</h3>
           <div id="plugins-list" class="hint">Loading...</div>
         </div>
       </div>
@@ -567,9 +684,11 @@ for (const btn of document.querySelectorAll(".rail-btn")) {
     document.querySelectorAll(".rail-btn").forEach((b) => b.classList.toggle("active", b === btn));
     document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + target));
     $("drawer").classList.remove("open");
+    if (target === "files") loadWorkspaceFiles();
+    if (target === "providers") loadProviders();
     if (target === "teams") loadTeams();
     if (target === "routines") { loadRoutines(); loadSchedules(); }
-    if (target === "memory") loadMemory();
+    if (target === "memory") { loadMemory(); loadMemoryGraph(); }
     if (target === "skills") loadSkills();
     if (target === "plugins") loadPlugins();
     if (target === "audit") { loadAudit(); loadRules(); }
@@ -665,20 +784,41 @@ function addMsg(role, text, extraClass) {
   return d;
 }
 
-function addToolCard(name, args, done, isErr) {
+let openToolCards = new Map();
+function addToolCard(name, args, done, isErr, preview) {
   hideHero();
-  const d = document.createElement("div");
+  if (done && openToolCards.has(name)) {
+    const existing = openToolCards.get(name);
+    existing.className = "tool-card " + (isErr ? "err" : "ok");
+    const sum = existing.querySelector("summary");
+    if (sum) sum.textContent = (isErr ? "ERR " : "OK  ") + name;
+    if (preview) {
+      let out = existing.querySelector(".tool-out");
+      if (!out) {
+        out = document.createElement("pre");
+        out.className = "tool-out";
+        existing.appendChild(out);
+      }
+      out.textContent = preview;
+      existing.open = true;
+    }
+    if (preview !== undefined) openToolCards.delete(name);
+    transcript.scrollTop = transcript.scrollHeight;
+    return;
+  }
+  const d = document.createElement("details");
   d.className = "tool-card " + (done ? (isErr ? "err" : "ok") : "");
-  const head = document.createElement("div");
+  const head = document.createElement("summary");
   head.className = "tool-head";
   head.textContent = (done ? (isErr ? "ERR " : "OK  ") : "RUN ") + name;
   d.appendChild(head);
   if (args) {
-    const body = document.createElement("div");
+    const body = document.createElement("pre");
     body.className = "tool-args";
     body.textContent = typeof args === "string" ? args : JSON.stringify(args, null, 2);
     d.appendChild(body);
   }
+  if (!done) openToolCards.set(name, d);
   transcript.appendChild(d);
   transcript.scrollTop = transcript.scrollHeight;
 }
@@ -774,20 +914,41 @@ $("prompt").addEventListener("keydown", (ev) => {
 
 $("chat-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
-  if (busy) return;
   const input = $("prompt");
   const text = input.value.trim();
   if (!text) return;
+  if (busy && currentId) {
+    input.value = "";
+    autoSizePrompt();
+    const res = await fetch("/api/sessions/" + encodeURIComponent(currentId) + "/steer", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }),
+    });
+    if (res.ok) addSteerCard({ from: "you (live)", text });
+    return;
+  }
+  if (busy) return;
   if (!currentId) await newSession();
   input.value = "";
   autoSizePrompt();
   addMsg("user", text);
   busy = true;
-  $("send").disabled = true;
+  $("send").textContent = "Steer";
+  $("prompt").placeholder = "Type to steer the running agent live...";
 
   let assistantNode = null;
   let assistantText = "";
+  let thinkingNode = null;
+  let thinkingText = "";
   const ensureAssistant = () => { if (!assistantNode) assistantNode = addMsg("assistant", ""); return assistantNode; };
+  const ensureThinking = () => {
+    if (!thinkingNode) {
+      thinkingNode = document.createElement("details");
+      thinkingNode.className = "thinking-card";
+      thinkingNode.innerHTML = "<summary>Reasoning</summary><pre class='tool-args'></pre>";
+      transcript.appendChild(thinkingNode);
+    }
+    return thinkingNode.querySelector("pre");
+  };
 
   try {
     const res = await fetch("/api/sessions/" + encodeURIComponent(currentId) + "/chat", {
@@ -816,10 +977,15 @@ $("chat-form").addEventListener("submit", async (ev) => {
           assistantText += payload.text || "";
           ensureAssistant().innerHTML = renderMarkdown(assistantText);
           transcript.scrollTop = transcript.scrollHeight;
+        } else if (event === "thinking_delta") {
+          thinkingText += payload.text || "";
+          ensureThinking().textContent = thinkingText;
         } else if (event === "tool_started") {
           addToolCard(payload.tool, payload.arguments, false);
         } else if (event === "tool_finished") {
           addToolCard(payload.tool, null, true, payload.is_error);
+        } else if (event === "tool_result") {
+          addToolCard(payload.tool, null, true, payload.is_error, payload.preview);
         } else if (event === "approval_requested") {
           await askApproval(payload);
         } else if (event === "self_refine_feedback") {
@@ -838,7 +1004,10 @@ $("chat-form").addEventListener("submit", async (ev) => {
   } catch (e) {
     addMsg("system", "Connection error: " + e);
   } finally {
-    busy = false; $("send").disabled = false;
+    busy = false;
+    $("send").textContent = "Send";
+    $("prompt").placeholder = "Message PrimeCortex...";
+    openToolCards.clear();
   }
 });
 
@@ -1027,16 +1196,39 @@ async function loadPlugins() {
   const box = $("plugins-list");
   try {
     const res = await fetch("/api/plugins"); if (!res.ok) return;
-    const data = await res.json(); const list = data.plugins || [];
-    if (!list.length) { box.textContent = "No plugins found."; return; }
+    const data = await res.json();
+    const installed = data.plugins || [];
+    const catalog = data.catalog || [];
+    const byName = new Map(installed.map((p) => [p.name, p]));
+    const rows = [...installed];
+    for (const c of catalog) { if (!byName.has(c.name)) rows.push({ ...c, catalog_only: true }); }
+    if (!rows.length) { box.textContent = "No plugins found."; return; }
     box.innerHTML = "";
-    for (const p of list) {
-      const d = document.createElement("div"); d.style.padding = "7px 0"; d.style.borderBottom = "1px solid var(--border)";
-      d.innerHTML = `<strong>${escapeHtml(p.name)}</strong> <span class="meta-pill">v${escapeHtml(p.version)}</span> ${escapeHtml(p.description || "")}`;
+    for (const p of rows) {
+      const d = document.createElement("div");
+      d.style.cssText = "padding:8px 0;border-bottom:1px solid var(--border);display:flex;gap:8px;align-items:center;justify-content:space-between;";
+      const info = document.createElement("div");
+      const badge = p.catalog_only ? "catalog" : (p.enabled ? "enabled" : "disabled");
+      info.innerHTML = `<strong>${escapeHtml(p.name)}</strong> <span class="meta-pill">${badge}</span> <span class="meta-pill">v${escapeHtml(p.version)}</span> ${escapeHtml(p.description || "")}`;
+      const btn = document.createElement("button"); btn.type = "button"; btn.className = "btn secondary";
+      if (p.catalog_only) {
+        btn.textContent = "Install";
+        btn.onclick = async () => { await fetch("/api/plugins", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "install", name: p.name }) }); await loadPlugins(); };
+      } else {
+        btn.textContent = p.enabled ? "Disable" : "Enable";
+        btn.onclick = async () => { await fetch("/api/plugins", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "toggle", name: p.name, enabled: !p.enabled }) }); await loadPlugins(); };
+      }
+      d.append(info, btn);
       box.appendChild(d);
     }
   } catch (e) { box.textContent = "Could not load plugins."; }
 }
+$("plug-create")?.addEventListener("click", async () => {
+  const name = $("plug-name").value.trim(); if (!name) return;
+  const description = $("plug-desc").value.trim() || "Custom plugin";
+  const res = await fetch("/api/plugins", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "create", name, description }) });
+  if (res.ok) { $("plug-name").value = ""; $("plug-desc").value = ""; await loadPlugins(); }
+});
 
 // --- Audit & OTel ---
 async function loadAudit() {
@@ -1300,19 +1492,42 @@ async function loadSkills() {
   try {
     const res = await fetch("/api/skills"); if (!res.ok) return;
     const data = await res.json(); const list = data.skills || [];
-    if (!list.length) { box.textContent = "No skills installed yet."; return; }
-    box.innerHTML = "";
-    for (const s of list) {
-      const row = document.createElement("div");
-      row.style.cssText = "padding:7px 0;border-bottom:1px solid var(--border);display:flex;gap:8px;align-items:center;justify-content:space-between;";
-      const info = document.createElement("div");
-      info.innerHTML = `<strong>${escapeHtml(s.name)}</strong> <span class="meta-pill">${escapeHtml(s.status)}</span> ${escapeHtml(s.description || "")}`;
-      const edit = document.createElement("button"); edit.type = "button"; edit.className = "btn secondary"; edit.textContent = "Edit";
-      edit.onclick = async () => {
-        const r = await fetch("/api/skills/" + encodeURIComponent(s.name));
-        if (r.ok) { const d = await r.json(); $("skill-raw").value = d.raw || ""; }
-      };
-      row.appendChild(info); row.appendChild(edit); box.appendChild(row);
+    if (!list.length) { box.textContent = "No skills installed yet."; }
+    else {
+      box.innerHTML = "";
+      for (const s of list) {
+        const row = document.createElement("div");
+        row.style.cssText = "padding:7px 0;border-bottom:1px solid var(--border);display:flex;gap:8px;align-items:center;justify-content:space-between;";
+        const info = document.createElement("div");
+        info.innerHTML = `<strong>${escapeHtml(s.name)}</strong> <span class="meta-pill">${escapeHtml(s.status)}</span> ${escapeHtml(s.description || "")}`;
+        const edit = document.createElement("button"); edit.type = "button"; edit.className = "btn secondary"; edit.textContent = "Edit";
+        edit.onclick = async () => {
+          const r = await fetch("/api/skills/" + encodeURIComponent(s.name));
+          if (r.ok) { const d = await r.json(); $("skill-raw").value = d.raw || ""; }
+        };
+        row.appendChild(info); row.appendChild(edit); box.appendChild(row);
+      }
+    }
+    const catBox = $("skills-catalog");
+    if (catBox) {
+      const cr = await fetch("/api/skills/catalog");
+      if (cr.ok) {
+        const cd = await cr.json();
+        catBox.innerHTML = "";
+        for (const c of cd.catalog || []) {
+          const row = document.createElement("div");
+          row.style.cssText = "padding:6px 0;border-bottom:1px solid var(--border);display:flex;gap:8px;align-items:center;justify-content:space-between;";
+          const info = document.createElement("div");
+          info.innerHTML = `<strong>${escapeHtml(c.name)}</strong> ${escapeHtml(c.description || "")}`;
+          const inst = document.createElement("button"); inst.type = "button"; inst.className = "btn secondary"; inst.textContent = "Install";
+          inst.onclick = async () => {
+            await fetch("/api/skills/catalog", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: c.name }) });
+            await loadSkills();
+          };
+          row.append(info, inst);
+          catBox.appendChild(row);
+        }
+      }
     }
   } catch (e) { box.textContent = "Could not load skills."; }
 }
@@ -1343,8 +1558,187 @@ $("rules-save").addEventListener("click", async () => {
   st.textContent = res.ok ? "Saved rules.toml." : "Error saving rules.toml.";
 });
 
+// --- Themes, Providers, Workspace Files & Knowledge Graph ---
+const WEB_THEMES = {
+  "copper-graphite": { bg: "#161a20", rail: "#0d0f12", drawer: "#12151a", elev: "#1c2129", accent: "#a94f28" },
+  "tokyo-night": { bg: "#1a1b26", rail: "#13141c", drawer: "#16161e", elev: "#24283b", accent: "#7aa2f7" },
+  "catppuccin-mocha": { bg: "#1e1e2e", rail: "#11111b", drawer: "#181825", elev: "#313244", accent: "#cba6f7" },
+  "gruvbox-dark": { bg: "#282828", rail: "#1d2021", drawer: "#212121", elev: "#3c3836", accent: "#d65d0e" },
+  "monochrome": { bg: "#121212", rail: "#080808", drawer: "#0d0d0d", elev: "#1f1f1f", accent: "#d4d4d4" },
+};
+function applyWebTheme(slug) {
+  const t = WEB_THEMES[slug] || WEB_THEMES["copper-graphite"];
+  const r = document.documentElement.style;
+  r.setProperty("--bg", t.bg);
+  r.setProperty("--bg-rail", t.rail);
+  r.setProperty("--bg-drawer", t.drawer);
+  r.setProperty("--bg-elev", t.elev);
+  r.setProperty("--accent", t.accent);
+  if ($("theme-select")) $("theme-select").value = slug;
+}
+$("theme-select")?.addEventListener("change", async () => {
+  const theme = $("theme-select").value;
+  applyWebTheme(theme);
+  await fetch("/api/providers/use", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ theme }) });
+});
+$("provider-pill")?.addEventListener("click", () => {
+  document.querySelector('.rail-btn[data-view="providers"]')?.click();
+});
+
+let providersCache = [];
+async function loadProviders() {
+  try {
+    const res = await fetch("/api/providers"); if (!res.ok) return;
+    const data = await res.json();
+    providersCache = data.providers || [];
+    if (data.theme) applyWebTheme(data.theme);
+    if ($("provider-pill")) $("provider-pill").textContent = (data.active_provider || "default") + " / " + (data.active_model || "-");
+    const sel = $("model-select");
+    if (sel) {
+      sel.innerHTML = "";
+      const seen = new Set();
+      const addOpt = (m, p) => {
+        if (!m || seen.has(m)) return; seen.add(m);
+        const opt = document.createElement("option"); opt.value = m; opt.textContent = p ? `${m} (${p})` : m;
+        if (m === data.active_model) opt.selected = true;
+        sel.appendChild(opt);
+      };
+      addOpt(data.active_model, data.active_provider);
+      for (const p of providersCache) {
+        if (p.active || p.status === "saved" || p.status === "env" || p.status === "local") {
+          for (const m of (p.models || [p.default_model])) addOpt(m, p.id);
+        }
+      }
+    }
+    renderProvidersGrid();
+  } catch (e) {}
+}
+function renderProvidersGrid() {
+  const grid = $("providers-grid"); if (!grid) return;
+  const q = ($("prov-filter")?.value || "").trim().toLowerCase();
+  grid.innerHTML = "";
+  for (const p of providersCache) {
+    if (q && !p.id.toLowerCase().includes(q) && !p.name.toLowerCase().includes(q)) continue;
+    const card = document.createElement("div");
+    card.className = "prov-card" + (p.active ? " active" : "");
+    card.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;"><strong>${escapeHtml(p.name)}</strong><span class="meta-pill">${escapeHtml(p.status)}</span></div><div class="mono hint">${escapeHtml(p.id)} · ${escapeHtml(p.wire)}</div><div class="mono hint">${escapeHtml(p.default_model || "")}</div>`;
+    card.onclick = () => {
+      $("prov-id").value = p.id;
+      $("prov-url").value = p.base_url || "";
+      $("prov-model").value = p.default_model || "";
+      $("prov-status").textContent = p.note || p.base_url || "";
+    };
+    grid.appendChild(card);
+  }
+}
+$("prov-filter")?.addEventListener("input", renderProvidersGrid);
+$("model-select")?.addEventListener("change", async () => {
+  const model = $("model-select").value;
+  await fetch("/api/providers/use", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model }) });
+  await loadProviders();
+});
+$("prov-save")?.addEventListener("click", async () => {
+  const id = $("prov-id").value.trim(); if (!id) return;
+  const api_key = $("prov-key").value;
+  const base_url = $("prov-url").value.trim();
+  const default_model = $("prov-model").value.trim();
+  const res = await fetch("/api/providers/connect", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id, api_key, base_url, default_model, activate: true }),
+  });
+  const d = await res.json().catch(() => ({}));
+  $("prov-status").textContent = res.ok ? `Connected ${d.provider} (${d.model})` : (d.error || "Failed");
+  if (res.ok) { $("prov-key").value = ""; await loadProviders(); }
+});
+$("prov-fetch-models")?.addEventListener("click", async () => {
+  const id = $("prov-id").value.trim(); if (!id) return;
+  $("prov-status").textContent = "Fetching /models...";
+  const res = await fetch("/api/providers/" + encodeURIComponent(id) + "/models");
+  const d = await res.json().catch(() => ({}));
+  if (res.ok && (d.models || []).length) {
+    $("prov-model").value = d.models[0];
+    $("prov-status").textContent = `Found ${d.models.length} models`;
+  } else {
+    $("prov-status").textContent = d.error || "No models returned";
+  }
+});
+$("cust-save")?.addEventListener("click", async () => {
+  const id = $("cust-id").value.trim(); const base_url = $("cust-url").value.trim();
+  if (!id || !base_url) return;
+  const res = await fetch("/api/providers/custom", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      id, name: id, wire: $("cust-wire").value, base_url,
+      api_key: $("cust-key").value, default_model: $("cust-model").value.trim() || "default",
+    }),
+  });
+  if (res.ok) { $("cust-key").value = ""; await loadProviders(); }
+});
+
+let workspaceFiles = []; let selectedWorkspaceFile = "";
+async function loadWorkspaceFiles() {
+  const listEl = $("files-list"); if (!listEl) return;
+  const res = await fetch("/api/workspace/files"); if (!res.ok) return;
+  const d = await res.json();
+  workspaceFiles = d.files || [];
+  if ($("git-status-box")) $("git-status-box").textContent = d.git_status ? ("git status:\n" + d.git_status) : "git status: clean";
+  renderWorkspaceFiles();
+}
+function renderWorkspaceFiles() {
+  const listEl = $("files-list"); if (!listEl) return;
+  const q = ($("files-filter")?.value || "").trim().toLowerCase();
+  listEl.innerHTML = "";
+  for (const f of workspaceFiles) {
+    if (q && !f.toLowerCase().includes(q)) continue;
+    const row = document.createElement("div");
+    row.className = "file-item" + (f === selectedWorkspaceFile ? " active" : "");
+    row.textContent = f;
+    row.onclick = async () => {
+      selectedWorkspaceFile = f; renderWorkspaceFiles();
+      const r = await fetch("/api/workspace/file?path=" + encodeURIComponent(f));
+      if (r.ok) { const fd = await r.json(); $("file-preview-box").textContent = fd.content || ""; }
+    };
+    listEl.appendChild(row);
+  }
+}
+$("files-filter")?.addEventListener("input", renderWorkspaceFiles);
+$("files-refresh")?.addEventListener("click", loadWorkspaceFiles);
+$("file-insert-ref")?.addEventListener("click", () => {
+  if (!selectedWorkspaceFile) return;
+  promptEl.value = (promptEl.value ? promptEl.value + " " : "") + "@file:" + selectedWorkspaceFile + " ";
+  autoSizePrompt();
+  document.querySelector('.rail-btn[data-view="chat"]')?.click();
+  promptEl.focus();
+});
+
+async function loadMemoryGraph() {
+  const box = $("graph-list"); if (!box) return;
+  const res = await fetch("/api/memory/graph"); if (!res.ok) return;
+  const d = await res.json();
+  const rels = d.relations || [];
+  if (!rels.length) { box.textContent = `Nodes: ${(d.nodes || []).length} — no graph edges linked yet.`; return; }
+  box.innerHTML = "";
+  for (const r of rels) {
+    const row = document.createElement("div");
+    row.className = "mono"; row.style.padding = "4px 0";
+    row.textContent = `${r.from_id.slice(0, 8)} --[${r.kind} w=${r.weight}]--> ${r.to_id.slice(0, 8)}`;
+    box.appendChild(row);
+  }
+}
+$("graph-refresh")?.addEventListener("click", loadMemoryGraph);
+$("link-save")?.addEventListener("click", async () => {
+  const from_id = $("link-from").value.trim(); const to_id = $("link-to").value.trim();
+  if (!from_id || !to_id) return;
+  const res = await fetch("/api/memory/link", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ from_id, to_id, kind: $("link-kind").value }),
+  });
+  if (res.ok) { await loadMemoryGraph(); }
+});
+
 initDictation();
 loadModelsHeader();
+loadProviders();
 loadSessions();
 loadMentions();
 pollBackground();

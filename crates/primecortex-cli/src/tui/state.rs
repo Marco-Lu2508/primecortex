@@ -53,6 +53,10 @@ pub enum Key {
     CtrlB,
     /// Ctrl-N: start a new session.
     CtrlN,
+    /// Ctrl-E: open Workspace Files & Git Explorer (`/files`).
+    CtrlE,
+    /// Ctrl-O: toggle tool output expansion in chat.
+    CtrlO,
     /// Ctrl-U: clear current input line / query.
     CtrlU,
     /// Ctrl-W: delete word backwards.
@@ -75,8 +79,10 @@ pub enum ModalKind {
     Palette,
     Providers,
     ProviderConnect,
+    CustomProvider,
     Models,
     Hub(HubTab),
+    Files,
     Tools,
     Theme,
     Help,
@@ -87,6 +93,8 @@ pub enum ModalKind {
 pub enum Effect {
     /// Run one turn with this exact composer text on the active session.
     SubmitTurn(String),
+    /// Inject a live steering message into the running turn without cancelling.
+    SteerTurn(String),
     /// Cancel the in-flight turn via its token.
     CancelTurn,
     /// Answer the pending approval (`true` = allow the gated tool).
@@ -141,6 +149,32 @@ pub enum Effect {
     MemoryAdd { kind: String, text: String },
     /// Persist and apply a theme slug.
     SetTheme(String),
+    /// Save and activate a user-defined custom provider.
+    SaveCustomProvider {
+        id: String,
+        name: String,
+        wire: String,
+        base_url: String,
+        api_key: String,
+        default_model: String,
+    },
+    /// Create a new custom plugin manifest under `<data-dir>/plugins`.
+    PluginCreate { name: String, description: String },
+    /// Add an MCP server entry into `<data-dir>/mcp.toml`.
+    McpAddServer {
+        name: String,
+        command_or_url: String,
+    },
+    /// Add a cron schedule job into `<data-dir>/schedule.json`.
+    ScheduleAddJob {
+        label: String,
+        cron: String,
+        prompt: String,
+    },
+    /// Load file preview for the Files Explorer modal.
+    LoadFilePreview(String),
+    /// Export the current transcript to a markdown file in CWD.
+    ExportTranscript,
     /// Quit the TUI (terminal already restored by the runtime).
     Quit,
 }
@@ -249,14 +283,81 @@ pub struct ConnectForm {
     pub field: usize,
 }
 
+/// Form state for adding a custom provider (`ModalKind::CustomProvider`).
+#[derive(Debug, Clone, Default)]
+pub struct CustomProviderForm {
+    pub id: String,
+    pub wire_idx: usize,
+    pub base_url: String,
+    pub api_key: String,
+    pub default_model: String,
+    /// `0`=slug, `1`=wire, `2`=base_url, `3`=api_key, `4`=model
+    pub field: usize,
+}
+
+impl CustomProviderForm {
+    pub const WIRES: &[&str] = &["chat_completions", "responses", "messages", "gemini"];
+
+    #[must_use]
+    pub fn wire_str(&self) -> &'static str {
+        Self::WIRES[self.wire_idx % Self::WIRES.len()]
+    }
+}
+
+/// Inline create mode inside the Hermes Hub modal (`a` or `[+ New]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HubDraftKind {
+    #[default]
+    None,
+    Plugin,
+    Skill,
+    Memory,
+    Mcp,
+    Cron,
+}
+
+/// Live slash commands offered in the composer `/` autocomplete popup.
+pub const SLASH_COMMANDS: &[(&str, &str)] = &[
+    (
+        "/connect",
+        "Connect any of 28 OpenCode providers or custom endpoint",
+    ),
+    ("/models", "Switch active model or fetch live /v1/models"),
+    (
+        "/hub",
+        "Open Hermes Hub (Plugins, Skills, Memory, MCP, Cron)",
+    ),
+    ("/files", "Workspace file explorer & git status"),
+    ("/plugins", "Browse, install & toggle plugins"),
+    ("/skills", "Browse, install & create skills"),
+    ("/memory", "Search & manage persistent knowledge base"),
+    ("/mcp", "View & add MCP servers"),
+    ("/schedule", "View & add cron jobs"),
+    ("/theme", "Switch terminal color theme"),
+    ("/sidebars", "Toggle sidebars (Zen mode)"),
+    ("/new", "Start a new session"),
+    ("/fork", "Fork current session"),
+    ("/export", "Export current transcript as Markdown"),
+    ("/delete", "Delete active session"),
+    ("/model ", "Set model directly: /model <id>"),
+    ("/reasoning ", "Set effort: low|medium|high|max|none"),
+    ("/personality ", "Set personality preset"),
+    ("/tools", "Inspect active tools"),
+    ("/clear", "Clear chat view"),
+    ("/help", "Show all shortcuts & commands"),
+    ("/quit", "Quit PrimeCortex"),
+];
+
 /// Interactive command palette actions (`Ctrl-K`).
 pub const PALETTE_ITEMS: &[(&str, &str)] = &[
     ("New session", "Ctrl-N / /new"),
     ("Connect provider & API key", "Ctrl-P / /connect"),
     ("Switch model", "Ctrl-M / /models"),
     ("Open Hermes Hub (Plugins/Skills/Memory)", "Ctrl-G / /hub"),
+    ("Workspace Files & Git Status", "Ctrl-E / /files"),
     ("Switch color theme", "/theme"),
     ("Toggle thinking blocks", "Ctrl-T"),
+    ("Toggle tool outputs", "Ctrl-O"),
     ("Toggle sidebars (zen mode)", "Ctrl-B"),
     ("Switch to sessions pane", "Tab"),
     ("Refresh sessions & data", "F5"),
@@ -317,7 +418,17 @@ pub struct TuiState {
     pub hub_tab: HubTab,
     pub memory_draft_mode: bool,
     pub memory_draft_text: String,
+    pub hub_draft_kind: HubDraftKind,
+    pub hub_draft_input: String,
     pub connect_form: ConnectForm,
+    pub custom_form: CustomProviderForm,
+    pub autocomplete_selected: usize,
+    pub workspace_files: Vec<String>,
+    pub file_preview_path: String,
+    pub file_preview_content: String,
+    pub file_git_status: String,
+    pub tool_outputs: std::collections::BTreeMap<usize, (String, bool)>,
+    pub show_tool_outputs: bool,
     pub providers: Vec<TuiProviderItem>,
     pub available_models: Vec<(String, String)>,
     pub plugins: Vec<TuiPluginItem>,
@@ -397,7 +508,21 @@ impl TuiState {
             hub_tab: HubTab::Plugins,
             memory_draft_mode: false,
             memory_draft_text: String::new(),
+            hub_draft_kind: HubDraftKind::None,
+            hub_draft_input: String::new(),
             connect_form: ConnectForm::default(),
+            custom_form: CustomProviderForm {
+                base_url: "http://127.0.0.1:8000/v1".to_owned(),
+                default_model: "default".to_owned(),
+                ..CustomProviderForm::default()
+            },
+            autocomplete_selected: 0,
+            workspace_files: Vec::new(),
+            file_preview_path: String::new(),
+            file_preview_content: String::new(),
+            file_git_status: String::new(),
+            tool_outputs: std::collections::BTreeMap::new(),
+            show_tool_outputs: false,
             providers: default_providers,
             available_models: default_models,
             plugins: Vec::new(),
@@ -454,6 +579,8 @@ impl TuiState {
         self.modal_status.clear();
         self.memory_draft_mode = false;
         self.memory_draft_text.clear();
+        self.hub_draft_kind = HubDraftKind::None;
+        self.hub_draft_input.clear();
         if matches!(kind, ModalKind::Palette) {
             self.palette_selected = 0;
         }
@@ -463,7 +590,7 @@ impl TuiState {
             self.modal_selected = pos;
         }
         match kind {
-            ModalKind::Providers | ModalKind::Models | ModalKind::Hub(_) => {
+            ModalKind::Providers | ModalKind::Models | ModalKind::Hub(_) | ModalKind::Files => {
                 vec![Effect::RefreshHubData]
             }
             _ => Vec::new(),
@@ -477,6 +604,71 @@ impl TuiState {
         self.modal_status.clear();
         self.memory_draft_mode = false;
         self.memory_draft_text.clear();
+        self.hub_draft_kind = HubDraftKind::None;
+        self.hub_draft_input.clear();
+    }
+
+    /// Filtered workspace file paths for `ModalKind::Files`.
+    #[must_use]
+    pub fn filtered_files(&self) -> Vec<String> {
+        let q = self.modal_query.trim().to_ascii_lowercase();
+        self.workspace_files
+            .iter()
+            .filter(|f| q.is_empty() || f.to_ascii_lowercase().contains(&q))
+            .cloned()
+            .collect()
+    }
+
+    /// Live composer autocomplete items (`/` slash commands or `@` mentions).
+    #[must_use]
+    pub fn autocomplete_items(&self) -> Vec<(String, String)> {
+        if self.active_modal.is_some()
+            || self.focus != Focus::Composer
+            || self.pending_approval.is_some()
+            || self.pending_delete.is_some()
+            || self.running
+        {
+            return Vec::new();
+        }
+        if self.composer.starts_with('/')
+            && !self.composer.contains(' ')
+            && !self.composer.contains('\n')
+        {
+            let q = self.composer.to_ascii_lowercase();
+            return SLASH_COMMANDS
+                .iter()
+                .filter(|(cmd, _)| cmd.starts_with(&q) || cmd.contains(&q[1..]))
+                .take(8)
+                .map(|(cmd, desc)| ((*cmd).to_owned(), (*desc).to_owned()))
+                .collect();
+        }
+        let before: String = self.composer.chars().take(self.cursor).collect();
+        if let Some(at_pos) = before.rfind('@') {
+            let token = &before[at_pos + 1..];
+            if !token.contains(char::is_whitespace) {
+                let q = token
+                    .strip_prefix("file:")
+                    .unwrap_or(token)
+                    .to_ascii_lowercase();
+                let mut out: Vec<(String, String)> = self
+                    .workspace_files
+                    .iter()
+                    .filter(|f| q.is_empty() || f.to_ascii_lowercase().contains(&q))
+                    .take(7)
+                    .map(|f| (format!("@file:{f}"), "workspace file".to_owned()))
+                    .collect();
+                for s in &self.skills {
+                    if out.len() >= 9 {
+                        break;
+                    }
+                    if q.is_empty() || s.name.to_ascii_lowercase().contains(&q) {
+                        out.push((format!("@skill:{}", s.name), s.description.clone()));
+                    }
+                }
+                return out;
+            }
+        }
+        Vec::new()
     }
 
     /// Filtered palette indices matching `modal_query`.
@@ -551,9 +743,11 @@ impl TuiState {
             Some(ModalKind::Providers) => self.filtered_provider_indices().len(),
             Some(ModalKind::Models) => self.filtered_models().len(),
             Some(ModalKind::Tools) => self.filtered_tools().len(),
+            Some(ModalKind::Files) => self.filtered_files().len(),
             Some(ModalKind::Theme) => THEME_ITEMS.len(),
             Some(ModalKind::Hub(tab)) => self.filtered_hub_count(tab),
-            Some(ModalKind::ProviderConnect | ModalKind::Help) | None => 0,
+            Some(ModalKind::ProviderConnect | ModalKind::CustomProvider | ModalKind::Help)
+            | None => 0,
         }
     }
 
@@ -689,6 +883,21 @@ impl TuiState {
                 self.start_new_session();
                 return vec![Effect::NewSession];
             }
+            Key::CtrlE => {
+                if self.active_modal == Some(ModalKind::Files) {
+                    self.close_modal();
+                    return Vec::new();
+                }
+                return self.open_modal(ModalKind::Files);
+            }
+            Key::CtrlO => {
+                self.show_tool_outputs = !self.show_tool_outputs;
+                let expanded = self.show_tool_outputs;
+                for (_, exp) in self.tool_outputs.values_mut() {
+                    *exp = expanded;
+                }
+                return Vec::new();
+            }
             Key::F1 => {
                 if self.active_modal == Some(ModalKind::Help) {
                     self.close_modal();
@@ -718,6 +927,12 @@ impl TuiState {
     fn apply_key_modal(&mut self, modal: ModalKind, key: Key) -> Vec<Effect> {
         if modal == ModalKind::ProviderConnect {
             return self.apply_key_provider_connect(key);
+        }
+        if modal == ModalKind::CustomProvider {
+            return self.apply_key_custom_provider(key);
+        }
+        if matches!(modal, ModalKind::Hub(_)) && self.hub_draft_kind != HubDraftKind::None {
+            return self.apply_key_hub_draft(key);
         }
         if modal == ModalKind::Hub(HubTab::Memory) && self.memory_draft_mode {
             return match key {
@@ -831,11 +1046,13 @@ impl TuiState {
                 self.switch_hub_tab(tab);
                 Vec::new()
             }
-            Key::Char('a')
-                if modal == ModalKind::Hub(HubTab::Memory) && self.modal_query.is_empty() =>
-            {
-                self.memory_draft_mode = true;
-                self.memory_draft_text.clear();
+            Key::Char('c') if modal == ModalKind::Providers && self.modal_query.is_empty() => {
+                self.active_modal = Some(ModalKind::CustomProvider);
+                self.modal_status.clear();
+                Vec::new()
+            }
+            Key::Char('a') if matches!(modal, ModalKind::Hub(_)) && self.modal_query.is_empty() => {
+                self.start_hub_draft();
                 Vec::new()
             }
             Key::Char('x')
@@ -905,28 +1122,38 @@ impl TuiState {
                     1 => self.open_modal(ModalKind::Providers),
                     2 => self.open_modal(ModalKind::Models),
                     3 => self.open_modal(ModalKind::Hub(self.hub_tab)),
-                    4 => self.open_modal(ModalKind::Theme),
-                    5 => {
+                    4 => self.open_modal(ModalKind::Files),
+                    5 => self.open_modal(ModalKind::Theme),
+                    6 => {
                         self.show_thinking = !self.show_thinking;
                         Vec::new()
                     }
-                    6 => {
+                    7 => {
+                        self.show_tool_outputs = !self.show_tool_outputs;
+                        let exp = self.show_tool_outputs;
+                        for (_, e) in self.tool_outputs.values_mut() {
+                            *e = exp;
+                        }
+                        Vec::new()
+                    }
+                    8 => {
                         self.show_sidebars = !self.show_sidebars;
                         Vec::new()
                     }
-                    7 => {
+                    9 => {
                         self.focus = Focus::SessionList;
                         vec![Effect::ShowSessions]
                     }
-                    8 => vec![Effect::RefreshSessions, Effect::RefreshHubData],
-                    9 => self.open_modal(ModalKind::Tools),
-                    10 => {
+                    10 => vec![Effect::RefreshSessions, Effect::RefreshHubData],
+                    11 => self.open_modal(ModalKind::Tools),
+                    12 => {
                         self.lines.clear();
+                        self.tool_outputs.clear();
                         self.scroll = 0;
                         Vec::new()
                     }
-                    11 => self.open_modal(ModalKind::Help),
-                    12 => {
+                    13 => self.open_modal(ModalKind::Help),
+                    14 => {
                         self.quit = true;
                         vec![Effect::Quit]
                     }
@@ -981,6 +1208,18 @@ impl TuiState {
                 Vec::new()
             }
             ModalKind::Hub(tab) => self.activate_hub_item(tab),
+            ModalKind::Files => {
+                let files = self.filtered_files();
+                if let Some(path) = files.get(self.modal_selected).cloned() {
+                    if self.file_preview_path == path {
+                        self.insert_str_at_cursor(&format!("@file:{path} "));
+                        self.close_modal();
+                        return Vec::new();
+                    }
+                    return vec![Effect::LoadFilePreview(path)];
+                }
+                Vec::new()
+            }
             ModalKind::Theme => {
                 let effects = self.preview_selected_theme();
                 self.close_modal();
@@ -990,8 +1229,202 @@ impl TuiState {
                 self.close_modal();
                 Vec::new()
             }
-            ModalKind::ProviderConnect => Vec::new(),
+            ModalKind::ProviderConnect | ModalKind::CustomProvider => Vec::new(),
         }
+    }
+
+    fn start_hub_draft(&mut self) {
+        self.hub_draft_input.clear();
+        self.hub_draft_kind = match self.hub_tab {
+            HubTab::Plugins => HubDraftKind::Plugin,
+            HubTab::Skills => HubDraftKind::Skill,
+            HubTab::Memory => {
+                self.memory_draft_mode = true;
+                self.memory_draft_text.clear();
+                HubDraftKind::None
+            }
+            HubTab::Mcp => HubDraftKind::Mcp,
+            HubTab::Cron => HubDraftKind::Cron,
+        };
+    }
+
+    fn apply_key_hub_draft(&mut self, key: Key) -> Vec<Effect> {
+        match key {
+            Key::Esc => {
+                self.hub_draft_kind = HubDraftKind::None;
+                self.hub_draft_input.clear();
+                Vec::new()
+            }
+            Key::Backspace => {
+                self.hub_draft_input.pop();
+                Vec::new()
+            }
+            Key::Char(c) => {
+                self.hub_draft_input.push(c);
+                Vec::new()
+            }
+            Key::Enter => {
+                let raw = self.hub_draft_input.trim().to_owned();
+                let kind = self.hub_draft_kind;
+                self.hub_draft_kind = HubDraftKind::None;
+                self.hub_draft_input.clear();
+                if raw.is_empty() {
+                    return Vec::new();
+                }
+                match kind {
+                    HubDraftKind::Plugin => {
+                        let (name, desc) = raw
+                            .split_once('|')
+                            .or_else(|| raw.split_once(' '))
+                            .map_or((raw.as_str(), "Custom plugin"), |(a, b)| {
+                                (a.trim(), b.trim())
+                            });
+                        vec![Effect::PluginCreate {
+                            name: name.to_owned(),
+                            description: desc.to_owned(),
+                        }]
+                    }
+                    HubDraftKind::Skill => {
+                        let (name, desc) = raw
+                            .split_once('|')
+                            .or_else(|| raw.split_once(' '))
+                            .map_or((raw.as_str(), "Custom skill"), |(a, b)| {
+                                (a.trim(), b.trim())
+                            });
+                        vec![Effect::SkillCreate {
+                            name: name.to_owned(),
+                            description: desc.to_owned(),
+                        }]
+                    }
+                    HubDraftKind::Mcp => {
+                        let (name, cmd) = raw
+                            .split_once('|')
+                            .or_else(|| raw.split_once('='))
+                            .map_or((raw.as_str(), ""), |(a, b)| (a.trim(), b.trim()));
+                        if cmd.is_empty() {
+                            self.modal_status = "format: name|command_or_url".to_owned();
+                            Vec::new()
+                        } else {
+                            vec![Effect::McpAddServer {
+                                name: name.to_owned(),
+                                command_or_url: cmd.to_owned(),
+                            }]
+                        }
+                    }
+                    HubDraftKind::Cron => {
+                        let parts: Vec<&str> = raw.splitn(3, '|').map(str::trim).collect();
+                        if parts.len() < 3 {
+                            self.modal_status = "format: label|0 * * * *|prompt".to_owned();
+                            Vec::new()
+                        } else {
+                            vec![Effect::ScheduleAddJob {
+                                label: parts[0].to_owned(),
+                                cron: parts[1].to_owned(),
+                                prompt: parts[2].to_owned(),
+                            }]
+                        }
+                    }
+                    HubDraftKind::Memory | HubDraftKind::None => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn apply_key_custom_provider(&mut self, key: Key) -> Vec<Effect> {
+        match key {
+            Key::Esc => {
+                self.active_modal = Some(ModalKind::Providers);
+                self.modal_status.clear();
+                Vec::new()
+            }
+            Key::Tab | Key::Down => {
+                self.custom_form.field = (self.custom_form.field + 1) % 5;
+                Vec::new()
+            }
+            Key::BackTab | Key::Up => {
+                self.custom_form.field = if self.custom_form.field == 0 {
+                    4
+                } else {
+                    self.custom_form.field - 1
+                };
+                Vec::new()
+            }
+            Key::Left | Key::Right | Key::Char(' ') if self.custom_form.field == 1 => {
+                self.custom_form.wire_idx =
+                    (self.custom_form.wire_idx + 1) % CustomProviderForm::WIRES.len();
+                Vec::new()
+            }
+            Key::CtrlU => {
+                match self.custom_form.field {
+                    0 => self.custom_form.id.clear(),
+                    2 => self.custom_form.base_url.clear(),
+                    3 => self.custom_form.api_key.clear(),
+                    4 => self.custom_form.default_model.clear(),
+                    _ => {}
+                }
+                Vec::new()
+            }
+            Key::Backspace => {
+                match self.custom_form.field {
+                    0 => {
+                        self.custom_form.id.pop();
+                    }
+                    2 => {
+                        self.custom_form.base_url.pop();
+                    }
+                    3 => {
+                        self.custom_form.api_key.pop();
+                    }
+                    4 => {
+                        self.custom_form.default_model.pop();
+                    }
+                    _ => {}
+                }
+                Vec::new()
+            }
+            Key::Char(c) => {
+                match self.custom_form.field {
+                    0 => self.custom_form.id.push(c),
+                    2 => self.custom_form.base_url.push(c),
+                    3 => self.custom_form.api_key.push(c),
+                    4 => self.custom_form.default_model.push(c),
+                    _ => {}
+                }
+                Vec::new()
+            }
+            Key::Enter => self.submit_custom_provider(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn submit_custom_provider(&mut self) -> Vec<Effect> {
+        let id = self.custom_form.id.trim().to_ascii_lowercase();
+        let base_url = self.custom_form.base_url.trim().to_owned();
+        if id.is_empty() || base_url.is_empty() {
+            self.modal_status = "slug and base URL are required".to_owned();
+            return Vec::new();
+        }
+        let wire = self.custom_form.wire_str().to_owned();
+        let api_key = self.custom_form.api_key.trim().to_owned();
+        let default_model = if self.custom_form.default_model.trim().is_empty() {
+            "default".to_owned()
+        } else {
+            self.custom_form.default_model.trim().to_owned()
+        };
+        let name = id.clone();
+        self.close_modal();
+        self.lines.push(TranscriptLine::System(format!(
+            "connected custom provider `{id}` ({wire} @ {base_url}, model={default_model})"
+        )));
+        vec![Effect::SaveCustomProvider {
+            id,
+            name,
+            wire,
+            base_url,
+            api_key,
+            default_model,
+        }]
     }
 
     fn activate_hub_item(&mut self, tab: HubTab) -> Vec<Effect> {
@@ -1207,7 +1640,52 @@ impl TuiState {
         }]
     }
 
+    fn apply_autocomplete_item(&mut self, value: &str) {
+        if value.starts_with('/') {
+            self.composer = value.to_owned();
+            self.cursor = self.composer.chars().count();
+            self.autocomplete_selected = 0;
+            return;
+        }
+        let before: String = self.composer.chars().take(self.cursor).collect();
+        let after: String = self.composer.chars().skip(self.cursor).collect();
+        if let Some(at_pos) = before.rfind('@') {
+            let head = &before[..at_pos];
+            self.composer = format!("{head}{value} {after}");
+            self.cursor = format!("{head}{value} ").chars().count();
+        }
+        self.autocomplete_selected = 0;
+    }
+
     fn apply_key_composer(&mut self, key: Key) -> Vec<Effect> {
+        let ac = self.autocomplete_items();
+        if !ac.is_empty() {
+            match key {
+                Key::Up => {
+                    self.autocomplete_selected = self.autocomplete_selected.saturating_sub(1);
+                    return Vec::new();
+                }
+                Key::Down => {
+                    if self.autocomplete_selected + 1 < ac.len() {
+                        self.autocomplete_selected += 1;
+                    }
+                    return Vec::new();
+                }
+                Key::Tab => {
+                    let idx = self.autocomplete_selected.min(ac.len() - 1);
+                    let val = ac[idx].0.clone();
+                    self.apply_autocomplete_item(&val);
+                    return Vec::new();
+                }
+                Key::Esc => {
+                    self.composer.clear();
+                    self.cursor = 0;
+                    self.autocomplete_selected = 0;
+                    return Vec::new();
+                }
+                _ => {}
+            }
+        }
         match key {
             Key::Char(c) => {
                 if self.composer.is_empty() && !self.running {
@@ -1229,10 +1707,12 @@ impl TuiState {
                     return vec![Effect::CancelTurn, Effect::Quit];
                 }
                 self.insert_char(c);
+                self.autocomplete_selected = 0;
                 Vec::new()
             }
             Key::Backspace => {
                 self.backspace();
+                self.autocomplete_selected = 0;
                 Vec::new()
             }
             Key::Delete => {
@@ -1272,8 +1752,16 @@ impl TuiState {
                     return effects;
                 }
                 if self.running {
-                    self.running = false;
-                    return vec![Effect::CancelTurn];
+                    let steer = self.composer.trim().to_owned();
+                    if steer.is_empty() {
+                        self.running = false;
+                        return vec![Effect::CancelTurn];
+                    }
+                    self.clear_composer();
+                    self.lines
+                        .push(TranscriptLine::System(format!("[steer queued] {steer}")));
+                    self.scroll = 0;
+                    return vec![Effect::SteerTurn(steer)];
                 }
                 let text = self.composer.trim().to_owned();
                 if text.is_empty() {
@@ -1601,6 +2089,14 @@ impl TuiState {
                     state.hub_tab = HubTab::Cron;
                     state.open_modal(ModalKind::Hub(HubTab::Cron))
                 }
+                "files" => {
+                    state.clear_composer();
+                    state.open_modal(ModalKind::Files)
+                }
+                "export" => {
+                    state.clear_composer();
+                    vec![Effect::ExportTranscript]
+                }
                 "theme" => {
                     state.clear_composer();
                     if !arg.is_empty() {
@@ -1851,6 +2347,7 @@ impl TuiState {
                     TopMenuAction::Providers => self.open_modal(ModalKind::Providers),
                     TopMenuAction::Models => self.open_modal(ModalKind::Models),
                     TopMenuAction::Hub => self.open_modal(ModalKind::Hub(self.hub_tab)),
+                    TopMenuAction::Files => self.open_modal(ModalKind::Files),
                     TopMenuAction::Tools => self.open_modal(ModalKind::Tools),
                     TopMenuAction::Theme => self.open_modal(ModalKind::Theme),
                     TopMenuAction::Help => self.open_modal(ModalKind::Help),
@@ -1868,6 +2365,32 @@ impl TuiState {
             MouseKind::ClickModalField(field) => {
                 if self.active_modal == Some(ModalKind::ProviderConnect) {
                     self.connect_form.field = field.min(2);
+                } else if self.active_modal == Some(ModalKind::CustomProvider) {
+                    if field == 1 && self.custom_form.field == 1 {
+                        self.custom_form.wire_idx =
+                            (self.custom_form.wire_idx + 1) % CustomProviderForm::WIRES.len();
+                    }
+                    self.custom_form.field = field.min(4);
+                }
+                Vec::new()
+            }
+            MouseKind::ClickToolRow(line_idx) => {
+                self.focus = Focus::Transcript;
+                if let Some((_, exp)) = self.tool_outputs.get_mut(&line_idx) {
+                    *exp = !*exp;
+                }
+                Vec::new()
+            }
+            MouseKind::ClickAutocomplete(idx) => {
+                let items = self.autocomplete_items();
+                if let Some((val, _)) = items.get(idx) {
+                    self.apply_autocomplete_item(val);
+                    if val.starts_with('/')
+                        && !val.ends_with(' ')
+                        && let Some(effects) = self.try_slash_command()
+                    {
+                        return effects;
+                    }
                 }
                 Vec::new()
             }
@@ -1884,6 +2407,9 @@ impl TuiState {
                     }
                     if modal == ModalKind::Theme {
                         return self.preview_selected_theme();
+                    }
+                    if modal == ModalKind::Files {
+                        return self.activate_modal_selection(ModalKind::Files);
                     }
                     // Single click in Palette / Models / Providers opens or executes immediately for snappy mouse UX.
                     if same_row
@@ -1903,7 +2429,10 @@ impl TuiState {
                 };
                 match btn {
                     ModalButton::Close => {
-                        if modal == ModalKind::ProviderConnect {
+                        if matches!(
+                            modal,
+                            ModalKind::ProviderConnect | ModalKind::CustomProvider
+                        ) {
                             self.active_modal = Some(ModalKind::Providers);
                             self.modal_status.clear();
                         } else {
@@ -1914,16 +2443,24 @@ impl TuiState {
                     ModalButton::Primary => {
                         if modal == ModalKind::ProviderConnect {
                             self.submit_provider_connect()
+                        } else if modal == ModalKind::CustomProvider {
+                            self.submit_custom_provider()
                         } else {
                             self.activate_modal_selection(modal)
                         }
                     }
                     ModalButton::Secondary => {
-                        if modal == ModalKind::Hub(HubTab::Memory) {
-                            self.memory_draft_mode = !self.memory_draft_mode;
-                            self.memory_draft_text.clear();
+                        if matches!(modal, ModalKind::Hub(_)) {
+                            self.start_hub_draft();
                         } else if modal == ModalKind::Providers {
-                            return self.activate_modal_selection(ModalKind::Providers);
+                            self.active_modal = Some(ModalKind::CustomProvider);
+                            self.modal_status.clear();
+                        } else if modal == ModalKind::Files {
+                            let files = self.filtered_files();
+                            if let Some(path) = files.get(self.modal_selected).cloned() {
+                                self.insert_str_at_cursor(&format!("@file:{path} "));
+                                self.close_modal();
+                            }
                         }
                         Vec::new()
                     }
@@ -2013,6 +2550,34 @@ impl TuiState {
                     }
                 }
                 self.scroll = 0;
+            }
+            TurnEvent::ToolOutput { name, output } => {
+                if let Some((idx, _)) =
+                    self.lines.iter().enumerate().rev().find(
+                        |(_, l)| matches!(l, TranscriptLine::Tool { name: n, .. } if n == &name),
+                    )
+                {
+                    self.tool_outputs
+                        .insert(idx, (output, self.show_tool_outputs));
+                }
+                self.scroll = 0;
+            }
+            TurnEvent::SteerApplied(text) => {
+                self.lines
+                    .push(TranscriptLine::System(format!("[steer applied] {text}")));
+                self.scroll = 0;
+            }
+            TurnEvent::WorkspaceFilesLoaded(files) => {
+                self.workspace_files = files;
+            }
+            TurnEvent::FilePreviewLoaded {
+                path,
+                content,
+                git_status,
+            } => {
+                self.file_preview_path = path;
+                self.file_preview_content = content;
+                self.file_git_status = git_status;
             }
             TurnEvent::ApprovalRequested {
                 tool,
@@ -2122,10 +2687,12 @@ pub enum MouseKind {
     ClickModalField(usize),
     ClickModalButton(ModalButton),
     ClickOutsideModal,
+    ClickToolRow(usize),
+    ClickAutocomplete(usize),
 }
 
 /// Help text printed by `/help`.
-pub const SLASH_HELP: &str = "/help · /new · /connect [provider] · /models · /hub · /plugins · /skills · /memory · /mcp · /schedule · /theme · /sidebars · /sessions · /fork · /delete · /model <name> · /reasoning <effort> · /personality <name> · /tools · /clear · /quit — Ctrl-K palette · Ctrl-P providers · Ctrl-M models · Ctrl-G hub · Ctrl-B zen · Ctrl-T thinking · Shift+Enter newline";
+pub const SLASH_HELP: &str = "/help · /new · /connect [provider] · /models · /hub · /files · /plugins · /skills · /memory · /mcp · /schedule · /export · /theme · /sidebars · /sessions · /fork · /delete · /model <name> · /reasoning <effort> · /personality <name> · /tools · /clear · /quit — Ctrl-K palette · Ctrl-P providers · Ctrl-M models · Ctrl-G hub · Ctrl-E files · Ctrl-O tool outputs · Ctrl-B zen · Ctrl-T thinking · Shift+Enter newline";
 
 /// Events arriving from the agent run or async hub tasks.
 #[derive(Debug, Clone)]
@@ -2139,6 +2706,17 @@ pub enum TurnEvent {
     ToolFinished {
         name: String,
         is_error: bool,
+    },
+    ToolOutput {
+        name: String,
+        output: String,
+    },
+    SteerApplied(String),
+    WorkspaceFilesLoaded(Vec<String>),
+    FilePreviewLoaded {
+        path: String,
+        content: String,
+        git_status: String,
     },
     ApprovalRequested {
         tool: String,

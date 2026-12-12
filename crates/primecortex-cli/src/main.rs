@@ -1409,6 +1409,8 @@ fn map_crossterm_key(key: crossterm::event::KeyEvent) -> Option<TuiKey> {
         KeyCode::Char('g') if ctrl => TuiKey::CtrlG,
         KeyCode::Char('b') if ctrl => TuiKey::CtrlB,
         KeyCode::Char('n') if ctrl => TuiKey::CtrlN,
+        KeyCode::Char('e') if ctrl => TuiKey::CtrlE,
+        KeyCode::Char('o') if ctrl => TuiKey::CtrlO,
         KeyCode::Char('u') if ctrl => TuiKey::CtrlU,
         KeyCode::Char('w') if ctrl => TuiKey::CtrlW,
         KeyCode::Char(_) if ctrl => TuiKey::Other,
@@ -1505,6 +1507,13 @@ fn map_crossterm_mouse(
                 return None;
             }
 
+            // 1b. Autocomplete popup rows over the composer.
+            for (r, idx) in &hb.autocomplete_rows {
+                if rect_contains(*r, col, row) {
+                    return Some(MouseKind::ClickAutocomplete(*idx));
+                }
+            }
+
             // 2. Top menu bar chips.
             for (r, action) in &hb.top_buttons {
                 if rect_contains(*r, col, row) {
@@ -1558,7 +1567,12 @@ fn map_crossterm_mouse(
                 }
             }
 
-            // 6. Transcript & composer focus clicks.
+            // 6. Transcript & composer focus clicks (tool rows first for toggle).
+            for (r, line_idx) in &hb.tool_rows {
+                if rect_contains(*r, col, row) {
+                    return Some(MouseKind::ClickToolRow(*line_idx));
+                }
+            }
             if let Some(r) = hb.composer_pane
                 && rect_contains(r, col, row)
             {
@@ -1716,18 +1730,10 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
                 );
             let turn_provider: Arc<dyn primecortex_provider::Provider> = if !fake_requested {
                 if let Some(ref pid) = provider_override_now
-                    && let Some(spec) = find_provider(pid)
                     && let Ok(pcfg) = ProvidersConfig::load(&dir_for_factory)
-                    && let Some(key) = pcfg
-                        .effective_key(spec)
-                        .or_else(|| spec.key_optional.then(String::new))
+                    && let Some(p) = pcfg.build_provider_for(pid, Some(&model_now))
                 {
-                    let base = pcfg.effective_base_url(spec);
-                    let region = pcfg
-                        .providers
-                        .get(spec.id)
-                        .and_then(|s| s.region.as_deref());
-                    build_catalog_provider(spec, key, base, model_now.clone(), region)
+                    p
                 } else if model_now != provider_for_factory.default_model() {
                     match routing_config_from_env() {
                         Ok(Some(cfg)) => {
@@ -1741,15 +1747,16 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
                             Some(cfg) => live_provider(&cfg),
                             None => match ProvidersConfig::load(&dir_for_factory).ok().and_then(
                                 |pcfg| {
-                                    pcfg.resolve_active(Some(&model_now)).map(
-                                        |(spec, key, base, mdl)| {
-                                            let region = pcfg
-                                                .providers
-                                                .get(spec.id)
-                                                .and_then(|s| s.region.as_deref());
-                                            build_catalog_provider(spec, key, base, mdl, region)
-                                        },
-                                    )
+                                    pcfg.resolve_active_any(Some(&model_now)).map(|r| {
+                                        primecortex_provider::catalog::build_provider_for_wire(
+                                            &r.id,
+                                            r.wire,
+                                            r.api_key,
+                                            r.base_url,
+                                            r.model,
+                                            r.region.as_deref(),
+                                        )
+                                    })
                                 },
                             ) {
                                 Some(p) => p,
@@ -2887,7 +2894,8 @@ async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
             web_cfg.clone(),
         )
         .with_store(Arc::clone(&store))
-        .with_remote(remote_hub.clone()),
+        .with_remote(remote_hub.clone())
+        .with_data_dir(dir.clone()),
     );
     let assistants: Arc<primecortex_orchestrate::AssistantStore> = Arc::new(
         primecortex_orchestrate::open_assistant_store(&dir)
@@ -7605,6 +7613,21 @@ fn cmd_providers(args: &[String], direct_connect: bool) -> anyhow::Result<()> {
     let mut cfg = ProvidersConfig::load(&dir).map_err(|e| anyhow::anyhow!("{e}"))?;
     match sub {
         "list" | "catalog" => {
+            for c in cfg.custom_providers.values() {
+                let active = if cfg.active_provider.as_deref() == Some(c.id.as_str()) {
+                    "*"
+                } else {
+                    " "
+                };
+                println!(
+                    "{active} {:<16} {:<24} [custom   ] wire={:<16} model={} url={}",
+                    c.id,
+                    c.name,
+                    c.wire.as_str(),
+                    c.default_model,
+                    c.base_url
+                );
+            }
             for spec in PROVIDER_CATALOG {
                 let status = cfg.status_label(spec);
                 let active = if cfg.active_provider.as_deref() == Some(spec.id) {
@@ -7676,11 +7699,77 @@ fn cmd_providers(args: &[String], direct_connect: bool) -> anyhow::Result<()> {
             );
             Ok(())
         }
+        "connect-custom" => {
+            let Some(slug) = flags.positional.first() else {
+                eprintln!(
+                    "usage: primecortex providers connect-custom <slug> <base_url> [api_key] [--model M] [--base-url URL]"
+                );
+                std::process::exit(2);
+            };
+            let base_url = flags
+                .base_url
+                .clone()
+                .or_else(|| flags.positional.get(1).cloned())
+                .unwrap_or_default();
+            if base_url.trim().is_empty() {
+                eprintln!("connect-custom requires <base_url> or --base-url URL");
+                std::process::exit(2);
+            }
+            let api_key = flags.positional.get(2).cloned().unwrap_or_default();
+            let model = flags.model.clone().unwrap_or_else(|| "default".to_owned());
+            let wire_str = flags
+                .positional
+                .get(3)
+                .map(String::as_str)
+                .unwrap_or("chat_completions");
+            let wire = match wire_str {
+                "responses" => primecortex_provider::catalog::WireKind::Responses,
+                "messages" => primecortex_provider::catalog::WireKind::Messages,
+                "gemini" => primecortex_provider::catalog::WireKind::Gemini,
+                _ => primecortex_provider::catalog::WireKind::ChatCompletions,
+            };
+            cfg.save_custom_provider(
+                primecortex_provider::catalog::CustomProviderSpec {
+                    id: slug.clone(),
+                    name: slug.clone(),
+                    wire,
+                    base_url,
+                    api_key,
+                    default_model: model.clone(),
+                    enabled: true,
+                },
+                true,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let path = cfg.save(&dir).map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!(
+                "connected custom provider `{slug}` (model={model}, saved 0600 at {})",
+                path.display()
+            );
+            Ok(())
+        }
         "use" => {
             let Some(id) = flags.positional.first() else {
                 eprintln!("usage: primecortex providers use <id> [--model M]");
                 std::process::exit(2);
             };
+            let slug_norm = id.trim().to_ascii_lowercase();
+            if let Some(custom) = cfg.custom_providers.get(&slug_norm).cloned() {
+                cfg.active_provider = Some(custom.id.clone());
+                cfg.active_model = Some(
+                    flags
+                        .model
+                        .clone()
+                        .unwrap_or_else(|| custom.default_model.clone()),
+                );
+                cfg.save(&dir).map_err(|e| anyhow::anyhow!("{e}"))?;
+                println!(
+                    "active provider set to custom `{}` (model={})",
+                    custom.id,
+                    cfg.active_model.as_deref().unwrap_or(&custom.default_model)
+                );
+                return Ok(());
+            }
             let Some(spec) = find_provider(id) else {
                 eprintln!("unknown provider `{id}`");
                 std::process::exit(2);
