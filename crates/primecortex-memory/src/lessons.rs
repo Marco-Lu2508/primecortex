@@ -62,6 +62,29 @@
 //! [`MemoryStore::record_injection`] once the lesson has at least
 //! `LESSON_PROBATION_MIN_INJECTIONS` injections with strictly positive
 //! attribution (`helpful > harmful`).
+//!
+//! ## Force (pc24 forced placebo)
+//!
+//! [`Lesson::force`] (additive, `#[serde(default)]` = `false` for
+//! pre-existing serialized lessons; DB column `force` added by
+//! [`ensure_lesson_force_column`] for pre-existing tables) marks a
+//! lesson that retrieval must return **unfiltered by scope and
+//! probation**: a force lesson matches every
+//! [`MemoryStore::lessons_for_scope`] path (its `scope_glob` is
+//! ignored for matching) and every non-empty
+//! [`MemoryStore::lessons_for_error`] query (its stored signature is
+//! ignored, tier below near matches), and
+//! [`ScopeOptions::include_probation`] does not exclude it. Force
+//! does **not** bypass: the result `limit`, the trigger filter, the
+//! agent's stale-scope check (literal scope prefix must exist when
+//! it references a concrete path), the per-event block/top-k caps or
+//! the global injection budget. Force exists so the paired pilot's
+//! placebo arm can really inject foreign-family lessons (before
+//! pc24 the scope gate filtered every one and placebo was a second
+//! off arm); `force` is a caller-owned content field like `text` —
+//! `upsert_lesson` persists the caller's value on insert and on
+//! replace — and it rides [`lesson_content_hash`], so flipping it
+//! changes the store snapshot/config hash.
 
 use crate::expel::normalize_error_string;
 use crate::rank::recency_score;
@@ -113,6 +136,7 @@ CREATE TABLE IF NOT EXISTS lessons (
     harmful INTEGER NOT NULL DEFAULT 0,
     injections INTEGER NOT NULL DEFAULT 0,
     probation INTEGER NOT NULL DEFAULT 1,
+    force INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     last_used_at INTEGER NOT NULL
 );
@@ -260,11 +284,14 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 /// Content hash of one lesson: SHA-256 (hex) over the canonical JSON
 /// of its content fields (`text`, `scope_glob`, `trigger`,
-/// `error_signature`). Provenance, counters, probation and the
+/// `error_signature`, `force`). Provenance, counters, probation and the
 /// store timestamps are deliberately NOT content: text edits change
 /// the hash, attribution (counters/probation) does not — the
 /// snapshot hash below carries those separately, so a content edit
 /// and a counter move are distinguishable in the snapshot inputs.
+/// `force` IS content (pc24): flipping it changes the hash, so a
+/// forced-placebo store can never hash-equal the same lessons
+/// unforced — the pilot config hash distinguishes the arms.
 #[must_use]
 pub fn lesson_content_hash(lesson: &Lesson) -> String {
     let canonical = serde_json::json!({
@@ -272,6 +299,7 @@ pub fn lesson_content_hash(lesson: &Lesson) -> String {
         "scope_glob": lesson.scope_glob,
         "trigger": lesson.trigger.as_str(),
         "error_signature": lesson.error_signature,
+        "force": lesson.force,
     });
     // serde_json without `preserve_order` sorts object keys (BTreeMap),
     // so this serialization is canonical across processes.
@@ -379,6 +407,16 @@ pub struct Lesson {
     /// module docs). Store-owned: forced `true` on insert, preserved
     /// on replace.
     pub probation: bool,
+    /// Force-include flag (pc24; see module docs "Force"): retrieval
+    /// returns this lesson regardless of scope-glob mismatch and
+    /// probation. Caller-owned content (persisted by `upsert_lesson`
+    /// on insert and replace, unlike store-owned probation);
+    /// `#[serde(default)]` keeps pre-pc24 serialized lessons
+    /// deserializing as `false`. Does NOT bypass the agent's
+    /// stale-scope check, trigger filter, top-k/block caps or the
+    /// global injection budget.
+    #[serde(default)]
+    pub force: bool,
     /// Unix seconds the lesson entered the store (preserved on replace).
     pub created_at: i64,
     /// Unix seconds of last injection (insert time until first use).
@@ -403,6 +441,7 @@ impl Lesson {
             harmful: 0,
             injections: 0,
             probation: true,
+            force: false,
             created_at,
             last_used_at: created_at,
         }
@@ -439,8 +478,12 @@ pub struct ScopeOptions {
     /// at a randomized fraction ≤ ½ for A/B attribution): the store
     /// returns probation lessons flagged and lets the caller decide —
     /// `false` excludes them outright, `true` admits all of them.
+    /// Exception (pc24): `force` lessons are admitted either way —
+    /// force bypasses this gate (see module docs "Force").
     pub include_probation: bool,
-    /// Maximum lessons returned; 0 = no cap.
+    /// Maximum lessons returned; 0 = no cap. The cap applies to
+    /// force lessons too (they are truncated after ranking, like
+    /// every other lesson).
     pub limit: usize,
 }
 
@@ -487,6 +530,7 @@ fn row_to_lesson(row: &rusqlite::Row<'_>) -> rusqlite::Result<Lesson> {
         harmful: row.get(10)?,
         injections: row.get(11)?,
         probation: row.get::<_, i64>(12)? != 0,
+        force: row.get::<_, i64>(15)? != 0,
         created_at: row.get(13)?,
         last_used_at: row.get(14)?,
     })
@@ -494,9 +538,41 @@ fn row_to_lesson(row: &rusqlite::Row<'_>) -> rusqlite::Result<Lesson> {
 
 const LESSON_COLUMNS: &str = "id, text, scope_glob, trigger, error_signature, \
     trace_ref, source_session, verified_outcome, provenance_created_at, \
-    helpful, harmful, injections, probation, created_at, last_used_at";
+    helpful, harmful, injections, probation, created_at, last_used_at, force";
+
+/// Add the pc24 `force` column to a pre-existing `lessons` table that
+/// predates it (existing rows read back `force = false` via the
+/// column default). `CREATE TABLE IF NOT EXISTS` in
+/// [`LESSONS_SCHEMA`] cannot extend an existing table, and
+/// `store.rs` (outside this task's file scope) applies that schema on
+/// open — so the column is ensured here, at first lessons-table
+/// access, using the same `PRAGMA table_info` discovery as
+/// `store.rs::ensure_columns` (never trial-and-error ALTERs). A
+/// missing table (empty `table_info`) is left alone: the schema
+/// batch on open creates it with the column. Idempotent.
+pub(crate) fn ensure_lesson_force_column(conn: &Connection) -> Result<()> {
+    use std::collections::HashSet;
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(lessons)")
+        .map_err(storage)?;
+    let cols: HashSet<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(storage)?
+        .collect::<std::result::Result<_, _>>()
+        .map_err(storage)?;
+    drop(stmt);
+    if !cols.is_empty() && !cols.contains("force") {
+        conn.execute(
+            "ALTER TABLE lessons ADD COLUMN force INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(storage)?;
+    }
+    Ok(())
+}
 
 fn load_all_lessons(conn: &Connection) -> Result<Vec<Lesson>> {
+    ensure_lesson_force_column(conn)?;
     let sql = format!("SELECT {LESSON_COLUMNS} FROM lessons ORDER BY id");
     let mut stmt = conn.prepare(&sql).map_err(storage)?;
     let rows = stmt.query_map([], row_to_lesson).map_err(storage)?;
@@ -615,7 +691,9 @@ impl MemoryStore {
     ///
     /// Store-owned fields (see module docs): insert forces counters to
     /// zero and `probation = true`; replace by id preserves counters,
-    /// probation and `created_at`. `error_signature` is normalized with
+    /// probation and `created_at`. `force` is caller-owned content
+    /// (pc24): the caller's value is persisted on insert and replace.
+    /// `error_signature` is normalized with
     /// the pc12 [`normalize_error_string`] rule (empty after
     /// normalization stores as `None`). Zero timestamps default to the
     /// provenance instant / now. The whole write is one transaction.
@@ -646,6 +724,7 @@ impl MemoryStore {
             lesson.id.clone()
         };
         let trigger = lesson.trigger.as_str();
+        ensure_lesson_force_column(self.conn())?;
         self.with_tx(|conn| {
             // (probation, created_at, last_used_at) of an existing row.
             let existing: Option<(i64, i64, i64)> = conn
@@ -666,8 +745,9 @@ impl MemoryStore {
                     conn.execute(
                         "UPDATE lessons SET text = ?1, scope_glob = ?2, trigger = ?3, \
                          error_signature = ?4, trace_ref = ?5, source_session = ?6, \
-                         verified_outcome = 1, provenance_created_at = ?7, last_used_at = ?8 \
-                         WHERE id = ?9",
+                         verified_outcome = 1, provenance_created_at = ?7, last_used_at = ?8, \
+                         force = ?9 \
+                         WHERE id = ?10",
                         params![
                             lesson.text,
                             scope_glob,
@@ -677,6 +757,7 @@ impl MemoryStore {
                             lesson.provenance.source_session,
                             lesson.provenance.created_at,
                             new_last_used,
+                            i64::from(lesson.force),
                             id,
                         ],
                     )
@@ -704,7 +785,7 @@ impl MemoryStore {
                     conn.execute(
                         &format!(
                             "INSERT INTO lessons ({LESSON_COLUMNS}) \
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, 0, 0, 0, 1, ?9, ?10)"
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, 0, 0, 0, 1, ?9, ?10, ?11)"
                         ),
                         params![
                             id,
@@ -717,6 +798,7 @@ impl MemoryStore {
                             provenance_created,
                             created_eff,
                             last_used,
+                            i64::from(lesson.force),
                         ],
                     )
                     .map_err(storage)?;
@@ -728,6 +810,7 @@ impl MemoryStore {
 
     /// Fetch one lesson by id.
     pub fn get_lesson(&self, id: &str) -> Result<Option<Lesson>> {
+        ensure_lesson_force_column(self.conn())?;
         let sql = format!("SELECT {LESSON_COLUMNS} FROM lessons WHERE id = ?1");
         let row = self
             .conn()
@@ -743,6 +826,8 @@ impl MemoryStore {
     /// tie-break). Probation lessons are included and flagged — the
     /// caller decides eligibility; use
     /// [`MemoryStore::lessons_for_scope_opts`] to filter them out.
+    /// Exception (pc24): `force` lessons match **every** path,
+    /// regardless of their `scope_glob` (see module docs "Force").
     pub fn lessons_for_scope(&self, path: &str) -> Result<Vec<Lesson>> {
         self.lessons_for_scope_opts(path, &ScopeOptions::default())
     }
@@ -752,12 +837,15 @@ impl MemoryStore {
     /// best-first; each row's `probation` flag rides along so callers
     /// can apply their own probation fraction (e.g. inject probation
     /// lessons only every other time) without a second query.
+    /// `force` lessons bypass both the scope match and the probation
+    /// filter (pc24, module docs "Force"); the limit still caps the
+    /// ranked result, force lessons included.
     pub fn lessons_for_scope_opts(&self, path: &str, opts: &ScopeOptions) -> Result<Vec<Lesson>> {
         let now = chrono::Utc::now().timestamp();
         let mut matched: Vec<Lesson> = load_all_lessons(self.conn())?
             .into_iter()
-            .filter(|l| scope_matches(&l.scope_glob, path))
-            .filter(|l| opts.include_probation || !l.probation)
+            .filter(|l| l.force || scope_matches(&l.scope_glob, path))
+            .filter(|l| l.force || opts.include_probation || !l.probation)
             .collect();
         matched.sort_by(|a, b| {
             b.rank_score(now)
@@ -785,9 +873,14 @@ impl MemoryStore {
     ///    first.
     ///
     /// Within a tier, higher [`Lesson::rank_score`] wins. Lessons
-    /// without an error signature never match, scope/trigger are not
-    /// filtered here (the caller combines this with scope and trigger
-    /// policy), and an empty normalized query matches nothing.
+    /// without an error signature never match (unless `force`, pc24:
+    /// a force lesson matches any non-empty query regardless of its
+    /// stored signature — including having none — in tier 2, below
+    /// exact and near matches; its signature, when it has one and
+    /// matches, ranks in its match tier as usual). Scope/trigger are
+    /// not filtered here (the caller combines this with scope and
+    /// trigger policy), and an empty normalized query matches
+    /// nothing — force lessons included.
     pub fn lessons_for_error(&self, signature: &str) -> Result<Vec<Lesson>> {
         let query = normalize_error_string(signature);
         let Some(query) = (!query.is_empty()).then_some(query) else {
@@ -798,6 +891,9 @@ impl MemoryStore {
         let mut hits: Vec<(u8, f64, Lesson)> = Vec::new();
         for lesson in load_all_lessons(self.conn())? {
             let Some(stored) = &lesson.error_signature else {
+                if lesson.force {
+                    hits.push((2, 0.0, lesson));
+                }
                 continue;
             };
             if *stored == query {
@@ -807,6 +903,8 @@ impl MemoryStore {
             let sim = jaccard(&error_tokens(stored), &query_tokens);
             if sim >= LESSON_ERROR_NEAR_JACCARD {
                 hits.push((1, sim, lesson));
+            } else if lesson.force {
+                hits.push((2, 0.0, lesson));
             }
         }
         hits.sort_by(|a, b| {
@@ -843,6 +941,7 @@ impl MemoryStore {
         task_passed: bool,
     ) -> Result<Lesson> {
         let now = chrono::Utc::now().timestamp();
+        ensure_lesson_force_column(self.conn())?;
         self.with_tx(|conn| {
             let current: Option<(String, i64, i64, i64, i64)> = conn
                 .query_row(
@@ -1401,5 +1500,213 @@ mod tests {
         assert!(!scope_matches("crates/*/lib.rs", "crates/foo/bar/lib.rs"));
         assert!(scope_matches("crates\\foo\\**", "crates/foo/bar.rs"));
         assert!(scope_matches("./crates/foo/**", "crates/foo/bar.rs"));
+    }
+
+    #[test]
+    fn force_bypasses_scope_and_probation_but_limit_still_caps() {
+        let store = MemoryStore::in_memory().expect("store");
+        let mut forced = lesson("foreign forced advice", "*.sql");
+        forced.force = true;
+        let forced_id = store.upsert_lesson(&forced).expect("forced");
+        let mut forced2 = lesson("second foreign forced advice", "*.md");
+        forced2.force = true;
+        let forced2_id = store.upsert_lesson(&forced2).expect("forced2");
+        let plain_id = store
+            .upsert_lesson(&lesson("foreign plain advice", "*.sql"))
+            .expect("plain");
+
+        // Scope mismatch: a `.rs` path matches neither `*.sql` nor
+        // `*.md`, yet both force lessons come back; the plain twin
+        // stays filtered out exactly as before pc24.
+        let hits = store
+            .lessons_for_scope("crates/foo/bar.rs")
+            .expect("scope query");
+        let ids: Vec<&str> = hits.iter().map(|l| l.id.as_str()).collect();
+        assert!(ids.contains(&forced_id.as_str()), "force sql: {ids:?}");
+        assert!(ids.contains(&forced2_id.as_str()), "force md: {ids:?}");
+        assert!(
+            !ids.contains(&plain_id.as_str()),
+            "plain stays out: {ids:?}"
+        );
+
+        // Probation: every inserted lesson is on probation; with
+        // probation excluded the plain lesson is gated twice over
+        // (scope + probation) while force lessons still return.
+        let gated = store
+            .lessons_for_scope_opts(
+                "crates/foo/bar.rs",
+                &ScopeOptions {
+                    include_probation: false,
+                    limit: 0,
+                },
+            )
+            .expect("gated query");
+        let gated_ids: Vec<&str> = gated.iter().map(|l| l.id.as_str()).collect();
+        assert!(
+            gated_ids.contains(&forced_id.as_str()),
+            "force bypasses probation gate: {gated_ids:?}"
+        );
+        assert!(!gated_ids.contains(&plain_id.as_str()));
+
+        // The result limit still caps force lessons after ranking.
+        let limited = store
+            .lessons_for_scope_opts(
+                "crates/foo/bar.rs",
+                &ScopeOptions {
+                    include_probation: true,
+                    limit: 1,
+                },
+            )
+            .expect("limited query");
+        assert_eq!(limited.len(), 1, "limit caps force lessons too");
+    }
+
+    #[test]
+    fn force_matches_any_error_query_below_match_tiers() {
+        let store = MemoryStore::in_memory().expect("store");
+        let mut exact = lesson("exact signature advice", "");
+        exact.trigger = LessonTrigger::OnFailure;
+        exact.error_signature = Some("disk full while writing cache file".into());
+        let exact_id = store.upsert_lesson(&exact).expect("exact");
+        let mut forced_nosig = lesson("forced without signature", "");
+        forced_nosig.force = true;
+        let forced_nosig_id = store.upsert_lesson(&forced_nosig).expect("forced nosig");
+        let mut forced_wrong = lesson("forced wrong signature", "");
+        forced_wrong.trigger = LessonTrigger::OnFailure;
+        forced_wrong.error_signature = Some("totally unrelated failure token".into());
+        forced_wrong.force = true;
+        let forced_wrong_id = store.upsert_lesson(&forced_wrong).expect("forced wrong");
+        let plain_id = store
+            .upsert_lesson(&lesson("plain without signature", ""))
+            .expect("plain");
+
+        let hits = store
+            .lessons_for_error("disk full while writing cache file")
+            .expect("error query");
+        let ids: Vec<&str> = hits.iter().map(|l| l.id.as_str()).collect();
+        assert_eq!(ids[0], exact_id, "exact tier first: {ids:?}");
+        assert!(
+            ids.contains(&forced_nosig_id.as_str()),
+            "force without signature matches any query: {ids:?}"
+        );
+        assert!(
+            ids.contains(&forced_wrong_id.as_str()),
+            "force with mismatched signature matches any query: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&plain_id.as_str()),
+            "plain stays out: {ids:?}"
+        );
+
+        // An empty normalized query still matches nothing — force
+        // included (no failure, no error injection event).
+        let none = store.lessons_for_error("   ").expect("empty query");
+        assert!(none.is_empty(), "empty query matches nothing: {none:?}");
+    }
+
+    #[test]
+    fn force_serde_default_persistence_and_snapshot_sensitivity() {
+        // Pre-pc24 serialized lessons (no `force` key) deserialize
+        // as force=false; the flag round-trips when present.
+        let plain = lesson("serde advice", "");
+        assert!(!plain.force, "Lesson::new defaults force=false");
+        let mut value = serde_json::to_value(&plain).expect("serialize");
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("force")
+            .expect("force key present before removal");
+        let back: Lesson = serde_json::from_value(value).expect("old JSON parses");
+        assert!(!back.force, "missing force key -> false");
+
+        let store = MemoryStore::in_memory().expect("store");
+        let mut forced = lesson("persisted force advice", "");
+        forced.force = true;
+        let id = store.upsert_lesson(&forced).expect("insert");
+        let row = store.get_lesson(&id).expect("get").expect("row");
+        assert!(row.force, "force persisted on insert");
+        assert!(row.probation, "insert still starts on probation");
+        let back: Lesson = serde_json::from_value(serde_json::to_value(&row).expect("serialize"))
+            .expect("roundtrip");
+        assert!(back.force, "force=true round-trips through serde");
+
+        // Replace persists the caller's force value (and preserves
+        // counters/probation like every other content edit).
+        inject(&store, &id, true, true, 1);
+        let mut edit = lesson("persisted force advice, revised", "");
+        edit.id = id.clone();
+        store.upsert_lesson(&edit).expect("replace unforced");
+        let row = store.get_lesson(&id).expect("get replaced").expect("row");
+        assert!(!row.force, "replace persists force=false");
+        assert_eq!(row.injections, 1, "counters preserved across replace");
+
+        let mut flipped = lesson("persisted force advice, revised", "");
+        flipped.id = id.clone();
+        flipped.force = true;
+        store.upsert_lesson(&flipped).expect("replace forced");
+        let row = store.get_lesson(&id).expect("get flipped").expect("row");
+        assert!(row.force);
+        // Identical in every other field: flipping only `force`
+        // moves the snapshot hash — arms stay distinguishable.
+        let mut unforced = row.clone();
+        unforced.force = false;
+        assert_ne!(
+            lesson_store_snapshot_hash(&[row]),
+            lesson_store_snapshot_hash(&[unforced]),
+            "force flips snapshot hash"
+        );
+    }
+
+    #[test]
+    fn old_schema_lessons_table_gains_force_column_on_open() {
+        let dir =
+            std::env::temp_dir().join(format!("pc24-old-lessons-schema-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        let path = dir.join("memory.db");
+        {
+            let conn = rusqlite::Connection::open(&path).expect("raw conn");
+            conn.execute_batch(
+                "CREATE TABLE lessons (
+                    id TEXT PRIMARY KEY,
+                    text TEXT NOT NULL,
+                    scope_glob TEXT NOT NULL DEFAULT '',
+                    trigger TEXT NOT NULL DEFAULT 'task_start',
+                    error_signature TEXT,
+                    trace_ref TEXT NOT NULL DEFAULT '',
+                    source_session TEXT NOT NULL DEFAULT '',
+                    verified_outcome INTEGER NOT NULL DEFAULT 0,
+                    provenance_created_at INTEGER NOT NULL DEFAULT 0,
+                    helpful INTEGER NOT NULL DEFAULT 0,
+                    harmful INTEGER NOT NULL DEFAULT 0,
+                    injections INTEGER NOT NULL DEFAULT 0,
+                    probation INTEGER NOT NULL DEFAULT 1,
+                    created_at INTEGER NOT NULL,
+                    last_used_at INTEGER NOT NULL
+                );",
+            )
+            .expect("old lessons DDL");
+            conn.execute(
+                "INSERT INTO lessons (id, text, scope_glob, trigger, trace_ref, \
+                 source_session, verified_outcome, provenance_created_at, probation, \
+                 created_at, last_used_at) \
+                 VALUES ('lesson-old', 'legacy advice', '', 'task_start', 't', 's', 1, \
+                 ?1, 1, ?1, ?1)",
+                params![BASE],
+            )
+            .expect("legacy row");
+        }
+        let store = MemoryStore::open(&path).expect("open legacy db");
+        let row = store
+            .get_lesson("lesson-old")
+            .expect("get legacy")
+            .expect("legacy row survives");
+        assert!(
+            !row.force,
+            "legacy row reads force=false via column default"
+        );
+        let hits = store.lessons_for_scope("anything.rs").expect("scope query");
+        assert_eq!(hits.len(), 1, "legacy lesson retrievable: {hits:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
