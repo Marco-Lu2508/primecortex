@@ -162,7 +162,8 @@ fn draw_palette_modal(
         .title(" Command Palette (Enter/Click: run, Esc: close) ")
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(pal.accent));
+        .border_style(Style::new().fg(pal.accent))
+        .style(Style::new().bg(pal.panel_bg).fg(pal.brand));
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
     let parts = Layout::vertical([
@@ -232,7 +233,8 @@ fn draw_providers_modal(
         .title(" Providers & API Keys — OpenCode Catalog (Enter/Click: connect, r: fetch models) ")
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(pal.accent));
+        .border_style(Style::new().fg(pal.accent))
+        .style(Style::new().bg(pal.panel_bg).fg(pal.brand));
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
     let parts = Layout::vertical([
@@ -317,7 +319,8 @@ fn draw_custom_provider_modal(
         .title(" Add Custom Provider Endpoint (OpenAI / Responses / Anthropic / Gemini) ")
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(pal.accent));
+        .border_style(Style::new().fg(pal.accent))
+        .style(Style::new().bg(pal.panel_bg).fg(pal.brand));
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
     let parts = Layout::vertical([
@@ -406,7 +409,8 @@ fn draw_provider_connect_modal(
         .title(title)
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(pal.accent));
+        .border_style(Style::new().fg(pal.accent))
+        .style(Style::new().bg(pal.panel_bg).fg(pal.brand));
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
     let parts = Layout::vertical([
@@ -508,7 +512,8 @@ fn draw_models_modal(
         .title(" Model Picker (Enter/Click: switch, r: live GET /models, Esc: close) ")
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(pal.accent));
+        .border_style(Style::new().fg(pal.accent))
+        .style(Style::new().bg(pal.panel_bg).fg(pal.brand));
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
     let parts = Layout::vertical([
@@ -577,7 +582,8 @@ fn draw_hub_modal(
         .title(" Hermes Hub — Plugins, Skills, Memory, MCP & Cron (Tab/1-5/Click) ")
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(pal.accent));
+        .border_style(Style::new().fg(pal.accent))
+        .style(Style::new().bg(pal.panel_bg).fg(pal.brand));
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
     let parts = Layout::vertical([
@@ -850,7 +856,8 @@ fn draw_files_modal(
         .title(" Workspace Files & Git Status (Enter/Click: preview or insert @file) ")
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(pal.accent));
+        .border_style(Style::new().fg(pal.accent))
+        .style(Style::new().bg(pal.panel_bg).fg(pal.brand));
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
     let parts = Layout::vertical([
@@ -952,7 +959,8 @@ fn draw_tools_modal(
         ))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(pal.accent));
+        .border_style(Style::new().fg(pal.accent))
+        .style(Style::new().bg(pal.panel_bg).fg(pal.brand));
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
     let parts = Layout::vertical([
@@ -1000,7 +1008,8 @@ fn draw_theme_modal(
         .title(" Color Theme (Up/Down live preview, Enter/Click: save) ")
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(pal.accent));
+        .border_style(Style::new().fg(pal.accent))
+        .style(Style::new().bg(pal.panel_bg).fg(pal.brand));
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
     let parts = Layout::vertical([Constraint::Min(4), Constraint::Length(1)]).split(inner);
@@ -1046,7 +1055,8 @@ fn draw_help_modal(frame: &mut Frame<'_>, area: Rect, pal: ThemePalette, hb: &mu
         .title(" PrimeCortex Shortcuts, Mouse & Slash Commands ")
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(pal.accent));
+        .border_style(Style::new().fg(pal.accent))
+        .style(Style::new().bg(pal.panel_bg).fg(pal.brand));
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
     let parts = Layout::vertical([Constraint::Min(6), Constraint::Length(1)]).split(inner);

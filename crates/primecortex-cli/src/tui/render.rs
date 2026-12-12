@@ -44,6 +44,11 @@ pub fn draw_with_hitboxes(frame: &mut Frame<'_>, state: &TuiState, hb: &mut Layo
     hb.clear();
     let pal = ThemePalette::by_slug(&state.theme_slug);
     let area = frame.area();
+    // Fill entire terminal with deep dark canvas surface (OpenCode 2 / Hermes layered look).
+    frame.render_widget(
+        Block::default().style(Style::new().bg(pal.canvas_bg).fg(pal.brand)),
+        area,
+    );
     let approval_extra = if state.pending_approval.is_some() || state.pending_delete.is_some() {
         1
     } else {
@@ -120,6 +125,14 @@ pub fn draw_with_hitboxes(frame: &mut Frame<'_>, state: &TuiState, hb: &mut Layo
     }
 }
 
+fn spinner_glyph() -> &'static str {
+    const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    FRAMES[((millis / 110) as usize) % FRAMES.len()]
+}
+
 fn draw_header(
     frame: &mut Frame<'_>,
     state: &TuiState,
@@ -128,7 +141,7 @@ fn draw_header(
     hb: &mut LayoutHitboxes,
 ) {
     let mut parts: Vec<Span<'static>> = Vec::new();
-    let brand_text = " PrimeCortex ";
+    let brand_text = " ◆ PrimeCortex ";
     let mut x = area.x;
     let brand_w = brand_text.chars().count() as u16;
     hb.top_buttons
@@ -153,12 +166,12 @@ fn draw_header(
         ("Help", TopMenuAction::Help),
     ];
     for (label, action) in menu_items {
-        if x.saturating_add(label.len() as u16 + 4) > area.x + area.width.saturating_sub(26) {
+        if x.saturating_add(label.len() as u16 + 4) > area.x + area.width.saturating_sub(28) {
             break;
         }
         parts.push(Span::raw(" "));
         x = x.saturating_add(1);
-        let chip = format!("[{label}]");
+        let chip = format!(" {label} ");
         let w = chip.chars().count() as u16;
         hb.top_buttons.push((Rect::new(x, area.y, w, 1), *action));
         parts.push(Span::styled(
@@ -177,32 +190,40 @@ fn draw_header(
     };
     let status = if state.pending_approval.is_some() {
         Span::styled(
-            "approval?",
-            Style::new().fg(pal.warn).add_modifier(Modifier::BOLD),
+            " ◆ approval? ",
+            Style::new()
+                .fg(pal.accent_fg)
+                .bg(pal.warn)
+                .add_modifier(Modifier::BOLD),
         )
     } else if state.running {
         Span::styled(
-            "streaming",
-            Style::new().fg(pal.accent).add_modifier(Modifier::BOLD),
+            format!(" {} streaming ", spinner_glyph()),
+            Style::new()
+                .fg(pal.accent_fg)
+                .bg(pal.accent)
+                .add_modifier(Modifier::BOLD),
         )
     } else {
-        Span::styled("ready", Style::new().fg(pal.ok))
+        Span::styled(" ● ready", Style::new().fg(pal.ok))
     };
 
     parts.push(Span::styled("  ", Style::new().fg(pal.border)));
     parts.push(Span::styled(
-        truncate(&model, 24),
-        Style::new().fg(pal.brand).add_modifier(Modifier::BOLD),
+        format!(" {} ", truncate(&model, 24)),
+        Style::new()
+            .fg(pal.brand)
+            .bg(pal.card_bg)
+            .add_modifier(Modifier::BOLD),
     ));
     parts.push(Span::styled(
-        format!(" [{}]", state.profile),
+        format!(" {} ", state.profile),
         Style::new().fg(pal.muted),
     ));
-    parts.push(Span::styled(" | ", Style::new().fg(pal.border)));
     parts.push(status);
 
     frame.render_widget(
-        Paragraph::new(Line::from(parts)).style(Style::new().bg(pal.surface)),
+        Paragraph::new(Line::from(parts)).style(Style::new().bg(pal.panel_bg)),
         area,
     );
 }
@@ -217,19 +238,20 @@ fn draw_sessions(
     hb.sessions_pane = Some(area);
     let focused = state.focus == Focus::SessionList;
     let title = if focused {
-        " Sessions (focused) "
+        " Sessions ● "
     } else {
         " Sessions "
     };
     let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(if focused {
-            Style::new().fg(pal.accent)
-        } else {
-            Style::new().fg(pal.border)
-        });
+        .title(Span::styled(
+            title,
+            Style::new()
+                .fg(if focused { pal.accent } else { pal.muted })
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::RIGHT)
+        .border_style(Style::new().fg(if focused { pal.accent } else { pal.border }))
+        .style(Style::new().bg(pal.panel_bg));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -327,10 +349,13 @@ fn draw_context_sidebar(
 ) {
     hb.context_pane = Some(area);
     let block = Block::default()
-        .title(" Context ")
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(pal.border));
+        .title(Span::styled(
+            " Context ",
+            Style::new().fg(pal.muted).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::LEFT)
+        .border_style(Style::new().fg(pal.border))
+        .style(Style::new().bg(pal.panel_bg));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -340,17 +365,35 @@ fn draw_context_sidebar(
     } else {
         state.model.as_str()
     };
+    let used_bars = (state.lines.len().min(48) * 12 / 48).max(usize::from(!state.lines.is_empty()));
+    let gauge = format!(
+        "{}{}",
+        "█".repeat(used_bars),
+        "░".repeat(12usize.saturating_sub(used_bars))
+    );
     lines.push(Line::from(vec![
-        Span::styled("Provider ", Style::new().fg(pal.muted)),
+        Span::styled(" Context ", Style::new().fg(pal.muted)),
+        Span::styled(gauge, Style::new().fg(pal.accent)),
         Span::styled(
-            truncate(&state.provider_slug, 17),
-            Style::new().fg(pal.accent),
+            format!(" {}m", state.lines.len()),
+            Style::new().fg(pal.muted),
+        ),
+    ]));
+    lines.push(Line::from(Span::styled(
+        " ──────────────────────────",
+        Style::new().fg(pal.border),
+    )));
+    lines.push(Line::from(vec![
+        Span::styled(" Provider ", Style::new().fg(pal.muted)),
+        Span::styled(
+            truncate(&state.provider_slug, 16),
+            Style::new().fg(pal.accent).add_modifier(Modifier::BOLD),
         ),
     ]));
     lines.push(Line::from(vec![
-        Span::styled("Key      ", Style::new().fg(pal.muted)),
+        Span::styled(" Auth     ", Style::new().fg(pal.muted)),
         Span::styled(
-            truncate(&state.provider_key_status, 17),
+            truncate(&state.provider_key_status, 16),
             if state.provider_key_status == "offline" || state.provider_key_status == "unset" {
                 Style::new().fg(pal.warn)
             } else {
@@ -359,17 +402,17 @@ fn draw_context_sidebar(
         ),
     ]));
     lines.push(Line::from(vec![
-        Span::styled("Model    ", Style::new().fg(pal.muted)),
-        Span::styled(truncate(model, 17), Style::new().fg(pal.brand)),
+        Span::styled(" Model    ", Style::new().fg(pal.muted)),
+        Span::styled(truncate(model, 16), Style::new().fg(pal.brand)),
     ]));
     lines.push(Line::from(vec![
-        Span::styled("Profile  ", Style::new().fg(pal.muted)),
-        Span::styled(state.profile.clone(), Style::new().fg(pal.ok)),
+        Span::styled(" Agents   ", Style::new().fg(pal.muted)),
+        Span::styled("parallel (depth 2)", Style::new().fg(pal.ok)),
     ]));
     if !state.cwd.is_empty() {
         lines.push(Line::from(vec![
-            Span::styled("CWD      ", Style::new().fg(pal.muted)),
-            Span::raw(shorten_path(&state.cwd, 17)),
+            Span::styled(" CWD      ", Style::new().fg(pal.muted)),
+            Span::raw(shorten_path(&state.cwd, 16)),
         ]));
     }
     let enabled_plugins = state
@@ -379,9 +422,12 @@ fn draw_context_sidebar(
         .count();
     let installed_skills = state.skills.iter().filter(|s| s.installed).count();
     lines.push(Line::from(vec![
-        Span::styled("Hub      ", Style::new().fg(pal.muted)),
+        Span::styled(" Hub      ", Style::new().fg(pal.muted)),
         Span::styled(
-            format!("{enabled_plugins} plugins / {installed_skills} skills"),
+            format!(
+                "{enabled_plugins}p · {installed_skills}s · {}mem",
+                state.memories.len()
+            ),
             Style::new().fg(pal.brand),
         ),
     ]));
@@ -489,6 +535,90 @@ fn md_spans(text: &str, base_style: Style, pal: ThemePalette) -> Vec<Line<'stati
         .collect()
 }
 
+fn highlight_code_line(code: &str, pal: ThemePalette) -> Vec<Span<'static>> {
+    let trimmed = code.trim_start();
+    if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("--") {
+        return vec![Span::styled(
+            code.to_owned(),
+            Style::new()
+                .fg(pal.muted)
+                .bg(pal.code_bg)
+                .add_modifier(Modifier::ITALIC),
+        )];
+    }
+    const KEYWORDS: &[&str] = &[
+        "fn", "pub", "let", "mut", "const", "struct", "enum", "impl", "trait", "async", "await",
+        "match", "if", "else", "for", "while", "loop", "return", "use", "mod", "def", "class",
+        "import", "from", "function", "export", "SELECT", "FROM", "WHERE", "true", "false",
+    ];
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut in_str = false;
+    let mut str_quote = '"';
+    for ch in code.chars() {
+        if in_str {
+            buf.push(ch);
+            if ch == str_quote {
+                out.push(Span::styled(
+                    std::mem::take(&mut buf),
+                    Style::new().fg(pal.string).bg(pal.code_bg),
+                ));
+                in_str = false;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            if !buf.is_empty() {
+                push_code_word(&mut out, &mut buf, KEYWORDS, pal);
+            }
+            in_str = true;
+            str_quote = ch;
+            buf.push(ch);
+        } else if ch.is_alphanumeric() || ch == '_' {
+            buf.push(ch);
+        } else {
+            if !buf.is_empty() {
+                push_code_word(&mut out, &mut buf, KEYWORDS, pal);
+            }
+            out.push(Span::styled(
+                ch.to_string(),
+                Style::new().fg(pal.brand).bg(pal.code_bg),
+            ));
+        }
+    }
+    if !buf.is_empty() {
+        if in_str {
+            out.push(Span::styled(
+                buf,
+                Style::new().fg(pal.string).bg(pal.code_bg),
+            ));
+        } else {
+            push_code_word(&mut out, &mut buf, KEYWORDS, pal);
+        }
+    }
+    out
+}
+
+fn push_code_word(
+    out: &mut Vec<Span<'static>>,
+    buf: &mut String,
+    keywords: &[&str],
+    pal: ThemePalette,
+) {
+    let word = std::mem::take(buf);
+    let style = if keywords.contains(&word.as_str()) {
+        Style::new()
+            .fg(pal.keyword)
+            .bg(pal.code_bg)
+            .add_modifier(Modifier::BOLD)
+    } else if word.chars().all(|c| c.is_ascii_digit() || c == '_') {
+        Style::new().fg(pal.number).bg(pal.code_bg)
+    } else {
+        Style::new().fg(pal.brand).bg(pal.code_bg)
+    };
+    out.push(Span::styled(word, style));
+}
+
 fn transcript_lines(
     state: &TuiState,
     pal: ThemePalette,
@@ -501,57 +631,145 @@ fn transcript_lines(
     };
     if state.lines.is_empty() {
         push_line(Line::from(""), None);
+        for (i, art) in [
+            "   ██████╗ ██████╗ ██╗███╗   ███╗███████╗ ██████╗ ██████╗ ██████╗ ████████╗███████╗██╗  ██╗",
+            "   ██╔══██╗██╔══██╗██║████╗ ████║██╔════╝██╔════╝██╔═══██╗██╔══██╗╚══██╔══╝██╔════╝╚██╗██╔╝",
+            "   ██████╔╝██████╔╝██║██╔████╔██║█████╗  ██║     ██║   ██║██████╔╝   ██║   █████╗   ╚███╔╝ ",
+            "   ██╔═══╝ ██╔══██╗██║██║╚██╔╝██║██╔══╝  ██║     ██║   ██║██╔══██╗   ██║   ██╔══╝   ██╔██╗ ",
+            "   ██║     ██║  ██║██║██║ ╚═╝ ██║███████╗╚██████╗╚██████╔╝██║  ██║   ██║   ███████╗██╔╝ ██╗",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let color = if i < 2 { pal.accent } else { pal.brand };
+            push_line(
+                Line::from(Span::styled(
+                    (*art).to_owned(),
+                    Style::new().fg(color).add_modifier(Modifier::BOLD),
+                )),
+                None,
+            );
+        }
+        push_line(Line::from(""), None);
         push_line(
             Line::from(vec![
                 Span::raw("   "),
                 Span::styled(
-                    "PrimeCortex",
-                    Style::new().fg(pal.brand).add_modifier(Modifier::BOLD),
+                    " ◆ Autonomous Rust Harness ",
+                    Style::new()
+                        .fg(pal.accent_fg)
+                        .bg(pal.accent)
+                        .add_modifier(Modifier::BOLD),
                 ),
-                Span::raw("  "),
+                Span::raw(" "),
                 Span::styled(
-                    if state.model.is_empty() {
-                        "terminal agent".to_owned()
-                    } else {
-                        format!("{} ({})", state.model, state.provider_slug)
-                    },
-                    Style::new().fg(pal.accent),
+                    format!(
+                        " {} ({}) ",
+                        if state.model.is_empty() {
+                            "offline"
+                        } else {
+                            state.model.as_str()
+                        },
+                        state.provider_slug
+                    ),
+                    Style::new().fg(pal.brand).bg(pal.card_bg),
+                ),
+                Span::raw(" "),
+                Span::styled(
+                    format!(" {} tools · subagents ", state.tool_names.len()),
+                    Style::new().fg(pal.ok).bg(pal.card_bg),
                 ),
             ]),
             None,
         );
+        push_line(Line::from(""), None);
         push_line(
             Line::from(Span::styled(
-                "   ─────────────────────────────────────────────────────",
+                "   ╭──────────────────────────────────────────────────────────────────╮",
                 Style::new().fg(pal.border),
             )),
             None,
         );
         for (k1, d1, k2, d2) in [
-            ("Ctrl-P", "Providers & Keys", "Ctrl-M", "Switch Model"),
-            ("Ctrl-G", "Hermes Hub      ", "Ctrl-E", "Files & Git"),
-            ("Ctrl-K", "Command Palette ", "Ctrl-O", "Tool Outputs"),
-            ("Ctrl-T", "Thinking        ", "Ctrl-B", "Zen Mode"),
-            ("/new  ", "New session     ", "F1    ", "All Shortcuts"),
+            (
+                "Ctrl-P",
+                "Providers & Custom URLs ",
+                "Ctrl-M",
+                "Switch / Fetch Models  ",
+            ),
+            (
+                "Ctrl-G",
+                "Hermes Hub (Plugins/Mem)",
+                "Ctrl-E",
+                "Workspace Files & Git  ",
+            ),
+            (
+                "Ctrl-K",
+                "Command Palette         ",
+                "Ctrl-O",
+                "Expand Tool Outputs    ",
+            ),
+            (
+                "Ctrl-T",
+                "Toggle Reasoning Blocks ",
+                "Ctrl-B",
+                "Toggle Sidebars (Zen)  ",
+            ),
+            (
+                "/cmd  ",
+                "Slash Autocomplete      ",
+                "@file ",
+                "Attach Files & Skills  ",
+            ),
         ] {
             push_line(
                 Line::from(vec![
-                    Span::raw("   "),
-                    Span::styled(k1, Style::new().fg(pal.warn).add_modifier(Modifier::BOLD)),
-                    Span::styled(format!("  {d1}  "), Style::new().fg(pal.muted)),
-                    Span::styled(k2, Style::new().fg(pal.warn).add_modifier(Modifier::BOLD)),
-                    Span::styled(format!("  {d2}"), Style::new().fg(pal.muted)),
+                    Span::styled("   │ ", Style::new().fg(pal.border)),
+                    Span::styled(
+                        format!(" {k1} "),
+                        Style::new()
+                            .fg(pal.warn)
+                            .bg(pal.chip_bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!(" {d1} "), Style::new().fg(pal.brand)),
+                    Span::styled(
+                        format!(" {k2} "),
+                        Style::new()
+                            .fg(pal.warn)
+                            .bg(pal.chip_bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!(" {d2}"), Style::new().fg(pal.brand)),
+                    Span::styled("│", Style::new().fg(pal.border)),
                 ]),
                 None,
             );
         }
+        push_line(
+            Line::from(Span::styled(
+                "   ╰──────────────────────────────────────────────────────────────────╯",
+                Style::new().fg(pal.border),
+            )),
+            None,
+        );
         if state.provider_slug == "fake" {
             push_line(Line::from(""), None);
             push_line(
-                Line::from(Span::styled(
-                    "   Tip: press Ctrl-P or click [Providers] above to connect an API key or custom URL.",
-                    Style::new().fg(pal.warn),
-                )),
+                Line::from(vec![
+                    Span::raw("   "),
+                    Span::styled(
+                        " TIP ",
+                        Style::new()
+                            .fg(pal.accent_fg)
+                            .bg(pal.warn)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        " Press Ctrl-P (or click Providers) to connect any of 28 providers or a custom URL.",
+                        Style::new().fg(pal.warn),
+                    ),
+                ]),
                 None,
             );
         }
@@ -560,13 +778,27 @@ fn transcript_lines(
     for (src_idx, line) in state.lines.iter().enumerate() {
         match line {
             TranscriptLine::User(text) => {
-                for (i, md) in parse_lines(text).into_iter().enumerate() {
+                push_line(
+                    Line::from(vec![
+                        Span::styled("  ▌ ", Style::new().fg(pal.accent).bg(pal.user_bg)),
+                        Span::styled(
+                            "you",
+                            Style::new()
+                                .fg(pal.accent)
+                                .bg(pal.user_bg)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ])
+                    .style(Style::new().bg(pal.user_bg)),
+                    None,
+                );
+                for md in parse_lines(text) {
                     let mut row: Vec<Span<'static>> = vec![Span::styled(
-                        if i == 0 { "┃ you  " } else { "┃      " }.to_owned(),
-                        Style::new().fg(pal.ok).add_modifier(Modifier::BOLD),
+                        "  ▌ ".to_owned(),
+                        Style::new().fg(pal.accent).bg(pal.user_bg),
                     )];
                     for s in md {
-                        let mut style = Style::new();
+                        let mut style = Style::new().fg(pal.brand).bg(pal.user_bg);
                         if s.style.is_bold() {
                             style = style.add_modifier(Modifier::BOLD);
                         }
@@ -574,11 +806,11 @@ fn transcript_lines(
                             style = style.add_modifier(Modifier::ITALIC);
                         }
                         if s.style.is_code() {
-                            style = style.fg(pal.accent);
+                            style = style.fg(pal.accent).bg(pal.code_bg);
                         }
                         row.push(Span::styled(s.text, style));
                     }
-                    push_line(Line::from(row), None);
+                    push_line(Line::from(row).style(Style::new().bg(pal.user_bg)), None);
                 }
                 push_line(Line::from(""), None);
             }
@@ -586,25 +818,74 @@ fn transcript_lines(
                 if text.is_empty() {
                     continue;
                 }
-                for (i, md) in parse_lines(text).into_iter().enumerate() {
-                    let mut row: Vec<Span<'static>> = vec![Span::styled(
-                        if i == 0 { "┃ pc   " } else { "┃      " }.to_owned(),
+                let is_last = src_idx + 1 == state.lines.len();
+                let hdr = if state.running && is_last {
+                    format!("  ◆ primecortex  {} streaming", spinner_glyph())
+                } else {
+                    "  ◆ primecortex".to_owned()
+                };
+                push_line(
+                    Line::from(Span::styled(
+                        hdr,
                         Style::new().fg(pal.accent).add_modifier(Modifier::BOLD),
-                    )];
-                    for s in md {
-                        let mut style = Style::new();
-                        if s.style.is_bold() {
-                            style = style.add_modifier(Modifier::BOLD);
-                        }
-                        if s.style.is_italic() {
-                            style = style.add_modifier(Modifier::ITALIC);
-                        }
-                        if s.style.is_code() {
-                            style = style.fg(pal.ok);
-                        }
-                        row.push(Span::styled(s.text, style));
+                    )),
+                    None,
+                );
+                let mut in_code_block = false;
+                for md in parse_lines(text) {
+                    let is_code_line = md.len() == 1 && md[0].style.is_code();
+                    if is_code_line && !in_code_block {
+                        in_code_block = true;
+                        push_line(
+                            Line::from(Span::styled(
+                                "    ╭─ code ──────────────────────────────────────────",
+                                Style::new().fg(pal.border),
+                            )),
+                            None,
+                        );
+                    } else if !is_code_line && in_code_block {
+                        in_code_block = false;
+                        push_line(
+                            Line::from(Span::styled(
+                                "    ╰─────────────────────────────────────────────────",
+                                Style::new().fg(pal.border),
+                            )),
+                            None,
+                        );
                     }
-                    push_line(Line::from(row), None);
+                    if is_code_line {
+                        let mut row = vec![Span::styled(
+                            "    │ ".to_owned(),
+                            Style::new().fg(pal.border).bg(pal.code_bg),
+                        )];
+                        row.extend(highlight_code_line(&md[0].text, pal));
+                        push_line(Line::from(row).style(Style::new().bg(pal.code_bg)), None);
+                    } else {
+                        let mut row: Vec<Span<'static>> = vec![Span::raw("    ".to_owned())];
+                        for s in md {
+                            let mut style = Style::new().fg(pal.brand);
+                            if s.style.is_bold() {
+                                style = style.add_modifier(Modifier::BOLD);
+                            }
+                            if s.style.is_italic() {
+                                style = style.add_modifier(Modifier::ITALIC);
+                            }
+                            if s.style.is_code() {
+                                style = style.fg(pal.ok).bg(pal.code_bg);
+                            }
+                            row.push(Span::styled(s.text, style));
+                        }
+                        push_line(Line::from(row), None);
+                    }
+                }
+                if in_code_block {
+                    push_line(
+                        Line::from(Span::styled(
+                            "    ╰─────────────────────────────────────────────────",
+                            Style::new().fg(pal.border),
+                        )),
+                        None,
+                    );
                 }
                 push_line(Line::from(""), None);
             }
@@ -614,7 +895,11 @@ fn transcript_lines(
                         continue;
                     }
                     for (i, part) in text.split('\n').enumerate() {
-                        let prefix = if i == 0 { "  think " } else { "        " };
+                        let prefix = if i == 0 {
+                            "  ┆ think  "
+                        } else {
+                            "  ┆        "
+                        };
                         push_line(
                             Line::from(vec![
                                 Span::styled(prefix.to_owned(), pal.thinking()),
@@ -626,7 +911,7 @@ fn transcript_lines(
                 } else if !text.trim().is_empty() {
                     push_line(
                         Line::from(Span::styled(
-                            "  think hidden (Ctrl-T)".to_owned(),
+                            "  ┆ reasoning hidden (Ctrl-T to expand)".to_owned(),
                             pal.thinking(),
                         )),
                         None,
@@ -635,19 +920,31 @@ fn transcript_lines(
             }
             TranscriptLine::Tool { name, status, args } => {
                 let (marker, color) = tool_marker(status, pal);
+                let icon = if name.starts_with("subagent.") {
+                    "◇"
+                } else {
+                    marker
+                };
                 let out_entry = state.tool_outputs.get(&src_idx);
                 let toggle_tag = match out_entry {
-                    Some((_, true)) => " [-]",
-                    Some((_, false)) => " [+]",
+                    Some((_, true)) => " ▾",
+                    Some((_, false)) => " ▸",
                     None => "",
                 };
                 push_line(
                     Line::from(vec![
+                        Span::raw("  "),
                         Span::styled(
-                            format!("  {marker} {name} "),
-                            Style::new().fg(color).add_modifier(Modifier::BOLD),
+                            format!(" {icon} {name} "),
+                            Style::new()
+                                .fg(color)
+                                .bg(pal.card_bg)
+                                .add_modifier(Modifier::BOLD),
                         ),
-                        Span::styled(format!("[{status}]{toggle_tag}"), Style::new().fg(color)),
+                        Span::styled(
+                            format!(" {status}{toggle_tag} "),
+                            Style::new().fg(color).bg(pal.chip_bg),
+                        ),
                         Span::styled(
                             format!(" {}", truncate(args, 68)),
                             Style::new().fg(pal.muted),
@@ -656,12 +953,16 @@ fn transcript_lines(
                     Some(src_idx),
                 );
                 if let Some((out, true)) = out_entry {
-                    for sub in out.lines().take(12) {
+                    for sub in out.lines().take(14) {
                         push_line(
                             Line::from(vec![
-                                Span::styled("    | ", Style::new().fg(pal.border)),
-                                Span::styled(truncate(sub, 120), Style::new().fg(pal.muted)),
-                            ]),
+                                Span::styled("    │ ", Style::new().fg(pal.border).bg(pal.code_bg)),
+                                Span::styled(
+                                    truncate(sub, 118),
+                                    Style::new().fg(pal.muted).bg(pal.code_bg),
+                                ),
+                            ])
+                            .style(Style::new().bg(pal.code_bg)),
                             Some(src_idx),
                         );
                     }
@@ -692,21 +993,21 @@ fn draw_transcript(
         " Chat ".to_owned()
     };
     let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(if focused {
-            Style::new().fg(pal.accent)
-        } else {
-            Style::new().fg(pal.border)
-        });
+        .title(Span::styled(
+            title,
+            Style::new()
+                .fg(if focused { pal.accent } else { pal.muted })
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::NONE)
+        .style(Style::new().bg(pal.canvas_bg));
     let (lines, tool_map) = transcript_lines(state, pal);
     let total = lines.len();
-    let viewport = usize::from(area.height.saturating_sub(2));
+    let viewport = usize::from(area.height.saturating_sub(1)).max(1);
     let max_scroll = total.saturating_sub(viewport);
     let offset = max_scroll.saturating_sub(state.scroll);
-    let inner_x = area.x.saturating_add(1);
-    let inner_w = area.width.saturating_sub(2);
+    let inner_x = area.x;
+    let inner_w = area.width;
     for vis_row in 0..viewport {
         if let Some(Some(src_idx)) = tool_map.get(offset + vis_row) {
             hb.tool_rows.push((
@@ -780,11 +1081,11 @@ fn draw_autocomplete_popup(
 
 fn tool_marker(status: &str, pal: ThemePalette) -> (&'static str, ratatui::style::Color) {
     match status {
-        "running" => ("*", pal.warn),
-        "ok" => ("+", pal.ok),
-        "error" => ("!", pal.err),
-        "denied" => ("x", pal.err),
-        _ => ("-", pal.muted),
+        "running" => ("◐", pal.warn),
+        "ok" => ("●", pal.ok),
+        "error" => ("▲", pal.err),
+        "denied" => ("×", pal.err),
+        _ => ("·", pal.muted),
     }
 }
 
@@ -797,31 +1098,43 @@ fn draw_composer(
 ) {
     hb.composer_pane = Some(area);
     let title = if state.pending_approval.is_some() {
-        " Approval Required "
+        " ◆ Approval Required "
     } else if state.pending_delete.is_some() {
-        " Confirm Delete "
+        " ◆ Confirm Delete "
     } else if state.running {
-        " Composer (type + Enter to STEER live; empty Enter/Esc cancels) "
+        " Composer — type + Enter to STEER live · empty Enter/Esc stops "
     } else if state.focus != Focus::Composer {
         " Composer (Tab/Esc/Click: focus) "
     } else {
-        " Composer (/ commands, @ files & skills) "
+        " Composer (/ commands · @ files & skills · Ctrl-P providers) "
     };
     let focused =
         state.focus == Focus::Composer && state.active_modal.is_none() && !state.palette_open;
     let block = Block::default()
-        .title(title)
+        .title(Span::styled(
+            title,
+            Style::new()
+                .fg(if state.running {
+                    pal.warn
+                } else if focused {
+                    pal.accent
+                } else {
+                    pal.muted
+                })
+                .add_modifier(Modifier::BOLD),
+        ))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(
-            if state.pending_approval.is_some() || state.pending_delete.is_some() {
+            if state.pending_approval.is_some() || state.pending_delete.is_some() || state.running {
                 Style::new().fg(pal.warn)
             } else if focused {
                 Style::new().fg(pal.accent)
             } else {
                 Style::new().fg(pal.border)
             },
-        );
+        )
+        .style(Style::new().bg(pal.card_bg));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -896,31 +1209,79 @@ fn draw_composer(
         return;
     }
 
-    let prompt = if state.running { ". " } else { "> " };
+    let prompt = if state.running { "» " } else { "❯ " };
     frame.render_widget(
-        Paragraph::new(format!("{prompt}{}", state.composer)).wrap(Wrap { trim: false }),
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                prompt,
+                Style::new()
+                    .fg(if state.running { pal.warn } else { pal.accent })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(state.composer.clone(), Style::new().fg(pal.brand)),
+        ]))
+        .wrap(Wrap { trim: false })
+        .style(Style::new().bg(pal.card_bg)),
         inner,
     );
 }
 
 fn draw_status(frame: &mut Frame<'_>, state: &TuiState, area: Rect, pal: ThemePalette) {
-    let text = if state.pending_approval.is_some() {
-        "y / Click Allow, n / Esc / Click Deny, Ctrl-C quit"
+    let (badge, badge_bg, text) = if state.pending_approval.is_some() {
+        (
+            " APPROVAL ",
+            pal.warn,
+            "y/Click Allow · n/Esc/Click Deny · Ctrl-C quit",
+        )
     } else if state.pending_delete.is_some() {
-        "y / Click Delete, any other key cancel"
+        (" DELETE ", pal.err, "y/Click Delete · any other key cancel")
     } else if state.active_modal.is_some() || state.palette_open {
-        "Type to filter, Up/Down/Wheel select, Enter/Click run, Esc close"
+        (
+            " MODAL ",
+            pal.accent,
+            "Type filter · ↑/↓/Wheel select · Enter/Click run · Esc close",
+        )
     } else if state.running {
-        "streaming... type+Enter steer live, empty Enter/Esc cancel, Ctrl-O tool outputs, Ctrl-C quit"
+        (
+            " STREAMING ",
+            pal.warn,
+            "type+Enter steer live · empty Enter/Esc stop · Ctrl-O outputs",
+        )
     } else if state.focus == Focus::SessionList {
-        "Up/Down/j/k select, Enter/Click open, n new, d delete, Tab next, Ctrl-K palette"
+        (
+            " SESSIONS ",
+            pal.accent,
+            "↑/↓ select · Enter/Click open · n new · d delete · Tab composer",
+        )
     } else if state.focus == Focus::Transcript {
-        "Up/Down/Wheel scroll, Click tool output, Ctrl-O toggle all, Tab/Esc composer, Ctrl-K palette"
+        (
+            " CHAT ",
+            pal.accent,
+            "↑/↓/Wheel scroll · Click tool output · Ctrl-O expand · Tab composer",
+        )
     } else {
-        "Enter send, / cmd, @ file/skill, Ctrl-P providers, Ctrl-M models, Ctrl-G hub, Ctrl-E files"
+        (
+            " READY ",
+            pal.ok,
+            "Enter send · / cmd · @ file/skill · Ctrl-P providers · Ctrl-G hub · Ctrl-K palette",
+        )
     };
+    let line = Line::from(vec![
+        Span::styled(
+            badge,
+            Style::new()
+                .fg(pal.accent_fg)
+                .bg(badge_bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!(" {text}  "), Style::new().fg(pal.muted)),
+        Span::styled(
+            format!("[{}]", pal.label),
+            Style::new().fg(pal.muted).add_modifier(Modifier::DIM),
+        ),
+    ]);
     frame.render_widget(
-        Paragraph::new(Span::styled(format!(" {text}"), Style::new().fg(pal.muted))),
+        Paragraph::new(line).style(Style::new().bg(pal.panel_bg)),
         area,
     );
 }

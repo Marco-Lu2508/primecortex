@@ -662,7 +662,7 @@ impl TurnRunner for AgentTurnRunner {
                     .await;
                 hub.register_cancel(session_id, cancel_token.clone()).await;
             }
-            agent = agent.with_steer_queue(steer_queue);
+            agent = agent.with_steer_queue(steer_queue).with_subagents();
             if persist && let Some(store) = &self.store {
                 let session = Session {
                     id: session_id,

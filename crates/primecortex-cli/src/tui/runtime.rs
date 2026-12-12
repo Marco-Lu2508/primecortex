@@ -1143,8 +1143,9 @@ impl TuiRuntime {
         let session = self.current_session.clone();
         let steer_queue = Arc::new(Mutex::new(VecDeque::new()));
         self.steer_queue = Some(Arc::clone(&steer_queue));
-        let agent =
-            (self.agent_factory)(session.clone(), self.tx.clone()).with_steer_queue(steer_queue);
+        let agent = (self.agent_factory)(session.clone(), self.tx.clone())
+            .with_steer_queue(steer_queue)
+            .with_subagents();
         let tx = self.tx.clone();
         let token = CancellationToken::new();
         self.turn_cancel = Some(token.clone());

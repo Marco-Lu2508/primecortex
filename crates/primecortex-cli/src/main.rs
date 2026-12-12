@@ -1905,7 +1905,8 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
             if runtime.should_quit() {
                 break;
             }
-            // Event-driven select: 0% idle CPU, sub-ms response to keys, mouse, resize & stream tokens.
+            // Event-driven select: 0% idle CPU when idle, smooth 120ms spinner tick only while streaming.
+            let is_running = runtime.state().running;
             tokio::select! {
                 biased;
                 maybe_ev = events.next() => {
@@ -1939,6 +1940,9 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
                     if got {
                         dirty = true;
                     }
+                }
+                () = tokio::time::sleep(std::time::Duration::from_millis(120)), if is_running => {
+                    dirty = true;
                 }
             }
             if let Ok(mut g) = live_overrides.lock() {
