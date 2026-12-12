@@ -109,7 +109,9 @@
 //! EVERY lesson path; withheld pairs log `included = false` shadow
 //! rows and must never render. Stale-scope and over-budget lessons
 //! likewise log `included = false` (provenance `store:stale` /
-//! `store:budget` — `TurnInjection` has no reason column). Rendered
+//! `store:budget` — `TurnInjection` has no reason column); `force`
+//! lessons skip the stale check (pc25, logged `store` when included)
+//! but never the budget. Rendered
 //! lessons earn `record_injection` attribution at turn end under a
 //! strict action-predicate proxy (see `lesson_followed`): touching
 //! the triggering path alone never counts as followed. Costly-success
@@ -1581,7 +1583,9 @@ fn lesson_exclude_tokens(primary: &str, scope_glob: &str) -> Vec<String> {
 /// first wildcard (`crates/foo/**` → `crates/foo`, an exact file glob
 /// → the file); a global scope (`""`, `"**"`, `"*.rs"`) references no
 /// concrete path and is never stale. Stale lessons are logged
-/// `included = false` and never rendered.
+/// `included = false` and never rendered. Callers skip this check
+/// for `force` lessons (pc25): explicitly forced placebo content
+/// renders even when its literal scope prefix does not exist.
 fn lesson_scope_is_stale(scope_glob: &str, cwd: &str) -> bool {
     let glob = scope_glob.trim().replace('\\', "/");
     if glob.is_empty() {
@@ -5281,13 +5285,17 @@ impl Agent {
     /// shadow rows, and render the admitted top-k through the shared
     /// [`append_lesson_injections`] tail (400-char block cap, global
     /// budget via [`plan_injection_budget`], kind `lesson` plan rows).
-    /// Force semantics (pc24, exact): a `force` lesson bypasses the
-    /// scope match (the store returns it for every path) and the
-    /// probation gate below — and nothing else. The trigger filter
-    /// still applies, and the stale-scope check still runs first: a
-    /// force lesson whose literal scope prefix does not exist logs
-    /// `store:stale` and never renders; budget/top-k caps in the
-    /// shared tail apply unchanged.
+    /// Force semantics (pc24 + pc25 stale fix, exact): a `force`
+    /// lesson bypasses the scope match (the store returns it for
+    /// every path), the probation gate below AND the stale-scope
+    /// check — explicitly forced placebo content renders even when
+    /// its literal scope prefix does not exist (pilot2 found 0
+    /// inclusions because foreign scopes were stale-blocked). The
+    /// trigger filter still applies; included force lessons log
+    /// provenance `store`, budget-dropped ones `store:budget`, and
+    /// the 6_000-char global budget / 400-char block / top-k caps in
+    /// the shared tail apply unchanged. Non-force lessons keep the
+    /// stale check (`store:stale`, never renders).
     /// EVERY lesson path in the loop funnels through this collector
     /// or its on-failure twin — the probation gate
     /// ([`lesson_probation_admitted`]) therefore covers scoped,
@@ -5342,7 +5350,7 @@ impl Agent {
                 if !seen.insert(lesson.id.clone()) {
                     continue;
                 }
-                if lesson_scope_is_stale(&lesson.scope_glob, cwd) {
+                if !lesson.force && lesson_scope_is_stale(&lesson.scope_glob, cwd) {
                     stale.push(lesson);
                     continue;
                 }
@@ -5380,9 +5388,10 @@ impl Agent {
     /// as [`Agent::inject_lessons_for_scope`], at most ONCE per
     /// (normalized signature, turn). Force semantics (pc24) mirror
     /// the scope collector: a `force` lesson matches any failure
-    /// query (tier 2 in the store) and bypasses the probation gate,
-    /// but the `on_failure` trigger filter, stale check and budget
-    /// still apply. The caller gates on real
+    /// query (tier 2 in the store) and bypasses the probation gate
+    /// and the stale-scope check (pc25, like the scope collector),
+    /// but the `on_failure` trigger filter and budget still apply.
+    /// Non-force lessons keep the stale check. The caller gates on real
     /// failures first ([`lesson_error_gate`]); this fn never fires
     /// for read/grep exploration errors. Best effort like every
     /// learning step.
@@ -5430,7 +5439,7 @@ impl Agent {
             if !seen.insert(lesson.id.clone()) {
                 continue;
             }
-            if lesson_scope_is_stale(&lesson.scope_glob, cwd) {
+            if !lesson.force && lesson_scope_is_stale(&lesson.scope_glob, cwd) {
                 stale.push(lesson);
                 continue;
             }
@@ -10278,14 +10287,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lesson_force_stale_scope_still_blocked() {
+    async fn lesson_force_stale_scope_now_injects_plain_twin_still_stale() {
         let store =
             Arc::new(crate::session_store::SessionStore::in_memory().expect("session store"));
         let memory = Arc::new(Mutex::new(
             primecortex_memory::MemoryStore::in_memory().expect("memory"),
         ));
         let dir = temp_dir("lesson-force-stale");
-        let lesson_id = seed_lesson(
+        // Both lessons scope to the non-existent `crates/gone/**`
+        // (stale prefix) and are graduated, so only the pc25 stale
+        // bypass separates them: force renders, plain logs
+        // `store:stale` and never renders (pilot2: 0 inclusions).
+        let force_id = seed_lesson(
             &memory,
             "FORCESTALEMARKER verify widget_check_symbol",
             "crates/gone/**",
@@ -10293,7 +10306,18 @@ mod tests {
             None,
             true,
         );
-        set_lesson_force(&memory, &lesson_id, true);
+        set_lesson_force(&memory, &force_id, true);
+        let plain_id = seed_lesson(
+            &memory,
+            "PLAINSTALEMARKER verify widget_check_symbol",
+            "crates/gone/**",
+            primecortex_memory::LessonTrigger::FirstTouch,
+            None,
+            true,
+        );
+        assert!(!stored_lesson(&memory, &force_id).probation);
+        assert!(stored_lesson(&memory, &force_id).force);
+        assert!(!stored_lesson(&memory, &plain_id).force);
         let cfg = AgentConfig {
             reflections: Some(Arc::clone(&store)),
             profile_store: Some(Arc::clone(&memory)),
@@ -10320,18 +10344,181 @@ mod tests {
             .run_turn(&mut history, "inspect the gone file", &ctx)
             .await
             .expect("turn");
-        let rows: Vec<_> = lesson_rows(&store, "s-lesson-force-stale")
+        let rows = lesson_rows(&store, "s-lesson-force-stale");
+        assert!(
+            rows.iter()
+                .any(|r| { r.item_id == force_id && r.included && r.provenance == "store" }),
+            "force bypasses stale check and logs included provenance store: {rows:?}"
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.item_id == force_id && r.provenance == "store:stale"),
+            "force lesson must not log a stale row: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| { r.item_id == plain_id && !r.included && r.provenance == "store:stale" }),
+            "non-force twin stays stale-blocked: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|r| r.item_id == plain_id && r.included),
+            "stale plain lesson never renders"
+        );
+        assert_eq!(
+            stored_lesson(&memory, &force_id).injections,
+            11,
+            "rendered force lesson earns attribution (10 seed + 1)"
+        );
+        assert_eq!(
+            stored_lesson(&memory, &plain_id).injections,
+            10,
+            "stale plain lesson is not attributed"
+        );
+    }
+
+    #[tokio::test]
+    async fn lesson_force_stale_scope_over_budget_still_dropped() {
+        let store =
+            Arc::new(crate::session_store::SessionStore::in_memory().expect("session store"));
+        let memory = Arc::new(Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        let dir = temp_dir("lesson-force-stale-budget");
+        let lesson_id = seed_lesson(
+            &memory,
+            &format!("FORCESTALEBUDGETMARKER {}", "x".repeat(200)),
+            "crates/gone/**",
+            primecortex_memory::LessonTrigger::FirstTouch,
+            None,
+            true,
+        );
+        set_lesson_force(&memory, &lesson_id, true);
+        let cfg = AgentConfig {
+            reflections: Some(Arc::clone(&store)),
+            profile_store: Some(Arc::clone(&memory)),
+            // Fills the learned-context budget to ~5_950 of 6_000
+            // chars: the stale bypass must not bypass the budget.
+            harness_notes: Some("n".repeat(5_950)),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(
+            Arc::new(round_scripted(vec![
+                Some(call_req(
+                    "c1",
+                    "fs.read",
+                    serde_json::json!({ "path": "crates/gone/deep.rs" }),
+                )),
+                None,
+            ])),
+            registry(),
+            cfg,
+        );
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-lesson-force-stale-budget".into(),
+        };
+        let mut history = Vec::new();
+        agent
+            .run_turn(&mut history, "inspect the gone file", &ctx)
+            .await
+            .expect("turn");
+        let rows: Vec<_> = lesson_rows(&store, "s-lesson-force-stale-budget")
             .into_iter()
             .filter(|r| r.item_id == lesson_id)
             .collect();
         assert!(
             rows.iter()
-                .any(|r| !r.included && r.provenance == "store:stale"),
-            "force does NOT bypass the stale check: {rows:?}"
+                .any(|r| !r.included && r.provenance == "store:budget"),
+            "force reaches the budget planner (not stale) and is still dropped: {rows:?}"
         );
         assert!(
             !rows.iter().any(|r| r.included),
-            "stale force lesson never renders"
+            "budget-starved force lesson never renders"
+        );
+        assert!(
+            !rows.iter().any(|r| r.provenance == "store:stale"),
+            "no stale row for a force lesson: {rows:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lesson_force_on_failure_stale_scope_now_injects() {
+        let store =
+            Arc::new(crate::session_store::SessionStore::in_memory().expect("session store"));
+        let memory = Arc::new(Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        let dir = temp_dir("lesson-force-on-failure-stale");
+        std::fs::create_dir_all(dir.join("crates/foo")).expect("fixture dirs");
+        std::fs::write(dir.join("crates/foo/widget.rs"), "hello widget body").expect("fixture");
+        let force_id = seed_lesson(
+            &memory,
+            "FORCEERRMARKER widen the unique context when old_string is absent",
+            "crates/gone/**",
+            primecortex_memory::LessonTrigger::OnFailure,
+            Some("old_string not found in crates/foo/widget.rs"),
+            true,
+        );
+        set_lesson_force(&memory, &force_id, true);
+        let plain_id = seed_lesson(
+            &memory,
+            "PLAINERRMARKER widen the unique context when old_string is absent",
+            "crates/gone/**",
+            primecortex_memory::LessonTrigger::OnFailure,
+            Some("old_string not found in crates/foo/widget.rs"),
+            true,
+        );
+        let cfg = AgentConfig {
+            reflections: Some(Arc::clone(&store)),
+            profile_store: Some(Arc::clone(&memory)),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(
+            Arc::new(round_scripted(vec![
+                Some(call_req(
+                    "c1",
+                    "fs.read",
+                    serde_json::json!({ "path": "crates/foo/widget.rs" }),
+                )),
+                Some(call_req(
+                    "c2",
+                    "fs.edit",
+                    serde_json::json!({
+                        "path": "crates/foo/widget.rs",
+                        "old_string": "ABSENT",
+                        "new_string": "replacement",
+                    }),
+                )),
+                None,
+            ])),
+            lesson_registry(),
+            cfg,
+        );
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-lesson-force-on-failure-stale".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "patch the widget", &ctx)
+            .await
+            .expect("turn");
+        assert!(out.finished_cleanly, "{out:?}");
+        let rows = lesson_rows(&store, "s-lesson-force-on-failure-stale");
+        assert!(
+            rows.iter()
+                .any(|r| r.item_id == force_id && r.included && r.provenance == "store"),
+            "on-failure force lesson bypasses stale check: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| { r.item_id == plain_id && !r.included && r.provenance == "store:stale" }),
+            "on-failure plain twin stays stale-blocked: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|r| r.item_id == plain_id && r.included),
+            "stale plain on-failure lesson never renders"
         );
     }
 
