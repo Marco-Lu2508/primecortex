@@ -34,6 +34,9 @@ use primecortex_eval::{Scenario, run_scenarios};
 use primecortex_orchestrate::JobRegistry;
 use primecortex_orchestrate::{ChildTask, Heartbeat, WaveConfig, run_wave_with};
 use primecortex_provider::Provider;
+use primecortex_provider::catalog::{
+    PROVIDER_CATALOG, ProvidersConfig, build_catalog_provider, find_provider, mask_key,
+};
 use primecortex_provider::fake::FakeProvider;
 use primecortex_provider::openai_compatible::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
 use primecortex_provider::retry::RetryConfig;
@@ -184,7 +187,35 @@ fn pick_provider_for_role(flags: &Flags, role: ModelRole) -> anyhow::Result<Arc<
     {
         return Ok(live_provider(&cfg));
     }
+    if !flags.fake {
+        let dir = data_dir(flags);
+        if let Ok(pcfg) = ProvidersConfig::load(&dir)
+            && let Some((spec, key, base_url, model)) = pcfg.resolve_active(flags.model.as_deref())
+        {
+            let region = pcfg
+                .providers
+                .get(spec.id)
+                .and_then(|s| s.region.as_deref());
+            return Ok(build_catalog_provider(spec, key, base_url, model, region));
+        }
+    }
     Ok(Arc::new(FakeProvider::text_only("ready")))
+}
+
+fn provider_key_status_for(flags: &Flags) -> String {
+    if flags.fake {
+        return "offline".to_owned();
+    }
+    if env_nonempty("PRIMECORTEX_API_KEY").is_some() {
+        return "env".to_owned();
+    }
+    let dir = data_dir(flags);
+    if let Ok(pcfg) = ProvidersConfig::load(&dir)
+        && let Some((spec, _, _, _)) = pcfg.resolve_active(flags.model.as_deref())
+    {
+        return pcfg.status_label(spec).to_owned();
+    }
+    "offline".to_owned()
 }
 
 /// Reviewer provider for reflection/distillation (honest fallback:
@@ -816,6 +847,8 @@ struct Flags {
     days: Option<i64>,
     /// Export one session as OpenTelemetry OTLP JSON (`audit --otel ID`).
     otel: Option<String>,
+    /// Custom endpoint base URL (`providers connect --base-url URL`).
+    base_url: Option<String>,
 }
 
 fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
@@ -963,6 +996,10 @@ fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
             "--otel" => {
                 i += 1;
                 flags.otel = args.get(i).cloned();
+            }
+            "--base-url" => {
+                i += 1;
+                flags.base_url = args.get(i).cloned();
             }
             "--max-turns" => {
                 i += 1;
@@ -1256,6 +1293,13 @@ fn build_agent(
     let data = data_dir(flags);
     let reviewer = pick_provider_for_review(flags);
     let mut agent_cfg = flags_agent_config(flags);
+    let plugin_addendum = primecortex_orchestrate::PluginStore::active_prompt_addendum(&data);
+    if !plugin_addendum.is_empty() {
+        if !agent_cfg.system.is_empty() {
+            agent_cfg.system.push_str("\n\n");
+        }
+        agent_cfg.system.push_str(&plugin_addendum);
+    }
     attach_learning(&mut agent_cfg, flags, store, &data, reviewer);
     if agent_cfg.guardrails.rules.is_none()
         && let Ok(rules) = primecortex_core::PolicyRuleSet::load_default(
@@ -1355,17 +1399,21 @@ fn map_crossterm_key(key: crossterm::event::KeyEvent) -> Option<TuiKey> {
         return None;
     }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
     Some(match key.code {
-        // Raw mode delivers Ctrl-C as Char('c') + CONTROL; Ctrl-Q quits
-        // the same way. Ctrl-J/K arrive as Enter/vertical-tab on some
-        // terminals and are treated as plain chars below.
         KeyCode::Char('c' | 'q') if ctrl => TuiKey::CtrlC,
         KeyCode::Char('k') if ctrl => TuiKey::CtrlK,
         KeyCode::Char('t') if ctrl => TuiKey::CtrlT,
-        KeyCode::Char('m') if ctrl => TuiKey::Enter, // Ctrl-M == Enter on some terminals
+        KeyCode::Char('p') if ctrl => TuiKey::CtrlP,
+        KeyCode::Char('m') if ctrl => TuiKey::CtrlM,
+        KeyCode::Char('g') if ctrl => TuiKey::CtrlG,
+        KeyCode::Char('b') if ctrl => TuiKey::CtrlB,
+        KeyCode::Char('n') if ctrl => TuiKey::CtrlN,
+        KeyCode::Char('u') if ctrl => TuiKey::CtrlU,
+        KeyCode::Char('w') if ctrl => TuiKey::CtrlW,
         KeyCode::Char(_) if ctrl => TuiKey::Other,
         KeyCode::Char(c) => TuiKey::Char(c),
-        KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => TuiKey::ShiftEnter,
+        KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) || alt => TuiKey::ShiftEnter,
         KeyCode::Enter => TuiKey::Enter,
         KeyCode::Backspace => TuiKey::Backspace,
         KeyCode::Delete => TuiKey::Delete,
@@ -1378,50 +1426,148 @@ fn map_crossterm_key(key: crossterm::event::KeyEvent) -> Option<TuiKey> {
         KeyCode::PageUp => TuiKey::PageUp,
         KeyCode::PageDown => TuiKey::PageDown,
         KeyCode::Tab => TuiKey::Tab,
+        KeyCode::BackTab => TuiKey::BackTab,
+        KeyCode::F(1) => TuiKey::F1,
         KeyCode::F(5) => TuiKey::F5,
         KeyCode::Esc => TuiKey::Esc,
         _ => TuiKey::Other,
     })
 }
 
-/// Map a crossterm mouse event to the pure reducer's
-/// [`primecortex_cli::tui::state::MouseKind`] using the renderer's
-/// layout constants (header 1 row, session list 28 cols, composer at
-/// the bottom above the 1-row status line). Returns `None` outside
-/// known panes or for non-wheel/non-click events.
+/// Map a crossterm mouse event to [`MouseKind`] using the exact rendered
+/// [`LayoutHitboxes`] from the last frame — works identically on local TTY,
+/// SSH, and Windows Terminal at any window size.
 fn map_crossterm_mouse(
     mouse: crossterm::event::MouseEvent,
     state: &primecortex_cli::tui::state::TuiState,
+    hb: &primecortex_cli::tui::theme::LayoutHitboxes,
 ) -> Option<primecortex_cli::tui::state::MouseKind> {
     use crossterm::event::{MouseButton, MouseEventKind};
-    use primecortex_cli::tui::render::{
-        HEADER_HEIGHT, MAX_COMPOSER_ROWS, SESSION_LIST_WIDTH, composer_height,
-    };
     use primecortex_cli::tui::state::MouseKind;
+    use primecortex_cli::tui::theme::rect_contains;
     let (col, row) = (mouse.column, mouse.row);
-    let composer_rows = composer_height(state);
-    // Terminal height unknown here: the composer occupies the rows
-    // above the status line. A click is "composer" when it is in the
-    // bottom band (status row excluded) — approximate with the max
-    // composer height + borders; clicks there focus the composer,
-    // which is harmless anywhere in the bottom band.
-    let _ = MAX_COMPOSER_ROWS;
+
     match mouse.kind {
-        MouseEventKind::ScrollUp => Some(MouseKind::ScrollUp),
-        MouseEventKind::ScrollDown => Some(MouseKind::ScrollDown),
-        MouseEventKind::Down(MouseButton::Left) => {
-            let in_session_list = col < SESSION_LIST_WIDTH;
-            let in_transcript_band = row > HEADER_HEIGHT;
-            if in_session_list && in_transcript_band {
-                // Row 0 is the list title/border; first item at row 2
-                // (header row 0, border row 1, items from row 2).
-                let item_row = row.saturating_sub(2);
-                return Some(MouseKind::ClickSession(item_row as usize));
+        MouseEventKind::ScrollUp => {
+            if let Some(mrect) = hb.modal_rect
+                && rect_contains(mrect, col, row)
+            {
+                return Some(MouseKind::ModalScrollUp);
             }
-            if !in_transcript_band || composer_rows > 1 {
-                // Header clicks and (approximated) bottom-band clicks
-                // focus the composer.
+            if let Some(srect) = hb.sessions_pane
+                && rect_contains(srect, col, row)
+            {
+                return Some(MouseKind::ScrollSessionsUp);
+            }
+            Some(MouseKind::ScrollUp)
+        }
+        MouseEventKind::ScrollDown => {
+            if let Some(mrect) = hb.modal_rect
+                && rect_contains(mrect, col, row)
+            {
+                return Some(MouseKind::ModalScrollDown);
+            }
+            if let Some(srect) = hb.sessions_pane
+                && rect_contains(srect, col, row)
+            {
+                return Some(MouseKind::ScrollSessionsDown);
+            }
+            Some(MouseKind::ScrollDown)
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            // 1. If a modal is open, route modal clicks first.
+            if state.active_modal.is_some() || state.palette_open {
+                for (r, tab) in &hb.modal_tabs {
+                    if rect_contains(*r, col, row) {
+                        return Some(MouseKind::ClickHubTab(*tab));
+                    }
+                }
+                for (r, btn) in &hb.modal_buttons {
+                    if rect_contains(*r, col, row) {
+                        return Some(MouseKind::ClickModalButton(*btn));
+                    }
+                }
+                for (r, field) in &hb.modal_fields {
+                    if rect_contains(*r, col, row) {
+                        return Some(MouseKind::ClickModalField(*field));
+                    }
+                }
+                for (r, idx) in &hb.modal_rows {
+                    if rect_contains(*r, col, row) {
+                        return Some(MouseKind::ClickModalRow(*idx));
+                    }
+                }
+                if let Some(mrect) = hb.modal_rect
+                    && !rect_contains(mrect, col, row)
+                {
+                    return Some(MouseKind::ClickOutsideModal);
+                }
+                return None;
+            }
+
+            // 2. Top menu bar chips.
+            for (r, action) in &hb.top_buttons {
+                if rect_contains(*r, col, row) {
+                    return Some(MouseKind::ClickTopMenu(*action));
+                }
+            }
+
+            // 3. Inline approval / delete buttons.
+            if let Some(r) = hb.approval_allow_btn
+                && rect_contains(r, col, row)
+            {
+                return Some(MouseKind::ClickApproval(true));
+            }
+            if let Some(r) = hb.approval_deny_btn
+                && rect_contains(r, col, row)
+            {
+                return Some(MouseKind::ClickApproval(false));
+            }
+            if let Some(r) = hb.delete_yes_btn
+                && rect_contains(r, col, row)
+            {
+                return Some(MouseKind::ClickDeleteConfirm(true));
+            }
+            if let Some(r) = hb.delete_no_btn
+                && rect_contains(r, col, row)
+            {
+                return Some(MouseKind::ClickDeleteConfirm(false));
+            }
+
+            // 4. Session list buttons & items.
+            if let Some(r) = hb.session_new_btn
+                && rect_contains(r, col, row)
+            {
+                return Some(MouseKind::ClickNewSessionBtn);
+            }
+            if let Some(r) = hb.session_del_btn
+                && rect_contains(r, col, row)
+            {
+                return Some(MouseKind::ClickDeleteSessionBtn);
+            }
+            for (r, idx) in &hb.session_items {
+                if rect_contains(*r, col, row) {
+                    return Some(MouseKind::ClickSession(*idx));
+                }
+            }
+
+            // 5. Context sidebar quick actions.
+            for (r, action) in &hb.context_actions {
+                if rect_contains(*r, col, row) {
+                    return Some(MouseKind::ClickTopMenu(*action));
+                }
+            }
+
+            // 6. Transcript & composer focus clicks.
+            if let Some(r) = hb.composer_pane
+                && rect_contains(r, col, row)
+            {
                 return Some(MouseKind::ClickComposer);
+            }
+            if let Some(r) = hb.transcript_pane
+                && rect_contains(r, col, row)
+            {
+                return Some(MouseKind::ClickTranscript);
             }
             None
         }
@@ -1501,15 +1647,19 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
     // the original entrypoint config); without a live key the fake
     // provider stays and only the session/header label changes.
     let initial_personality = flags_agent_config(&flags).personality;
-    let live_overrides: Arc<std::sync::Mutex<(String, String, String)>> =
-        Arc::new(std::sync::Mutex::new((
-            provider.default_model().to_owned(),
-            reasoning.clone(),
-            initial_personality,
-        )));
+    let initial_provider_slug = provider.slug().to_owned();
+    let initial_key_status = provider_key_status_for(&flags);
+    type LiveOverrides = Arc<std::sync::Mutex<(Option<String>, String, String, String)>>;
+    let live_overrides: LiveOverrides = Arc::new(std::sync::Mutex::new((
+        None,
+        provider.default_model().to_owned(),
+        reasoning.clone(),
+        initial_personality,
+    )));
     let overrides_for_factory = Arc::clone(&live_overrides);
     let reasoning_for_factory = reasoning.clone();
     let fake_requested = flags.fake;
+    let dir_for_factory = dir.clone();
     let compactor_for_factory = build_compactor(&flags);
     // Learning layer (one attach per TUI invocation; the factory
     // clones the resolved fields into every session agent).
@@ -1552,10 +1702,11 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
     let agent_factory: primecortex_cli::tui::runtime::AgentFactory =
         Arc::new(move |session: Session, tx| {
             let registry: Arc<ToolRegistry> = Arc::clone(&tools_for_factory_clone);
-            let (model_now, reasoning_now, personality_now) =
+            let (provider_override_now, model_now, reasoning_now, personality_now) =
                 overrides_for_factory.lock().map_or_else(
                     |_| {
                         (
+                            None,
                             session.model.clone(),
                             reasoning_for_factory.clone(),
                             "default".to_owned(),
@@ -1563,13 +1714,21 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
                     },
                     |g| g.clone(),
                 );
-            let turn_provider: Arc<dyn primecortex_provider::Provider> =
-                if model_now != provider_for_factory.default_model() && !fake_requested {
-                    // Re-resolve through the same registry path as
-                    // startup (routing config when present, else the
-                    // env-live provider); the factory cannot see Flags,
-                    // so routing_config_from_env covers the env case
-                    // and live_config the flag case.
+            let turn_provider: Arc<dyn primecortex_provider::Provider> = if !fake_requested {
+                if let Some(ref pid) = provider_override_now
+                    && let Some(spec) = find_provider(pid)
+                    && let Ok(pcfg) = ProvidersConfig::load(&dir_for_factory)
+                    && let Some(key) = pcfg
+                        .effective_key(spec)
+                        .or_else(|| spec.key_optional.then(String::new))
+                {
+                    let base = pcfg.effective_base_url(spec);
+                    let region = pcfg
+                        .providers
+                        .get(spec.id)
+                        .and_then(|s| s.region.as_deref());
+                    build_catalog_provider(spec, key, base, model_now.clone(), region)
+                } else if model_now != provider_for_factory.default_model() {
                     match routing_config_from_env() {
                         Ok(Some(cfg)) => {
                             let reg = ProviderRegistry::new(cfg);
@@ -1580,13 +1739,34 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
                         }
                         _ => match live_config(Some(&model_now)) {
                             Some(cfg) => live_provider(&cfg),
-                            None => Arc::clone(&provider_for_factory),
+                            None => match ProvidersConfig::load(&dir_for_factory).ok().and_then(
+                                |pcfg| {
+                                    pcfg.resolve_active(Some(&model_now)).map(
+                                        |(spec, key, base, mdl)| {
+                                            let region = pcfg
+                                                .providers
+                                                .get(spec.id)
+                                                .and_then(|s| s.region.as_deref());
+                                            build_catalog_provider(spec, key, base, mdl, region)
+                                        },
+                                    )
+                                },
+                            ) {
+                                Some(p) => p,
+                                None => Arc::clone(&provider_for_factory),
+                            },
                         },
                     }
                 } else {
                     Arc::clone(&provider_for_factory)
-                };
+                }
+            } else {
+                Arc::clone(&provider_for_factory)
+            };
+            let plugin_addendum =
+                primecortex_orchestrate::PluginStore::active_prompt_addendum(&dir_for_factory);
             let mut agent_cfg = AgentConfig {
+                system: plugin_addendum,
                 reasoning_effort: reasoning_now,
                 personality: personality_now,
                 profile,
@@ -1677,12 +1857,12 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
         .collect();
     runtime.state_mut().cwd = cwd;
     runtime.state_mut().profile = profile.as_str().to_owned();
+    runtime.set_provider_labels(initial_provider_slug, initial_key_status);
     runtime.set_labels(tool_names, provider.default_model().to_owned(), reasoning);
+    runtime.set_data_dir(dir);
     runtime.refresh_sessions();
 
-    // Terminal setup: raw mode + alternate screen. Every exit path goes
-    // through `restore_terminal` — the loop below cannot panic past it
-    // because all fallible calls are `?`-propagated after setup.
+    // Terminal setup: raw mode + alternate screen + mouse capture.
     enable_raw_mode().map_err(|e| anyhow::anyhow!("enable raw mode: {e}"))?;
     let mut stdout = std::io::stdout();
     if let Err(e) = execute!(
@@ -1699,54 +1879,67 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
 
     let loop_result: anyhow::Result<()> = async {
         let mut events = EventStream::new();
+        let mut hitboxes = primecortex_cli::tui::theme::LayoutHitboxes::default();
+        let mut dirty = true;
         loop {
-            terminal
-                .draw(|frame| primecortex_cli::tui::render::draw(frame, runtime.state()))
-                .map_err(|e| anyhow::anyhow!("draw: {e}"))?;
+            if dirty {
+                terminal
+                    .draw(|frame| {
+                        primecortex_cli::tui::render::draw_with_hitboxes(
+                            frame,
+                            runtime.state(),
+                            &mut hitboxes,
+                        );
+                    })
+                    .map_err(|e| anyhow::anyhow!("draw: {e}"))?;
+                dirty = false;
+            }
             if runtime.should_quit() {
                 break;
             }
-            // Poll keys with a short timeout so streaming deltas still
-            // repaint even when EventStream has nothing to say.
-            match tokio::time::timeout(std::time::Duration::from_millis(50), events.next()).await {
-                Ok(Some(Ok(Event::Key(key)))) => {
-                    if let Some(mapped) = map_crossterm_key(key) {
-                        runtime.handle_key(mapped);
+            // Event-driven select: 0% idle CPU, sub-ms response to keys, mouse, resize & stream tokens.
+            tokio::select! {
+                biased;
+                maybe_ev = events.next() => {
+                    match maybe_ev {
+                        Some(Ok(Event::Key(key))) => {
+                            if let Some(mapped) = map_crossterm_key(key) {
+                                runtime.handle_key(mapped);
+                                dirty = true;
+                            }
+                        }
+                        Some(Ok(Event::Mouse(mouse))) => {
+                            if let Some(mapped) = map_crossterm_mouse(mouse, runtime.state(), &hitboxes) {
+                                runtime.handle_mouse(mapped);
+                                dirty = true;
+                            }
+                        }
+                        Some(Ok(Event::Resize(_, _))) => {
+                            dirty = true;
+                        }
+                        Some(Ok(_)) => {}
+                        Some(Err(_)) | None => break,
                     }
                 }
-                Ok(Some(Ok(Event::Mouse(mouse)))) => {
-                    if let Some(mapped) = map_crossterm_mouse(mouse, runtime.state()) {
-                        runtime.handle_mouse(mapped);
+                got = runtime.recv_worker() => {
+                    if got {
+                        dirty = true;
                     }
                 }
-                Ok(_) => {}
-                Err(_) => {}
             }
-            // Sync slash overrides back into the factory's shared cell.
-            if let Some(m) = runtime.model_override() {
-                let m = m.to_owned();
-                if let Ok(mut g) = live_overrides.lock() {
-                    g.0 = m;
+            if let Ok(mut g) = live_overrides.lock() {
+                if let Some(p) = runtime.provider_override() {
+                    g.0 = Some(p.to_owned());
                 }
-            }
-            if let Some(r) = runtime.reasoning_override() {
-                let r = r.to_owned();
-                if let Ok(mut g) = live_overrides.lock() {
-                    g.1 = r;
+                if let Some(m) = runtime.model_override() {
+                    g.1 = m.to_owned();
                 }
-            }
-            if let Some(p) = runtime.personality_override() {
-                let p = p.to_owned();
-                if let Ok(mut g) = live_overrides.lock() {
-                    g.2 = p;
+                if let Some(r) = runtime.reasoning_override() {
+                    g.2 = r.to_owned();
                 }
-            }
-            runtime.poll_worker();
-            if runtime.state().running || runtime.state().pending_approval.is_some() {
-                // Small settle delay so a burst of deltas coalesces into
-                // one redraw instead of flickering per delta.
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                runtime.poll_worker();
+                if let Some(pers) = runtime.personality_override() {
+                    g.3 = pers.to_owned();
+                }
             }
         }
         Ok(())
@@ -4191,9 +4384,85 @@ async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        "catalog" => {
+            for tpl in SkillRegistry::curated_catalog() {
+                println!("{} — {}", tpl.name, tpl.description);
+            }
+            Ok(())
+        }
+        "create" => {
+            let p = &flags.positional;
+            if p.len() < 2 {
+                eprintln!("usage: primecortex skills create <name> \"<description>\"");
+                std::process::exit(2);
+            }
+            let root = skills_dir(&dir);
+            ensure_dir(&root)?;
+            let mut reg = load_skills(&dir)?;
+            let desc = p[1..].join(" ");
+            let body = format!("# {}\n\n{desc}\n", p[0]);
+            let saved = reg
+                .create_template(&root, &p[0], &desc, Vec::new(), &body)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("created candidate skill at {}", saved.display());
+            Ok(())
+        }
+        "install" => {
+            let Some(src) = flags.positional.first() else {
+                eprintln!("usage: primecortex skills install <template-name|path-to-SKILL.md>");
+                std::process::exit(2);
+            };
+            let root = skills_dir(&dir);
+            ensure_dir(&root)?;
+            let mut reg = load_skills(&dir)?;
+            let src_path = Path::new(src);
+            if src_path.exists() {
+                let (doc, saved) = reg
+                    .install_from_path(&root, src_path)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                println!("installed skill `{}` at {}", doc.name, saved.display());
+            } else if let Some(tpl) = SkillRegistry::curated_catalog()
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(src))
+            {
+                let wtu = tpl.when_to_use.iter().map(|s| (*s).to_owned()).collect();
+                let saved = reg
+                    .create_template(&root, tpl.name, tpl.description, wtu, tpl.instructions)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                println!(
+                    "installed curated skill `{}` as candidate at {}",
+                    tpl.name,
+                    saved.display()
+                );
+            } else {
+                eprintln!("skill template or path `{src}` not found");
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        "remove" => {
+            let Some(name) = flags.positional.first() else {
+                eprintln!("usage: primecortex skills remove <name>");
+                std::process::exit(2);
+            };
+            let root = skills_dir(&dir);
+            let mut reg = load_skills(&dir)?;
+            let removed = reg
+                .remove_from_disk(&root, name)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!(
+                "{}",
+                if removed {
+                    format!("removed skill `{name}`")
+                } else {
+                    format!("skill `{name}` not found")
+                }
+            );
+            Ok(())
+        }
         other => {
             eprintln!(
-                "unknown skills subcommand: {other}\nusage: primecortex skills list|select \"<prompt>\"|promote <name> --score E [--force]|show <name>|extract <name> [--text TEXT|--file PATH]|audit [<name>|all] [--context]"
+                "unknown skills subcommand: {other}\nusage: primecortex skills list|catalog|install <name|path>|create <name> \"<desc>\"|remove <name>|select \"<prompt>\"|promote <name> --score E [--force]|show <name>|extract <name> [--text TEXT|--file PATH]|audit [<name>|all] [--context]"
             );
             std::process::exit(2);
         }
@@ -7250,6 +7519,60 @@ fn cmd_plugins(args: &[String]) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        "catalog" => {
+            for p in primecortex_orchestrate::PluginStore::catalog() {
+                println!("{} ({}) — {}", p.name, p.version, p.description);
+            }
+            Ok(())
+        }
+        "install" => {
+            let Some(target) = flags.positional.first() else {
+                eprintln!("usage: primecortex plugins install <catalog-name|path-to-plugin>");
+                std::process::exit(2);
+            };
+            let path = Path::new(target);
+            let installed = if path.exists() {
+                primecortex_orchestrate::PluginStore::install_from_path(&dir, path)
+            } else {
+                primecortex_orchestrate::PluginStore::install_from_catalog(&dir, target)
+            }
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!(
+                "installed plugin `{}` ({})",
+                installed.name, installed.version
+            );
+            Ok(())
+        }
+        "enable" | "disable" => {
+            let Some(name) = flags.positional.first() else {
+                eprintln!("usage: primecortex plugins {sub} <name>");
+                std::process::exit(2);
+            };
+            let enabled = sub == "enable";
+            let updated = primecortex_orchestrate::PluginStore::set_enabled(&dir, name, enabled)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("plugin `{}` enabled={}", updated.name, updated.enabled);
+            Ok(())
+        }
+        "remove" => {
+            let Some(name) = flags.positional.first() else {
+                eprintln!("usage: primecortex plugins remove <name>");
+                std::process::exit(2);
+            };
+            let removed = primecortex_orchestrate::PluginStore::remove(&dir, name)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!(
+                "{}",
+                if removed {
+                    format!("removed plugin `{name}`")
+                } else {
+                    format!(
+                        "plugin `{name}` is not a user-installed directory (built-in plugins can be disabled with `plugins disable {name}`)"
+                    )
+                }
+            );
+            Ok(())
+        }
         "init" => {
             let p = &flags.positional;
             if p.len() < 2 {
@@ -7263,6 +7586,138 @@ fn cmd_plugins(args: &[String]) -> anyhow::Result<()> {
         }
         other => {
             eprintln!("unknown plugins subcommand: {other}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn cmd_providers(args: &[String], direct_connect: bool) -> anyhow::Result<()> {
+    use std::io::IsTerminal;
+    let (sub, rest): (&str, &[String]) = if direct_connect {
+        ("connect", args)
+    } else {
+        let s = args.first().map(String::as_str).unwrap_or("list");
+        let r: &[String] = if args.is_empty() { &[] } else { &args[1..] };
+        (s, r)
+    };
+    let flags = parse_flags(rest)?;
+    let dir = data_dir(&flags);
+    let mut cfg = ProvidersConfig::load(&dir).map_err(|e| anyhow::anyhow!("{e}"))?;
+    match sub {
+        "list" | "catalog" => {
+            for spec in PROVIDER_CATALOG {
+                let status = cfg.status_label(spec);
+                let active = if cfg.active_provider.as_deref() == Some(spec.id) {
+                    "*"
+                } else {
+                    " "
+                };
+                let key_preview = cfg
+                    .effective_key(spec)
+                    .map(|k| format!(" key={}", mask_key(&k)))
+                    .unwrap_or_default();
+                println!(
+                    "{active} {:<16} {:<24} [{:<9}] wire={:<16} model={}{}",
+                    spec.id,
+                    spec.name,
+                    status,
+                    spec.wire.as_str(),
+                    cfg.effective_model(spec),
+                    key_preview
+                );
+            }
+            Ok(())
+        }
+        "connect" => {
+            let Some(id) = flags.positional.first() else {
+                eprintln!(
+                    "usage: primecortex providers connect <id> [--base-url URL] [--model M]\n\
+                     run `primecortex providers list` for all supported IDs (or use Ctrl-P in `primecortex`)."
+                );
+                std::process::exit(2);
+            };
+            let Some(spec) = find_provider(id) else {
+                eprintln!("unknown provider `{id}` — run `primecortex providers list`");
+                std::process::exit(2);
+            };
+            let key = if let Some(inline_key) = flags.positional.get(1) {
+                inline_key.clone()
+            } else if spec.key_optional {
+                String::new()
+            } else if std::io::stdin().is_terminal() {
+                eprint!(
+                    "API key for {} ({}; leave blank to keep existing/env): ",
+                    spec.name, spec.env_var
+                );
+                use std::io::Write;
+                let _ = std::io::stderr().flush();
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line)?;
+                line.trim().to_owned()
+            } else {
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line)?;
+                line.trim().to_owned()
+            };
+            cfg.connect_provider(
+                spec.id,
+                key.clone(),
+                flags.base_url.clone(),
+                flags.model.clone(),
+                true,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let path = cfg.save(&dir).map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!(
+                "connected `{}` (model={}, saved 0600 at {})",
+                spec.id,
+                cfg.effective_model(spec),
+                path.display()
+            );
+            Ok(())
+        }
+        "use" => {
+            let Some(id) = flags.positional.first() else {
+                eprintln!("usage: primecortex providers use <id> [--model M]");
+                std::process::exit(2);
+            };
+            let Some(spec) = find_provider(id) else {
+                eprintln!("unknown provider `{id}`");
+                std::process::exit(2);
+            };
+            cfg.active_provider = Some(spec.id.to_owned());
+            if let Some(m) = &flags.model {
+                cfg.active_model = Some(m.clone());
+            } else if cfg.active_model.is_none() {
+                cfg.active_model = Some(cfg.effective_model(spec));
+            }
+            cfg.save(&dir).map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!(
+                "active provider set to `{}` (model={})",
+                spec.id,
+                cfg.effective_model(spec)
+            );
+            Ok(())
+        }
+        "remove" => {
+            let Some(id) = flags.positional.first() else {
+                eprintln!("usage: primecortex providers remove <id>");
+                std::process::exit(2);
+            };
+            let removed = cfg.remove_provider(id);
+            cfg.save(&dir).map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!(
+                "{}",
+                if removed {
+                    format!("removed saved credentials for `{id}`")
+                } else {
+                    format!("no saved credentials for `{id}`")
+                }
+            );
+            Ok(())
+        }
+        other => {
+            eprintln!("unknown providers subcommand: {other}");
             std::process::exit(2);
         }
     }
@@ -7308,6 +7763,7 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   tui [<session-id>] [--cwd DIR] [--model M] [--role R] [--config FILE] [--max-context-tokens N] [--data-dir DIR] [--approve-all|--deny-gated] [--fake]   (needs a TTY)\n\
   sessions list|show <id>|resume <id>|fork <id> [--at N]|delete <id>|export <id> [--format md|jsonl|transcript-json]|grep \"<query>\" [--limit N] [--role user|assistant|system|tool]|tree [--max-depth N]|ledger <id> [--limit N]|verify <id>|replay <id> [--limit N]\n\
   models [--provider …] [--model M]\n\
+  providers list|connect <id> [--base-url URL] [--model M]|use <id> [--model M]|remove <id>   (alias: `connect <id>`)\n\
   doctor [--online] [--data-dir DIR]\n\
   voice status   (STT/TTS configuration probe; no model calls)\n\
   mcp tools|serve [--data-dir DIR] [--cwd DIR]   (list MCP servers from <data-dir>/mcp.toml, or expose tools as MCP server over stdio)\n\
@@ -7317,7 +7773,7 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   skills list|select \"<prompt>\"|promote <name> --score E [--force]|show <name>|extract <name> [--text TEXT|--file PATH]|audit [<name>|all] [--context] (extract writes one inactive candidate and never overwrites an active skill; promote is eval-gated + audit-gated; audit = heuristic prose-malware scan of front-matter + body, exit 1 on high finding)\n\
   teams list|add \"<name>\" \"<desc>\" \"<role1:prompt1,role2:prompt2>\"|run \"<name>\" \"<goal>\" [--data-dir DIR] [--fake]\n\
   routines list|add-webhook \"<id>\" \"<secret-env>\" \"<prompt>\"|add-digest \"<id>\" \"<topic>\" \"<prompt>\" [--data-dir DIR]\n\
-  plugins list|init \"<name>\" \"<desc>\" [--data-dir DIR]\n\
+  plugins list|catalog|install <name|path>|enable <name>|disable <name>|remove <name>|init \"<name>\" \"<desc>\" [--data-dir DIR]\n\
   audit [--days=90] [--limit=50] [--otel=SESSION_ID] [--data-dir DIR]   (90-day action recording + OTLP JSON export)\n\
   schedule list|next|add \"<label>\" \"<cron>\" \"<zone>\" \"<prompt>\"|run [--interval SECONDS] [--max-concurrent N] [--catch-up skip|once|catch-up] [--heartbeat SECONDS] [--approve-all|--deny-gated] [--data-dir DIR] [--fake]\n\
     wave <label=goal> [<label=goal> …] [--fake] [--cwd DIR] [--data-dir DIR]   (parallel subagents; bus transcript printed)\n\
@@ -7481,6 +7937,8 @@ async fn main() -> anyhow::Result<()> {
         "teams" => cmd_teams(args).await?,
         "routines" => cmd_routines(args).await?,
         "plugins" => cmd_plugins(args)?,
+        "providers" => cmd_providers(args, false)?,
+        "connect" => cmd_providers(args, true)?,
         "audit" => cmd_audit(args)?,
         "bench" => {
             // Cross-harness fake bench (--external probes foreign CLIs honestly;

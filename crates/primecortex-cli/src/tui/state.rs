@@ -1,57 +1,85 @@
-//! Pure TUI state machine (reducer): key events and turn events in,
+//! Pure TUI state machine (reducer): key, mouse and turn events in,
 //! state transition + effects out. No terminal IO, no async, no ratatui —
 //! the whole interaction contract is unit-testable headless.
-//!
-//! Keys are abstracted to [`Key`] so tests never need a PTY or crossterm
-//! types. Effects are plain data ([`Effect`]): the runtime loop executes
-//! them (start/cancel a turn, answer a pending approval, load a session
-//! transcript from the store).
 
+use super::theme::{HubTab, ModalButton, TopMenuAction};
+use primecortex_provider::catalog::{PROVIDER_CATALOG, find_provider, mask_key};
 use primecortex_types::{Message, Session, SessionId};
 
 /// One logical key press (mapped from crossterm by the runtime).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
-    /// Printable character (composer text or a shortcut letter).
+    /// Printable character (composer text or filter/shortcut letter).
     Char(char),
-    /// Enter: submit the composer or confirm a session selection.
+    /// Enter: submit the composer or confirm a selection.
     Enter,
-    /// Backspace: delete one composer char.
+    /// Backspace: delete one char before cursor.
     Backspace,
-    /// Delete: delete the composer char under the cursor.
+    /// Delete: delete char under cursor.
     Delete,
-    /// Cursor left in the composer.
+    /// Cursor left.
     Left,
-    /// Cursor right in the composer.
+    /// Cursor right.
     Right,
-    /// Move to the start of the composer line.
+    /// Move to start of line.
     Home,
-    /// Move to the end of the composer line.
+    /// Move to end of line.
     End,
-    /// Select the previous session / scroll up.
+    /// Select previous item / scroll up.
     Up,
-    /// Select the next session / scroll down.
+    /// Select next item / scroll down.
     Down,
-    /// Page up in the transcript.
+    /// Page up.
     PageUp,
-    /// Page down in the transcript.
+    /// Page down.
     PageDown,
     /// Ctrl-C / Ctrl-Q: quit (deny any pending approval, cancel any turn).
     CtrlC,
-    /// Tab: focus the session list.
+    /// Tab: cycle focus or fields.
     Tab,
-    /// Ctrl-T: toggle thinking visibility (composer only).
+    /// Shift-Tab: cycle focus or fields backwards.
+    BackTab,
+    /// Ctrl-T: toggle thinking visibility.
     CtrlT,
-    /// Ctrl-K: toggle the OpenCode-style command palette.
+    /// Ctrl-K: toggle the command palette.
     CtrlK,
-    /// Shift+Enter: insert a line break in the composer.
+    /// Ctrl-P: open Providers & API Keys manager (`/connect`).
+    CtrlP,
+    /// Ctrl-M: open Models picker (`/models`).
+    CtrlM,
+    /// Ctrl-G: open Hermes Hub (Plugins, Skills, Memory, MCP, Cron).
+    CtrlG,
+    /// Ctrl-B: toggle left/right sidebars for zen chat mode.
+    CtrlB,
+    /// Ctrl-N: start a new session.
+    CtrlN,
+    /// Ctrl-U: clear current input line / query.
+    CtrlU,
+    /// Ctrl-W: delete word backwards.
+    CtrlW,
+    /// Shift+Enter / Alt+Enter: insert a newline in the composer.
     ShiftEnter,
-    /// Refresh the session list from the store.
+    /// F1: open Help & shortcuts modal.
+    F1,
+    /// F5: refresh sessions / hub data.
     F5,
-    /// Escape: cancel an approval (deny) or leave the session list.
+    /// Escape: close modal / deny approval / cancel turn / return to composer.
     Esc,
     /// Decoder / IME / unknown events are ignored.
     Other,
+}
+
+/// Active overlay modal inside the TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModalKind {
+    Palette,
+    Providers,
+    ProviderConnect,
+    Models,
+    Hub(HubTab),
+    Tools,
+    Theme,
+    Help,
 }
 
 /// What the reducer wants the runtime to do after a transition.
@@ -67,22 +95,52 @@ pub enum Effect {
     LoadSession(SessionId),
     /// Refresh the session-list mirror from the store (`F5`).
     RefreshSessions,
-    /// Create a fresh (empty) session view; the store row appears on the
-    /// first submitted turn.
+    /// Create a fresh (empty) session view.
     NewSession,
-    /// Fork the active session in the store (new draft copy).
+    /// Fork the active session in the store.
     ForkSession(SessionId),
-    /// Delete a session from the store (confirmed via `/delete`).
+    /// Delete a session from the store.
     DeleteSession(SessionId),
     /// Switch the model for subsequent turns (`/model <name>`).
     SetModel(String),
     /// Switch the reasoning effort for subsequent turns.
     SetReasoning(String),
-    /// Switch the personality preset for subsequent turns
-    /// (`/personality <name>`; `default` = built-in prompt).
+    /// Switch the personality preset for subsequent turns.
     SetPersonality(String),
     /// Focus the session-list pane (`/sessions`).
     ShowSessions,
+    /// Load Hub/Provider/Model data into the TUI state.
+    RefreshHubData,
+    /// Fetch live models (`GET /models`) for a provider slug.
+    FetchProviderModels(String),
+    /// Save provider credentials to `<data-dir>/providers.json` and optionally activate.
+    SaveProvider {
+        id: String,
+        api_key: String,
+        base_url: String,
+        default_model: String,
+        activate: bool,
+    },
+    /// Remove a saved provider credential from `<data-dir>/providers.json`.
+    RemoveProvider(String),
+    /// Activate a provider + model immediately.
+    ActivateProviderModel { provider_id: String, model: String },
+    /// Install a curated plugin from the catalog.
+    PluginInstallCatalog(String),
+    /// Enable/disable a plugin.
+    PluginToggle { name: String, enabled: bool },
+    /// Remove a user plugin from disk.
+    PluginRemove(String),
+    /// Install a curated skill template as a candidate skill.
+    SkillInstallTemplate(String),
+    /// Create a new custom candidate skill.
+    SkillCreate { name: String, description: String },
+    /// Remove a skill from disk.
+    SkillRemove(String),
+    /// Store a quick memory entry (`fact`) from the Hub modal.
+    MemoryAdd { kind: String, text: String },
+    /// Persist and apply a theme slug.
+    SetTheme(String),
     /// Quit the TUI (terminal already restored by the runtime).
     Quit,
 }
@@ -90,121 +148,220 @@ pub enum Effect {
 /// One row in the transcript pane (user / assistant / tool / system).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TranscriptLine {
-    /// A user message submitted in this or a previous session view.
     User(String),
-    /// Assistant text (also the streaming buffer while a turn runs).
     Assistant(String),
-    /// A tool call card: name plus lifecycle status.
     Tool {
-        /// Tool name, e.g. `shell.run`.
         name: String,
-        /// `running` / `ok` / `error` / `denied` / `cancelled`.
         status: String,
-        /// Compact argument summary (empty when unknown).
         args: String,
     },
-    /// A notice (turn outcome, error, hint).
     System(String),
-    /// Dimmed thinking/reasoning text of the assistant (collapsible).
     Thinking(String),
 }
 
-/// A gated-tool question waiting for `y`/`n`.
+/// A gated-tool question waiting for `y`/`n` or click.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingApproval {
-    /// Tool name being gated.
     pub tool: String,
-    /// Compact human summary of the arguments.
     pub arguments_summary: String,
 }
 
-/// Which pane the keyboard drives.
+/// Which pane the keyboard drives when no modal is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
-    /// The composer input line (typing, submit).
     Composer,
-    /// The session list (arrows + Enter to switch).
     SessionList,
+    Transcript,
 }
 
-/// Overall TUI state. Construct via [`TuiState::new`], mutate only via
-/// [`TuiState::apply_key`] and [`TuiState::apply_event`].
-/// (`Session` has no `PartialEq`, so this struct intentionally does not
-/// derive it either.)
-#[derive(Debug, Clone)]
-pub struct TuiState {
-    /// Sessions known to the store, newest first (mirror for rendering).
-    pub sessions: Vec<Session>,
-    /// Index into `sessions` of the highlighted/loaded session.
-    pub selected: usize,
-    /// The session whose transcript is shown (`None` = fresh/empty view).
-    pub active_session: Option<SessionId>,
-    /// Rendered transcript rows for the active session.
-    pub lines: Vec<TranscriptLine>,
-    /// Composer text being edited.
-    pub composer: String,
-    /// Composer cursor (char index, `0..=composer.chars().count()`).
-    pub cursor: usize,
-    /// Whether a turn is currently streaming.
-    pub running: bool,
-    /// Gated-tool question waiting for the user.
-    pub pending_approval: Option<PendingApproval>,
-    /// Focused pane.
-    pub focus: Focus,
-    /// Transcript scroll offset (lines from the bottom; 0 = tail).
-    pub scroll: usize,
-    /// Set once the user asked to quit; the runtime exits its loop.
-    pub quit: bool,
-    /// Previously submitted prompts, oldest first (↑/↓ history).
-    pub history: Vec<String>,
-    /// History browse position (`None` = editing the live draft).
-    pub history_index: Option<usize>,
-    /// Live composer draft saved while browsing history.
-    pub history_draft: String,
-    /// Whether thinking rows render expanded (Ctrl-T toggles).
-    pub show_thinking: bool,
-    /// Session awaiting `/delete` confirmation (`y` confirms).
-    pub pending_delete: Option<SessionId>,
-    /// Tool names advertised by the runtime (`/tools` listing).
-    pub tool_names: Vec<String>,
-    /// Current model label for the header (`/model` updates it).
-    pub model: String,
-    /// Current reasoning effort label (`/reasoning` updates it).
-    pub reasoning_effort: String,
-    /// Current personality preset label (`/personality` updates it;
-    /// `default` until set).
-    pub personality: String,
-    /// Working directory displayed in the OpenCode header & context pane.
-    pub cwd: String,
-    /// Harness profile label (`smart` | `rich` | `minimal` | `bash-only`).
-    pub profile: String,
-    /// Last finished turn usage/summary line shown in the context pane.
-    pub last_usage: String,
-    /// Whether the Ctrl-K command palette overlay is open.
-    pub palette_open: bool,
-    /// Selected row inside the command palette.
-    pub palette_selected: usize,
+/// Snapshot of a catalog provider shown in the Providers modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiProviderItem {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub wire: String,
+    pub status: String,
+    pub masked_key: String,
+    pub base_url: String,
+    pub default_model: String,
+    pub note: String,
+    pub active: bool,
+    pub key_optional: bool,
+}
+
+/// Snapshot of a plugin shown in the Hub -> Plugins tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiPluginItem {
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub installed: bool,
+    pub enabled: bool,
+    pub bundled: bool,
+}
+
+/// Snapshot of a skill shown in the Hub -> Skills tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiSkillItem {
+    pub name: String,
+    pub description: String,
+    pub status: String,
+    pub installed: bool,
+}
+
+/// Snapshot of a memory row shown in the Hub -> Memory tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiMemoryItem {
+    pub id: String,
+    pub kind: String,
+    pub content: String,
+}
+
+/// Snapshot of an MCP server shown in the Hub -> MCP tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiMcpItem {
+    pub name: String,
+    pub transport: String,
+    pub exposure: String,
+}
+
+/// Snapshot of a cron job shown in the Hub -> Cron tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiScheduleItem {
+    pub label: String,
+    pub cron: String,
+    pub timezone: String,
+    pub status: String,
+}
+
+/// Form state for the `/connect` (`ProviderConnect`) modal.
+#[derive(Debug, Clone, Default)]
+pub struct ConnectForm {
+    pub provider_id: String,
+    pub provider_name: String,
+    pub note: String,
+    pub key_optional: bool,
+    pub api_key: String,
+    pub base_url: String,
+    pub default_model: String,
+    /// Focused field: `0` = API Key, `1` = Base URL, `2` = Default Model.
+    pub field: usize,
 }
 
 /// Interactive command palette actions (`Ctrl-K`).
 pub const PALETTE_ITEMS: &[(&str, &str)] = &[
-    ("New session", "/new"),
-    ("Toggle thinking", "Ctrl-T"),
-    ("Switch to sessions", "Tab"),
-    ("Refresh sessions", "F5"),
+    ("New session", "Ctrl-N / /new"),
+    ("Connect provider & API key", "Ctrl-P / /connect"),
+    ("Switch model", "Ctrl-M / /models"),
+    ("Open Hermes Hub (Plugins/Skills/Memory)", "Ctrl-G / /hub"),
+    ("Switch color theme", "/theme"),
+    ("Toggle thinking blocks", "Ctrl-T"),
+    ("Toggle sidebars (zen mode)", "Ctrl-B"),
+    ("Switch to sessions pane", "Tab"),
+    ("Refresh sessions & data", "F5"),
     ("List active tools", "/tools"),
     ("Clear chat view", "/clear"),
-    ("Show help & shortcuts", "/help"),
+    ("Show help & shortcuts", "F1 / /help"),
     ("Quit PrimeCortex", "Ctrl-C"),
 ];
 
+pub const THEME_ITEMS: &[(&str, &str)] = &[
+    ("copper-graphite", "Copper Graphite (Default)"),
+    ("tokyo-night", "Tokyo Night"),
+    ("catppuccin", "Catppuccin Mocha"),
+    ("gruvbox", "Gruvbox Dark"),
+    ("monochrome", "Monochrome"),
+];
+
+/// Overall TUI state.
+#[derive(Debug, Clone)]
+pub struct TuiState {
+    pub sessions: Vec<Session>,
+    pub selected: usize,
+    pub session_scroll: usize,
+    pub active_session: Option<SessionId>,
+    pub lines: Vec<TranscriptLine>,
+    pub composer: String,
+    pub cursor: usize,
+    pub running: bool,
+    pub pending_approval: Option<PendingApproval>,
+    pub focus: Focus,
+    pub scroll: usize,
+    pub quit: bool,
+    pub history: Vec<String>,
+    pub history_index: Option<usize>,
+    pub history_draft: String,
+    pub show_thinking: bool,
+    pub show_sidebars: bool,
+    pub pending_delete: Option<SessionId>,
+    pub tool_names: Vec<String>,
+    pub provider_slug: String,
+    pub provider_key_status: String,
+    pub model: String,
+    pub reasoning_effort: String,
+    pub personality: String,
+    pub cwd: String,
+    pub profile: String,
+    pub last_usage: String,
+    pub theme_slug: String,
+    /// Legacy mirror kept true iff `active_modal == Some(ModalKind::Palette)` for test compatibility.
+    pub palette_open: bool,
+    /// Legacy mirror for `Palette` selection.
+    pub palette_selected: usize,
+    pub active_modal: Option<ModalKind>,
+    pub modal_selected: usize,
+    pub modal_scroll: usize,
+    pub modal_query: String,
+    pub modal_status: String,
+    pub hub_tab: HubTab,
+    pub memory_draft_mode: bool,
+    pub memory_draft_text: String,
+    pub connect_form: ConnectForm,
+    pub providers: Vec<TuiProviderItem>,
+    pub available_models: Vec<(String, String)>,
+    pub plugins: Vec<TuiPluginItem>,
+    pub skills: Vec<TuiSkillItem>,
+    pub memories: Vec<TuiMemoryItem>,
+    pub mcp_servers: Vec<TuiMcpItem>,
+    pub schedules: Vec<TuiScheduleItem>,
+}
+
 impl TuiState {
-    /// A fresh state: no sessions, empty transcript, composer focused.
     #[must_use]
     pub fn new() -> Self {
+        let default_providers = PROVIDER_CATALOG
+            .iter()
+            .map(|spec| TuiProviderItem {
+                id: spec.id.to_owned(),
+                name: spec.name.to_owned(),
+                category: spec.category.label().to_owned(),
+                wire: spec.wire.as_str().to_owned(),
+                status: if spec.key_optional {
+                    "local-opt".to_owned()
+                } else {
+                    "unset".to_owned()
+                },
+                masked_key: String::new(),
+                base_url: spec.base_url.to_owned(),
+                default_model: spec.default_model.to_owned(),
+                note: spec.note.to_owned(),
+                active: false,
+                key_optional: spec.key_optional,
+            })
+            .collect();
+        let default_models = PROVIDER_CATALOG
+            .iter()
+            .flat_map(|spec| {
+                spec.models
+                    .iter()
+                    .map(move |m| ((*m).to_owned(), spec.id.to_owned()))
+            })
+            .collect();
         Self {
             sessions: Vec::new(),
             selected: 0,
+            session_scroll: 0,
             active_session: None,
             lines: Vec::new(),
             composer: String::new(),
@@ -218,21 +375,39 @@ impl TuiState {
             history_index: None,
             history_draft: String::new(),
             show_thinking: true,
+            show_sidebars: true,
             pending_delete: None,
             tool_names: Vec::new(),
+            provider_slug: "fake".to_owned(),
+            provider_key_status: "offline".to_owned(),
             model: String::new(),
             reasoning_effort: String::new(),
             personality: "default".to_owned(),
             cwd: String::new(),
             profile: "smart".to_owned(),
             last_usage: String::new(),
+            theme_slug: "copper-graphite".to_owned(),
             palette_open: false,
             palette_selected: 0,
+            active_modal: None,
+            modal_selected: 0,
+            modal_scroll: 0,
+            modal_query: String::new(),
+            modal_status: String::new(),
+            hub_tab: HubTab::Plugins,
+            memory_draft_mode: false,
+            memory_draft_text: String::new(),
+            connect_form: ConnectForm::default(),
+            providers: default_providers,
+            available_models: default_models,
+            plugins: Vec::new(),
+            skills: Vec::new(),
+            memories: Vec::new(),
+            mcp_servers: Vec::new(),
+            schedules: Vec::new(),
         }
     }
 
-    /// Replace the session list (e.g. after `SessionStore::list`) and
-    /// clamp the selection into range.
     pub fn set_sessions(&mut self, sessions: Vec<Session>) {
         self.sessions = sessions;
         if self.selected >= self.sessions.len() {
@@ -240,13 +415,11 @@ impl TuiState {
         }
     }
 
-    /// The currently highlighted session, if any.
     #[must_use]
     pub fn selected_session(&self) -> Option<&Session> {
         self.sessions.get(self.selected)
     }
 
-    /// Feed transcript rows loaded from the store (session switch).
     pub fn load_transcript(&mut self, session_id: SessionId, lines: Vec<TranscriptLine>) {
         self.active_session = Some(session_id);
         self.lines = lines;
@@ -259,8 +432,6 @@ impl TuiState {
         self.pending_delete = None;
     }
 
-    /// Start a fresh empty view (`n` shortcut / new session). The store
-    /// row is created lazily by the first turn's sink.
     pub fn start_new_session(&mut self) {
         self.active_session = None;
         self.lines.clear();
@@ -274,16 +445,170 @@ impl TuiState {
         self.pending_delete = None;
     }
 
-    /// Handle one key; returns the effects the runtime must execute.
-    /// Approval questions take over the keyboard: `y`/`Y` allows,
-    /// `n`/`N`/Esc denies, Ctrl-C denies + quits. While running, typing
-    /// still edits the composer but Enter/Ctrl-C are the cancel path.
+    pub fn open_modal(&mut self, kind: ModalKind) -> Vec<Effect> {
+        self.active_modal = Some(kind);
+        self.palette_open = matches!(kind, ModalKind::Palette);
+        self.modal_selected = 0;
+        self.modal_scroll = 0;
+        self.modal_query.clear();
+        self.modal_status.clear();
+        self.memory_draft_mode = false;
+        self.memory_draft_text.clear();
+        if matches!(kind, ModalKind::Palette) {
+            self.palette_selected = 0;
+        }
+        if matches!(kind, ModalKind::Theme)
+            && let Some(pos) = THEME_ITEMS.iter().position(|(s, _)| *s == self.theme_slug)
+        {
+            self.modal_selected = pos;
+        }
+        match kind {
+            ModalKind::Providers | ModalKind::Models | ModalKind::Hub(_) => {
+                vec![Effect::RefreshHubData]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn close_modal(&mut self) {
+        self.active_modal = None;
+        self.palette_open = false;
+        self.modal_query.clear();
+        self.modal_status.clear();
+        self.memory_draft_mode = false;
+        self.memory_draft_text.clear();
+    }
+
+    /// Filtered palette indices matching `modal_query`.
+    #[must_use]
+    pub fn filtered_palette_indices(&self) -> Vec<usize> {
+        let q = self.modal_query.trim().to_ascii_lowercase();
+        PALETTE_ITEMS
+            .iter()
+            .enumerate()
+            .filter(|(_, (label, hint))| {
+                q.is_empty()
+                    || label.to_ascii_lowercase().contains(&q)
+                    || hint.to_ascii_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Filtered provider indices matching `modal_query`.
+    #[must_use]
+    pub fn filtered_provider_indices(&self) -> Vec<usize> {
+        let q = self.modal_query.trim().to_ascii_lowercase();
+        self.providers
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                q.is_empty()
+                    || p.id.to_ascii_lowercase().contains(&q)
+                    || p.name.to_ascii_lowercase().contains(&q)
+                    || p.category.to_ascii_lowercase().contains(&q)
+                    || p.status.to_ascii_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Filtered model entries `(model_id, provider_id)` matching `modal_query`.
+    #[must_use]
+    pub fn filtered_models(&self) -> Vec<(String, String)> {
+        let q = self.modal_query.trim().to_ascii_lowercase();
+        let mut out: Vec<(String, String)> = self
+            .available_models
+            .iter()
+            .filter(|(m, p)| {
+                q.is_empty()
+                    || m.to_ascii_lowercase().contains(&q)
+                    || p.to_ascii_lowercase().contains(&q)
+            })
+            .cloned()
+            .collect();
+        // Put active provider's models first so switching is fast.
+        out.sort_by_key(|(_, p)| if p == &self.provider_slug { 0 } else { 1 });
+        out
+    }
+
+    /// Filtered tools list matching `modal_query`.
+    #[must_use]
+    pub fn filtered_tools(&self) -> Vec<String> {
+        let q = self.modal_query.trim().to_ascii_lowercase();
+        self.tool_names
+            .iter()
+            .filter(|t| q.is_empty() || t.to_ascii_lowercase().contains(&q))
+            .cloned()
+            .collect()
+    }
+
+    /// Number of visible items in the active modal.
+    #[must_use]
+    pub fn modal_item_count(&self) -> usize {
+        match self.active_modal {
+            Some(ModalKind::Palette) => self.filtered_palette_indices().len(),
+            Some(ModalKind::Providers) => self.filtered_provider_indices().len(),
+            Some(ModalKind::Models) => self.filtered_models().len(),
+            Some(ModalKind::Tools) => self.filtered_tools().len(),
+            Some(ModalKind::Theme) => THEME_ITEMS.len(),
+            Some(ModalKind::Hub(tab)) => self.filtered_hub_count(tab),
+            Some(ModalKind::ProviderConnect | ModalKind::Help) | None => 0,
+        }
+    }
+
+    #[must_use]
+    pub fn filtered_hub_count(&self, tab: HubTab) -> usize {
+        let q = self.modal_query.trim().to_ascii_lowercase();
+        match tab {
+            HubTab::Plugins => self
+                .plugins
+                .iter()
+                .filter(|p| {
+                    q.is_empty()
+                        || p.name.to_ascii_lowercase().contains(&q)
+                        || p.description.to_ascii_lowercase().contains(&q)
+                })
+                .count(),
+            HubTab::Skills => self
+                .skills
+                .iter()
+                .filter(|s| {
+                    q.is_empty()
+                        || s.name.to_ascii_lowercase().contains(&q)
+                        || s.description.to_ascii_lowercase().contains(&q)
+                })
+                .count(),
+            HubTab::Memory => self
+                .memories
+                .iter()
+                .filter(|m| {
+                    q.is_empty()
+                        || m.content.to_ascii_lowercase().contains(&q)
+                        || m.kind.to_ascii_lowercase().contains(&q)
+                })
+                .count(),
+            HubTab::Mcp => self
+                .mcp_servers
+                .iter()
+                .filter(|m| q.is_empty() || m.name.to_ascii_lowercase().contains(&q))
+                .count(),
+            HubTab::Cron => self
+                .schedules
+                .iter()
+                .filter(|s| {
+                    q.is_empty()
+                        || s.label.to_ascii_lowercase().contains(&q)
+                        || s.cron.to_ascii_lowercase().contains(&q)
+                })
+                .count(),
+        }
+    }
+
     pub fn apply_key(&mut self, key: Key) -> Vec<Effect> {
         if self.quit {
             return Vec::new();
         }
-        // Ctrl-C / Ctrl-Q always exit: deny a pending approval first so a
-        // blocked agent turn is released, cancel any running turn.
         if matches!(key, Key::CtrlC) {
             let mut effects = Vec::new();
             if self.pending_approval.take().is_some() {
@@ -312,8 +637,6 @@ impl TuiState {
             };
         }
 
-        // `/delete` confirmation owns the keyboard like an approval:
-        // `y` deletes the session, anything else (Esc/n) cancels.
         if let Some(id) = self.pending_delete {
             return match key {
                 Key::Char('y' | 'Y') => {
@@ -327,95 +650,566 @@ impl TuiState {
             };
         }
 
-        if matches!(key, Key::CtrlK) {
-            self.palette_open = !self.palette_open;
-            if self.palette_open {
-                self.palette_selected = 0;
+        // Global modal shortcuts
+        match key {
+            Key::CtrlK => {
+                if self.active_modal == Some(ModalKind::Palette) {
+                    self.close_modal();
+                    return Vec::new();
+                }
+                return self.open_modal(ModalKind::Palette);
             }
-            return Vec::new();
+            Key::CtrlP => {
+                if self.active_modal == Some(ModalKind::Providers) {
+                    self.close_modal();
+                    return Vec::new();
+                }
+                return self.open_modal(ModalKind::Providers);
+            }
+            Key::CtrlM => {
+                if self.active_modal == Some(ModalKind::Models) {
+                    self.close_modal();
+                    return Vec::new();
+                }
+                return self.open_modal(ModalKind::Models);
+            }
+            Key::CtrlG => {
+                if matches!(self.active_modal, Some(ModalKind::Hub(_))) {
+                    self.close_modal();
+                    return Vec::new();
+                }
+                return self.open_modal(ModalKind::Hub(self.hub_tab));
+            }
+            Key::CtrlB => {
+                self.show_sidebars = !self.show_sidebars;
+                return Vec::new();
+            }
+            Key::CtrlN => {
+                self.close_modal();
+                self.start_new_session();
+                return vec![Effect::NewSession];
+            }
+            Key::F1 => {
+                if self.active_modal == Some(ModalKind::Help) {
+                    self.close_modal();
+                    return Vec::new();
+                }
+                return self.open_modal(ModalKind::Help);
+            }
+            _ => {}
         }
 
-        if self.palette_open {
-            return self.apply_key_palette(key);
+        // Sync legacy `palette_open` flag if caller toggled it directly in tests.
+        if self.palette_open && self.active_modal.is_none() {
+            self.active_modal = Some(ModalKind::Palette);
+        }
+
+        if let Some(modal) = self.active_modal {
+            return self.apply_key_modal(modal, key);
         }
 
         match self.focus {
             Focus::SessionList => self.apply_key_session_list(key),
+            Focus::Transcript => self.apply_key_transcript(key),
             Focus::Composer => self.apply_key_composer(key),
         }
     }
 
-    fn apply_key_palette(&mut self, key: Key) -> Vec<Effect> {
+    fn apply_key_modal(&mut self, modal: ModalKind, key: Key) -> Vec<Effect> {
+        if modal == ModalKind::ProviderConnect {
+            return self.apply_key_provider_connect(key);
+        }
+        if modal == ModalKind::Hub(HubTab::Memory) && self.memory_draft_mode {
+            return match key {
+                Key::Esc => {
+                    self.memory_draft_mode = false;
+                    self.memory_draft_text.clear();
+                    Vec::new()
+                }
+                Key::Backspace => {
+                    self.memory_draft_text.pop();
+                    Vec::new()
+                }
+                Key::Enter => {
+                    let text = self.memory_draft_text.trim().to_owned();
+                    self.memory_draft_mode = false;
+                    self.memory_draft_text.clear();
+                    if text.is_empty() {
+                        Vec::new()
+                    } else {
+                        self.modal_status = "saving memory...".to_owned();
+                        vec![Effect::MemoryAdd {
+                            kind: "fact".to_owned(),
+                            text,
+                        }]
+                    }
+                }
+                Key::Char(c) => {
+                    self.memory_draft_text.push(c);
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            };
+        }
+
         match key {
-            Key::Esc | Key::CtrlK => {
-                self.palette_open = false;
+            Key::Esc => {
+                self.close_modal();
                 Vec::new()
             }
             Key::Up => {
-                self.palette_selected = self.palette_selected.saturating_sub(1);
-                Vec::new()
-            }
-            Key::Down => {
-                if self.palette_selected + 1 < PALETTE_ITEMS.len() {
-                    self.palette_selected += 1;
+                let count = self.modal_item_count();
+                if count > 0 {
+                    self.modal_selected = self.modal_selected.saturating_sub(1);
+                    if modal == ModalKind::Palette {
+                        self.palette_selected = self.modal_selected;
+                    }
+                    if modal == ModalKind::Theme {
+                        return self.preview_selected_theme();
+                    }
                 }
                 Vec::new()
             }
-            Key::Enter => {
-                self.palette_open = false;
-                match self.palette_selected {
+            Key::Down => {
+                let count = self.modal_item_count();
+                if self.modal_selected + 1 < count {
+                    self.modal_selected += 1;
+                    if modal == ModalKind::Palette {
+                        self.palette_selected = self.modal_selected;
+                    }
+                    if modal == ModalKind::Theme {
+                        return self.preview_selected_theme();
+                    }
+                }
+                Vec::new()
+            }
+            Key::PageUp => {
+                self.modal_selected = self.modal_selected.saturating_sub(8);
+                Vec::new()
+            }
+            Key::PageDown => {
+                let count = self.modal_item_count();
+                if count > 0 {
+                    self.modal_selected = (self.modal_selected + 8).min(count - 1);
+                }
+                Vec::new()
+            }
+            Key::Tab if matches!(modal, ModalKind::Hub(_)) => {
+                let next = match self.hub_tab {
+                    HubTab::Plugins => HubTab::Skills,
+                    HubTab::Skills => HubTab::Memory,
+                    HubTab::Memory => HubTab::Mcp,
+                    HubTab::Mcp => HubTab::Cron,
+                    HubTab::Cron => HubTab::Plugins,
+                };
+                self.switch_hub_tab(next);
+                Vec::new()
+            }
+            Key::BackTab if matches!(modal, ModalKind::Hub(_)) => {
+                let prev = match self.hub_tab {
+                    HubTab::Plugins => HubTab::Cron,
+                    HubTab::Skills => HubTab::Plugins,
+                    HubTab::Memory => HubTab::Skills,
+                    HubTab::Mcp => HubTab::Memory,
+                    HubTab::Cron => HubTab::Mcp,
+                };
+                self.switch_hub_tab(prev);
+                Vec::new()
+            }
+            Key::Char(c)
+                if matches!(modal, ModalKind::Hub(_))
+                    && self.modal_query.is_empty()
+                    && matches!(c, '1' | '2' | '3' | '4' | '5') =>
+            {
+                let tab = match c {
+                    '1' => HubTab::Plugins,
+                    '2' => HubTab::Skills,
+                    '3' => HubTab::Memory,
+                    '4' => HubTab::Mcp,
+                    _ => HubTab::Cron,
+                };
+                self.switch_hub_tab(tab);
+                Vec::new()
+            }
+            Key::Char('a')
+                if modal == ModalKind::Hub(HubTab::Memory) && self.modal_query.is_empty() =>
+            {
+                self.memory_draft_mode = true;
+                self.memory_draft_text.clear();
+                Vec::new()
+            }
+            Key::Char('x')
+                if matches!(modal, ModalKind::Hub(HubTab::Plugins | HubTab::Skills))
+                    && self.modal_query.is_empty() =>
+            {
+                self.remove_selected_hub_item()
+            }
+            Key::Char('r')
+                if matches!(modal, ModalKind::Models | ModalKind::Providers)
+                    && self.modal_query.is_empty() =>
+            {
+                self.modal_status = "fetching live models...".to_owned();
+                vec![Effect::FetchProviderModels(self.provider_slug.clone())]
+            }
+            Key::F5 => vec![Effect::RefreshHubData],
+            Key::Backspace => {
+                self.modal_query.pop();
+                self.modal_selected = 0;
+                Vec::new()
+            }
+            Key::CtrlU => {
+                self.modal_query.clear();
+                self.modal_selected = 0;
+                Vec::new()
+            }
+            Key::Char(c) if modal != ModalKind::Help => {
+                self.modal_query.push(c);
+                self.modal_selected = 0;
+                Vec::new()
+            }
+            Key::Enter => self.activate_modal_selection(modal),
+            _ => Vec::new(),
+        }
+    }
+
+    fn preview_selected_theme(&mut self) -> Vec<Effect> {
+        if let Some((slug, _)) = THEME_ITEMS.get(self.modal_selected) {
+            self.theme_slug = (*slug).to_owned();
+            return vec![Effect::SetTheme(self.theme_slug.clone())];
+        }
+        Vec::new()
+    }
+
+    pub fn switch_hub_tab(&mut self, tab: HubTab) {
+        self.hub_tab = tab;
+        self.active_modal = Some(ModalKind::Hub(tab));
+        self.modal_selected = 0;
+        self.modal_scroll = 0;
+        self.modal_status.clear();
+    }
+
+    fn activate_modal_selection(&mut self, modal: ModalKind) -> Vec<Effect> {
+        match modal {
+            ModalKind::Palette => {
+                let filtered = self.filtered_palette_indices();
+                let idx = filtered
+                    .get(self.modal_selected)
+                    .copied()
+                    .unwrap_or(self.palette_selected);
+                self.close_modal();
+                match idx {
                     0 => {
                         self.start_new_session();
                         vec![Effect::NewSession]
                     }
-                    1 => {
+                    1 => self.open_modal(ModalKind::Providers),
+                    2 => self.open_modal(ModalKind::Models),
+                    3 => self.open_modal(ModalKind::Hub(self.hub_tab)),
+                    4 => self.open_modal(ModalKind::Theme),
+                    5 => {
                         self.show_thinking = !self.show_thinking;
                         Vec::new()
                     }
-                    2 => {
+                    6 => {
+                        self.show_sidebars = !self.show_sidebars;
+                        Vec::new()
+                    }
+                    7 => {
                         self.focus = Focus::SessionList;
                         vec![Effect::ShowSessions]
                     }
-                    3 => vec![Effect::RefreshSessions],
-                    4 => {
-                        let tools_line = if self.tool_names.is_empty() {
-                            "tools: (none loaded yet)".to_owned()
-                        } else {
-                            format!(
-                                "tools ({}): {}",
-                                self.tool_names.len(),
-                                self.tool_names.join(", ")
-                            )
-                        };
-                        self.lines.push(TranscriptLine::System(tools_line));
-                        Vec::new()
-                    }
-                    5 => {
+                    8 => vec![Effect::RefreshSessions, Effect::RefreshHubData],
+                    9 => self.open_modal(ModalKind::Tools),
+                    10 => {
                         self.lines.clear();
                         self.scroll = 0;
                         Vec::new()
                     }
-                    6 => {
-                        self.lines
-                            .push(TranscriptLine::System(SLASH_HELP.to_owned()));
-                        Vec::new()
-                    }
-                    7 => {
+                    11 => self.open_modal(ModalKind::Help),
+                    12 => {
                         self.quit = true;
                         vec![Effect::Quit]
                     }
                     _ => Vec::new(),
                 }
             }
+            ModalKind::Providers => {
+                let filtered = self.filtered_provider_indices();
+                let Some(&idx) = filtered.get(self.modal_selected) else {
+                    return Vec::new();
+                };
+                let Some(item) = self.providers.get(idx).cloned() else {
+                    return Vec::new();
+                };
+                self.connect_form = ConnectForm {
+                    provider_id: item.id,
+                    provider_name: item.name,
+                    note: item.note,
+                    key_optional: item.key_optional,
+                    api_key: String::new(),
+                    base_url: item.base_url,
+                    default_model: item.default_model,
+                    field: 0,
+                };
+                self.active_modal = Some(ModalKind::ProviderConnect);
+                self.modal_status.clear();
+                Vec::new()
+            }
+            ModalKind::Models => {
+                let filtered = self.filtered_models();
+                if let Some((model_id, prov_id)) = filtered.get(self.modal_selected).cloned() {
+                    self.model = model_id.clone();
+                    self.provider_slug = prov_id.clone();
+                    self.close_modal();
+                    self.lines.push(TranscriptLine::System(format!(
+                        "active model switched to {model_id} ({prov_id})"
+                    )));
+                    return vec![Effect::ActivateProviderModel {
+                        provider_id: prov_id,
+                        model: model_id,
+                    }];
+                }
+                let custom = self.modal_query.trim().to_owned();
+                if !custom.is_empty() {
+                    self.model = custom.clone();
+                    self.close_modal();
+                    self.lines.push(TranscriptLine::System(format!(
+                        "model set to {custom} for subsequent turns"
+                    )));
+                    return vec![Effect::SetModel(custom)];
+                }
+                Vec::new()
+            }
+            ModalKind::Hub(tab) => self.activate_hub_item(tab),
+            ModalKind::Theme => {
+                let effects = self.preview_selected_theme();
+                self.close_modal();
+                effects
+            }
+            ModalKind::Tools | ModalKind::Help => {
+                self.close_modal();
+                Vec::new()
+            }
+            ModalKind::ProviderConnect => Vec::new(),
+        }
+    }
+
+    fn activate_hub_item(&mut self, tab: HubTab) -> Vec<Effect> {
+        let q = self.modal_query.trim().to_ascii_lowercase();
+        match tab {
+            HubTab::Plugins => {
+                let items: Vec<TuiPluginItem> = self
+                    .plugins
+                    .iter()
+                    .filter(|p| {
+                        q.is_empty()
+                            || p.name.to_ascii_lowercase().contains(&q)
+                            || p.description.to_ascii_lowercase().contains(&q)
+                    })
+                    .cloned()
+                    .collect();
+                let Some(item) = items.get(self.modal_selected) else {
+                    return Vec::new();
+                };
+                if !item.installed && !item.bundled {
+                    self.modal_status = format!("installing plugin {}...", item.name);
+                    vec![Effect::PluginInstallCatalog(item.name.clone())]
+                } else {
+                    let next = !item.enabled;
+                    self.modal_status = format!(
+                        "{} plugin {}...",
+                        if next { "enabling" } else { "disabling" },
+                        item.name
+                    );
+                    vec![Effect::PluginToggle {
+                        name: item.name.clone(),
+                        enabled: next,
+                    }]
+                }
+            }
+            HubTab::Skills => {
+                let items: Vec<TuiSkillItem> = self
+                    .skills
+                    .iter()
+                    .filter(|s| {
+                        q.is_empty()
+                            || s.name.to_ascii_lowercase().contains(&q)
+                            || s.description.to_ascii_lowercase().contains(&q)
+                    })
+                    .cloned()
+                    .collect();
+                let Some(item) = items.get(self.modal_selected) else {
+                    return Vec::new();
+                };
+                if !item.installed {
+                    self.modal_status = format!("installing skill template {}...", item.name);
+                    vec![Effect::SkillInstallTemplate(item.name.clone())]
+                } else {
+                    self.modal_status =
+                        format!("skill `{}` is installed ({})", item.name, item.status);
+                    Vec::new()
+                }
+            }
+            HubTab::Memory => {
+                let items: Vec<TuiMemoryItem> = self
+                    .memories
+                    .iter()
+                    .filter(|m| {
+                        q.is_empty()
+                            || m.content.to_ascii_lowercase().contains(&q)
+                            || m.kind.to_ascii_lowercase().contains(&q)
+                    })
+                    .cloned()
+                    .collect();
+                if let Some(item) = items.get(self.modal_selected) {
+                    self.insert_str_at_cursor(&item.content);
+                    self.close_modal();
+                }
+                Vec::new()
+            }
+            HubTab::Mcp | HubTab::Cron => {
+                self.close_modal();
+                Vec::new()
+            }
+        }
+    }
+
+    fn remove_selected_hub_item(&mut self) -> Vec<Effect> {
+        let q = self.modal_query.trim().to_ascii_lowercase();
+        match self.hub_tab {
+            HubTab::Plugins => {
+                let items: Vec<&TuiPluginItem> = self
+                    .plugins
+                    .iter()
+                    .filter(|p| {
+                        q.is_empty()
+                            || p.name.to_ascii_lowercase().contains(&q)
+                            || p.description.to_ascii_lowercase().contains(&q)
+                    })
+                    .collect();
+                if let Some(item) = items.get(self.modal_selected)
+                    && item.installed
+                {
+                    return vec![Effect::PluginRemove(item.name.clone())];
+                }
+            }
+            HubTab::Skills => {
+                let items: Vec<&TuiSkillItem> = self
+                    .skills
+                    .iter()
+                    .filter(|s| {
+                        q.is_empty()
+                            || s.name.to_ascii_lowercase().contains(&q)
+                            || s.description.to_ascii_lowercase().contains(&q)
+                    })
+                    .collect();
+                if let Some(item) = items.get(self.modal_selected)
+                    && item.installed
+                {
+                    return vec![Effect::SkillRemove(item.name.clone())];
+                }
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn apply_key_provider_connect(&mut self, key: Key) -> Vec<Effect> {
+        match key {
+            Key::Esc => {
+                self.active_modal = Some(ModalKind::Providers);
+                self.modal_status.clear();
+                Vec::new()
+            }
+            Key::Tab | Key::Down => {
+                self.connect_form.field = (self.connect_form.field + 1) % 3;
+                Vec::new()
+            }
+            Key::BackTab | Key::Up => {
+                self.connect_form.field = if self.connect_form.field == 0 {
+                    2
+                } else {
+                    self.connect_form.field - 1
+                };
+                Vec::new()
+            }
+            Key::CtrlU => {
+                match self.connect_form.field {
+                    0 => self.connect_form.api_key.clear(),
+                    1 => self.connect_form.base_url.clear(),
+                    _ => self.connect_form.default_model.clear(),
+                }
+                Vec::new()
+            }
+            Key::Backspace => {
+                match self.connect_form.field {
+                    0 => {
+                        self.connect_form.api_key.pop();
+                    }
+                    1 => {
+                        self.connect_form.base_url.pop();
+                    }
+                    _ => {
+                        self.connect_form.default_model.pop();
+                    }
+                }
+                Vec::new()
+            }
+            Key::Char(c) => {
+                match self.connect_form.field {
+                    0 => self.connect_form.api_key.push(c),
+                    1 => self.connect_form.base_url.push(c),
+                    _ => self.connect_form.default_model.push(c),
+                }
+                Vec::new()
+            }
+            Key::Enter => self.submit_provider_connect(),
             _ => Vec::new(),
         }
+    }
+
+    fn submit_provider_connect(&mut self) -> Vec<Effect> {
+        let id = self.connect_form.provider_id.clone();
+        if id.is_empty() {
+            self.active_modal = Some(ModalKind::Providers);
+            return Vec::new();
+        }
+        let api_key = self.connect_form.api_key.trim().to_owned();
+        let base_url = self.connect_form.base_url.trim().to_owned();
+        let default_model = self.connect_form.default_model.trim().to_owned();
+        if !self.connect_form.key_optional && api_key.is_empty() {
+            // If a key already exists (env or saved), allow activating with empty input.
+            let already_ready = self
+                .providers
+                .iter()
+                .find(|p| p.id == id)
+                .is_some_and(|p| p.status == "saved" || p.status == "env");
+            if !already_ready {
+                self.modal_status = "enter an API key (or Esc to go back)".to_owned();
+                return Vec::new();
+            }
+        }
+        self.close_modal();
+        self.lines.push(TranscriptLine::System(format!(
+            "connected provider `{id}` (key: {})",
+            if api_key.is_empty() {
+                "existing/local".to_owned()
+            } else {
+                mask_key(&api_key)
+            }
+        )));
+        vec![Effect::SaveProvider {
+            id,
+            api_key,
+            base_url,
+            default_model,
+            activate: true,
+        }]
     }
 
     fn apply_key_composer(&mut self, key: Key) -> Vec<Effect> {
         match key {
             Key::Char(c) => {
-                // `q`/`n` shortcuts only on an empty composer: once the
-                // user is typing, those letters are text, not commands.
                 if self.composer.is_empty() && !self.running {
                     match c {
                         'q' => {
@@ -445,6 +1239,15 @@ impl TuiState {
                 self.delete_at_cursor();
                 Vec::new()
             }
+            Key::CtrlU => {
+                self.composer.clear();
+                self.cursor = 0;
+                Vec::new()
+            }
+            Key::CtrlW => {
+                self.delete_word_backwards();
+                Vec::new()
+            }
             Key::Left => {
                 self.cursor = self.cursor.saturating_sub(1);
                 Vec::new()
@@ -465,21 +1268,15 @@ impl TuiState {
                 Vec::new()
             }
             Key::Enter => {
-                // Slash commands are composer-local and never run while
-                // a turn streams (Enter then stays the cancel path).
                 if let Some(effects) = self.try_slash_command() {
                     return effects;
                 }
                 if self.running {
-                    // Enter while streaming cancels the turn (documented
-                    // in the footer); the composer text is kept.
                     self.running = false;
                     return vec![Effect::CancelTurn];
                 }
                 let text = self.composer.trim().to_owned();
                 if text.is_empty() {
-                    // Empty Enter on an empty composer opens the session
-                    // list instead of submitting nothing.
                     self.focus = Focus::SessionList;
                     return Vec::new();
                 }
@@ -503,8 +1300,6 @@ impl TuiState {
                 Vec::new()
             }
             Key::Up => {
-                // History first (previous prompts), transcript scroll
-                // only from an empty, non-browsing composer.
                 if self.history_index.is_some() || !self.composer.is_empty() {
                     self.history_prev();
                 } else {
@@ -529,10 +1324,18 @@ impl TuiState {
                 Vec::new()
             }
             Key::Tab => {
-                self.focus = Focus::SessionList;
+                self.focus = if self.show_sidebars {
+                    Focus::SessionList
+                } else {
+                    Focus::Transcript
+                };
                 Vec::new()
             }
-            Key::F5 => vec![Effect::RefreshSessions],
+            Key::BackTab => {
+                self.focus = Focus::Transcript;
+                Vec::new()
+            }
+            Key::F5 => vec![Effect::RefreshSessions, Effect::RefreshHubData],
             Key::Esc => {
                 if self.running {
                     self.running = false;
@@ -541,17 +1344,17 @@ impl TuiState {
                     Vec::new()
                 }
             }
-            Key::CtrlC | Key::CtrlK | Key::Other => Vec::new(),
+            _ => Vec::new(),
         }
     }
 
     fn apply_key_session_list(&mut self, key: Key) -> Vec<Effect> {
         match key {
-            Key::Up => {
+            Key::Up | Key::Char('k') => {
                 self.selected = self.selected.saturating_sub(1);
                 Vec::new()
             }
-            Key::Down => {
+            Key::Down | Key::Char('j') => {
                 if !self.sessions.is_empty() && self.selected + 1 < self.sessions.len() {
                     self.selected += 1;
                 }
@@ -570,15 +1373,59 @@ impl TuiState {
                 self.start_new_session();
                 vec![Effect::NewSession]
             }
+            Key::Char('d') | Key::Delete => {
+                if let Some(session) = self.selected_session() {
+                    self.pending_delete = Some(session.id);
+                }
+                Vec::new()
+            }
             Key::Char('q') => {
                 self.quit = true;
                 vec![Effect::Quit]
+            }
+            Key::Tab | Key::BackTab | Key::Esc => {
+                self.focus = Focus::Composer;
+                Vec::new()
+            }
+            Key::F5 => vec![Effect::RefreshSessions],
+            _ => Vec::new(),
+        }
+    }
+
+    fn apply_key_transcript(&mut self, key: Key) -> Vec<Effect> {
+        match key {
+            Key::Up | Key::Char('k') => {
+                self.scroll_up_n(2);
+                Vec::new()
+            }
+            Key::Down | Key::Char('j') => {
+                self.scroll_down_n(2);
+                Vec::new()
+            }
+            Key::PageUp => {
+                self.scroll_up_n(10);
+                Vec::new()
+            }
+            Key::PageDown => {
+                self.scroll_down_n(10);
+                Vec::new()
+            }
+            Key::End | Key::Char('G') => {
+                self.scroll = 0;
+                Vec::new()
             }
             Key::Tab | Key::Esc => {
                 self.focus = Focus::Composer;
                 Vec::new()
             }
-            Key::F5 => vec![Effect::RefreshSessions],
+            Key::BackTab => {
+                self.focus = Focus::SessionList;
+                Vec::new()
+            }
+            Key::Char('q') => {
+                self.quit = true;
+                vec![Effect::Quit]
+            }
             _ => Vec::new(),
         }
     }
@@ -599,6 +1446,12 @@ impl TuiState {
         self.cursor += 1;
     }
 
+    fn insert_str_at_cursor(&mut self, text: &str) {
+        let idx = byte_index_of_char(&self.composer, self.cursor);
+        self.composer.insert_str(idx, text);
+        self.cursor += text.chars().count();
+    }
+
     fn backspace(&mut self) {
         if self.cursor == 0 {
             return;
@@ -606,6 +1459,24 @@ impl TuiState {
         let idx = byte_index_of_char(&self.composer, self.cursor - 1);
         self.composer.remove(idx);
         self.cursor -= 1;
+    }
+
+    fn delete_word_backwards(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let chars: Vec<char> = self.composer.chars().collect();
+        let mut new_cursor = self.cursor;
+        while new_cursor > 0 && chars[new_cursor - 1].is_whitespace() {
+            new_cursor -= 1;
+        }
+        while new_cursor > 0 && !chars[new_cursor - 1].is_whitespace() {
+            new_cursor -= 1;
+        }
+        let start = byte_index_of_char(&self.composer, new_cursor);
+        let end = byte_index_of_char(&self.composer, self.cursor);
+        self.composer.replace_range(start..end, "");
+        self.cursor = new_cursor;
     }
 
     fn delete_at_cursor(&mut self) {
@@ -616,8 +1487,6 @@ impl TuiState {
         self.composer.remove(idx);
     }
 
-    /// ↑: step to the previous prompt in the submit history. The live
-    /// draft is parked on first entry and restored past the newest entry.
     fn history_prev(&mut self) {
         if self.history.is_empty() {
             return;
@@ -638,8 +1507,6 @@ impl TuiState {
         self.cursor = self.composer.chars().count();
     }
 
-    /// ↓: step towards newer prompts; past the newest the parked draft
-    /// returns. No-op when not browsing history.
     fn history_next(&mut self) {
         let Some(idx) = self.history_index else {
             return;
@@ -655,10 +1522,6 @@ impl TuiState {
         self.cursor = self.composer.chars().count();
     }
 
-    /// Parse the composer as a slash command. Returns `Some(effects)`
-    /// when the text is a command (also when running: the command is
-    /// refused with a notice, but Enter must not double as cancel once
-    /// the user typed `/…`). `None` = ordinary prompt text.
     fn try_slash_command(&mut self) -> Option<Vec<Effect>> {
         let text = self.composer.trim().to_owned();
         let rest = text.strip_prefix('/')?;
@@ -684,6 +1547,72 @@ impl TuiState {
                     state.clear_composer();
                     state.focus = Focus::SessionList;
                     vec![Effect::ShowSessions]
+                }
+                "connect" | "providers" => {
+                    state.clear_composer();
+                    if !arg.is_empty()
+                        && let Some(spec) = find_provider(arg)
+                    {
+                        state.connect_form = ConnectForm {
+                            provider_id: spec.id.to_owned(),
+                            provider_name: spec.name.to_owned(),
+                            note: spec.note.to_owned(),
+                            key_optional: spec.key_optional,
+                            api_key: String::new(),
+                            base_url: spec.base_url.to_owned(),
+                            default_model: spec.default_model.to_owned(),
+                            field: 0,
+                        };
+                        state.active_modal = Some(ModalKind::ProviderConnect);
+                        return vec![Effect::RefreshHubData];
+                    }
+                    state.open_modal(ModalKind::Providers)
+                }
+                "models" => {
+                    state.clear_composer();
+                    state.open_modal(ModalKind::Models)
+                }
+                "hub" => {
+                    state.clear_composer();
+                    state.open_modal(ModalKind::Hub(state.hub_tab))
+                }
+                "plugins" => {
+                    state.clear_composer();
+                    state.hub_tab = HubTab::Plugins;
+                    state.open_modal(ModalKind::Hub(HubTab::Plugins))
+                }
+                "skills" => {
+                    state.clear_composer();
+                    state.hub_tab = HubTab::Skills;
+                    state.open_modal(ModalKind::Hub(HubTab::Skills))
+                }
+                "memory" => {
+                    state.clear_composer();
+                    state.hub_tab = HubTab::Memory;
+                    state.open_modal(ModalKind::Hub(HubTab::Memory))
+                }
+                "mcp" => {
+                    state.clear_composer();
+                    state.hub_tab = HubTab::Mcp;
+                    state.open_modal(ModalKind::Hub(HubTab::Mcp))
+                }
+                "schedule" | "cron" => {
+                    state.clear_composer();
+                    state.hub_tab = HubTab::Cron;
+                    state.open_modal(ModalKind::Hub(HubTab::Cron))
+                }
+                "theme" => {
+                    state.clear_composer();
+                    if !arg.is_empty() {
+                        state.theme_slug = arg.to_owned();
+                        return vec![Effect::SetTheme(arg.to_owned())];
+                    }
+                    state.open_modal(ModalKind::Theme)
+                }
+                "sidebars" | "zen" => {
+                    state.clear_composer();
+                    state.show_sidebars = !state.show_sidebars;
+                    Vec::new()
                 }
                 "fork" => match state.active_session {
                     Some(id) => {
@@ -719,7 +1648,7 @@ impl TuiState {
                     state.clear_composer();
                     if arg.is_empty() {
                         state.lines.push(TranscriptLine::System(format!(
-                            "model: {} (usage: /model <name>)",
+                            "model: {} (usage: /model <name> or Ctrl-M)",
                             state.model
                         )));
                         Vec::new()
@@ -814,24 +1743,59 @@ impl TuiState {
         self.history_draft.clear();
     }
 
-    /// Handle one translated mouse event (wheel / pane clicks). The
-    /// runtime maps crossterm coordinates to this abstract kind using
-    /// the same layout constants as the renderer.
+    /// Handle one translated mouse event (wheel / clicks on menus, panes, modals, approvals).
     pub fn apply_mouse(&mut self, kind: MouseKind) -> Vec<Effect> {
         if self.quit {
             return Vec::new();
         }
         match kind {
             MouseKind::ScrollUp => {
+                if self.active_modal.is_some() {
+                    return self.apply_mouse(MouseKind::ModalScrollUp);
+                }
                 self.scroll_up_n(3);
                 Vec::new()
             }
             MouseKind::ScrollDown => {
+                if self.active_modal.is_some() {
+                    return self.apply_mouse(MouseKind::ModalScrollDown);
+                }
                 self.scroll_down_n(3);
+                Vec::new()
+            }
+            MouseKind::ScrollSessionsUp => {
+                self.session_scroll = self.session_scroll.saturating_sub(2);
+                Vec::new()
+            }
+            MouseKind::ScrollSessionsDown => {
+                if self.session_scroll + 1 < self.sessions.len() {
+                    self.session_scroll += 1;
+                }
+                Vec::new()
+            }
+            MouseKind::ModalScrollUp => {
+                self.modal_selected = self.modal_selected.saturating_sub(1);
+                if self.active_modal == Some(ModalKind::Palette) {
+                    self.palette_selected = self.modal_selected;
+                }
+                Vec::new()
+            }
+            MouseKind::ModalScrollDown => {
+                let count = self.modal_item_count();
+                if self.modal_selected + 1 < count {
+                    self.modal_selected += 1;
+                    if self.active_modal == Some(ModalKind::Palette) {
+                        self.palette_selected = self.modal_selected;
+                    }
+                }
                 Vec::new()
             }
             MouseKind::ClickComposer => {
                 self.focus = Focus::Composer;
+                Vec::new()
+            }
+            MouseKind::ClickTranscript => {
+                self.focus = Focus::Transcript;
                 Vec::new()
             }
             MouseKind::ClickSession(index) => {
@@ -846,6 +1810,147 @@ impl TuiState {
                     Vec::new()
                 }
             }
+            MouseKind::ClickNewSessionBtn => {
+                self.close_modal();
+                self.start_new_session();
+                vec![Effect::NewSession]
+            }
+            MouseKind::ClickDeleteSessionBtn => {
+                if let Some(id) = self
+                    .active_session
+                    .or_else(|| self.selected_session().map(|s| s.id))
+                {
+                    self.pending_delete = Some(id);
+                }
+                Vec::new()
+            }
+            MouseKind::ClickApproval(allowed) => {
+                if self.pending_approval.take().is_some() {
+                    return vec![Effect::AnswerApproval(allowed)];
+                }
+                Vec::new()
+            }
+            MouseKind::ClickDeleteConfirm(yes) => {
+                if let Some(id) = self.pending_delete.take()
+                    && yes
+                {
+                    return vec![Effect::DeleteSession(id)];
+                }
+                Vec::new()
+            }
+            MouseKind::ClickTopMenu(action) => {
+                if self.pending_approval.is_some() || self.pending_delete.is_some() {
+                    return Vec::new();
+                }
+                match action {
+                    TopMenuAction::NewSession => {
+                        self.close_modal();
+                        self.start_new_session();
+                        vec![Effect::NewSession]
+                    }
+                    TopMenuAction::Providers => self.open_modal(ModalKind::Providers),
+                    TopMenuAction::Models => self.open_modal(ModalKind::Models),
+                    TopMenuAction::Hub => self.open_modal(ModalKind::Hub(self.hub_tab)),
+                    TopMenuAction::Tools => self.open_modal(ModalKind::Tools),
+                    TopMenuAction::Theme => self.open_modal(ModalKind::Theme),
+                    TopMenuAction::Help => self.open_modal(ModalKind::Help),
+                    TopMenuAction::Palette => self.open_modal(ModalKind::Palette),
+                    TopMenuAction::ToggleSidebars => {
+                        self.show_sidebars = !self.show_sidebars;
+                        Vec::new()
+                    }
+                }
+            }
+            MouseKind::ClickHubTab(tab) => {
+                self.switch_hub_tab(tab);
+                Vec::new()
+            }
+            MouseKind::ClickModalField(field) => {
+                if self.active_modal == Some(ModalKind::ProviderConnect) {
+                    self.connect_form.field = field.min(2);
+                }
+                Vec::new()
+            }
+            MouseKind::ClickModalRow(row) => {
+                let Some(modal) = self.active_modal else {
+                    return Vec::new();
+                };
+                let count = self.modal_item_count();
+                if row < count {
+                    let same_row = self.modal_selected == row;
+                    self.modal_selected = row;
+                    if modal == ModalKind::Palette {
+                        self.palette_selected = row;
+                    }
+                    if modal == ModalKind::Theme {
+                        return self.preview_selected_theme();
+                    }
+                    // Single click in Palette / Models / Providers opens or executes immediately for snappy mouse UX.
+                    if same_row
+                        || matches!(
+                            modal,
+                            ModalKind::Palette | ModalKind::Providers | ModalKind::Models
+                        )
+                    {
+                        return self.activate_modal_selection(modal);
+                    }
+                }
+                Vec::new()
+            }
+            MouseKind::ClickModalButton(btn) => {
+                let Some(modal) = self.active_modal else {
+                    return Vec::new();
+                };
+                match btn {
+                    ModalButton::Close => {
+                        if modal == ModalKind::ProviderConnect {
+                            self.active_modal = Some(ModalKind::Providers);
+                            self.modal_status.clear();
+                        } else {
+                            self.close_modal();
+                        }
+                        Vec::new()
+                    }
+                    ModalButton::Primary => {
+                        if modal == ModalKind::ProviderConnect {
+                            self.submit_provider_connect()
+                        } else {
+                            self.activate_modal_selection(modal)
+                        }
+                    }
+                    ModalButton::Secondary => {
+                        if modal == ModalKind::Hub(HubTab::Memory) {
+                            self.memory_draft_mode = !self.memory_draft_mode;
+                            self.memory_draft_text.clear();
+                        } else if modal == ModalKind::Providers {
+                            return self.activate_modal_selection(ModalKind::Providers);
+                        }
+                        Vec::new()
+                    }
+                    ModalButton::Danger => {
+                        if modal == ModalKind::ProviderConnect {
+                            let id = self.connect_form.provider_id.clone();
+                            self.active_modal = Some(ModalKind::Providers);
+                            return vec![Effect::RemoveProvider(id)];
+                        }
+                        if matches!(modal, ModalKind::Hub(HubTab::Plugins | HubTab::Skills)) {
+                            return self.remove_selected_hub_item();
+                        }
+                        Vec::new()
+                    }
+                    ModalButton::Refresh => {
+                        if matches!(modal, ModalKind::Models | ModalKind::Providers) {
+                            self.modal_status = "fetching live models...".to_owned();
+                            return vec![Effect::FetchProviderModels(self.provider_slug.clone())];
+                        }
+                        vec![Effect::RefreshHubData]
+                    }
+                }
+            }
+            MouseKind::ClickOutsideModal => {
+                self.close_modal();
+                Vec::new()
+            }
         }
     }
 
@@ -857,9 +1962,6 @@ impl TuiState {
         self.scroll = self.scroll.saturating_sub(step);
     }
 
-    /// Feed one asynchronous event (observer / turn lifecycle) into the
-    /// state. Pure with respect to IO: no effects are returned because
-    /// turn events never trigger actions of their own.
     pub fn apply_event(&mut self, event: TurnEvent) {
         match event {
             TurnEvent::TextDelta(delta) => {
@@ -878,8 +1980,6 @@ impl TuiState {
                 self.scroll = 0;
             }
             TurnEvent::ThinkingDelta(delta) => {
-                // Append to the newest thinking row; a fresh block
-                // starts after any non-thinking row (text/tool/system).
                 let last_is_thinking =
                     matches!(self.lines.last(), Some(TranscriptLine::Thinking(_)));
                 if last_is_thinking {
@@ -901,7 +2001,6 @@ impl TuiState {
             }
             TurnEvent::ToolFinished { name, is_error } => {
                 let status = if is_error { "error" } else { "ok" };
-                // Mark the most recent still-running card of this tool.
                 for line in self.lines.iter_mut().rev() {
                     if let TranscriptLine::Tool {
                         name: n, status: s, ..
@@ -943,13 +2042,47 @@ impl TuiState {
             }
             TurnEvent::SessionActivated { session_id } => {
                 self.active_session = Some(session_id);
-                // Keep the highlight in sync with what is shown.
                 if let Some(pos) = self.sessions.iter().position(|s| s.id == session_id) {
                     self.selected = pos;
                 }
             }
             TurnEvent::Notice(text) => {
                 self.lines.push(TranscriptLine::System(text));
+            }
+            TurnEvent::LiveModelsFetched {
+                provider_id,
+                models,
+                error,
+            } => {
+                if let Some(err) = error {
+                    self.modal_status = format!("refresh failed: {err}");
+                } else {
+                    self.available_models.retain(|(_, p)| p != &provider_id);
+                    let count = models.len();
+                    for m in models {
+                        self.available_models.push((m, provider_id.clone()));
+                    }
+                    self.modal_status = format!("loaded {count} models from {provider_id}");
+                }
+            }
+            TurnEvent::HubDataLoaded {
+                providers,
+                plugins,
+                skills,
+                memories,
+                mcp_servers,
+                schedules,
+            } => {
+                self.providers = providers;
+                self.plugins = plugins;
+                self.skills = skills;
+                self.memories = memories;
+                self.mcp_servers = mcp_servers;
+                self.schedules = schedules;
+                let count = self.modal_item_count();
+                if self.modal_selected >= count {
+                    self.modal_selected = count.saturating_sub(1);
+                }
             }
         }
     }
@@ -961,85 +2094,82 @@ impl Default for TuiState {
     }
 }
 
-/// Byte index of the `char_idx`-th char (clamped to the end).
 fn byte_index_of_char(text: &str, char_idx: usize) -> usize {
     text.char_indices()
         .nth(char_idx)
         .map_or(text.len(), |(byte, _)| byte)
 }
 
-/// One translated mouse event (the runtime maps raw crossterm
-/// coordinates through the renderer's layout constants).
+/// Translated mouse event mapped via [`LayoutHitboxes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseKind {
-    /// Wheel up over the transcript.
     ScrollUp,
-    /// Wheel down over the transcript.
     ScrollDown,
-    /// Click inside the composer pane.
+    ScrollSessionsUp,
+    ScrollSessionsDown,
+    ModalScrollUp,
+    ModalScrollDown,
     ClickComposer,
-    /// Click on session-list row `index`.
+    ClickTranscript,
     ClickSession(usize),
+    ClickNewSessionBtn,
+    ClickDeleteSessionBtn,
+    ClickApproval(bool),
+    ClickDeleteConfirm(bool),
+    ClickTopMenu(TopMenuAction),
+    ClickHubTab(HubTab),
+    ClickModalRow(usize),
+    ClickModalField(usize),
+    ClickModalButton(ModalButton),
+    ClickOutsideModal,
 }
 
-/// Help text printed by `/help` (single transcript row).
-pub const SLASH_HELP: &str = "/help · /new · /sessions · /fork · /delete · /model <name> · \
-    /reasoning <low|medium|high|max|none> · /personality <name> · /tools · /clear · /quit — \
-    Shift+Enter newline · Ctrl-T thinking · ↑/↓ history & scroll · F5 refresh";
+/// Help text printed by `/help`.
+pub const SLASH_HELP: &str = "/help · /new · /connect [provider] · /models · /hub · /plugins · /skills · /memory · /mcp · /schedule · /theme · /sidebars · /sessions · /fork · /delete · /model <name> · /reasoning <effort> · /personality <name> · /tools · /clear · /quit — Ctrl-K palette · Ctrl-P providers · Ctrl-M models · Ctrl-G hub · Ctrl-B zen · Ctrl-T thinking · Shift+Enter newline";
 
-/// Events arriving from the agent run (observer / approver / lifecycle).
-/// (`Session` has no `PartialEq`, so this enum derives only `Debug`/`Clone`.)
+/// Events arriving from the agent run or async hub tasks.
 #[derive(Debug, Clone)]
 pub enum TurnEvent {
-    /// One streamed assistant text delta.
     TextDelta(String),
-    /// One streamed thinking/reasoning delta (dimmed, collapsible).
     ThinkingDelta(String),
-    /// A tool call started dispatching.
     ToolStarted {
-        /// Tool name.
         name: String,
-        /// Compact argument summary.
         args_summary: String,
     },
-    /// A tool call finished dispatching.
     ToolFinished {
-        /// Tool name.
         name: String,
-        /// Whether the tool reported an error.
         is_error: bool,
     },
-    /// A gated tool asked for approval; the keyboard now owns `y`/`n`.
     ApprovalRequested {
-        /// Tool name.
         tool: String,
-        /// Compact argument summary.
         arguments_summary: String,
     },
-    /// The turn ended (cleanly, cancelled or budget-capped).
     TurnFinished {
-        /// One-line outcome summary for the transcript (may be empty).
         summary: String,
     },
-    /// The turn failed with an error.
     TurnFailed {
-        /// Error message.
         message: String,
     },
-    /// The session list was (re)loaded from the store.
     SessionsLoaded(Vec<Session>),
-    /// A session became the active one (after first persisted turn).
     SessionActivated {
-        /// Session id.
         session_id: SessionId,
     },
-    /// A free-form notice line for the transcript.
     Notice(String),
+    LiveModelsFetched {
+        provider_id: String,
+        models: Vec<String>,
+        error: Option<String>,
+    },
+    HubDataLoaded {
+        providers: Vec<TuiProviderItem>,
+        plugins: Vec<TuiPluginItem>,
+        skills: Vec<TuiSkillItem>,
+        memories: Vec<TuiMemoryItem>,
+        mcp_servers: Vec<TuiMcpItem>,
+        schedules: Vec<TuiScheduleItem>,
+    },
 }
 
-/// Map stored messages to transcript rows (session switch / resume).
-/// User and assistant text keep their text; tool calls become running-
-/// style cards resolved by their result where present (ok/error).
 #[must_use]
 pub fn messages_to_lines(messages: &[Message]) -> Vec<TranscriptLine> {
     use primecortex_types::{ContentPart, Role};
@@ -1085,8 +2215,6 @@ pub fn messages_to_lines(messages: &[Message]) -> Vec<TranscriptLine> {
                         ..
                     } = part
                     {
-                        // Pair with the nearest unmatched card from the
-                        // assistant message we just rendered.
                         let status = if *is_error { "error" } else { "ok" };
                         let mut paired = false;
                         for line in lines.iter_mut().rev() {
@@ -1122,7 +2250,6 @@ pub fn messages_to_lines(messages: &[Message]) -> Vec<TranscriptLine> {
     lines
 }
 
-/// Compact one-line JSON summary for tool cards / approval prompts.
 #[must_use]
 pub fn compact_json(value: &serde_json::Value) -> String {
     match value.get("command").and_then(serde_json::Value::as_str) {

@@ -313,6 +313,120 @@ impl PluginStore {
         ]
     }
 
+    /// Installable catalog plugins (Hermes-compatible plugin store entries).
+    #[must_use]
+    pub fn catalog() -> Vec<PluginManifest> {
+        let mut all = Self::bundled();
+        all.extend([
+            PluginManifest {
+                name: "git-flow".to_owned(),
+                version: "0.1.0".to_owned(),
+                description: "Clean conventional commits, branch hygiene & safe diff checks."
+                    .to_owned(),
+                prompt_addendum:
+                    "Inspect `git status` and `git diff` before staging or committing changes."
+                        .to_owned(),
+                skills: vec![],
+                enabled: true,
+            },
+            PluginManifest {
+                name: "docker-ops".to_owned(),
+                version: "0.1.0".to_owned(),
+                description: "Compose stack inspection, health checks & zero-downtime updates."
+                    .to_owned(),
+                prompt_addendum:
+                    "Validate `docker compose config` and check container health after deploys."
+                        .to_owned(),
+                skills: vec![],
+                enabled: true,
+            },
+            PluginManifest {
+                name: "code-reviewer".to_owned(),
+                version: "0.1.0".to_owned(),
+                description: "Adversarial PR/diff review for edge cases, races & regressions."
+                    .to_owned(),
+                prompt_addendum:
+                    "Review diffs for error handling, concurrency hazards, and missing tests."
+                        .to_owned(),
+                skills: vec![],
+                enabled: true,
+            },
+            PluginManifest {
+                name: "tdd-guard".to_owned(),
+                version: "0.1.0".to_owned(),
+                description: "Test-first verification discipline: failing test before fix."
+                    .to_owned(),
+                prompt_addendum:
+                    "Reproduce bugs with a failing unit/integration test before editing code."
+                        .to_owned(),
+                skills: vec![],
+                enabled: true,
+            },
+            PluginManifest {
+                name: "research-deep".to_owned(),
+                version: "0.1.0".to_owned(),
+                description: "Multi-source web/repo verification with explicit citations."
+                    .to_owned(),
+                prompt_addendum:
+                    "Cross-check fetched sources and cite exact URLs/paths rather than guessing."
+                        .to_owned(),
+                skills: vec![],
+                enabled: true,
+            },
+            PluginManifest {
+                name: "sql-architect".to_owned(),
+                version: "0.1.0".to_owned(),
+                description: "SQLite/Postgres schema migrations, indexes & parameterized queries."
+                    .to_owned(),
+                prompt_addendum:
+                    "Make schema migrations idempotent and always use parameterized queries."
+                        .to_owned(),
+                skills: vec![],
+                enabled: true,
+            },
+            PluginManifest {
+                name: "frontend-craft".to_owned(),
+                version: "0.1.0".to_owned(),
+                description: "High-contrast responsive UI design without generic AI slop."
+                    .to_owned(),
+                prompt_addendum:
+                    "Check desktop & mobile layouts, keyboard focus, and contrast before finishing."
+                        .to_owned(),
+                skills: vec![],
+                enabled: true,
+            },
+        ]);
+        all
+    }
+
+    fn validate_slug(name: &str) -> Result<String> {
+        let slug = name.trim();
+        if slug.is_empty()
+            || slug.contains('/')
+            || slug.contains('\\')
+            || slug.contains("..")
+            || slug.chars().any(char::is_whitespace)
+        {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "invalid plugin name: {slug}"
+            )));
+        }
+        Ok(slug.to_owned())
+    }
+
+    fn write_manifest(data_dir: &Path, manifest: &PluginManifest) -> Result<PathBuf> {
+        let slug = Self::validate_slug(&manifest.name)?;
+        let dir = data_dir.join(PLUGINS_DIR_NAME).join(&slug);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| PrimeCortexError::Storage(format!("mkdir {}: {e}", dir.display())))?;
+        let toml_text = toml::to_string_pretty(manifest)
+            .map_err(|e| PrimeCortexError::Storage(format!("serialize plugin.toml: {e}")))?;
+        let path = dir.join("plugin.toml");
+        std::fs::write(&path, toml_text)
+            .map_err(|e| PrimeCortexError::Storage(format!("write {}: {e}", path.display())))?;
+        Ok(path)
+    }
+
     /// List bundled plugins merged with user plugins from `<data_dir>/plugins/*/plugin.toml`.
     pub fn list(data_dir: &Path) -> Result<Vec<PluginManifest>> {
         let mut by_name: BTreeMap<String, PluginManifest> = Self::bundled()
@@ -340,31 +454,91 @@ impl PluginStore {
         Ok(by_name.into_values().collect())
     }
 
+    /// Install a curated catalog plugin by name into `<data_dir>/plugins/<name>/plugin.toml`.
+    pub fn install_from_catalog(data_dir: &Path, name: &str) -> Result<PluginManifest> {
+        let needle = name.trim();
+        let mut manifest = Self::catalog()
+            .into_iter()
+            .find(|p| p.name.eq_ignore_ascii_case(needle))
+            .ok_or_else(|| {
+                PrimeCortexError::NotFound(format!("catalog plugin `{needle}` not found"))
+            })?;
+        manifest.enabled = true;
+        Self::write_manifest(data_dir, &manifest)?;
+        Ok(manifest)
+    }
+
+    /// Install a plugin from a local `plugin.toml` file or directory containing `plugin.toml`.
+    pub fn install_from_path(data_dir: &Path, source: &Path) -> Result<PluginManifest> {
+        let manifest_path = if source.is_dir() {
+            source.join("plugin.toml")
+        } else {
+            source.to_path_buf()
+        };
+        let raw = std::fs::read_to_string(&manifest_path).map_err(|e| {
+            PrimeCortexError::Storage(format!("read {}: {e}", manifest_path.display()))
+        })?;
+        let manifest: PluginManifest = toml::from_str(&raw).map_err(|e| {
+            PrimeCortexError::InvalidInput(format!("parse {}: {e}", manifest_path.display()))
+        })?;
+        Self::write_manifest(data_dir, &manifest)?;
+        Ok(manifest)
+    }
+
+    /// Enable or disable any plugin (bundled or user-installed) by persisting `<data_dir>/plugins/<name>/plugin.toml`.
+    pub fn set_enabled(data_dir: &Path, name: &str, enabled: bool) -> Result<PluginManifest> {
+        let slug = Self::validate_slug(name)?;
+        let mut current = Self::list(data_dir)?
+            .into_iter()
+            .find(|p| p.name == slug)
+            .ok_or_else(|| PrimeCortexError::NotFound(format!("plugin `{slug}` not found")))?;
+        current.enabled = enabled;
+        Self::write_manifest(data_dir, &current)?;
+        Ok(current)
+    }
+
+    /// Remove a user-installed plugin directory from `<data_dir>/plugins/<name>`.
+    pub fn remove(data_dir: &Path, name: &str) -> Result<bool> {
+        let slug = Self::validate_slug(name)?;
+        let dir = data_dir.join(PLUGINS_DIR_NAME).join(&slug);
+        if !dir.exists() {
+            return Ok(false);
+        }
+        std::fs::remove_dir_all(&dir)
+            .map_err(|e| PrimeCortexError::Storage(format!("remove {}: {e}", dir.display())))?;
+        Ok(true)
+    }
+
+    /// Combined prompt addendum of all enabled plugins.
+    #[must_use]
+    pub fn active_prompt_addendum(data_dir: &Path) -> String {
+        let Ok(list) = Self::list(data_dir) else {
+            return String::new();
+        };
+        let parts: Vec<String> = list
+            .into_iter()
+            .filter(|p| p.enabled && !p.prompt_addendum.trim().is_empty())
+            .map(|p| format!("- [{}] {}", p.name, p.prompt_addendum.trim()))
+            .collect();
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("## Active plugins\n{}", parts.join("\n"))
+        }
+    }
+
     /// Scaffold a user plugin under `<data_dir>/plugins/<name>/plugin.toml`.
     pub fn init(data_dir: &Path, name: &str, description: &str) -> Result<PathBuf> {
-        let slug = name.trim();
-        if slug.is_empty() || slug.contains('/') || slug.contains("..") {
-            return Err(PrimeCortexError::InvalidInput(format!(
-                "invalid plugin name: {slug}"
-            )));
-        }
-        let dir = data_dir.join(PLUGINS_DIR_NAME).join(slug);
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| PrimeCortexError::Storage(format!("mkdir {}: {e}", dir.display())))?;
+        let slug = Self::validate_slug(name)?;
         let manifest = PluginManifest {
-            name: slug.to_owned(),
+            name: slug,
             version: "0.1.0".to_owned(),
             description: description.to_owned(),
             prompt_addendum: String::new(),
             skills: Vec::new(),
             enabled: true,
         };
-        let toml_text = toml::to_string_pretty(&manifest)
-            .map_err(|e| PrimeCortexError::Storage(format!("serialize plugin.toml: {e}")))?;
-        let path = dir.join("plugin.toml");
-        std::fs::write(&path, toml_text)
-            .map_err(|e| PrimeCortexError::Storage(format!("write {}: {e}", path.display())))?;
-        Ok(path)
+        Self::write_manifest(data_dir, &manifest)
     }
 }
 

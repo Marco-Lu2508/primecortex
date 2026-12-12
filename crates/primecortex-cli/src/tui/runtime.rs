@@ -1,51 +1,45 @@
 //! Async runtime wiring for the TUI.
 //!
-//! The event loop (built in `main.rs`) polls crossterm keys, maps them
-//! to [`super::state::Key`] and calls [`TuiRuntime::handle_key`]; between
-//! keys it calls [`TuiRuntime::poll_worker`] to drain turn events.
-//!
-//! A turn runs in a spawned task that owns the transcript `history` and
-//! hands it back in the completion message. The agent is rebuilt per
-//! turn through a factory (see [`TuiRuntime::new`]) so its sink always
-//! matches the session being continued. Observer/approver callbacks
-//! only enqueue channel messages — they never touch the terminal.
+//! The event loop (in `main.rs`) runs `tokio::select!` on crossterm events
+//! and [`TuiRuntime::recv_worker`] — zero idle polling CPU and sub-millisecond
+//! key/mouse/streaming response.
 
-use super::state::{Effect, Key, TuiState, TurnEvent, compact_json, messages_to_lines};
+use super::state::{
+    Effect, Key, TuiMcpItem, TuiMemoryItem, TuiPluginItem, TuiProviderItem, TuiScheduleItem,
+    TuiSkillItem, TuiState, TurnEvent, compact_json, messages_to_lines,
+};
 use primecortex_core::{Agent, AsyncApprover, SessionSink, SessionStore, TurnObserver};
-use primecortex_types::{Message, Session, SessionId};
+use primecortex_memory::MemoryStore;
+use primecortex_orchestrate::PluginStore;
+use primecortex_provider::catalog::{
+    PROVIDER_CATALOG, ProvidersConfig, fetch_catalog_models, find_provider, mask_key,
+};
+use primecortex_skills::SkillRegistry;
+use primecortex_tools::McpConfig;
+use primecortex_types::{MemoryEntry, MemoryKind, Message, Session, SessionId};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-/// Messages the turn task / approver send into the event loop.
+/// Messages the turn task / approver / hub tasks send into the event loop.
 #[derive(Debug)]
 pub enum WorkerMsg {
-    /// An observer event for the state machine.
     Event(TurnEvent),
-    /// A gated tool needs the user's `y`/`n` answer.
     ApprovalAsk {
-        /// Tool name being gated.
         tool: String,
-        /// JSON arguments (summarised for display by the runtime).
         arguments: serde_json::Value,
-        /// Responder the approver awaits.
         responder: oneshot::Sender<bool>,
     },
-    /// The turn task finished and returned the mutated history.
     TurnDone {
-        /// Full history after the turn (ownership back to the loop).
         history: Vec<Message>,
-        /// `true` when the agent returned an outcome (incl. cancelled).
         ok: bool,
-        /// One-line transcript summary, or the error text when `!ok`.
         summary: String,
-        /// Session that now owns the transcript.
         session_id: SessionId,
     },
 }
 
-/// `TurnObserver` that forwards deltas/tool boundaries into the loop.
-/// Drops (never blocks) when the channel is full: deltas are cosmetic.
 struct ChannelObserver {
     tx: mpsc::Sender<WorkerMsg>,
 }
@@ -78,8 +72,6 @@ impl TurnObserver for ChannelObserver {
     }
 }
 
-/// `AsyncApprover` that parks the agent turn until the event loop
-/// answers via the state machine (`y`/`n`, Esc, Ctrl-C, quit).
 struct ChannelApprover {
     tx: mpsc::Sender<WorkerMsg>,
 }
@@ -100,16 +92,9 @@ impl AsyncApprover for ChannelApprover {
     }
 }
 
-/// Builds one agent per turn bound to `session` (sink + observer +
-/// approver wired to `tx`). Supplied by the binary entrypoint.
 pub type AgentFactory = Arc<dyn Fn(Session, mpsc::Sender<WorkerMsg>) -> Agent + Send + Sync>;
-
-/// Creates a fresh draft session (provider slug/model + cwd known by the
-/// entrypoint). Supplied alongside [`AgentFactory`].
 pub type NewSessionFactory = Arc<dyn Fn() -> Session + Send + Sync>;
 
-/// Persistence sink for the TUI agents: same rule as the CLI repl sink —
-/// the title derives from the first user message once a turn lands.
 struct TuiPersistSink {
     store: Arc<SessionStore>,
     session: Session,
@@ -139,7 +124,6 @@ impl SessionSink for TuiPersistSink {
     }
 }
 
-/// Wrap with sink + observer + keyboard approver (interactive default).
 #[must_use]
 pub fn tui_agent(
     agent: Agent,
@@ -158,9 +142,6 @@ pub fn tui_agent(
         .with_async_approver(approver)
 }
 
-/// Wrap with sink + observer only; the caller installs its own (sync)
-/// approver on `agent` first (`--approve-all` / `--deny-gated` modes,
-/// where the async keyboard approver must not win over the flag).
 #[must_use]
 pub fn tui_agent_without_approver(
     agent: Agent,
@@ -173,40 +154,28 @@ pub fn tui_agent_without_approver(
     agent.with_sink(sink).with_observer(observer)
 }
 
-/// The live TUI machine: state + handles needed to execute effects.
+/// Live TUI runtime: pure state + persistence/provider/hub handles.
 pub struct TuiRuntime {
     state: TuiState,
     store: Arc<SessionStore>,
+    data_dir: Option<PathBuf>,
     cwd: String,
     agent_factory: AgentFactory,
     new_session: NewSessionFactory,
-    /// Session the next turn continues (draft until its first turn is
-    /// persisted by the sink; replaced on load/new).
     current_session: Session,
-    /// Transcript of `current_session` (owned by the next turn task).
     history: Vec<Message>,
-    /// Approver responder parked while a gated tool waits.
     pending_responder: Option<oneshot::Sender<bool>>,
-    /// Token of the in-flight turn (if any).
     turn_cancel: Option<CancellationToken>,
-    /// Coordinator channel into the event loop.
     tx: mpsc::Sender<WorkerMsg>,
     rx: mpsc::Receiver<WorkerMsg>,
-    /// Set when an effect asked to quit.
     quit_requested: bool,
-    /// Model override from `/model` (wins over the session's model on
-    /// the next turn spawn).
+    provider_override: Option<String>,
     model_override: Option<String>,
-    /// Reasoning effort override from `/reasoning`.
     reasoning_override: Option<String>,
-    /// Personality override from `/personality`.
     personality_override: Option<String>,
 }
 
 impl TuiRuntime {
-    /// Build the runtime. `initial_session`/`initial_history` resume a
-    /// stored session; with `None` a fresh draft becomes current (its
-    /// store row appears only after the first turn).
     pub fn new(
         store: Arc<SessionStore>,
         cwd: String,
@@ -215,7 +184,7 @@ impl TuiRuntime {
         initial_session: Option<Session>,
         initial_history: Vec<Message>,
     ) -> Self {
-        let (tx, rx) = mpsc::channel(256);
+        let (tx, rx) = mpsc::channel(512);
         let current_session = initial_session.clone().unwrap_or_else(|| new_session());
         let mut state = TuiState::new();
         if let Some(session) = &initial_session {
@@ -225,6 +194,7 @@ impl TuiRuntime {
         Self {
             state,
             store,
+            data_dir: None,
             cwd,
             agent_factory,
             new_session,
@@ -235,30 +205,38 @@ impl TuiRuntime {
             tx,
             rx,
             quit_requested: false,
+            provider_override: None,
             model_override: None,
             reasoning_override: None,
             personality_override: None,
         }
     }
 
-    /// Current state for rendering.
+    /// Attach the persisted data directory (enables `/connect`, `/hub`, theme persistence).
+    pub fn set_data_dir(&mut self, dir: PathBuf) {
+        if let Ok(cfg) = ProvidersConfig::load(&dir)
+            && let Some(t) = cfg.theme
+        {
+            self.state.theme_slug = t;
+        }
+        self.data_dir = Some(dir);
+        self.refresh_hub_data();
+    }
+
     #[must_use]
     pub fn state(&self) -> &TuiState {
         &self.state
     }
 
-    /// Mutable access to TUI metadata fields (`cwd`, `profile`, `tool_names`).
     pub fn state_mut(&mut self) -> &mut TuiState {
         &mut self.state
     }
 
-    /// Whether the event loop should exit now.
     #[must_use]
     pub fn should_quit(&self) -> bool {
         self.quit_requested || self.state.quit
     }
 
-    /// Refresh the session list mirror from the store.
     pub fn refresh_sessions(&mut self) {
         match self.store.list() {
             Ok(sessions) => self.state.apply_event(TurnEvent::SessionsLoaded(sessions)),
@@ -268,47 +246,58 @@ impl TuiRuntime {
         }
     }
 
-    /// Handle one mapped key: run the reducer, execute its effects.
     pub fn handle_key(&mut self, key: Key) {
         let effects = self.state.apply_key(key);
         self.execute(effects);
     }
 
-    /// Handle one translated mouse event (wheel / pane clicks).
     pub fn handle_mouse(&mut self, kind: super::state::MouseKind) {
         let effects = self.state.apply_mouse(kind);
         self.execute(effects);
     }
 
-    /// Seed the state labels the reducer cannot derive itself:
-    /// tool names for `/tools`, current model + reasoning for the
-    /// header. Called once by the binary entrypoint.
     pub fn set_labels(&mut self, tool_names: Vec<String>, model: String, reasoning: String) {
         self.state.tool_names = tool_names;
         self.state.model = model;
         self.state.reasoning_effort = reasoning;
     }
 
-    /// Current `/model` override (for the entrypoint's next factory
-    /// call to build a provider with the new model, if it polls).
+    pub fn set_provider_labels(&mut self, slug: String, key_status: String) {
+        self.state.provider_slug = slug;
+        self.state.provider_key_status = key_status;
+    }
+
+    #[must_use]
+    pub fn provider_override(&self) -> Option<&str> {
+        self.provider_override.as_deref()
+    }
+
     #[must_use]
     pub fn model_override(&self) -> Option<&str> {
         self.model_override.as_deref()
     }
 
-    /// Current `/reasoning` override.
     #[must_use]
     pub fn reasoning_override(&self) -> Option<&str> {
         self.reasoning_override.as_deref()
     }
 
-    /// Current `/personality` override.
     #[must_use]
     pub fn personality_override(&self) -> Option<&str> {
         self.personality_override.as_deref()
     }
 
-    /// Drain pending worker messages without blocking (event-loop tick).
+    /// Await one worker message and drain any burst already queued.
+    pub async fn recv_worker(&mut self) -> bool {
+        let Some(first) = self.rx.recv().await else {
+            return false;
+        };
+        self.handle_worker_msg(first);
+        self.poll_worker();
+        true
+    }
+
+    /// Drain pending worker messages without blocking.
     pub fn poll_worker(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             self.handle_worker_msg(msg);
@@ -323,8 +312,6 @@ impl TuiRuntime {
                 arguments,
                 responder,
             } => {
-                // The agent asks sequentially, so nothing should be
-                // parked already; deny defensively if it ever happens.
                 if let Some(old) = self.pending_responder.take() {
                     let _ = old.send(false);
                 }
@@ -393,6 +380,152 @@ impl TuiRuntime {
                     self.history.clear();
                     self.state.start_new_session();
                 }
+                Effect::RefreshHubData => self.refresh_hub_data(),
+                Effect::FetchProviderModels(provider_id) => {
+                    self.spawn_fetch_models(provider_id);
+                }
+                Effect::SaveProvider {
+                    id,
+                    api_key,
+                    base_url,
+                    default_model,
+                    activate,
+                } => self.save_provider(id, api_key, base_url, default_model, activate),
+                Effect::RemoveProvider(id) => self.remove_provider(id),
+                Effect::ActivateProviderModel { provider_id, model } => {
+                    self.activate_provider_model(provider_id, model);
+                }
+                Effect::PluginInstallCatalog(name) => {
+                    if let Some(dir) = &self.data_dir {
+                        match PluginStore::install_from_catalog(dir, &name) {
+                            Ok(_) => {
+                                self.state.modal_status = format!("installed plugin `{name}`");
+                            }
+                            Err(e) => {
+                                self.state.modal_status = format!("install failed: {e}");
+                            }
+                        }
+                        self.refresh_hub_data();
+                    }
+                }
+                Effect::PluginToggle { name, enabled } => {
+                    if let Some(dir) = &self.data_dir {
+                        match PluginStore::set_enabled(dir, &name, enabled) {
+                            Ok(_) => {
+                                self.state.modal_status = format!(
+                                    "plugin `{name}` {}",
+                                    if enabled { "enabled" } else { "disabled" }
+                                );
+                            }
+                            Err(e) => {
+                                self.state.modal_status = format!("toggle failed: {e}");
+                            }
+                        }
+                        self.refresh_hub_data();
+                    }
+                }
+                Effect::PluginRemove(name) => {
+                    if let Some(dir) = &self.data_dir {
+                        match PluginStore::remove(dir, &name) {
+                            Ok(true) => {
+                                self.state.modal_status = format!("removed plugin `{name}`");
+                            }
+                            Ok(false) => {
+                                self.state.modal_status =
+                                    "built-in plugin cannot be removed (toggle off instead)"
+                                        .to_owned();
+                            }
+                            Err(e) => {
+                                self.state.modal_status = format!("remove failed: {e}");
+                            }
+                        }
+                        self.refresh_hub_data();
+                    }
+                }
+                Effect::SkillInstallTemplate(name) => {
+                    if let Some(dir) = &self.data_dir
+                        && let Some(tpl) = SkillRegistry::curated_catalog()
+                            .iter()
+                            .find(|s| s.name == name)
+                    {
+                        let sdir = dir.join("skills");
+                        let _ = std::fs::create_dir_all(&sdir);
+                        let mut reg = SkillRegistry::load_dir(&sdir).unwrap_or_default();
+                        let wtu = tpl.when_to_use.iter().map(|s| (*s).to_owned()).collect();
+                        match reg.create_template(
+                            &sdir,
+                            tpl.name,
+                            tpl.description,
+                            wtu,
+                            tpl.instructions,
+                        ) {
+                            Ok(_) => {
+                                self.state.modal_status =
+                                    format!("installed skill `{name}` as candidate");
+                            }
+                            Err(e) => {
+                                self.state.modal_status = format!("skill install failed: {e}");
+                            }
+                        }
+                        self.refresh_hub_data();
+                    }
+                }
+                Effect::SkillCreate { name, description } => {
+                    if let Some(dir) = &self.data_dir {
+                        let sdir = dir.join("skills");
+                        let _ = std::fs::create_dir_all(&sdir);
+                        let mut reg = SkillRegistry::load_dir(&sdir).unwrap_or_default();
+                        let body = format!("# {name}\n\n{description}\n");
+                        let _ = reg.create_template(&sdir, &name, &description, Vec::new(), &body);
+                        self.refresh_hub_data();
+                    }
+                }
+                Effect::SkillRemove(name) => {
+                    if let Some(dir) = &self.data_dir {
+                        let sdir = dir.join("skills");
+                        let mut reg = SkillRegistry::load_dir(&sdir).unwrap_or_default();
+                        match reg.remove_from_disk(&sdir, &name) {
+                            Ok(_) => {
+                                self.state.modal_status = format!("removed skill `{name}`");
+                            }
+                            Err(e) => {
+                                self.state.modal_status = format!("remove failed: {e}");
+                            }
+                        }
+                        self.refresh_hub_data();
+                    }
+                }
+                Effect::MemoryAdd { kind, text } => {
+                    if let Some(dir) = &self.data_dir
+                        && let Ok(mem) = MemoryStore::open(dir.join("primecortex.memory.db"))
+                    {
+                        let k = match kind.as_str() {
+                            "preference" => MemoryKind::Preference,
+                            "lesson" => MemoryKind::Lesson,
+                            "procedure" => MemoryKind::Procedure,
+                            _ => MemoryKind::Fact,
+                        };
+                        let entry = MemoryEntry::new(k, text);
+                        match mem.upsert(&entry) {
+                            Ok(_) => {
+                                self.state.modal_status = "memory saved".to_owned();
+                            }
+                            Err(e) => {
+                                self.state.modal_status = format!("memory error: {e}");
+                            }
+                        }
+                        self.refresh_hub_data();
+                    }
+                }
+                Effect::SetTheme(slug) => {
+                    self.state.theme_slug = slug.clone();
+                    if let Some(dir) = &self.data_dir
+                        && let Ok(mut cfg) = ProvidersConfig::load(dir)
+                    {
+                        cfg.theme = Some(slug);
+                        let _ = cfg.save(dir);
+                    }
+                }
                 Effect::Quit => {
                     self.quit_requested = true;
                     if let Some(token) = self.turn_cancel.take() {
@@ -404,6 +537,288 @@ impl TuiRuntime {
                 }
             }
         }
+    }
+
+    fn save_provider(
+        &mut self,
+        id: String,
+        api_key: String,
+        base_url: String,
+        default_model: String,
+        activate: bool,
+    ) {
+        let Some(dir) = &self.data_dir else {
+            return;
+        };
+        let mut cfg = ProvidersConfig::load(dir).unwrap_or_default();
+        let base_opt = (!base_url.trim().is_empty()).then_some(base_url);
+        let model_opt = (!default_model.trim().is_empty()).then_some(default_model);
+        match cfg.connect_provider(&id, api_key, base_opt, model_opt, activate) {
+            Ok(spec) => {
+                if let Err(e) = cfg.save(dir) {
+                    self.state.apply_event(TurnEvent::Notice(format!(
+                        "save providers.json failed: {e}"
+                    )));
+                    return;
+                }
+                if activate {
+                    let chosen_model = cfg.effective_model(spec);
+                    self.provider_override = Some(spec.id.to_owned());
+                    self.model_override = Some(chosen_model.clone());
+                    self.current_session.provider = spec.id.to_owned();
+                    self.current_session.model = chosen_model.clone();
+                    self.state.provider_slug = spec.id.to_owned();
+                    self.state.provider_key_status = cfg.status_label(spec).to_owned();
+                    self.state.model = chosen_model;
+                }
+                self.refresh_hub_data();
+            }
+            Err(e) => {
+                self.state
+                    .apply_event(TurnEvent::Notice(format!("provider error: {e}")));
+            }
+        }
+    }
+
+    fn remove_provider(&mut self, id: String) {
+        let Some(dir) = &self.data_dir else {
+            return;
+        };
+        if let Ok(mut cfg) = ProvidersConfig::load(dir) {
+            cfg.remove_provider(&id);
+            let _ = cfg.save(dir);
+            if self.state.provider_slug == id {
+                self.provider_override = None;
+                self.state.provider_key_status = "unset".to_owned();
+            }
+            self.state.modal_status = format!("removed saved key for `{id}`");
+            self.refresh_hub_data();
+        }
+    }
+
+    fn activate_provider_model(&mut self, provider_id: String, model: String) {
+        self.provider_override = Some(provider_id.clone());
+        self.model_override = Some(model.clone());
+        self.current_session.provider = provider_id.clone();
+        self.current_session.model = model.clone();
+        self.state.provider_slug = provider_id.clone();
+        self.state.model = model.clone();
+        if let Some(dir) = &self.data_dir
+            && let Ok(mut cfg) = ProvidersConfig::load(dir)
+        {
+            cfg.active_provider = Some(provider_id.clone());
+            cfg.active_model = Some(model);
+            if let Some(spec) = find_provider(&provider_id) {
+                self.state.provider_key_status = cfg.status_label(spec).to_owned();
+            }
+            let _ = cfg.save(dir);
+        }
+    }
+
+    fn spawn_fetch_models(&self, provider_id: String) {
+        let Some(spec) = find_provider(&provider_id) else {
+            return;
+        };
+        let cfg = self
+            .data_dir
+            .as_deref()
+            .and_then(|d| ProvidersConfig::load(d).ok())
+            .unwrap_or_default();
+        let key = cfg.effective_key(spec).unwrap_or_default();
+        let base_url = cfg.effective_base_url(spec);
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let msg = match fetch_catalog_models(spec, &key, &base_url).await {
+                Ok(models) => TurnEvent::LiveModelsFetched {
+                    provider_id: spec.id.to_owned(),
+                    models,
+                    error: None,
+                },
+                Err(e) => TurnEvent::LiveModelsFetched {
+                    provider_id: spec.id.to_owned(),
+                    models: Vec::new(),
+                    error: Some(e.to_string()),
+                },
+            };
+            let _ = tx.send(WorkerMsg::Event(msg)).await;
+        });
+    }
+
+    pub fn refresh_hub_data(&mut self) {
+        let Some(dir) = self.data_dir.clone() else {
+            return;
+        };
+        let cfg = ProvidersConfig::load(&dir).unwrap_or_default();
+        let providers: Vec<TuiProviderItem> = PROVIDER_CATALOG
+            .iter()
+            .map(|spec| {
+                let status = cfg.status_label(spec).to_owned();
+                let key = cfg.effective_key(spec).unwrap_or_default();
+                TuiProviderItem {
+                    id: spec.id.to_owned(),
+                    name: spec.name.to_owned(),
+                    category: spec.category.label().to_owned(),
+                    wire: spec.wire.as_str().to_owned(),
+                    status,
+                    masked_key: mask_key(&key),
+                    base_url: cfg.effective_base_url(spec),
+                    default_model: cfg.effective_model(spec),
+                    note: spec.note.to_owned(),
+                    active: self.state.provider_slug == spec.id
+                        || cfg.active_provider.as_deref() == Some(spec.id),
+                    key_optional: spec.key_optional,
+                }
+            })
+            .collect();
+
+        // Plugins: installed/bundled merged with curated catalog
+        let installed_plugins = PluginStore::list(&dir).unwrap_or_default();
+        let bundled_names: BTreeSet<String> =
+            PluginStore::bundled().into_iter().map(|p| p.name).collect();
+        let mut seen_plugins = BTreeSet::new();
+        let mut plugins: Vec<TuiPluginItem> = installed_plugins
+            .into_iter()
+            .map(|p| {
+                seen_plugins.insert(p.name.clone());
+                let bundled = bundled_names.contains(&p.name);
+                let disk_installed = dir
+                    .join("plugins")
+                    .join(&p.name)
+                    .join("plugin.toml")
+                    .is_file();
+                TuiPluginItem {
+                    name: p.name,
+                    version: p.version,
+                    description: p.description,
+                    installed: disk_installed,
+                    enabled: p.enabled,
+                    bundled,
+                }
+            })
+            .collect();
+        for cat in PluginStore::catalog() {
+            if !seen_plugins.contains(&cat.name) {
+                plugins.push(TuiPluginItem {
+                    name: cat.name,
+                    version: cat.version,
+                    description: cat.description,
+                    installed: false,
+                    enabled: false,
+                    bundled: false,
+                });
+            }
+        }
+
+        // Skills: installed on disk + curated templates
+        let sdir = dir.join("skills");
+        let reg = if sdir.is_dir() {
+            SkillRegistry::load_dir(&sdir).unwrap_or_default()
+        } else {
+            SkillRegistry::new()
+        };
+        let mut seen_skills = BTreeSet::new();
+        let mut skills: Vec<TuiSkillItem> = Vec::new();
+        for name in reg.names() {
+            if let Some(doc) = reg.get(&name) {
+                seen_skills.insert(doc.name.clone());
+                skills.push(TuiSkillItem {
+                    name: doc.name.clone(),
+                    description: doc.description.clone(),
+                    status: format!("{:?}", doc.status).to_ascii_lowercase(),
+                    installed: true,
+                });
+            }
+        }
+        for tpl in SkillRegistry::curated_catalog() {
+            if !seen_skills.contains(tpl.name) {
+                skills.push(TuiSkillItem {
+                    name: tpl.name.to_owned(),
+                    description: tpl.description.to_owned(),
+                    status: "template".to_owned(),
+                    installed: false,
+                });
+            }
+        }
+
+        // Memory: newest 60 entries
+        let mut memories: Vec<TuiMemoryItem> = Vec::new();
+        let mdb = dir.join("primecortex.memory.db");
+        if mdb.is_file()
+            && let Ok(mem) = MemoryStore::open(&mdb)
+            && let Ok(rows) = mem.recent_entries(60)
+        {
+            for r in rows {
+                memories.push(TuiMemoryItem {
+                    id: r.id.to_string(),
+                    kind: format!("{:?}", r.kind).to_ascii_lowercase(),
+                    content: r.text,
+                });
+            }
+        }
+
+        // MCP servers
+        let mut mcp_servers: Vec<TuiMcpItem> = Vec::new();
+        let mcp_path = dir.join("mcp.toml");
+        if mcp_path.is_file()
+            && let Ok(text) = std::fs::read_to_string(&mcp_path)
+            && let Ok(mcfg) = McpConfig::from_toml(&text)
+        {
+            for (name, srv) in mcfg.servers {
+                let transport = if srv.command.trim().is_empty() {
+                    "http".to_owned()
+                } else {
+                    srv.command
+                };
+                mcp_servers.push(TuiMcpItem {
+                    name,
+                    transport,
+                    exposure: format!("{:?}", srv.exposure).to_ascii_lowercase(),
+                });
+            }
+        }
+
+        // Cron schedules
+        let mut schedules: Vec<TuiScheduleItem> = Vec::new();
+        let sched_path = dir.join("schedule.json");
+        if sched_path.is_file()
+            && let Ok(raw) = std::fs::read_to_string(&sched_path)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(jobs) = val.get("jobs").and_then(|j| j.as_array())
+        {
+            for job in jobs {
+                schedules.push(TuiScheduleItem {
+                    label: job
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("-")
+                        .to_owned(),
+                    cron: job
+                        .get("cron")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("-")
+                        .to_owned(),
+                    timezone: job
+                        .get("timezone")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("UTC")
+                        .to_owned(),
+                    status: job
+                        .get("last_status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("pending")
+                        .to_owned(),
+                });
+            }
+        }
+
+        self.state.apply_event(TurnEvent::HubDataLoaded {
+            providers,
+            plugins,
+            skills,
+            memories,
+            mcp_servers,
+            schedules,
+        });
     }
 
     fn load_session(&mut self, id: SessionId) {
@@ -551,7 +966,6 @@ mod tests {
         }
         rt.handle_key(Key::Enter);
         assert!(rt.state().running);
-        // Pump worker messages until the turn reports back.
         for _ in 0..100 {
             rt.poll_worker();
             if !rt.state().running {
@@ -571,7 +985,6 @@ mod tests {
             .collect::<Vec<_>>()
             .join("");
         assert!(text.contains("antwort aus fake"), "streamed text: {text}");
-        // The sink persisted the session; it is active now.
         let active = rt.state().active_session.expect("active session");
         assert_eq!(rt.state().sessions.len(), 1);
         let (_loaded, messages) = store.load(active).expect("load persisted");
@@ -582,7 +995,6 @@ mod tests {
     async fn runtime_approval_park_answers_via_state() {
         let store = Arc::new(SessionStore::in_memory().expect("store"));
         let store2 = Arc::clone(&store);
-        // shell.run gated tool, scripted once-provider, y must allow.
         let registry: Arc<ToolRegistry> = {
             let mut r = ToolRegistry::new();
             r.register(Arc::new(primecortex_tools::builtins::ShellRunTool));
@@ -614,7 +1026,6 @@ mod tests {
             rt.handle_key(Key::Char(c));
         }
         rt.handle_key(Key::Enter);
-        // Wait until the approval question is parked in the state.
         for _ in 0..200 {
             rt.poll_worker();
             if rt.state().pending_approval.is_some() {
@@ -667,14 +1078,12 @@ mod tests {
             "fake-model".to_owned(),
             "max".to_owned(),
         );
-        // /model sets the override + state label.
         for c in "/model gpt-x".chars() {
             rt.handle_key(Key::Char(c));
         }
         rt.handle_key(Key::Enter);
         assert_eq!(rt.model_override(), Some("gpt-x"));
         assert_eq!(rt.state().model, "gpt-x");
-        // /tools lists the seeded names.
         for c in "/tools".chars() {
             rt.handle_key(Key::Char(c));
         }
@@ -686,7 +1095,6 @@ mod tests {
             )),
             "tools listing missing"
         );
-        // One real turn so a persisted session exists, then /delete + y.
         for c in "hallo".chars() {
             rt.handle_key(Key::Char(c));
         }
@@ -715,7 +1123,6 @@ mod tests {
 
     #[test]
     fn runtime_mouse_click_loads_and_wheel_scrolls() {
-        // Pure reducer mouse path through the runtime (no IO).
         let store = Arc::new(SessionStore::in_memory().expect("store"));
         let store2 = Arc::clone(&store);
         let new_session: NewSessionFactory =
@@ -734,7 +1141,45 @@ mod tests {
         assert_eq!(rt.state().scroll, 0);
     }
 
-    /// Emits one gated `shell.run` call, then plain text (see core tests).
+    #[test]
+    fn runtime_hub_saves_provider_and_installs_plugin_and_skill() {
+        let dir = std::env::temp_dir().join(format!("pc-tui-hub-{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(SessionStore::in_memory().expect("store"));
+        let store2 = Arc::clone(&store);
+        let new_session: NewSessionFactory =
+            Arc::new(|| Session::new_draft("fake", "fake-model", "/tmp"));
+        let mut rt = TuiRuntime::new(
+            Arc::clone(&store),
+            "/tmp".to_owned(),
+            fake_factory(store2),
+            new_session,
+            None,
+            Vec::new(),
+        );
+        rt.set_data_dir(dir.clone());
+        assert!(rt.state().providers.len() >= 25);
+        assert!(!rt.state().plugins.is_empty());
+        assert!(!rt.state().skills.is_empty());
+
+        rt.execute(vec![Effect::SaveProvider {
+            id: "groq".to_owned(),
+            api_key: "gsk-test-123456".to_owned(),
+            base_url: String::new(),
+            default_model: "llama-3.3-70b-versatile".to_owned(),
+            activate: true,
+        }]);
+        assert_eq!(rt.state().provider_slug, "groq");
+        assert_eq!(rt.state().model, "llama-3.3-70b-versatile");
+
+        rt.execute(vec![Effect::PluginInstallCatalog("git-flow".to_owned())]);
+        assert!(dir.join("plugins/git-flow/plugin.toml").is_file());
+
+        rt.execute(vec![Effect::SkillInstallTemplate("code-review".to_owned())]);
+        assert!(dir.join("skills/code-review/SKILL.md").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     struct ShellOnceProvider(std::sync::atomic::AtomicBool);
 
     #[async_trait::async_trait]

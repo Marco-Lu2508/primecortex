@@ -1,8 +1,8 @@
-//! Provider trait + OpenAI-compatible client + deterministic fake.
+//! Provider trait + OpenAI-compatible, Responses, Anthropic, Bedrock, Gemini + deterministic fake.
 //!
-//! Live default: Muse Ember 1.1 via any OpenAI-compatible endpoint
-//! (LutzRouter / OpenRouter). Tests must only use [`FakeProvider`] —
-//! never the network, never a real key.
+//! Live defaults use standard public endpoints (OpenRouter, Anthropic, OpenAI,
+//! Google Gemini, Amazon Bedrock, local Ollama/LM Studio, or custom gateways).
+//! Tests must only use [`FakeProvider`] — never the network, never a real key.
 //!
 //! Hardening: [`retry`] (exponential backoff + jitter for 429/5xx,
 //! configurable, testable via a sleeper seam), per-request timeouts,
@@ -16,6 +16,7 @@
 
 pub mod anthropic;
 pub mod bedrock;
+pub mod catalog;
 pub mod embeddings;
 pub mod fake;
 pub mod gemini;

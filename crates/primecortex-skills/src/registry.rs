@@ -543,6 +543,128 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     dot / (na.sqrt() * nb.sqrt())
 }
 
+/// Curated skill templates shippable directly from the TUI/CLI Hub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CuratedSkillTemplate {
+    /// Skill slug.
+    pub name: &'static str,
+    /// Short one-line description.
+    pub description: &'static str,
+    /// Trigger keywords (`when_to_use`).
+    pub when_to_use: &'static [&'static str],
+    /// Markdown instructions body.
+    pub instructions: &'static str,
+}
+
+/// Built-in skill templates installable into `<data-dir>/skills/`.
+pub const CURATED_SKILLS: &[CuratedSkillTemplate] = &[
+    CuratedSkillTemplate {
+        name: "code-review",
+        description: "Review diffs for correctness, error handling, concurrency hazards, and missing tests.",
+        when_to_use: &["review", "diff", "pr", "audit"],
+        instructions: "# Code Review\n\n1. Inspect the full diff and modified callers.\n2. Check boundary conditions, error paths, and resource cleanup.\n3. Verify test coverage for every changed branch.\n",
+    },
+    CuratedSkillTemplate {
+        name: "rust-debugging",
+        description: "Diagnose Rust compiler, borrow-checker, async, and test failures methodically.",
+        when_to_use: &["cargo", "rust", "clippy", "borrow", "async"],
+        instructions: "# Rust Debugging\n\n1. Run `cargo check --workspace --all-targets` first.\n2. Read the exact error span before editing.\n3. Re-run `cargo clippy -- -D warnings` and targeted tests.\n",
+    },
+    CuratedSkillTemplate {
+        name: "docker-hardening",
+        description: "Inspect Dockerfiles and Compose stacks for least-privilege, healthchecks, and secret hygiene.",
+        when_to_use: &["docker", "compose", "container", "dockerfile"],
+        instructions: "# Docker Hardening\n\n1. Run non-root users where possible and avoid mounting host sockets unnecessarily.\n2. Keep secrets in env files with `0600` permissions, never in images.\n3. Define explicit healthchecks and restart policies.\n",
+    },
+    CuratedSkillTemplate {
+        name: "test-driven-fix",
+        description: "Reproduce bugs with a failing test before patching production code.",
+        when_to_use: &["bug", "fix", "regression", "failing"],
+        instructions: "# Test-Driven Fix\n\n1. Write a minimal failing test reproducing the reported issue.\n2. Apply the smallest clean fix.\n3. Re-run the full relevant test suite and verify exit 0.\n",
+    },
+    CuratedSkillTemplate {
+        name: "api-design",
+        description: "Design consistent REST/JSON schemas, status codes, and input validation.",
+        when_to_use: &["api", "endpoint", "rest", "schema", "axum"],
+        instructions: "# API Design\n\n1. Validate payloads explicitly and return clear 4xx errors.\n2. Keep JSON response shapes consistent across endpoints.\n3. Add loopback integration tests covering happy and error paths.\n",
+    },
+];
+
+impl SkillRegistry {
+    /// Curated starter templates available in the Skills Hub.
+    #[must_use]
+    pub fn curated_catalog() -> &'static [CuratedSkillTemplate] {
+        CURATED_SKILLS
+    }
+
+    /// Create or install a skill document from a template or custom input into `dir`.
+    pub fn create_template(
+        &mut self,
+        dir: impl AsRef<Path>,
+        name: &str,
+        description: &str,
+        when_to_use: Vec<String>,
+        instructions: &str,
+    ) -> Result<PathBuf> {
+        crate::format::validate_skill_name(name)?;
+        let doc = SkillDocument {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            when_to_use,
+            version: 1,
+            status: SkillStatus::Candidate,
+            eval_score: None,
+            scope: Some("*".to_owned()),
+            composition: Vec::new(),
+            instructions: instructions.to_owned(),
+            extra: BTreeMap::new(),
+        };
+        self.save(dir, &doc)
+    }
+
+    /// Install a `SKILL.md` file (or folder containing `SKILL.md`) from `source` into `dir`.
+    pub fn install_from_path(
+        &mut self,
+        dir: impl AsRef<Path>,
+        source: impl AsRef<Path>,
+    ) -> Result<(SkillDocument, PathBuf)> {
+        let source = source.as_ref();
+        let skill_file = if source.is_dir() {
+            source.join("SKILL.md")
+        } else {
+            source.to_path_buf()
+        };
+        let text = std::fs::read_to_string(&skill_file).map_err(|e| {
+            PrimeCortexError::Storage(format!("read {}: {e}", skill_file.display()))
+        })?;
+        let doc = parse(&text)?;
+        let saved = self.save(dir, &doc)?;
+        Ok((doc, saved))
+    }
+
+    /// Remove a skill from disk (`<dir>/<name>/` or `<dir>/<name>.md`) and from this registry.
+    pub fn remove_from_disk(&mut self, dir: impl AsRef<Path>, name: &str) -> Result<bool> {
+        crate::format::validate_skill_name(name)?;
+        let dir = dir.as_ref();
+        let mut removed = self.remove(name).is_some();
+        let folder = dir.join(name);
+        if folder.is_dir() {
+            std::fs::remove_dir_all(&folder).map_err(|e| {
+                PrimeCortexError::Storage(format!("remove {}: {e}", folder.display()))
+            })?;
+            removed = true;
+        }
+        let flat = dir.join(format!("{name}.md"));
+        if flat.is_file() {
+            std::fs::remove_file(&flat).map_err(|e| {
+                PrimeCortexError::Storage(format!("remove {}: {e}", flat.display()))
+            })?;
+            removed = true;
+        }
+        Ok(removed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

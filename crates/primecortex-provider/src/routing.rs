@@ -153,7 +153,7 @@ pub struct RoleRoute {
 pub enum ModelRole {
     /// Strong planning model.
     Planner,
-    /// Default volume model (Muse Ember 1.1).
+    /// Default volume model.
     Worker,
     /// Code/text review pass.
     Reviewer,

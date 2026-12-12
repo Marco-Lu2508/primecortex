@@ -1,15 +1,18 @@
 //! `primecortex tui`: interactive terminal UI over the agent loop.
 //!
 //! Architecture: [`state`] is a pure reducer (key/turn events ->
-//! transitions + effects) unit-tested headless; [`render`] is thin
-//! ratatui drawing; [`runtime`] executes effects (spawns turns, parks
-//! approvals, loads sessions) and feeds observer events back in. The
-//! crossterm event loop itself lives in the binary (`main.rs`).
+//! transitions + effects) unit-tested headless; [`theme`] holds the
+//! palette presets and exact rendered hitboxes; [`render`] + [`modals_render`]
+//! draw the ratatui workspace; [`runtime`] executes effects (spawns turns,
+//! parks approvals, persists providers/plugins/skills, loads sessions) and
+//! feeds observer events back in.
 
 pub mod markdown;
+pub mod modals_render;
 pub mod render;
 pub mod runtime;
 pub mod state;
+pub mod theme;
 
 #[cfg(test)]
 mod markdown_tests;

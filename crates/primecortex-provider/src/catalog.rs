@@ -1,0 +1,942 @@
+//! OpenCode-compatible provider catalog & persisted credential store.
+//!
+//! Ships definitions for every major hosted, cloud, fast-inference, and local
+//! provider so users can connect keys via `primecortex providers connect` or
+//! directly inside the TUI (`/connect` / `Ctrl-P`) without memorizing URLs or
+//! wire formats.
+//!
+//! Credentials live in `<data-dir>/providers.json` (mode `0600` on Unix) and
+//! are never logged or returned unmasked in UI payloads.
+
+use crate::Provider;
+use crate::anthropic::{AnthropicConfig, AnthropicProvider};
+use crate::bedrock::{BedrockConfig, BedrockProvider};
+use crate::gemini::{GeminiConfig, GeminiProvider};
+use crate::openai_compatible::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
+use crate::probe::{probe_ollama, probe_openai_models};
+use crate::responses::{ResponsesConfig, ResponsesProvider};
+use crate::retry::RetryConfig;
+use crate::routing::WireKind;
+use primecortex_types::{PrimeCortexError, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// File name under `<data-dir>` holding saved provider keys & active choices.
+pub const PROVIDERS_FILE_NAME: &str = "providers.json";
+
+/// Broad grouping shown in the TUI provider picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProviderCategory {
+    /// Core flagship providers (Anthropic, OpenAI, Google, OpenRouter).
+    Major,
+    /// Enterprise cloud gateways (Bedrock, Vertex, Azure, Vercel).
+    Cloud,
+    /// Dedicated high-speed inference APIs (Groq, DeepSeek, xAI, Cerebras, ...).
+    FastInference,
+    /// Local/self-hosted servers (Ollama, LM Studio, llama.cpp, Custom).
+    Local,
+}
+
+impl ProviderCategory {
+    /// Short display label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Major => "Major",
+            Self::Cloud => "Cloud",
+            Self::FastInference => "Inference",
+            Self::Local => "Local",
+        }
+    }
+}
+
+/// Static catalog entry for one provider.
+#[derive(Debug, Clone)]
+pub struct ProviderSpec {
+    /// Stable slug (`anthropic`, `openai`, `openrouter`, ...).
+    pub id: &'static str,
+    /// Human-readable display name.
+    pub name: &'static str,
+    /// Transport wire spoken by this provider.
+    pub wire: WireKind,
+    /// Default base URL (empty for SigV4 Bedrock or user-supplied custom).
+    pub base_url: &'static str,
+    /// Primary environment variable name for the API key.
+    pub env_var: &'static str,
+    /// Secondary environment variable names accepted as aliases.
+    pub alt_env_vars: &'static [&'static str],
+    /// Recommended default model ID.
+    pub default_model: &'static str,
+    /// Curated model IDs available offline before a live `/models` refresh.
+    pub models: &'static [&'static str],
+    /// Whether this provider can run without an API key (e.g. Ollama).
+    pub key_optional: bool,
+    /// Category for UI grouping.
+    pub category: ProviderCategory,
+    /// Short one-line hint shown in `/connect`.
+    pub note: &'static str,
+}
+
+/// Complete OpenCode-compatible provider catalog (28 providers).
+pub const PROVIDER_CATALOG: &[ProviderSpec] = &[
+    ProviderSpec {
+        id: "anthropic",
+        name: "Anthropic",
+        wire: WireKind::Messages,
+        base_url: "https://api.anthropic.com/v1",
+        env_var: "ANTHROPIC_API_KEY",
+        alt_env_vars: &[],
+        default_model: "claude-sonnet-4-20250514",
+        models: &[
+            "claude-sonnet-4-20250514",
+            "claude-opus-4-20250514",
+            "claude-3-7-sonnet-20250219",
+            "claude-haiku-4-5-20251001",
+        ],
+        key_optional: false,
+        category: ProviderCategory::Major,
+        note: "Native Anthropic Messages API + prompt caching",
+    },
+    ProviderSpec {
+        id: "openai",
+        name: "OpenAI",
+        wire: WireKind::Responses,
+        base_url: "https://api.openai.com/v1",
+        env_var: "OPENAI_API_KEY",
+        alt_env_vars: &[],
+        default_model: "gpt-4.1",
+        models: &["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "o3", "o4-mini"],
+        key_optional: false,
+        category: ProviderCategory::Major,
+        note: "Native OpenAI Responses API",
+    },
+    ProviderSpec {
+        id: "openrouter",
+        name: "OpenRouter",
+        wire: WireKind::ChatCompletions,
+        base_url: "https://openrouter.ai/api/v1",
+        env_var: "OPENROUTER_API_KEY",
+        alt_env_vars: &[],
+        default_model: "anthropic/claude-sonnet-4",
+        models: &[
+            "anthropic/claude-sonnet-4",
+            "anthropic/claude-opus-4",
+            "openai/gpt-4.1",
+            "google/gemini-2.5-pro",
+            "deepseek/deepseek-r1",
+            "qwen/qwen-2.5-coder-32b-instruct",
+        ],
+        key_optional: false,
+        category: ProviderCategory::Major,
+        note: "Unified gateway for 300+ models across providers",
+    },
+    ProviderSpec {
+        id: "google",
+        name: "Google Gemini",
+        wire: WireKind::Gemini,
+        base_url: "https://generativelanguage.googleapis.com/v1beta",
+        env_var: "GEMINI_API_KEY",
+        alt_env_vars: &["GOOGLE_GENERATIVE_AI_API_KEY", "PRIMECORTEX_GEMINI_API_KEY"],
+        default_model: "gemini-2.5-pro",
+        models: &["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"],
+        key_optional: false,
+        category: ProviderCategory::Major,
+        note: "Google AI Studio / Gemini native SSE wire",
+    },
+    ProviderSpec {
+        id: "xai",
+        name: "xAI (Grok)",
+        wire: WireKind::ChatCompletions,
+        base_url: "https://api.x.ai/v1",
+        env_var: "XAI_API_KEY",
+        alt_env_vars: &[],
+        default_model: "grok-3-beta",
+        models: &[
+            "grok-3-beta",
+            "grok-3-mini-beta",
+            "grok-3-fast-beta",
+            "grok-3-mini-fast-beta",
+        ],
+        key_optional: false,
+        category: ProviderCategory::FastInference,
+        note: "Grok models via xAI OpenAI-compatible API",
+    },
+    ProviderSpec {
+        id: "deepseek",
+        name: "DeepSeek",
+        wire: WireKind::ChatCompletions,
+        base_url: "https://api.deepseek.com/v1",
+        env_var: "DEEPSEEK_API_KEY",
+        alt_env_vars: &[],
+        default_model: "deepseek-chat",
+        models: &["deepseek-chat", "deepseek-reasoner"],
+        key_optional: false,
+        category: ProviderCategory::FastInference,
+        note: "DeepSeek V3 / R1 reasoning API",
+    },
+    ProviderSpec {
+        id: "groq",
+        name: "Groq",
+        wire: WireKind::ChatCompletions,
+        base_url: "https://api.groq.com/openai/v1",
+        env_var: "GROQ_API_KEY",
+        alt_env_vars: &[],
+        default_model: "llama-3.3-70b-versatile",
+        models: &[
+            "llama-3.3-70b-versatile",
+            "qwen-qwq-32b",
+            "deepseek-r1-distill-llama-70b",
+            "meta-llama/llama-4-maverick-17b-128e-instruct",
+        ],
+        key_optional: false,
+        category: ProviderCategory::FastInference,
+        note: "Ultra-low-latency LPU inference",
+    },
+    ProviderSpec {
+        id: "mistral",
+        name: "Mistral AI",
+        wire: WireKind::ChatCompletions,
+        base_url: "https://api.mistral.ai/v1",
+        env_var: "MISTRAL_API_KEY",
+        alt_env_vars: &[],
+        default_model: "mistral-large-latest",
+        models: &[
+            "mistral-large-latest",
+            "codestral-latest",
+            "mistral-medium-latest",
+            "devstral-small-2505",
+        ],
+        key_optional: false,
+        category: ProviderCategory::FastInference,
+        note: "Mistral & Codestral endpoints",
+    },
+    ProviderSpec {
+        id: "togetherai",
+        name: "Together AI",
+        wire: WireKind::ChatCompletions,
+        base_url: "https://api.together.xyz/v1",
+        env_var: "TOGETHER_API_KEY",
+        alt_env_vars: &[],
+        default_model: "Qwen/Qwen2.5-Coder-32B-Instruct",
+        models: &[
+            "Qwen/Qwen2.5-Coder-32B-Instruct",
+            "deepseek-ai/DeepSeek-R1",
+            "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        ],
+        key_optional: false,
+        category: ProviderCategory::FastInference,
+        note: "Open-weights inference cloud",
+    },
+    ProviderSpec {
+        id: "fireworks-ai",
+        name: "Fireworks AI",
+        wire: WireKind::ChatCompletions,
+        base_url: "https://api.fireworks.ai/inference/v1",
+        env_var: "FIREWORKS_API_KEY",
+        alt_env_vars: &[],
+        default_model: "accounts/fireworks/models/deepseek-r1",
+        models: &[
+            "accounts/fireworks/models/deepseek-r1",
+            "accounts/fireworks/models/qwen2p5-coder-32b-instruct",
+        ],
+        key_optional: false,
+        category: ProviderCategory::FastInference,
+        note: "High-throughput serverless inference",
+    },
+    ProviderSpec {
+        id: "cerebras",
+        name: "Cerebras",
+        wire: WireKind::ChatCompletions,
+        base_url: "https://api.cerebras.ai/v1",
+        env_var: "CEREBRAS_API_KEY",
+        alt_env_vars: &[],
+        default_model: "qwen-3-32b",
+        models: &["qwen-3-32b", "llama-3.3-70b"],
+        key_optional: false,
+        category: ProviderCategory::FastInference,
+        note: "Wafer-scale high-speed inference",
+    },
+    ProviderSpec {
+        id: "perplexity",
+        name: "Perplexity",
+        wire: WireKind::ChatCompletions,
+        base_url: "https://api.perplexity.ai",
+        env_var: "PERPLEXITY_API_KEY",
+        alt_env_vars: &[],
+        default_model: "sonar-pro",
+        models: &["sonar-pro", "sonar", "sonar-reasoning-pro"],
+        key_optional: false,
+        category: ProviderCategory::FastInference,
+        note: "Search-grounded Sonar models",
+    },
+    ProviderSpec {
+        id: "cohere",
+        name: "Cohere",
+        wire: WireKind::ChatCompletions,
+        base_url: "https://api.cohere.ai/compatibility/v1",
+        env_var: "COHERE_API_KEY",
+        alt_env_vars: &[],
+        default_model: "command-a-03-2025",
+        models: &["command-a-03-2025", "command-r-plus"],
+        key_optional: false,
+        category: ProviderCategory::FastInference,
+        note: "Cohere OpenAI-compatible API",
+    },
+    ProviderSpec {
+        id: "deepinfra",
+        name: "DeepInfra",
+        wire: WireKind::ChatCompletions,
+        base_url: "https://api.deepinfra.com/v1/openai",
+        env_var: "DEEPINFRA_API_KEY",
+        alt_env_vars: &[],
+        default_model: "Qwen/Qwen2.5-Coder-32B-Instruct",
+        models: &["Qwen/Qwen2.5-Coder-32B-Instruct", "deepseek-ai/DeepSeek-V3"],
+        key_optional: false,
+        category: ProviderCategory::FastInference,
+        note: "Serverless open-weights endpoints",
+    },
+    ProviderSpec {
+        id: "huggingface",
+        name: "Hugging Face",
+        wire: WireKind::ChatCompletions,
+        base_url: "https://router.huggingface.co/v1",
+        env_var: "HUGGINGFACE_API_KEY",
+        alt_env_vars: &["HF_TOKEN"],
+        default_model: "Qwen/Qwen2.5-Coder-32B-Instruct",
+        models: &[
+            "Qwen/Qwen2.5-Coder-32B-Instruct",
+            "meta-llama/Llama-3.3-70B-Instruct",
+        ],
+        key_optional: false,
+        category: ProviderCategory::FastInference,
+        note: "Hugging Face Inference Router",
+    },
+    ProviderSpec {
+        id: "moonshot",
+        name: "Moonshot AI (Kimi)",
+        wire: WireKind::ChatCompletions,
+        base_url: "https://api.moonshot.ai/v1",
+        env_var: "MOONSHOT_API_KEY",
+        alt_env_vars: &[],
+        default_model: "kimi-k2-0711-preview",
+        models: &["kimi-k2-0711-preview", "moonshot-v1-128k"],
+        key_optional: false,
+        category: ProviderCategory::FastInference,
+        note: "Moonshot / Kimi API",
+    },
+    ProviderSpec {
+        id: "alibaba",
+        name: "Alibaba DashScope (Qwen)",
+        wire: WireKind::ChatCompletions,
+        base_url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        env_var: "DASHSCOPE_API_KEY",
+        alt_env_vars: &["ALIBABA_API_KEY"],
+        default_model: "qwen-plus",
+        models: &["qwen-plus", "qwen-max", "qwen3-coder-plus"],
+        key_optional: false,
+        category: ProviderCategory::FastInference,
+        note: "Qwen / DashScope OpenAI-compatible endpoint",
+    },
+    ProviderSpec {
+        id: "venice",
+        name: "Venice AI",
+        wire: WireKind::ChatCompletions,
+        base_url: "https://api.venice.ai/api/v1",
+        env_var: "VENICE_API_KEY",
+        alt_env_vars: &[],
+        default_model: "llama-3.3-70b",
+        models: &["llama-3.3-70b", "deepseek-r1-671b"],
+        key_optional: false,
+        category: ProviderCategory::FastInference,
+        note: "Privacy-focused Venice inference",
+    },
+    ProviderSpec {
+        id: "baseten",
+        name: "Baseten",
+        wire: WireKind::ChatCompletions,
+        base_url: "https://inference.baseten.co/v1",
+        env_var: "BASETEN_API_KEY",
+        alt_env_vars: &[],
+        default_model: "deepseek-ai/DeepSeek-V3",
+        models: &["deepseek-ai/DeepSeek-V3"],
+        key_optional: false,
+        category: ProviderCategory::FastInference,
+        note: "Baseten Model APIs",
+    },
+    ProviderSpec {
+        id: "nvidia",
+        name: "NVIDIA NIM",
+        wire: WireKind::ChatCompletions,
+        base_url: "https://integrate.api.nvidia.com/v1",
+        env_var: "NVIDIA_API_KEY",
+        alt_env_vars: &[],
+        default_model: "meta/llama-3.3-70b-instruct",
+        models: &[
+            "meta/llama-3.3-70b-instruct",
+            "qwen/qwen2.5-coder-32b-instruct",
+        ],
+        key_optional: false,
+        category: ProviderCategory::FastInference,
+        note: "NVIDIA build.nvidia.com NIM endpoints",
+    },
+    ProviderSpec {
+        id: "github-models",
+        name: "GitHub Models",
+        wire: WireKind::ChatCompletions,
+        base_url: "https://models.inference.ai.azure.com",
+        env_var: "GITHUB_TOKEN",
+        alt_env_vars: &[],
+        default_model: "gpt-4o",
+        models: &["gpt-4o", "gpt-4.1", "o3-mini"],
+        key_optional: false,
+        category: ProviderCategory::Cloud,
+        note: "GitHub Models inference (uses GITHUB_TOKEN)",
+    },
+    ProviderSpec {
+        id: "vercel",
+        name: "Vercel AI Gateway",
+        wire: WireKind::ChatCompletions,
+        base_url: "https://ai-gateway.vercel.sh/v1",
+        env_var: "VERCEL_AI_API_KEY",
+        alt_env_vars: &["AI_GATEWAY_API_KEY"],
+        default_model: "anthropic/claude-sonnet-4",
+        models: &["anthropic/claude-sonnet-4", "openai/gpt-4.1"],
+        key_optional: false,
+        category: ProviderCategory::Cloud,
+        note: "Unified Vercel AI Gateway",
+    },
+    ProviderSpec {
+        id: "amazon-bedrock",
+        name: "Amazon Bedrock",
+        wire: WireKind::Bedrock,
+        base_url: "",
+        env_var: "AWS_ACCESS_KEY_ID",
+        alt_env_vars: &[],
+        default_model: "anthropic.claude-sonnet-4-20250514-v1:0",
+        models: &[
+            "anthropic.claude-sonnet-4-20250514-v1:0",
+            "anthropic.claude-3-7-sonnet-20250219-v1:0",
+            "eu.anthropic.claude-sonnet-4-20250514-v1:0",
+        ],
+        key_optional: false,
+        category: ProviderCategory::Cloud,
+        note: "Native SigV4 Converse stream (AWS_ACCESS_KEY_ID/SECRET/REGION)",
+    },
+    ProviderSpec {
+        id: "azure",
+        name: "Azure OpenAI",
+        wire: WireKind::ChatCompletions,
+        base_url: "https://YOUR_RESOURCE.openai.azure.com/openai/v1",
+        env_var: "AZURE_OPENAI_API_KEY",
+        alt_env_vars: &[],
+        default_model: "gpt-4.1",
+        models: &["gpt-4.1", "gpt-4o", "o3-mini"],
+        key_optional: false,
+        category: ProviderCategory::Cloud,
+        note: "Set resource base URL + AZURE_OPENAI_API_KEY",
+    },
+    ProviderSpec {
+        id: "google-vertex",
+        name: "Google Vertex AI",
+        wire: WireKind::Gemini,
+        base_url: "https://us-central1-aiplatform.googleapis.com/v1beta1",
+        env_var: "GOOGLE_VERTEX_API_KEY",
+        alt_env_vars: &["GOOGLE_CLOUD_PROJECT"],
+        default_model: "gemini-2.5-pro",
+        models: &["gemini-2.5-pro", "gemini-2.5-flash"],
+        key_optional: false,
+        category: ProviderCategory::Cloud,
+        note: "Vertex AI endpoint (set region base URL + token)",
+    },
+    ProviderSpec {
+        id: "ollama",
+        name: "Ollama (Local)",
+        wire: WireKind::ChatCompletions,
+        base_url: "http://127.0.0.1:11434/v1",
+        env_var: "OLLAMA_API_KEY",
+        alt_env_vars: &[],
+        default_model: "qwen2.5-coder:14b",
+        models: &["qwen2.5-coder:14b", "llama3.3", "deepseek-r1:14b"],
+        key_optional: true,
+        category: ProviderCategory::Local,
+        note: "Local Ollama server (no API key required)",
+    },
+    ProviderSpec {
+        id: "lmstudio",
+        name: "LM Studio (Local)",
+        wire: WireKind::ChatCompletions,
+        base_url: "http://127.0.0.1:1234/v1",
+        env_var: "LMSTUDIO_API_KEY",
+        alt_env_vars: &[],
+        default_model: "local-model",
+        models: &["local-model"],
+        key_optional: true,
+        category: ProviderCategory::Local,
+        note: "Local LM Studio server on port 1234",
+    },
+    ProviderSpec {
+        id: "custom",
+        name: "Custom OpenAI-Compatible",
+        wire: WireKind::ChatCompletions,
+        base_url: "http://127.0.0.1:8000/v1",
+        env_var: "PRIMECORTEX_API_KEY",
+        alt_env_vars: &[],
+        default_model: "default",
+        models: &["default"],
+        key_optional: true,
+        category: ProviderCategory::Local,
+        note: "vLLM, llama.cpp, LiteLLM, or any /v1/chat/completions gateway",
+    },
+];
+
+/// Look up a catalog provider by id (case-insensitive, supports common aliases).
+#[must_use]
+pub fn find_provider(id: &str) -> Option<&'static ProviderSpec> {
+    let needle = id.trim().to_ascii_lowercase();
+    let normalized = match needle.as_str() {
+        "gemini" => "google",
+        "bedrock" | "aws" => "amazon-bedrock",
+        "vertex" => "google-vertex",
+        "together" => "togetherai",
+        "fireworks" => "fireworks-ai",
+        "github" | "copilot" => "github-models",
+        "llamacpp" | "vllm" | "litellm" => "custom",
+        other => other,
+    };
+    PROVIDER_CATALOG.iter().find(|p| p.id == normalized)
+}
+
+/// Mask an API key for safe display (`sk-or-••••1234`).
+#[must_use]
+pub fn mask_key(key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 8 {
+        return "••••••••".to_owned();
+    }
+    let head: String = chars.iter().take(4).collect();
+    let tail: String = chars.iter().skip(chars.len() - 4).collect();
+    format!("{head}••••{tail}")
+}
+
+/// One saved provider entry inside `<data-dir>/providers.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedProviderEntry {
+    /// Stored API key (optional for local/env-based providers).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub api_key: String,
+    /// Optional overridden base URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Preferred default model for this provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    /// Optional AWS region (Amazon Bedrock).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// Whether the user explicitly enabled/connected this provider.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Persisted credential & UI preference document (`<data-dir>/providers.json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProvidersConfig {
+    /// Currently selected active provider slug (e.g. `openrouter`, `anthropic`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_provider: Option<String>,
+    /// Currently selected active model ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_model: Option<String>,
+    /// Active TUI theme slug (`copper-graphite`, `tokyo-night`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
+    /// Saved provider credentials/overrides keyed by catalog ID.
+    #[serde(default)]
+    pub providers: BTreeMap<String, SavedProviderEntry>,
+}
+
+impl ProvidersConfig {
+    /// Path to `providers.json` inside `data_dir`.
+    #[must_use]
+    pub fn file_path(data_dir: &Path) -> PathBuf {
+        data_dir.join(PROVIDERS_FILE_NAME)
+    }
+
+    /// Load from `<data-dir>/providers.json`, returning `Default` if absent.
+    pub fn load(data_dir: &Path) -> Result<Self> {
+        let path = Self::file_path(data_dir);
+        if !path.is_file() {
+            return Ok(Self::default());
+        }
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| PrimeCortexError::Storage(format!("read {}: {e}", path.display())))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| PrimeCortexError::InvalidInput(format!("parse {}: {e}", path.display())))
+    }
+
+    /// Atomically save `<data-dir>/providers.json` with restrictive `0600` permissions on Unix.
+    pub fn save(&self, data_dir: &Path) -> Result<PathBuf> {
+        std::fs::create_dir_all(data_dir)
+            .map_err(|e| PrimeCortexError::Storage(format!("mkdir {}: {e}", data_dir.display())))?;
+        let path = Self::file_path(data_dir);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = data_dir.join(format!(
+            ".{PROVIDERS_FILE_NAME}.tmp.{}.{nanos}",
+            std::process::id()
+        ));
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| PrimeCortexError::Storage(format!("serialize providers.json: {e}")))?;
+        std::fs::write(&tmp, json)
+            .map_err(|e| PrimeCortexError::Storage(format!("write {}: {e}", tmp.display())))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, &path)
+            .map_err(|e| PrimeCortexError::Storage(format!("rename {}: {e}", path.display())))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(path)
+    }
+
+    /// Upsert credentials for one provider and optionally set it active.
+    pub fn connect_provider(
+        &mut self,
+        id: &str,
+        api_key: String,
+        base_url: Option<String>,
+        default_model: Option<String>,
+        activate: bool,
+    ) -> Result<&'static ProviderSpec> {
+        let spec = find_provider(id)
+            .ok_or_else(|| PrimeCortexError::InvalidInput(format!("unknown provider: {id}")))?;
+        let entry = self.providers.entry(spec.id.to_owned()).or_default();
+        if !api_key.trim().is_empty() {
+            entry.api_key = api_key.trim().to_owned();
+        }
+        if let Some(url) = base_url.filter(|u| !u.trim().is_empty()) {
+            entry.base_url = Some(url.trim().to_owned());
+        }
+        if let Some(model) = default_model.as_ref().filter(|m| !m.trim().is_empty()) {
+            entry.default_model = Some(model.trim().to_owned());
+        }
+        entry.enabled = true;
+        if activate {
+            self.active_provider = Some(spec.id.to_owned());
+            let chosen_model = default_model
+                .filter(|m| !m.trim().is_empty())
+                .or_else(|| entry.default_model.clone())
+                .unwrap_or_else(|| spec.default_model.to_owned());
+            self.active_model = Some(chosen_model);
+        }
+        Ok(spec)
+    }
+
+    /// Remove stored credentials for a provider.
+    pub fn remove_provider(&mut self, id: &str) -> bool {
+        let canonical = find_provider(id).map_or(id, |s| s.id);
+        let removed = self.providers.remove(canonical).is_some();
+        if self.active_provider.as_deref() == Some(canonical) {
+            self.active_provider = None;
+            self.active_model = None;
+        }
+        removed
+    }
+
+    /// Effective API key for `spec` (saved entry wins over env vars).
+    #[must_use]
+    pub fn effective_key(&self, spec: &ProviderSpec) -> Option<String> {
+        if let Some(saved) = self.providers.get(spec.id)
+            && !saved.api_key.trim().is_empty()
+        {
+            return Some(saved.api_key.clone());
+        }
+        env_var_nonempty(spec.env_var)
+            .or_else(|| spec.alt_env_vars.iter().find_map(|v| env_var_nonempty(v)))
+    }
+
+    /// Effective base URL for `spec`.
+    #[must_use]
+    pub fn effective_base_url(&self, spec: &ProviderSpec) -> String {
+        self.providers
+            .get(spec.id)
+            .and_then(|s| s.base_url.as_ref())
+            .filter(|u| !u.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| spec.base_url.to_owned())
+    }
+
+    /// Effective default model for `spec`.
+    #[must_use]
+    pub fn effective_model(&self, spec: &ProviderSpec) -> String {
+        if self.active_provider.as_deref() == Some(spec.id)
+            && let Some(m) = self.active_model.as_ref().filter(|m| !m.trim().is_empty())
+        {
+            return m.clone();
+        }
+        self.providers
+            .get(spec.id)
+            .and_then(|s| s.default_model.as_ref())
+            .filter(|m| !m.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| spec.default_model.to_owned())
+    }
+
+    /// True when this provider has credentials configured (or needs none and is enabled).
+    #[must_use]
+    pub fn is_configured(&self, spec: &ProviderSpec) -> bool {
+        if self.effective_key(spec).is_some() {
+            return true;
+        }
+        spec.key_optional && self.providers.get(spec.id).is_some_and(|e| e.enabled)
+    }
+
+    /// Source badge (`store` / `env` / `local` / `unset`) for TUI/CLI tables.
+    #[must_use]
+    pub fn status_label(&self, spec: &ProviderSpec) -> &'static str {
+        if let Some(saved) = self.providers.get(spec.id) {
+            if !saved.api_key.trim().is_empty() {
+                return "saved";
+            }
+            if spec.key_optional && saved.enabled {
+                return "local";
+            }
+        }
+        if env_var_nonempty(spec.env_var).is_some()
+            || spec
+                .alt_env_vars
+                .iter()
+                .any(|v| env_var_nonempty(v).is_some())
+        {
+            return "env";
+        }
+        if spec.key_optional {
+            return "local-opt";
+        }
+        "unset"
+    }
+
+    /// Resolve the active `(ProviderSpec, api_key, base_url, model)` when a
+    /// provider has been explicitly connected/selected in `providers.json`.
+    /// Never silently triggers live calls solely from ambient host env vars
+    /// (users see `[env]` in `/connect` and activate with one click or `providers use`).
+    #[must_use]
+    pub fn resolve_active(
+        &self,
+        model_override: Option<&str>,
+    ) -> Option<(&'static ProviderSpec, String, String, String)> {
+        if let Some(id) = self.active_provider.as_deref()
+            && let Some(spec) = find_provider(id)
+        {
+            let key = self.effective_key(spec).unwrap_or_default();
+            if !key.is_empty() || spec.key_optional {
+                let base_url = self.effective_base_url(spec);
+                let model = model_override
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| self.effective_model(spec));
+                return Some((spec, key, base_url, model));
+            }
+        }
+        // Fallback within providers.json: any saved provider with a stored key.
+        for (id, saved) in &self.providers {
+            if saved.enabled
+                && !saved.api_key.trim().is_empty()
+                && let Some(spec) = find_provider(id)
+            {
+                let base_url = self.effective_base_url(spec);
+                let model = model_override
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| self.effective_model(spec));
+                return Some((spec, saved.api_key.clone(), base_url, model));
+            }
+        }
+        None
+    }
+}
+
+fn env_var_nonempty(name: &str) -> Option<String> {
+    if name.trim().is_empty() {
+        return None;
+    }
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// Build a concrete [`Provider`] from a catalog entry + credentials.
+#[must_use]
+pub fn build_catalog_provider(
+    spec: &ProviderSpec,
+    api_key: String,
+    base_url: String,
+    model: String,
+    region: Option<&str>,
+) -> Arc<dyn Provider> {
+    let base = if base_url.trim().is_empty() {
+        spec.base_url.to_owned()
+    } else {
+        base_url
+    };
+    let mdl = if model.trim().is_empty() {
+        spec.default_model.to_owned()
+    } else {
+        model
+    };
+    match spec.wire {
+        WireKind::Messages => Arc::new(AnthropicProvider::new(AnthropicConfig {
+            base_url: base,
+            api_key,
+            model: mdl,
+            slug: spec.id.to_owned(),
+            retry: RetryConfig::default(),
+        })),
+        WireKind::Responses => Arc::new(ResponsesProvider::new(ResponsesConfig {
+            base_url: base,
+            api_key,
+            model: mdl,
+            slug: spec.id.to_owned(),
+            retry: RetryConfig::default(),
+        })),
+        WireKind::Gemini => Arc::new(GeminiProvider::new(GeminiConfig {
+            base_url: base,
+            api_key,
+            model: mdl,
+            slug: spec.id.to_owned(),
+            retry: RetryConfig::default(),
+        })),
+        WireKind::Bedrock => {
+            let mut bcfg = BedrockConfig::from_env(mdl);
+            bcfg.slug = spec.id.to_owned();
+            if let Some(r) = region.filter(|r| !r.trim().is_empty()) {
+                bcfg.region = r.to_owned();
+            }
+            if !base.trim().is_empty() {
+                bcfg.base_url = Some(base);
+            }
+            Arc::new(BedrockProvider::new(bcfg))
+        }
+        WireKind::ChatCompletions | WireKind::Fake => {
+            Arc::new(OpenAiCompatibleProvider::new(OpenAiCompatibleConfig {
+                base_url: base,
+                api_key,
+                model: mdl,
+                slug: spec.id.to_owned(),
+                retry: RetryConfig::default(),
+            }))
+        }
+    }
+}
+
+/// Fetch live model IDs from a provider when supported (`GET /models` or Ollama `/api/tags`).
+/// Never runs paid completion requests.
+pub async fn fetch_catalog_models(
+    spec: &ProviderSpec,
+    api_key: &str,
+    base_url: &str,
+) -> Result<Vec<String>> {
+    let base = if base_url.trim().is_empty() {
+        spec.base_url
+    } else {
+        base_url.trim()
+    };
+    if spec.id == "ollama" {
+        let trimmed = base.trim_end_matches('/');
+        let ollama_base = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+        let infos = probe_ollama(ollama_base).await?;
+        return Ok(infos.into_iter().map(|m| m.name).collect());
+    }
+    match spec.wire {
+        WireKind::ChatCompletions | WireKind::Responses => probe_openai_models(base, api_key).await,
+        WireKind::Messages | WireKind::Gemini | WireKind::Bedrock | WireKind::Fake => {
+            Ok(spec.models.iter().map(|m| (*m).to_owned()).collect())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn catalog_ids_are_unique_and_non_empty() {
+        assert!(PROVIDER_CATALOG.len() >= 25);
+        let mut seen = HashSet::new();
+        for spec in PROVIDER_CATALOG {
+            assert!(!spec.id.is_empty());
+            assert!(!spec.name.is_empty());
+            assert!(!spec.default_model.is_empty());
+            assert!(seen.insert(spec.id), "duplicate provider id: {}", spec.id);
+        }
+        assert!(find_provider("anthropic").is_some());
+        assert!(find_provider("gemini").is_some_and(|p| p.id == "google"));
+        assert!(find_provider("bedrock").is_some_and(|p| p.id == "amazon-bedrock"));
+        assert!(find_provider("ollama").is_some_and(|p| p.key_optional));
+    }
+
+    #[test]
+    fn mask_key_hides_secret_middle() {
+        assert_eq!(mask_key(""), "");
+        assert_eq!(mask_key("short"), "••••••••");
+        assert_eq!(mask_key("sk-or-v1-1234567890abcd"), "sk-o••••abcd");
+    }
+
+    #[test]
+    fn credentials_store_roundtrip_and_unix_permissions() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("pc-prov-{}-{nanos}", std::process::id()));
+        let mut cfg = ProvidersConfig::default();
+        cfg.connect_provider(
+            "openrouter",
+            "sk-or-test-key-9999".to_owned(),
+            None,
+            Some("anthropic/claude-sonnet-4".to_owned()),
+            true,
+        )
+        .expect("connect");
+        cfg.theme = Some("tokyo-night".to_owned());
+        let saved_path = cfg.save(&dir).expect("save");
+        assert!(saved_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&saved_path)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let loaded = ProvidersConfig::load(&dir).expect("load");
+        assert_eq!(loaded, cfg);
+        let (spec, key, base, model) = loaded.resolve_active(None).expect("resolve");
+        assert_eq!(spec.id, "openrouter");
+        assert_eq!(key, "sk-or-test-key-9999");
+        assert_eq!(base, "https://openrouter.ai/api/v1");
+        assert_eq!(model, "anthropic/claude-sonnet-4");
+
+        assert!(loaded.clone().remove_provider("openrouter"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

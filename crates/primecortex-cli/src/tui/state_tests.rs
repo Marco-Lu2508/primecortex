@@ -510,3 +510,48 @@ fn mouse_wheel_and_clicks_drive_reducer() {
     assert_eq!(st.focus, Focus::Composer);
     assert!(st.apply_mouse(MouseKind::ClickSession(99)).is_empty());
 }
+
+#[test]
+fn mouse_and_keyboard_drive_providers_connect_hub_and_approvals() {
+    use super::state::{ModalKind, MouseKind};
+    use super::theme::{HubTab, ModalButton, TopMenuAction};
+    let mut st = TuiState::new();
+
+    // Top menu click opens Providers modal.
+    let effects = st.apply_mouse(MouseKind::ClickTopMenu(TopMenuAction::Providers));
+    assert_eq!(effects, vec![Effect::RefreshHubData]);
+    assert_eq!(st.active_modal, Some(ModalKind::Providers));
+
+    // Filter providers to "groq" and open connect form.
+    type_str(&mut st, "groq");
+    assert_eq!(st.filtered_provider_indices().len(), 1);
+    st.apply_key(Key::Enter);
+    assert_eq!(st.active_modal, Some(ModalKind::ProviderConnect));
+    assert_eq!(st.connect_form.provider_id, "groq");
+
+    // Enter API key + save via modal button click.
+    type_str(&mut st, "gsk-secret-12345");
+    let effects = st.apply_mouse(MouseKind::ClickModalButton(ModalButton::Primary));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::SaveProvider { id, activate: true, .. }] if id == "groq"
+    ));
+    assert!(st.active_modal.is_none());
+
+    // Ctrl-G opens Hermes Hub, Tab/click switches to Skills, Esc closes.
+    let _ = st.apply_key(Key::CtrlG);
+    assert_eq!(st.active_modal, Some(ModalKind::Hub(HubTab::Plugins)));
+    let _ = st.apply_mouse(MouseKind::ClickHubTab(HubTab::Skills));
+    assert_eq!(st.active_modal, Some(ModalKind::Hub(HubTab::Skills)));
+    let _ = st.apply_key(Key::Esc);
+    assert!(st.active_modal.is_none());
+
+    // Inline approval button click works identically to y/n keys.
+    st.apply_event(TurnEvent::ApprovalRequested {
+        tool: "shell.run".to_owned(),
+        arguments_summary: "ls".to_owned(),
+    });
+    let effects = st.apply_mouse(MouseKind::ClickApproval(true));
+    assert_eq!(effects, vec![Effect::AnswerApproval(true)]);
+    assert!(st.pending_approval.is_none());
+}
