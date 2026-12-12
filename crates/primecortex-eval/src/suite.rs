@@ -760,11 +760,18 @@ where
 pub enum PilotArm {
     /// Lesson store disabled (empty-store baseline).
     Off,
-    /// Frozen foreign lessons, length-matched in intent. Honest
-    /// placeholder when the caller supplies no foreign lessons:
-    /// byte-identical to `off` (mode `Off`, empty store) but logged
-    /// as its own arm; [`PilotReport::placebo_placeholder`] says so.
-    /// The store API has no "foreign family" selector (lessons carry
+    /// Frozen foreign lessons, length-matched in intent. Since
+    /// pc24 the supplied lessons are seeded as **forced**
+    /// ([`token_matched_placebo_lessons`]: count/text matched to
+    /// the frozen pool, `force = true`), so they really inject —
+    /// the scope gate and probation gate no longer filter them
+    /// out (budget, stale-scope check and trigger filter still do;
+    /// see `primecortex_memory::lessons` module docs "Force").
+    /// Honest placeholder when the caller supplies no foreign
+    /// lessons: byte-identical to `off` (mode `Off`, empty store)
+    /// but logged as its own arm;
+    /// [`PilotReport::placebo_placeholder`] says so. The store API
+    /// has no "foreign family" selector (lessons carry
     /// scope/trigger, no family), so foreign content must arrive
     /// pre-selected in [`PilotOpts::placebo_lessons`].
     Placebo,
@@ -845,6 +852,10 @@ pub struct PilotOpts {
     /// Foreign-family lessons for the placebo arm, pre-selected by
     /// the caller (see [`PilotArm::Placebo`]). Empty = placeholder
     /// placebo, byte-identical to `off` and flagged as such.
+    /// Supplied lessons are cloned through
+    /// [`token_matched_placebo_lessons`] at seeding time (count and
+    /// text length matched to [`Self::frozen_lessons`], `force`
+    /// set) — the caller's copies are never mutated.
     pub placebo_lessons: Vec<Lesson>,
 }
 
@@ -876,6 +887,60 @@ impl PilotOpts {
     pub fn placebo_is_placeholder(&self) -> bool {
         self.arms.contains(&PilotArm::Placebo) && self.placebo_lessons.is_empty()
     }
+}
+
+/// Build the forced, token-matched placebo set (pc24, Opus R4 Q4:
+/// "force-inject foreign lessons, bypassing the scope gate, with a
+/// token count matched to frozen").
+///
+/// Documented heuristic — order-of-magnitude matching, not exact
+/// per-task equality:
+///
+/// - every returned lesson is a clone with `force = true` (the
+///   caller's lessons are never mutated);
+/// - **count:** at most as many lessons as the frozen pool
+///   (`min(placebo.len(), frozen.len())`); a smaller placebo pool
+///   stays smaller (lessons are never invented);
+/// - **length:** total frozen text chars divided by that count is
+///   the per-lesson cap; each selected placebo text longer than
+///   the cap is truncated (on a char boundary) to the cap. Texts
+///   at or below the cap keep their raw text — no filler padding,
+///   so a short placebo pool can undershoot the frozen total;
+/// - the frozen reference is the **pooled** frozen set handed to
+///   the pilot (all selected families), not a per-task
+///   scope-eligible subset — the runner has no per-task lesson
+///   split, so "matched" means same order of magnitude overall;
+/// - with no frozen lessons (or a zero-char frozen pool) the raw
+///   placebo texts pass through unchanged (still forced).
+///
+/// Matching is by characters, not tokenizer tokens — the store's
+/// own budgets are char-based, so this is the unit that binds.
+#[must_use]
+pub fn token_matched_placebo_lessons(placebo: &[Lesson], frozen: &[Lesson]) -> Vec<Lesson> {
+    let mut out: Vec<Lesson> = placebo
+        .iter()
+        .cloned()
+        .map(|mut l| {
+            l.force = true;
+            l
+        })
+        .collect();
+    if frozen.is_empty() || out.is_empty() {
+        return out;
+    }
+    let frozen_chars: usize = frozen.iter().map(|l| l.text.chars().count()).sum();
+    let target_count = out.len().min(frozen.len());
+    if target_count == 0 || frozen_chars == 0 {
+        return out;
+    }
+    let per_lesson_cap = (frozen_chars / target_count).max(1);
+    out.truncate(target_count);
+    for lesson in &mut out {
+        if lesson.text.chars().count() > per_lesson_cap {
+            lesson.text = lesson.text.chars().take(per_lesson_cap).collect();
+        }
+    }
+    out
 }
 
 /// One `(arm, task, seed)` pilot run, in execution order.
@@ -1020,6 +1085,18 @@ impl PilotReport {
     #[must_use]
     pub fn to_json(&self) -> serde_json::Value {
         let arm_json = |a: &PilotArm| a.as_str();
+        let force_eligible: usize = self
+            .records
+            .iter()
+            .filter(|r| r.arm == PilotArm::Placebo)
+            .map(|r| r.eligible_lessons)
+            .sum();
+        let force_included: usize = self
+            .records
+            .iter()
+            .filter(|r| r.arm == PilotArm::Placebo)
+            .map(|r| r.included_lessons)
+            .sum();
         serde_json::json!({
             "rig": "pilot-paired-v1",
             "provider_mode": self.provider_label,
@@ -1031,6 +1108,11 @@ impl PilotReport {
                 "seed": self.bootstrap_seed,
             },
             "placebo_placeholder": self.placebo_placeholder,
+            "force_placebo": {
+                "placeholder": self.placebo_placeholder,
+                "eligible_lessons": force_eligible,
+                "included_lessons": force_included,
+            },
             "notes": self.notes,
             "records": self.records.iter().map(|r| {
                 serde_json::json!({
@@ -1244,7 +1326,22 @@ where
                     seed_lessons(&memory_store, &opts.frozen_lessons, "frozen", &mut notes)
                 }
                 PilotArm::Placebo if placebo_supplied => {
-                    seed_lessons(&memory_store, &opts.placebo_lessons, "placebo", &mut notes)
+                    // pc24: placebo lessons are seeded forced +
+                    // token-matched to the frozen pool, so the
+                    // scope/probation gates cannot silently turn
+                    // this arm into a second `off` (the pre-pc24
+                    // large-pilot failure: 0 foreign inclusions).
+                    // Budget, stale-scope and trigger gates still
+                    // apply in the agent (see lessons "Force").
+                    let matched =
+                        token_matched_placebo_lessons(&opts.placebo_lessons, &opts.frozen_lessons);
+                    notes.push(format!(
+                        "placebo force: seeded {} token-matched force lesson(s) \
+                         (force=true; scope+probation bypassed, \
+                         budget/stale/trigger still apply)",
+                        matched.len()
+                    ));
+                    seed_lessons(&memory_store, &matched, "placebo", &mut notes)
                 }
                 _ => {}
             }
@@ -1480,11 +1577,14 @@ fn leading_indicators(records: &[PilotRecord], arms: &[PilotArm]) -> Vec<Leading
 /// Arms: `off` = lesson store disabled; `frozen` = the injected
 /// train lessons ([`PilotOpts::frozen_lessons`]) pre-written into
 /// the fresh store, mode read-only; `placebo` = the injected
-/// foreign lessons ([`PilotOpts::placebo_lessons`]) read-only, or
-/// — when none are supplied — the honest placeholder that is
-/// byte-identical to `off` but logged as its own arm and flagged
-/// in the report. The store API offers no foreign-family selector,
-/// so foreign content must be pre-selected by the caller.
+/// foreign lessons ([`PilotOpts::placebo_lessons`]) read-only,
+/// seeded forced + token-matched to the frozen pool (pc24,
+/// [`token_matched_placebo_lessons`]) so they really inject
+/// despite scope/probation mismatch, or — when none are supplied
+/// — the honest placeholder that is byte-identical to `off` but
+/// logged as its own arm and flagged in the report. The store
+/// API offers no foreign-family selector, so foreign content
+/// must be pre-selected by the caller.
 ///
 /// `make_provider` is called once per run with `(task, arm, seed)`;
 /// this function constructs no provider and makes no network calls
@@ -1618,6 +1718,36 @@ where
              no foreign lessons supplied (PilotOpts::placebo_lessons empty)"
                 .to_owned(),
         );
+    } else if arms.contains(&PilotArm::Placebo) {
+        // pc24 report disclosure: the forced-placebo injection
+        // numbers next to the frozen leading indicator, so a
+        // placebo arm that still injects 0 (e.g. every foreign
+        // scope stale in the test workspaces) is visible in the
+        // notes instead of masquerading as an off twin.
+        let matched = token_matched_placebo_lessons(&opts.placebo_lessons, &opts.frozen_lessons);
+        let placebo_chars: usize = matched.iter().map(|l| l.text.chars().count()).sum();
+        let frozen_chars: usize = opts
+            .frozen_lessons
+            .iter()
+            .map(|l| l.text.chars().count())
+            .sum();
+        let placebo_records: Vec<&PilotRecord> = records
+            .iter()
+            .filter(|r| r.arm == PilotArm::Placebo)
+            .collect();
+        let eligible: usize = placebo_records.iter().map(|r| r.eligible_lessons).sum();
+        let included: usize = placebo_records.iter().map(|r| r.included_lessons).sum();
+        notes.push(format!(
+            "force-placebo: seeded={} forced lesson(s) \
+             placebo_chars={placebo_chars} frozen_chars={frozen_chars} \
+             frozen_lessons={}; eligible_lessons={eligible} \
+             included_lessons={included} over {} placebo record(s) \
+             (force bypasses scope+probation only; \
+             budget/stale/trigger still apply)",
+            matched.len(),
+            opts.frozen_lessons.len(),
+            placebo_records.len()
+        ));
     }
     let leading = leading_indicators(&records, &arms);
     (
@@ -2086,5 +2216,178 @@ mod tests {
         assert_eq!(report.records[0].completion_tokens, Some(20));
         assert_eq!(outcome.budget_used, 120, "{outcome:?}");
         assert!(outcome.budget_exceeded, "{outcome:?}");
+    }
+
+    fn foreign_lesson(text: &str, scope: &str) -> Lesson {
+        let mut lesson = Lesson::new(
+            text.to_owned(),
+            primecortex_memory::LessonProvenance::verified(
+                "foreign-trace",
+                "foreign-session",
+                1_700_000_000,
+            ),
+        );
+        lesson.scope_glob = scope.to_owned();
+        lesson.trigger = primecortex_memory::LessonTrigger::TaskStart;
+        lesson
+    }
+
+    #[test]
+    fn token_matched_placebo_caps_count_truncates_and_forces() {
+        let placebo = vec![
+            foreign_lesson(&"p".repeat(100), "*.sql"),
+            foreign_lesson(&"q".repeat(10), "*.sql"),
+            foreign_lesson(&"r".repeat(100), "*.sql"),
+        ];
+        let frozen = vec![
+            foreign_lesson(&"f".repeat(20), ""),
+            foreign_lesson(&"g".repeat(40), ""),
+        ];
+        let matched = token_matched_placebo_lessons(&placebo, &frozen);
+        assert_eq!(matched.len(), 2, "count capped at the frozen count");
+        assert!(matched.iter().all(|l| l.force), "every lesson forced");
+        assert!(
+            placebo.iter().all(|l| !l.force),
+            "caller copies are never mutated"
+        );
+        // Frozen total 60 chars over 2 lessons = 30-char cap: the
+        // long text truncates, the short one keeps its raw text.
+        assert_eq!(matched[0].text.chars().count(), 30);
+        assert_eq!(matched[1].text, "q".repeat(10), "short text stays raw");
+
+        // No frozen reference: raw texts pass through (forced).
+        let raw = token_matched_placebo_lessons(&placebo, &[]);
+        assert_eq!(raw.len(), 3);
+        assert!(raw.iter().all(|l| l.force));
+        assert_eq!(raw[0].text.chars().count(), 100);
+
+        assert!(token_matched_placebo_lessons(&[], &frozen).is_empty());
+    }
+
+    #[tokio::test]
+    async fn pilot_force_placebo_actually_injects_unlike_frozen_control() {
+        // The pre-pc24 large-pilot failure, reproduced fake/local:
+        // a foreign lesson whose scope (`*.sql`) never matches the
+        // manifest task's paths injected ZERO times as frozen and
+        // as (unforced) placebo seed. With pc24 forcing, the
+        // placebo arm must include it (> 0) while the identical
+        // frozen control stays at 0, and the config hash must
+        // differ from `off` (read-only forced store vs disabled).
+        let task = manifest_task();
+        let frozen_control = foreign_lesson("FROZENCONTROL foreign advice text", "*.sql");
+        let placebo_foreign = foreign_lesson("PLACEBO foreign advice text", "*.sql");
+        assert!(!placebo_foreign.force, "caller supplies it unforced");
+        let opts = PilotOpts {
+            arms: PilotArm::all().to_vec(),
+            seeds: vec![1],
+            bootstrap_resamples: 200,
+            frozen_lessons: vec![frozen_control],
+            placebo_lessons: vec![placebo_foreign],
+            ..PilotOpts::default()
+        };
+        let factory = |_t: &SuiteTask, _arm: PilotArm, _seed: u64| -> Arc<dyn Provider> {
+            Arc::new(UsageFakeProvider::new(Some(10), Some(5)))
+        };
+        let report = run_pilot_paired(
+            std::slice::from_ref(&task),
+            &opts,
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            factory,
+        )
+        .await;
+        assert!(!report.placebo_placeholder, "supplied placebo is real");
+        let off = report.records_for_arm(PilotArm::Off);
+        let placebo = report.records_for_arm(PilotArm::Placebo);
+        let frozen = report.records_for_arm(PilotArm::Frozen);
+        assert_eq!(off.len(), 1);
+        assert_eq!(placebo.len(), 1);
+        assert_eq!(frozen.len(), 1);
+        assert_eq!(off[0].included_lessons, 0, "off injects nothing");
+        assert_eq!(
+            frozen[0].included_lessons, 0,
+            "unforced scope-mismatched control stays filtered: {:?}",
+            frozen[0]
+        );
+        assert!(
+            placebo[0].eligible_lessons >= 1,
+            "force lesson reaches injection consideration: {:?}",
+            placebo[0]
+        );
+        assert!(
+            placebo[0].included_lessons >= 1,
+            "force placebo really injects (was 0 before pc24): {:?}",
+            placebo[0]
+        );
+        assert!(
+            !placebo[0].config_hash.is_empty(),
+            "placebo trace carries a config hash"
+        );
+        assert_ne!(
+            placebo[0].config_hash, off[0].config_hash,
+            "forced read-only placebo store hashes differently from off"
+        );
+        assert!(
+            report.notes.iter().any(|n| n.contains("force-placebo:")
+                && n.contains("included_lessons=1")
+                && n.contains("eligible_lessons=1")),
+            "report notes disclose force-placebo numbers: {:?}",
+            report.notes
+        );
+        let json = report.to_json();
+        assert_eq!(json["force_placebo"]["included_lessons"], 1, "{json}");
+        assert_eq!(json["force_placebo"]["eligible_lessons"], 1, "{json}");
+        assert_eq!(json["force_placebo"]["placeholder"], false, "{json}");
+    }
+
+    #[tokio::test]
+    async fn pilot_force_placebo_respects_per_event_top_k_cap() {
+        // Force bypasses scope/probation only: the agent's
+        // per-event top-k cap (3) still binds, so ten seeded force
+        // lessons include at most 3 in the single turn-start event
+        // of this text-only fake run.
+        let task = manifest_task();
+        let placebo_lessons: Vec<Lesson> = (0..10)
+            .map(|i| {
+                foreign_lesson(
+                    &format!("force placebo lesson {i} {}", "x".repeat(30)),
+                    "*.sql",
+                )
+            })
+            .collect();
+        let frozen_lessons: Vec<Lesson> = (0..10)
+            .map(|i| foreign_lesson(&format!("frozen lesson {i} {}", "y".repeat(30)), ""))
+            .collect();
+        let opts = PilotOpts {
+            arms: vec![PilotArm::Placebo],
+            seeds: vec![1],
+            bootstrap_resamples: 200,
+            frozen_lessons,
+            placebo_lessons,
+            ..PilotOpts::default()
+        };
+        let factory = |_t: &SuiteTask, _arm: PilotArm, _seed: u64| -> Arc<dyn Provider> {
+            Arc::new(UsageFakeProvider::new(Some(10), Some(5)))
+        };
+        let report = run_pilot_paired(
+            std::slice::from_ref(&task),
+            &opts,
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            factory,
+        )
+        .await;
+        let placebo = report.records_for_arm(PilotArm::Placebo);
+        assert_eq!(placebo.len(), 1);
+        assert!(
+            placebo[0].included_lessons >= 1,
+            "force placebo injects: {:?}",
+            placebo[0]
+        );
+        assert!(
+            placebo[0].included_lessons <= 3,
+            "per-event top-k cap binds force lessons too: {:?}",
+            placebo[0]
+        );
     }
 }

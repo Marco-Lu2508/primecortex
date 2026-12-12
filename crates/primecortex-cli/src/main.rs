@@ -5411,6 +5411,13 @@ struct PilotCliOpts {
     seeds: usize,
     budget_tokens: u64,
     out: PathBuf,
+    /// `--pilot-keep` (pc24): run only the hidden tasks the
+    /// screening report kept, instead of the `--pilot-tasks`
+    /// round-robin selection.
+    keep: bool,
+    /// `--pilot-keep-report PATH`: screening report to read the
+    /// keep list from. `None` = `./screen-report.json` in the cwd.
+    keep_report: Option<PathBuf>,
 }
 
 /// Report path derived from the records path: `pilot-report.json`
@@ -5420,6 +5427,41 @@ fn pilot_report_path_for(out: &Path) -> PathBuf {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join("pilot-report.json"),
         _ => PathBuf::from("pilot-report.json"),
     }
+}
+
+/// Screening report `--pilot-keep` reads: the explicit
+/// `--pilot-keep-report` path, else `./screen-report.json` in the
+/// cwd (pc24 spec; note `--screen` writes its report next to
+/// `--pilot-out`, so a non-default `--pilot-out` needs the
+/// explicit flag to point at it).
+fn pilot_keep_report_path(explicit: Option<&Path>) -> PathBuf {
+    match explicit {
+        Some(p) => p.to_path_buf(),
+        None => PathBuf::from("screen-report.json"),
+    }
+}
+
+/// Kept task ids from a parsed screening report (`ScreenReport`
+/// JSON: `tasks[]` with string `id` and boolean `keep`), in
+/// report order. Malformed shapes are honest errors naming the
+/// offending entry — a keep list is never guessed.
+fn pilot_keep_ids_from_report(value: &serde_json::Value) -> Result<Vec<String>, String> {
+    let tasks = value["tasks"]
+        .as_array()
+        .ok_or_else(|| "missing `tasks` array".to_owned())?;
+    let mut ids = Vec::new();
+    for (i, task) in tasks.iter().enumerate() {
+        let id = task["id"]
+            .as_str()
+            .ok_or_else(|| format!("tasks[{i}] has no string `id`"))?;
+        let keep = task["keep"]
+            .as_bool()
+            .ok_or_else(|| format!("tasks[{i}] ({id}) has no boolean `keep`"))?;
+        if keep {
+            ids.push(id.to_owned());
+        }
+    }
+    Ok(ids)
 }
 
 /// Enumerate every lesson in a train store. The memory API has no
@@ -5499,6 +5541,15 @@ fn pilot_all_lessons(store: &primecortex_memory::MemoryStore) -> Vec<primecortex
 /// warning. Exit 0 only when the report was written without a
 /// budget abort.
 ///
+/// `--pilot-keep [--pilot-keep-report PATH]` (pc24): instead of
+/// the `--pilot-tasks` round-robin, run exactly the hidden tasks
+/// the screening report kept (default `./screen-report.json`).
+/// The keep list is resolved before any provider is built; a
+/// missing/malformed report (or one keeping 0 tasks) is an
+/// honest error exit before anything runs. Placebo lessons are
+/// seeded forced + token-matched to the frozen pool (pc24), so
+/// the placebo arm really injects foreign lessons.
+///
 /// Stall/keepalive/verify/shared-target (PROOF-DESIGN §6): stall
 /// shadow is enforced through the existing env wiring
 /// (`PRIMECORTEX_STALL_MODE=shadow` is set in this process before
@@ -5518,6 +5569,52 @@ async fn cmd_eval_bench_pilot(
     use primecortex_eval::suite::{PilotArm, PilotOpts, run_pilot_paired_budgeted};
     use primecortex_memory::lessons::{LessonStoreMode, lesson_store_snapshot_hash};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    // --pilot-keep (pc24): resolve the screening keep list FIRST,
+    // before any provider is built or run starts, so a missing or
+    // malformed report fails honestly and cheaply instead of
+    // after a train phase. Default path: ./screen-report.json.
+    let mut keep_ids: Vec<String> = Vec::new();
+    let mut keep_report_used: Option<PathBuf> = None;
+    if pilot.keep {
+        let path = pilot_keep_report_path(pilot.keep_report.as_deref());
+        if !path.exists() {
+            return Err(anyhow::anyhow!(
+                "--pilot-keep: screening report not found at {} — run \
+                 `eval bench --pilot --screen` first (it writes \
+                 screen-report.json next to --pilot-out) or pass \
+                 --pilot-keep-report PATH",
+                path.display()
+            ));
+        }
+        let text = std::fs::read_to_string(&path).map_err(|e| {
+            anyhow::anyhow!(
+                "--pilot-keep: cannot read screening report {}: {e}",
+                path.display()
+            )
+        })?;
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+            anyhow::anyhow!(
+                "--pilot-keep: screening report {} is not valid JSON: {e}",
+                path.display()
+            )
+        })?;
+        keep_ids = pilot_keep_ids_from_report(&value).map_err(|e| {
+            anyhow::anyhow!(
+                "--pilot-keep: invalid screening report {}: {e}",
+                path.display()
+            )
+        })?;
+        if keep_ids.is_empty() {
+            return Err(anyhow::anyhow!(
+                "--pilot-keep: screening report {} keeps 0 tasks — nothing \
+                 to run (re-run --screen; kept tasks need off <= 2/3 and \
+                 a full oracle pass)",
+                path.display()
+            ));
+        }
+        keep_report_used = Some(path);
+    }
 
     // Stall shadow first (existing env wiring, see fn docs).
     let stall_env_before = std::env::var("PRIMECORTEX_STALL_MODE").ok();
@@ -5588,35 +5685,83 @@ async fn cmd_eval_bench_pilot(
     let tools = registry();
 
     // Test-task selection: round-robin over families (first test
-    // instance per family first), deterministic in bank order.
+    // instance per family first), deterministic in bank order —
+    // or, with --pilot-keep (pc24), exactly the hidden variants
+    // the screening report kept (report order; ids that resolve
+    // to no hidden test task are noted and skipped, and
+    // `--pilot-tasks` is ignored in keep mode).
     let bank = primecortex_eval::builtin_taskbank();
     let mut test_bank: Vec<primecortex_eval::TaskBankTask> = Vec::new();
-    let mut round = 0usize;
-    while test_bank.len() < pilot.tasks {
-        let mut progressed = false;
-        for family in primecortex_eval::TaskFamily::all() {
-            let fam_tests: Vec<&primecortex_eval::TaskBankTask> = bank
+    if pilot.keep {
+        notes.push(format!(
+            "pilot-keep: {} kept task id(s) from {}; --pilot-tasks={} \
+             ignored in keep mode (the screening report is authoritative)",
+            keep_ids.len(),
+            keep_report_used
+                .as_ref()
+                .map_or("<none>".to_owned(), |p| p.display().to_string()),
+            pilot.tasks
+        ));
+        let mut unknown: Vec<String> = Vec::new();
+        for id in &keep_ids {
+            let found = bank
                 .iter()
-                .filter(|t| t.family == family && t.split == primecortex_eval::TaskSplit::Test)
-                .collect();
-            if let Some(task) = fam_tests.get(round)
-                && test_bank.len() < pilot.tasks
-            {
-                test_bank.push((*task).clone());
-                progressed = true;
+                .filter(|t| t.split == primecortex_eval::TaskSplit::Test)
+                .find_map(|t| {
+                    let hidden = t.hidden_variant();
+                    (hidden.id == *id).then_some(hidden)
+                });
+            match found {
+                Some(task) => test_bank.push(task),
+                None => unknown.push(id.clone()),
             }
         }
-        if !progressed {
-            break;
+        if !unknown.is_empty() {
+            notes.push(format!(
+                "pilot-keep: {} report id(s) resolve to no hidden test \
+                 task, skipped: {}",
+                unknown.len(),
+                unknown.join(",")
+            ));
         }
-        round += 1;
-    }
-    if test_bank.len() < pilot.tasks {
-        notes.push(format!(
-            "pilot: requested {} test tasks, bank test split provides only {} (capped)",
-            pilot.tasks,
-            test_bank.len()
-        ));
+        if test_bank.is_empty() {
+            return Err(anyhow::anyhow!(
+                "--pilot-keep: none of the {} kept id(s) in {} resolve to \
+                 hidden test tasks — nothing to run",
+                keep_ids.len(),
+                keep_report_used
+                    .as_ref()
+                    .map_or("<none>".to_owned(), |p| p.display().to_string())
+            ));
+        }
+    } else {
+        let mut round = 0usize;
+        while test_bank.len() < pilot.tasks {
+            let mut progressed = false;
+            for family in primecortex_eval::TaskFamily::all() {
+                let fam_tests: Vec<&primecortex_eval::TaskBankTask> = bank
+                    .iter()
+                    .filter(|t| t.family == family && t.split == primecortex_eval::TaskSplit::Test)
+                    .collect();
+                if let Some(task) = fam_tests.get(round)
+                    && test_bank.len() < pilot.tasks
+                {
+                    test_bank.push((*task).clone());
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+            round += 1;
+        }
+        if test_bank.len() < pilot.tasks {
+            notes.push(format!(
+                "pilot: requested {} test tasks, bank test split provides only {} (capped)",
+                pilot.tasks,
+                test_bank.len()
+            ));
+        }
     }
     let mut selected_families: Vec<primecortex_eval::TaskFamily> = Vec::new();
     for task in &test_bank {
@@ -5744,6 +5889,26 @@ async fn cmd_eval_bench_pilot(
             break;
         }
     }
+    // pc24: the placebo arm seeds forced + token-matched lessons
+    // (the runner re-applies the same matching at seeding time;
+    // applying it here too keeps the CLI report counts/chars the
+    // matched ones). Source family selection is unchanged: the
+    // first family outside the test selection, trained above.
+    let placebo_raw_chars: usize = placebo_lessons.iter().map(|l| l.text.chars().count()).sum();
+    let frozen_chars: usize = frozen_lessons.iter().map(|l| l.text.chars().count()).sum();
+    placebo_lessons =
+        primecortex_eval::suite::token_matched_placebo_lessons(&placebo_lessons, &frozen_lessons);
+    let placebo_matched_chars: usize = placebo_lessons.iter().map(|l| l.text.chars().count()).sum();
+    notes.push(format!(
+        "placebo force (pc24): token-matched {} foreign lesson(s) from {:?} \
+         to the frozen pool (placebo_chars {placebo_raw_chars} -> \
+         {placebo_matched_chars}, frozen_chars {frozen_chars}, \
+         frozen_lessons {}); seeded with force=true — scope+probation \
+         gates bypassed, budget/stale/trigger still apply",
+        placebo_lessons.len(),
+        placebo_family,
+        frozen_lessons.len()
+    ));
     let train_tokens_used = budget_used;
     let train_snapshot_hash = lesson_store_snapshot_hash(&frozen_lessons);
     notes.push(format!(
@@ -5777,8 +5942,12 @@ async fn cmd_eval_bench_pilot(
     notes.push(
         "placebo limitation: run_pilot_paired takes one pooled placebo_lessons \
          set (not per-task rotated); the source above is foreign to every \
-         selected test task, but lesson scope/trigger decides injection, not \
-         family membership"
+         selected test task. Since pc24 those lessons are seeded force=true \
+         + token-matched to the frozen pool: the scope and probation gates \
+         are bypassed, but budget, the stale-scope check and the trigger \
+         filter still decide injection — a foreign lesson whose literal \
+         scope directory is absent in a test workspace stays stale-blocked \
+         (visible in the force-placebo eligible/included numbers)"
             .to_owned(),
     );
 
@@ -5901,6 +6070,11 @@ async fn cmd_eval_bench_pilot(
         "placebo_lessons": placebo_lessons.len(),
         "placebo_source_family": placebo_family.map(|f| f.as_str()),
         "placebo_placeholder": placebo_placeholder,
+        "pilot_keep": pilot.keep,
+        "keep_report": keep_report_used
+            .as_ref()
+            .map(|p| p.display().to_string()),
+        "keep_tasks": keep_ids,
         "notes": notes,
     });
 
@@ -6079,6 +6253,8 @@ async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
     // numeric values exit 2 here, before any run starts.
     let mut pilot = false;
     let mut screen = false;
+    let mut pilot_keep = false;
+    let mut pilot_keep_report: Option<PathBuf> = None;
     let mut pilot_tasks: usize = 3;
     let mut pilot_seeds: usize = 3;
     let mut pilot_budget_tokens: u64 = 0;
@@ -6095,6 +6271,22 @@ async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
                 // implies --pilot (the bench --pilot --screen form).
                 screen = true;
                 pilot = true;
+            }
+            "--pilot-keep" => {
+                // Keep-mode runs only screening survivors; like
+                // --screen it implies --pilot (pc24).
+                pilot_keep = true;
+                pilot = true;
+            }
+            "--pilot-keep-report" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => pilot_keep_report = Some(PathBuf::from(v)),
+                    None => {
+                        eprintln!("invalid --pilot-keep-report (expected a path)");
+                        std::process::exit(2);
+                    }
+                }
             }
             "--pilot-tasks" => {
                 i += 1;
@@ -6186,6 +6378,8 @@ async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
                     }
                 } else if let Some(v) = other.strip_prefix("--pilot-out=") {
                     pilot_out = PathBuf::from(v);
+                } else if let Some(v) = other.strip_prefix("--pilot-keep-report=") {
+                    pilot_keep_report = Some(PathBuf::from(v));
                 } else {
                     rest.push(other.to_owned());
                 }
@@ -6204,6 +6398,8 @@ async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
             seeds: pilot_seeds,
             budget_tokens: pilot_budget_tokens,
             out: pilot_out,
+            keep: pilot_keep,
+            keep_report: pilot_keep_report,
         };
         if screen {
             return cmd_eval_bench_screen(flags, &profile_name, pilot_opts).await;
@@ -6321,7 +6517,7 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   rollback [--session ID] [--latest|<checkpoint-id>] [--cwd DIR]   (list/restore filesystem checkpoints)\n\
   eval|bench [--external] [--probe-only]|serve [--acp] [...flags]|acp [...flags]   (ACP stdio server; Dirigent launches `serve --acp`; bench --probe-only reports installed/not-installed per harness and exits 0)\n\
   eval bench [--held-out] [--profile rich|minimal|bash-only] [--json] [--fake]   (artifact-state bench rig v2: fresh temp workspace per scenario, file-state checks only; default train split only, --held-out adds heldout reported separately; profiles filter the scenario toolset; unknown profile exits 2)\n\
-  eval bench --pilot [--pilot-tasks N] [--pilot-seeds N] [--pilot-budget-tokens N] [--pilot-out PATH] [--model M] [--provider P] [--fake]   (paired learning proof: per-family train phase in ReadWrite, frozen lesson store, arms off/placebo/frozen over test tasks; hard total token budget (0=unlimited+warning), stall shadow enforced; writes JSONL records to --pilot-out (default pilot-records.jsonl) + pilot-report.json next to it; exit 2 on budget_exceeded; --screen instead screens hidden-checker variants of the test split (off x3 + oracle x2, no train phase) and prints the ScreenReport JSON to stdout + screen-report.json next to --pilot-out)\n\
+  eval bench --pilot [--pilot-tasks N] [--pilot-seeds N] [--pilot-budget-tokens N] [--pilot-out PATH] [--pilot-keep] [--pilot-keep-report PATH] [--model M] [--provider P] [--fake]   (paired learning proof: per-family train phase in ReadWrite, frozen lesson store, arms off/placebo/frozen over test tasks; hard total token budget (0=unlimited+warning), stall shadow enforced; writes JSONL records to --pilot-out (default pilot-records.jsonl) + pilot-report.json next to it; exit 2 on budget_exceeded; --screen instead screens hidden-checker variants of the test split (off x3 + oracle x2, no train phase) and prints the ScreenReport JSON to stdout + screen-report.json next to --pilot-out; --pilot-keep instead runs only the hidden tasks kept in the screening report (default ./screen-report.json, override --pilot-keep-report; missing report = honest error before any run) and seeds the placebo arm with forced, token-matched foreign lessons)\n\
   telegram [--fake] [--data-dir DIR] [--cwd DIR] [--model M] [--approve-all|--deny-gated]   (Telegram bot gateway: long-poll getUpdates, mandatory PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS allowlist, token only from PRIMECORTEX_TELEGRAM_BOT_TOKEN; Ctrl-C stops)\n\
 Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_PROVIDER, PRIMECORTEX_REASONING, PRIMECORTEX_DATA_DIR, PRIMECORTEX_CONFIG, PRIMECORTEX_ROLE, PRIMECORTEX_MAX_CONTEXT_TOKENS, PRIMECORTEX_KEEP_RECENT, PRIMECORTEX_EMBEDDER, PRIMECORTEX_EMBEDDING_MODEL, PRIMECORTEX_PERSONALITY, PRIMECORTEX_PERSONALITY_FILE, PRIMECORTEX_LEARNING (0=off), PRIMECORTEX_EFFECT_LEDGER (0=off), PRIMECORTEX_PAGE_BUDGET, PRIMECORTEX_PROFILE (rich|minimal|bash-only), PRIMECORTEX_TELEGRAM_BOT_TOKEN, PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS, PRIMECORTEX_TELEGRAM_API_BASE, PRIMECORTEX_TRIFECTA=off|confirm|block (lethal-trifecta egress policy; --approve-all is explicit riskier opt-in), AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION";
 #[tokio::main]
@@ -7078,6 +7274,180 @@ mod eval_bench_tests {
         .expect("written report parses");
         assert_eq!(written["rig"], "screen-tasks-v1", "{written}");
         assert_eq!(written["task_count"], 2, "{written}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pilot_keep_ids_parse_screen_report_shape() {
+        let value = serde_json::json!({
+            "rig": "screen-tasks-v1",
+            "tasks": [
+                {"id": "a:hidden", "keep": true},
+                {"id": "b:hidden", "keep": false},
+                {"id": "c:hidden", "keep": true},
+            ],
+        });
+        assert_eq!(
+            super::pilot_keep_ids_from_report(&value).expect("kept ids"),
+            ["a:hidden", "c:hidden"]
+        );
+        let err = super::pilot_keep_ids_from_report(&serde_json::json!({}))
+            .expect_err("missing tasks array must error");
+        assert!(err.contains("tasks"), "{err}");
+        let err = super::pilot_keep_ids_from_report(&serde_json::json!({
+            "tasks": [{"id": "a:hidden"}]
+        }))
+        .expect_err("missing keep flag must error");
+        assert!(err.contains("keep"), "{err}");
+        assert_eq!(
+            super::pilot_keep_report_path(None),
+            std::path::PathBuf::from("screen-report.json"),
+            "default keep report is ./screen-report.json"
+        );
+        assert_eq!(
+            super::pilot_keep_report_path(Some(std::path::Path::new("elsewhere/r.json"))),
+            std::path::PathBuf::from("elsewhere/r.json")
+        );
+    }
+
+    /// Spawn `eval bench --pilot --pilot-keep --fake` with cwd =
+    /// `root` (so the default `./screen-report.json` resolves
+    /// there), 1 seed, generous budget. Fixture/missing variants
+    /// differ only in whether the caller wrote the report first.
+    fn run_pilot_keep_spawn(root: &std::path::Path) -> std::process::Output {
+        let mut cmd = std::process::Command::new(bin());
+        cmd.env_remove("PRIMECORTEX_API_KEY")
+            .env_remove("PRIMECORTEX_DATA_DIR")
+            .env_remove("PRIMECORTEX_CONFIG")
+            .env_remove("PRIMECORTEX_STALL_MODE")
+            .env_remove("PRIMECORTEX_CACHE_KEEPALIVE")
+            .env_remove("PRIMECORTEX_VERIFY_FILTER")
+            .env_remove("PRIMECORTEX_SHARED_CARGO_TARGET")
+            .current_dir(root)
+            .args(["eval", "bench", "--fake", "--data-dir"])
+            .arg(root.join("data"))
+            .args([
+                "--pilot",
+                "--pilot-keep",
+                "--pilot-tasks",
+                "3",
+                "--pilot-seeds",
+                "1",
+                "--pilot-budget-tokens",
+                "1000000",
+                "--pilot-out",
+            ])
+            .arg(root.join("records.jsonl"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        cmd.output()
+            .expect("spawn primecortex eval bench --pilot-keep")
+    }
+
+    #[test]
+    fn eval_bench_pilot_keep_missing_report_is_honest_error() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("pc-pilot-keep-missing-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("fixture root");
+        // No screen-report.json in the cwd: the run must fail
+        // honestly (naming the missing file + the --screen hint)
+        // before writing anything.
+        let out = run_pilot_keep_spawn(&root);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            !out.status.success(),
+            "--pilot-keep without a screening report must fail, stdout: {} stderr: {stderr}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(stderr.contains("--pilot-keep"), "{stderr}");
+        assert!(stderr.contains("screen-report.json"), "{stderr}");
+        assert!(
+            stderr.contains("--screen"),
+            "error must hint at running --screen first: {stderr}"
+        );
+        assert!(
+            !root.join("records.jsonl").exists(),
+            "no records written on the honest-error path"
+        );
+        assert!(
+            !root.join("pilot-report.json").exists(),
+            "no pilot report written on the honest-error path"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn eval_bench_pilot_keep_runs_only_kept_hidden_tasks() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("pc-pilot-keep-fixture-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("fixture root");
+        let hidden_ids: Vec<String> = primecortex_eval::builtin_taskbank()
+            .iter()
+            .filter(|t| t.split == primecortex_eval::TaskSplit::Test)
+            .map(|t| t.hidden_variant().id)
+            .collect();
+        let kept = hidden_ids[0].clone();
+        let dropped = hidden_ids[1].clone();
+        let fixture = serde_json::json!({
+            "rig": "screen-tasks-v1",
+            "tasks": [
+                {"id": kept, "keep": true},
+                {"id": dropped, "keep": false},
+            ],
+        });
+        std::fs::write(
+            root.join("screen-report.json"),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&fixture).expect("fixture json")
+            ),
+        )
+        .expect("fixture screen report");
+        let out = run_pilot_keep_spawn(&root);
+        assert!(
+            out.status.success(),
+            "pilot-keep --fake must exit 0, stdout: {} stderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("pilot-report.json")).expect("report written"),
+        )
+        .expect("report parses");
+        // Only the kept hidden task ran — the dropped id and the
+        // --pilot-tasks=3 selection are both absent.
+        assert_eq!(
+            parsed["tasks"],
+            serde_json::json!([kept]),
+            "keep mode runs only kept tasks: {parsed}"
+        );
+        assert_eq!(parsed["pilot_keep"], true, "{parsed}");
+        assert_eq!(parsed["keep_tasks"], serde_json::json!([kept]), "{parsed}");
+        assert_eq!(
+            parsed["records_count"], 3,
+            "1 kept task x 1 seed x 3 arms: {parsed}"
+        );
+        let records_text =
+            String::from_utf8_lossy(&std::fs::read(root.join("records.jsonl")).expect("records"))
+                .into_owned();
+        for line in records_text.lines().filter(|l| !l.trim().is_empty()) {
+            let record: serde_json::Value = serde_json::from_str(line).expect("record parses");
+            assert_eq!(record["task"], kept, "only the kept task ran: {record}");
+        }
+        let notes = parsed["notes"].as_array().expect("notes");
+        assert!(
+            notes.iter().any(|n| n
+                .as_str()
+                .is_some_and(|s| s.contains("placebo force (pc24)"))),
+            "report notes disclose the forced-placebo seeding: {parsed}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

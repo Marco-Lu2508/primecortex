@@ -5281,6 +5281,13 @@ impl Agent {
     /// shadow rows, and render the admitted top-k through the shared
     /// [`append_lesson_injections`] tail (400-char block cap, global
     /// budget via [`plan_injection_budget`], kind `lesson` plan rows).
+    /// Force semantics (pc24, exact): a `force` lesson bypasses the
+    /// scope match (the store returns it for every path) and the
+    /// probation gate below — and nothing else. The trigger filter
+    /// still applies, and the stale-scope check still runs first: a
+    /// force lesson whose literal scope prefix does not exist logs
+    /// `store:stale` and never renders; budget/top-k caps in the
+    /// shared tail apply unchanged.
     /// EVERY lesson path in the loop funnels through this collector
     /// or its on-failure twin — the probation gate
     /// ([`lesson_probation_admitted`]) therefore covers scoped,
@@ -5339,7 +5346,10 @@ impl Agent {
                     stale.push(lesson);
                     continue;
                 }
-                if lesson.probation && !lesson_probation_admitted(session_id, &lesson.id) {
+                if lesson.probation
+                    && !lesson.force
+                    && !lesson_probation_admitted(session_id, &lesson.id)
+                {
                     shadow.push(lesson);
                     continue;
                 }
@@ -5368,7 +5378,11 @@ impl Agent {
     /// tier second — see `lessons_for_error`), `on_failure` trigger
     /// only, probation-gated through the same collector discipline
     /// as [`Agent::inject_lessons_for_scope`], at most ONCE per
-    /// (normalized signature, turn). The caller gates on real
+    /// (normalized signature, turn). Force semantics (pc24) mirror
+    /// the scope collector: a `force` lesson matches any failure
+    /// query (tier 2 in the store) and bypasses the probation gate,
+    /// but the `on_failure` trigger filter, stale check and budget
+    /// still apply. The caller gates on real
     /// failures first ([`lesson_error_gate`]); this fn never fires
     /// for read/grep exploration errors. Best effort like every
     /// learning step.
@@ -5420,7 +5434,10 @@ impl Agent {
                 stale.push(lesson);
                 continue;
             }
-            if lesson.probation && !lesson_probation_admitted(session_id, &lesson.id) {
+            if lesson.probation
+                && !lesson.force
+                && !lesson_probation_admitted(session_id, &lesson.id)
+            {
                 shadow.push(lesson);
                 continue;
             }
@@ -9643,6 +9660,22 @@ mod tests {
             .expect("seeded lesson row")
     }
 
+    /// Flip a seeded lesson's pc24 `force` flag through the public
+    /// upsert path (replace preserves counters/probation).
+    fn set_lesson_force(
+        memory: &Arc<Mutex<primecortex_memory::MemoryStore>>,
+        id: &str,
+        force: bool,
+    ) {
+        let mut row = stored_lesson(memory, id);
+        row.force = force;
+        memory
+            .lock()
+            .expect("lock")
+            .upsert_lesson(&row)
+            .expect("set force");
+    }
+
     fn lesson_rows(
         store: &crate::session_store::SessionStore,
         session: &str,
@@ -10158,6 +10191,210 @@ mod tests {
         assert!(
             !rows.iter().any(|r| r.included),
             "starved lesson never renders"
+        );
+    }
+
+    #[tokio::test]
+    async fn lesson_force_scope_mismatch_injects_despite_probation_withhold() {
+        let store =
+            Arc::new(crate::session_store::SessionStore::in_memory().expect("session store"));
+        let memory = Arc::new(Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        let dir = temp_dir("lesson-force-scope");
+        std::fs::create_dir_all(dir.join("crates/foo")).expect("fixture dirs");
+        std::fs::write(dir.join("crates/foo/widget.rs"), "widget body").expect("fixture");
+        // Both lessons scope to `*.sql` (extension mismatch with the
+        // `.rs` prompt path, never stale: no literal prefix) and sit
+        // on probation. Only the force twin may render.
+        let force_id = seed_lesson(
+            &memory,
+            "FORCEMARKER verify widget_check_symbol first",
+            "*.sql",
+            primecortex_memory::LessonTrigger::TaskStart,
+            None,
+            false,
+        );
+        set_lesson_force(&memory, &force_id, true);
+        let plain_id = seed_lesson(
+            &memory,
+            "PLAINMARKER verify widget_check_symbol first",
+            "*.sql",
+            primecortex_memory::LessonTrigger::TaskStart,
+            None,
+            false,
+        );
+        assert!(stored_lesson(&memory, &force_id).probation);
+        assert!(stored_lesson(&memory, &force_id).force);
+        // A session the probation hash WITHHOLDS for the force
+        // lesson: force must bypass the gate anyway (pc24).
+        let session_id = (0..1000)
+            .find_map(|n| {
+                let s = format!("s-force-withheld-{n}");
+                (!lesson_probation_admitted(&s, &force_id)).then_some(s)
+            })
+            .expect("a withheld session exists");
+        let cfg = AgentConfig {
+            reflections: Some(Arc::clone(&store)),
+            profile_store: Some(Arc::clone(&memory)),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(
+            Arc::new(round_scripted(vec![
+                Some(call_req(
+                    "c1",
+                    "fs.read",
+                    serde_json::json!({ "path": "crates/foo/widget.rs" }),
+                )),
+                None,
+            ])),
+            registry(),
+            cfg,
+        );
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: session_id.clone(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "inspect crates/foo/widget.rs please", &ctx)
+            .await
+            .expect("turn");
+        assert!(out.finished_cleanly, "{out:?}");
+        let rows = lesson_rows(&store, &session_id);
+        assert!(
+            rows.iter().any(|r| r.item_id == force_id && r.included),
+            "force lesson renders despite scope mismatch + probation withhold: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|r| r.item_id == plain_id && r.included),
+            "plain scope-mismatched twin never renders: {rows:?}"
+        );
+        assert_eq!(
+            stored_lesson(&memory, &force_id).injections,
+            1,
+            "rendered force lesson earns its (not-followed) attribution"
+        );
+    }
+
+    #[tokio::test]
+    async fn lesson_force_stale_scope_still_blocked() {
+        let store =
+            Arc::new(crate::session_store::SessionStore::in_memory().expect("session store"));
+        let memory = Arc::new(Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        let dir = temp_dir("lesson-force-stale");
+        let lesson_id = seed_lesson(
+            &memory,
+            "FORCESTALEMARKER verify widget_check_symbol",
+            "crates/gone/**",
+            primecortex_memory::LessonTrigger::FirstTouch,
+            None,
+            true,
+        );
+        set_lesson_force(&memory, &lesson_id, true);
+        let cfg = AgentConfig {
+            reflections: Some(Arc::clone(&store)),
+            profile_store: Some(Arc::clone(&memory)),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(
+            Arc::new(round_scripted(vec![
+                Some(call_req(
+                    "c1",
+                    "fs.read",
+                    serde_json::json!({ "path": "crates/gone/deep.rs" }),
+                )),
+                None,
+            ])),
+            registry(),
+            cfg,
+        );
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-lesson-force-stale".into(),
+        };
+        let mut history = Vec::new();
+        agent
+            .run_turn(&mut history, "inspect the gone file", &ctx)
+            .await
+            .expect("turn");
+        let rows: Vec<_> = lesson_rows(&store, "s-lesson-force-stale")
+            .into_iter()
+            .filter(|r| r.item_id == lesson_id)
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|r| !r.included && r.provenance == "store:stale"),
+            "force does NOT bypass the stale check: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|r| r.included),
+            "stale force lesson never renders"
+        );
+    }
+
+    #[tokio::test]
+    async fn lesson_force_over_budget_still_dropped() {
+        let store =
+            Arc::new(crate::session_store::SessionStore::in_memory().expect("session store"));
+        let memory = Arc::new(Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        let dir = temp_dir("lesson-force-budget");
+        std::fs::create_dir_all(dir.join("crates/foo")).expect("fixture dirs");
+        std::fs::write(dir.join("crates/foo/widget.rs"), "widget body").expect("fixture");
+        let lesson_id = seed_lesson(
+            &memory,
+            &format!("FORCEBUDGETMARKER {}", "x".repeat(200)),
+            "crates/foo/**",
+            primecortex_memory::LessonTrigger::FirstTouch,
+            None,
+            true,
+        );
+        set_lesson_force(&memory, &lesson_id, true);
+        let cfg = AgentConfig {
+            reflections: Some(Arc::clone(&store)),
+            profile_store: Some(Arc::clone(&memory)),
+            // Fills the learned-context budget to ~5_950 of 6_000
+            // chars, exactly like the non-force budget test.
+            harness_notes: Some("n".repeat(5_950)),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(
+            Arc::new(round_scripted(vec![
+                Some(call_req(
+                    "c1",
+                    "fs.read",
+                    serde_json::json!({ "path": "crates/foo/widget.rs" }),
+                )),
+                None,
+            ])),
+            registry(),
+            cfg,
+        );
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-lesson-force-budget".into(),
+        };
+        let mut history = Vec::new();
+        agent
+            .run_turn(&mut history, "inspect the widget", &ctx)
+            .await
+            .expect("turn");
+        let rows: Vec<_> = lesson_rows(&store, "s-lesson-force-budget")
+            .into_iter()
+            .filter(|r| r.item_id == lesson_id)
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|r| !r.included && r.provenance == "store:budget"),
+            "force does NOT bypass the budget cap: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|r| r.included),
+            "budget-starved force lesson never renders"
         );
     }
 
