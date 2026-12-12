@@ -1075,6 +1075,7 @@ fn read_range_key(arguments: &serde_json::Value) -> String {
     let mut parts: Vec<String> = Vec::new();
     for key in [
         "offset",
+        "limit",
         "range",
         "start_line",
         "end_line",
@@ -1416,6 +1417,83 @@ fn inject_dynamic_context(messages: &mut [Message], dynamic: &str, turn_user_tex
             text: format!("\n\n{}", dynamic.trim()),
         });
     }
+}
+
+/// Append mid-turn lessons/hints onto the exact `Role::Tool` message
+/// (or fallback last message when paged/compacted shifted indices) so the
+/// turn-start `User` message stays 100% frozen across steps and prompt
+/// caching stays append-only.
+fn inject_mid_turn_annexes(
+    messages: &mut [Message],
+    annexes: &[(usize, String)],
+    indices_shifted: bool,
+) {
+    for (hist_idx, annex) in annexes {
+        let trimmed = annex.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let target_idx = if !indices_shifted && *hist_idx < messages.len() {
+            Some(*hist_idx)
+        } else {
+            messages
+                .iter()
+                .rposition(|m| m.role == Role::Tool)
+                .or_else(|| messages.len().checked_sub(1))
+        };
+        if let Some(idx) = target_idx {
+            messages[idx].content.push(ContentPart::Text {
+                text: format!("\n\n{trimmed}"),
+            });
+        }
+    }
+}
+
+/// Speculative read-only tool dispatch launched during `stream.next()` so
+/// disk/network reads overlap with the tail of LLM streaming.
+async fn dispatch_tool_speculative(
+    tools: Arc<ToolRegistry>,
+    observer: Option<SharedTurnObserver>,
+    ctx: ToolContext,
+    call: ToolCall,
+    cancel: CancellationToken,
+) -> (primecortex_types::ToolOutput, std::time::Duration) {
+    if let Some(obs) = &observer {
+        obs.on_tool_started(&call.name, &call.arguments);
+    }
+    let started = std::time::Instant::now();
+    let output = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => primecortex_types::ToolOutput::error(
+            format!("tool {} cancelled", call.name)
+        ),
+        result = tools.dispatch(&ctx, &call) => match result {
+            Ok(o) => o,
+            Err(PrimeCortexError::NotFound(m)) => primecortex_types::ToolOutput::error(m),
+            Err(e) => primecortex_types::ToolOutput::error(e.to_string()),
+        },
+    };
+    if let Some(obs) = &observer {
+        obs.on_tool_finished(&call.name, output.is_error);
+        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let bytes_returned = serde_json::to_vec(&output.content).map_or(0, |v| v.len());
+        obs.on_tool_call_timed(&ToolCallFacts {
+            name: call.name.clone(),
+            is_error: output.is_error,
+            latency_ms,
+            bytes_returned,
+            command: if matches!(call.name.as_str(), "shell.run" | "code.exec") {
+                call.arguments
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            },
+        });
+    }
+    (output, started.elapsed())
 }
 
 /// Hard cap for learned content injected per turn, in Unicode
@@ -2826,6 +2904,10 @@ fn write_distilled_lesson(
     }
     let text = text.trim();
     if text.is_empty() {
+        return;
+    }
+    let spec = primecortex_memory::lessons::check_lesson_specificity(text, "", None);
+    if !spec.passed && spec.reason.starts_with("boilerplate_phrase:") {
         return;
     }
     let mutating = episode_mutating_touched_paths(history, cwd);
@@ -4696,6 +4778,9 @@ impl Agent {
             );
         }
         self.hooks.session_start(&ctx.session_id);
+        let turn_start_dynamic_len = dynamic_context.len();
+        let mut sent_annex_offset = turn_start_dynamic_len;
+        let mut mid_turn_annexes: Vec<(usize, String)> = Vec::new();
         let mut all_text = String::new();
         let mut tools_run: Vec<String> = Vec::new();
         // Per-turn learning signal inputs: any error tool result this
@@ -4751,7 +4836,10 @@ impl Agent {
         // MemGPT paging tools (`memory.page_*`) are rich-only: under
         // minimal/bash-only paging stays off entirely instead of
         // swapping pages out that the model could never page back in.
-        let paging_budget = if self.cfg.profile == HarnessProfile::Rich {
+        let paging_budget = if matches!(
+            self.cfg.profile,
+            HarnessProfile::Rich | HarnessProfile::Smart
+        ) {
             self.cfg.paging_budget
         } else {
             None
@@ -4857,17 +4945,24 @@ impl Agent {
             let mut request_messages = paged_request_history
                 .clone()
                 .unwrap_or_else(|| history.clone());
-            inject_dynamic_context(&mut request_messages, &dynamic_context, &turn_user_text);
+            inject_dynamic_context(
+                &mut request_messages,
+                &dynamic_context[..turn_start_dynamic_len],
+                &turn_user_text,
+            );
+            inject_mid_turn_annexes(
+                &mut request_messages,
+                &mid_turn_annexes,
+                paged_request_history.is_some(),
+            );
+            let mut defs = self.tools.definitions();
+            if paging_budget.is_some() {
+                defs.extend(crate::paging::page_tool_definitions());
+            }
             let req = CompletionRequest {
                 system: system.clone(),
                 messages: request_messages,
-                tools: {
-                    let mut defs = self.tools.definitions();
-                    if paging_budget.is_some() {
-                        defs.extend(crate::paging::page_tool_definitions());
-                    }
-                    defs
-                },
+                tools: defs.clone(),
                 reasoning_effort: self.cfg.reasoning_effort.clone(),
                 max_tokens: None,
                 response_format: None,
@@ -4952,6 +5047,22 @@ impl Agent {
             // (additive pc28; completes the cache-share denominator).
             let mut step_cache_creation_tokens: Option<u32> = None;
             let mut cancelled_mid_stream = false;
+            // Streaming read-only tool pre-dispatch: as soon as a pure
+            // read-only ToolCall streams in (and all earlier calls in
+            // this step were also safe read-only parallel calls), launch
+            // it immediately in the background while the LLM continues
+            // streaming remaining text/calls. Hook verdicts are cached
+            // per call index so Phase 1 never double-invokes `pre_tool_use`.
+            type SpeculativeHandle =
+                tokio::task::JoinHandle<(primecortex_types::ToolOutput, std::time::Duration)>;
+            let mut speculative_open = true;
+            let mut speculative_in_flight = 0usize;
+            let mut speculative_handles: Vec<Option<SpeculativeHandle>> = Vec::new();
+            let mut pre_hook_verdicts: Vec<Option<HookVerdict>> = Vec::new();
+            let mut stream_loop_counts = loop_counts.clone();
+            let mut stream_provenance = provenance;
+            let mut stream_last_sig = last_call_sig.clone();
+            let mut stream_repeats = repeats;
             while let Some(event) = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => None,
@@ -4960,6 +5071,9 @@ impl Agent {
                 let event = match event {
                     Ok(e) => e,
                     Err(e) => {
+                        for h in speculative_handles.into_iter().flatten() {
+                            h.abort();
+                        }
                         self.hooks.on_error(&e);
                         return Err(e);
                     }
@@ -4978,11 +5092,93 @@ impl Agent {
                         }
                     }
                     ProviderEvent::ToolCall(c) => {
-                        calls.push(ToolCall {
+                        let call = ToolCall {
                             id: c.id,
                             name: c.name,
                             arguments: c.arguments,
-                        });
+                        };
+                        let mut spawned = None;
+                        let mut cached_hook = None;
+                        if speculative_open
+                            && speculative_in_flight < MAX_PARALLEL_TOOL_CONCURRENCY
+                            && !cancel.is_cancelled()
+                            && malformed_arguments_detail(&call.arguments).is_none()
+                        {
+                            let sig = (call.name.clone(), call.arguments.to_string());
+                            if stream_last_sig.as_ref() == Some(&sig) {
+                                stream_repeats += 1;
+                            } else {
+                                stream_repeats = 0;
+                                stream_last_sig = Some(sig);
+                            }
+                            let lc = {
+                                let entry = stream_loop_counts
+                                    .entry(tool_call_signature(&call.name, &call.arguments))
+                                    .or_insert(0);
+                                *entry += 1;
+                                *entry
+                            };
+                            let def = defs.iter().find(|d| d.name == call.name);
+                            if lc < LOOP_GUARD_NUDGE_AT
+                                && let Some(d) = def
+                                && !d.mutates
+                                && !d.requires_approval
+                                && !matches!(
+                                    call.name.as_str(),
+                                    "memory.page_in" | "memory.page_out"
+                                )
+                            {
+                                let hv =
+                                    self.hooks
+                                        .pre_tool_use(&call, Some(&d.name), &ctx.session_id);
+                                let gd = self.cfg.guardrails.decide_with_args(
+                                    d,
+                                    Some(&call.arguments),
+                                    step,
+                                    stream_repeats,
+                                );
+                                let ta = self
+                                    .cfg
+                                    .guardrails
+                                    .trifecta_action(&stream_provenance, &call.name);
+                                if hv == HookVerdict::Allow
+                                    && gd == GuardrailDecision::Allow
+                                    && matches!(ta, crate::guardrails::TrifectaAction::Allow)
+                                {
+                                    stream_provenance.note_tool_result(
+                                        &call.name,
+                                        Some(&call.arguments),
+                                        &ctx.cwd,
+                                    );
+                                    let tools_arc = Arc::clone(&self.tools);
+                                    let obs = self.observer.clone();
+                                    let ctx_owned = ctx.clone();
+                                    let call_owned = call.clone();
+                                    let cancel_owned = cancel.clone();
+                                    spawned = Some(tokio::spawn(async move {
+                                        dispatch_tool_speculative(
+                                            tools_arc,
+                                            obs,
+                                            ctx_owned,
+                                            call_owned,
+                                            cancel_owned,
+                                        )
+                                        .await
+                                    }));
+                                    speculative_in_flight += 1;
+                                } else {
+                                    speculative_open = false;
+                                }
+                                cached_hook = Some(hv);
+                            } else {
+                                speculative_open = false;
+                            }
+                        } else {
+                            speculative_open = false;
+                        }
+                        speculative_handles.push(spawned);
+                        pre_hook_verdicts.push(cached_hook);
+                        calls.push(call);
                     }
                     ProviderEvent::CacheUsage {
                         cache_read_input_tokens,
@@ -5064,6 +5260,9 @@ impl Agent {
             all_text.push_str(&turn_text);
 
             if cancelled_mid_stream {
+                for h in speculative_handles.into_iter().flatten() {
+                    h.abort();
+                }
                 // Close any tool calls already received with an error
                 // result so a resumed history has no dangling calls.
                 for call in &calls {
@@ -5231,18 +5430,8 @@ impl Agent {
                 });
             }
 
-            // Local definitions for guardrail/hook decisions include
-            // the synthetic paging tools when paging is on: without
-            // them `memory.page_in`/`page_out` would always hit the
-            // unknown-tool Deny even though they were advertised and
-            // `dispatch_observed` can serve them. Their definitions
-            // (`requires_approval=false`, `mutates=false`) go through
-            // the same guardrail path as registry tools, and dispatch
-            // intercepts them for `run_page_tool` before the registry.
-            let mut defs = self.tools.definitions();
-            if paging_budget.is_some() {
-                defs.extend(crate::paging::page_tool_definitions());
-            }
+            // Local definitions (`defs`) were built before `req` above so both
+            // `stream.next()` pre-dispatch and Phase 1 guardrails share them.
 
             // --- Parallel read-only dispatch (Masterplan 1.5) ---
             //
@@ -5422,7 +5611,13 @@ impl Agent {
                 let def_for_hook = def.as_ref().map(|d| d.name.as_str());
                 // Hook verdicts compose with guardrails: a hook Block wins
                 // over everything; RequireApproval forces the human path.
-                let hook_verdict = self.hooks.pre_tool_use(call, def_for_hook, &ctx.session_id);
+                // Reuse the cached verdict when pre-dispatch already ran it.
+                let hook_verdict = pre_hook_verdicts
+                    .get_mut(call_idx)
+                    .and_then(Option::take)
+                    .unwrap_or_else(|| {
+                        self.hooks.pre_tool_use(call, def_for_hook, &ctx.session_id)
+                    });
                 let mut decision = match &def {
                     // decide_with_args (minimal guardrail-API wiring):
                     // mutating fs tools on .git/ or checkpoint paths
@@ -5657,6 +5852,15 @@ impl Agent {
                             &mut injection_plan,
                             &mut lesson_call_log,
                         );
+                        if dynamic_context.len() > sent_annex_offset
+                            && let Some(tool_msg_idx) = history.len().checked_sub(1)
+                        {
+                            mid_turn_annexes.push((
+                                tool_msg_idx,
+                                dynamic_context[sent_annex_offset..].to_owned(),
+                            ));
+                            sent_annex_offset = dynamic_context.len();
+                        }
                         pidx += 1;
                     }
                     Prepared::Parallel { .. } => {
@@ -5667,13 +5871,9 @@ impl Agent {
                             run_end += 1;
                         }
                         let run = &prepared[idx..run_end];
-                        // Bounded-parallel dispatch: chunks of at most
-                        // MAX_PARALLEL_TOOL_CONCURRENCY concurrent
-                        // `dispatch_observed` futures (join_all keeps
-                        // input order). Each future honours the shared
-                        // cancel token via its own select, so a cancel
-                        // drops every in-flight tool promptly — no
-                        // orphan executions, no missing results.
+                        // Bounded-parallel dispatch: reuse speculative handles
+                        // spawned during `stream.next()` or launch `dispatch_observed`
+                        // in chunks of at most MAX_PARALLEL_TOOL_CONCURRENCY.
                         let mut outputs: Vec<(
                             primecortex_types::ToolOutput,
                             bool,
@@ -5681,12 +5881,14 @@ impl Agent {
                         )> = Vec::with_capacity(run.len());
                         for chunk in run.chunks(MAX_PARALLEL_TOOL_CONCURRENCY) {
                             if cancel.is_cancelled() && !outputs.is_empty() {
-                                // Cancel landed between chunks: later
-                                // calls never entered dispatch (not
-                                // executed), mirroring the serial
-                                // loop-top check.
                                 for item in chunk {
-                                    let name = calls[prepared_call_idx(item)].name.clone();
+                                    let cidx = prepared_call_idx(item);
+                                    if let Some(h) =
+                                        speculative_handles.get_mut(cidx).and_then(Option::take)
+                                    {
+                                        h.abort();
+                                    }
+                                    let name = calls[cidx].name.clone();
                                     outputs.push((
                                         primecortex_types::ToolOutput::error(format!(
                                             "tool {name} cancelled"
@@ -5697,12 +5899,35 @@ impl Agent {
                                 }
                                 continue;
                             }
-                            let futs = chunk.iter().map(|item| {
-                                self.dispatch_observed(
-                                    ctx,
-                                    &calls[prepared_call_idx(item)],
-                                    &cancel,
-                                )
+                            let chunk_items: Vec<(usize, Option<SpeculativeHandle>)> = chunk
+                                .iter()
+                                .map(|item| {
+                                    let cidx = prepared_call_idx(item);
+                                    let handle =
+                                        speculative_handles.get_mut(cidx).and_then(Option::take);
+                                    (cidx, handle)
+                                })
+                                .collect();
+                            let futs = chunk_items.into_iter().map(|(cidx, spec_handle)| {
+                                let call_ref = &calls[cidx];
+                                let cancel_cloned = cancel.clone();
+                                async move {
+                                    if let Some(handle) = spec_handle {
+                                        match handle.await {
+                                            Ok(res) => res,
+                                            Err(_) => {
+                                                self.dispatch_observed(
+                                                    ctx,
+                                                    call_ref,
+                                                    &cancel_cloned,
+                                                )
+                                                .await
+                                            }
+                                        }
+                                    } else {
+                                        self.dispatch_observed(ctx, call_ref, &cancel_cloned).await
+                                    }
+                                }
                             });
                             for (output, latency) in futures::future::join_all(futs).await {
                                 outputs.push((output, true, latency));
@@ -5797,6 +6022,15 @@ impl Agent {
                                 &mut injection_plan,
                                 &mut lesson_call_log,
                             );
+                            if dynamic_context.len() > sent_annex_offset
+                                && let Some(tool_msg_idx) = history.len().checked_sub(1)
+                            {
+                                mid_turn_annexes.push((
+                                    tool_msg_idx,
+                                    dynamic_context[sent_annex_offset..].to_owned(),
+                                ));
+                                sent_annex_offset = dynamic_context.len();
+                            }
                         }
                         pidx = run_end;
                     }
@@ -5972,9 +6206,21 @@ impl Agent {
                             &mut injection_plan,
                             &mut lesson_call_log,
                         );
+                        if dynamic_context.len() > sent_annex_offset
+                            && let Some(tool_msg_idx) = history.len().checked_sub(1)
+                        {
+                            mid_turn_annexes.push((
+                                tool_msg_idx,
+                                dynamic_context[sent_annex_offset..].to_owned(),
+                            ));
+                            sent_annex_offset = dynamic_context.len();
+                        }
                         pidx += 1;
                     }
                     Prepared::Abort { call_idx, count } => {
+                        for h in speculative_handles.into_iter().flatten() {
+                            h.abort();
+                        }
                         let call = &calls[*call_idx];
                         if let Some(observer) = &self.observer {
                             observer.on_loop_guard(&call.name, *count);
@@ -15434,5 +15680,269 @@ mod ledger_agent_tests {
         // Prefix unchanged by the routed compaction.
         assert_eq!(history[0].plain_text(), prefix_before);
         assert_eq!(history[0].role, Role::System);
+    }
+
+    #[tokio::test]
+    async fn mid_turn_lessons_stay_append_only_for_prompt_cache() {
+        #[derive(Default)]
+        struct RecordingProvider {
+            requests: std::sync::Mutex<Vec<CompletionRequest>>,
+            step: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Provider for RecordingProvider {
+            fn slug(&self) -> &str {
+                "recording"
+            }
+            fn default_model(&self) -> &str {
+                "recording-model"
+            }
+            async fn stream(
+                &self,
+                req: CompletionRequest,
+            ) -> primecortex_types::Result<
+                std::pin::Pin<
+                    Box<
+                        dyn futures::Stream<Item = primecortex_types::Result<ProviderEvent>> + Send,
+                    >,
+                >,
+            > {
+                self.requests.lock().unwrap().push(req);
+                let idx = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let events: Vec<primecortex_types::Result<ProviderEvent>> = match idx {
+                    0 => vec![
+                        Ok(ProviderEvent::ToolCall(
+                            primecortex_provider::ToolCallRequest {
+                                id: "c1".into(),
+                                name: "fs.read".into(),
+                                arguments: serde_json::json!({"path": "crates/foo/widget.rs"}),
+                            },
+                        )),
+                        Ok(ProviderEvent::Done {
+                            finish_reason: "tool_calls".into(),
+                            prompt_tokens: Some(10),
+                            completion_tokens: Some(5),
+                        }),
+                    ],
+                    1 => vec![
+                        Ok(ProviderEvent::ToolCall(
+                            primecortex_provider::ToolCallRequest {
+                                id: "c2".into(),
+                                name: "fs.read".into(),
+                                arguments: serde_json::json!({"path": "crates/foo/widget.rs"}),
+                            },
+                        )),
+                        Ok(ProviderEvent::Done {
+                            finish_reason: "tool_calls".into(),
+                            prompt_tokens: Some(12),
+                            completion_tokens: Some(5),
+                        }),
+                    ],
+                    _ => vec![
+                        Ok(ProviderEvent::TextDelta("done".into())),
+                        Ok(ProviderEvent::Done {
+                            finish_reason: "stop".into(),
+                            prompt_tokens: Some(14),
+                            completion_tokens: Some(2),
+                        }),
+                    ],
+                };
+                Ok(Box::pin(futures::stream::iter(events)))
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("pc-append-only-cache-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("crates/foo")).unwrap();
+        std::fs::write(dir.join("crates/foo/widget.rs"), "widget").unwrap();
+        let store = Arc::new(crate::session_store::SessionStore::in_memory().unwrap());
+        let memory = Arc::new(Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().unwrap(),
+        ));
+        {
+            let guard = memory.lock().unwrap();
+            let now = chrono::Utc::now().timestamp();
+            let mut lesson = primecortex_memory::Lesson::new(
+                "CACHEMARKER crates/foo/widget.rs: check widget invariant".to_owned(),
+                primecortex_memory::LessonProvenance::verified(
+                    "seed".to_owned(),
+                    "seed".to_owned(),
+                    now,
+                ),
+            );
+            lesson.scope_glob = "crates/foo/**".to_owned();
+            lesson.trigger = primecortex_memory::LessonTrigger::FirstTouch;
+            lesson.force = true;
+            guard.upsert_lesson(&lesson).unwrap();
+        }
+        let provider = Arc::new(RecordingProvider::default());
+        let cfg = AgentConfig {
+            reflections: Some(store),
+            profile_store: Some(memory),
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(
+            provider.clone(),
+            Arc::new(primecortex_tools::builtin_registry()),
+            cfg,
+        );
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-append-only".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "check widget", &ctx)
+            .await
+            .unwrap();
+        assert!(out.finished_cleanly);
+        let reqs = provider.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        // Turn-start User[0] must remain 100% byte-identical across all 3 steps!
+        assert_eq!(reqs[0].messages[0], reqs[1].messages[0]);
+        assert_eq!(reqs[1].messages[0], reqs[2].messages[0]);
+        // Step 2 must carry the FirstTouch lesson attached to Tool[0], NOT User[0]!
+        let step1_joined: String = reqs[1]
+            .messages
+            .iter()
+            .map(|m| m.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(step1_joined.contains("CACHEMARKER"), "{step1_joined}");
+        assert!(!reqs[1].messages[0].plain_text().contains("CACHEMARKER"));
+        // Prefix up to step 1's last message must stay byte-identical in step 2!
+        assert_eq!(
+            reqs[1].messages[..reqs[1].messages.len()],
+            reqs[2].messages[..reqs[1].messages.len()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn streaming_readonly_tool_predispatch_starts_before_stream_done() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct SlowReadTool {
+            started: Arc<AtomicBool>,
+        }
+        #[async_trait::async_trait]
+        impl primecortex_tools::Tool for SlowReadTool {
+            fn definition(&self) -> primecortex_types::ToolDefinition {
+                primecortex_types::ToolDefinition {
+                    name: "slow.read".into(),
+                    description: "read-only test tool".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                    requires_approval: false,
+                    mutates: false,
+                }
+            }
+            async fn run(
+                &self,
+                _ctx: &ToolContext,
+                _args: serde_json::Value,
+            ) -> primecortex_types::Result<primecortex_types::ToolOutput> {
+                self.started.store(true, Ordering::SeqCst);
+                Ok(primecortex_types::ToolOutput::ok(
+                    serde_json::json!({"ok": true}),
+                ))
+            }
+        }
+        struct StreamingGapProvider {
+            step: std::sync::atomic::AtomicUsize,
+            tool_started_during_stream: Arc<AtomicBool>,
+            observed_started_mid_stream: Arc<AtomicBool>,
+        }
+        #[async_trait::async_trait]
+        impl Provider for StreamingGapProvider {
+            fn slug(&self) -> &str {
+                "streaming-gap"
+            }
+            fn default_model(&self) -> &str {
+                "streaming-gap-model"
+            }
+            async fn stream(
+                &self,
+                _req: CompletionRequest,
+            ) -> primecortex_types::Result<
+                std::pin::Pin<
+                    Box<
+                        dyn futures::Stream<Item = primecortex_types::Result<ProviderEvent>> + Send,
+                    >,
+                >,
+            > {
+                let s = self.step.fetch_add(1, Ordering::SeqCst);
+                let flag = Arc::clone(&self.tool_started_during_stream);
+                let obs = Arc::clone(&self.observed_started_mid_stream);
+                if s == 0 {
+                    let stream = futures::stream::unfold(0u8, move |stage| {
+                        let flag = Arc::clone(&flag);
+                        let obs = Arc::clone(&obs);
+                        async move {
+                            match stage {
+                                0 => Some((
+                                    Ok(ProviderEvent::ToolCall(
+                                        primecortex_provider::ToolCallRequest {
+                                            id: "t1".into(),
+                                            name: "slow.read".into(),
+                                            arguments: serde_json::json!({}),
+                                        },
+                                    )),
+                                    1,
+                                )),
+                                1 => {
+                                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                                    if flag.load(Ordering::SeqCst) {
+                                        obs.store(true, Ordering::SeqCst);
+                                    }
+                                    Some((
+                                        Ok(ProviderEvent::Done {
+                                            finish_reason: "tool_calls".into(),
+                                            prompt_tokens: Some(5),
+                                            completion_tokens: Some(3),
+                                        }),
+                                        2,
+                                    ))
+                                }
+                                _ => None,
+                            }
+                        }
+                    });
+                    Ok(Box::pin(stream))
+                } else {
+                    Ok(Box::pin(futures::stream::iter(vec![
+                        Ok(ProviderEvent::TextDelta("finished".into())),
+                        Ok(ProviderEvent::Done {
+                            finish_reason: "stop".into(),
+                            prompt_tokens: Some(5),
+                            completion_tokens: Some(2),
+                        }),
+                    ])))
+                }
+            }
+        }
+
+        let started = Arc::new(AtomicBool::new(false));
+        let observed = Arc::new(AtomicBool::new(false));
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(SlowReadTool {
+            started: Arc::clone(&started),
+        }));
+        let provider = Arc::new(StreamingGapProvider {
+            step: std::sync::atomic::AtomicUsize::new(0),
+            tool_started_during_stream: started,
+            observed_started_mid_stream: Arc::clone(&observed),
+        });
+        let agent = Agent::new(provider, Arc::new(reg), AgentConfig::default());
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-predispatch".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent.run_turn(&mut history, "go", &ctx).await.unwrap();
+        assert!(out.finished_cleanly);
+        assert_eq!(out.tools_run, vec!["slow.read".to_owned()]);
+        assert!(
+            observed.load(Ordering::SeqCst),
+            "read-only tool must pre-dispatch while stream is still open"
+        );
     }
 }

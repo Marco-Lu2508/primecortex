@@ -5,8 +5,10 @@
 //! step budget runs out. Compaction and memory injection hook in here.
 
 pub mod agent;
+pub mod agent_tools;
 pub mod checkpoint;
 pub mod compaction;
+pub mod config_hooks;
 pub mod context;
 pub mod guardrails;
 pub mod harness;
@@ -16,6 +18,7 @@ pub mod profile;
 pub mod redact;
 pub mod refine;
 pub mod reflect;
+pub mod rules;
 pub mod session_store;
 pub mod sink;
 
@@ -27,6 +30,10 @@ pub use agent::{
     build_lesson_signature_map, estimate_learned_context_tokens, lesson_mistake_signature,
     parse_holdout_pct, self_refine_continues,
 };
+pub use agent_tools::{
+    ClarifyTool, CoreToolDeps, MemoryAddTool, MemoryForgetTool, MemoryRecallTool,
+    SessionSearchTool, SkillListTool, SkillManageTool, SkillViewTool, register_core_agent_tools,
+};
 pub use checkpoint::{
     CHECKPOINT_ROOT, CheckpointEntry, CheckpointManifest, CheckpointStore, MANIFEST_NAME,
     affected_paths,
@@ -36,6 +43,7 @@ pub use compaction::{
     MAX_BOOKMARK_CHARS, MAX_BOOKMARKS, compact, estimate_message_tokens, estimate_tokens,
     extract_bookmarks,
 };
+pub use config_hooks::{CompositeHooks, ConfigHooks, HookSpec, HooksConfig};
 pub use context::{
     CONTEXT_FILE_NAMES, ContextFile, PERSONALITY_DEFAULT, PERSONALITY_FILE_ENV, SessionContext,
     UrlFetcher, collect_context_files, count_at_references, effective_system_prompt,
@@ -69,6 +77,7 @@ pub use reflect::{
     ReflectionTrigger, Reflector, importance_sum_recent, recent_reflections_for_prompt,
     reflection_due, render_reflections, turn_outcome_label,
 };
+pub use rules::{PolicyRule, PolicyRuleSet, RuleAction};
 pub use session_store::{
     HoldoutArm, HoldoutArmMetrics, HoldoutReport, HoldoutSessionInput,
     INJECTION_PROVENANCE_HEURISTIC, INJECTION_PROVENANCE_MODEL, INJECTION_PROVENANCE_STORE,

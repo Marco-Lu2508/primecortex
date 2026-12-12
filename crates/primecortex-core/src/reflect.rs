@@ -628,13 +628,31 @@ impl Reflector {
         history: &[Message],
         evidence_ids: Vec<String>,
     ) -> Result<Reflection> {
-        let tail = render_tail(history, 6);
+        let is_costly = matches!(trigger, ReflectionTrigger::CostlySuccess { .. });
+        let tail = if is_costly {
+            let digest = render_episode_digest(history);
+            if digest.trim().is_empty() {
+                render_tail(history, 6)
+            } else {
+                digest
+            }
+        } else {
+            render_tail(history, 6)
+        };
+        let system_prompt = if is_costly {
+            "You extract ONE concrete, falsifiable engineering lesson from a costly-success \
+             coding episode. State exact file paths, symbol/config names, CLI commands or \
+             invariants that save steps next time (at most 2 sentences). NEVER output vague \
+             advice like 'read files carefully' or 'verify before finishing'. Output only \
+             the lesson text."
+        } else {
+            "You write short episodic reflections (Reflexion style). \
+             In at most 3 sentences, name what worked, what failed, \
+             and the concrete adjustment for next time. Output only \
+             the reflection text."
+        };
         let req = primecortex_provider::CompletionRequest {
-            system: "You write short episodic reflections (Reflexion style). \
-                     In at most 3 sentences, name what worked, what failed, \
-                     and the concrete adjustment for next time. Output only \
-                     the reflection text."
-                .to_owned(),
+            system: system_prompt.to_owned(),
             messages: vec![Message::user(format!(
                 "Outcome: {outcome}\nTranscript tail:\n{tail}"
             ))],
@@ -766,6 +784,192 @@ impl Reflector {
         store.add_reflection(&reflection)?;
         Ok(Some(reflection))
     }
+
+    /// Distil ONE concrete, verifiable mechanism rule from the full episode
+    /// digest (goal + tool errors + edits + passing checks), gated through
+    /// [`primecortex_memory::lessons::check_lesson_specificity`]. Returns `None`
+    /// when the model reports no actionable rule or produces vague prose.
+    pub async fn distill_mechanism_lesson(
+        &self,
+        history: &[Message],
+        outcome: &str,
+    ) -> Option<DistilledMechanism> {
+        let digest = render_episode_digest(history);
+        if digest.trim().is_empty() {
+            return None;
+        }
+        let schema = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "distilled_mechanism_lesson",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "rule": { "type": "string" },
+                        "trigger": { "type": "string", "enum": ["first_touch", "on_failure", "task_start"] },
+                        "scope_hint": { "type": ["string", "null"] },
+                        "error_hint": { "type": ["string", "null"] }
+                    },
+                    "required": ["rule", "trigger", "scope_hint", "error_hint"],
+                    "additionalProperties": false
+                }
+            }
+        });
+        let req = primecortex_provider::CompletionRequest {
+            system: "You extract ONE concrete, reusable repository/tool convention or invariant \
+                     from a coding episode. State exact file names, config keys, syntax/attributes, \
+                     CLI flags, or verification rules (e.g. 'When adding a file under benches/, \
+                     append its stem to manifest.txt'). NEVER output generic advice like 'read \
+                     files carefully' or 'run tests'. If no concrete convention was uncovered, set \
+                     `rule` to an empty string."
+                .to_owned(),
+            messages: vec![Message::user(format!(
+                "Outcome: {outcome}\nEpisode digest:\n{digest}"
+            ))],
+            tools: Vec::new(),
+            reasoning_effort: self.reasoning_effort.clone(),
+            max_tokens: Some(400),
+            response_format: Some(schema),
+        };
+        let mut raw = String::new();
+        if let Ok(mut stream) = self.provider.stream(req).await {
+            use futures::StreamExt as _;
+            while let Some(event) = stream.next().await {
+                match event {
+                    Ok(primecortex_provider::ProviderEvent::TextDelta(t)) => raw.push_str(&t),
+                    Ok(_) => {}
+                    Err(_) => return None,
+                }
+            }
+        }
+        parse_distilled_mechanism(&raw)
+    }
+}
+
+/// Concrete mechanism rule extracted by [`Reflector::distill_mechanism_lesson`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DistilledMechanism {
+    /// Actionable invariant / rule text (already specificity-checked).
+    pub rule: String,
+    /// `first_touch` | `on_failure` | `task_start`.
+    pub trigger: String,
+    /// Optional path/glob hint.
+    pub scope_hint: Option<String>,
+    /// Optional raw error substring to normalize as `error_signature`.
+    pub error_hint: Option<String>,
+}
+
+fn parse_distilled_mechanism(raw: &str) -> Option<DistilledMechanism> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let json_slice = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .map(|s| s.trim().trim_end_matches("```").trim())
+        .unwrap_or(trimmed);
+    let parsed: serde_json::Value = serde_json::from_str(json_slice).ok()?;
+    let rule = parsed.get("rule")?.as_str()?.trim();
+    if rule.is_empty() {
+        return None;
+    }
+    let trigger = parsed
+        .get("trigger")
+        .and_then(|v| v.as_str())
+        .unwrap_or("first_touch")
+        .trim()
+        .to_owned();
+    let scope_hint = parsed
+        .get("scope_hint")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let error_hint = parsed
+        .get("error_hint")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let verdict = primecortex_memory::lessons::check_lesson_specificity(
+        rule,
+        scope_hint.as_deref().unwrap_or(""),
+        error_hint.as_deref(),
+    );
+    if !verdict.passed {
+        return None;
+    }
+    Some(DistilledMechanism {
+        rule: rule.chars().take(500).collect(),
+        trigger,
+        scope_hint,
+        error_hint,
+    })
+}
+
+/// Compact full-episode digest (user goal + tool calls/results + errors + edits),
+/// avoiding the blind spot of `render_tail(history, 6)` where early failures
+/// and key file paths get truncated away.
+#[must_use]
+pub fn render_episode_digest(history: &[Message]) -> String {
+    let start = history
+        .iter()
+        .rposition(|m| m.role == primecortex_types::Role::User)
+        .unwrap_or(0);
+    let slice = &history[start..];
+    let mut out = String::new();
+    for msg in slice {
+        match msg.role {
+            primecortex_types::Role::User => {
+                let txt: String = msg.plain_text().chars().take(600).collect();
+                if !txt.is_empty() {
+                    out.push_str(&format!("[user] {txt}\n"));
+                }
+            }
+            primecortex_types::Role::Assistant => {
+                for part in &msg.content {
+                    match part {
+                        primecortex_types::ContentPart::ToolCall {
+                            name, arguments, ..
+                        } => {
+                            let arg_preview: String =
+                                arguments.to_string().chars().take(220).collect();
+                            out.push_str(&format!("[call] {name} {arg_preview}\n"));
+                        }
+                        primecortex_types::ContentPart::Text { text }
+                            if !text.trim().is_empty() =>
+                        {
+                            let preview: String = text.trim().chars().take(240).collect();
+                            out.push_str(&format!("[assistant] {preview}\n"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            primecortex_types::Role::Tool => {
+                for part in &msg.content {
+                    if let primecortex_types::ContentPart::ToolResult {
+                        name,
+                        content,
+                        is_error,
+                        ..
+                    } = part
+                    {
+                        let snippet: String = content.to_string().chars().take(280).collect();
+                        let tag = if *is_error { "ERR" } else { "OK" };
+                        out.push_str(&format!("[tool:{tag}] {name}: {snippet}\n"));
+                    }
+                }
+            }
+            primecortex_types::Role::System => {}
+        }
+        if out.chars().count() >= 3_600 {
+            break;
+        }
+    }
+    out.chars().take(3_600).collect()
 }
 
 fn render_tail(history: &[Message], max_messages: usize) -> String {

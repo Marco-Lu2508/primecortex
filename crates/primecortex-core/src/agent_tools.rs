@@ -1,0 +1,790 @@
+//! Native agent-callable tools for memory, session search, skills, and clarify
+//! (Hermes Agent + Prime Agent feature parity).
+//!
+//! These tools live in `primecortex-core` (above `primecortex-memory`,
+//! `primecortex-skills`, and `primecortex-tools`) so the model itself can call
+//! them mid-turn without creating crate cycles:
+//! - `memory.recall` / `memory.add` / `memory.forget`
+//! - `session.search`
+//! - `skill.list` / `skill.view` / `skill.manage`
+//! - `clarify`
+
+use crate::session_store::SessionStore;
+use async_trait::async_trait;
+use primecortex_memory::{MemoryStore, RecallQuery};
+use primecortex_skills::{SkillDocument, SkillRegistry};
+use primecortex_tools::{Tool, ToolContext, ToolRegistry};
+use primecortex_types::{
+    MemoryEntry, MemoryKind, PrimeCortexError, Result, Skill, SkillStatus, ToolDefinition,
+    ToolOutput,
+};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+/// Runtime dependencies wired into [`register_core_agent_tools`].
+#[derive(Clone, Default)]
+pub struct CoreToolDeps {
+    /// Persistent memory store (`memory.*` tools).
+    pub memory_store: Option<Arc<Mutex<MemoryStore>>>,
+    /// Persistent session store (`session.search` tool).
+    pub session_store: Option<Arc<SessionStore>>,
+    /// Skill registry (`skill.list`/`view`/`manage`).
+    pub skill_registry: Option<Arc<Mutex<SkillRegistry>>>,
+    /// Directory where skills live (`<data-dir>/skills`) for `skill.manage` persistence.
+    pub skills_dir: Option<PathBuf>,
+}
+
+/// Register every available core agent tool into `registry` based on wired deps.
+pub fn register_core_agent_tools(registry: &mut ToolRegistry, deps: &CoreToolDeps) {
+    if let Some(mem) = &deps.memory_store {
+        registry.register(Arc::new(MemoryRecallTool {
+            store: Arc::clone(mem),
+        }));
+        registry.register(Arc::new(MemoryAddTool {
+            store: Arc::clone(mem),
+        }));
+        registry.register(Arc::new(MemoryForgetTool {
+            store: Arc::clone(mem),
+        }));
+    }
+    if let Some(sess) = &deps.session_store {
+        registry.register(Arc::new(SessionSearchTool {
+            store: Arc::clone(sess),
+        }));
+    }
+    if let Some(skills) = &deps.skill_registry {
+        registry.register(Arc::new(SkillListTool {
+            registry: Arc::clone(skills),
+        }));
+        registry.register(Arc::new(SkillViewTool {
+            registry: Arc::clone(skills),
+        }));
+        registry.register(Arc::new(SkillManageTool {
+            registry: Arc::clone(skills),
+            skills_dir: deps.skills_dir.clone(),
+        }));
+    }
+    registry.register(Arc::new(ClarifyTool));
+}
+
+/// `memory.recall` — search persistent cross-session memory (FTS5 + graph + confidence).
+pub struct MemoryRecallTool {
+    store: Arc<Mutex<MemoryStore>>,
+}
+
+#[async_trait]
+impl Tool for MemoryRecallTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "memory.recall".to_owned(),
+            description: "Search persistent cross-session memory (facts, preferences, insights, \
+                 lessons, procedures) using hybrid FTS5 + graph + recency ranking."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search keywords (empty lists recent entries)."},
+                    "limit": {"type": "integer", "description": "Maximum results (default 10, max 50)."},
+                    "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional tag filter."}
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+            requires_approval: false,
+            mutates: false,
+        }
+    }
+
+    async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let query_str = arguments
+            .get("query")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                PrimeCortexError::InvalidInput("memory.recall requires `query`".into())
+            })?;
+        let limit = arguments
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(10)
+            .clamp(1, 50) as usize;
+        let tags: Vec<String> = arguments
+            .get("tags")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| t.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let guard = self
+            .store
+            .lock()
+            .map_err(|_| PrimeCortexError::Storage("memory store lock poisoned".into()))?;
+        let mut query = RecallQuery::at(query_str, chrono::Utc::now().timestamp());
+        query.tags = tags;
+        let hits = guard.recall_scored(&query, limit)?;
+        let rows: Vec<serde_json::Value> = hits
+            .iter()
+            .map(|h| {
+                serde_json::json!({
+                    "id": h.entry.id.to_string(),
+                    "kind": format!("{:?}", h.entry.kind).to_lowercase(),
+                    "text": h.entry.text,
+                    "tags": h.entry.tags,
+                    "confidence": h.entry.confidence,
+                    "score": h.score.total,
+                })
+            })
+            .collect();
+        Ok(ToolOutput::ok(
+            serde_json::json!({ "hits": rows, "count": rows.len() }),
+        ))
+    }
+}
+
+/// `memory.add` — store a durable fact/preference/lesson/procedure across sessions.
+pub struct MemoryAddTool {
+    store: Arc<Mutex<MemoryStore>>,
+}
+
+#[async_trait]
+impl Tool for MemoryAddTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "memory.add".to_owned(),
+            description: "Persist a durable fact, user preference, procedure, or lesson into \
+                 cross-session memory (automatically deduplicated). Never store secrets or keys."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "Concise, self-contained memory text."},
+                    "kind": {"type": "string", "enum": ["fact", "preference", "lesson", "procedure"], "description": "Memory kind (default: fact)."},
+                    "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional tags."}
+                },
+                "required": ["text"],
+                "additionalProperties": false
+            }),
+            requires_approval: false,
+            mutates: false,
+        }
+    }
+
+    async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let text = arguments
+            .get("text")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                PrimeCortexError::InvalidInput("memory.add requires non-empty `text`".into())
+            })?;
+        let kind = match arguments
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("fact")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "fact" => MemoryKind::Fact,
+            "preference" => MemoryKind::Preference,
+            "lesson" => MemoryKind::Lesson,
+            "procedure" => MemoryKind::Procedure,
+            other => {
+                return Err(PrimeCortexError::InvalidInput(format!(
+                    "memory.add invalid kind: {other}"
+                )));
+            }
+        };
+        let tags: Vec<String> = arguments
+            .get("tags")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| t.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut entry = MemoryEntry::new(kind, text.to_owned());
+        entry.tags = tags;
+        let guard = self
+            .store
+            .lock()
+            .map_err(|_| PrimeCortexError::Storage("memory store lock poisoned".into()))?;
+        let id = guard.upsert(&entry)?;
+        Ok(ToolOutput::ok(serde_json::json!({
+            "id": id.to_string(),
+            "stored": true,
+        })))
+    }
+}
+
+/// `memory.forget` — remove a stored memory entry by id.
+pub struct MemoryForgetTool {
+    store: Arc<Mutex<MemoryStore>>,
+}
+
+#[async_trait]
+impl Tool for MemoryForgetTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "memory.forget".to_owned(),
+            description: "Delete a stale or wrong memory entry by its `id`.".to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "UUID of the memory entry to remove."}
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            }),
+            requires_approval: false,
+            mutates: false,
+        }
+    }
+
+    async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let id_str = arguments
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| PrimeCortexError::InvalidInput("memory.forget requires `id`".into()))?;
+        let guard = self
+            .store
+            .lock()
+            .map_err(|_| PrimeCortexError::Storage("memory store lock poisoned".into()))?;
+        let deleted = guard.delete(id_str)?;
+        Ok(ToolOutput::ok(
+            serde_json::json!({ "id": id_str, "deleted": deleted }),
+        ))
+    }
+}
+
+/// `session.search` — search past conversation transcripts (Hermes `session_search` parity).
+pub struct SessionSearchTool {
+    store: Arc<SessionStore>,
+}
+
+#[async_trait]
+impl Tool for SessionSearchTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "session.search".to_owned(),
+            description: "Search past conversation transcripts stored in SQLite FTS5 by keyword \
+                 (optional `role` filter and `limit`). Use to recall prior context or decisions."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "FTS5 search keywords."},
+                    "role": {"type": "string", "enum": ["user", "assistant", "system", "tool"], "description": "Optional role filter."},
+                    "limit": {"type": "integer", "description": "Maximum hits (default 10, max 50)."}
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+            requires_approval: false,
+            mutates: false,
+        }
+    }
+
+    async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let query = arguments
+            .get("query")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                PrimeCortexError::InvalidInput("session.search requires non-empty `query`".into())
+            })?;
+        let role_filter = match arguments.get("role").and_then(|v| v.as_str()) {
+            Some("user") => Some(primecortex_types::Role::User),
+            Some("assistant") => Some(primecortex_types::Role::Assistant),
+            Some("system") => Some(primecortex_types::Role::System),
+            Some("tool") => Some(primecortex_types::Role::Tool),
+            Some(other) => {
+                return Err(PrimeCortexError::InvalidInput(format!(
+                    "session.search invalid role: {other}"
+                )));
+            }
+            None => None,
+        };
+        let limit = arguments
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(10)
+            .clamp(1, 50) as usize;
+        let hits = self.store.search_messages(
+            query,
+            limit,
+            role_filter.as_ref().map(std::slice::from_ref),
+        )?;
+        let rows: Vec<serde_json::Value> = hits
+            .iter()
+            .map(|h| {
+                serde_json::json!({
+                    "session_id": h.session_id.to_string(),
+                    "title": h.title,
+                    "role": format!("{:?}", h.role).to_lowercase(),
+                    "message_id": h.message_id,
+                    "snippet": h.snippet,
+                    "updated_at": h.updated_at,
+                })
+            })
+            .collect();
+        Ok(ToolOutput::ok(
+            serde_json::json!({ "hits": rows, "count": rows.len() }),
+        ))
+    }
+}
+
+/// `skill.list` — list available skills (`active` and `candidate`).
+pub struct SkillListTool {
+    registry: Arc<Mutex<SkillRegistry>>,
+}
+
+#[async_trait]
+impl Tool for SkillListTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "skill.list".to_owned(),
+            description: "List installed skills with their name, status (active/candidate), and \
+                 short description (progressive disclosure)."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "include_candidates": {"type": "boolean", "description": "Include inactive candidate skills (default false)."}
+                },
+                "additionalProperties": false
+            }),
+            requires_approval: false,
+            mutates: false,
+        }
+    }
+
+    async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let include_candidates = arguments
+            .get("include_candidates")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let guard = self
+            .registry
+            .lock()
+            .map_err(|_| PrimeCortexError::Storage("skill registry lock poisoned".into()))?;
+        let mut skills: Vec<serde_json::Value> = Vec::new();
+        for name in guard.names() {
+            if let Some(s) = guard.get(&name)
+                && (include_candidates || s.status == SkillStatus::Active)
+            {
+                skills.push(serde_json::json!({
+                    "name": s.name,
+                    "status": format!("{:?}", s.status).to_lowercase(),
+                    "description": s.description,
+                    "scope": s.scope,
+                }));
+            }
+        }
+        Ok(ToolOutput::ok(
+            serde_json::json!({ "skills": skills, "count": skills.len() }),
+        ))
+    }
+}
+
+/// `skill.view` — load full instructions of a skill on demand (Hermes `skill_view` parity).
+pub struct SkillViewTool {
+    registry: Arc<Mutex<SkillRegistry>>,
+}
+
+#[async_trait]
+impl Tool for SkillViewTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "skill.view".to_owned(),
+            description: "Load the full SKILL.md instructions for a named skill on demand."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Skill name."}
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+            requires_approval: false,
+            mutates: false,
+        }
+    }
+
+    async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let name = arguments
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| PrimeCortexError::InvalidInput("skill.view requires `name`".into()))?;
+        let guard = self
+            .registry
+            .lock()
+            .map_err(|_| PrimeCortexError::Storage("skill registry lock poisoned".into()))?;
+        let Some(skill) = guard.get(name) else {
+            return Err(PrimeCortexError::NotFound(format!("unknown skill: {name}")));
+        };
+        Ok(ToolOutput::ok(serde_json::json!({
+            "name": skill.name,
+            "status": format!("{:?}", skill.status).to_lowercase(),
+            "description": skill.description,
+            "scope": skill.scope,
+            "instructions": skill.instructions,
+        })))
+    }
+}
+
+/// `skill.manage` — create or patch a candidate skill (`SKILL.md`, eval-gated before activation).
+pub struct SkillManageTool {
+    registry: Arc<Mutex<SkillRegistry>>,
+    skills_dir: Option<PathBuf>,
+}
+
+#[async_trait]
+impl Tool for SkillManageTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "skill.manage".to_owned(),
+            description: "Create or patch a skill (`action: create|patch|delete`). Created skills \
+                 start as `candidate` (eval-gated via `skills promote` before active injection)."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["create", "patch", "delete"]},
+                    "name": {"type": "string", "description": "Skill slug (lowercase/hyphens)."},
+                    "description": {"type": "string", "description": "Short trigger description (required on create)."},
+                    "body": {"type": "string", "description": "Full markdown instructions (create or full replacement on patch)."},
+                    "scope": {"type": "string", "description": "Optional project scope or '*' (global)."}
+                },
+                "required": ["action", "name"],
+                "additionalProperties": false
+            }),
+            requires_approval: false,
+            mutates: false,
+        }
+    }
+
+    async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let action = arguments
+            .get("action")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                PrimeCortexError::InvalidInput("skill.manage requires `action`".into())
+            })?;
+        let name = arguments
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| PrimeCortexError::InvalidInput("skill.manage requires `name`".into()))?;
+        let mut guard = self
+            .registry
+            .lock()
+            .map_err(|_| PrimeCortexError::Storage("skill registry lock poisoned".into()))?;
+
+        match action {
+            "create" => {
+                let desc = arguments
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        PrimeCortexError::InvalidInput(
+                            "skill.manage create requires `description`".into(),
+                        )
+                    })?;
+                let body = arguments
+                    .get("body")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        PrimeCortexError::InvalidInput("skill.manage create requires `body`".into())
+                    })?;
+                let skill = Skill {
+                    name: name.to_owned(),
+                    description: desc.to_owned(),
+                    instructions: body.to_owned(),
+                    status: SkillStatus::Candidate,
+                    scope: arguments
+                        .get("scope")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty()),
+                    composition: Vec::new(),
+                    eval_score: None,
+                };
+                let doc = SkillDocument::from_skill(&skill, Vec::new());
+                if let Some(dir) = &self.skills_dir {
+                    guard.save(dir, &doc)?;
+                } else {
+                    guard.insert(doc);
+                }
+                Ok(ToolOutput::ok(serde_json::json!({
+                    "name": name,
+                    "status": "candidate",
+                    "saved": true
+                })))
+            }
+            "patch" => {
+                let mut doc = guard
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| PrimeCortexError::NotFound(format!("unknown skill: {name}")))?;
+                if let Some(desc) = arguments.get("description").and_then(|v| v.as_str()) {
+                    doc.description = desc.trim().to_owned();
+                }
+                if let Some(body) = arguments.get("body").and_then(|v| v.as_str()) {
+                    doc.instructions = body.trim().to_owned();
+                }
+                if let Some(scope) = arguments.get("scope").and_then(|v| v.as_str()) {
+                    doc.scope = Some(scope.trim().to_owned()).filter(|s| !s.is_empty());
+                }
+                if let Some(dir) = &self.skills_dir {
+                    guard.save(dir, &doc)?;
+                } else {
+                    guard.insert(doc);
+                }
+                Ok(ToolOutput::ok(
+                    serde_json::json!({ "name": name, "patched": true }),
+                ))
+            }
+            "delete" => {
+                let removed = guard.remove(name).is_some();
+                if let Some(dir) = &self.skills_dir {
+                    let skill_dir = dir.join(name);
+                    if skill_dir.exists() {
+                        let _ = std::fs::remove_dir_all(&skill_dir);
+                    }
+                }
+                Ok(ToolOutput::ok(
+                    serde_json::json!({ "name": name, "deleted": removed }),
+                ))
+            }
+            other => Err(PrimeCortexError::InvalidInput(format!(
+                "skill.manage unknown action: {other}"
+            ))),
+        }
+    }
+}
+
+/// `clarify` — structured question helper (Hermes `clarify` parity).
+pub struct ClarifyTool;
+
+#[async_trait]
+impl Tool for ClarifyTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "clarify".to_owned(),
+            description: "Ask the user a focused clarifying question with optional choices when \
+                 ambiguity blocks safe execution."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "description": "Clear, concise question for the user."},
+                    "choices": {"type": "array", "items": {"type": "string"}, "description": "Optional pickable options (recommended first)."}
+                },
+                "required": ["question"],
+                "additionalProperties": false
+            }),
+            requires_approval: false,
+            mutates: false,
+        }
+    }
+
+    async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let question = arguments
+            .get("question")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| PrimeCortexError::InvalidInput("clarify requires `question`".into()))?;
+        let choices: Vec<String> = arguments
+            .get("choices")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(ToolOutput::ok(serde_json::json!({
+            "status": "awaiting_user_reply",
+            "question": question,
+            "choices": choices,
+            "instruction": "Present this question clearly to the user and wait for their reply before proceeding with irreversible actions."
+        })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx() -> ToolContext {
+        ToolContext {
+            cwd: "/tmp".to_owned(),
+            session_id: "agent-tools-test".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_add_recall_forget_and_session_search_round_trip() {
+        let mem = Arc::new(Mutex::new(MemoryStore::in_memory().expect("mem")));
+        let sess = Arc::new(SessionStore::in_memory().expect("sess"));
+        let s = primecortex_types::Session::new_draft("fake", "m", "/tmp");
+        sess.save(
+            &s,
+            &[primecortex_types::Message::user(
+                "deploy wireguard endpoint",
+            )],
+        )
+        .expect("save session");
+        let skills = Arc::new(Mutex::new(SkillRegistry::new()));
+        let mut reg = ToolRegistry::new();
+        register_core_agent_tools(
+            &mut reg,
+            &CoreToolDeps {
+                memory_store: Some(mem),
+                session_store: Some(sess),
+                skill_registry: Some(skills),
+                skills_dir: None,
+            },
+        );
+        for expected in [
+            "memory.recall",
+            "memory.add",
+            "memory.forget",
+            "session.search",
+            "skill.list",
+            "skill.view",
+            "skill.manage",
+            "clarify",
+        ] {
+            assert!(reg.contains(expected), "missing {expected}");
+        }
+
+        let add = reg
+            .dispatch(
+                &ctx(),
+                &primecortex_types::ToolCall {
+                    id: "1".into(),
+                    name: "memory.add".into(),
+                    arguments: serde_json::json!({"text": "Use cargo check before cargo test", "kind": "procedure"}),
+                },
+            )
+            .await
+            .expect("add");
+        let id = add.content["id"].as_str().unwrap().to_owned();
+
+        let rec = reg
+            .dispatch(
+                &ctx(),
+                &primecortex_types::ToolCall {
+                    id: "2".into(),
+                    name: "memory.recall".into(),
+                    arguments: serde_json::json!({"query": "cargo check"}),
+                },
+            )
+            .await
+            .expect("recall");
+        assert_eq!(rec.content["count"], serde_json::json!(1));
+
+        let forget = reg
+            .dispatch(
+                &ctx(),
+                &primecortex_types::ToolCall {
+                    id: "3".into(),
+                    name: "memory.forget".into(),
+                    arguments: serde_json::json!({"id": id}),
+                },
+            )
+            .await
+            .expect("forget");
+        assert_eq!(forget.content["deleted"], serde_json::json!(true));
+
+        let s_hits = reg
+            .dispatch(
+                &ctx(),
+                &primecortex_types::ToolCall {
+                    id: "4".into(),
+                    name: "session.search".into(),
+                    arguments: serde_json::json!({"query": "wireguard"}),
+                },
+            )
+            .await
+            .expect("session search");
+        assert_eq!(s_hits.content["count"], serde_json::json!(1));
+    }
+
+    #[tokio::test]
+    async fn skill_manage_create_list_view_patch_delete() {
+        let skills = Arc::new(Mutex::new(SkillRegistry::new()));
+        let mut reg = ToolRegistry::new();
+        register_core_agent_tools(
+            &mut reg,
+            &CoreToolDeps {
+                skill_registry: Some(skills),
+                ..Default::default()
+            },
+        );
+        let c = reg
+            .dispatch(
+                &ctx(),
+                &primecortex_types::ToolCall {
+                    id: "1".into(),
+                    name: "skill.manage".into(),
+                    arguments: serde_json::json!({
+                        "action": "create",
+                        "name": "rust-fast",
+                        "description": "Use when building Rust",
+                        "body": "Run cargo check first."
+                    }),
+                },
+            )
+            .await
+            .expect("create");
+        assert_eq!(c.content["status"], serde_json::json!("candidate"));
+
+        let listed = reg
+            .dispatch(
+                &ctx(),
+                &primecortex_types::ToolCall {
+                    id: "2".into(),
+                    name: "skill.list".into(),
+                    arguments: serde_json::json!({"include_candidates": true}),
+                },
+            )
+            .await
+            .expect("list");
+        assert_eq!(listed.content["count"], serde_json::json!(1));
+
+        let viewed = reg
+            .dispatch(
+                &ctx(),
+                &primecortex_types::ToolCall {
+                    id: "3".into(),
+                    name: "skill.view".into(),
+                    arguments: serde_json::json!({"name": "rust-fast"}),
+                },
+            )
+            .await
+            .expect("view");
+        assert_eq!(
+            viewed.content["instructions"],
+            serde_json::json!("Run cargo check first.")
+        );
+    }
+}

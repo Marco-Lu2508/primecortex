@@ -61,6 +61,8 @@ pub struct Guardrails {
     pub trifecta: TrifectaMode,
     /// Object-bound, single-use approval ledger (see module docs).
     pub approvals: Arc<ApprovalLedger>,
+    /// Optional operator/workspace policy rules (`rules.toml`).
+    pub rules: Option<crate::rules::PolicyRuleSet>,
 }
 
 impl Default for Guardrails {
@@ -70,6 +72,7 @@ impl Default for Guardrails {
             max_repeats: 3,
             trifecta: TrifectaMode::from_env(),
             approvals: Arc::new(ApprovalLedger::new()),
+            rules: None,
         }
     }
 }
@@ -209,10 +212,15 @@ impl Guardrails {
         if step >= self.max_steps || repeats >= self.max_repeats {
             return GuardrailDecision::Deny;
         }
-        if def.requires_approval {
+        if def.mutates && arguments.is_some_and(|args| sensitive_path_in_args(&def.name, args)) {
             return GuardrailDecision::NeedsApproval;
         }
-        if def.mutates && arguments.is_some_and(|args| sensitive_path_in_args(&def.name, args)) {
+        if let Some(rules) = &self.rules
+            && let Some(decision) = rules.evaluate(&def.name, arguments)
+        {
+            return decision;
+        }
+        if def.requires_approval {
             return GuardrailDecision::NeedsApproval;
         }
         GuardrailDecision::Allow

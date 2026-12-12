@@ -2543,6 +2543,192 @@ fn state_from_str(s: &str) -> SessionState {
     }
 }
 
+/// One action-recording row returned by [`SessionStore::query_action_audit`]
+/// (Grok Bot 90-day Action Recording + Muse activity trail parity).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ActionAuditRow {
+    /// Source table (`tool_effect` or `tool_call`).
+    pub kind: String,
+    /// Session id.
+    pub session_id: String,
+    /// Tool name.
+    pub tool: String,
+    /// Status (`completed`, `failed`, `pending`, `recorded`).
+    pub status: String,
+    /// Optional summary / effect key.
+    pub detail: String,
+    /// Unix timestamp (seconds).
+    pub created_at: i64,
+}
+
+impl SessionStore {
+    /// Query recorded actions across sessions since `since_unix` (default
+    /// callers pass `now - 90*86400` for 90-day Action Recording). Combines
+    /// `tool_effects` ledger rows and tool calls from `messages`.
+    pub fn query_action_audit(&self, since_unix: i64, limit: usize) -> Result<Vec<ActionAuditRow>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| PrimeCortexError::Storage("store lock poisoned".into()))?;
+        let mut out: Vec<ActionAuditRow> = Vec::new();
+        let cap = limit.clamp(1, 500);
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT session_id, tool, status, effect_key, created_at
+                 FROM tool_effects
+                 WHERE created_at >= ?1
+                 ORDER BY created_at DESC, seq DESC
+                 LIMIT ?2",
+            )
+            .map_err(storage)?;
+        let rows = stmt
+            .query_map(params![since_unix, cap as i64], |r| {
+                Ok(ActionAuditRow {
+                    kind: "tool_effect".to_owned(),
+                    session_id: r.get(0)?,
+                    tool: r.get(1)?,
+                    status: r.get(2)?,
+                    detail: r.get(3)?,
+                    created_at: r.get(4)?,
+                })
+            })
+            .map_err(storage)?;
+        for row in rows {
+            out.push(row.map_err(storage)?);
+        }
+
+        if out.len() < cap {
+            let remaining = cap - out.len();
+            let mut mstmt = conn
+                .prepare(
+                    "SELECT m.session_id, m.payload_json, s.updated_at
+                     FROM messages m
+                     JOIN sessions s ON s.id = m.session_id
+                     WHERE s.updated_at >= ?1
+                     ORDER BY s.updated_at DESC, m.seq DESC
+                     LIMIT ?2",
+                )
+                .map_err(storage)?;
+            let mrows = mstmt
+                .query_map(params![since_unix, (remaining * 4) as i64], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_err(storage)?;
+            for mr in mrows {
+                let (sid, payload, ts) = mr.map_err(storage)?;
+                if let Ok(msg) = serde_json::from_str::<Message>(&payload) {
+                    for part in msg.content {
+                        if let primecortex_types::ContentPart::ToolCall {
+                            name, arguments, ..
+                        } = part
+                        {
+                            out.push(ActionAuditRow {
+                                kind: "tool_call".to_owned(),
+                                session_id: sid.clone(),
+                                tool: name,
+                                status: "recorded".to_owned(),
+                                detail: arguments.to_string().chars().take(160).collect(),
+                                created_at: ts,
+                            });
+                            if out.len() >= cap {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if out.len() >= cap {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Export one session's transcript, ledger effects, and injection events
+    /// as an OpenTelemetry-compatible OTLP JSON `resourceSpans` document
+    /// (Grok Bot OpenTelemetry export parity).
+    pub fn export_otel_json(&self, id: SessionId) -> Result<serde_json::Value> {
+        let (session, messages) = self.load(id)?;
+        let ledger = self.ledger_entries(id, 500).unwrap_or_default();
+        let injections = self.turn_injections(&id.to_string()).unwrap_or_default();
+        let trace_id = format!("{:032x}", id.as_u128());
+        let mut spans: Vec<serde_json::Value> = Vec::new();
+        let base_ns = u64::try_from(session.created_at.max(0)).unwrap_or(0) * 1_000_000_000;
+
+        for (idx, msg) in messages.iter().enumerate() {
+            let span_id = format!("{:016x}", (idx as u64) + 1);
+            let role = match msg.role {
+                primecortex_types::Role::System => "system",
+                primecortex_types::Role::User => "user",
+                primecortex_types::Role::Assistant => "assistant",
+                primecortex_types::Role::Tool => "tool",
+            };
+            let tool_names: Vec<String> = msg
+                .content
+                .iter()
+                .filter_map(|p| match p {
+                    primecortex_types::ContentPart::ToolCall { name, .. }
+                    | primecortex_types::ContentPart::ToolResult { name, .. } => Some(name.clone()),
+                    _ => None,
+                })
+                .collect();
+            spans.push(serde_json::json!({
+                "traceId": trace_id,
+                "spanId": span_id,
+                "name": format!("primecortex.message.{role}"),
+                "kind": 1,
+                "startTimeUnixNano": (base_ns + (idx as u64) * 1_000_000).to_string(),
+                "endTimeUnixNano": (base_ns + ((idx as u64) + 1) * 1_000_000).to_string(),
+                "attributes": [
+                    {"key": "gen_ai.system", "value": {"stringValue": session.provider}},
+                    {"key": "gen_ai.request.model", "value": {"stringValue": session.model}},
+                    {"key": "primecortex.role", "value": {"stringValue": role}},
+                    {"key": "primecortex.seq", "value": {"intValue": idx as i64}},
+                    {"key": "primecortex.tools", "value": {"stringValue": tool_names.join(",")}},
+                ],
+            }));
+        }
+        for (idx, eff) in ledger.iter().enumerate() {
+            let span_id = format!("{:016x}", 0x10_000 + (idx as u64));
+            let eff_ns = u64::try_from(eff.created_at.max(0)).unwrap_or(0) * 1_000_000_000;
+            spans.push(serde_json::json!({
+                "traceId": trace_id,
+                "spanId": span_id,
+                "name": format!("primecortex.tool_effect.{}", eff.tool),
+                "kind": 1,
+                "startTimeUnixNano": eff_ns.to_string(),
+                "endTimeUnixNano": (eff_ns + 1_000_000).to_string(),
+                "attributes": [
+                    {"key": "tool.name", "value": {"stringValue": eff.tool}},
+                    {"key": "tool.status", "value": {"stringValue": eff.status}},
+                    {"key": "tool.effect_key", "value": {"stringValue": eff.effect_key}},
+                ],
+            }));
+        }
+        Ok(serde_json::json!({
+            "resourceSpans": [{
+                "resource": {
+                    "attributes": [
+                        {"key": "service.name", "value": {"stringValue": "primecortex"}},
+                        {"key": "session.id", "value": {"stringValue": id.to_string()}},
+                        {"key": "session.cwd", "value": {"stringValue": session.cwd}},
+                        {"key": "primecortex.injections_count", "value": {"intValue": injections.len() as i64}},
+                    ]
+                },
+                "scopeSpans": [{
+                    "scope": {"name": "primecortex-core", "version": env!("CARGO_PKG_VERSION")},
+                    "spans": spans
+                }]
+            }]
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
