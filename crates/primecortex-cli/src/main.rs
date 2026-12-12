@@ -34,9 +34,7 @@ use primecortex_eval::{Scenario, run_scenarios};
 use primecortex_orchestrate::JobRegistry;
 use primecortex_orchestrate::{ChildTask, Heartbeat, WaveConfig, run_wave_with};
 use primecortex_provider::Provider;
-use primecortex_provider::catalog::{
-    PROVIDER_CATALOG, ProvidersConfig, build_catalog_provider, find_provider, mask_key,
-};
+use primecortex_provider::catalog::{PROVIDER_CATALOG, ProvidersConfig, find_provider, mask_key};
 use primecortex_provider::fake::FakeProvider;
 use primecortex_provider::openai_compatible::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
 use primecortex_provider::retry::RetryConfig;
@@ -190,13 +188,16 @@ fn pick_provider_for_role(flags: &Flags, role: ModelRole) -> anyhow::Result<Arc<
     if !flags.fake {
         let dir = data_dir(flags);
         if let Ok(pcfg) = ProvidersConfig::load(&dir)
-            && let Some((spec, key, base_url, model)) = pcfg.resolve_active(flags.model.as_deref())
+            && let Some(r) = pcfg.resolve_active_any(flags.model.as_deref())
         {
-            let region = pcfg
-                .providers
-                .get(spec.id)
-                .and_then(|s| s.region.as_deref());
-            return Ok(build_catalog_provider(spec, key, base_url, model, region));
+            return Ok(primecortex_provider::catalog::build_provider_for_wire(
+                &r.id,
+                r.wire,
+                r.api_key,
+                r.base_url,
+                r.model,
+                r.region.as_deref(),
+            ));
         }
     }
     Ok(Arc::new(FakeProvider::text_only("ready")))
@@ -211,9 +212,18 @@ fn provider_key_status_for(flags: &Flags) -> String {
     }
     let dir = data_dir(flags);
     if let Ok(pcfg) = ProvidersConfig::load(&dir)
-        && let Some((spec, _, _, _)) = pcfg.resolve_active(flags.model.as_deref())
+        && let Some(r) = pcfg.resolve_active_any(flags.model.as_deref())
     {
-        return pcfg.status_label(spec).to_owned();
+        if r.is_custom {
+            return if r.api_key.is_empty() {
+                "custom".to_owned()
+            } else {
+                "saved".to_owned()
+            };
+        }
+        if let Some(spec) = find_provider(&r.id) {
+            return pcfg.status_label(spec).to_owned();
+        }
     }
     "offline".to_owned()
 }
@@ -1337,6 +1347,7 @@ fn build_agent(
         tools
     };
     let mut agent = Agent::new(provider, tools, agent_cfg)
+        .with_subagents()
         .with_sink(sink)
         .with_approver(approver_for(flags.approve_all, flags.deny_gated));
     if let Ok(hooks_cfg) =

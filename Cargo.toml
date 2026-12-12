@@ -53,7 +53,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 # HTTP / providers
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots", "stream"] }
 bytes = "1"
 # Role-routing config format (provider crate; latest 1.2.3 checked 2026-12-09, MSRV 1.85 ok)
 toml = "1.2.3"
