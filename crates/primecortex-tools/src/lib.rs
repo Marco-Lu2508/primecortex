@@ -262,6 +262,20 @@ pub fn profiled_registry(builtins: &ToolRegistry, profile: HarnessProfile) -> To
             out.register_replacing(&def.name, tool);
         }
     }
+    if profile == HarnessProfile::Smart {
+        let already_deferred = out
+            .definitions()
+            .iter()
+            .any(|d| out.get(&d.name).is_some_and(|t| t.is_deferred_proxy()));
+        if already_deferred {
+            return out;
+        }
+        let store = out
+            .get("tool_search")
+            .and_then(|t| t.deferred_store())
+            .unwrap_or_else(|| std::sync::Arc::new(DeferredStore::new()));
+        return apply_smart_deferral(&out, store);
+    }
     out
 }
 
@@ -285,6 +299,17 @@ pub trait Tool: Send + Sync {
 
     /// Run the tool with validated JSON arguments.
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput>;
+
+    /// True when this tool is a [`DeferredBuiltinTool`] proxy (keeps
+    /// [`profiled_registry`] idempotent across repeated calls).
+    fn is_deferred_proxy(&self) -> bool {
+        false
+    }
+
+    /// Optional shared [`DeferredStore`] exposed by [`ToolSearchTool`].
+    fn deferred_store(&self) -> Option<std::sync::Arc<DeferredStore>> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -492,5 +517,37 @@ mod tests {
             .expect("search");
         assert!(!search.is_error);
         assert!(store.is_activated("browser.fetch"));
+    }
+
+    #[tokio::test]
+    async fn profiled_registry_smart_is_idempotent_and_activates_tools() {
+        let base = builtin_registry();
+        let once = profiled_registry(&base, HarnessProfile::Smart);
+        let twice = profiled_registry(&once, HarnessProfile::Smart);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "smart-idempotent".into(),
+        };
+        let search = twice
+            .dispatch(
+                &ctx,
+                &primecortex_types::ToolCall {
+                    id: "1".into(),
+                    name: "tool_search".into(),
+                    arguments: serde_json::json!({"query": "browser"}),
+                },
+            )
+            .await
+            .expect("search");
+        assert!(!search.is_error, "{search:?}");
+        let browser_def = twice
+            .definitions()
+            .into_iter()
+            .find(|d| d.name == "browser.fetch")
+            .expect("browser.fetch exists");
+        assert!(
+            !browser_def.description.contains("Deferred built-in tool"),
+            "activated definition must expand full schema: {browser_def:?}"
+        );
     }
 }

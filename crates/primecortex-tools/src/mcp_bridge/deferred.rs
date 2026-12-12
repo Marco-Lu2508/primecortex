@@ -194,6 +194,10 @@ impl ToolSearchTool {
 
 #[async_trait]
 impl Tool for ToolSearchTool {
+    fn deferred_store(&self) -> Option<Arc<DeferredStore>> {
+        Some(Arc::clone(&self.store))
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "tool_search".to_owned(),
@@ -319,6 +323,10 @@ impl DeferredBuiltinTool {
 
 #[async_trait]
 impl Tool for DeferredBuiltinTool {
+    fn is_deferred_proxy(&self) -> bool {
+        true
+    }
+
     fn definition(&self) -> ToolDefinition {
         if self.store.is_activated(&self.full_def.name) {
             self.full_def.clone()
