@@ -229,3 +229,66 @@ reference solutions pass, prompts leak no convention terms, and a fake
 turn runs build → turn → score end to end. Does not: any learning
 effect, any live-model behaviour, adequately powered inference. Those
 start only after §9, under this registration.
+
+## 12. Phase-0 findings (2026-12-12, Opus R4 Q1 — free, no live calls)
+
+The scaled paired pilot (225 records: 15 test tasks × 5 seeds × arms
+off/placebo/frozen; frozen 69/75, off 70/75, placebo 67/75) was
+re-analysed offline with the new library module
+`crates/primecortex-eval/src/phase0.rs` (`analyze_phase0` over
+`PilotRecord`s + turn traces + session-store injection rows;
+`Phase0Report` JSON + markdown). Three Opus Q1 measurements, honestly
+graded by what the persisted artifacts actually carry:
+
+1. **Checker-read rate / reads-before-first-edit: not derivable for
+   this pilot.** Two independent gaps: (a) the pilot runner did not
+   persist `TurnTraceRecord`s (only `records.jsonl` survives; the
+   per-run session stores were deleted), so no per-session tool
+   sequence exists to count from; (b) even with traces,
+   `ToolTraceFact` records only the tool *name* — no arguments, no
+   target path — so a read of the checker test file is
+   indistinguishable from any other `fs.read`. The module reports
+   `checker_read_rate: None` with that reason and computes
+   reads-before-first-edit per arm only when matched traces are
+   supplied. The A/E discoverability test therefore remains **open**,
+   not passed or failed: it needs trace persistence (and target paths
+   in tool facts) before the next live run — a follow-up outside this
+   slice's file scope.
+2. **Failure causes: convention share 1.000 (19/19).** Every failure
+   in all three arms carries the task-bank counted-language marker
+   (`not counted` — "goal present but not counted (checker counted 0
+   new items/migrations)"); zero failures classify as build, timeout,
+   harness or other under the module's documented token heuristic.
+   Opus F ("off-arm failures are not convention failures") is
+   **falsified for this pilot**: the failures really are convention
+   violations, so the addressable headroom is not capped by
+   non-convention failures. Concentration: manifest family 15/19
+   (weekly-report 5, alpha-plugin 5, cold-start-bench 4,
+   spring-dataset 1), migration family 4/19 (add-price-cents).
+   Frozen fails on the same manifest/migration places as off
+   (weekly-report and cold-start-bench fail under both arms;
+   alpha-plugin fails frozen-only at seeds 1/3/4/5): the 9 discordant
+   frozen-vs-off pairs split **4 frozen-only / 5 off-only** — exactly
+   the off-vs-off noise floor, no treatment signal.
+3. **Unique lessons: not derivable for this pilot.** Distinct
+   included lesson ids cannot be recovered: the per-run session
+   stores (`turn_injections`) were deleted after each run and
+   `PilotRecord` carries only counts. The fallback aggregates the
+   records do prove: frozen 248 eligible / 108 included lesson
+   *events* over 75 sessions (50 sessions with ≥1 inclusion; off and
+   placeholder-placebo 0/0). Opus B's question — how many *unique*
+   lessons sit behind those 108 inclusions, and what share state the
+   exact convention — remains open until injection rows are persisted
+   with the pilot report; the module computes the distinct counts
+   (per task / arm / global) as soon as rows are supplied via
+   `read_lesson_injections`.
+
+Decision consequence (Opus Phase-0 rule): the "fewer than half the
+failures are convention" stop does **not** trigger — all 19 are. The
+">80% of off sessions read the checker first" stop could not be
+evaluated (measurement 1 above), so Phase 0 neither clears nor kills
+the current task set on discoverability grounds. Before any further
+live spend: persist traces (with tool target paths) and injection
+rows as pilot artifacts, re-run this analysis on the next pilot, and
+continue with the hidden-checker recalibration (Opus Phase 1) rather
+than re-running the in-tree-checker bank.
