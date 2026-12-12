@@ -31,6 +31,12 @@ use std::time::Duration;
 
 /// Env var naming the image-generation command template.
 pub(crate) const IMAGE_CMD_ENV: &str = "PRIMECORTEX_IMAGE_CMD";
+/// Env var naming an OpenAI-compatible `/images/generations` base URL.
+pub(crate) const IMAGE_BASE_URL_ENV: &str = "PRIMECORTEX_IMAGE_BASE_URL";
+/// Env var naming the API key for `PRIMECORTEX_IMAGE_BASE_URL`.
+pub(crate) const IMAGE_API_KEY_ENV: &str = "PRIMECORTEX_IMAGE_API_KEY";
+/// Env var naming the image model id (default `gpt-image-1`).
+pub(crate) const IMAGE_MODEL_ENV: &str = "PRIMECORTEX_IMAGE_MODEL";
 /// Env var naming the OpenAI-compatible vision endpoint base URL.
 pub(crate) const VISION_BASE_URL_ENV: &str = "PRIMECORTEX_VISION_BASE_URL";
 /// Env var naming the vision endpoint API key.
@@ -160,6 +166,74 @@ impl Tool for ImageGenerateTool {
             .clamp(1, GEN_MAX_TIMEOUT_SECS as usize) as u64;
 
         // Fail closed before touching the filesystem or any process.
+        if let Some(base_url) = env_nonempty(IMAGE_BASE_URL_ENV)
+            && env_nonempty(IMAGE_CMD_ENV).is_none()
+        {
+            let api_key = env_nonempty(IMAGE_API_KEY_ENV).ok_or_else(|| {
+                PrimeCortexError::Unsupported(format!(
+                    "image.generate: {IMAGE_BASE_URL_ENV} is set but {IMAGE_API_KEY_ENV} is unset"
+                ))
+            })?;
+            let model = env_nonempty(IMAGE_MODEL_ENV).unwrap_or_else(|| "gpt-image-1".to_owned());
+            let out_path = resolve_confined(&ctx.cwd, &output_arg)?;
+            if let Some(parent) = out_path.parent() {
+                tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                    PrimeCortexError::Tool(format!("image.generate: create output dir: {e}"))
+                })?;
+            }
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(timeout_secs))
+                .build()
+                .map_err(|e| PrimeCortexError::Tool(format!("image.generate client: {e}")))?;
+            let endpoint = format!("{}/images/generations", base_url.trim_end_matches('/'));
+            let resp = client
+                .post(&endpoint)
+                .bearer_auth(&api_key)
+                .json(&serde_json::json!({
+                    "model": model,
+                    "prompt": prompt,
+                    "response_format": "b64_json",
+                }))
+                .send()
+                .await
+                .map_err(|e| PrimeCortexError::Tool(format!("image.generate HTTP: {e}")))?;
+            if !resp.status().is_success() {
+                let code = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(PrimeCortexError::Tool(format!(
+                    "image.generate HTTP {code}: {body}"
+                )));
+            }
+            let body: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| PrimeCortexError::Tool(format!("image.generate JSON: {e}")))?;
+            let b64 = body
+                .pointer("/data/0/b64_json")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    PrimeCortexError::Tool("image.generate: missing data[0].b64_json".into())
+                })?;
+            let bytes = super::browser_dom::decode_base64(b64)?;
+            let info = detect_image(&bytes).ok_or_else(|| {
+                PrimeCortexError::Tool("image.generate: endpoint returned non-image bytes".into())
+            })?;
+            tokio::fs::write(&out_path, &bytes)
+                .await
+                .map_err(|e| PrimeCortexError::Tool(format!("image.generate write: {e}")))?;
+            let base = Path::new(&ctx.cwd)
+                .canonicalize()
+                .unwrap_or_else(|_| ctx.cwd.clone().into());
+            return Ok(ToolOutput::ok(serde_json::json!({
+                "path": relative_display(&base, &out_path),
+                "format": info.format,
+                "width": info.width,
+                "height": info.height,
+                "bytes": bytes.len(),
+                "engine": "openai-images-http",
+            })));
+        }
+
         let template = configured_image_cmd()?;
 
         let out_path = resolve_confined(&ctx.cwd, &output_arg)?;

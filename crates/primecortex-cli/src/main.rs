@@ -2716,6 +2716,9 @@ async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
         .with_teams(teams)
         .with_routines(routines)
         .with_data_dir(dir.clone())
+        .with_memory(Arc::new(std::sync::Mutex::new(open_memory_store(&dir)?)))
+        .with_skills_dir(skills_dir(&dir))
+        .with_schedules(Arc::new(open_job_registry(&dir)?))
         .with_delegation_depth(depth)
         .with_remote_hub(remote_hub),
     );
@@ -2810,6 +2813,125 @@ async fn cmd_telegram(args: &[String]) -> anyhow::Result<()> {
     let client = primecortex_cli::telegram::TelegramClient::new(api_base, token);
     let cfg = primecortex_cli::telegram::GatewayConfig::new(allowlist, dir);
     primecortex_cli::telegram::run_gateway(cfg, client, driver).await
+}
+
+fn build_gateway_driver(
+    flags: Flags,
+    _dir: &Path,
+    tools: Arc<ToolRegistry>,
+    provider: Arc<dyn Provider>,
+    store: Arc<SessionStore>,
+) -> Arc<primecortex_cli::gateways::AgentGatewayDriver> {
+    let workdir = cwd(&flags);
+    let slug = provider.slug().to_owned();
+    let model = provider.default_model().to_owned();
+    let build = move |session: Session| -> Agent {
+        build_agent(
+            Arc::clone(&provider),
+            Arc::clone(&tools),
+            &flags,
+            &store,
+            &session,
+        )
+    };
+    let workdir_for_new = workdir.clone();
+    let new_session =
+        move || Session::new_draft(slug.clone(), model.clone(), workdir_for_new.clone());
+    Arc::new(primecortex_cli::gateways::AgentGatewayDriver::new(
+        build,
+        new_session,
+        workdir,
+    ))
+}
+
+async fn cmd_discord(args: &[String]) -> anyhow::Result<()> {
+    let flags = parse_flags(args)?;
+    let allowlist = primecortex_cli::gateways::parse_allowlist(
+        env_nonempty("PRIMECORTEX_DISCORD_ALLOWED_CHANNELS").as_deref(),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let token = env_nonempty("PRIMECORTEX_DISCORD_BOT_TOKEN")
+        .ok_or_else(|| anyhow::anyhow!("PRIMECORTEX_DISCORD_BOT_TOKEN is unset"))?;
+    let dir = data_dir(&flags);
+    let store = open_session_store(&dir)?;
+    let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
+    let (tools, _mcp) = registry_with_mcp(&dir).await?;
+    let driver = build_gateway_driver(flags, &dir, tools, provider, store);
+    let cfg = primecortex_cli::gateways::discord::DiscordConfig {
+        token,
+        allowlist,
+        ws_url: env_nonempty("PRIMECORTEX_DISCORD_WS_URL")
+            .unwrap_or_else(|| primecortex_cli::gateways::discord::DEFAULT_DISCORD_WS.to_owned()),
+        api_base: env_nonempty("PRIMECORTEX_DISCORD_API_BASE")
+            .unwrap_or_else(|| primecortex_cli::gateways::discord::DEFAULT_DISCORD_API.to_owned()),
+        max_events: u64::MAX,
+    };
+    primecortex_cli::gateways::discord::run_discord_gateway(cfg, driver).await
+}
+
+async fn cmd_slack(args: &[String]) -> anyhow::Result<()> {
+    let flags = parse_flags(args)?;
+    let allowlist = primecortex_cli::gateways::parse_allowlist(
+        env_nonempty("PRIMECORTEX_SLACK_ALLOWED_CHANNELS").as_deref(),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let bot_token = env_nonempty("PRIMECORTEX_SLACK_BOT_TOKEN")
+        .ok_or_else(|| anyhow::anyhow!("PRIMECORTEX_SLACK_BOT_TOKEN is unset"))?;
+    let signing_secret = env_nonempty("PRIMECORTEX_SLACK_SIGNING_SECRET")
+        .ok_or_else(|| anyhow::anyhow!("PRIMECORTEX_SLACK_SIGNING_SECRET is unset"))?;
+    let dir = data_dir(&flags);
+    let store = open_session_store(&dir)?;
+    let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
+    let (tools, _mcp) = registry_with_mcp(&dir).await?;
+    let host = flags.host.clone().unwrap_or_else(|| "127.0.0.1".to_owned());
+    let port = flags.port.unwrap_or(8766);
+    let bind = format!("{host}:{port}");
+    let driver = build_gateway_driver(flags, &dir, tools, provider, store);
+    let state = primecortex_cli::gateways::slack::SlackState {
+        bot_token,
+        signing_secret,
+        allowlist,
+        api_base: env_nonempty("PRIMECORTEX_SLACK_API_BASE")
+            .unwrap_or_else(|| primecortex_cli::gateways::slack::DEFAULT_SLACK_API.to_owned()),
+        http: primecortex_cli::gateways::slack::default_slack_http(),
+        driver,
+    };
+    primecortex_cli::gateways::slack::run_slack_gateway(&bind, state).await
+}
+
+async fn cmd_whatsapp(args: &[String]) -> anyhow::Result<()> {
+    let flags = parse_flags(args)?;
+    let allowlist = primecortex_cli::gateways::parse_allowlist(
+        env_nonempty("PRIMECORTEX_WHATSAPP_ALLOWED_NUMBERS").as_deref(),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let access_token = env_nonempty("PRIMECORTEX_WHATSAPP_TOKEN")
+        .ok_or_else(|| anyhow::anyhow!("PRIMECORTEX_WHATSAPP_TOKEN is unset"))?;
+    let phone_number_id = env_nonempty("PRIMECORTEX_WHATSAPP_PHONE_ID")
+        .ok_or_else(|| anyhow::anyhow!("PRIMECORTEX_WHATSAPP_PHONE_ID is unset"))?;
+    let verify_token = env_nonempty("PRIMECORTEX_WHATSAPP_VERIFY_TOKEN")
+        .ok_or_else(|| anyhow::anyhow!("PRIMECORTEX_WHATSAPP_VERIFY_TOKEN is unset"))?;
+    let dir = data_dir(&flags);
+    let store = open_session_store(&dir)?;
+    let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
+    let (tools, _mcp) = registry_with_mcp(&dir).await?;
+    let host = flags.host.clone().unwrap_or_else(|| "127.0.0.1".to_owned());
+    let port = flags.port.unwrap_or(8767);
+    let bind = format!("{host}:{port}");
+    let driver = build_gateway_driver(flags, &dir, tools, provider, store);
+    let state = primecortex_cli::gateways::whatsapp::WhatsAppState {
+        access_token,
+        phone_number_id,
+        verify_token,
+        app_secret: env_nonempty("PRIMECORTEX_WHATSAPP_APP_SECRET"),
+        allowlist,
+        api_base: env_nonempty("PRIMECORTEX_WHATSAPP_API_BASE").unwrap_or_else(|| {
+            primecortex_cli::gateways::whatsapp::DEFAULT_WHATSAPP_API.to_owned()
+        }),
+        http: primecortex_cli::gateways::whatsapp::default_whatsapp_http(),
+        driver,
+    };
+    primecortex_cli::gateways::whatsapp::run_whatsapp_gateway(&bind, state).await
 }
 
 /// `primecortex handoff send -m TEXT [--session ID] [--data-dir DIR]`
@@ -7210,7 +7332,10 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   eval bench [--held-out] [--profile rich|minimal|bash-only] [--json] [--fake]   (artifact-state bench rig v2: fresh temp workspace per scenario, file-state checks only; default train split only, --held-out adds heldout reported separately; profiles filter the scenario toolset; unknown profile exits 2)\n\
   eval bench --pilot [--pilot-tasks N] [--pilot-seeds N] [--pilot-budget-tokens N] [--pilot-out PATH] [--pilot-keep] [--pilot-keep-report PATH] [--pilot-trace] [--pilot-oracle] [--model M] [--provider P] [--fake]   (paired learning proof: per-family train phase in ReadWrite, frozen lesson store, arms off/placebo/frozen over test tasks; hard total token budget (0=unlimited+warning), stall shadow enforced; writes JSONL records to --pilot-out (default pilot-records.jsonl) + pilot-report.json next to it; exit 2 on budget_exceeded; --screen instead screens hidden-checker variants of the test split (off x3 + oracle x2, no train phase) and prints the ScreenReport JSON to stdout + screen-report.json next to --pilot-out; --pilot-keep instead runs only the hidden tasks kept in the screening report (default ./screen-report.json, override --pilot-keep-report; missing report = honest error before any run) and seeds the placebo arm with forced, token-matched foreign lessons; --pilot-trace instead runs only arms off/frozen/trace (one top-1 verified-episode excerpt lesson per family, collected in-memory during the train phase, no persisted traces) and --pilot-oracle adds the oracle arm)\n\
   telegram [--fake] [--data-dir DIR] [--cwd DIR] [--model M] [--approve-all|--deny-gated]   (Telegram bot gateway: long-poll getUpdates, mandatory PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS allowlist, token only from PRIMECORTEX_TELEGRAM_BOT_TOKEN; Ctrl-C stops)\n\
-Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_PROVIDER, PRIMECORTEX_REASONING, PRIMECORTEX_DATA_DIR, PRIMECORTEX_CONFIG, PRIMECORTEX_ROLE, PRIMECORTEX_MAX_CONTEXT_TOKENS, PRIMECORTEX_KEEP_RECENT, PRIMECORTEX_EMBEDDER, PRIMECORTEX_EMBEDDING_MODEL, PRIMECORTEX_PERSONALITY, PRIMECORTEX_PERSONALITY_FILE, PRIMECORTEX_LEARNING (0=off), PRIMECORTEX_EFFECT_LEDGER (0=off), PRIMECORTEX_PAGE_BUDGET, PRIMECORTEX_PROFILE (rich|minimal|bash-only), PRIMECORTEX_TELEGRAM_BOT_TOKEN, PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS, PRIMECORTEX_TELEGRAM_API_BASE, PRIMECORTEX_TRIFECTA=off|confirm|block (lethal-trifecta egress policy; --approve-all is explicit riskier opt-in), AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION";
+  discord [--data-dir DIR] [--cwd DIR] [--model M] [--approve-all|--deny-gated]   (Discord Gateway v10 WebSocket + REST adapter; PRIMECORTEX_DISCORD_BOT_TOKEN, PRIMECORTEX_DISCORD_ALLOWED_CHANNELS)\n\
+  slack [--host H] [--port 8766] [--data-dir DIR] [--cwd DIR]   (Slack Events API HTTP webhook + chat.postMessage; PRIMECORTEX_SLACK_BOT_TOKEN, PRIMECORTEX_SLACK_SIGNING_SECRET, PRIMECORTEX_SLACK_ALLOWED_CHANNELS)\n\
+  whatsapp [--host H] [--port 8767] [--data-dir DIR] [--cwd DIR]   (Meta WhatsApp Cloud API webhook; PRIMECORTEX_WHATSAPP_TOKEN, PRIMECORTEX_WHATSAPP_PHONE_ID, PRIMECORTEX_WHATSAPP_VERIFY_TOKEN, PRIMECORTEX_WHATSAPP_ALLOWED_NUMBERS)\n\
+Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_PROVIDER, PRIMECORTEX_REASONING, PRIMECORTEX_DATA_DIR, PRIMECORTEX_CONFIG, PRIMECORTEX_ROLE, PRIMECORTEX_MAX_CONTEXT_TOKENS, PRIMECORTEX_KEEP_RECENT, PRIMECORTEX_EMBEDDER, PRIMECORTEX_EMBEDDING_MODEL, PRIMECORTEX_PERSONALITY, PRIMECORTEX_PERSONALITY_FILE, PRIMECORTEX_LEARNING (0=off), PRIMECORTEX_EFFECT_LEDGER (0=off), PRIMECORTEX_PAGE_BUDGET, PRIMECORTEX_PROFILE (smart|rich|minimal|bash-only), PRIMECORTEX_SANDBOX_BACKEND (local|docker|remote), PRIMECORTEX_IMAGE_BASE_URL, PRIMECORTEX_AUDIO_BASE_URL, PRIMECORTEX_TELEGRAM_BOT_TOKEN, PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS, PRIMECORTEX_TELEGRAM_API_BASE, PRIMECORTEX_TRIFECTA=off|confirm|block (lethal-trifecta egress policy; --approve-all is explicit riskier opt-in), AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION";
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -7335,6 +7460,9 @@ async fn main() -> anyhow::Result<()> {
         "voice" => cmd_voice(args).await?,
         "web" => cmd_web(args).await?,
         "telegram" => cmd_telegram(args).await?,
+        "discord" => cmd_discord(args).await?,
+        "slack" => cmd_slack(args).await?,
+        "whatsapp" => cmd_whatsapp(args).await?,
         "handoff" => cmd_handoff(args).await?,
         "mcp" => cmd_mcp(args).await?,
         "memory" => cmd_memory_async(args).await?,

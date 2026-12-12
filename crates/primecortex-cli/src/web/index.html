@@ -21,9 +21,9 @@
     --text: #e8eaed;
     --text-dim: #bcc4d0;
     --muted: #a0a8b7;
-    --accent: #c86d44;
-    --accent-hover: #d47a52;
-    --accent-soft: color-mix(in oklab, var(--accent) 16%, transparent);
+    --accent: #a94f28;
+    --accent-hover: #bd5b30;
+    --accent-soft: color-mix(in oklab, var(--accent) 18%, transparent);
     --on-accent: #ffffff;
     --green: #3fb950;
     --red: #e5534b;
@@ -68,7 +68,8 @@
   .rail-btn svg { width: 17px; height: 17px; stroke: currentColor; fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
   .rail-btn span { font-size: 10px; font-weight: 500; }
   .rail-btn:hover { background: var(--bg-hover); color: var(--text); }
-  .rail-btn.active { background: var(--accent-soft); color: var(--accent); border-color: color-mix(in oklab, var(--accent) 32%, transparent); }
+  .rail-btn:focus-visible { outline: 1px solid var(--focus); outline-offset: -1px; }
+  .rail-btn.active { background: var(--accent-soft); color: #e28d66; border-color: color-mix(in oklab, var(--accent) 42%, transparent); }
 
   /* Sessions Drawer */
   .drawer {
@@ -101,7 +102,7 @@
     width: 100%; height: 32px; background: var(--bg-rail); color: var(--text); border: 1px solid var(--border);
     border-radius: 7px; padding: 0 10px; font-family: inherit; font-size: 12.5px; outline: none;
   }
-  textarea.input { height: auto; padding: 8px 10px; }
+  textarea.input { height: auto; padding: 8px 10px; resize: vertical; }
   .input:focus, select:focus, textarea:focus { border-color: var(--focus); }
   .input::placeholder, textarea::placeholder { color: var(--muted); }
 
@@ -280,6 +281,14 @@
       <svg viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
       <span>Routines</span>
     </button>
+    <button class="rail-btn" data-view="memory" title="Memory">
+      <svg viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+      <span>Memory</span>
+    </button>
+    <button class="rail-btn" data-view="skills" title="Skills">
+      <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+      <span>Skills</span>
+    </button>
     <button class="rail-btn" data-view="plugins" title="Plugins">
       <svg viewBox="0 0 24 24"><path d="M12 2v4"/><path d="M6.8 15a6 6 0 1 0 10.4 0"/><rect x="5" y="9" width="14" height="6" rx="2"/></svg>
       <span>Plugins</span>
@@ -410,6 +419,62 @@
             <div id="routines-list" class="hint">Loading...</div>
           </div>
         </div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>Add cron schedule</h3>
+            <input id="sched-label" class="input" placeholder="Label (e.g. nightly-audit)">
+            <input id="sched-expr" class="input" value="0 0 * * * *" placeholder="Cron (6-field sec min hour dom mon dow)">
+            <input id="sched-zone" class="input" value="UTC" placeholder="Timezone (e.g. Europe/Berlin)">
+            <input id="sched-prompt" class="input" placeholder="Autonomous prompt">
+            <button id="sched-save" class="btn accent" type="button">Create cron job</button>
+          </div>
+          <div class="card">
+            <h3>Scheduled cron jobs</h3>
+            <div id="schedules-list" class="hint">Loading...</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-memory" class="view">
+      <div class="panel-scroll">
+        <div class="grid-2">
+          <div class="card">
+            <h3>Store durable memory</h3>
+            <select id="mem-kind" class="input">
+              <option value="fact">fact</option>
+              <option value="preference">preference</option>
+              <option value="lesson">lesson</option>
+              <option value="procedure">procedure</option>
+            </select>
+            <textarea id="mem-text" class="input" rows="3" placeholder="Fact, convention, or preference to recall across sessions..."></textarea>
+            <button id="mem-save" class="btn accent" type="button">Save memory</button>
+          </div>
+          <div class="card">
+            <h3>Search memory (hybrid FTS + decay)</h3>
+            <div class="row">
+              <input id="mem-query" class="input" placeholder="Filter or query...">
+              <button id="mem-search" class="btn secondary" type="button">Search</button>
+            </div>
+            <div id="memory-list" class="hint">Loading...</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-skills" class="view">
+      <div class="panel-scroll">
+        <div class="grid-2">
+          <div class="card">
+            <h3>Author or edit SKILL.md</h3>
+            <textarea id="skill-raw" class="input mono" rows="10" placeholder="---&#10;name: my-skill&#10;description: Short description&#10;---&#10;&#10;Instructions..."></textarea>
+            <button id="skill-save" class="btn accent" type="button">Save skill</button>
+          </div>
+          <div class="card">
+            <h3>Installed skills</h3>
+            <div id="skills-list" class="hint">Loading...</div>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -432,6 +497,11 @@
               <tbody id="audit-tbody"></tbody>
             </table>
           </div>
+        </div>
+        <div class="card">
+          <h3>Policy rules (rules.toml) <button id="rules-save" class="btn accent" type="button">Save rules</button></h3>
+          <textarea id="rules-toml" class="input mono" rows="6" placeholder="[[rule]]&#10;tool = &quot;shell.run&quot;&#10;pattern = &quot;cargo test*&quot;&#10;action = &quot;allow&quot;"></textarea>
+          <div id="rules-status" class="hint"></div>
         </div>
         <div class="card">
           <h3>Session OpenTelemetry export</h3>
@@ -498,9 +568,11 @@ for (const btn of document.querySelectorAll(".rail-btn")) {
     document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + target));
     $("drawer").classList.remove("open");
     if (target === "teams") loadTeams();
-    if (target === "routines") loadRoutines();
+    if (target === "routines") { loadRoutines(); loadSchedules(); }
+    if (target === "memory") loadMemory();
+    if (target === "skills") loadSkills();
     if (target === "plugins") loadPlugins();
-    if (target === "audit") loadAudit();
+    if (target === "audit") { loadAudit(); loadRules(); }
     if (target === "assistants") { loadAssistants(); loadDevices(); }
   });
 }
@@ -972,7 +1044,14 @@ async function loadAudit() {
   try {
     const res = await fetch("/api/audit?days=90&limit=50"); if (!res.ok) return;
     const data = await res.json();
-    for (const row of data.rows || data.entries || []) {
+    const rows = data.rows || data.entries || [];
+    if (!rows.length) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td colspan="4" class="hint">No audit actions recorded in the last 90 days.</td>`;
+      tbody.appendChild(tr);
+      return;
+    }
+    for (const row of rows) {
       const tr = document.createElement("tr");
       tr.innerHTML = `<td class="mono">${escapeHtml(new Date((row.created_at || 0) * 1000).toLocaleString())}</td><td class="mono">${escapeHtml(row.tool || "")}</td><td>${escapeHtml(row.status || "")}</td><td>${escapeHtml((row.detail || "").slice(0, 120))}</td>`;
       tbody.appendChild(tr);
@@ -1145,6 +1224,124 @@ micBtn.addEventListener("click", () => {
 });
 
 $("refresh-all").addEventListener("click", () => { loadSessions(); loadModelsHeader(); loadMentions(); pollBackground(); });
+
+// --- Cron Schedules ---
+async function loadSchedules() {
+  const box = $("schedules-list"); if (!box) return;
+  try {
+    const res = await fetch("/api/schedules"); if (!res.ok) return;
+    const data = await res.json(); const list = data.jobs || [];
+    if (!list.length) { box.textContent = "No scheduled jobs yet."; return; }
+    box.innerHTML = "";
+    for (const j of list) {
+      const row = document.createElement("div");
+      row.style.cssText = "padding:7px 0;border-bottom:1px solid var(--border);display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;";
+      const info = document.createElement("div");
+      info.innerHTML = `<strong>${escapeHtml(j.label || j.id)}</strong> <span class="meta-pill mono">${escapeHtml(j.expression)}</span> <span class="meta-pill">${j.paused ? "paused" : "active"}</span>`;
+      const actions = document.createElement("div"); actions.className = "row";
+      const tog = document.createElement("button"); tog.type = "button"; tog.className = "btn secondary";
+      tog.textContent = j.paused ? "Resume" : "Pause";
+      tog.onclick = async () => { await fetch("/api/schedules/" + encodeURIComponent(j.id) + "/toggle", { method: "POST" }); await loadSchedules(); };
+      const del = document.createElement("button"); del.type = "button"; del.className = "btn secondary"; del.textContent = "Delete";
+      del.onclick = async () => { await fetch("/api/schedules/" + encodeURIComponent(j.id), { method: "DELETE" }); await loadSchedules(); };
+      actions.appendChild(tog); actions.appendChild(del);
+      row.appendChild(info); row.appendChild(actions); box.appendChild(row);
+    }
+  } catch (e) { box.textContent = "Could not load schedules."; }
+}
+
+$("sched-save").addEventListener("click", async () => {
+  const label = $("sched-label").value.trim();
+  const expression = $("sched-expr").value.trim();
+  const zone = $("sched-zone").value.trim() || "UTC";
+  const prompt = $("sched-prompt").value.trim();
+  if (!label || !expression || !prompt) return;
+  const res = await fetch("/api/schedules", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ label, expression, zone, prompt }),
+  });
+  if (res.ok) { $("sched-label").value = ""; $("sched-prompt").value = ""; await loadSchedules(); }
+});
+
+// --- Memory ---
+async function loadMemory() {
+  const box = $("memory-list"); if (!box) return;
+  const q = encodeURIComponent(($("mem-query")?.value || "").trim());
+  try {
+    const res = await fetch("/api/memory?q=" + q); if (!res.ok) return;
+    const data = await res.json(); const list = data.memories || [];
+    if (!list.length) { box.textContent = "No matching memories."; return; }
+    box.innerHTML = "";
+    for (const m of list) {
+      const row = document.createElement("div");
+      row.style.cssText = "padding:7px 0;border-bottom:1px solid var(--border);display:flex;gap:8px;align-items:flex-start;justify-content:space-between;";
+      const info = document.createElement("div");
+      info.innerHTML = `<span class="meta-pill">${escapeHtml(m.kind)}</span> ${escapeHtml(m.text)}`;
+      const del = document.createElement("button"); del.type = "button"; del.className = "btn secondary"; del.textContent = "Forget";
+      del.onclick = async () => { await fetch("/api/memory/" + encodeURIComponent(m.id), { method: "DELETE" }); await loadMemory(); };
+      row.appendChild(info); row.appendChild(del); box.appendChild(row);
+    }
+  } catch (e) { box.textContent = "Could not load memories."; }
+}
+$("mem-search").addEventListener("click", loadMemory);
+$("mem-save").addEventListener("click", async () => {
+  const text = $("mem-text").value.trim(); if (!text) return;
+  const kind = $("mem-kind").value;
+  const res = await fetch("/api/memory", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text, kind }),
+  });
+  if (res.ok) { $("mem-text").value = ""; await loadMemory(); }
+});
+
+// --- Skills ---
+async function loadSkills() {
+  const box = $("skills-list"); if (!box) return;
+  try {
+    const res = await fetch("/api/skills"); if (!res.ok) return;
+    const data = await res.json(); const list = data.skills || [];
+    if (!list.length) { box.textContent = "No skills installed yet."; return; }
+    box.innerHTML = "";
+    for (const s of list) {
+      const row = document.createElement("div");
+      row.style.cssText = "padding:7px 0;border-bottom:1px solid var(--border);display:flex;gap:8px;align-items:center;justify-content:space-between;";
+      const info = document.createElement("div");
+      info.innerHTML = `<strong>${escapeHtml(s.name)}</strong> <span class="meta-pill">${escapeHtml(s.status)}</span> ${escapeHtml(s.description || "")}`;
+      const edit = document.createElement("button"); edit.type = "button"; edit.className = "btn secondary"; edit.textContent = "Edit";
+      edit.onclick = async () => {
+        const r = await fetch("/api/skills/" + encodeURIComponent(s.name));
+        if (r.ok) { const d = await r.json(); $("skill-raw").value = d.raw || ""; }
+      };
+      row.appendChild(info); row.appendChild(edit); box.appendChild(row);
+    }
+  } catch (e) { box.textContent = "Could not load skills."; }
+}
+$("skill-save").addEventListener("click", async () => {
+  const raw = $("skill-raw").value.trim(); if (!raw) return;
+  const res = await fetch("/api/skills", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ raw }),
+  });
+  if (res.ok) { await loadSkills(); }
+});
+
+// --- Policy Rules ---
+async function loadRules() {
+  const el = $("rules-toml"); if (!el) return;
+  try {
+    const res = await fetch("/api/rules"); if (!res.ok) return;
+    const data = await res.json(); el.value = data.raw_toml || "";
+  } catch (e) {}
+}
+$("rules-save").addEventListener("click", async () => {
+  const raw_toml = $("rules-toml").value;
+  const st = $("rules-status");
+  const res = await fetch("/api/rules", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ raw_toml }),
+  });
+  st.textContent = res.ok ? "Saved rules.toml." : "Error saving rules.toml.";
+});
 
 initDictation();
 loadModelsHeader();

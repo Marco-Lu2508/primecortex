@@ -202,7 +202,7 @@ impl Tool for BrowserFetchToolTestInner {
 
 /// Chromium binary from `PRIMECORTEX_CHROMIUM`, honestly `Unsupported`
 /// when unset or pointing at a missing file.
-fn configured_chromium() -> Result<String> {
+pub(crate) fn configured_chromium() -> Result<String> {
     match std::env::var(CHROMIUM_ENV) {
         Ok(value) if !value.trim().is_empty() => {
             let path = value.trim().to_owned();
@@ -312,7 +312,7 @@ async fn fetch_rendered(binary: &str, target: &str, budget: Duration) -> Result<
 }
 
 /// Pick a currently-free loopback port (bind 0, read it back, drop).
-async fn free_port() -> Result<u16> {
+pub(crate) async fn free_port() -> Result<u16> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| PrimeCortexError::Tool(format!("browser.fetch: bind failed: {e}")))?;
@@ -325,7 +325,7 @@ async fn free_port() -> Result<u16> {
 }
 
 /// Poll `http://127.0.0.1:<port>/json/list` until the page target appears.
-async fn discover_page(port: u16, budget: Duration) -> Result<String> {
+pub(crate) async fn discover_page(port: u16, budget: Duration) -> Result<String> {
     let deadline = std::time::Instant::now() + budget;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
@@ -481,7 +481,7 @@ async fn render_over_cdp(port: u16, target: &str, budget: Duration) -> Result<Re
 /// Drain events until `Page.loadEventFired` or the budget expires
 /// (whichever comes first). Never hangs the fetch: timeout is fine,
 /// the subsequent evaluate still runs on whatever rendered.
-async fn wait_for_load<S>(socket: &mut S, budget: Duration)
+pub(crate) async fn wait_for_load<S>(socket: &mut S, budget: Duration)
 where
     S: StreamExt<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>
         + Unpin,

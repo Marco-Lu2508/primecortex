@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Native chat gateways (`primecortex discord`, `slack`, `whatsapp`).
+pub mod gateways;
 /// Telegram surface (`primecortex telegram`): long-poll gateway with
 /// a mandatory chat-id allowlist, one agent turn per allowed message.
 pub mod telegram;

@@ -131,6 +131,34 @@ impl Tool for ShellRunTool {
         );
         let effective_command = plan.effective.clone();
 
+        let sandbox = super::sandbox::SandboxBackend::from_env()?;
+        if !matches!(sandbox, super::sandbox::SandboxBackend::Local) {
+            let sb = sandbox
+                .execute(
+                    &effective_command,
+                    &workdir,
+                    Duration::from_secs(timeout_secs),
+                )
+                .await?;
+            let (stdout, stdout_cut) = super::shape_stream_output(&sb.stdout);
+            let (stderr, stderr_cut) = super::shape_stream_output(&sb.stderr);
+            let content = with_verify_fields(
+                serde_json::json!({
+                    "command": effective_command,
+                    "cwd": super::path::relative_display(&base, &workdir),
+                    "exit_code": sb.exit_code,
+                    "timed_out": sb.timed_out,
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "truncated": stdout_cut || stderr_cut,
+                    "sandbox": sb.backend,
+                }),
+                &command,
+                &plan,
+            );
+            return Ok(ToolOutput::ok(content));
+        }
+
         let mut cmd = shell_command(&effective_command);
         cmd.current_dir(&workdir)
             .stdin(Stdio::null())

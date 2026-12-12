@@ -40,7 +40,11 @@ tracing-subscriber.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 axum.workspace = true # `primecortex web` HTTP server (same binary; workspace pin)
-reqwest.workspace = true # `primecortex telegram` Bot API client (getUpdates/sendMessage; workspace pin)
+reqwest.workspace = true # `primecortex telegram` and gateway Bot API clients
+hmac.workspace = true # Slack/WhatsApp webhook HMAC-SHA256 verification (workspace pin)
+sha2.workspace = true # Slack/WhatsApp webhook SHA-256 digests (workspace pin)
+tokio-tungstenite.workspace = true # Discord Gateway v10 WebSocket client (workspace pin)
+toml.workspace = true # `rules.toml` parsing/serialization in web API (workspace pin)
 
 [dev-dependencies]
 reqwest.workspace = true # real HTTP fetches against the loopback web server in tests

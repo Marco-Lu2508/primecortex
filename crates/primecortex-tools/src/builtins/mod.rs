@@ -22,6 +22,7 @@
 //! `DISPLAY` + `xdotool` exist, honest `Unsupported` otherwise).
 
 pub(crate) mod browser_cdp;
+pub mod browser_dom;
 pub mod code_exec;
 pub(crate) mod computer;
 pub mod diff_view;
@@ -37,6 +38,7 @@ pub(crate) mod path;
 pub mod programmatic;
 pub mod pty_shell;
 pub mod repo_map;
+pub mod sandbox;
 pub mod shell;
 pub mod todo;
 pub mod voice;
@@ -738,6 +740,7 @@ pub(crate) fn shape_stream_output(text: &str) -> (String, bool) {
 pub use shell::{is_secret_key, scrubbed_env};
 
 pub use browser_cdp::BrowserFetchTool;
+pub use browser_dom::{BrowserClickTool, BrowserScreenshotTool, BrowserTypeTool};
 pub use code_exec::CodeExecTool;
 pub use computer::{
     ComputerClickTool, ComputerScreenshotTool, ComputerTypeTool, ScreenshotBackend,
@@ -752,6 +755,7 @@ pub use media::{ImageGenerateTool, VisionAnalyzeTool};
 pub use programmatic::{BridgedProgrammaticTool, ProgrammaticTool, RlmSpawnBridge};
 pub use pty_shell::{ShellKillTool, ShellOpenTool, ShellReadTool, ShellWriteTool};
 pub use repo_map::RepoMapTool;
+pub use sandbox::{SandboxBackend, SandboxOutput};
 pub use shell::ShellRunTool;
 pub use todo::TodoListTool;
 pub use voice::{

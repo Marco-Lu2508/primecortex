@@ -643,6 +643,12 @@ pub struct WebState {
     pub routines: Arc<RoutineStore>,
     /// Optional data directory for plugin discovery (`<data_dir>/plugins`).
     pub data_dir: Option<std::path::PathBuf>,
+    /// Optional memory store for `/api/memory`.
+    pub memory: Option<Arc<std::sync::Mutex<primecortex_memory::MemoryStore>>>,
+    /// Optional skills root directory (`<data_dir>/skills`) for `/api/skills`.
+    pub skills_dir: Option<std::path::PathBuf>,
+    /// Optional cron job registry (`schedule.json`) for `/api/schedules`.
+    pub schedules: Option<Arc<primecortex_orchestrate::JobRegistry>>,
 }
 
 impl WebState {
@@ -677,6 +683,9 @@ impl WebState {
             teams: Arc::new(TeamStore::in_memory()),
             routines: Arc::new(RoutineStore::in_memory()),
             data_dir: None,
+            memory: None,
+            skills_dir: None,
+            schedules: None,
         }
     }
 
@@ -698,6 +707,30 @@ impl WebState {
     #[must_use]
     pub fn with_data_dir(mut self, data_dir: std::path::PathBuf) -> Self {
         self.data_dir = Some(data_dir);
+        self
+    }
+
+    /// Attach the memory store for `/api/memory`.
+    #[must_use]
+    pub fn with_memory(
+        mut self,
+        memory: Arc<std::sync::Mutex<primecortex_memory::MemoryStore>>,
+    ) -> Self {
+        self.memory = Some(memory);
+        self
+    }
+
+    /// Attach the skills directory for `/api/skills`.
+    #[must_use]
+    pub fn with_skills_dir(mut self, skills_dir: std::path::PathBuf) -> Self {
+        self.skills_dir = Some(skills_dir);
+        self
+    }
+
+    /// Attach the cron job registry for `/api/schedules`.
+    #[must_use]
+    pub fn with_schedules(mut self, schedules: Arc<primecortex_orchestrate::JobRegistry>) -> Self {
+        self.schedules = Some(schedules);
         self
     }
 
@@ -846,6 +879,14 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/teams/{name}/run", post(run_team_handler))
         .route("/api/routines", get(list_routines).post(upsert_routine))
         .route("/api/plugins", get(list_plugins))
+        .route("/api/memory", get(list_memory).post(add_memory))
+        .route("/api/memory/{id}", delete(delete_memory))
+        .route("/api/skills", get(list_skills).post(save_skill))
+        .route("/api/skills/{name}", get(get_skill))
+        .route("/api/schedules", get(list_schedules).post(create_schedule))
+        .route("/api/schedules/{id}/toggle", post(toggle_schedule))
+        .route("/api/schedules/{id}", delete(delete_schedule))
+        .route("/api/rules", get(get_rules).post(save_rules))
         .route("/v1/models", get(openai_models))
         .route("/v1/chat/completions", post(openai_chat_completions))
         .layer(middleware::from_fn_with_state(state.clone(), token_gate));
@@ -2365,6 +2406,365 @@ async fn trigger_webhook(
     })))
 }
 
+#[derive(Deserialize)]
+struct MemoryQueryParams {
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct MemoryAddRequest {
+    text: String,
+    kind: Option<String>,
+}
+
+fn memory_kind_from_str(raw: Option<&str>) -> primecortex_types::MemoryKind {
+    match raw
+        .map(str::trim)
+        .unwrap_or("fact")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "preference" | "pref" => primecortex_types::MemoryKind::Preference,
+        "lesson" => primecortex_types::MemoryKind::Lesson,
+        "procedure" => primecortex_types::MemoryKind::Procedure,
+        "insight" => primecortex_types::MemoryKind::Insight,
+        _ => primecortex_types::MemoryKind::Fact,
+    }
+}
+
+async fn list_memory(
+    State(state): State<Arc<WebState>>,
+    Query(params): Query<MemoryQueryParams>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(mem) = &state.memory else {
+        return Ok(Json(serde_json::json!({"memories": []})));
+    };
+    let now = chrono::Utc::now().timestamp();
+    let q = primecortex_memory::RecallQuery::at(params.q.unwrap_or_default(), now);
+    let limit = params.limit.unwrap_or(50).clamp(1, 200);
+    let hits = {
+        let guard = mem
+            .lock()
+            .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "memory mutex poisoned"))?;
+        guard
+            .recall_scored(&q, limit)
+            .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
+    };
+    let rows: Vec<serde_json::Value> = hits
+        .into_iter()
+        .map(|h| {
+            serde_json::json!({
+                "id": h.entry.id,
+                "kind": format!("{:?}", h.entry.kind).to_lowercase(),
+                "text": h.entry.text,
+                "confidence": h.entry.confidence,
+                "score": h.score.total,
+                "created_at": h.entry.created_at,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({"memories": rows})))
+}
+
+async fn add_memory(
+    State(state): State<Arc<WebState>>,
+    Json(req): Json<MemoryAddRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
+    let Some(mem) = &state.memory else {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "memory store not attached",
+        ));
+    };
+    if req.text.trim().is_empty() {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            "memory text must not be empty",
+        ));
+    }
+    let kind = memory_kind_from_str(req.kind.as_deref());
+    let entry = primecortex_types::MemoryEntry::new(kind, req.text.trim().to_owned());
+    let id = {
+        let guard = mem
+            .lock()
+            .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "memory mutex poisoned"))?;
+        guard
+            .upsert(&entry)
+            .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
+    };
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"id": id, "ok": true})),
+    ))
+}
+
+async fn delete_memory(
+    State(state): State<Arc<WebState>>,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(mem) = &state.memory else {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "memory store not attached",
+        ));
+    };
+    let removed = {
+        let guard = mem
+            .lock()
+            .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "memory mutex poisoned"))?;
+        guard
+            .delete(&id)
+            .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
+    };
+    Ok(Json(serde_json::json!({"deleted": removed, "id": id})))
+}
+
+#[derive(Deserialize)]
+struct SkillUpsertRequest {
+    raw: String,
+}
+
+async fn list_skills(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(dir) = &state.skills_dir else {
+        return Ok(Json(serde_json::json!({"skills": []})));
+    };
+    if !dir.exists() {
+        return Ok(Json(serde_json::json!({"skills": []})));
+    }
+    let reg = primecortex_skills::SkillRegistry::load_dir(dir)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let rows: Vec<serde_json::Value> = reg
+        .names()
+        .into_iter()
+        .filter_map(|n| reg.get(&n))
+        .map(|doc| {
+            serde_json::json!({
+                "name": doc.name,
+                "description": doc.description,
+                "status": format!("{:?}", doc.status).to_lowercase(),
+                "scope": doc.scope,
+                "eval_score": doc.eval_score,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({"skills": rows})))
+}
+
+async fn get_skill(
+    State(state): State<Arc<WebState>>,
+    AxPath(name): AxPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(dir) = &state.skills_dir else {
+        return Err(err_json(
+            StatusCode::NOT_FOUND,
+            "skills directory not attached",
+        ));
+    };
+    let reg = primecortex_skills::SkillRegistry::load_dir(dir)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let Some(doc) = reg.get(&name) else {
+        return Err(err_json(
+            StatusCode::NOT_FOUND,
+            &format!("unknown skill `{name}`"),
+        ));
+    };
+    Ok(Json(serde_json::json!({
+        "name": doc.name,
+        "description": doc.description,
+        "status": format!("{:?}", doc.status).to_lowercase(),
+        "raw": primecortex_skills::render_skill_md(doc),
+    })))
+}
+
+async fn save_skill(
+    State(state): State<Arc<WebState>>,
+    Json(req): Json<SkillUpsertRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
+    let Some(dir) = &state.skills_dir else {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "skills directory not attached",
+        ));
+    };
+    let doc = primecortex_skills::parse_skill_md(&req.raw)
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    let mut reg = if dir.exists() {
+        primecortex_skills::SkillRegistry::load_dir(dir)
+            .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
+    } else {
+        primecortex_skills::SkillRegistry::new()
+    };
+    let path = reg
+        .save(dir, &doc)
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"name": doc.name, "path": path.display().to_string()})),
+    ))
+}
+
+#[derive(Deserialize)]
+struct CreateScheduleRequest {
+    label: String,
+    expression: String,
+    zone: Option<String>,
+    prompt: String,
+}
+
+async fn list_schedules(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(reg) = &state.schedules else {
+        return Ok(Json(serde_json::json!({"jobs": []})));
+    };
+    let now = chrono::Utc::now();
+    let jobs = reg
+        .list()
+        .await
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let rows: Vec<serde_json::Value> = jobs
+        .into_iter()
+        .map(|j| {
+            let next = j.next_run_after(now).ok().map(|dt| dt.to_rfc3339());
+            serde_json::json!({
+                "id": j.id,
+                "label": j.label,
+                "expression": j.expression,
+                "zone": j.zone,
+                "prompt": j.payload.prompt,
+                "paused": j.is_paused(),
+                "next_run": next,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({"jobs": rows})))
+}
+
+async fn create_schedule(
+    State(state): State<Arc<WebState>>,
+    Json(req): Json<CreateScheduleRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
+    let Some(reg) = &state.schedules else {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "schedule registry not attached",
+        ));
+    };
+    let zone = req.zone.unwrap_or_else(|| "UTC".to_owned());
+    let job = reg
+        .create(primecortex_orchestrate::NewJob::new(
+            req.label,
+            req.expression,
+            zone,
+            req.prompt,
+        ))
+        .await
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"id": job.id, "expression": job.expression})),
+    ))
+}
+
+async fn toggle_schedule(
+    State(state): State<Arc<WebState>>,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(reg) = &state.schedules else {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "schedule registry not attached",
+        ));
+    };
+    let job = reg
+        .get(&id)
+        .await
+        .map_err(|e| err_json(StatusCode::NOT_FOUND, &e.to_string()))?;
+    let updated = if job.is_paused() {
+        reg.resume(&id).await
+    } else {
+        reg.pause(&id).await
+    }
+    .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    Ok(Json(
+        serde_json::json!({"id": updated.id, "paused": updated.is_paused()}),
+    ))
+}
+
+async fn delete_schedule(
+    State(state): State<Arc<WebState>>,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(reg) = &state.schedules else {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "schedule registry not attached",
+        ));
+    };
+    let removed = reg
+        .remove(&id)
+        .await
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    Ok(Json(serde_json::json!({"deleted": removed, "id": id})))
+}
+
+#[derive(Deserialize)]
+struct SaveRulesRequest {
+    rules: Option<Vec<primecortex_core::rules::PolicyRule>>,
+    raw_toml: Option<String>,
+}
+
+async fn get_rules(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let cwd_path = std::path::Path::new(&state.cwd);
+    let set = primecortex_core::rules::PolicyRuleSet::load_default(
+        state.data_dir.as_deref(),
+        Some(cwd_path),
+    )
+    .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let raw_toml = toml::to_string_pretty(&set).unwrap_or_default();
+    Ok(Json(serde_json::json!({
+        "rules": set.rules,
+        "raw_toml": raw_toml,
+    })))
+}
+
+async fn save_rules(
+    State(state): State<Arc<WebState>>,
+    Json(req): Json<SaveRulesRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(dir) = &state.data_dir else {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "data_dir not attached",
+        ));
+    };
+    let set = if let Some(raw) = req.raw_toml {
+        primecortex_core::rules::PolicyRuleSet::from_toml(&raw)
+            .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?
+    } else {
+        primecortex_core::rules::PolicyRuleSet {
+            rules: req.rules.unwrap_or_default(),
+        }
+    };
+    std::fs::create_dir_all(dir)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let path = dir.join("rules.toml");
+    let rendered = toml::to_string_pretty(&set)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    std::fs::write(&path, rendered)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "path": path.display().to_string(),
+        "count": set.rules.len(),
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2467,5 +2867,118 @@ mod tests {
         assert_eq!(hook_res["text"], serde_json::json!("webhook-ok"));
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn memory_skills_schedules_and_rules_endpoints() {
+        let tmp = std::env::temp_dir().join(format!("pc-web-ms-{}", uuid::Uuid::new_v4()));
+        let skills_root = tmp.join("skills");
+        std::fs::create_dir_all(&skills_root).unwrap();
+        let store = Arc::new(SessionStore::in_memory().expect("store"));
+        let provider = Arc::new(primecortex_provider::fake::FakeProvider::text_only("ok"));
+        let tools = Arc::new(ToolRegistry::new());
+        let runner = Arc::new(AgentTurnRunner::new(provider, tools, Default::default()));
+        let mem = Arc::new(std::sync::Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().unwrap(),
+        ));
+        let sched = Arc::new(primecortex_orchestrate::JobRegistry::in_memory());
+        let state = Arc::new(
+            WebState::new(store, runner, "fake", "m", None, tmp.display().to_string())
+                .with_data_dir(tmp.clone())
+                .with_memory(mem)
+                .with_skills_dir(skills_root)
+                .with_schedules(sched),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, router(state)).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        let mem_add: serde_json::Value = client
+            .post(format!("{base}/api/memory"))
+            .json(&serde_json::json!({"text": "Rust workspace rule", "kind": "fact"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let mem_id = mem_add["id"].as_str().unwrap().to_owned();
+        let mem_list: serde_json::Value = client
+            .get(format!("{base}/api/memory?q=Rust"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(mem_list["memories"].as_array().unwrap().len(), 1);
+        let _ = client
+            .delete(format!("{base}/api/memory/{mem_id}"))
+            .send()
+            .await
+            .unwrap();
+
+        let skill_md =
+            "---\nname: web-skill\ndescription: Test skill\n---\nAlways run cargo test.\n";
+        let skill_save = client
+            .post(format!("{base}/api/skills"))
+            .json(&serde_json::json!({"raw": skill_md}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(skill_save.status(), 201);
+        let skills_list: serde_json::Value = client
+            .get(format!("{base}/api/skills"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(skills_list["skills"][0]["name"], "web-skill");
+
+        let sched_add: serde_json::Value = client
+            .post(format!("{base}/api/schedules"))
+            .json(&serde_json::json!({"label": "nightly", "expression": "0 0 * * * *", "prompt": "check"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sched_id = sched_add["id"].as_str().unwrap().to_owned();
+        let tog: serde_json::Value = client
+            .post(format!("{base}/api/schedules/{sched_id}/toggle"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tog["paused"], true);
+
+        let rules_save = client
+            .post(format!("{base}/api/rules"))
+            .json(&serde_json::json!({"rules": [{"tool": "shell.run", "pattern": "cargo test*", "action": "allow"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rules_save.status(), 200);
+        let rules_get: serde_json::Value = client
+            .get(format!("{base}/api/rules"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rules_get["rules"].as_array().unwrap().len(), 1);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

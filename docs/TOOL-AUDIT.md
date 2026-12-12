@@ -211,3 +211,4 @@ Meinung ohne Messung (die Eval-Ablation dazu ist Phase 3.5).
   `cargo fmt --check` (Ergebnisse im Commit-Bericht).
 
 > Sync note (pc16): `repo.map` was added after this audit (30 builtins). The table below is the pc14 snapshot; re-audit required before any removal decision.
+> Sync note (2026-12): `todo.list`, `lsp.diagnostics`, `tool_search`, `browser.click`, `browser.type`, and `browser.screenshot` were added (35 builtins total; all 3 new `browser.*` tools are deferred under `HarnessProfile::Smart`).

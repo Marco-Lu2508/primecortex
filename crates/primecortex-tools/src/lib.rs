@@ -22,13 +22,14 @@ pub mod mcp_bridge;
 pub mod registry;
 
 pub use builtins::{
-    BridgedProgrammaticTool, BrowserFetchTool, CodeExecTool, ComputerClickTool,
-    ComputerScreenshotTool, ComputerTypeTool, DiffViewTool, EditFileTool, GitCommitTool,
-    GitDiffTool, GitLogTool, GitStatusTool, GrepTool, ImageGenerateTool, ImageReadTool,
-    ListDirTool, LspDiagnosticsTool, ProgrammaticTool, ReadFileTool, RepoMapTool, RlmSpawnBridge,
-    ScreenshotBackend, ShellKillTool, ShellOpenTool, ShellReadTool, ShellRunTool, ShellWriteTool,
-    TodoListTool, VisionAnalyzeTool, VoiceSpeakTool, VoiceStatus, VoiceTranscribeTool,
-    WebFetchTool, WebSearchTool, WriteFileTool, voice_status,
+    BridgedProgrammaticTool, BrowserClickTool, BrowserFetchTool, BrowserScreenshotTool,
+    BrowserTypeTool, CodeExecTool, ComputerClickTool, ComputerScreenshotTool, ComputerTypeTool,
+    DiffViewTool, EditFileTool, GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool, GrepTool,
+    ImageGenerateTool, ImageReadTool, ListDirTool, LspDiagnosticsTool, ProgrammaticTool,
+    ReadFileTool, RepoMapTool, RlmSpawnBridge, SandboxBackend, SandboxOutput, ScreenshotBackend,
+    ShellKillTool, ShellOpenTool, ShellReadTool, ShellRunTool, ShellWriteTool, TodoListTool,
+    VisionAnalyzeTool, VoiceSpeakTool, VoiceStatus, VoiceTranscribeTool, WebFetchTool,
+    WebSearchTool, WriteFileTool, voice_status,
 };
 pub use mcp_bridge::{
     DeferredBuiltinTool, DeferredStore, LoadedMcp, McpConfig, McpServerConfig, ToolSearchTool,
@@ -101,6 +102,9 @@ pub fn builtin_registry() -> ToolRegistry {
     // Chromium binary (CDP rendering); without it the tool returns an
     // honest Unsupported naming the env var — never a fake fetch.
     registry.register(std::sync::Arc::new(BrowserFetchTool));
+    registry.register(std::sync::Arc::new(BrowserClickTool));
+    registry.register(std::sync::Arc::new(BrowserTypeTool));
+    registry.register(std::sync::Arc::new(BrowserScreenshotTool));
     registry.register(std::sync::Arc::new(TodoListTool));
     registry.register(std::sync::Arc::new(LspDiagnosticsTool));
     // tool_search activates deferred MCP + built-in extension tools.
@@ -114,7 +118,10 @@ pub fn builtin_registry() -> ToolRegistry {
 /// until `tool_search` activates them (shrinks prefix tokens by >50% while
 /// keeping 100% capability on demand).
 pub const SMART_DEFERRED_BUILTINS: &[&str] = &[
+    "browser.click",
     "browser.fetch",
+    "browser.screenshot",
+    "browser.type",
     "code.exec",
     "computer.click",
     "computer.screenshot",
@@ -355,7 +362,7 @@ mod tests {
         );
         assert_eq!(
             defs.len(),
-            32,
+            35,
             "audited built-in count changed; update docs/TOOL-AUDIT.md with the change"
         );
         // Audit snapshot for docs/TOOL-AUDIT.md (run with --nocapture):

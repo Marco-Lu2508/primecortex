@@ -37,6 +37,10 @@ pub(crate) const TTS_PIPER_BIN_ENV: &str = "PRIMECORTEX_TTS_PIPER_BIN";
 pub(crate) const TTS_PIPER_MODEL_ENV: &str = "PRIMECORTEX_TTS_PIPER_MODEL";
 /// Env var naming an explicit flite binary (wins over `PATH`).
 pub(crate) const TTS_FLITE_BIN_ENV: &str = "PRIMECORTEX_TTS_FLITE_BIN";
+/// Env var naming an OpenAI-compatible audio base URL (`/audio/transcriptions`, `/audio/speech`).
+pub(crate) const AUDIO_BASE_URL_ENV: &str = "PRIMECORTEX_AUDIO_BASE_URL";
+/// Env var naming the API key for `PRIMECORTEX_AUDIO_BASE_URL`.
+pub(crate) const AUDIO_API_KEY_ENV: &str = "PRIMECORTEX_AUDIO_API_KEY";
 /// Hard cap on one transcription run (seconds).
 const TRANSCRIBE_TIMEOUT_SECS: u64 = 120;
 /// Unpredictable-ish sequence for whisper temp output bases
@@ -406,6 +410,76 @@ impl Tool for VoiceTranscribeTool {
 
         let status = voice_status();
         if !status.stt_ready() {
+            if let Some(base_url) = env_nonempty(AUDIO_BASE_URL_ENV) {
+                let api_key = env_nonempty(AUDIO_API_KEY_ENV).ok_or_else(|| {
+                    PrimeCortexError::Unsupported(format!(
+                        "voice.transcribe: {AUDIO_BASE_URL_ENV} is set but {AUDIO_API_KEY_ENV} is unset"
+                    ))
+                })?;
+                let audio_path_buf = super::path::resolve_confined(&ctx.cwd, &audio_arg)?;
+                let audio_bytes = tokio::fs::read(&audio_path_buf).await.map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        PrimeCortexError::NotFound(format!(
+                            "voice.transcribe: audio file {:?} does not exist",
+                            audio_path_buf
+                        ))
+                    } else {
+                        PrimeCortexError::Tool(format!("voice.transcribe read: {e}"))
+                    }
+                })?;
+                let fname = audio_path_buf
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("audio.wav");
+                let boundary = "----primecortexAudioBoundary7d9a2c";
+                let mut body = Vec::new();
+                body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n").as_bytes());
+                if let Some(lang) = &language {
+                    body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{lang}\r\n").as_bytes());
+                }
+                body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{fname}\"\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes());
+                body.extend_from_slice(&audio_bytes);
+                body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(TRANSCRIBE_TIMEOUT_SECS))
+                    .build()
+                    .map_err(|e| PrimeCortexError::Tool(format!("voice.transcribe client: {e}")))?;
+                let resp = client
+                    .post(format!(
+                        "{}/audio/transcriptions",
+                        base_url.trim_end_matches('/')
+                    ))
+                    .bearer_auth(&api_key)
+                    .header(
+                        "Content-Type",
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(body)
+                    .send()
+                    .await
+                    .map_err(|e| PrimeCortexError::Tool(format!("voice.transcribe HTTP: {e}")))?;
+                if !resp.status().is_success() {
+                    let code = resp.status();
+                    let err_body = resp.text().await.unwrap_or_default();
+                    return Err(PrimeCortexError::Tool(format!(
+                        "voice.transcribe HTTP {code}: {err_body}"
+                    )));
+                }
+                let parsed: serde_json::Value = resp
+                    .json()
+                    .await
+                    .map_err(|e| PrimeCortexError::Tool(format!("voice.transcribe JSON: {e}")))?;
+                let text = parsed
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let (text, truncated) = truncate_middle(text, 30_000);
+                return Ok(ToolOutput::ok(serde_json::json!({
+                    "text": text,
+                    "truncated": truncated,
+                    "engine": "openai-audio-http",
+                })));
+            }
             let mut missing: Vec<String> = Vec::new();
             if status.whisper_bin.is_none() {
                 missing.push(format!("{WHISPER_BIN_ENV} is unset"));
@@ -652,16 +726,67 @@ impl Tool for VoiceSpeakTool {
             .unwrap_or(SPEAK_DEFAULT_TIMEOUT_SECS as usize)
             .clamp(1, SPEAK_MAX_TIMEOUT_SECS as usize) as u64;
 
-        let backend = self.backend().ok_or_else(|| {
-            PrimeCortexError::Unsupported(
+        let Some(backend) = self.backend() else {
+            if let Some(base_url) = env_nonempty(AUDIO_BASE_URL_ENV) {
+                let api_key = env_nonempty(AUDIO_API_KEY_ENV).ok_or_else(|| {
+                    PrimeCortexError::Unsupported(format!(
+                        "voice.speak: {AUDIO_BASE_URL_ENV} is set but {AUDIO_API_KEY_ENV} is unset"
+                    ))
+                })?;
+                let wav_path = super::path::resolve_confined(&ctx.cwd, &output_arg)?;
+                if let Some(parent) = wav_path.parent() {
+                    tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                        PrimeCortexError::Tool(format!("voice.speak: create output dir: {e}"))
+                    })?;
+                }
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(timeout_secs))
+                    .build()
+                    .map_err(|e| PrimeCortexError::Tool(format!("voice.speak client: {e}")))?;
+                let selected_voice = voice
+                    .or_else(|| env_nonempty(TTS_ENV))
+                    .unwrap_or_else(|| "alloy".to_owned());
+                let resp = client
+                    .post(format!("{}/audio/speech", base_url.trim_end_matches('/')))
+                    .bearer_auth(&api_key)
+                    .json(&serde_json::json!({
+                        "model": "tts-1",
+                        "input": text,
+                        "voice": selected_voice,
+                        "response_format": "wav",
+                    }))
+                    .send()
+                    .await
+                    .map_err(|e| PrimeCortexError::Tool(format!("voice.speak HTTP: {e}")))?;
+                if !resp.status().is_success() {
+                    let code = resp.status();
+                    let err_body = resp.text().await.unwrap_or_default();
+                    return Err(PrimeCortexError::Tool(format!(
+                        "voice.speak HTTP {code}: {err_body}"
+                    )));
+                }
+                let bytes = resp
+                    .bytes()
+                    .await
+                    .map_err(|e| PrimeCortexError::Tool(format!("voice.speak bytes: {e}")))?;
+                tokio::fs::write(&wav_path, &bytes)
+                    .await
+                    .map_err(|e| PrimeCortexError::Tool(format!("voice.speak write: {e}")))?;
+                return Ok(ToolOutput::ok(serde_json::json!({
+                    "path": output_arg,
+                    "bytes": bytes.len(),
+                    "engine": "openai-audio-http",
+                })));
+            }
+            return Err(PrimeCortexError::Unsupported(
                 "voice.speak has no local TTS backend on this machine: looked for \
                  espeak-ng/espeak in PATH (or PRIMECORTEX_TTS_ESPEAK_BIN), then piper \
                  in PATH (or PRIMECORTEX_TTS_PIPER_BIN) with PRIMECORTEX_TTS_PIPER_MODEL, \
                  then flite in PATH (or PRIMECORTEX_TTS_FLITE_BIN); \
                  none was found — install one of them (see `primecortex voice status`)"
                     .to_owned(),
-            )
-        })?;
+            ));
+        };
 
         let wav_path = super::path::resolve_confined(&ctx.cwd, &output_arg)?;
         if let Some(parent) = wav_path.parent() {
