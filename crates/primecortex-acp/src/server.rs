@@ -573,17 +573,37 @@ impl AcpServer {
             provider.default_model().to_owned(),
         );
         let context_window_tokens = cfg.compaction.max_context_tokens;
+        let cwd_str: String = cwd.into();
+        let mut cfg = cfg;
+        if cfg.guardrails.rules.is_none()
+            && let Ok(rules) = primecortex_core::PolicyRuleSet::load_default(
+                None,
+                Some(std::path::Path::new(&cwd_str)),
+            )
+            && !rules.rules.is_empty()
+        {
+            cfg.guardrails.rules = Some(rules);
+        }
         // Host-fs delegation: fs.read/fs.write answer via the host
         // when it advertised the capability, else locally (the
         // wrappers share this bridge with the wire the transport
         // attaches later via set_wire_writer).
         let host_fs: Arc<crate::fs::HostFsBridge> = Arc::new(crate::fs::HostFsBridge::new());
         let tools = crate::fs::registry_with_host_fs(tools, Arc::clone(&host_fs));
-        let agent = Agent::new(provider, tools, cfg)
+        let mut agent = Agent::new(provider, tools, cfg)
             .with_async_approver(Arc::new(ApproverBridge {
                 state: Arc::clone(&state),
             }))
             .with_observer(Arc::new(observer));
+        if let Ok(hooks_cfg) =
+            primecortex_core::HooksConfig::load_default(None, Some(std::path::Path::new(&cwd_str)))
+            && !hooks_cfg.hooks.is_empty()
+        {
+            agent = agent.with_hooks(Arc::new(primecortex_core::CompositeHooks::new(vec![
+                Arc::new(primecortex_core::RedactingHook),
+                Arc::new(primecortex_core::ConfigHooks::new(hooks_cfg)),
+            ])));
+        }
         let agent = match compactor {
             Some(compactor) => agent.with_compactor(compactor),
             None => agent,
@@ -591,7 +611,7 @@ impl AcpServer {
         Self {
             agent: Arc::new(agent),
             host_fs,
-            cwd: cwd.into(),
+            cwd: cwd_str,
             sessions: Mutex::new(HashMap::new()),
             state,
             current_session,

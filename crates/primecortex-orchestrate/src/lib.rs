@@ -22,7 +22,11 @@ pub mod daemon;
 pub mod delegation;
 pub mod handoff;
 pub mod messaging;
+pub mod rlm_bridge;
+pub mod routines;
 pub mod schedule;
+pub mod schedule_tool;
+pub mod teams;
 pub mod wave;
 
 pub use assistants::{
@@ -48,11 +52,18 @@ pub use handoff::{
     DAEMON_STATUS_FILE_NAME, HandoffRecord, HandoffStore, daemon_binary, spawn_daemon_detached,
 };
 pub use messaging::{BusMessage, BusSend, INBOX_CAPACITY, MessageBus};
+pub use rlm_bridge::OrchestratedRlmBridge;
+pub use routines::{
+    PLUGINS_DIR_NAME, PluginManifest, PluginStore, ROUTINES_FILE_NAME, RoutineSpec, RoutineStore,
+    RoutineTrigger, verify_webhook_hmac,
+};
 pub use schedule::{
     CatchUpPolicy, CronSchedule, DEFAULT_CATCH_UP_BURST, DEFAULT_MAX_RUNS_PER_JOB, Heartbeat,
     InMemoryJobStore, Job, JobRegistry, JobState, JobStore, NewJob, RunOutcomeKind, RunRecord,
     ScheduleError, ScheduleResult,
 };
+pub use schedule_tool::ScheduleManageTool;
+pub use teams::{BotTeam, TEAMS_FILE_NAME, TeamMember, TeamRunOutcome, TeamStore, run_team};
 pub use wave::{
     ChildOutcome, ChildStatus, ChildTask, WaveConfig, WaveHandle, run_wave, run_wave_spawned,
     run_wave_with,

@@ -23,8 +23,8 @@
 //! `POST /api/sessions/:id/approve` (the browser buttons).
 
 use axum::Router;
-use axum::body::Body;
-use axum::extract::{Path as AxPath, Request, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{Path as AxPath, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
@@ -33,7 +33,10 @@ use futures::StreamExt;
 use primecortex_core::{
     Agent, AsyncApprover, SessionSink, SessionStore, TurnObserver, TurnOutcome,
 };
-use primecortex_orchestrate::{AssistantStore, DelegationHub, PersonalAssistant, probe_catalog};
+use primecortex_orchestrate::{
+    AssistantStore, BotTeam, DelegationHub, PersonalAssistant, PluginStore, RoutineSpec,
+    RoutineStore, RoutineTrigger, TeamStore, probe_catalog, run_team, verify_webhook_hmac,
+};
 use primecortex_provider::Provider;
 use primecortex_tools::{ToolContext, ToolRegistry};
 use primecortex_types::{
@@ -634,6 +637,12 @@ pub struct WebState {
     /// Pending one-time pairing code shown in the primary browser
     /// (single-use; replaced on each `POST /api/remote/pair/start`).
     pub pending_pairing_code: Arc<Mutex<Option<String>>>,
+    /// Named multi-bot teams (`teams.json`).
+    pub teams: Arc<TeamStore>,
+    /// Event-driven routines & scheduled digests (`routines.json`).
+    pub routines: Arc<RoutineStore>,
+    /// Optional data directory for plugin discovery (`<data_dir>/plugins`).
+    pub data_dir: Option<std::path::PathBuf>,
 }
 
 impl WebState {
@@ -665,7 +674,31 @@ impl WebState {
             running_turns: Arc::new(Mutex::new(std::collections::HashSet::new())),
             remote: Arc::new(RemoteHub::new()),
             pending_pairing_code: Arc::new(Mutex::new(None)),
+            teams: Arc::new(TeamStore::in_memory()),
+            routines: Arc::new(RoutineStore::in_memory()),
+            data_dir: None,
         }
+    }
+
+    /// Attach a persistent bot-team store.
+    #[must_use]
+    pub fn with_teams(mut self, teams: Arc<TeamStore>) -> Self {
+        self.teams = teams;
+        self
+    }
+
+    /// Attach a persistent routine/webhook store.
+    #[must_use]
+    pub fn with_routines(mut self, routines: Arc<RoutineStore>) -> Self {
+        self.routines = routines;
+        self
+    }
+
+    /// Attach the data directory (enables plugin discovery).
+    #[must_use]
+    pub fn with_data_dir(mut self, data_dir: std::path::PathBuf) -> Self {
+        self.data_dir = Some(data_dir);
+        self
     }
 
     /// Attach the self runtime for in-process delegation (CLI wiring;
@@ -807,12 +840,19 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/remote/devices/{id}", delete(revoke_device))
         .route("/api/sessions/{id}/remote-stream", get(remote_stream))
         .route("/api/sessions/{id}/steer", post(steer_session))
+        .route("/api/sessions/{id}/otel", get(export_session_otel))
+        .route("/api/audit", get(list_audit))
+        .route("/api/teams", get(list_teams).post(upsert_team))
+        .route("/api/teams/{name}/run", post(run_team_handler))
+        .route("/api/routines", get(list_routines).post(upsert_routine))
+        .route("/api/plugins", get(list_plugins))
         .route("/v1/models", get(openai_models))
         .route("/v1/chat/completions", post(openai_chat_completions))
         .layer(middleware::from_fn_with_state(state.clone(), token_gate));
     Router::new()
         .route("/health", get(health))
         .route("/", get(index))
+        .route("/api/webhooks/{id}", post(trigger_webhook))
         .merge(api)
         .with_state(state)
 }
@@ -2094,6 +2134,237 @@ async fn collect_text(provider: &dyn Provider) -> String {
     out
 }
 
+#[derive(Deserialize)]
+struct AuditQuery {
+    #[serde(default = "default_audit_days")]
+    days: i64,
+    #[serde(default = "default_audit_limit")]
+    limit: usize,
+}
+
+const fn default_audit_days() -> i64 {
+    90
+}
+
+const fn default_audit_limit() -> usize {
+    100
+}
+
+async fn list_audit(
+    State(state): State<Arc<WebState>>,
+    Query(q): Query<AuditQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let days = q.days.clamp(1, 365);
+    let since = chrono::Utc::now().timestamp() - days * 86_400;
+    let rows = state
+        .store
+        .query_action_audit(since, q.limit)
+        .map_err(|e| store_err(&e))?;
+    Ok(Json(
+        serde_json::json!({ "days": days, "count": rows.len(), "rows": rows }),
+    ))
+}
+
+async fn export_session_otel(
+    State(state): State<Arc<WebState>>,
+    AxPath(id_text): AxPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let id = parse_id(&id_text)?;
+    let doc = state
+        .store
+        .export_otel_json(id)
+        .map_err(|e| store_err(&e))?;
+    Ok(Json(doc))
+}
+
+async fn list_teams(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let teams = state.teams.list().map_err(|e| store_err(&e))?;
+    Ok(Json(serde_json::json!({ "teams": teams })))
+}
+
+async fn upsert_team(
+    State(state): State<Arc<WebState>>,
+    Json(team): Json<BotTeam>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
+    let saved = state.teams.upsert(team).map_err(|e| store_err(&e))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "team": saved })),
+    ))
+}
+
+#[derive(Deserialize)]
+struct RunTeamBody {
+    goal: String,
+}
+
+async fn run_team_handler(
+    State(state): State<Arc<WebState>>,
+    AxPath(name): AxPath<String>,
+    Json(body): Json<RunTeamBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(team) = state.teams.get(&name).map_err(|e| store_err(&e))? else {
+        return Err(err_json(
+            StatusCode::NOT_FOUND,
+            &format!("unknown team `{name}`"),
+        ));
+    };
+    let Some(provider) = state.provider.clone() else {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "team runner requires delegation provider runtime",
+        ));
+    };
+    let tools = state
+        .tools
+        .clone()
+        .unwrap_or_else(|| Arc::new(ToolRegistry::new()));
+    let out = run_team(
+        &team,
+        &body.goal,
+        provider,
+        tools,
+        state.agent_cfg.clone(),
+        state.cwd.clone(),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let members: Vec<serde_json::Value> = out
+        .member_outcomes
+        .iter()
+        .map(|m| {
+            serde_json::json!({
+                "label": m.label,
+                "status": m.status.kind(),
+                "summary": m.summary,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({
+        "team": out.team,
+        "members": members,
+        "synthesis": out.synthesis,
+    })))
+}
+
+async fn list_routines(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let routines = state.routines.list().map_err(|e| store_err(&e))?;
+    Ok(Json(serde_json::json!({ "routines": routines })))
+}
+
+async fn upsert_routine(
+    State(state): State<Arc<WebState>>,
+    Json(routine): Json<RoutineSpec>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
+    let saved = state.routines.upsert(routine).map_err(|e| store_err(&e))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "routine": saved })),
+    ))
+}
+
+async fn list_plugins(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let plugins = match &state.data_dir {
+        Some(dir) => PluginStore::list(dir).map_err(|e| store_err(&e))?,
+        None => PluginStore::bundled(),
+    };
+    Ok(Json(serde_json::json!({ "plugins": plugins })))
+}
+
+async fn trigger_webhook(
+    State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(routine) = state.routines.get(&id).map_err(|e| store_err(&e))? else {
+        return Err(err_json(
+            StatusCode::NOT_FOUND,
+            &format!("unknown routine `{id}`"),
+        ));
+    };
+    if !routine.enabled {
+        return Err(err_json(StatusCode::CONFLICT, "routine is disabled"));
+    }
+    match &routine.trigger {
+        RoutineTrigger::Webhook { secret_env, .. } => {
+            if let Some(env_name) = secret_env.as_deref().filter(|s| !s.trim().is_empty()) {
+                let secret = std::env::var(env_name).map_err(|_| {
+                    err_json(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        &format!("webhook secret env `{env_name}` is not set"),
+                    )
+                })?;
+                let sig = headers
+                    .get("x-hub-signature-256")
+                    .or_else(|| headers.get("x-primecortex-signature"))
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if !verify_webhook_hmac(&secret, &body, sig) {
+                    return Err(err_json(
+                        StatusCode::UNAUTHORIZED,
+                        "invalid webhook HMAC signature",
+                    ));
+                }
+            } else if let Some(expected) = &state.token
+                && !token_matches(&headers, expected)
+            {
+                return Err(err_json(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized webhook call",
+                ));
+            }
+        }
+        _ => {
+            if let Some(expected) = &state.token
+                && !token_matches(&headers, expected)
+            {
+                return Err(err_json(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized routine call",
+                ));
+            }
+        }
+    }
+    let payload_str = String::from_utf8_lossy(&body).to_string();
+    let prompt = routine.render_prompt(&payload_str);
+    let session = Session::new_draft(
+        &state.provider_slug,
+        &state.model,
+        routine.cwd.clone().unwrap_or_else(|| state.cwd.clone()),
+    );
+    let mut history = Vec::new();
+    let (tx, _rx) = mpsc::channel::<TurnUiEvent>(32);
+    let outcome = state
+        .runner
+        .run_turn(
+            session.id,
+            &mut history,
+            prompt,
+            tx,
+            state.approvals.clone(),
+            &session.cwd,
+            true,
+        )
+        .await
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    let _ = state.store.save(&session, &history);
+    let _ = state.routines.mark_run(&id);
+    Ok(Json(serde_json::json!({
+        "routine": id,
+        "session_id": session.id.to_string(),
+        "text": outcome.text,
+        "finished_cleanly": outcome.finished_cleanly,
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2102,5 +2373,99 @@ mod tests {
     async fn fake_provider_collects_text() {
         let p = primecortex_provider::fake::FakeProvider::text_only("ready");
         assert_eq!(collect_text(&p).await, "ready");
+    }
+
+    #[tokio::test]
+    async fn audit_otel_teams_routines_plugins_and_webhook_endpoints() {
+        let store = Arc::new(SessionStore::in_memory().expect("store"));
+        let mut s = Session::new_draft("fake", "m", "/tmp");
+        s.title = Some("test-session".into());
+        let msg = Message::user("hello");
+        store.save(&s, &[msg]).expect("save");
+
+        let provider = Arc::new(primecortex_provider::fake::FakeProvider::text_only(
+            "webhook-ok",
+        ));
+        let tools = Arc::new(ToolRegistry::new());
+        let runner = Arc::new(
+            AgentTurnRunner::new(provider.clone(), tools.clone(), Default::default())
+                .with_store(store.clone()),
+        );
+        let teams = Arc::new(TeamStore::in_memory());
+        let routines = Arc::new(RoutineStore::in_memory());
+        routines
+            .upsert(RoutineSpec {
+                id: "gh-hook".into(),
+                name: "GitHub Hook".into(),
+                trigger: RoutineTrigger::Webhook {
+                    secret_env: None,
+                    event: "push".into(),
+                },
+                prompt: "Handle {{payload}}".into(),
+                cwd: Some("/tmp".into()),
+                enabled: true,
+                last_run_at: None,
+                run_count: 0,
+            })
+            .unwrap();
+
+        let state = Arc::new(
+            WebState::new(store, runner, "fake", "m", None, "/tmp")
+                .with_delegation_runtime(provider, tools, Default::default())
+                .with_teams(teams)
+                .with_routines(routines),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, router(state)).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        let audit: serde_json::Value = client
+            .get(format!("{base}/api/audit?days=90&limit=10"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(audit["rows"].is_array());
+
+        let otel: serde_json::Value = client
+            .get(format!("{base}/api/sessions/{}/otel", s.id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(otel["resourceSpans"][0]["scopeSpans"][0]["spans"].is_array());
+
+        let plugins: serde_json::Value = client
+            .get(format!("{base}/api/plugins"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!plugins["plugins"].as_array().unwrap().is_empty());
+
+        let hook_res: serde_json::Value = client
+            .post(format!("{base}/api/webhooks/gh-hook"))
+            .body(r#"{"ref":"main"}"#)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hook_res["text"], serde_json::json!("webhook-ok"));
+
+        srv.abort();
     }
 }

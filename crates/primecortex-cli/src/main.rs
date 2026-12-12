@@ -552,6 +552,27 @@ async fn registry_with_mcp_for(
     profile: HarnessProfile,
 ) -> anyhow::Result<(Arc<ToolRegistry>, LoadedMcp)> {
     let mut reg = builtin_registry();
+    let mem_store = open_memory_store(data)
+        .ok()
+        .map(|m| Arc::new(std::sync::Mutex::new(m)));
+    let sess_store = open_session_store(data).ok();
+    let skill_reg = load_skills(data)
+        .ok()
+        .map(|s| Arc::new(std::sync::Mutex::new(s)));
+    primecortex_core::register_core_agent_tools(
+        &mut reg,
+        &primecortex_core::CoreToolDeps {
+            memory_store: mem_store,
+            session_store: sess_store,
+            skill_registry: skill_reg,
+            skills_dir: Some(skills_dir(data)),
+        },
+    );
+    if let Ok(job_reg) = open_job_registry(data) {
+        reg.register(Arc::new(primecortex_orchestrate::ScheduleManageTool::new(
+            Arc::new(job_reg),
+        )));
+    }
     let loaded = load_mcp_into(data, &mut reg)
         .await
         .map_err(|e| anyhow::anyhow!("load MCP config {}: {e}", mcp_config_path(data).display()))?;
@@ -791,6 +812,10 @@ struct Flags {
     /// Include cwd context files in `skills audit` (`--context`:
     /// AGENTS.md/SOUL.md/CLAUDE.md when present).
     context: bool,
+    /// Action audit lookback window in days (`audit --days N`).
+    days: Option<i64>,
+    /// Export one session as OpenTelemetry OTLP JSON (`audit --otel ID`).
+    otel: Option<String>,
 }
 
 fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
@@ -931,6 +956,14 @@ fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
             "--autonomous" => flags.autonomous = true,
             "--harness" => flags.harness = true,
             "--context" => flags.context = true,
+            "--days" => {
+                i += 1;
+                flags.days = args.get(i).and_then(|v| v.parse().ok());
+            }
+            "--otel" => {
+                i += 1;
+                flags.otel = args.get(i).cloned();
+            }
             "--max-turns" => {
                 i += 1;
                 flags.max_turns = args.get(i).and_then(|v| v.parse().ok());
@@ -1042,6 +1075,10 @@ fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
                     flags.page_budget = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--personality=") {
                     flags.personality = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--days=") {
+                    flags.days = v.parse().ok();
+                } else if let Some(v) = other.strip_prefix("--otel=") {
+                    flags.otel = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--profile=") {
                     flags.profile = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--session=") {
@@ -1216,9 +1253,19 @@ fn build_agent(
         store: Arc::clone(store),
         session: session.clone(),
     });
+    let data = data_dir(flags);
     let reviewer = pick_provider_for_review(flags);
     let mut agent_cfg = flags_agent_config(flags);
-    attach_learning(&mut agent_cfg, flags, store, &data_dir(flags), reviewer);
+    attach_learning(&mut agent_cfg, flags, store, &data, reviewer);
+    if agent_cfg.guardrails.rules.is_none()
+        && let Ok(rules) = primecortex_core::PolicyRuleSet::load_default(
+            Some(&data),
+            Some(Path::new(&session.cwd)),
+        )
+        && !rules.rules.is_empty()
+    {
+        agent_cfg.guardrails.rules = Some(rules);
+    }
     // Production holdout assignment (Opus Runde 6 Q4): the session
     // id is known here, so draw the arm deterministically and
     // persist it for the report. Best effort metadata — a failed
@@ -1230,9 +1277,33 @@ fn build_agent(
             primecortex_core::apply_holdout_assignment(&mut agent_cfg, &session_id, &session.cwd);
         let _ = store.set_holdout_arm(&session_id, arm);
     }
-    let agent = Agent::new(provider, tools, agent_cfg)
+    let tools = if tools.contains("programmatic") {
+        let mut cloned = (*tools).clone();
+        let bridge = Arc::new(primecortex_orchestrate::OrchestratedRlmBridge::new(
+            Arc::clone(&provider),
+            Arc::clone(&tools),
+            agent_cfg.clone(),
+        ));
+        cloned.register_replacing(
+            "programmatic",
+            Arc::new(primecortex_tools::ProgrammaticTool::with_bridge(bridge)),
+        );
+        Arc::new(cloned)
+    } else {
+        tools
+    };
+    let mut agent = Agent::new(provider, tools, agent_cfg)
         .with_sink(sink)
         .with_approver(approver_for(flags.approve_all, flags.deny_gated));
+    if let Ok(hooks_cfg) =
+        primecortex_core::HooksConfig::load_default(Some(&data), Some(Path::new(&session.cwd)))
+        && !hooks_cfg.hooks.is_empty()
+    {
+        agent = agent.with_hooks(Arc::new(primecortex_core::CompositeHooks::new(vec![
+            Arc::new(primecortex_core::RedactingHook),
+            Arc::new(primecortex_core::ConfigHooks::new(hooks_cfg)),
+        ])));
+    }
     // Compaction service (token budget) attaches here so run/repl share
     // it; TUI/ACP attach the same way at their construction sites.
     match build_compactor(flags) {
@@ -2574,7 +2645,21 @@ async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
     let (tools, _mcp) = registry_with_mcp(&dir).await?;
     let workdir = cwd(&flags);
     let token = primecortex_cli::web::web_token_from_env();
-    let web_cfg = with_self_refine(agent_config(flags.reasoning.as_deref()), flags.self_refine);
+    let mut web_cfg = with_self_refine(agent_config(flags.reasoning.as_deref()), flags.self_refine);
+    if let Ok(rules) =
+        primecortex_core::PolicyRuleSet::load_default(Some(&dir), Some(Path::new(&workdir)))
+        && !rules.rules.is_empty()
+    {
+        web_cfg.guardrails.rules = Some(rules);
+    }
+    let teams = Arc::new(
+        primecortex_orchestrate::TeamStore::open(&dir)
+            .map_err(|e| anyhow::anyhow!("open teams store: {e}"))?,
+    );
+    let routines = Arc::new(
+        primecortex_orchestrate::RoutineStore::open(&dir)
+            .map_err(|e| anyhow::anyhow!("open routines store: {e}"))?,
+    );
     let remote_hub = Arc::new(primecortex_cli::web::RemoteHub::new());
     let runner = Arc::new(
         primecortex_cli::web::AgentTurnRunner::new(
@@ -2603,6 +2688,9 @@ async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
         )
         .with_delegation_runtime(Arc::clone(&provider), tools, web_cfg)
         .with_assistants(assistants)
+        .with_teams(teams)
+        .with_routines(routines)
+        .with_data_dir(dir.clone())
         .with_delegation_depth(depth)
         .with_remote_hub(remote_hub),
     );
@@ -6811,9 +6899,264 @@ async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn cmd_teams(args: &[String]) -> anyhow::Result<()> {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
+    let flags = parse_flags(rest)?;
+    let dir = data_dir(&flags);
+    let store = primecortex_orchestrate::TeamStore::open(&dir)
+        .map_err(|e| anyhow::anyhow!("open teams store: {e}"))?;
+    match sub {
+        "list" => {
+            let teams = store.list().map_err(|e| anyhow::anyhow!("{e}"))?;
+            if teams.is_empty() {
+                println!("no teams configured (in {})", dir.display());
+            } else {
+                for t in teams {
+                    let members: Vec<&str> = t.members.iter().map(|m| m.name.as_str()).collect();
+                    println!("{}  [{}]  {}", t.name, members.join(", "), t.description);
+                }
+            }
+            Ok(())
+        }
+        "add" => {
+            let p = &flags.positional;
+            if p.len() < 3 {
+                eprintln!(
+                    "usage: primecortex teams add \"<name>\" \"<desc>\" \"<role1:prompt1,role2:prompt2>\""
+                );
+                std::process::exit(2);
+            }
+            let members: Vec<primecortex_orchestrate::TeamMember> = p[2]
+                .split(',')
+                .filter_map(|item| {
+                    let item = item.trim();
+                    if item.is_empty() {
+                        return None;
+                    }
+                    let (name, prompt) = item
+                        .split_once(':')
+                        .map(|(n, pr)| (n.trim(), pr.trim()))
+                        .unwrap_or((item, ""));
+                    Some(primecortex_orchestrate::TeamMember {
+                        name: name.to_owned(),
+                        role: name.to_owned(),
+                        system_prompt: prompt.to_owned(),
+                    })
+                })
+                .collect();
+            let saved = store
+                .upsert(primecortex_orchestrate::BotTeam {
+                    name: p[0].clone(),
+                    description: p[1].clone(),
+                    members,
+                    coordinator_prompt: String::new(),
+                    created_at: 0,
+                })
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!(
+                "saved team {} ({} members)",
+                saved.name,
+                saved.members.len()
+            );
+            Ok(())
+        }
+        "run" => {
+            let p = &flags.positional;
+            if p.len() < 2 {
+                eprintln!("usage: primecortex teams run \"<name>\" \"<goal>\"");
+                std::process::exit(2);
+            }
+            let Some(team) = store.get(&p[0]).map_err(|e| anyhow::anyhow!("{e}"))? else {
+                anyhow::bail!("unknown team `{}`", p[0]);
+            };
+            let profile = profile_or_exit2(&flags);
+            let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
+            let (tools, _mcp) = registry_with_mcp_for(&dir, profile).await?;
+            let cfg = flags_agent_config(&flags);
+            let out = primecortex_orchestrate::run_team(
+                &team,
+                &p[1..].join(" "),
+                provider,
+                tools,
+                cfg,
+                cwd(&flags),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            for m in &out.member_outcomes {
+                println!("[{}] ({}): {}", m.label, m.status.kind(), m.summary);
+            }
+            println!("\n=== Synthesis ===\n{}", out.synthesis);
+            Ok(())
+        }
+        other => {
+            eprintln!("unknown teams subcommand: {other}");
+            std::process::exit(2);
+        }
+    }
+}
+
+async fn cmd_routines(args: &[String]) -> anyhow::Result<()> {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
+    let flags = parse_flags(rest)?;
+    let dir = data_dir(&flags);
+    let store = primecortex_orchestrate::RoutineStore::open(&dir)
+        .map_err(|e| anyhow::anyhow!("open routines store: {e}"))?;
+    match sub {
+        "list" => {
+            let items = store.list().map_err(|e| anyhow::anyhow!("{e}"))?;
+            if items.is_empty() {
+                println!("no routines configured");
+            } else {
+                for r in items {
+                    println!(
+                        "{}  enabled={}  runs={}  {}",
+                        r.id, r.enabled, r.run_count, r.name
+                    );
+                }
+            }
+            Ok(())
+        }
+        "add-webhook" => {
+            let p = &flags.positional;
+            if p.len() < 3 {
+                eprintln!(
+                    "usage: primecortex routines add-webhook \"<id>\" \"<secret-env>\" \"<prompt>\""
+                );
+                std::process::exit(2);
+            }
+            let secret_env = if p[1].trim().is_empty() || p[1].trim() == "-" {
+                None
+            } else {
+                Some(p[1].trim().to_owned())
+            };
+            let saved = store
+                .upsert(primecortex_orchestrate::RoutineSpec {
+                    id: p[0].clone(),
+                    name: p[0].clone(),
+                    trigger: primecortex_orchestrate::RoutineTrigger::Webhook {
+                        secret_env,
+                        event: "*".to_owned(),
+                    },
+                    prompt: p[2..].join(" "),
+                    cwd: flags.cwd.clone(),
+                    enabled: true,
+                    last_run_at: None,
+                    run_count: 0,
+                })
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("saved webhook routine {}", saved.id);
+            Ok(())
+        }
+        "add-digest" => {
+            let p = &flags.positional;
+            if p.len() < 3 {
+                eprintln!(
+                    "usage: primecortex routines add-digest \"<id>\" \"<topic>\" \"<prompt>\""
+                );
+                std::process::exit(2);
+            }
+            let saved = store
+                .upsert(primecortex_orchestrate::RoutineSpec {
+                    id: p[0].clone(),
+                    name: format!("Digest: {}", p[1]),
+                    trigger: primecortex_orchestrate::RoutineTrigger::Digest {
+                        topic: p[1].clone(),
+                        sources: Vec::new(),
+                        every_secs: 86_400,
+                    },
+                    prompt: p[2..].join(" "),
+                    cwd: flags.cwd.clone(),
+                    enabled: true,
+                    last_run_at: None,
+                    run_count: 0,
+                })
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("saved digest routine {}", saved.id);
+            Ok(())
+        }
+        other => {
+            eprintln!("unknown routines subcommand: {other}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn cmd_plugins(args: &[String]) -> anyhow::Result<()> {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
+    let flags = parse_flags(rest)?;
+    let dir = data_dir(&flags);
+    match sub {
+        "list" => {
+            let list = primecortex_orchestrate::PluginStore::list(&dir)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            for p in list {
+                println!(
+                    "{} ({})  enabled={} — {}",
+                    p.name, p.version, p.enabled, p.description
+                );
+            }
+            Ok(())
+        }
+        "init" => {
+            let p = &flags.positional;
+            if p.len() < 2 {
+                eprintln!("usage: primecortex plugins init \"<name>\" \"<desc>\"");
+                std::process::exit(2);
+            }
+            let path = primecortex_orchestrate::PluginStore::init(&dir, &p[0], &p[1..].join(" "))
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("created plugin manifest at {}", path.display());
+            Ok(())
+        }
+        other => {
+            eprintln!("unknown plugins subcommand: {other}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn cmd_audit(args: &[String]) -> anyhow::Result<()> {
+    let flags = parse_flags(args)?;
+    let dir = data_dir(&flags);
+    let store = open_session_store(&dir)?;
+    if let Some(id_str) = &flags.otel {
+        let id: SessionId = id_str
+            .trim()
+            .parse()
+            .map_err(|e| anyhow::anyhow!("invalid session id `{id_str}`: {e}"))?;
+        let otel = store
+            .export_otel_json(id)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        println!("{}", serde_json::to_string_pretty(&otel)?);
+        return Ok(());
+    }
+    let days = flags.days.unwrap_or(90).clamp(1, 365);
+    let limit = flags.limit.unwrap_or(100);
+    let since = chrono::Utc::now().timestamp() - days * 86_400;
+    let rows = store
+        .query_action_audit(since, limit)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if rows.is_empty() {
+        println!("no recorded actions in the last {days} days");
+    } else {
+        for r in rows {
+            println!(
+                "{}  [{}]  {}  {}  session={}  {}",
+                r.created_at, r.kind, r.tool, r.status, r.session_id, r.detail
+            );
+        }
+    }
+    Ok(())
+}
+
 const USAGE: &str = "usage: primecortex <command> [options]\n\
-  run \"<prompt>\" [--cwd DIR] [--model M] [--reasoning E] [--role R] [--config FILE] [--profile rich|minimal|bash-only] [--max-context-tokens N] [--keep-recent N] [--approve-all|--deny-gated] [--data-dir DIR] [--fake] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD]\n\
-  repl|chat [<session-id>] [--cwd DIR] [--model M] [--role R] [--config FILE] [--profile rich|minimal|bash-only] [--max-context-tokens N] [--data-dir DIR]   (alias: sessions resume <id>)\
+  run \"<prompt>\" [--cwd DIR] [--model M] [--reasoning E] [--role R] [--config FILE] [--profile rich|smart|minimal|bash-only] [--max-context-tokens N] [--keep-recent N] [--approve-all|--deny-gated] [--data-dir DIR] [--fake] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD]\n\
+  repl|chat [<session-id>] [--cwd DIR] [--model M] [--role R] [--config FILE] [--profile rich|smart|minimal|bash-only] [--max-context-tokens N] [--data-dir DIR]   (alias: sessions resume <id>)\
   tui [<session-id>] [--cwd DIR] [--model M] [--role R] [--config FILE] [--max-context-tokens N] [--data-dir DIR] [--approve-all|--deny-gated] [--fake]   (needs a TTY)\n\
   sessions list|show <id>|resume <id>|fork <id> [--at N]|delete <id>|export <id> [--format md|jsonl|transcript-json]|grep \"<query>\" [--limit N] [--role user|assistant|system|tool]|tree [--max-depth N]|ledger <id> [--limit N]|verify <id>|replay <id> [--limit N]\n\
   models [--provider …] [--model M]\n\
@@ -6824,6 +7167,10 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   reflect list [--session ID]|show <n>   (episodic reflection buffer, newest first; positional = session id or --session)\n\
   playbook list|show <id>|prune|curate   (ACE evolving playbook: heading/bullet/helpful/harmful; curate = curator cycle over fresh lessons)\n\
   skills list|select \"<prompt>\"|promote <name> --score E [--force]|show <name>|extract <name> [--text TEXT|--file PATH]|audit [<name>|all] [--context] (extract writes one inactive candidate and never overwrites an active skill; promote is eval-gated + audit-gated; audit = heuristic prose-malware scan of front-matter + body, exit 1 on high finding)\n\
+  teams list|add \"<name>\" \"<desc>\" \"<role1:prompt1,role2:prompt2>\"|run \"<name>\" \"<goal>\" [--data-dir DIR] [--fake]\n\
+  routines list|add-webhook \"<id>\" \"<secret-env>\" \"<prompt>\"|add-digest \"<id>\" \"<topic>\" \"<prompt>\" [--data-dir DIR]\n\
+  plugins list|init \"<name>\" \"<desc>\" [--data-dir DIR]\n\
+  audit [--days=90] [--limit=50] [--otel=SESSION_ID] [--data-dir DIR]   (90-day action recording + OTLP JSON export)\n\
   schedule list|next|add \"<label>\" \"<cron>\" \"<zone>\" \"<prompt>\"|run [--interval SECONDS] [--max-concurrent N] [--catch-up skip|once|catch-up] [--heartbeat SECONDS] [--approve-all|--deny-gated] [--data-dir DIR] [--fake]\n\
     wave <label=goal> [<label=goal> …] [--fake] [--cwd DIR] [--data-dir DIR]   (parallel subagents; bus transcript printed)\n\
   batch <prompts-file> [--output FILE|-] [--max-concurrent N] [--fake] [--cwd DIR] [--data-dir DIR]   (one prompt per line → JSONL)\n\
@@ -6968,6 +7315,10 @@ async fn main() -> anyhow::Result<()> {
         "rollback" => cmd_rollback(args).await?,
         "reflect" => cmd_reflect(args).await?,
         "playbook" => cmd_playbook(args).await?,
+        "teams" => cmd_teams(args).await?,
+        "routines" => cmd_routines(args).await?,
+        "plugins" => cmd_plugins(args)?,
+        "audit" => cmd_audit(args)?,
         "bench" => {
             // Cross-harness fake bench (--external probes foreign CLIs honestly;
             // --probe-only reports the probe alone and always exits 0).
@@ -7240,13 +7591,17 @@ mod learning_builder_tests {
             Ok(HarnessProfile::Minimal)
         );
         assert_eq!(
+            resolve_profile_from(None, Some("smart")),
+            Ok(HarnessProfile::Smart)
+        );
+        assert_eq!(
             resolve_profile_from(Some("bash-only"), Some("minimal")),
             Ok(HarnessProfile::BashOnly),
             "flag wins over env"
         );
         let err = resolve_profile_from(Some("bogus"), None).expect_err("unknown must fail");
         assert!(err.contains("unsupported --profile"), "{err}");
-        assert!(err.contains("rich, minimal, bash-only"), "{err}");
+        assert!(err.contains("rich, smart, minimal, bash-only"), "{err}");
         let err = resolve_profile_from(None, Some("nope")).expect_err("unknown env must fail");
         assert!(err.contains("unsupported"), "{err}");
     }
