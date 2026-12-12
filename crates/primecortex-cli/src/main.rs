@@ -2910,7 +2910,8 @@ async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
         )
         .with_store(Arc::clone(&store))
         .with_remote(remote_hub.clone())
-        .with_data_dir(dir.clone()),
+        .with_data_dir(dir.clone())
+        .with_fake_locked(flags.fake),
     );
     let assistants: Arc<primecortex_orchestrate::AssistantStore> = Arc::new(
         primecortex_orchestrate::open_assistant_store(&dir)

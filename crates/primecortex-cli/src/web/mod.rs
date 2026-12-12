@@ -109,6 +109,8 @@ pub struct RemoteHub {
     /// Active mid-turn steering queues per running session.
     live_queues:
         Mutex<HashMap<SessionId, Arc<std::sync::Mutex<std::collections::VecDeque<String>>>>>,
+    /// Active cancellation tokens per running session (for `POST /api/sessions/{id}/cancel`).
+    cancel_tokens: Mutex<HashMap<SessionId, tokio_util::sync::CancellationToken>>,
 }
 
 /// One steer message from a paired device (or the primary tab).
@@ -249,6 +251,25 @@ impl RemoteHub {
     /// Unregister the active `steer_queue` after a turn completes.
     pub async fn unregister_live_queue(&self, session_id: SessionId) {
         self.live_queues.lock().await.remove(&session_id);
+        self.cancel_tokens.lock().await.remove(&session_id);
+    }
+
+    /// Register a cancellation token for a running turn.
+    pub async fn register_cancel(
+        &self,
+        session_id: SessionId,
+        token: tokio_util::sync::CancellationToken,
+    ) {
+        self.cancel_tokens.lock().await.insert(session_id, token);
+    }
+
+    /// Cancel an active turn for `session_id` if running.
+    pub async fn cancel_turn(&self, session_id: SessionId) -> bool {
+        if let Some(tok) = self.cancel_tokens.lock().await.get(&session_id).cloned() {
+            tok.cancel();
+            return true;
+        }
+        false
     }
 
     /// Inject a steering message directly into the running turn if active.
@@ -404,6 +425,8 @@ pub struct AgentTurnRunner {
     pub remote: Option<Arc<RemoteHub>>,
     /// Optional data directory for live provider/plugin switching.
     pub data_dir: Option<std::path::PathBuf>,
+    /// When true (`--fake` flag), never swap to a live provider from `providers.json`.
+    pub fake_locked: bool,
 }
 
 impl AgentTurnRunner {
@@ -421,7 +444,15 @@ impl AgentTurnRunner {
             store: None,
             remote: None,
             data_dir: None,
+            fake_locked: false,
         }
+    }
+
+    /// Lock this runner to its initial fake provider (`--fake` CLI flag).
+    #[must_use]
+    pub fn with_fake_locked(mut self, locked: bool) -> Self {
+        self.fake_locked = locked;
+        self
     }
 
     /// Attach a data dir so Web-UI provider/plugin switches apply live per turn.
@@ -599,7 +630,7 @@ impl TurnRunner for AgentTurnRunner {
         Box::pin(async move {
             let mut active_provider = Arc::clone(&self.provider);
             let mut cfg = self.cfg.clone();
-            if self.provider.slug() != "fake"
+            if !self.fake_locked
                 && let Some(dir) = &self.data_dir
             {
                 if let Ok(pcfg) = primecortex_provider::catalog::ProvidersConfig::load(dir)
@@ -625,9 +656,11 @@ impl TurnRunner for AgentTurnRunner {
             }
             let mut agent = Agent::new(Arc::clone(&active_provider), Arc::clone(&self.tools), cfg);
             let steer_queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+            let cancel_token = tokio_util::sync::CancellationToken::new();
             if let Some(hub) = &self.remote {
                 hub.register_live_queue(session_id, Arc::clone(&steer_queue))
                     .await;
+                hub.register_cancel(session_id, cancel_token.clone()).await;
             }
             agent = agent.with_steer_queue(steer_queue);
             if persist && let Some(store) = &self.store {
@@ -661,7 +694,7 @@ impl TurnRunner for AgentTurnRunner {
                 session_id: session_id.to_string(),
             };
             let res = agent
-                .run_turn(history, text, &ctx)
+                .run_turn_cancellable(history, text, &ctx, cancel_token)
                 .await
                 .map_err(|e| e.to_string());
             if let Some(hub) = &self.remote {
@@ -964,6 +997,7 @@ pub fn router(state: Arc<WebState>) -> Router {
         )
         .route("/api/sessions/{id}/fork", post(fork_session))
         .route("/api/sessions/{id}/chat", post(chat))
+        .route("/api/sessions/{id}/cancel", post(cancel_session_turn))
         .route("/api/sessions/{id}/approve", post(approve))
         .route("/api/agents", get(list_agents))
         .route("/api/mentions", get(list_mentions))
@@ -1134,6 +1168,17 @@ async fn fork_session(
     let id = parse_id(&id)?;
     let (forked, _) = state.store.fork(id, None).map_err(|e| store_err(&e))?;
     Ok(Json(serde_json::json!({"session": session_json(&forked)})))
+}
+
+async fn cancel_session_turn(
+    State(state): State<Arc<WebState>>,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let id = parse_id(&id)?;
+    let cancelled = state.remote.cancel_turn(id).await;
+    Ok(Json(
+        serde_json::json!({"cancelled": cancelled, "session_id": id.to_string()}),
+    ))
 }
 
 fn store_err(e: &PrimeCortexError) -> (StatusCode, Json<serde_json::Value>) {
