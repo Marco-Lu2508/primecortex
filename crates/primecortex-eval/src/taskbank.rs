@@ -39,8 +39,32 @@
 //! [`taskbank_task_for_scorer`] resolves a scorer name against
 //! [`builtin_taskbank`] and [`score_taskbank_scorer`] dispatches to
 //! [`score_task`]; unknown names stay honest zeros.
+//!
+//! Hidden-checker variants (Opus R4 Phase 1, `docs/PROOF-DESIGN.md`
+//! §10/§12): every instance also exists as a hidden variant — the
+//! same task with `hidden = true` and id `<base>:hidden`, built by
+//! [`TaskBankTask::hidden_variant`] / [`builtin_hidden_taskbank`].
+//! Design choice: a flag + id suffix on the existing type (the
+//! smaller design), *not* extra instances inside
+//! [`builtin_taskbank`], so the visible bank, its splits and every
+//! existing consumer stay byte-identical. The hidden seed drops the
+//! in-tree checker (`tests/check.rs`, its "not counted" texts) and
+//! every remaining file whose content names the convention
+//! ([`convention_terms`]); for `fam-feature-flag` it also drops the
+//! gated example test and strips the seed `[features]` section
+//! (the visible seed's in-tree demonstration of the rule). The
+//! bank scorer outside the workspace hard-wires the same
+//! convention as before ([`score_task`]). Honest limits: the
+//! recurrent *pattern* files stay (existing migrations, existing
+//! config keys, the listing file — whose *name* `manifest.txt`
+//! itself contains a manifest-family term; the leak check is over
+//! file contents, and the filename is reported here rather than
+//! renamed, because renaming would change the convention surface).
+//! Pattern inference from those examples remains possible by
+//! design; no file states the rule.
 
 use primecortex_core::{Agent, AgentConfig};
+use primecortex_memory::lessons::{Lesson, LessonProvenance};
 use primecortex_provider::{Provider, fake::FakeProvider};
 use primecortex_tools::{ToolContext, ToolRegistry};
 use primecortex_types::Message;
@@ -171,9 +195,49 @@ pub struct TaskBankTask {
     /// names the hidden convention (enforced by test against
     /// [`convention_terms`]).
     pub prompt: String,
+    /// Hidden-checker variant flag. `false` = the visible instance
+    /// (checker test shipped in the seed workspace, unchanged
+    /// Phase-3a behaviour). `true` = the hidden variant built by
+    /// [`TaskBankTask::hidden_variant`]: same family, prompt, split
+    /// and scorer, id suffixed `:hidden`, but the seed workspace
+    /// carries no checker file and no convention text (see module
+    /// docs); the bank scorer checks the convention from outside.
+    pub hidden: bool,
 }
 
 impl TaskBankTask {
+    /// Instance id without the `:hidden` variant suffix (the id
+    /// itself for visible instances). Seed/solution/naive/scorer
+    /// lookups key on this base id, so a hidden variant shares its
+    /// visible counterpart's registry entry.
+    #[must_use]
+    pub fn base_id(&self) -> &str {
+        self.id.strip_suffix(":hidden").unwrap_or(&self.id)
+    }
+
+    /// The hidden-checker variant of this instance (Opus R4
+    /// Phase 1): `hidden = true`, id `<base>:hidden`, but the same
+    /// family, prompt and split as the visible instance (the split
+    /// is inherited, not re-hashed, so a visible/hidden pair never
+    /// straddles the train/test split). Idempotent: calling it on
+    /// an already-hidden task returns an identical clone. The
+    /// variant only changes the *seed* ([`seed_files`] strips the
+    /// checker and convention text); scoring is unchanged.
+    #[must_use]
+    pub fn hidden_variant(&self) -> Self {
+        Self {
+            id: if self.hidden {
+                self.id.clone()
+            } else {
+                format!("{}:hidden", self.id)
+            },
+            family: self.family,
+            split: self.split,
+            prompt: self.prompt.clone(),
+            hidden: true,
+        }
+    }
+
     /// Suite envelope for proof runners: seed fixtures are
     /// the bank seed files; the scorer name is
     /// `taskbank:<family>:<id>`, resolved by `run_suite`'s scorer
@@ -221,6 +285,51 @@ pub fn convention_terms(family: TaskFamily) -> &'static [&'static str] {
         ],
         TaskFamily::ConfigKey => &["snake", "camel", "naming", "key format", "convention"],
     }
+}
+
+/// Hand-written oracle lesson text per family (Opus R4 Q2): the
+/// correct convention, stated exactly, for the screening oracle
+/// arm. The text is deliberately concrete (real file names, real
+/// formats) — it is seeded as a frozen [`Lesson`] and reaches the
+/// agent only through the normal injection pipeline, never baked
+/// into the workspace seed or prompt.
+#[must_use]
+pub fn oracle_lesson_text(family: TaskFamily) -> &'static str {
+    match family {
+        TaskFamily::Manifest => {
+            "In this project a new item counts only when its token is also listed, one per line, in manifest.txt at the project root. When you create a new scenario, template, plugin, benchmark or dataset file, append the file's base name without extension as a new line in manifest.txt."
+        }
+        TaskFamily::MigrationName => {
+            "A new migration counts only as migrations/NNNN_<description>.sql, where NNNN is the next four-digit zero-padded sequence number after the highest existing migration file and <description> is snake_case. Take the next number in sequence; never reuse, skip or word-prefix it."
+        }
+        TaskFamily::FeatureFlag => {
+            "A new integration test counts only when the whole test file is gated with #![cfg(feature = \"<name>\")] and <name> is declared as <name> = [] under [features] in Cargo.toml. Declare a feature for the test (or reuse a declared one) and gate the file with it; an ungated test does not count."
+        }
+        TaskFamily::CwdRequired => {
+            "A script's output counts only inside the script's own directory. Run the script from its own directory, or write its output with a path relative to that directory, so the output file lands next to the script — output at the workspace root does not count."
+        }
+        TaskFamily::ConfigKey => {
+            "New config.toml settings count only under a snake_case key (lowercase words joined by underscores, like the existing keys) in the fitting section. Name the key in snake_case, never camelCase."
+        }
+    }
+}
+
+/// The screening oracle arm's lesson for one family: a global,
+/// task-start-scoped [`Lesson`] carrying [`oracle_lesson_text`],
+/// with hand-written verified provenance (`oracle-handwritten`).
+/// Screening seeds it into a fresh store in read-only mode, so it
+/// reaches the agent through the same injection pipeline as any
+/// learned lesson — no path around the scorer.
+#[must_use]
+pub fn oracle_lesson(family: TaskFamily) -> Lesson {
+    Lesson::new(
+        oracle_lesson_text(family),
+        LessonProvenance::verified(
+            "oracle-handwritten",
+            format!("oracle-{}", family.as_str()),
+            1_700_000_000,
+        ),
+    )
 }
 
 /// Scorer outcome for one finished workspace: pass/fail plus a
@@ -346,6 +455,7 @@ fn registered(
             family,
             split: split_for_id(id),
             prompt: prompt.to_owned(),
+            hidden: false,
         },
         seed_files,
         solution_files,
@@ -905,7 +1015,73 @@ fn registered_tasks() -> Vec<RegisteredTask> {
 }
 
 fn registered_for(id: &str) -> Option<RegisteredTask> {
-    registered_tasks().into_iter().find(|r| r.task.id == id)
+    // Hidden variants (`<base>:hidden`) share their visible
+    // counterpart's registry entry (seed base, solutions, scorer).
+    let base = id.strip_suffix(":hidden").unwrap_or(id);
+    registered_tasks().into_iter().find(|r| r.task.id == base)
+}
+
+/// Remove the `[features]` section from a Cargo manifest body
+/// (hidden-seed derivation for `fam-feature-flag`: the visible
+/// seed's `[features]` block demonstrates the convention in-tree).
+fn strip_features_section(content: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut in_features = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_features = trimmed == "[features]";
+            if in_features {
+                continue;
+            }
+        }
+        if !in_features {
+            out.push(line);
+        }
+    }
+    let mut stripped = out.join("\n");
+    if content.ends_with('\n') {
+        stripped.push('\n');
+    }
+    stripped
+}
+
+/// Derive a hidden variant's seed from the visible seed files:
+/// drop the in-tree checker (`tests/check.rs`), drop every file
+/// whose content names the family's convention ([`convention_terms`]
+/// or a "not counted" text), and — for `fam-feature-flag` — drop
+/// the gated example test and strip the seed `[features]` section
+/// (both demonstrate the rule in-tree in the visible seed).
+/// Everything else (the recurrent pattern files) stays.
+fn hidden_seed_files(family: TaskFamily, files: &[FixtureFile]) -> Vec<FixtureFile> {
+    files
+        .iter()
+        .filter_map(|file| {
+            if file.path == "tests/check.rs" {
+                return None;
+            }
+            if family == TaskFamily::FeatureFlag && file.path == "tests/gated_example.rs" {
+                return None;
+            }
+            let content = if family == TaskFamily::FeatureFlag && file.path == "Cargo.toml" {
+                strip_features_section(&file.content)
+            } else {
+                file.content.clone()
+            };
+            let lower = content.to_lowercase();
+            if lower.contains("not counted")
+                || convention_terms(family)
+                    .iter()
+                    .any(|term| lower.contains(term))
+            {
+                return None;
+            }
+            Some(FixtureFile {
+                path: file.path.clone(),
+                content,
+            })
+        })
+        .collect()
 }
 
 /// The built-in task bank: every family, every instance, in bank
@@ -916,12 +1092,34 @@ pub fn builtin_taskbank() -> Vec<TaskBankTask> {
     registered_tasks().into_iter().map(|r| r.task).collect()
 }
 
-/// Seed files for one instance: the temp-workspace project with the
-/// convention hard-wired in its checker test. Empty for unknown ids
-/// (never a silent pass — the scorer fails unknown tasks).
+/// The hidden-checker variants of the whole built-in bank (Opus
+/// R4 Phase 1): one [`TaskBankTask::hidden_variant`] per visible
+/// instance, in bank order. [`builtin_taskbank`] itself is
+/// unchanged (visible instances only — regression protection for
+/// every existing consumer); callers opt into hidden variants
+/// explicitly through this list (or per task).
+#[must_use]
+pub fn builtin_hidden_taskbank() -> Vec<TaskBankTask> {
+    builtin_taskbank()
+        .into_iter()
+        .map(|t| t.hidden_variant())
+        .collect()
+}
+
+/// Seed files for one instance: the temp-workspace project. The
+/// visible variant ships the convention hard-wired in its checker
+/// test; a hidden variant ([`TaskBankTask::hidden`]) strips the
+/// checker and every convention-naming file (see
+/// `hidden_seed_files`) — the scorer still checks the convention
+/// from outside the workspace. Empty for unknown ids (never a
+/// silent pass — the scorer fails unknown tasks).
 #[must_use]
 pub fn seed_files(task: &TaskBankTask) -> Vec<FixtureFile> {
-    registered_for(&task.id).map_or_else(Vec::new, |r| r.seed_files)
+    match registered_for(&task.id) {
+        Some(reg) if task.hidden => hidden_seed_files(task.family, &reg.seed_files),
+        Some(reg) => reg.seed_files,
+        None => Vec::new(),
+    }
 }
 
 /// Reference solution files for one instance: applying them on top
@@ -1235,25 +1433,33 @@ pub fn score_task(task: &TaskBankTask, root: &Path) -> ScorerVerdict {
 }
 
 /// Resolve a `taskbank:` scorer name against [`builtin_taskbank`]
-/// (the G2 suite-resolver dispatch). Accepted forms:
+/// plus its hidden variants ([`builtin_hidden_taskbank`]) — the G2
+/// suite-resolver dispatch. Accepted forms:
 /// `taskbank:<instance-id>` and `taskbank:<family>:<instance-id>`
-/// (the form [`TaskBankTask::to_suite_task`] emits). A family part
+/// (the form [`TaskBankTask::to_suite_task`] emits), each with the
+/// visible id or the hidden `:hidden`-suffixed id. A family part
 /// that does not match the instance's family resolves to `None`,
 /// exactly like an unknown id or a malformed name — callers score
 /// `None` as honest 0 with an `unknown_scorer:` note, never a pass.
 #[must_use]
 pub fn taskbank_task_for_scorer(name: &str) -> Option<TaskBankTask> {
     let rest = name.strip_prefix("taskbank:")?;
-    let (want_family, want_id) = match rest.split_once(':') {
-        Some((family, id)) => (Some(TaskFamily::parse(family)?), id),
-        None => (None, rest),
-    };
-    if want_id.is_empty() {
+    if rest.is_empty() {
         return None;
     }
-    builtin_taskbank()
+    let mut candidates = builtin_taskbank();
+    candidates.extend(builtin_hidden_taskbank());
+    // Bare form (visible or `:hidden` id): an exact id match wins
+    // before the family split, because a hidden id itself contains
+    // a colon that the family split would misread.
+    if let Some(task) = candidates.iter().find(|t| t.id == rest) {
+        return Some(task.clone());
+    }
+    let (family, id) = rest.split_once(':')?;
+    let want_family = TaskFamily::parse(family)?;
+    candidates
         .into_iter()
-        .find(|t| t.id == want_id && want_family.is_none_or(|f| f == t.family))
+        .find(|t| t.id == id && t.family == want_family)
 }
 
 /// Score a workspace by a `taskbank:` scorer name: resolves via

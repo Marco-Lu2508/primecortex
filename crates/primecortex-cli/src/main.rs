@@ -5949,6 +5949,113 @@ async fn cmd_eval_bench_pilot(
     Ok(())
 }
 
+/// `primecortex eval bench --pilot --screen` — Phase-1 screening
+/// entry (pc23; Opus R4 Q2/Q5): instead of the paired pilot (no
+/// train phase), screen the hidden-checker variants of the test
+/// split with [`primecortex_eval::suite::screen_tasks`] (off x3 +
+/// oracle x2 per task; oracle = the family's hand-written lesson
+/// through the frozen injection pipeline) and print the
+/// ScreenReport as JSON to stdout. The same JSON is written to
+/// `screen-report.json` next to `--pilot-out`; its path is noted
+/// on stderr so stdout stays parseable JSON. `--fake` stays fake;
+/// otherwise the real provider is picked exactly like the pilot
+/// path. The screening runner has no budget cap, so a set
+/// `--pilot-budget-tokens` is warned about and ignored here.
+async fn cmd_eval_bench_screen(
+    flags: Flags,
+    profile_name: &str,
+    pilot: PilotCliOpts,
+) -> anyhow::Result<()> {
+    use primecortex_eval::suite::{PilotArm, ScreenOpts, screen_tasks};
+
+    // Stall shadow first, same enforcement as the pilot path.
+    let stall_env_before = std::env::var("PRIMECORTEX_STALL_MODE").ok();
+    // SAFETY: same rationale as `cmd_eval_bench_pilot` — this runs
+    // at screen-command start, before any agent or worker thread
+    // is spawned in this dedicated process.
+    unsafe {
+        std::env::set_var("PRIMECORTEX_STALL_MODE", "shadow");
+    }
+    eprintln!(
+        "screen: stall shadow enforced via PRIMECORTEX_STALL_MODE=shadow \
+         (env before screen: {})",
+        stall_env_before.as_deref().unwrap_or("<unset>")
+    );
+    if pilot.budget_tokens > 0 {
+        eprintln!(
+            "warning: --screen ignores --pilot-budget-tokens={} \
+             (screening runner has no budget cap)",
+            pilot.budget_tokens
+        );
+    }
+
+    // Provider: --fake stays fake; otherwise the existing
+    // pick_provider path builds the live provider, like the pilot.
+    let provider: Arc<dyn Provider> = if flags.fake {
+        Arc::new(FakeProvider::text_only("ready"))
+    } else {
+        pick_provider_for_role(&flags, flags_role(&flags))?
+    };
+    let provider_label = provider.slug().to_owned();
+
+    let mut cfg = flags_agent_config(&flags);
+    if let Some(parsed) = primecortex_tools::HarnessProfile::parse(profile_name) {
+        cfg.profile = parsed;
+    }
+    cfg.checkpoints = false;
+    let tools = registry();
+
+    // Selection: hidden variants of the test split, round-robin
+    // over families exactly like the pilot test-task selection.
+    let bank = primecortex_eval::builtin_taskbank();
+    let mut selected: Vec<primecortex_eval::TaskBankTask> = Vec::new();
+    let mut round = 0usize;
+    while selected.len() < pilot.tasks {
+        let mut progressed = false;
+        for family in primecortex_eval::TaskFamily::all() {
+            let fam_tests: Vec<&primecortex_eval::TaskBankTask> = bank
+                .iter()
+                .filter(|t| t.family == family && t.split == primecortex_eval::TaskSplit::Test)
+                .collect();
+            if let Some(task) = fam_tests.get(round)
+                && selected.len() < pilot.tasks
+            {
+                selected.push((*task).hidden_variant());
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+        round += 1;
+    }
+    let suite_tasks: Vec<primecortex_eval::SuiteTask> =
+        selected.iter().map(|t| t.to_suite_task()).collect();
+
+    let factory_provider = Arc::clone(&provider);
+    let make_provider = move |_task: &primecortex_eval::SuiteTask, _arm: PilotArm, _seed: u64| {
+        Arc::clone(&factory_provider)
+    };
+    let opts = ScreenOpts {
+        provider_label: provider_label.clone(),
+        ..ScreenOpts::default()
+    };
+    let report = screen_tasks(&suite_tasks, &opts, tools, cfg, make_provider).await;
+
+    let report_path = match pilot.out.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("screen-report.json"),
+        _ => PathBuf::from("screen-report.json"),
+    };
+    if let Some(parent) = report_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json_pretty = serde_json::to_string_pretty(&report.to_json())?;
+    std::fs::write(&report_path, format!("{json_pretty}\n"))?;
+    println!("{json_pretty}");
+    eprintln!("screen-report: {}", report_path.display());
+    Ok(())
+}
+
 /// `primecortex eval bench [--held-out] [--profile rich|minimal|bash-only]
 /// [--json] [--fake]` — artifact-state bench rig v2. With `--pilot`
 /// this becomes the live paired learning-proof entry (see
@@ -5971,6 +6078,7 @@ async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
     // Pilot flags (pc20): peeled like the bench flags above; invalid
     // numeric values exit 2 here, before any run starts.
     let mut pilot = false;
+    let mut screen = false;
     let mut pilot_tasks: usize = 3;
     let mut pilot_seeds: usize = 3;
     let mut pilot_budget_tokens: u64 = 0;
@@ -5982,6 +6090,12 @@ async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
             "--held-out" => include_held_out = true,
             "--json" => json = true,
             "--pilot" => pilot = true,
+            "--screen" => {
+                // Screening runs on the pilot flag surface; it
+                // implies --pilot (the bench --pilot --screen form).
+                screen = true;
+                pilot = true;
+            }
             "--pilot-tasks" => {
                 i += 1;
                 match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
@@ -6085,18 +6199,16 @@ async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
     };
     if pilot {
         let flags = parse_flags(&rest)?;
-        return cmd_eval_bench_pilot(
-            flags,
-            &profile_name,
-            json,
-            PilotCliOpts {
-                tasks: pilot_tasks,
-                seeds: pilot_seeds,
-                budget_tokens: pilot_budget_tokens,
-                out: pilot_out,
-            },
-        )
-        .await;
+        let pilot_opts = PilotCliOpts {
+            tasks: pilot_tasks,
+            seeds: pilot_seeds,
+            budget_tokens: pilot_budget_tokens,
+            out: pilot_out,
+        };
+        if screen {
+            return cmd_eval_bench_screen(flags, &profile_name, pilot_opts).await;
+        }
+        return cmd_eval_bench_pilot(flags, &profile_name, json, pilot_opts).await;
     }
     let flags = parse_flags(&rest)?;
     // Base provider is the deterministic fake; scenarios carrying a
@@ -6209,7 +6321,7 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   rollback [--session ID] [--latest|<checkpoint-id>] [--cwd DIR]   (list/restore filesystem checkpoints)\n\
   eval|bench [--external] [--probe-only]|serve [--acp] [...flags]|acp [...flags]   (ACP stdio server; Dirigent launches `serve --acp`; bench --probe-only reports installed/not-installed per harness and exits 0)\n\
   eval bench [--held-out] [--profile rich|minimal|bash-only] [--json] [--fake]   (artifact-state bench rig v2: fresh temp workspace per scenario, file-state checks only; default train split only, --held-out adds heldout reported separately; profiles filter the scenario toolset; unknown profile exits 2)\n\
-  eval bench --pilot [--pilot-tasks N] [--pilot-seeds N] [--pilot-budget-tokens N] [--pilot-out PATH] [--model M] [--provider P] [--fake]   (paired learning proof: per-family train phase in ReadWrite, frozen lesson store, arms off/placebo/frozen over test tasks; hard total token budget (0=unlimited+warning), stall shadow enforced; writes JSONL records to --pilot-out (default pilot-records.jsonl) + pilot-report.json next to it; exit 2 on budget_exceeded)\n\
+  eval bench --pilot [--pilot-tasks N] [--pilot-seeds N] [--pilot-budget-tokens N] [--pilot-out PATH] [--model M] [--provider P] [--fake]   (paired learning proof: per-family train phase in ReadWrite, frozen lesson store, arms off/placebo/frozen over test tasks; hard total token budget (0=unlimited+warning), stall shadow enforced; writes JSONL records to --pilot-out (default pilot-records.jsonl) + pilot-report.json next to it; exit 2 on budget_exceeded; --screen instead screens hidden-checker variants of the test split (off x3 + oracle x2, no train phase) and prints the ScreenReport JSON to stdout + screen-report.json next to --pilot-out)\n\
   telegram [--fake] [--data-dir DIR] [--cwd DIR] [--model M] [--approve-all|--deny-gated]   (Telegram bot gateway: long-poll getUpdates, mandatory PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS allowlist, token only from PRIMECORTEX_TELEGRAM_BOT_TOKEN; Ctrl-C stops)\n\
 Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_PROVIDER, PRIMECORTEX_REASONING, PRIMECORTEX_DATA_DIR, PRIMECORTEX_CONFIG, PRIMECORTEX_ROLE, PRIMECORTEX_MAX_CONTEXT_TOKENS, PRIMECORTEX_KEEP_RECENT, PRIMECORTEX_EMBEDDER, PRIMECORTEX_EMBEDDING_MODEL, PRIMECORTEX_PERSONALITY, PRIMECORTEX_PERSONALITY_FILE, PRIMECORTEX_LEARNING (0=off), PRIMECORTEX_EFFECT_LEDGER (0=off), PRIMECORTEX_PAGE_BUDGET, PRIMECORTEX_PROFILE (rich|minimal|bash-only), PRIMECORTEX_TELEGRAM_BOT_TOKEN, PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS, PRIMECORTEX_TELEGRAM_API_BASE, PRIMECORTEX_TRIFECTA=off|confirm|block (lethal-trifecta egress policy; --approve-all is explicit riskier opt-in), AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION";
 #[tokio::main]
@@ -6903,6 +7015,69 @@ mod eval_bench_tests {
                 .any(|n| n.as_str().is_some_and(|s| s.contains("budget_exceeded"))),
             "report notes must name the abort reason: {parsed}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn eval_bench_screen_fake_prints_screen_report_json() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("pc-screen-e2e-{}-{n}", std::process::id()));
+        let out_path = root.join("records.jsonl");
+        let report_path = root.join("screen-report.json");
+        let mut cmd = std::process::Command::new(bin());
+        cmd.env_remove("PRIMECORTEX_API_KEY")
+            .env_remove("PRIMECORTEX_DATA_DIR")
+            .env_remove("PRIMECORTEX_CONFIG")
+            .env_remove("PRIMECORTEX_STALL_MODE")
+            .env_remove("PRIMECORTEX_CACHE_KEEPALIVE")
+            .env_remove("PRIMECORTEX_VERIFY_FILTER")
+            .env_remove("PRIMECORTEX_SHARED_CARGO_TARGET")
+            .args(["eval", "bench", "--fake", "--data-dir"])
+            .arg(root.join("data"))
+            .args(["--pilot", "--screen", "--pilot-tasks", "2", "--pilot-out"])
+            .arg(&out_path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let out = cmd.output().expect("spawn primecortex eval bench --screen");
+        assert!(
+            out.status.success(),
+            "screen --fake must exit 0, stdout: {} stderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Stdout is the ScreenReport JSON (Phase-1 screening shape).
+        let parsed: serde_json::Value =
+            serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim())
+                .expect("stdout must be parseable JSON");
+        assert_eq!(parsed["rig"], "screen-tasks-v1", "{parsed}");
+        assert_eq!(parsed["seeds_off"], 3, "{parsed}");
+        assert_eq!(parsed["seeds_oracle"], 2, "{parsed}");
+        assert_eq!(parsed["task_count"], 2, "{parsed}");
+        // The text-only fake writes nothing: off 0/3, oracle 0/2,
+        // nothing kept — an honest fake screening, not a pass.
+        assert_eq!(parsed["kept_tasks"], 0, "{parsed}");
+        for task in parsed["tasks"].as_array().expect("tasks") {
+            let id = task["id"].as_str().expect("id");
+            assert!(
+                id.ends_with(":hidden"),
+                "screened task must be a hidden variant: {task}"
+            );
+            assert_eq!(task["off_passes"], 0, "{task}");
+            assert_eq!(task["oracle_passes"], 0, "{task}");
+            assert_eq!(task["keep"], false, "{task}");
+        }
+
+        // The same report lands in screen-report.json next to
+        // --pilot-out.
+        let written: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&report_path).expect("screen-report.json written"),
+        )
+        .expect("written report parses");
+        assert_eq!(written["rig"], "screen-tasks-v1", "{written}");
+        assert_eq!(written["task_count"], 2, "{written}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -18,6 +18,16 @@
 //! constructs no provider: the factory is the caller's (fake in
 //! tests; a live factory is a follow-up CLI flag, not this module).
 //!
+//! Screening ([`screen_tasks`], Opus R4 Phase 1 Q2/Q5) reuses the
+//! pilot runner unchanged per task: the `off` arm runs with the
+//! lesson store disabled, the oracle arm runs as pilot `frozen`
+//! with the family's hand-written correct convention
+//! ([`crate::taskbank::oracle_lesson`]) seeded read-only into a
+//! fresh store — the same injection pipeline as any learned
+//! lesson, no shortcut past the scorer. Screening runs must be
+//! re-evaluated on fresh seeds for measurement (selection on the
+//! same seeds biases toward regression to the mean).
+//!
 //! Execution is over a caller-supplied provider factory. The rig is
 //! designed for the deterministic fake provider (see
 //! [`fake_suite_provider`]); the runner itself constructs no provider
@@ -71,7 +81,7 @@ use std::time::Instant;
 use crate::scenario::{
     ArtifactScenario, FixtureFile, Scenario, Split as ScenarioSplit, TraceInfo, safe_join,
 };
-use crate::taskbank::{TaskBankTask, score_task, taskbank_task_for_scorer};
+use crate::taskbank::{TaskBankTask, oracle_lesson, score_task, taskbank_task_for_scorer};
 use crate::trace::{TraceRecorder, TurnTraceRecord};
 
 /// How a task's fresh workspace is seeded before its turn.
@@ -1629,6 +1639,278 @@ where
             budget_used,
         },
     )
+}
+
+// ---------------------------------------------------------------------------
+// Screening runner (Opus R4 Phase 1, Q2/Q5): off x3 + oracle x2 per
+// task, keep only tasks with headroom. Library only: the provider
+// factory is the caller's (fake in tests, live later via CLI).
+// ---------------------------------------------------------------------------
+
+/// Options for [`screen_tasks`]. The defaults are the pre-registered
+/// Phase-1 screening counts: `seeds_off = 3`, `seeds_oracle = 2`.
+#[derive(Debug, Clone)]
+pub struct ScreenOpts {
+    /// Off-arm runs per task (seed labels `1..=seeds_off`).
+    pub seeds_off: usize,
+    /// Oracle-arm runs per task (seed labels `1..=seeds_oracle`).
+    pub seeds_oracle: usize,
+    /// Honest provider label stamped into the report (`fake` for a
+    /// fake factory; the runner cannot verify what it built).
+    pub provider_label: String,
+}
+
+impl Default for ScreenOpts {
+    fn default() -> Self {
+        Self {
+            seeds_off: 3,
+            seeds_oracle: 2,
+            provider_label: "fake".to_owned(),
+        }
+    }
+}
+
+/// Per-task screening verdict: off/oracle pass counts, the keep/drop
+/// decision and its reason (`Grund`).
+#[derive(Debug, Clone)]
+pub struct ScreenTaskReport {
+    /// Task id as configured (hidden variants carry `:hidden`).
+    pub task_id: String,
+    /// Resolved task-bank family wire label, `None` when the task's
+    /// scorer does not resolve to a bank family (no oracle lesson
+    /// exists for it; the task always drops with that reason).
+    pub family: Option<String>,
+    /// Off-arm passes over `off_runs` runs.
+    pub off_passes: usize,
+    /// Off-arm runs executed (`seeds_off`).
+    pub off_runs: usize,
+    /// Oracle-arm passes over `oracle_runs` runs.
+    pub oracle_passes: usize,
+    /// Oracle-arm runs executed (`seeds_oracle`).
+    pub oracle_runs: usize,
+    /// Summed distinct eligible lesson ids over the oracle runs
+    /// (injection-log facts via the pilot records; proof the oracle
+    /// lesson actually reached injection consideration).
+    pub oracle_eligible_lessons: usize,
+    /// Summed distinct included lesson ids over the oracle runs
+    /// (eligible + non-stale + in-budget at injection time).
+    pub oracle_included_lessons: usize,
+    /// Keep decision: `off_passes <= 2/3` of off runs AND
+    /// `oracle_passes == oracle_runs` (with both seed counts > 0
+    /// and an oracle lesson available).
+    pub keep: bool,
+    /// Human-readable ground for the decision (`keep: ...` /
+    /// `drop: ...` naming every failed keep condition).
+    pub reason: String,
+}
+
+/// Whole-screening report. Serializes via [`ScreenReport::to_json`].
+#[derive(Debug, Clone)]
+pub struct ScreenReport {
+    /// Provider label from opts (honesty stamp).
+    pub provider_label: String,
+    /// Configured off-arm runs per task.
+    pub seeds_off: usize,
+    /// Configured oracle-arm runs per task.
+    pub seeds_oracle: usize,
+    /// Per-task verdicts in task order.
+    pub tasks: Vec<ScreenTaskReport>,
+    /// Number of tasks with `keep = true`.
+    pub kept_tasks: usize,
+}
+
+impl ScreenReport {
+    /// Ids of the kept tasks, in report order.
+    #[must_use]
+    pub fn kept_task_ids(&self) -> Vec<&str> {
+        self.tasks
+            .iter()
+            .filter(|t| t.keep)
+            .map(|t| t.task_id.as_str())
+            .collect()
+    }
+
+    /// JSON view (stable keys; counts and reasons only — no
+    /// wall-times or temp paths).
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "rig": "screen-tasks-v1",
+            "provider_mode": self.provider_label,
+            "seeds_off": self.seeds_off,
+            "seeds_oracle": self.seeds_oracle,
+            "task_count": self.tasks.len(),
+            "kept_tasks": self.kept_tasks,
+            "tasks": self.tasks.iter().map(|t| {
+                serde_json::json!({
+                    "id": t.task_id,
+                    "family": t.family,
+                    "off_passes": t.off_passes,
+                    "off_runs": t.off_runs,
+                    "oracle_passes": t.oracle_passes,
+                    "oracle_runs": t.oracle_runs,
+                    "oracle_eligible_lessons": t.oracle_eligible_lessons,
+                    "oracle_included_lessons": t.oracle_included_lessons,
+                    "keep": t.keep,
+                    "reason": t.reason,
+                })
+            }).collect::<Vec<_>>(),
+        })
+    }
+
+    /// Compact JSON string of [`ScreenReport::to_json`].
+    #[must_use]
+    pub fn to_json_string(&self) -> String {
+        serde_json::to_string(&self.to_json()).expect("report json is plain data")
+    }
+}
+
+/// Screen tasks for headroom (Opus R4 Phase 1): per task, run the
+/// `off` arm `seeds_off` times (default 3, lesson store disabled)
+/// and the oracle arm `seeds_oracle` times (default 2) through the
+/// unchanged pilot runner — oracle = pilot `frozen` with the
+/// family's hand-written correct convention
+/// ([`crate::taskbank::oracle_lesson`]) seeded into a fresh store
+/// in read-only mode, so it reaches the agent via the normal
+/// injection pipeline; scoring is the same bank scorer, no shortcut
+/// past it. A task is kept iff `off_passes <= 2/3` of its off runs
+/// AND `oracle_passes == seeds_oracle` (full oracle pass); every
+/// other outcome drops with the failed condition(s) in `reason`.
+///
+/// Tasks whose scorer does not resolve to a task-bank family have
+/// no oracle lesson and always drop (reason recorded); zero seed
+/// counts likewise drop honestly instead of dividing by zero.
+/// `make_provider` is called once per run with `(task, arm, seed)`
+/// where `arm` is [`PilotArm::Off`] / [`PilotArm::Frozen`]; this
+/// function constructs no provider and makes no network calls.
+/// Screening verdicts are a selection step: evaluate kept tasks on
+/// fresh seeds for measurement.
+pub async fn screen_tasks<F>(
+    tasks: &[SuiteTask],
+    opts: &ScreenOpts,
+    tools: Arc<ToolRegistry>,
+    cfg: AgentConfig,
+    make_provider: F,
+) -> ScreenReport
+where
+    F: Fn(&SuiteTask, PilotArm, u64) -> Arc<dyn Provider>,
+{
+    let mut reports: Vec<ScreenTaskReport> = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        let resolved = taskbank_task_for_scorer(&task.scorer);
+        let (family_label, oracle_lessons) = match &resolved {
+            Some(bank_task) => (
+                Some(bank_task.family.as_str().to_owned()),
+                vec![oracle_lesson(bank_task.family)],
+            ),
+            None => (None, Vec::new()),
+        };
+
+        let off_seeds: Vec<u64> = (1..=u64::try_from(opts.seeds_off).unwrap_or(0)).collect();
+        let off_opts = PilotOpts {
+            arms: vec![PilotArm::Off],
+            seeds: off_seeds,
+            order_seed: 42,
+            bootstrap_resamples: 200,
+            bootstrap_seed: 42,
+            provider_label: opts.provider_label.clone(),
+            frozen_lessons: Vec::new(),
+            placebo_lessons: Vec::new(),
+        };
+        let off_report = run_pilot_paired(
+            std::slice::from_ref(task),
+            &off_opts,
+            Arc::clone(&tools),
+            cfg.clone(),
+            &make_provider,
+        )
+        .await;
+        let off_passes = off_report
+            .records_for_arm(PilotArm::Off)
+            .iter()
+            .filter(|r| r.passed)
+            .count();
+
+        let oracle_seeds: Vec<u64> = (1..=u64::try_from(opts.seeds_oracle).unwrap_or(0)).collect();
+        let oracle_opts = PilotOpts {
+            arms: vec![PilotArm::Frozen],
+            seeds: oracle_seeds,
+            order_seed: 42,
+            bootstrap_resamples: 200,
+            bootstrap_seed: 42,
+            provider_label: opts.provider_label.clone(),
+            frozen_lessons: oracle_lessons,
+            placebo_lessons: Vec::new(),
+        };
+        let oracle_report = run_pilot_paired(
+            std::slice::from_ref(task),
+            &oracle_opts,
+            Arc::clone(&tools),
+            cfg.clone(),
+            &make_provider,
+        )
+        .await;
+        let oracle_records = oracle_report.records_for_arm(PilotArm::Frozen);
+        let oracle_passes = oracle_records.iter().filter(|r| r.passed).count();
+        let oracle_eligible_lessons: usize =
+            oracle_records.iter().map(|r| r.eligible_lessons).sum();
+        let oracle_included_lessons: usize =
+            oracle_records.iter().map(|r| r.included_lessons).sum();
+
+        let mut drops: Vec<String> = Vec::new();
+        if resolved.is_none() {
+            drops
+                .push("no oracle lesson: scorer does not resolve to a task-bank family".to_owned());
+        }
+        if opts.seeds_off == 0 || opts.seeds_oracle == 0 {
+            drops.push(format!(
+                "invalid seed counts: seeds_off={} seeds_oracle={} (both must be > 0)",
+                opts.seeds_off, opts.seeds_oracle
+            ));
+        } else {
+            if off_passes * 3 > opts.seeds_off * 2 {
+                drops.push(format!(
+                    "off {off_passes}/{} > 2/3 (no headroom)",
+                    opts.seeds_off
+                ));
+            }
+            if oracle_passes != opts.seeds_oracle {
+                drops.push(format!(
+                    "oracle {oracle_passes}/{} < {}/{} (hand-written lesson did not carry the task)",
+                    opts.seeds_oracle, opts.seeds_oracle, opts.seeds_oracle
+                ));
+            }
+        }
+        let keep = drops.is_empty();
+        let reason = if keep {
+            format!(
+                "keep: off {off_passes}/{} <= 2/3 and oracle {oracle_passes}/{} == {}/{}",
+                opts.seeds_off, opts.seeds_oracle, opts.seeds_oracle, opts.seeds_oracle
+            )
+        } else {
+            format!("drop: {}", drops.join("; "))
+        };
+        reports.push(ScreenTaskReport {
+            task_id: task.id.clone(),
+            family: family_label,
+            off_passes,
+            off_runs: opts.seeds_off,
+            oracle_passes,
+            oracle_runs: opts.seeds_oracle,
+            oracle_eligible_lessons,
+            oracle_included_lessons,
+            keep,
+            reason,
+        });
+    }
+    let kept_tasks = reports.iter().filter(|t| t.keep).count();
+    ScreenReport {
+        provider_label: opts.provider_label.clone(),
+        seeds_off: opts.seeds_off,
+        seeds_oracle: opts.seeds_oracle,
+        tasks: reports,
+        kept_tasks,
+    }
 }
 
 #[cfg(test)]
