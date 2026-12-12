@@ -200,10 +200,21 @@ impl LessonTrigger {
 /// - [`ReadWrite`](Self::ReadWrite, default): previous behaviour —
 ///   inject, attribute (`record_injection` moves counters) and write
 ///   verified distilled lessons.
+/// - [`Holdout`](Self::Holdout, Opus Runde 6 Q4): production
+///   repeat-mistake holdout. Retrieval runs exactly as under
+///   `ReadWrite`, but NOTHING is injected: every lesson that would
+///   have rendered is logged as a shadow row (`included = false`,
+///   provenance `store:shadow`). Writes continue (distillation is
+///   NOT arm-biased — the store must not learn differently because a
+///   session is held out); attribution never runs for shadow lessons
+///   (nothing was rendered, so no credit can move — under
+///   `Holdout` the rendered list is always empty by construction).
 ///
 /// Env spelling (`PRIMECORTEX_LESSON_STORE`, parsed by the CLI):
 /// `off` / `readonly` / `readwrite` (also `read-only` / `read_only`
-/// and `read-write` / `read_write`, case-insensitive, trimmed).
+/// and `read-write` / `read_write`, case-insensitive, trimmed), plus
+/// `holdout` (Opus Runde 6 Q4; a session-factory assignment — NOT a
+/// per-process arm switch, see `primecortex_core::holdout` docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LessonStoreMode {
@@ -215,6 +226,12 @@ pub enum LessonStoreMode {
     /// Inject + attribute + write, as before this enum existed.
     #[default]
     ReadWrite,
+    /// Production holdout arm (Opus Runde 6 Q4): shadow retrieval —
+    /// retrieval runs, nothing renders, would-be injections are
+    /// logged `included = false` with provenance `store:shadow`;
+    /// writes/distillation continue, attribution never moves (no
+    /// rendered lessons exist in this arm by construction).
+    Holdout,
 }
 
 impl LessonStoreMode {
@@ -227,12 +244,14 @@ impl LessonStoreMode {
             Self::Off => "off",
             Self::ReadOnly => "readonly",
             Self::ReadWrite => "readwrite",
+            Self::Holdout => "holdout",
         }
     }
 
     /// Parse an env value (`PRIMECORTEX_LESSON_STORE`): trimmed,
     /// case-insensitive `off`, `readonly` (also `read-only` /
-    /// `read_only`) or `readwrite` (also `read-write` / `read_write`).
+    /// `read_only`), `readwrite` (also `read-write` / `read_write`)
+    /// or `holdout`.
     /// Unset/empty/unknown values return `None` so the caller keeps
     /// its default (unknown values never silently flip an arm).
     #[must_use]
@@ -241,28 +260,34 @@ impl LessonStoreMode {
             "off" => Some(Self::Off),
             "readonly" | "read-only" | "read_only" => Some(Self::ReadOnly),
             "readwrite" | "read-write" | "read_write" => Some(Self::ReadWrite),
+            "holdout" => Some(Self::Holdout),
             _ => None,
         }
     }
 
     /// Whether lessons may be injected under this mode (`Off` never —
-    /// the empty-store arm).
+    /// the empty-store arm). `Holdout` returns `true` here in the
+    /// narrow sense that RETRIEVAL runs (it is not skipped like
+    /// `Off`); the holdout arm then suppresses every render and logs
+    /// shadow rows instead (see [`Self::Holdout`]).
     #[must_use]
     pub const fn allows_injection(self) -> bool {
         !matches!(self, Self::Off)
     }
 
     /// Whether distilled lessons may be written under this mode
-    /// (only `ReadWrite` — `Off` and the frozen `ReadOnly` arm both
-    /// refuse).
+    /// (`ReadWrite` and `Holdout` — writes/distillation continue in
+    /// BOTH holdout arms so the store is not arm-biased, Opus Runde
+    /// 6 Q4; `Off` and the frozen `ReadOnly` arm both refuse).
     #[must_use]
     pub const fn allows_writes(self) -> bool {
-        matches!(self, Self::ReadWrite)
+        matches!(self, Self::ReadWrite | Self::Holdout)
     }
 
     /// Whether attribution may move counters under this mode (only
     /// `ReadWrite`; `ReadOnly` attributes through the frozen read,
-    /// `Off` not at all).
+    /// `Holdout` renders nothing so there is never anything to
+    /// attribute, `Off` not at all).
     #[must_use]
     pub const fn allows_attribution(self) -> bool {
         matches!(self, Self::ReadWrite)
@@ -272,6 +297,14 @@ impl LessonStoreMode {
     #[must_use]
     pub const fn is_frozen(self) -> bool {
         matches!(self, Self::ReadOnly)
+    }
+
+    /// Whether this is the production-holdout arm (`Holdout`, Opus
+    /// Runde 6 Q4): shadow retrieval — retrieval runs, nothing
+    /// renders, would-be injections log as `store:shadow`.
+    #[must_use]
+    pub const fn is_holdout(self) -> bool {
+        matches!(self, Self::Holdout)
     }
 }
 
@@ -641,8 +674,11 @@ fn segments_match(pattern: &[&str], path: &[&str]) -> bool {
 /// Whether `path` falls under `scope_glob`. Rules: empty pattern =
 /// global; a pattern without `/` matches the file name (last segment)
 /// at any depth (`*.sql`); otherwise segment-wise matching with `**`
-/// (`crates/foo/**`, `**/*.sql`).
-fn scope_matches(scope_glob: &str, path: &str) -> bool {
+/// (`crates/foo/**`, `**/*.sql`). Public for the core holdout
+/// signature builder (`primecortex_core::holdout`), which needs the
+/// exact same scope semantics the store retrieves with.
+#[must_use]
+pub fn scope_matches(scope_glob: &str, path: &str) -> bool {
     let pattern = normalize_path(scope_glob);
     if pattern.is_empty() {
         return true;
@@ -1409,12 +1445,18 @@ mod tests {
         assert!(!Off.allows_injection());
         assert!(ReadOnly.allows_injection());
         assert!(ReadWrite.allows_injection());
+        assert!(Holdout.allows_injection(), "holdout retrieval runs");
         assert!(!Off.allows_writes() && !ReadOnly.allows_writes());
         assert!(ReadWrite.allows_writes());
+        assert!(Holdout.allows_writes(), "holdout writes continue");
         assert!(!Off.allows_attribution() && !ReadOnly.allows_attribution());
         assert!(ReadWrite.allows_attribution());
+        assert!(!Holdout.allows_attribution(), "holdout renders nothing");
         assert!(ReadOnly.is_frozen());
         assert!(!Off.is_frozen() && !ReadWrite.is_frozen());
+        assert!(!Holdout.is_frozen());
+        assert!(Holdout.is_holdout() && !Off.is_holdout() && !ReadOnly.is_holdout());
+        assert!(!ReadWrite.is_holdout());
     }
 
     #[test]

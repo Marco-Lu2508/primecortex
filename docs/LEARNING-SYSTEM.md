@@ -551,6 +551,74 @@ second trigger) has two modes, selected by
 `PRIMECORTEX_STALL_MODE=active|shadow` (read at `Agent::new`;
 `Agent::with_stall_shadow` is the host/test seam):
 
+## 10. Production holdout — repeat-mistake measurement (Opus Runde 6, Q4)
+
+Bench arms (off/frozen/oracle/trace) ran out of task supply, so
+the net effect of the production lesson layer is measured in real
+use instead. The instrument has four parts:
+
+- **Mode `Holdout`** — a fourth `LessonStoreMode` value (beside
+  `Off`/`ReadOnly`/`ReadWrite`). Retrieval runs exactly as under
+  `ReadWrite`, but nothing renders: each would-be injection is
+  logged in `turn_injections` as `included = false` with
+  provenance `store:shadow` (budget drops keep `store:budget`,
+  stale/probation rows keep their labels — both arms log
+  comparable rows). No `included = true` lesson row can occur,
+  and the lesson text never reaches a prompt. Writes/distillation
+  continue in BOTH arms (the store must not be arm-biased);
+  attribution never moves under holdout because nothing renders.
+- **Assignment** — in the CLI session factory (`build_agent`,
+  TUI agent factory) via
+  `primecortex_core::apply_holdout_assignment`:
+  `sha256("{salt}\x1f{cwd}\x1f{session_id}")[..8] mod 100 < pct`
+  → `holdout`, else `on`. Blocked by project (cwd in the
+  preimage). Defaults: pct = 50 (`PRIMECORTEX_HOLDOUT_PCT`,
+  digits 0–100), salt = `primecortex-holdout-v1`
+  (`PRIMECORTEX_HOLDOUT_SALT`). The drawn arm persists in the
+  additive `sessions.holdout_arm` column so later knob changes
+  never re-draw a running experiment. Env tunes the split only —
+  an explicit `PRIMECORTEX_LESSON_STORE=off|readonly|holdout`
+  always wins over the draw, and a pure process-env arm switch
+  is deliberately NOT offered (it clusters sessions by process
+  and leaks the arm across them).
+- **Mistake signature** — `(class, tool_name, error_fingerprint,
+  family_tag)`: class is the pc15-eval taxonomy class where a
+  caller can derive one, else the pc12 error class (stored
+  transcripts carry no taxonomy, so production uses pc12 — see
+  `MistakeSignature` docs); fingerprint is normalized with the
+  pc12 rule (`normalize_error_string`:
+  paths → `<path>`, digit runs → `<n>`); `family_tag` is the
+  lesson scope when derived from a lesson, else unknown
+  (`None` = wildcard on match). Builders:
+  `lesson_mistake_signature` / `build_lesson_signature_map`.
+- **Report** — `SessionStore::holdout_session_inputs(map)` joins
+  arm + eligible rows (`store` included / `store:shadow`) +
+  later-turn error results; `holdout_report(inputs)` returns
+  per-arm counts and rates. An *eligible* session is one whose
+  injected/shadow lesson signature occurred again in a LATER
+  turn — the primary metric is the per-arm repeat rate over
+  eligible sessions; secondaries: new-signature rate (harm
+  signal) and `fraction_zero_eligible`. Missing occurrence data
+  yields honest `None` rates, never a fabricated 0.
+
+Honest limits: same-turn repeats are not observable from stored
+transcripts (no step index — an on-failure trigger and its own
+repeat in the same turn do not count); scope lessons without a
+derivable error fingerprint never enter the eligible set; the
+lesson-signature map is built from what this session's
+transcript can still resolve.
+
+Pre-registered split and decision rules (Opus Q4, also in the
+`primecortex_core::agent` module docs): H = 50 for the first
+~400 sessions, then drop to 20. At n = 200, if the repeat-rate
+CI includes zero: point estimate ≤ 0 (or new-signature rate up
+by more than 2 points) → learning layer off by default (writes
+and shadow retrieval keep running; stop building on it);
+favourable point estimate → continue to the n needed for 80%
+power, and add no features to the layer meanwhile; eligible
+fraction < 15% → the problem is coverage/retrieval relevance,
+not lesson quality — fix retrieval first.
+
 - **Active** (code default — normal operation unchanged): the
   nudge/abort behaviour above.
 - **Shadow**: a trigger neither nudges nor aborts. Instead the

@@ -20,10 +20,12 @@ pub mod session_store;
 pub mod sink;
 
 pub use agent::{
-    Agent, AgentConfig, Approver, AsyncApprover, LEARNED_CONTEXT_CHARS_PER_TOKEN_ESTIMATE,
-    MAX_DYNAMIC_CONTEXT_CHARS, MAX_LEARNED_CONTEXT_CHARS, MAX_LEARNED_CONTEXT_TOKEN_ESTIMATE,
-    MAX_SELF_REFINE_ROUNDS, SharedAsyncApprover, SharedTurnObserver, TurnObserver, TurnOutcome,
-    estimate_learned_context_tokens, self_refine_continues,
+    Agent, AgentConfig, Approver, AsyncApprover, DEFAULT_HOLDOUT_PCT, DEFAULT_HOLDOUT_SALT,
+    LEARNED_CONTEXT_CHARS_PER_TOKEN_ESTIMATE, MAX_DYNAMIC_CONTEXT_CHARS, MAX_LEARNED_CONTEXT_CHARS,
+    MAX_LEARNED_CONTEXT_TOKEN_ESTIMATE, MAX_SELF_REFINE_ROUNDS, SharedAsyncApprover,
+    SharedTurnObserver, TurnObserver, TurnOutcome, apply_holdout_assignment, assign_holdout_arm,
+    build_lesson_signature_map, estimate_learned_context_tokens, lesson_mistake_signature,
+    parse_holdout_pct, self_refine_continues,
 };
 pub use checkpoint::{
     CHECKPOINT_ROOT, CheckpointEntry, CheckpointManifest, CheckpointStore, MANIFEST_NAME,
@@ -68,7 +70,9 @@ pub use reflect::{
     reflection_due, render_reflections, turn_outcome_label,
 };
 pub use session_store::{
+    HoldoutArm, HoldoutArmMetrics, HoldoutReport, HoldoutSessionInput,
     INJECTION_PROVENANCE_HEURISTIC, INJECTION_PROVENANCE_MODEL, INJECTION_PROVENANCE_STORE,
-    SessionHit, SessionStore, TurnInjection,
+    INJECTION_PROVENANCE_STORE_SHADOW, MistakeSignature, SessionHit, SessionStore, TurnInjection,
+    holdout_report,
 };
 pub use sink::{SessionSink, StoreSink};

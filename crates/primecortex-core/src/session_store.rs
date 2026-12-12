@@ -206,6 +206,16 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tx.execute("ALTER TABLE sessions ADD COLUMN goal TEXT", [])
             .map_err(storage)?;
     }
+    // Production-holdout arm (Opus Runde 6 Q4, additive): the
+    // per-session holdout assignment (`on` / `holdout`, NULL =
+    // unassigned legacy session) persisted at session-factory time.
+    // Assignment is a pure function of (session_id, cwd, salt, pct)
+    // — see `holdout` in agent.rs — this column only records the
+    // outcome so later report runs never recompute a moved arm.
+    if !column_exists(&tx, "sessions", "holdout_arm")? {
+        tx.execute("ALTER TABLE sessions ADD COLUMN holdout_arm TEXT", [])
+            .map_err(storage)?;
+    }
     if !column_exists(&tx, "reflections", "trigger_json")? {
         tx.execute(
             "ALTER TABLE reflections ADD COLUMN trigger_json TEXT NOT NULL DEFAULT '{}'",
@@ -333,6 +343,12 @@ pub struct LedgerEntry {
 /// reflections table). Coarse on purpose: the stores do not record
 /// per-item generation origin yet (see [`TurnInjection`]).
 pub const INJECTION_PROVENANCE_STORE: &str = "store";
+/// Provenance of a holdout shadow row (Opus Runde 6 Q4): a lesson the
+/// holdout arm retrieved but deliberately did NOT inject —
+/// `included = false`, logged exactly so the repeat-mistake report
+/// can condition on "a relevant lesson existed". Only the agent's
+/// holdout path writes this label.
+pub const INJECTION_PROVENANCE_STORE_SHADOW: &str = "store:shadow";
 /// Provenance of a deterministically injected harness/operator text
 /// (neither store-persisted nor model-generated; grouped here until
 /// Epic E introduces finer origins).
@@ -383,6 +399,324 @@ pub struct TurnInjection {
     pub included: bool,
     /// Unix seconds when the batch was written (store-assigned).
     pub created_at: i64,
+}
+
+/// Production-holdout arm of one session (Opus Runde 6 Q4), persisted
+/// in the additive `sessions.holdout_arm` column (`on` / `holdout`,
+/// NULL = unassigned). The assignment itself is a pure function of
+/// (session_id, cwd, salt, pct) computed in the session factory —
+/// see `crate::holdout::assign_holdout_arm`; this type only names
+/// the two outcomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum HoldoutArm {
+    /// Treatment arm: lessons inject normally.
+    On,
+    /// Holdout arm: shadow retrieval — nothing injects.
+    Holdout,
+}
+
+impl HoldoutArm {
+    /// Stable storage label (`on` / `holdout`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Holdout => "holdout",
+        }
+    }
+
+    /// Parse a stored label; unknown values return `None` (a foreign
+    /// label is unassigned, never silently bucketed into an arm).
+    #[must_use]
+    pub fn parse(stored: &str) -> Option<Self> {
+        match stored.trim() {
+            "on" => Some(Self::On),
+            "holdout" => Some(Self::Holdout),
+            _ => None,
+        }
+    }
+}
+
+/// Mistake signature (Opus Runde 6 Q4): the tuple
+/// `(class, tool_name, error_fingerprint, family_tag)` a repeat is
+/// counted on.
+///
+/// - `class` is the pc15-eval taxonomy class when the caller can
+///   derive one (honest limit: the stored traces carry no taxonomy,
+///   so production rows use the pc12 error class from
+///   `primecortex_memory::expel::error_class_from_parts` instead —
+///   the field name stays `class` precisely because either source
+///   may fill it; use [`MistakeSignature::from_taxonomy_class`] or
+///   [`MistakeSignature::from_error_parts`] so the choice is visible
+///   at the call site).
+/// - `error_fingerprint` is normalized with the pc12 rule
+///   ([`primecortex_memory::expel::normalize_error_string`]: first
+///   line, lowercased, paths → `<path>`, digit runs → `<n>`, capped)
+///   — construction normalizes, so raw and pre-normalized inputs
+///   produce the same signature.
+/// - `family_tag` is the lesson scope (`scope_glob`) a signature was
+///   derived from, when the source is a lesson; `None` = unknown.
+///   Matching treats `None` as a wildcard (see
+///   [`MistakeSignature::matches_eligible`]) because an occurred
+///   error has no lesson scope of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MistakeSignature {
+    /// Taxonomy class (pc15-eval) when derivable, else pc12 error
+    /// class. Empty = unknown (wildcard on match).
+    pub class: String,
+    /// Tool that produced the error (empty = unknown, wildcard).
+    pub tool_name: String,
+    /// Normalized error fingerprint (pc12 rule; empty = unknown).
+    pub error_fingerprint: String,
+    /// Lesson scope the signature came from (`None` = unknown).
+    pub family_tag: Option<String>,
+}
+
+impl MistakeSignature {
+    /// Build from already-resolved parts; the fingerprint is
+    /// normalized with the pc12 rule (idempotent on pre-normalized
+    /// input), class/tool are trimmed, an empty family becomes
+    /// `None`.
+    #[must_use]
+    pub fn new(
+        class: impl Into<String>,
+        tool_name: impl Into<String>,
+        error_fingerprint: &str,
+        family_tag: Option<String>,
+    ) -> Self {
+        Self {
+            class: class.into().trim().to_owned(),
+            tool_name: tool_name.into().trim().to_owned(),
+            error_fingerprint: primecortex_memory::expel::normalize_error_string(error_fingerprint),
+            family_tag: family_tag.filter(|f| !f.trim().is_empty()),
+        }
+    }
+
+    /// Signature with a pc15-eval taxonomy class in `class`.
+    #[must_use]
+    pub fn from_taxonomy_class(
+        taxonomy_class: impl Into<String>,
+        tool_name: impl Into<String>,
+        raw_error: &str,
+        family_tag: Option<String>,
+    ) -> Self {
+        Self::new(taxonomy_class, tool_name, raw_error, family_tag)
+    }
+
+    /// Signature with the pc12 error class: `error_class` is the
+    /// caller-resolved class (pc12 `error_class_from_parts` output
+    /// or `classify_error_string`), `raw_error` gets normalized into
+    /// the fingerprint.
+    #[must_use]
+    pub fn from_error_parts(
+        error_class: impl Into<String>,
+        tool_name: impl Into<String>,
+        raw_error: &str,
+        family_tag: Option<String>,
+    ) -> Self {
+        Self::new(error_class, tool_name, raw_error, family_tag)
+    }
+
+    /// Whether `self` (an occurred signature) counts as a repeat of
+    /// the eligible lesson signature `eligible`: class, tool and
+    /// fingerprint must agree wherever BOTH sides are known (empty
+    /// on either side is a wildcard — an unknown field can never
+    /// veto a match, but also never create one: at least the
+    /// fingerprint must be known and equal on both sides), and the
+    /// family tags must agree wherever both are known.
+    #[must_use]
+    pub fn matches_eligible(&self, eligible: &Self) -> bool {
+        if self.error_fingerprint.is_empty() || eligible.error_fingerprint.is_empty() {
+            return false;
+        }
+        if self.error_fingerprint != eligible.error_fingerprint {
+            return false;
+        }
+        if !self.class.is_empty() && !eligible.class.is_empty() && self.class != eligible.class {
+            return false;
+        }
+        if !self.tool_name.is_empty()
+            && !eligible.tool_name.is_empty()
+            && self.tool_name != eligible.tool_name
+        {
+            return false;
+        }
+        if let (Some(a), Some(b)) = (&self.family_tag, &eligible.family_tag)
+            && a != b
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// One session's inputs to [`holdout_report`]: its persisted arm,
+/// the mistake signatures of the lessons that were injected (on
+/// arm) or shadow-retrieved (holdout arm), and the mistake
+/// signatures that occurred in the session AFTER first eligibility
+/// (the store loader enforces "later turn than first eligible
+/// injection"; synthetic callers must honour the same contract or
+/// same-turn on-failure triggers read as repeats). `None` occurred
+/// = not observable for this session (no turn records) — the
+/// report then rates that metric `None` rather than guessing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoldoutSessionInput {
+    /// Owning session id.
+    pub session_id: String,
+    /// Persisted holdout arm (`None` = unassigned; excluded from
+    /// every arm rate, counted in `total_sessions` only).
+    pub arm: Option<HoldoutArm>,
+    /// Signatures matched to injected/shadow lessons in this
+    /// session (deduplicated inside the report).
+    pub eligible_signatures: Vec<MistakeSignature>,
+    /// Signatures occurring after first eligibility, or `None` when
+    /// unobservable.
+    pub occurred_signatures: Option<Vec<MistakeSignature>>,
+}
+
+/// Per-arm holdout metrics. `None` rates are honest absences (no
+/// eligible sessions, or occurrence data missing for an eligible
+/// session) — never a fabricated 0.0.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HoldoutArmMetrics {
+    /// Sessions assigned to this arm.
+    pub sessions: usize,
+    /// Sessions with ≥1 eligible signature.
+    pub eligible_sessions: usize,
+    /// Fraction of eligible sessions whose eligible signature
+    /// occurred again (`None` when no eligible session has
+    /// occurrence data, or any eligible session lacks it).
+    pub repeat_rate: Option<f64>,
+    /// Fraction of sessions with occurrence data containing at
+    /// least one occurred signature matching NO eligible signature
+    /// (`None` when no session in the arm has occurrence data, or
+    /// any such session lacks it). A lesson-induced NEW error shows
+    /// up here; it is a harm signal, not a benefit.
+    pub new_signature_rate: Option<f64>,
+}
+
+/// Result of [`holdout_report`] (Opus Runde 6 Q4 primary/secondary
+/// metrics, purely read-side).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HoldoutReport {
+    /// All input sessions (assigned or not).
+    pub total_sessions: usize,
+    /// Sessions with a persisted arm (`on` or `holdout`).
+    pub assigned_sessions: usize,
+    /// Metrics for the `on` (treatment) arm.
+    pub on: HoldoutArmMetrics,
+    /// Metrics for the `holdout` arm.
+    pub holdout: HoldoutArmMetrics,
+    /// Fraction of assigned sessions with zero eligible lessons
+    /// (`None` when there are no assigned sessions). High values
+    /// mean the learning layer is mostly inert (Opus Q4: below
+    /// 15% eligible, fix retrieval/coverage before lesson quality).
+    pub fraction_zero_eligible: Option<f64>,
+}
+
+/// Repeat-mistake holdout report over assembled session inputs
+/// (Opus Runde 6, Q4). Pure and read-only: dedupes signatures per
+/// session, buckets by persisted arm, and returns `None` for any
+/// rate whose inputs are missing instead of a fabricated zero.
+///
+/// Decision context (pre-registered, Opus Q4 — see module docs of
+/// `crate::holdout`): at n = 200 if the repeat-rate CI includes
+/// zero, a point estimate ≤ 0 (or new-signature rate up > 2
+/// points) turns the learning layer off by default; a favorable
+/// point estimate continues to the n needed for 80% power; an
+/// eligible-session fraction < 15% means coverage/retrieval, not
+/// lesson quality, is the problem. H = 50 for the first ~400
+/// sessions, then 20.
+#[must_use]
+pub fn holdout_report(sessions: &[HoldoutSessionInput]) -> HoldoutReport {
+    use std::collections::HashSet;
+    /// Per-arm accumulators (all rates stay local until the end —
+    /// no scratch encoding in the public struct).
+    #[derive(Default, Clone, Copy)]
+    struct Acc {
+        sessions: usize,
+        eligible_sessions: usize,
+        /// Eligible sessions WITH occurrence data / of those, repeated.
+        repeat_den: usize,
+        repeat_num: usize,
+        /// Any eligible session missing occurrence data poisons the
+        /// arm's repeat rate to `None`.
+        repeat_poisoned: bool,
+        /// Sessions WITH occurrence data / of those, with ≥1 new
+        /// (non-eligible) occurred signature.
+        new_den: usize,
+        new_num: usize,
+        /// Any session missing occurrence data poisons the new-rate.
+        new_poisoned: bool,
+    }
+    let mut acc = [Acc::default(), Acc::default()];
+    let mut assigned = 0usize;
+    for session in sessions {
+        let Some(arm) = session.arm else {
+            continue;
+        };
+        assigned += 1;
+        let slot = match arm {
+            HoldoutArm::On => &mut acc[0],
+            HoldoutArm::Holdout => &mut acc[1],
+        };
+        slot.sessions += 1;
+        let eligible: HashSet<MistakeSignature> =
+            session.eligible_signatures.iter().cloned().collect();
+        let is_eligible = !eligible.is_empty();
+        if is_eligible {
+            slot.eligible_sessions += 1;
+        }
+        let Some(occurred) = &session.occurred_signatures else {
+            slot.new_poisoned = true;
+            if is_eligible {
+                slot.repeat_poisoned = true;
+            }
+            continue;
+        };
+        slot.new_den += 1;
+        let has_new = occurred
+            .iter()
+            .any(|o| !eligible.iter().any(|sig| o.matches_eligible(sig)));
+        if has_new {
+            slot.new_num += 1;
+        }
+        if is_eligible {
+            slot.repeat_den += 1;
+            if eligible
+                .iter()
+                .any(|sig| occurred.iter().any(|o| o.matches_eligible(sig)))
+            {
+                slot.repeat_num += 1;
+            }
+        }
+    }
+    let finish = |a: Acc| HoldoutArmMetrics {
+        sessions: a.sessions,
+        eligible_sessions: a.eligible_sessions,
+        repeat_rate: if a.repeat_poisoned || a.repeat_den == 0 {
+            None
+        } else {
+            Some(a.repeat_num as f64 / a.repeat_den as f64)
+        },
+        new_signature_rate: if a.new_poisoned || a.new_den == 0 {
+            None
+        } else {
+            Some(a.new_num as f64 / a.new_den as f64)
+        },
+    };
+    let mut report = HoldoutReport {
+        total_sessions: sessions.len(),
+        assigned_sessions: assigned,
+        on: finish(acc[0]),
+        holdout: finish(acc[1]),
+        fraction_zero_eligible: None,
+    };
+    if assigned > 0 {
+        let zero = assigned - report.on.eligible_sessions - report.holdout.eligible_sessions;
+        report.fraction_zero_eligible = Some(zero as f64 / assigned as f64);
+    }
+    report
 }
 
 /// Result of [`SessionStore::ledger_verify`]: the chain verdict plus
@@ -938,6 +1272,167 @@ impl SessionStore {
         let mut out = Vec::new();
         for row in mapped {
             out.push(row.map_err(storage)?);
+        }
+        Ok(out)
+    }
+
+    /// Persist (or overwrite) the holdout arm of one session row
+    /// (Opus Runde 6 Q4). The row must exist (session-factory time,
+    /// after the first save — or before it, in which case this is a
+    /// no-op returning `false`: an arm that cannot be recorded must
+    /// never be half-invented later; the factory retries on the
+    /// next save point). Returns `true` when a row was updated.
+    /// `updated_at` is deliberately NOT refreshed — recording the
+    /// arm is metadata, not session activity.
+    pub fn set_holdout_arm(&self, session_id: &str, arm: HoldoutArm) -> Result<bool> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let n = conn
+            .execute(
+                "UPDATE sessions SET holdout_arm = ?1 WHERE id = ?2",
+                params![arm.as_str(), session_id],
+            )
+            .map_err(storage)?;
+        Ok(n > 0)
+    }
+
+    /// The persisted holdout arm of one session (`None` =
+    /// unassigned legacy session, unknown session, or an
+    /// unparseable stored label).
+    pub fn holdout_arm(&self, session_id: &str) -> Result<Option<HoldoutArm>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let stored: Option<Option<String>> = conn
+            .query_row(
+                "SELECT holdout_arm FROM sessions WHERE id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage)?;
+        Ok(stored.flatten().and_then(|s| HoldoutArm::parse(&s)))
+    }
+
+    /// Assemble [`HoldoutSessionInput`]s for every session row,
+    /// read-only (Opus Runde 6 Q4): arm from `sessions.holdout_arm`,
+    /// eligible signatures from lesson rows of `turn_injections`
+    /// (on arm: `included = true`; holdout arm: provenance
+    /// `store:shadow`, `included = false`) mapped through
+    /// `lesson_signatures` (lesson id → signature, built by the
+    /// caller from the memory store — the session store has no
+    /// lessons table), and occurred signatures from error tool
+    /// results in the stored transcript (pc12 class + normalized
+    /// fingerprint, tool name from the result part, family unknown).
+    ///
+    /// Occurrence timing: an error counts only from a LATER turn
+    /// than the first eligible injection turn (turns counted by
+    /// user messages in the transcript, matching the 1-based
+    /// injection-log index); sessions without any eligible lesson
+    /// count every error. Same-turn repeats are NOT observable at
+    /// this granularity (the transcript carries no step index) —
+    /// a documented honest limit, not a silent zero. A lesson id
+    /// missing from `lesson_signatures` simply contributes no
+    /// eligible signature (the caller owns that map's completeness).
+    pub fn holdout_session_inputs(
+        &self,
+        lesson_signatures: &std::collections::HashMap<String, MistakeSignature>,
+    ) -> Result<Vec<HoldoutSessionInput>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare("SELECT id, holdout_arm FROM sessions ORDER BY created_at ASC, id ASC")
+            .map_err(storage)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .map_err(storage)?;
+        let mut sessions: Vec<(String, Option<String>)> = Vec::new();
+        for r in rows {
+            sessions.push(r.map_err(storage)?);
+        }
+        drop(stmt);
+        let mut out = Vec::new();
+        for (session_id, arm_raw) in sessions {
+            let arm = arm_raw.as_deref().and_then(HoldoutArm::parse);
+            // Eligible lessons + first eligible turn.
+            let mut elig_stmt = conn
+                .prepare(
+                    "SELECT item_id, turn_index, provenance, included \
+                     FROM turn_injections \
+                     WHERE session_id = ?1 AND kind = 'lesson' ORDER BY seq ASC",
+                )
+                .map_err(storage)?;
+            let elig_rows = elig_stmt
+                .query_map(params![session_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(storage)?;
+            let mut eligible: Vec<MistakeSignature> = Vec::new();
+            let mut first_eligible_turn: Option<i64> = None;
+            for row in elig_rows {
+                let (item_id, turn_index, provenance, included) = row.map_err(storage)?;
+                let is_evidence = (included != 0 && provenance == INJECTION_PROVENANCE_STORE)
+                    || provenance == INJECTION_PROVENANCE_STORE_SHADOW;
+                if !is_evidence {
+                    continue;
+                }
+                if let Some(sig) = lesson_signatures.get(&item_id)
+                    && !eligible.contains(sig)
+                {
+                    eligible.push(sig.clone());
+                }
+                first_eligible_turn =
+                    Some(first_eligible_turn.map_or(turn_index, |t: i64| t.min(turn_index)));
+            }
+            // Occurred signatures from error tool results.
+            let parsed_id = session_id.parse::<SessionId>().ok();
+            let messages = match parsed_id {
+                Some(id) => load_messages(&conn, id)?,
+                None => Vec::new(),
+            };
+            let threshold = first_eligible_turn.unwrap_or(0);
+            let mut occurred: Vec<MistakeSignature> = Vec::new();
+            let mut turn_no: i64 = 0;
+            for message in &messages {
+                if message.role == Role::User {
+                    turn_no += 1;
+                }
+                for part in &message.content {
+                    if let ContentPart::ToolResult {
+                        content,
+                        name,
+                        is_error: true,
+                        ..
+                    } = part
+                        && turn_no > threshold
+                    {
+                        let raw = crate::agent::tool_content_error_text(content);
+                        if raw.trim().is_empty() {
+                            continue;
+                        }
+                        let class = primecortex_memory::expel::error_class_from_parts(
+                            true,
+                            false,
+                            false,
+                            std::slice::from_ref(&raw),
+                        );
+                        let sig =
+                            MistakeSignature::from_error_parts(class, name.clone(), &raw, None);
+                        if !occurred.contains(&sig) {
+                            occurred.push(sig);
+                        }
+                    }
+                }
+            }
+            out.push(HoldoutSessionInput {
+                session_id,
+                arm,
+                eligible_signatures: eligible,
+                occurred_signatures: Some(occurred),
+            });
         }
         Ok(out)
     }

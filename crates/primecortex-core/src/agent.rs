@@ -128,6 +128,25 @@
 //! frozen p50 override and the lesson-store snapshot hash), and
 //! [`AgentConfig::costly_success_p50_override`] freezes the
 //! costly-success p50 against history when set.
+//! Production holdout (Opus Runde 6 Q4): the
+//! [`LessonStoreMode::Holdout`] arm runs retrieval exactly like
+//! `ReadWrite` but renders nothing — would-be injections log as
+//! shadow rows (`included = false`, provenance `store:shadow`) so
+//! the repeat-mistake report can condition on "a relevant lesson
+//! existed". Writes/distillation continue in BOTH arms (the store
+//! must not be arm-biased). The arm is assigned per session in the
+//! session factory by [`assign_holdout_arm`] (hash of
+//! session_id + cwd + salt, mod 100 < pct, blocked by project),
+//! persisted in `sessions.holdout_arm`, and read back by
+//! `SessionStore::holdout_session_inputs` + [`crate::session_store::holdout_report`].
+//! NEVER a pure process env: a per-process switch clusters sessions
+//! and leaks the arm across them (Opus Q4). Pre-registered decision
+//! rules (Opus Q4): H = 50 for the first ~400 sessions, then 20;
+//! at n = 200 with CI covering zero — point estimate ≤ 0 (or
+//! new-signature rate up > 2 points) turns the learning layer off
+//! by default (writes/shadow stay on), a favorable estimate runs
+//! to the n needed for 80% power, and an eligible fraction < 15%
+//! means fix coverage/retrieval before lesson quality.
 //! Tool-effect ledger: when a session store is attached (the same
 //! `reflections` handle), every dispatched `mutates` tool is logged
 //! `pending` in the append-only ledger BEFORE it runs and finalized
@@ -318,6 +337,20 @@ pub struct AgentConfig {
     /// in `attach_learning`. Only the `lessons` table is gated —
     /// profile extraction, playbook and recall keep their own paths.
     pub lesson_store_mode: LessonStoreMode,
+    /// Production-holdout assignment knobs (Opus Runde 6 Q4): the
+    /// per-session arm split `hash(session_id + cwd + salt) mod 100
+    /// < holdout_pct` → holdout. Default `holdout_pct = 50` (H = 50
+    /// for the first ~400 sessions, then drop to 20 — pre-registered
+    /// in the module docs) and `holdout_salt =
+    /// DEFAULT_HOLDOUT_SALT`. The CLI factory reads the env
+    /// overrides `PRIMECORTEX_HOLDOUT_PCT` / `PRIMECORTEX_HOLDOUT_SALT`
+    /// through [`apply_holdout_assignment`]; env only tunes the
+    /// split, it never itself selects an arm (that would cluster
+    /// sessions per process — Opus Q4). Both knobs enter the
+    /// config hash.
+    pub holdout_pct: u32,
+    /// Salt of the holdout assignment hash (see `holdout_pct`).
+    pub holdout_salt: String,
     /// Frozen costly-success p50 (Opus Runde 3): when `Some(n)`, the
     /// costly-success step trigger compares against `n` and the
     /// historical task-class p50 is IGNORED entirely (a threshold
@@ -360,6 +393,8 @@ impl std::fmt::Debug for AgentConfig {
             .field("skill_registry", &self.skill_registry.is_some())
             .field("profile", &self.profile)
             .field("lesson_store_mode", &self.lesson_store_mode.as_str())
+            .field("holdout_pct", &self.holdout_pct)
+            .field("holdout_salt", &self.holdout_salt)
             .field(
                 "costly_success_p50_override",
                 &self.costly_success_p50_override,
@@ -411,6 +446,8 @@ Trust boundaries & memory:
             skill_registry: None,
             profile: HarnessProfile::Rich,
             lesson_store_mode: LessonStoreMode::ReadWrite,
+            holdout_pct: DEFAULT_HOLDOUT_PCT,
+            holdout_salt: DEFAULT_HOLDOUT_SALT.to_owned(),
             costly_success_p50_override: None,
         }
     }
@@ -428,6 +465,13 @@ pub struct ConfigHashInputs {
     pub tool_names: Vec<String>,
     /// Lesson-store mode ([`AgentConfig::lesson_store_mode`]).
     pub lesson_store_mode: LessonStoreMode,
+    /// Holdout split knobs ([`AgentConfig::holdout_pct`] /
+    /// [`AgentConfig::holdout_salt`], Opus Runde 6 Q4): they change
+    /// which arm a session runs, so a traced turn's meaning depends
+    /// on them — part of the hash like every other arm knob.
+    pub holdout_pct: u32,
+    /// Salt of the holdout assignment (see `holdout_pct`).
+    pub holdout_salt: String,
     /// Lesson-store snapshot hash at turn start
     /// ([`primecortex_memory::lessons::lesson_store_snapshot_hash`]
     /// over the attached store, or over the empty slice when no
@@ -481,6 +525,8 @@ pub fn compute_config_hash(inputs: &ConfigHashInputs) -> String {
     let canonical = serde_json::json!({
         "tools": tool_names,
         "lesson_store_mode": inputs.lesson_store_mode.as_str(),
+        "holdout_pct": inputs.holdout_pct,
+        "holdout_salt": inputs.holdout_salt,
         "store_snapshot_hash": inputs.store_snapshot_hash,
         "max_steps": inputs.max_steps,
         "max_repeats": inputs.max_repeats,
@@ -545,6 +591,8 @@ impl AgentConfig {
         compute_config_hash(&ConfigHashInputs {
             tool_names: tool_names.to_vec(),
             lesson_store_mode: self.lesson_store_mode,
+            holdout_pct: self.holdout_pct,
+            holdout_salt: self.holdout_salt.clone(),
             store_snapshot_hash: store_snapshot_hash.to_owned(),
             max_steps: self.guardrails.max_steps,
             max_repeats: self.guardrails.max_repeats,
@@ -1939,10 +1987,282 @@ fn paths_from_json_value(value: &serde_json::Value, cwd: &str, out: &mut Vec<Str
     }
 }
 
+/// Default holdout split in percent (Opus Runde 6 Q4): H = 50 for
+/// the first ~400 sessions, then drop to 20 (pre-registered; see
+/// module docs). `PRIMECORTEX_HOLDOUT_PCT` overrides at factory
+/// time only.
+pub const DEFAULT_HOLDOUT_PCT: u32 = 50;
+
+/// Default holdout salt (fixed in code, documented here and in
+/// `docs/LEARNING-SYSTEM.md`): changing it re-randomises every
+/// arm, so it is an experiment-bookkeeping constant, not a per-run
+/// knob. `PRIMECORTEX_HOLDOUT_SALT` overrides at factory time only.
+pub const DEFAULT_HOLDOUT_SALT: &str = "primecortex-holdout-v1";
+
+/// Parse a `PRIMECORTEX_HOLDOUT_PCT` value: digits only (trimmed),
+/// 0..=100. Anything else is `None` (caller keeps its configured
+/// pct — an invalid env never silently holds out everything or
+/// nothing).
+#[must_use]
+pub fn parse_holdout_pct(value: Option<&str>) -> Option<u32> {
+    let raw = value?.trim();
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u32>().ok().filter(|p| *p <= 100)
+}
+
+/// Deterministic per-session holdout assignment (Opus Runde 6
+/// Q4): `sha256("{salt}\\x1f{cwd}\\x1f{session_id}")[..8] mod 100
+/// < pct` → `Holdout`, else `On`. Blocked by project: the cwd is
+/// part of the preimage, so the same session id in two projects
+/// draws independently, while one project's sessions split by
+/// their own ids. Pure function of its inputs — same session,
+/// same arm, across processes and restarts; the factory then
+/// persists the outcome (`sessions.holdout_arm`) so a later salt
+/// or pct change never moves a running experiment retroactively.
+/// `pct` is clamped to ≤ 100 (0 = never holdout, 100 = always).
+#[must_use]
+pub fn assign_holdout_arm(
+    session_id: &str,
+    cwd: &str,
+    pct: u32,
+    salt: &str,
+) -> crate::session_store::HoldoutArm {
+    use crate::session_store::HoldoutArm;
+    let pct = pct.min(100);
+    if pct == 0 {
+        return HoldoutArm::On;
+    }
+    if pct >= 100 {
+        return HoldoutArm::Holdout;
+    }
+    let preimage = format!("{salt}\u{1f}{cwd}\u{1f}{session_id}");
+    let digest = crate::guardrails::sha256_hex(preimage.as_bytes());
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(&digest.as_bytes()[..8]);
+    let value = u64::from_be_bytes(buf) % 100;
+    if value < u64::from(pct) {
+        HoldoutArm::Holdout
+    } else {
+        HoldoutArm::On
+    }
+}
+
+/// Apply the factory holdout assignment to a config for one
+/// session (Opus Runde 6 Q4): reads the split knobs from
+/// `PRIMECORTEX_HOLDOUT_PCT` / `PRIMECORTEX_HOLDOUT_SALT` (falling
+/// back to the config's own values), stores the effective knobs
+/// back into `cfg` (so they enter the config hash), computes the
+/// arm with [`assign_holdout_arm`], and — only when the mode is
+/// still the default `ReadWrite` — flips a holdout draw to
+/// [`LessonStoreMode::Holdout`]. An explicitly configured mode
+/// (`off` / `readonly` / explicit `holdout` from
+/// `PRIMECORTEX_LESSON_STORE`) always wins over the draw: the
+/// assignment exists to measure production traffic, not to
+/// override an operator's explicit arm. Env here only tunes the
+/// split — it never selects an arm per process (that clusters
+/// sessions and leaks the arm, Opus Q4).
+///
+/// Returns the drawn arm so the factory can persist it
+/// (`SessionStore::set_holdout_arm`).
+pub fn apply_holdout_assignment(
+    cfg: &mut AgentConfig,
+    session_id: &str,
+    cwd: &str,
+) -> crate::session_store::HoldoutArm {
+    if let Some(pct) = parse_holdout_pct(std::env::var("PRIMECORTEX_HOLDOUT_PCT").ok().as_deref()) {
+        cfg.holdout_pct = pct;
+    }
+    if let Ok(salt) = std::env::var("PRIMECORTEX_HOLDOUT_SALT")
+        && !salt.trim().is_empty()
+    {
+        cfg.holdout_salt = salt;
+    }
+    let arm = assign_holdout_arm(session_id, cwd, cfg.holdout_pct, &cfg.holdout_salt);
+    if arm == crate::session_store::HoldoutArm::Holdout
+        && cfg.lesson_store_mode == LessonStoreMode::ReadWrite
+    {
+        cfg.lesson_store_mode = LessonStoreMode::Holdout;
+    }
+    arm
+}
+
+/// First raw tool-error text in `history` whose normalized form
+/// equals `normalized_fingerprint`, with its tool name — the
+/// occurrence a lesson signature is built from. `None` when the
+/// transcript carries no such error.
+fn first_error_matching(
+    history: &[Message],
+    normalized_fingerprint: &str,
+) -> Option<(String, String)> {
+    for message in history {
+        for part in &message.content {
+            if let ContentPart::ToolResult {
+                content,
+                name,
+                is_error,
+                ..
+            } = part
+                && *is_error
+            {
+                let raw = tool_content_error_text(content);
+                if primecortex_memory::expel::normalize_error_string(&raw) == normalized_fingerprint
+                {
+                    return Some((raw, name.clone()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Mistake signature of one stored lesson in a concrete session
+/// context (Opus Runde 6 Q4): `(class, tool_name,
+/// error_fingerprint, family_tag)` where the fingerprint is the
+/// lesson's stored normalized `error_signature` when present, else
+/// the first error in `history` raised by a tool call touching a
+/// path that matches the lesson's scope (or any touched path for a
+/// global lesson); `tool_name` and the pc12 `class` come from that
+/// same error when found (empty = unknown → wildcard on match);
+/// `family_tag` is the lesson's `scope_glob` (empty scope =
+/// `None`). Returns `None` when no fingerprint can be derived —
+/// such a lesson can be eligible for injection/shadow purposes
+/// but never for the repeat metric, and the report says so by
+/// simply not counting it. (A pc15-eval taxonomy class is NOT
+/// derived here: stored transcripts carry no taxonomy — see
+/// `MistakeSignature` docs in `session_store`.)
+#[must_use]
+pub fn lesson_mistake_signature(
+    lesson: &primecortex_memory::Lesson,
+    cwd: &str,
+    touched_paths: &[String],
+    history: &[Message],
+) -> Option<crate::session_store::MistakeSignature> {
+    let family_tag = (!lesson.scope_glob.is_empty()).then(|| lesson.scope_glob.clone());
+    let stored = lesson
+        .error_signature
+        .as_deref()
+        .map(primecortex_memory::expel::normalize_error_string)
+        .filter(|s| !s.is_empty());
+    let (raw, tool_name, class) = match stored {
+        Some(fp) => match first_error_matching(history, &fp) {
+            Some((raw, tool)) => {
+                let class = primecortex_memory::expel::classify_error_string(&raw);
+                (raw, tool, class)
+            }
+            None => (fp, String::new(), String::new()),
+        },
+        None => {
+            // Scope lesson: first error whose tool call touched a
+            // path matching this lesson's scope (global lessons
+            // match any touched path). Walk calls and results in
+            // transcript order, pairing by proximity: a result's
+            // error counts when the most recent preceding call
+            // touched a matching path.
+            let mut last_call_touched = false;
+            let mut found: Option<(String, String)> = None;
+            'outer: for message in history {
+                for part in &message.content {
+                    match part {
+                        ContentPart::ToolCall { arguments, .. } => {
+                            let mut paths = Vec::new();
+                            paths_from_json_value(arguments, cwd, &mut paths);
+                            last_call_touched = paths.iter().any(|p| {
+                                touched_paths.contains(p)
+                                    && primecortex_memory::lessons::scope_matches(
+                                        &lesson.scope_glob,
+                                        p,
+                                    )
+                            });
+                        }
+                        ContentPart::ToolResult {
+                            content,
+                            name,
+                            is_error,
+                            ..
+                        } if *is_error && last_call_touched => {
+                            let raw = tool_content_error_text(content);
+                            if !raw.trim().is_empty() {
+                                found = Some((raw, name.clone()));
+                                break 'outer;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let (raw, tool) = found?;
+            let class = primecortex_memory::expel::classify_error_string(&raw);
+            (raw, tool, class)
+        }
+    };
+    if primecortex_memory::expel::normalize_error_string(&raw).is_empty() {
+        return None;
+    }
+    Some(crate::session_store::MistakeSignature::from_error_parts(
+        class, tool_name, &raw, family_tag,
+    ))
+}
+
+/// Build the lesson-id → mistake-signature map the holdout report
+/// loader needs (`SessionStore::holdout_session_inputs`), from
+/// everything retrievable in this session context: scope lessons
+/// for every touched path (global/`force` inclusions ride along)
+/// unioned with error-matching lessons for every error string in
+/// the transcript, signatures derived by
+/// [`lesson_mistake_signature`]. Lessons with no derivable
+/// fingerprint are absent from the map (documented there).
+#[must_use]
+pub fn build_lesson_signature_map(
+    store: &primecortex_memory::MemoryStore,
+    cwd: &str,
+    touched_paths: &[String],
+    history: &[Message],
+) -> std::collections::HashMap<String, crate::session_store::MistakeSignature> {
+    let mut lessons: Vec<primecortex_memory::Lesson> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push_all = |candidates: Vec<primecortex_memory::Lesson>| {
+        for lesson in candidates {
+            if seen.insert(lesson.id.clone()) {
+                lessons.push(lesson);
+            }
+        }
+    };
+    for path in touched_paths {
+        if let Ok(ranked) = store.lessons_for_scope(path) {
+            push_all(ranked);
+        }
+    }
+    for message in history {
+        for part in &message.content {
+            if let ContentPart::ToolResult {
+                content, is_error, ..
+            } = part
+                && *is_error
+            {
+                let raw = tool_content_error_text(content);
+                if !raw.trim().is_empty()
+                    && let Ok(ranked) = store.lessons_for_error(&raw)
+                {
+                    push_all(ranked);
+                }
+            }
+        }
+    }
+    let mut map = std::collections::HashMap::new();
+    for lesson in &lessons {
+        if let Some(sig) = lesson_mistake_signature(lesson, cwd, touched_paths, history) {
+            map.insert(lesson.id.clone(), sig);
+        }
+    }
+    map
+}
+
 /// Error text carried by a tool-result/output JSON payload: a bare
 /// string, or the `error` field of an object; anything else renders
 /// as compact JSON so classification still sees the wording.
-fn tool_content_error_text(content: &serde_json::Value) -> String {
+pub(crate) fn tool_content_error_text(content: &serde_json::Value) -> String {
     match content {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Object(map) => map
@@ -2082,11 +2402,22 @@ struct EligibleLesson {
 /// dynamic suffix. Marks each planned lesson's scope glob served
 /// (≤1 injection event per scope per turn); only INCLUDED lessons
 /// join the attribution list ([`RenderedLesson`]).
+///
+/// Holdout shadow (Opus Runde 6 Q4): under
+/// [`LessonStoreMode::Holdout`] the retrieval/planning above runs
+/// UNCHANGED, but the admitted lessons never render — each would-be
+/// rendered line is logged `included = false` with provenance
+/// `store:shadow` (budget-dropped ones stay `store:budget`, exactly
+/// the outcome they would have had on the `on` arm), `state.rendered`
+/// stays empty (so no attribution can move), and no block reaches
+/// the dynamic suffix. Stale/probation rows keep their provenance:
+/// they log what the `on` arm would have logged for them.
 #[allow(clippy::too_many_arguments)]
 fn append_lesson_injections(
     admitted: Vec<EligibleLesson>,
     shadow: Vec<primecortex_memory::Lesson>,
     stale: Vec<primecortex_memory::Lesson>,
+    holdout: bool,
     header: &str,
     dynamic_context: &mut String,
     injection_plan: &mut Vec<InjectionPlanRow>,
@@ -2157,18 +2488,31 @@ fn append_lesson_injections(
     for ((eligible, line), included) in planned.into_iter().zip(&flags) {
         let EligibleLesson { lesson, exclude } = eligible;
         state.served_scope_globs.insert(lesson.scope_glob.clone());
+        // Holdout shadow: a would-be render logs `store:shadow`
+        // instead of rendering; budget-dropped lessons keep their
+        // `on`-arm outcome label (`store:budget`), so both arms'
+        // logs stay comparable row for row.
+        let (plan_provenance, plan_included) = if holdout && *included {
+            (
+                crate::session_store::INJECTION_PROVENANCE_STORE_SHADOW.to_owned(),
+                false,
+            )
+        } else if *included {
+            (
+                crate::session_store::INJECTION_PROVENANCE_STORE.to_owned(),
+                true,
+            )
+        } else {
+            ("store:budget".to_owned(), false)
+        };
         injection_plan.push((
             "lesson".to_owned(),
             lesson.id.clone(),
             i64::try_from(line.chars().count()).unwrap_or(i64::MAX),
-            if *included {
-                crate::session_store::INJECTION_PROVENANCE_STORE.to_owned()
-            } else {
-                "store:budget".to_owned()
-            },
-            *included,
+            plan_provenance,
+            plan_included,
         ));
-        if *included {
+        if *included && !holdout {
             if block.is_empty() {
                 block.push_str(header);
             }
@@ -2483,7 +2827,11 @@ fn attribute_rendered_lessons(
     }
     // Off arm: no attribution at all (empty-store behaviour) — no
     // store access, no log. ReadOnly arm below: frozen reads only.
-    if lesson_store_mode == LessonStoreMode::Off {
+    // Holdout arm: nothing was rendered (shadow retrieval), so
+    // there is never anything to attribute — explicit early return
+    // keeps that invariant visible instead of relying on the
+    // rendered list merely being empty today.
+    if lesson_store_mode == LessonStoreMode::Off || lesson_store_mode.is_holdout() {
         return;
     }
     let Some(store) = profile_store else {
@@ -5373,6 +5721,7 @@ impl Agent {
             admitted,
             shadow,
             stale,
+            self.cfg.lesson_store_mode.is_holdout(),
             LESSON_SCOPE_HEADER,
             dynamic_context,
             injection_plan,
@@ -5479,6 +5828,7 @@ impl Agent {
             admitted,
             shadow,
             stale,
+            self.cfg.lesson_store_mode.is_holdout(),
             LESSON_ERROR_HEADER,
             dynamic_context,
             injection_plan,
@@ -9697,6 +10047,246 @@ mod tests {
             .collect()
     }
 
+    #[tokio::test]
+    async fn holdout_arm_injects_nothing_but_logs_shadow_rows() {
+        // Opus Runde 6 Q4 shadow retrieval, first-touch path (same
+        // rig as the Off/ReadOnly mode test): retrieval runs, the
+        // would-be injection logs `included=false` with provenance
+        // `store:shadow`, NO lesson row is included, and the prompt
+        // never carries the lesson text. Counters stay put
+        // (nothing rendered => no attribution), matching the seed's
+        // graduated 10/10/0.
+        let store =
+            Arc::new(crate::session_store::SessionStore::in_memory().expect("session store"));
+        let memory = Arc::new(Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        let dir = temp_dir("lesson-holdout-shadow");
+        std::fs::create_dir_all(dir.join("crates/foo")).expect("fixture dirs");
+        std::fs::create_dir_all(dir.join("notes")).expect("fixture dirs");
+        std::fs::write(dir.join("crates/foo/widget.rs"), "widget body").expect("fixture");
+        std::fs::write(dir.join("notes/widget_check_symbol.txt"), "notes body").expect("fixture");
+        let lesson_id = seed_lesson(
+            &memory,
+            "LESSONMARKER crates/foo/widget.rs: verify widget_check_symbol passes before finishing",
+            "crates/foo/**",
+            primecortex_memory::LessonTrigger::FirstTouch,
+            None,
+            true,
+        );
+        let cfg = AgentConfig {
+            reflections: Some(Arc::clone(&store)),
+            profile_store: Some(Arc::clone(&memory)),
+            lesson_store_mode: LessonStoreMode::Holdout,
+            ..AgentConfig::default()
+        };
+        let agent = Agent::new(
+            Arc::new(round_scripted(vec![
+                Some(call_req(
+                    "c1",
+                    "fs.read",
+                    serde_json::json!({ "path": "crates/foo/widget.rs" }),
+                )),
+                Some(call_req(
+                    "c2",
+                    "fs.read",
+                    serde_json::json!({ "path": "notes/widget_check_symbol.txt" }),
+                )),
+                None,
+            ])),
+            registry(),
+            cfg,
+        );
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-lesson-holdout".to_owned(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "inspect the widget", &ctx)
+            .await
+            .expect("turn");
+        assert!(out.finished_cleanly, "{out:?}");
+        let rows = lesson_rows(&store, "s-lesson-holdout");
+        assert!(
+            !rows.iter().any(|r| r.included),
+            "holdout must inject NOTHING (no included=true lesson rows): {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.item_id == lesson_id && !r.included && r.provenance == "store:shadow"),
+            "shadow rows must exist for the would-be injection: {rows:?}"
+        );
+        let after = stored_lesson(&memory, &lesson_id);
+        assert_eq!(
+            (after.injections, after.helpful, after.harmful),
+            (10, 10, 0),
+            "holdout: no rendered lesson => no attribution moves"
+        );
+    }
+
+    #[test]
+    fn holdout_assignment_deterministic_blocked_and_split() {
+        use crate::session_store::HoldoutArm;
+        // Same session + project => same arm, every call.
+        let a = assign_holdout_arm("s-1", "/tmp/proj", 50, DEFAULT_HOLDOUT_SALT);
+        let b = assign_holdout_arm("s-1", "/tmp/proj", 50, DEFAULT_HOLDOUT_SALT);
+        assert_eq!(a, b, "assignment is a pure function");
+        // Edges: 0% never holds out, 100% always.
+        assert_eq!(
+            assign_holdout_arm("s-1", "/tmp/proj", 0, "x"),
+            HoldoutArm::On
+        );
+        assert_eq!(
+            assign_holdout_arm("s-1", "/tmp/proj", 100, "x"),
+            HoldoutArm::Holdout
+        );
+        assert_eq!(
+            assign_holdout_arm("s-1", "/tmp/proj", 250, "x"),
+            HoldoutArm::Holdout,
+            "pct clamps to 100"
+        );
+        // Blocked by project: over many ids, BOTH arms occur in each
+        // project (the cwd is in the preimage, so ids re-draw per
+        // project instead of one global arm per id).
+        for cwd in ["/tmp/proj-a", "/tmp/proj-b"] {
+            let arms: std::collections::HashSet<_> = (0..200)
+                .map(|i| assign_holdout_arm(&format!("s-{i}"), cwd, 50, DEFAULT_HOLDOUT_SALT))
+                .collect();
+            assert_eq!(arms.len(), 2, "{cwd}: both arms occur");
+        }
+        // Roughly the requested split at pct=50 over 400 ids.
+        let holdout = (0..400)
+            .filter(|i| {
+                assign_holdout_arm(&format!("s-{i}"), "/tmp/proj", 50, DEFAULT_HOLDOUT_SALT)
+                    == HoldoutArm::Holdout
+            })
+            .count();
+        assert!(
+            (140..=260).contains(&holdout),
+            "50% split over 400 ids, got {holdout}"
+        );
+        // pct parsing: digits only, 0..=100.
+        assert_eq!(parse_holdout_pct(Some("20")), Some(20));
+        assert_eq!(parse_holdout_pct(Some(" 0 ")), Some(0));
+        assert_eq!(parse_holdout_pct(Some("101")), None);
+        assert_eq!(parse_holdout_pct(Some("-5")), None);
+        assert_eq!(parse_holdout_pct(Some("abc")), None);
+        assert_eq!(parse_holdout_pct(None), None);
+    }
+
+    #[test]
+    fn holdout_report_synthetic_rates_and_none_cases() {
+        use crate::session_store::{
+            HoldoutArm, HoldoutSessionInput, MistakeSignature, holdout_report,
+        };
+        let sig = |fp: &str| {
+            MistakeSignature::from_error_parts(
+                "not_found",
+                "fs.read",
+                fp,
+                Some("crates/**".to_owned()),
+            )
+        };
+        let other = |fp: &str| MistakeSignature::from_error_parts("timeout", "shell.run", fp, None);
+        let mk = |id: &str,
+                  arm: Option<HoldoutArm>,
+                  eligible: Vec<MistakeSignature>,
+                  occurred: Option<Vec<MistakeSignature>>| HoldoutSessionInput {
+            session_id: id.to_owned(),
+            arm,
+            eligible_signatures: eligible,
+            occurred_signatures: occurred,
+        };
+        let sessions = vec![
+            // on: eligible, repeated (path/number variants normalize equal)
+            mk(
+                "on-1",
+                Some(HoldoutArm::On),
+                vec![sig("ENOENT crates/a.rs:42 missing")],
+                Some(vec![sig("ENOENT crates/b.rs:7 missing")]),
+            ),
+            // on: eligible, NOT repeated, but a new signature occurred
+            mk(
+                "on-2",
+                Some(HoldoutArm::On),
+                vec![sig("ENOENT crates/a.rs missing")],
+                Some(vec![other("request timed out after 30s")]),
+            ),
+            // on: no eligible lessons
+            mk("on-3", Some(HoldoutArm::On), vec![], Some(vec![])),
+            // holdout: eligible (shadow), repeated
+            mk(
+                "ho-1",
+                Some(HoldoutArm::Holdout),
+                vec![sig("ENOENT crates/a.rs missing")],
+                Some(vec![sig("ENOENT crates/a.rs missing")]),
+            ),
+            // holdout: no eligible lessons
+            mk("ho-2", Some(HoldoutArm::Holdout), vec![], Some(vec![])),
+            // unassigned: ignored by every arm rate
+            mk(
+                "legacy",
+                None,
+                vec![sig("ENOENT crates/a.rs missing")],
+                Some(vec![sig("ENOENT crates/a.rs missing")]),
+            ),
+        ];
+        let report = holdout_report(&sessions);
+        assert_eq!(report.total_sessions, 6);
+        assert_eq!(report.assigned_sessions, 5);
+        assert_eq!((report.on.sessions, report.on.eligible_sessions), (3, 2));
+        assert_eq!(
+            (report.holdout.sessions, report.holdout.eligible_sessions),
+            (2, 1)
+        );
+        assert_eq!(
+            report.on.repeat_rate,
+            Some(0.5),
+            "1 of 2 on-eligible repeated"
+        );
+        assert_eq!(report.holdout.repeat_rate, Some(1.0));
+        // on-2 has a new signature; on-1 only the repeated one;
+        // on-3 none. Denominator = all 3 on-sessions with data.
+        assert_eq!(report.on.new_signature_rate, Some(1.0 / 3.0));
+        assert_eq!(report.holdout.new_signature_rate, Some(0.0));
+        // 2 of 5 assigned sessions had zero eligible lessons.
+        assert_eq!(report.fraction_zero_eligible, Some(0.4));
+
+        // None cases: missing occurrence data poisons the arm rate;
+        // no assigned sessions => fraction is None.
+        let poisoned = vec![
+            mk(
+                "on-1",
+                Some(HoldoutArm::On),
+                vec![sig("ENOENT missing")],
+                Some(vec![]),
+            ),
+            mk(
+                "on-2",
+                Some(HoldoutArm::On),
+                vec![sig("ENOENT missing")],
+                None,
+            ),
+        ];
+        let r = holdout_report(&poisoned);
+        assert_eq!(
+            r.on.repeat_rate, None,
+            "missing occurrence data => honest None"
+        );
+        assert_eq!(r.on.new_signature_rate, None);
+        assert_eq!(r.holdout.repeat_rate, None, "empty arm => None, not 0.0");
+        assert_eq!(r.fraction_zero_eligible, Some(0.0));
+
+        let empty = holdout_report(&[]);
+        assert_eq!(empty.assigned_sessions, 0);
+        assert_eq!(empty.fraction_zero_eligible, None);
+        assert_eq!(empty.on.repeat_rate, None);
+
+        let unassigned = holdout_report(&[mk("x", None, vec![], Some(vec![]))]);
+        assert_eq!(unassigned.fraction_zero_eligible, None);
+    }
+
     #[test]
     fn lesson_probation_hash_deterministic_and_balanced() {
         assert_eq!(
@@ -10902,6 +11492,8 @@ mod tests {
             ConfigHashInputs {
                 tool_names: vec!["fs.read".to_owned(), "fs.write".to_owned()],
                 lesson_store_mode: LessonStoreMode::ReadWrite,
+                holdout_pct: DEFAULT_HOLDOUT_PCT,
+                holdout_salt: DEFAULT_HOLDOUT_SALT.to_owned(),
                 store_snapshot_hash: "snapshot-a".to_owned(),
                 max_steps: 25,
                 max_repeats: 3,
