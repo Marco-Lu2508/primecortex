@@ -28,6 +28,20 @@
 //! re-evaluated on fresh seeds for measurement (selection on the
 //! same seeds biases toward regression to the mean).
 //!
+//! Trace-retrieval arm (pc26, Opus R5 #1): [`PilotArm::Trace`] seeds
+//! exactly ONE lesson per task — the action/command excerpt of the
+//! family's best verified train episode (scorer pass, fewest steps;
+//! see [`best_verified_train_excerpt`] / [`episode_excerpt`]) — as a
+//! verified, unforced, `task_start` lesson into a read-only store,
+//! so Oracle vs Trace vs Distilled (`frozen`) contrast on identical
+//! seeds runs through the same injection pipeline. Excerpts are
+//! built by the caller (the pilot CLI keeps them in memory from its
+//! train-phase turn histories; no new schema) and handed over
+//! family-keyed via
+//! [`run_pilot_paired_budgeted_with_trace`]. [`PilotArm::Oracle`]
+//! is the same per-task family seeding with the hand-written
+//! [`crate::taskbank::oracle_lesson`] instead of an excerpt.
+//!
 //! Execution is over a caller-supplied provider factory. The rig is
 //! designed for the deterministic fake provider (see
 //! [`fake_suite_provider`]); the runner itself constructs no provider
@@ -67,7 +81,7 @@
 
 use primecortex_core::{Agent, AgentConfig, SessionStore};
 use primecortex_memory::MemoryStore;
-use primecortex_memory::lessons::{Lesson, LessonStoreMode};
+use primecortex_memory::lessons::{Lesson, LessonProvenance, LessonStoreMode, LessonTrigger};
 use primecortex_provider::{Provider, Usage, fake::FakeProvider};
 use primecortex_tools::{ToolContext, ToolRegistry};
 use primecortex_types::{ContentPart, Message};
@@ -778,40 +792,83 @@ pub enum PilotArm {
     /// Store written only from the injected train-phase lessons
     /// ([`PilotOpts::frozen_lessons`]), then read-only frozen.
     Frozen,
+    /// Trace-retrieval arm (pc26, Opus R5 #1): exactly ONE lesson
+    /// per task is seeded — the action/command excerpt of the
+    /// family's best verified train episode (see
+    /// [`best_verified_train_excerpt`]), handed over family-keyed
+    /// to [`run_pilot_paired_budgeted_with_trace`] — as a verified,
+    /// unforced (`force = false`), `task_start` lesson with the
+    /// train-derived scope, in a read-only store. Honest empty arm
+    /// when the task's family has no excerpt (no verified train
+    /// episode): the run still happens against an empty read-only
+    /// store and the record note says so — never a silent `off`
+    /// twin without a flag (the report note names the missing
+    /// families).
+    Trace,
+    /// Oracle arm (pc26): exactly ONE lesson per task — the
+    /// family's hand-written correct convention
+    /// ([`crate::taskbank::oracle_lesson`]) — seeded read-only,
+    /// through the same injection pipeline as `trace`/`frozen`
+    /// (screening's oracle-via-`frozen` shape, as its own arm so
+    /// Oracle vs Trace vs Distilled contrast in one paired pilot).
+    /// Tasks whose scorer resolves to no task-bank family seed
+    /// nothing and say so in the record note.
+    Oracle,
 }
 
 impl PilotArm {
-    /// All three pilot arms, in canonical (pre-shuffle) order.
+    /// All three legacy pilot arms, in canonical (pre-shuffle)
+    /// order. Unchanged by pc26 on purpose: existing pilots/tests
+    /// key on exactly `off`/`placebo`/`frozen`; `trace`/`oracle`
+    /// are opt-in arms selected explicitly (see
+    /// [`Self::all_with_trace`]).
     #[must_use]
     pub fn all() -> [Self; 3] {
         [Self::Off, Self::Placebo, Self::Frozen]
     }
 
-    /// Stable wire label (`off` / `placebo` / `frozen`).
+    /// Legacy arms plus the trace-retrieval arm, canonical order.
+    #[must_use]
+    pub fn all_with_trace() -> [Self; 4] {
+        [Self::Off, Self::Placebo, Self::Frozen, Self::Trace]
+    }
+
+    /// Stable wire label (`off` / `placebo` / `frozen` / `trace` /
+    /// `oracle`).
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::Placebo => "placebo",
             Self::Frozen => "frozen",
+            Self::Trace => "trace",
+            Self::Oracle => "oracle",
         }
     }
 
-    /// Parse a wire label.
+    /// Parse a wire label (legacy three plus `trace`/`oracle`).
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
-        Self::all().into_iter().find(|a| a.as_str() == s)
+        match s {
+            "off" => Some(Self::Off),
+            "placebo" => Some(Self::Placebo),
+            "frozen" => Some(Self::Frozen),
+            "trace" => Some(Self::Trace),
+            "oracle" => Some(Self::Oracle),
+            _ => None,
+        }
     }
 
     /// Lesson-store mode this arm runs with, given whether foreign
-    /// lessons were supplied for the placebo arm. `Frozen` is always
-    /// read-only; `Placebo` is read-only only with supplied lessons
-    /// (otherwise the documented byte-identical-off placeholder).
+    /// lessons were supplied for the placebo arm. `Frozen`,
+    /// `Trace` and `Oracle` are always read-only; `Placebo` is
+    /// read-only only with supplied lessons (otherwise the
+    /// documented byte-identical-off placeholder).
     #[must_use]
     pub fn lesson_store_mode(self, placebo_lessons_supplied: bool) -> LessonStoreMode {
         match self {
             Self::Off => LessonStoreMode::Off,
-            Self::Frozen => LessonStoreMode::ReadOnly,
+            Self::Frozen | Self::Trace | Self::Oracle => LessonStoreMode::ReadOnly,
             Self::Placebo => {
                 if placebo_lessons_supplied {
                     LessonStoreMode::ReadOnly
@@ -943,6 +1000,399 @@ pub fn token_matched_placebo_lessons(placebo: &[Lesson], frozen: &[Lesson]) -> V
     out
 }
 
+/// Hard cap on one trace-arm excerpt lesson's text, in Unicode
+/// scalar characters (pc26, Opus R5 #1: decisive tool calls only,
+/// never the full transcript). Enforced both when the excerpt is
+/// built ([`episode_excerpt`]) and again when a trace lesson is
+/// built/seeded ([`trace_lesson_from_train_excerpt`], runner), so
+/// a caller-supplied lesson cannot smuggle a longer text in.
+pub const TRACE_EXCERPT_CHAR_CAP: usize = 600;
+
+/// Pilot seeding guardrail (pc26, Opus R5 guardrail `k <= 2`):
+/// at most this many seeded lessons per `scope_glob` enter a pilot
+/// run's store for the `frozen`/`placebo`/`trace` arms (see
+/// [`capped_seed_lessons`]). Honest boundary: the agent's global
+/// per-event top-k (`LESSON_INJECTION_TOP_K = 3` in
+/// `primecortex-core`, outside this task's file scope) is unchanged
+/// — the pilot guarantee is at seeding level: the trace arm seeds
+/// exactly 1 lesson per task/family, and no scope contributes more
+/// than 2 seeded lessons, so a single family/scope cannot exceed
+/// `k = 2` eligible lessons in a pilot run.
+pub const PILOT_SEED_PER_SCOPE_CAP: usize = 2;
+
+/// Family-keyed trace lessons for the trace arm: key =
+/// task-bank family wire label (`TaskFamily::as_str()`, e.g.
+/// `fam-manifest`), value = the family's single excerpt lesson
+/// ([`trace_lesson_from_train_excerpt`]). Keyed (not pooled) so a
+/// task only ever seeds its own family's excerpt — exactly one
+/// lesson per task, never cross-family contamination.
+pub type TraceLessonsByFamily = BTreeMap<String, Lesson>;
+
+fn take_chars(text: &str, cap: usize) -> String {
+    text.chars().take(cap).collect()
+}
+
+fn first_nonempty_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Relativize a tool-argument path against the episode workspace
+/// root for display/scope derivation: strips the root prefix when
+/// present, leading `./`, and backslashes; an absolute path outside
+/// the root collapses to its file name (documented heuristic — a
+/// temp-workspace prefix must never become a lesson scope).
+fn relativize_episode_path(root: &std::path::Path, raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    let root_str = root.to_string_lossy().replace('\\', "/");
+    let root_str = root_str.trim_end_matches('/');
+    if let Some(rest) = replaced.strip_prefix(&format!("{root_str}/")) {
+        return rest.to_owned();
+    }
+    let mut p = replaced.as_str();
+    while let Some(rest) = p.strip_prefix("./") {
+        p = rest;
+    }
+    if let Some(rest) = p.strip_prefix('/') {
+        // Absolute outside the root: file name only.
+        return rest.rsplit('/').next().unwrap_or(rest).to_owned();
+    }
+    p.to_owned()
+}
+
+/// Scope glob derived from an episode's target paths, mirroring
+/// the agent's `lesson_scope_from_touched` rule (private to core):
+/// first path with ≥2 segments → `<parent>/**`; first single-segment
+/// path with an extension → `*.<ext>`; otherwise global (`""`).
+/// `*.ext` and `""` scopes reference no concrete path, so they can
+/// never be stale-blocked; a `<dir>/**` scope is stale only when
+/// the directory is absent in the test workspace, which the pilot
+/// record's eligible/included counts disclose honestly.
+fn trace_scope_from_paths(paths: &[String]) -> String {
+    for path in paths {
+        let replaced = path.replace('\\', "/");
+        let segments: Vec<&str> = replaced.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.len() >= 2 {
+            return format!("{}/**", segments[..segments.len() - 1].join("/"));
+        }
+        if segments.len() == 1
+            && let Some((_, ext)) = segments[0].rsplit_once('.')
+            && !ext.is_empty()
+        {
+            return format!("*.{ext}");
+        }
+    }
+    String::new()
+}
+
+fn collect_arg_strings(value: &serde_json::Value, keys: &[&str], out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for key in keys {
+                match map.get(*key) {
+                    Some(serde_json::Value::String(s)) => {
+                        if !out.contains(s) {
+                            out.push(s.clone());
+                        }
+                    }
+                    Some(serde_json::Value::Array(items)) => {
+                        for item in items {
+                            if let serde_json::Value::String(s) = item
+                                && !out.contains(s)
+                            {
+                                out.push(s.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for item in map.values() {
+                collect_arg_strings(item, keys, out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_arg_strings(item, keys, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn first_arg_string(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    let mut out = Vec::new();
+    collect_arg_strings(value, keys, &mut out);
+    out.into_iter().next()
+}
+
+/// One-line summary of a tool result for an excerpt line: the
+/// first non-empty line of a string payload (or of a well-known
+/// string field in an object payload), else compact JSON —
+/// always truncated. Full tool output never enters an excerpt.
+fn tool_result_summary(content: &serde_json::Value) -> String {
+    match content {
+        serde_json::Value::String(s) => take_chars(&first_nonempty_line(s), 160),
+        serde_json::Value::Object(map) => {
+            for key in ["output", "stdout", "stderr", "text", "message", "error"] {
+                if let Some(serde_json::Value::String(s)) = map.get(key) {
+                    let line = first_nonempty_line(s);
+                    if !line.is_empty() {
+                        return take_chars(&line, 160);
+                    }
+                }
+            }
+            take_chars(&serde_json::to_string(content).unwrap_or_default(), 160)
+        }
+        other => take_chars(&serde_json::to_string(other).unwrap_or_default(), 160),
+    }
+}
+
+/// Action/command excerpt of one finished turn, extracted from
+/// its accumulated turn history (the pilot CLI's train phase keeps
+/// the history in memory; no SessionStore schema is read or added
+/// — see the CLI train-phase notes).
+///
+/// Heuristic (documented, deliberately narrow): one line per
+/// executed-shaped [`ContentPart::ToolCall`] —
+/// `name target-path[: command] → ok|error: <result first line>` —
+/// with exact-duplicate lines collapsed (retry loops must not eat
+/// the budget), assistant prose/thinking skipped, and file
+/// *contents* never dumped (a write call contributes its target
+/// path, not its payload). The joined text is capped at
+/// [`TRACE_EXCERPT_CHAR_CAP`] chars. An episode with no tool calls
+/// yields empty text (honest "no excerpt", never padded).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpisodeExcerpt {
+    /// Capped excerpt text (≤ [`TRACE_EXCERPT_CHAR_CAP`] chars).
+    pub text: String,
+    /// Relativized target paths in first-seen order (structured
+    /// path arguments first, then path-like command tokens).
+    pub target_paths: Vec<String>,
+    /// Train scope glob derived from `target_paths`
+    /// ([`trace_scope_from_paths`]).
+    pub scope_glob: String,
+}
+
+/// Build the [`EpisodeExcerpt`] of a turn history rooted at
+/// workspace `root` (used to relativize absolute target paths).
+#[must_use]
+pub fn episode_excerpt(history: &[Message], root: &std::path::Path) -> EpisodeExcerpt {
+    const PATH_KEYS: &[&str] = &[
+        "path",
+        "file_path",
+        "filepath",
+        "filePath",
+        "target_path",
+        "target",
+        "dir",
+        "directory",
+    ];
+    // First recorded result per tool-call id.
+    let mut results: BTreeMap<String, (bool, &serde_json::Value)> = BTreeMap::new();
+    for message in history {
+        for part in &message.content {
+            if let ContentPart::ToolResult {
+                tool_call_id,
+                content,
+                is_error,
+                ..
+            } = part
+            {
+                results
+                    .entry(tool_call_id.clone())
+                    .or_insert((*is_error, content));
+            }
+        }
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut target_paths: Vec<String> = Vec::new();
+    for message in history {
+        for part in &message.content {
+            let ContentPart::ToolCall {
+                id,
+                name,
+                arguments,
+            } = part
+            else {
+                continue;
+            };
+            let mut raw_paths = Vec::new();
+            collect_arg_strings(arguments, PATH_KEYS, &mut raw_paths);
+            let mut rel_paths: Vec<String> = Vec::new();
+            for raw in &raw_paths {
+                let rel = relativize_episode_path(root, raw);
+                if !rel.is_empty() && !rel_paths.contains(&rel) {
+                    rel_paths.push(rel);
+                }
+            }
+            let command = first_arg_string(arguments, &["command", "cmd"]);
+            if let Some(cmd) = &command {
+                for token in cmd.split_whitespace() {
+                    let token = token.trim_matches(|c: char| {
+                        matches!(c, '"' | '\'' | '`' | ',' | ';' | '(' | ')' | ':')
+                    });
+                    if token.contains('/') {
+                        let rel = relativize_episode_path(root, token);
+                        if !rel.is_empty() && !rel_paths.contains(&rel) {
+                            rel_paths.push(rel);
+                        }
+                    }
+                }
+            }
+            for rel in &rel_paths {
+                if !target_paths.contains(rel) {
+                    target_paths.push(rel.clone());
+                }
+            }
+            let mut line = name.clone();
+            if let Some(path) = rel_paths.first() {
+                line.push(' ');
+                line.push_str(path);
+            }
+            if let Some(cmd) = &command {
+                line.push_str(": ");
+                line.push_str(&take_chars(&first_nonempty_line(cmd), 140));
+            } else if rel_paths.is_empty()
+                && let serde_json::Value::Object(map) = arguments
+                && !map.is_empty()
+            {
+                // No path/command to show: name the argument keys
+                // only — values (potential file contents) stay out.
+                let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                line.push_str(&format!(" {{{}}}", keys.join(",")));
+            }
+            match results.get(id) {
+                Some((is_error, content)) => {
+                    line.push_str(if *is_error {
+                        " → error: "
+                    } else {
+                        " → ok: "
+                    });
+                    line.push_str(&tool_result_summary(content));
+                }
+                None => line.push_str(" → (no result recorded)"),
+            }
+            let line = take_chars(line.trim(), 200);
+            if !line.is_empty() && !lines.contains(&line) {
+                lines.push(line);
+            }
+        }
+    }
+    let scope_glob = trace_scope_from_paths(&target_paths);
+    EpisodeExcerpt {
+        text: take_chars(&lines.join("\n"), TRACE_EXCERPT_CHAR_CAP),
+        target_paths,
+        scope_glob,
+    }
+}
+
+/// One train episode's excerpt candidate, as collected by the
+/// pilot CLI train phase (in memory only; discarded after the
+/// pilot process, by design — no new schema).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrainEpisodeExcerpt {
+    /// Task-bank family wire label (`TaskFamily::as_str()`).
+    pub family: String,
+    /// Train instance id that produced the episode.
+    pub task_id: String,
+    /// Session id of the train episode (lesson provenance).
+    pub source_session: String,
+    /// Model steps of the episode (trace records; tool-call count
+    /// fallback when no trace record exists).
+    pub steps: usize,
+    /// Scorer verdict on the post-turn workspace (`true` =
+    /// verified episode; the only excerpts the trace arm seeds).
+    pub passed: bool,
+    /// Capped action/command excerpt text.
+    pub excerpt: String,
+    /// Train-derived scope glob ([`EpisodeExcerpt::scope_glob`]).
+    pub scope_glob: String,
+}
+
+/// The family's best verified train episode: scorer-passed
+/// candidates only, fewest steps first, deterministic tie-breaks
+/// (task id, source session, excerpt text). `None` when no
+/// verified episode exists — the honest empty trace arm for that
+/// family (never a failed episode's excerpt dressed up).
+#[must_use]
+pub fn best_verified_train_excerpt(
+    candidates: &[TrainEpisodeExcerpt],
+) -> Option<TrainEpisodeExcerpt> {
+    candidates
+        .iter()
+        .filter(|c| c.passed && !c.excerpt.trim().is_empty())
+        .min_by(|a, b| {
+            a.steps
+                .cmp(&b.steps)
+                .then_with(|| a.task_id.cmp(&b.task_id))
+                .then_with(|| a.source_session.cmp(&b.source_session))
+                .then_with(|| a.excerpt.cmp(&b.excerpt))
+        })
+        .cloned()
+}
+
+/// Turn one family's best-episode excerpt into its trace-arm
+/// lesson: capped text, train scope, `task_start` trigger (the
+/// seeding is per-task family-matched, so turn-start delivery —
+/// like the oracle lesson — is the fitting point; `task_start`
+/// lessons are also eligible at first-touch), verified provenance
+/// (`trace-excerpt:<family>:<task>` + the episode's session),
+/// `force = false`, and a deterministic id derived from
+/// family/task/scope/text (same episode → same lesson row id →
+/// same snapshot hash and probation-gate decision across runs).
+/// `None` for an empty excerpt.
+#[must_use]
+pub fn trace_lesson_from_train_excerpt(episode: &TrainEpisodeExcerpt) -> Option<Lesson> {
+    let text = take_chars(episode.excerpt.trim(), TRACE_EXCERPT_CHAR_CAP);
+    if text.trim().is_empty() {
+        return None;
+    }
+    let digest = fnv1a64(&format!(
+        "{}\n{}\n{}\n{}",
+        episode.family, episode.task_id, episode.scope_glob, text
+    ));
+    let mut lesson = Lesson::new(
+        text,
+        LessonProvenance::verified(
+            format!("trace-excerpt:{}:{}", episode.family, episode.task_id),
+            episode.source_session.clone(),
+            1_700_000_000,
+        ),
+    );
+    lesson.id = format!("trace-{}-{digest:016x}", sanitize_tag(&episode.family));
+    lesson.scope_glob = episode.scope_glob.clone();
+    lesson.trigger = LessonTrigger::TaskStart;
+    lesson.force = false;
+    Some(lesson)
+}
+
+/// Cap seeded lessons to at most `per_scope` per `scope_glob`,
+/// input order preserved (the pc26 `k <= 2` seeding guardrail,
+/// see [`PILOT_SEED_PER_SCOPE_CAP`]). `per_scope == 0` means no
+/// cap. Returns clones; callers compare lengths to disclose
+/// truncation in notes.
+#[must_use]
+pub fn capped_seed_lessons(lessons: &[Lesson], per_scope: usize) -> Vec<Lesson> {
+    if per_scope == 0 {
+        return lessons.to_vec();
+    }
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut out = Vec::new();
+    for lesson in lessons {
+        let count = counts.entry(lesson.scope_glob.clone()).or_default();
+        if *count < per_scope {
+            *count += 1;
+            out.push(lesson.clone());
+        }
+    }
+    out
+}
+
 /// One `(arm, task, seed)` pilot run, in execution order.
 #[derive(Debug, Clone)]
 pub struct PilotRecord {
@@ -1057,6 +1507,11 @@ pub struct PilotReport {
     /// True when placebo ran as the byte-identical-off placeholder
     /// (no foreign lessons supplied; see [`PilotArm::Placebo`]).
     pub placebo_placeholder: bool,
+    /// Sorted family wire labels that carried a seeded excerpt
+    /// lesson into this pilot (pc26 trace arm; empty when the
+    /// trace arm did not run or no family had a verified excerpt).
+    /// Per-task seeding/missing notes ride in the records.
+    pub trace_excerpt_families: Vec<String>,
     /// Report-level disclosures (skipped deltas, placeholder).
     pub notes: Vec<String>,
 }
@@ -1108,6 +1563,7 @@ impl PilotReport {
                 "seed": self.bootstrap_seed,
             },
             "placebo_placeholder": self.placebo_placeholder,
+            "trace_excerpt_families": self.trace_excerpt_families,
             "force_placebo": {
                 "placeholder": self.placebo_placeholder,
                 "eligible_lessons": force_eligible,
@@ -1261,6 +1717,28 @@ fn seed_lessons(
     }
 }
 
+/// [`seed_lessons`] behind the pc26 `k <= 2` seeding guardrail
+/// ([`PILOT_SEED_PER_SCOPE_CAP`]): at most 2 lessons per scope
+/// glob are seeded; a truncation is disclosed in the run note,
+/// never silent.
+fn seed_lessons_capped(
+    store: &std::sync::Mutex<MemoryStore>,
+    lessons: &[Lesson],
+    arm_label: &str,
+    notes: &mut Vec<String>,
+) {
+    let capped = capped_seed_lessons(lessons, PILOT_SEED_PER_SCOPE_CAP);
+    if capped.len() < lessons.len() {
+        notes.push(format!(
+            "{arm_label} lesson seeding capped at {PILOT_SEED_PER_SCOPE_CAP} per scope \
+             ({} -> {} lessons; pc26 k<=2 guardrail)",
+            lessons.len(),
+            capped.len()
+        ));
+    }
+    seed_lessons(store, &capped, arm_label, notes);
+}
+
 /// One pilot run: fresh data dir + fresh workspace, arm-scoped
 /// store mode/content, one traced turn, bank/artifact/text scoring
 /// via [`score_turn`], token counts primarily from the turn
@@ -1275,6 +1753,7 @@ async fn run_pilot_one<F>(
     arm: PilotArm,
     seed: u64,
     opts: &PilotOpts,
+    trace_lessons_by_family: &TraceLessonsByFamily,
     tools: &Arc<ToolRegistry>,
     cfg: &AgentConfig,
     make_provider: &F,
@@ -1323,7 +1802,7 @@ where
             let placebo_supplied = !opts.placebo_lessons.is_empty();
             match arm {
                 PilotArm::Frozen => {
-                    seed_lessons(&memory_store, &opts.frozen_lessons, "frozen", &mut notes)
+                    seed_lessons_capped(&memory_store, &opts.frozen_lessons, "frozen", &mut notes)
                 }
                 PilotArm::Placebo if placebo_supplied => {
                     // pc24: placebo lessons are seeded forced +
@@ -1333,15 +1812,92 @@ where
                     // large-pilot failure: 0 foreign inclusions).
                     // Budget, stale-scope and trigger gates still
                     // apply in the agent (see lessons "Force").
+                    // pc26: the k<=2 seeding guardrail caps the
+                    // seeded set at 2 per scope on top.
                     let matched =
                         token_matched_placebo_lessons(&opts.placebo_lessons, &opts.frozen_lessons);
+                    let capped = capped_seed_lessons(&matched, PILOT_SEED_PER_SCOPE_CAP);
                     notes.push(format!(
                         "placebo force: seeded {} token-matched force lesson(s) \
                          (force=true; scope+probation bypassed, \
-                         budget/stale/trigger still apply)",
+                         budget/stale/trigger still apply; pc26 seeding cap \
+                         {PILOT_SEED_PER_SCOPE_CAP}/scope: {} matched)",
+                        capped.len(),
                         matched.len()
                     ));
-                    seed_lessons(&memory_store, &matched, "placebo", &mut notes)
+                    seed_lessons(&memory_store, &capped, "placebo", &mut notes)
+                }
+                PilotArm::Trace => {
+                    // pc26: exactly ONE excerpt lesson for THIS
+                    // task's family (family-keyed map — no pooled
+                    // cross-family seeding), enforced unforced +
+                    // capped at seeding even if the caller handed
+                    // over a longer/forced lesson.
+                    match taskbank_task_for_scorer(&task.scorer) {
+                        Some(bank_task) => {
+                            let family = bank_task.family;
+                            match trace_lessons_by_family.get(family.as_str()) {
+                                Some(lesson) => {
+                                    let mut seeded = lesson.clone();
+                                    seeded.force = false;
+                                    if seeded.text.chars().count() > TRACE_EXCERPT_CHAR_CAP {
+                                        seeded.text =
+                                            take_chars(&seeded.text, TRACE_EXCERPT_CHAR_CAP);
+                                        notes.push(format!(
+                                            "trace: excerpt text capped at \
+                                             {TRACE_EXCERPT_CHAR_CAP} chars at seeding"
+                                        ));
+                                    }
+                                    notes.push(format!(
+                                        "trace: seeded 1 excerpt lesson for family {} \
+                                         (scope={:?} trigger=task_start \
+                                         verified_outcome={} force=false; read-only)",
+                                        family.as_str(),
+                                        seeded.scope_glob,
+                                        seeded.provenance.verified_outcome
+                                    ));
+                                    seed_lessons(&memory_store, &[seeded], "trace", &mut notes);
+                                }
+                                None => notes.push(format!(
+                                    "trace: no excerpt for family {} (no verified train \
+                                     episode) — trace arm runs against an empty \
+                                     read-only store for this task",
+                                    family.as_str()
+                                )),
+                            }
+                        }
+                        None => notes.push(format!(
+                            "trace: task scorer {} resolves to no task-bank family \
+                             — no excerpt seeded (empty read-only store)",
+                            task.scorer
+                        )),
+                    }
+                }
+                PilotArm::Oracle => {
+                    // pc26: exactly ONE hand-written lesson for
+                    // THIS task's family, same seeding discipline
+                    // as trace (per-task, read-only).
+                    match taskbank_task_for_scorer(&task.scorer) {
+                        Some(bank_task) => {
+                            let family = bank_task.family;
+                            notes.push(format!(
+                                "oracle: seeded 1 hand-written lesson for family {} \
+                                 (read-only)",
+                                family.as_str()
+                            ));
+                            seed_lessons(
+                                &memory_store,
+                                &[oracle_lesson(family)],
+                                "oracle",
+                                &mut notes,
+                            );
+                        }
+                        None => notes.push(format!(
+                            "oracle: task scorer {} resolves to no task-bank family \
+                             — no oracle lesson seeded (empty read-only store)",
+                            task.scorer
+                        )),
+                    }
                 }
                 _ => {}
             }
@@ -1584,7 +2140,11 @@ fn leading_indicators(records: &[PilotRecord], arms: &[PilotArm]) -> Vec<Leading
 /// — the honest placeholder that is byte-identical to `off` but
 /// logged as its own arm and flagged in the report. The store
 /// API offers no foreign-family selector, so foreign content
-/// must be pre-selected by the caller.
+/// must be pre-selected by the caller. pc26 adds `trace`
+/// (exactly one family-keyed excerpt lesson per task, see
+/// [`run_pilot_paired_budgeted_with_trace`]) and `oracle`
+/// (exactly one hand-written family lesson per task); both are
+/// opt-in arms and never part of [`PilotArm::all`].
 ///
 /// `make_provider` is called once per run with `(task, arm, seed)`;
 /// this function constructs no provider and makes no network calls
@@ -1603,9 +2163,43 @@ pub async fn run_pilot_paired<F>(
 where
     F: Fn(&SuiteTask, PilotArm, u64) -> Arc<dyn Provider>,
 {
-    run_pilot_paired_inner(tasks, opts, tools, cfg, make_provider, 0, 0)
+    let empty_trace = TraceLessonsByFamily::new();
+    run_pilot_paired_inner(tasks, opts, &empty_trace, tools, cfg, make_provider, 0, 0)
         .await
         .0
+}
+
+/// [`run_pilot_paired`] with family-keyed trace excerpt lessons
+/// for the `trace` arm (pc26): `trace_lessons_by_family` maps a
+/// task-bank family wire label to that family's single excerpt
+/// lesson ([`trace_lesson_from_train_excerpt`]); a trace run
+/// seeds exactly the lesson of its own task's family (or nothing,
+/// honestly noted, when the family has none). Kept as a separate
+/// parameter (not a [`PilotOpts`] field) so existing `PilotOpts`
+/// literals keep compiling unchanged.
+pub async fn run_pilot_paired_with_trace<F>(
+    tasks: &[SuiteTask],
+    opts: &PilotOpts,
+    trace_lessons_by_family: &TraceLessonsByFamily,
+    tools: Arc<ToolRegistry>,
+    cfg: AgentConfig,
+    make_provider: F,
+) -> PilotReport
+where
+    F: Fn(&SuiteTask, PilotArm, u64) -> Arc<dyn Provider>,
+{
+    run_pilot_paired_inner(
+        tasks,
+        opts,
+        trace_lessons_by_family,
+        tools,
+        cfg,
+        make_provider,
+        0,
+        0,
+    )
+    .await
+    .0
 }
 
 /// Budget outcome of [`run_pilot_paired_budgeted`] (additive pc20
@@ -1645,9 +2239,43 @@ pub async fn run_pilot_paired_budgeted<F>(
 where
     F: Fn(&SuiteTask, PilotArm, u64) -> Arc<dyn Provider>,
 {
+    let empty_trace = TraceLessonsByFamily::new();
     run_pilot_paired_inner(
         tasks,
         opts,
+        &empty_trace,
+        tools,
+        cfg,
+        make_provider,
+        budget_tokens,
+        budget_used_before,
+    )
+    .await
+}
+
+/// [`run_pilot_paired_budgeted`] plus the family-keyed trace
+/// lessons (pc26; see [`run_pilot_paired_with_trace`] for why the
+/// map travels as its own parameter). Budget semantics are
+/// identical: the cap is checked after every run, train-phase
+/// spend passed as `budget_used_before` counts from the start.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_pilot_paired_budgeted_with_trace<F>(
+    tasks: &[SuiteTask],
+    opts: &PilotOpts,
+    trace_lessons_by_family: &TraceLessonsByFamily,
+    tools: Arc<ToolRegistry>,
+    cfg: AgentConfig,
+    make_provider: F,
+    budget_tokens: u64,
+    budget_used_before: u64,
+) -> (PilotReport, PilotBudgetOutcome)
+where
+    F: Fn(&SuiteTask, PilotArm, u64) -> Arc<dyn Provider>,
+{
+    run_pilot_paired_inner(
+        tasks,
+        opts,
+        trace_lessons_by_family,
         tools,
         cfg,
         make_provider,
@@ -1661,6 +2289,7 @@ where
 async fn run_pilot_paired_inner<F>(
     tasks: &[SuiteTask],
     opts: &PilotOpts,
+    trace_lessons_by_family: &TraceLessonsByFamily,
     tools: Arc<ToolRegistry>,
     cfg: AgentConfig,
     make_provider: F,
@@ -1685,6 +2314,7 @@ where
                     arm,
                     *seed,
                     opts,
+                    trace_lessons_by_family,
                     &tools,
                     &cfg,
                     &make_provider,
@@ -1749,7 +2379,34 @@ where
             placebo_records.len()
         ));
     }
+    if arms.contains(&PilotArm::Trace) {
+        if trace_lessons_by_family.is_empty() {
+            notes.push(
+                "trace arm: no excerpt lessons supplied (empty family map) — every \
+                 trace run is the honest empty read-only arm; see record notes"
+                    .to_owned(),
+            );
+        } else {
+            notes.push(format!(
+                "trace arm: excerpt lessons for {} familie(s): {} \
+                 (exactly 1 seeded per task of that family, read-only, \
+                 force=false; tasks of other families run the honest \
+                 empty trace arm — see record notes)",
+                trace_lessons_by_family.len(),
+                trace_lessons_by_family
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ));
+        }
+    }
     let leading = leading_indicators(&records, &arms);
+    let trace_excerpt_families: Vec<String> = if arms.contains(&PilotArm::Trace) {
+        trace_lessons_by_family.keys().cloned().collect()
+    } else {
+        Vec::new()
+    };
     (
         PilotReport {
             provider_label: opts.provider_label.clone(),
@@ -1762,6 +2419,7 @@ where
             records,
             deltas,
             placebo_placeholder,
+            trace_excerpt_families,
             notes,
         },
         PilotBudgetOutcome {
@@ -2385,9 +3043,460 @@ mod tests {
             placebo[0]
         );
         assert!(
-            placebo[0].included_lessons <= 3,
-            "per-event top-k cap binds force lessons too: {:?}",
+            placebo[0].included_lessons <= 2,
+            "pc26 seeding cap (2/scope) binds force lessons too: {:?}",
             placebo[0]
+        );
+    }
+
+    // ---- pc26 trace-retrieval arm ----
+
+    /// Replica of the agent's deterministic probation gate
+    /// (FNV-1a over session_id + 0xFF + lesson_id, admitted iff
+    /// even) so the fake-pilot test below can pick a trace lesson
+    /// id that is admitted for its exact pilot session — the
+    /// production gate itself is honoured, not bypassed (the
+    /// trace lesson stays force=false, probation=true).
+    fn probation_admitted_for_test(session_id: &str, lesson_id: &str) -> bool {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |byte: u8| {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        for byte in session_id.bytes() {
+            mix(byte);
+        }
+        mix(0xff);
+        for byte in lesson_id.bytes() {
+            mix(byte);
+        }
+        hash.is_multiple_of(2)
+    }
+
+    fn trace_test_history() -> Vec<Message> {
+        use primecortex_types::Role;
+        vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentPart::Text {
+                    text: "make a new thing".to_owned(),
+                }],
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentPart::ToolCall {
+                        id: "c1".to_owned(),
+                        name: "fs.write".to_owned(),
+                        arguments: serde_json::json!({
+                            "path": "notes/new-thing.txt",
+                            "content": "SECRET CONTENT SHOULD NOT APPEAR",
+                        }),
+                    },
+                    ContentPart::ToolCall {
+                        id: "c2".to_owned(),
+                        name: "shell.run".to_owned(),
+                        arguments: serde_json::json!({
+                            "command": "wc -l notes/new-thing.txt",
+                        }),
+                    },
+                ],
+            },
+            Message {
+                role: Role::Tool,
+                content: vec![
+                    ContentPart::ToolResult {
+                        tool_call_id: "c1".to_owned(),
+                        name: "fs.write".to_owned(),
+                        content: serde_json::json!("wrote notes/new-thing.txt\nsecond line"),
+                        is_error: false,
+                    },
+                    ContentPart::ToolResult {
+                        tool_call_id: "c2".to_owned(),
+                        name: "shell.run".to_owned(),
+                        content: serde_json::json!({"stdout": "3 notes/new-thing.txt"}),
+                        is_error: false,
+                    },
+                ],
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentPart::Text {
+                    text: "done prose should not appear".to_owned(),
+                }],
+            },
+        ]
+    }
+
+    fn excerpt_candidate(
+        task_id: &str,
+        steps: usize,
+        passed: bool,
+        excerpt: &str,
+    ) -> TrainEpisodeExcerpt {
+        TrainEpisodeExcerpt {
+            family: TaskFamily::Manifest.as_str().to_owned(),
+            task_id: task_id.to_owned(),
+            source_session: format!("train-{task_id}"),
+            steps,
+            passed,
+            excerpt: excerpt.to_owned(),
+            scope_glob: "*.txt".to_owned(),
+        }
+    }
+
+    #[test]
+    fn episode_excerpt_is_action_only_and_capped_at_600_chars() {
+        let root = std::path::Path::new("/tmp/pc26-ws");
+        let excerpt = episode_excerpt(&trace_test_history(), root);
+        assert!(
+            excerpt.text.chars().count() <= TRACE_EXCERPT_CHAR_CAP,
+            "cap held: {} chars",
+            excerpt.text.chars().count()
+        );
+        assert!(
+            excerpt.text.contains("fs.write notes/new-thing.txt"),
+            "tool + target path line: {}",
+            excerpt.text
+        );
+        assert!(
+            excerpt.text.contains("→ ok: wrote notes/new-thing.txt"),
+            "result first line: {}",
+            excerpt.text
+        );
+        assert!(
+            excerpt.text.contains("shell.run")
+                && excerpt.text.contains(": wc -l notes/new-thing.txt"),
+            "command line: {}",
+            excerpt.text
+        );
+        assert!(
+            excerpt.text.contains("3 notes/new-thing.txt"),
+            "shell result summary: {}",
+            excerpt.text
+        );
+        assert!(
+            !excerpt.text.contains("SECRET CONTENT"),
+            "file contents are never dumped: {}",
+            excerpt.text
+        );
+        assert!(
+            !excerpt.text.contains("done prose"),
+            "assistant prose stays out: {}",
+            excerpt.text
+        );
+        assert_eq!(excerpt.scope_glob, "notes/**", "train scope derived");
+        assert!(
+            excerpt
+                .target_paths
+                .iter()
+                .any(|p| p == "notes/new-thing.txt"),
+            "{:?}",
+            excerpt.target_paths
+        );
+
+        // Cap binds even when the episode is long.
+        let mut long_history = trace_test_history();
+        for i in 0..20 {
+            long_history.push(Message {
+                role: primecortex_types::Role::Assistant,
+                content: vec![ContentPart::ToolCall {
+                    id: format!("long-{i}"),
+                    name: "fs.read".to_owned(),
+                    arguments: serde_json::json!({"path": format!("dir/file-{i}.txt")}),
+                }],
+            });
+        }
+        let long = episode_excerpt(&long_history, root);
+        assert_eq!(
+            long.text.chars().count(),
+            TRACE_EXCERPT_CHAR_CAP,
+            "long episode truncates exactly at the cap"
+        );
+
+        // No tool calls: honest empty excerpt, no padding.
+        let empty = episode_excerpt(&[], root);
+        assert_eq!(empty.text, "");
+        assert_eq!(empty.scope_glob, "");
+    }
+
+    #[test]
+    fn best_verified_excerpt_picks_passed_episode_with_fewest_steps() {
+        let candidates = vec![
+            excerpt_candidate("task-slow-pass", 9, true, "fs.write a.txt → ok"),
+            excerpt_candidate("task-fast-fail", 1, false, "fs.write b.txt → ok"),
+            excerpt_candidate("task-fast-pass", 3, true, "fs.write c.txt → ok"),
+        ];
+        let best = best_verified_train_excerpt(&candidates).expect("best exists");
+        assert_eq!(
+            best.task_id, "task-fast-pass",
+            "scorer pass + fewest steps wins"
+        );
+        assert_eq!(best.steps, 3);
+
+        // No scorer-passed episode: honest None (never the failed one).
+        let failed_only = vec![excerpt_candidate("task-fail", 1, false, "fs.write b.txt")];
+        assert_eq!(best_verified_train_excerpt(&failed_only), None);
+        // Passed but empty excerpt does not count as verified-usable.
+        let empty_pass = vec![
+            excerpt_candidate("task-empty", 1, true, "   "),
+            excerpt_candidate("task-real", 5, true, "fs.write c.txt → ok"),
+        ];
+        assert_eq!(
+            best_verified_train_excerpt(&empty_pass)
+                .expect("real candidate")
+                .task_id,
+            "task-real"
+        );
+    }
+
+    #[test]
+    fn trace_lesson_builder_is_verified_unforced_task_start_and_capped() {
+        let mut episode = excerpt_candidate("task-a", 3, true, &"x".repeat(1000));
+        let lesson = trace_lesson_from_train_excerpt(&episode).expect("lesson built");
+        assert_eq!(
+            lesson.text.chars().count(),
+            TRACE_EXCERPT_CHAR_CAP,
+            "builder itself caps at 600"
+        );
+        assert!(lesson.provenance.verified_outcome, "verified outcome");
+        assert!(!lesson.force, "force=false by construction");
+        assert_eq!(lesson.trigger, LessonTrigger::TaskStart);
+        assert_eq!(lesson.scope_glob, "*.txt", "train scope carried over");
+        assert!(
+            lesson.id.starts_with("trace-fam-manifest-"),
+            "deterministic family-tagged id: {}",
+            lesson.id
+        );
+        assert_eq!(
+            trace_lesson_from_train_excerpt(&episode)
+                .expect("rebuilt")
+                .id,
+            lesson.id,
+            "same episode -> same deterministic id"
+        );
+        episode.excerpt = "fs.write other.txt → ok".to_owned();
+        assert_ne!(
+            trace_lesson_from_train_excerpt(&episode)
+                .expect("other lesson")
+                .id,
+            lesson.id,
+            "different excerpt -> different id"
+        );
+        episode.excerpt = "  ".to_owned();
+        assert_eq!(
+            trace_lesson_from_train_excerpt(&episode),
+            None,
+            "empty excerpt builds no lesson"
+        );
+    }
+
+    #[test]
+    fn capped_seed_lessons_keeps_at_most_two_per_scope() {
+        let lessons = vec![
+            foreign_lesson("global one", ""),
+            foreign_lesson("global two", ""),
+            foreign_lesson("global three", ""),
+            foreign_lesson("sql one", "*.sql"),
+            foreign_lesson("sql two", "*.sql"),
+            foreign_lesson("sql three", "*.sql"),
+        ];
+        let capped = capped_seed_lessons(&lessons, PILOT_SEED_PER_SCOPE_CAP);
+        assert_eq!(capped.len(), 4, "2 per scope kept");
+        assert_eq!(capped[0].text, "global one", "input order preserved");
+        assert_eq!(capped[1].text, "global two");
+        assert_eq!(capped[2].text, "sql one");
+        assert_eq!(
+            capped_seed_lessons(&lessons, 0).len(),
+            lessons.len(),
+            "per_scope 0 = no cap"
+        );
+    }
+
+    fn trace_test_tools() -> Arc<ToolRegistry> {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(primecortex_tools::builtins::ReadFileTool));
+        reg.register(Arc::new(primecortex_tools::builtins::WriteFileTool));
+        Arc::new(reg)
+    }
+
+    fn writing_factory() -> impl Fn(&SuiteTask, PilotArm, u64) -> Arc<dyn Provider> {
+        |_task: &SuiteTask, _arm: PilotArm, _seed: u64| -> Arc<dyn Provider> {
+            use primecortex_provider::ToolCallRequest;
+            let mut fake = FakeProvider::text_only("wrote the file");
+            fake.tool_calls = vec![ToolCallRequest {
+                id: "trace-test-write".to_owned(),
+                name: "fs.write".to_owned(),
+                arguments: serde_json::json!({
+                    "path": "new-thing.txt",
+                    "content": "hello",
+                }),
+            }];
+            Arc::new(fake)
+        }
+    }
+
+    #[tokio::test]
+    async fn pilot_trace_arm_seeds_one_excerpt_lesson_and_injects() {
+        // Fake pilot, trace arm (pc26): the family's excerpt
+        // lesson is seeded (exactly one, force=false) and really
+        // injects (included > 0) through the normal pipeline; its
+        // config hash differs from the frozen (distilled) arm.
+        let task = manifest_task();
+        let family = TaskFamily::Manifest.as_str();
+        let session_id = format!("pilot-{}-trace-seed1", sanitize_tag(&task.id));
+        // The trace lesson is a probation lesson (force=false), so
+        // injection depends on the agent's deterministic probation
+        // gate for this exact session. Search excerpt variants for
+        // the builder id the gate admits — the gate is honoured,
+        // not bypassed (production ids stay the deterministic
+        // builder ids; live runs disclose included counts as-is).
+        let mut trace_lesson = None;
+        for variant in 0..1000 {
+            let episode = TrainEpisodeExcerpt {
+                family: family.to_owned(),
+                task_id: task.id.clone(),
+                source_session: "pilot-train-fam-manifest".to_owned(),
+                steps: 3,
+                passed: true,
+                excerpt: format!(
+                    "fs.write notes/new-thing.txt → ok: wrote notes/new-thing.txt \
+                     (variant {variant})"
+                ),
+                scope_glob: String::new(),
+            };
+            if let Some(lesson) = trace_lesson_from_train_excerpt(&episode)
+                && probation_admitted_for_test(&session_id, &lesson.id)
+            {
+                trace_lesson = Some(lesson);
+                break;
+            }
+        }
+        let trace_lesson = trace_lesson.expect("an admitted excerpt variant exists quickly");
+        assert!(!trace_lesson.force, "trace lesson is never forced");
+        assert!(trace_lesson.provenance.verified_outcome);
+
+        let mut trace_map = TraceLessonsByFamily::new();
+        trace_map.insert(family.to_owned(), trace_lesson);
+
+        let opts = PilotOpts {
+            arms: vec![PilotArm::Off, PilotArm::Frozen, PilotArm::Trace],
+            seeds: vec![1],
+            bootstrap_resamples: 200,
+            frozen_lessons: vec![foreign_lesson("DISTILLED frozen advice, distinct text", "")],
+            placebo_lessons: Vec::new(),
+            ..PilotOpts::default()
+        };
+        let report = run_pilot_paired_with_trace(
+            std::slice::from_ref(&task),
+            &opts,
+            &trace_map,
+            trace_test_tools(),
+            AgentConfig::default(),
+            writing_factory(),
+        )
+        .await;
+
+        let trace = report.records_for_arm(PilotArm::Trace);
+        assert_eq!(trace.len(), 1, "one trace record: {:?}", report.records);
+        let trace_record = trace[0];
+        assert!(
+            trace_record.included_lessons >= 1,
+            "excerpt lesson really injected (included>0): {trace_record:?}"
+        );
+        assert!(
+            trace_record.included_lessons <= 2,
+            "k<=2 guardrail: {trace_record:?}"
+        );
+        assert!(
+            trace_record
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("trace: seeded 1 excerpt lesson")),
+            "seeding disclosed in record note: {:?}",
+            trace_record.note
+        );
+        let frozen = report.records_for_arm(PilotArm::Frozen);
+        assert_eq!(frozen.len(), 1);
+        assert!(
+            !trace_record.config_hash.is_empty(),
+            "trace trace carries a config hash"
+        );
+        assert_ne!(
+            trace_record.config_hash, frozen[0].config_hash,
+            "trace store snapshot hashes differently from frozen/distilled"
+        );
+        let delta = report
+            .delta_for(PilotArm::Trace)
+            .expect("trace paired delta computed");
+        assert_eq!(delta.pairs, 1, "{delta:?}");
+        assert_eq!(delta.baseline, PilotArm::Off);
+        assert_eq!(
+            report.trace_excerpt_families,
+            vec![family.to_owned()],
+            "report names the seeded excerpt families"
+        );
+        let json = report.to_json();
+        assert_eq!(
+            json["trace_excerpt_families"],
+            serde_json::json!([family]),
+            "{json}"
+        );
+        let indicator = report
+            .leading_indicator_for(PilotArm::Trace)
+            .expect("trace leading indicator");
+        assert_eq!(indicator.with_included, 1, "{indicator:?}");
+    }
+
+    #[tokio::test]
+    async fn pilot_trace_arm_without_excerpt_is_honest_empty() {
+        // No verified train episode for the family: the trace arm
+        // still runs (its own record), against an empty read-only
+        // store, with the emptiness stated in record + report
+        // notes — never a silent off twin.
+        let task = manifest_task();
+        let opts = PilotOpts {
+            arms: vec![PilotArm::Trace],
+            seeds: vec![1],
+            bootstrap_resamples: 200,
+            ..PilotOpts::default()
+        };
+        let factory = |_t: &SuiteTask, _arm: PilotArm, _seed: u64| -> Arc<dyn Provider> {
+            Arc::new(UsageFakeProvider::new(Some(10), Some(5)))
+        };
+        let report = run_pilot_paired_with_trace(
+            std::slice::from_ref(&task),
+            &opts,
+            &TraceLessonsByFamily::new(),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            factory,
+        )
+        .await;
+        let trace = report.records_for_arm(PilotArm::Trace);
+        assert_eq!(trace.len(), 1, "trace record exists: {:?}", report.records);
+        assert_eq!(trace[0].included_lessons, 0, "{:?}", trace[0]);
+        assert_eq!(trace[0].eligible_lessons, 0, "{:?}", trace[0]);
+        assert!(
+            trace[0]
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("trace: no excerpt for family fam-manifest")),
+            "honest empty-trace note in the record: {:?}",
+            trace[0].note
+        );
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("trace arm: no excerpt lessons supplied")),
+            "report-level disclosure: {:?}",
+            report.notes
+        );
+        assert!(
+            report.trace_excerpt_families.is_empty(),
+            "no families seeded: {:?}",
+            report.trace_excerpt_families
         );
     }
 }

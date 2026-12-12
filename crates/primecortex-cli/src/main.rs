@@ -5418,6 +5418,16 @@ struct PilotCliOpts {
     /// `--pilot-keep-report PATH`: screening report to read the
     /// keep list from. `None` = `./screen-report.json` in the cwd.
     keep_report: Option<PathBuf>,
+    /// `--pilot-trace` (pc26): run only the contrast arms
+    /// `off`/`frozen`/`trace` (trace-retrieval arm: one top-1
+    /// verified-episode excerpt lesson per task family, collected
+    /// in memory during the train phase) instead of the default
+    /// `off`/`placebo`/`frozen` arms. Implies `--pilot`.
+    trace: bool,
+    /// `--pilot-oracle` (pc26): additionally run the `oracle` arm
+    /// (one hand-written family lesson per task) next to the
+    /// selected arms. Implies `--pilot`.
+    oracle: bool,
 }
 
 /// Report path derived from the records path: `pilot-report.json`
@@ -5557,6 +5567,23 @@ fn pilot_all_lessons(store: &primecortex_memory::MemoryStore) -> Vec<primecortex
 /// seeded forced + token-matched to the frozen pool (pc24), so
 /// the placebo arm really injects foreign lessons.
 ///
+/// `--pilot-trace [--pilot-oracle]` (pc26, Opus R5 #1 trace-
+/// retrieval contrast): the test phase runs only
+/// `off`/`frozen`/`trace` (+ `oracle` with `--pilot-oracle`) on
+/// the same seeds — Distilled vs Trace-Excerpt vs Oracle through
+/// the same injection pipeline. During the train phase the CLI
+/// additionally keeps, in memory only, each episode's turn
+/// history excerpt (action/command lines of the best verified —
+/// scorer-passed, fewest steps — train episode per selected
+/// family, ≤600 chars; no new schema, no persisted traces) and
+/// seeds exactly that one excerpt lesson per test task. A family
+/// without a verified train episode gets the honest empty trace
+/// arm (record/report notes say so). The foreign placebo train
+/// family is skipped in trace mode (the placebo arm does not
+/// run, so its budget is not spent); budget-cap logic is
+/// otherwise unchanged. Pilot seeding caps frozen/placebo lessons
+/// at 2 per scope (suite guardrail `k <= 2`).
+///
 /// Stall/keepalive/verify/shared-target (PROOF-DESIGN §6): stall
 /// shadow is enforced through the existing env wiring
 /// (`PRIMECORTEX_STALL_MODE=shadow` is set in this process before
@@ -5573,7 +5600,9 @@ async fn cmd_eval_bench_pilot(
     json: bool,
     pilot: PilotCliOpts,
 ) -> anyhow::Result<()> {
-    use primecortex_eval::suite::{PilotArm, PilotOpts, run_pilot_paired_budgeted};
+    use primecortex_eval::suite::{
+        PilotArm, PilotOpts, TraceLessonsByFamily, run_pilot_paired_budgeted_with_trace,
+    };
     use primecortex_memory::lessons::{LessonStoreMode, lesson_store_snapshot_hash};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -5777,9 +5806,17 @@ async fn cmd_eval_bench_pilot(
         }
     }
     // One foreign family trains purely for the placebo arm.
-    let placebo_family = primecortex_eval::TaskFamily::all()
-        .into_iter()
-        .find(|f| !selected_families.contains(f));
+    // pc26: in trace mode the placebo arm does not run, so the
+    // foreign train family is skipped entirely (its tokens would
+    // be spent for nothing; the budget cap logic itself is
+    // unchanged). The placebo notes below disclose the skip.
+    let placebo_family = if pilot.trace {
+        None
+    } else {
+        primecortex_eval::TaskFamily::all()
+            .into_iter()
+            .find(|f| !selected_families.contains(f))
+    };
     let mut train_families = selected_families.clone();
     if let Some(family) = placebo_family {
         train_families.push(family);
@@ -5810,6 +5847,12 @@ async fn cmd_eval_bench_pilot(
     let mut train_family_reports: Vec<serde_json::Value> = Vec::new();
     let mut frozen_lessons: Vec<primecortex_memory::Lesson> = Vec::new();
     let mut placebo_lessons: Vec<primecortex_memory::Lesson> = Vec::new();
+    // pc26 trace arm: in-memory excerpt candidates per episode
+    // (selected families only are consumed below). Deliberately
+    // process-local: the train histories already exist here, so
+    // no SessionStore schema is read or added and nothing about
+    // episode traces is persisted beyond this pilot run.
+    let mut trace_candidates: Vec<primecortex_eval::suite::TrainEpisodeExcerpt> = Vec::new();
 
     for family in &train_families {
         let fam_dir = train_root.join(family.as_str());
@@ -5870,6 +5913,29 @@ async fn cmd_eval_bench_pilot(
                 fam_agent_verified += 1;
             }
             let traces = recorder.finish();
+            // pc26 trace arm: harvest this episode's action/command
+            // excerpt NOW, while history + workspace root are alive
+            // (the workspace is deleted below; the excerpt itself is
+            // kept in memory only). `verified` for the trace arm is
+            // the bank-scorer pass above; steps = trace records,
+            // falling back to executed tool calls when none exist.
+            if pilot.trace {
+                let episode_excerpt = primecortex_eval::suite::episode_excerpt(&history, &root);
+                let episode_steps = if traces.is_empty() {
+                    outcome.as_ref().map_or(0, |o| o.tools_run.len())
+                } else {
+                    traces.len()
+                };
+                trace_candidates.push(primecortex_eval::suite::TrainEpisodeExcerpt {
+                    family: family.as_str().to_owned(),
+                    task_id: task.id.clone(),
+                    source_session: session_id.clone(),
+                    steps: episode_steps,
+                    passed: verdict.passed,
+                    excerpt: episode_excerpt.text,
+                    scope_glob: episode_excerpt.scope_glob,
+                });
+            }
             let used: u64 = traces.iter().fold(0u64, |acc, t| {
                 acc.saturating_add(t.input_tokens.unwrap_or(0))
                     .saturating_add(t.output_tokens.unwrap_or(0))
@@ -5940,6 +6006,88 @@ async fn cmd_eval_bench_pilot(
             break;
         }
     }
+    // ---- pc26 trace excerpts: top-1 verified episode per family ----
+    // Selected (test) families only; the foreign placebo family
+    // never contributes a trace lesson. A family whose train phase
+    // produced no scorer-passed episode (or only empty excerpts)
+    // seeds nothing — the trace arm then runs honestly empty for
+    // its tasks and the per-family note below says so.
+    let mut trace_lessons_by_family = TraceLessonsByFamily::new();
+    let mut trace_family_reports: Vec<serde_json::Value> = Vec::new();
+    for family in &selected_families {
+        let fam_candidates: Vec<primecortex_eval::suite::TrainEpisodeExcerpt> = trace_candidates
+            .iter()
+            .filter(|c| c.family == family.as_str())
+            .cloned()
+            .collect();
+        let verified_episodes = fam_candidates.iter().filter(|c| c.passed).count();
+        let best = primecortex_eval::suite::best_verified_train_excerpt(&fam_candidates);
+        let (seeded, best_task, best_steps, excerpt_chars, excerpt_scope) = match &best {
+            Some(episode) => {
+                match primecortex_eval::suite::trace_lesson_from_train_excerpt(episode) {
+                    Some(lesson) => {
+                        let chars = lesson.text.chars().count();
+                        let scope = lesson.scope_glob.clone();
+                        trace_lessons_by_family.insert(family.as_str().to_owned(), lesson);
+                        (
+                            true,
+                            Some(episode.task_id.clone()),
+                            Some(episode.steps),
+                            chars,
+                            scope,
+                        )
+                    }
+                    None => (
+                        false,
+                        Some(episode.task_id.clone()),
+                        Some(episode.steps),
+                        0,
+                        episode.scope_glob.clone(),
+                    ),
+                }
+            }
+            None => (false, None, None, 0, String::new()),
+        };
+        trace_family_reports.push(serde_json::json!({
+            "family": family.as_str(),
+            "episodes": fam_candidates.len(),
+            "verified_episodes": verified_episodes,
+            "seeded": seeded,
+            "best_task": best_task,
+            "best_steps": best_steps,
+            "excerpt_chars": excerpt_chars,
+            "scope_glob": excerpt_scope,
+        }));
+        notes.push(format!(
+            "trace[{}]: episodes={} verified={verified_episodes} seeded={seeded} \
+             best_task={} best_steps={} excerpt_chars={excerpt_chars} \
+             scope={excerpt_scope:?} (top-1 verified episode excerpt, \
+             in-memory only — no persisted traces)",
+            family.as_str(),
+            fam_candidates.len(),
+            best_task.as_deref().unwrap_or("<none>"),
+            best_steps.map_or_else(|| "<none>".to_owned(), |s| s.to_string())
+        ));
+    }
+    if pilot.trace {
+        notes.push(format!(
+            "trace arm (pc26): {} excerpt lesson(s) for selected familie(s) [{}]; \
+             exactly 1 seeded per test task of that family (read-only, \
+             force=false, task_start, train scope); pilot seeding caps \
+             frozen/placebo at {} per scope (k<=2 guardrail); trace lessons \
+             are probation lessons — injection follows the agent probation \
+             gate (~half of sessions), the records' included counts are \
+             the evidence",
+            trace_lessons_by_family.len(),
+            trace_lessons_by_family
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(","),
+            primecortex_eval::suite::PILOT_SEED_PER_SCOPE_CAP
+        ));
+    }
+
     // pc24: the placebo arm seeds forced + token-matched lessons
     // (the runner re-applies the same matching at seeding time;
     // applying it here too keeps the CLI report counts/chars the
@@ -5975,7 +6123,13 @@ async fn cmd_eval_bench_pilot(
         placebo_family.map_or("<none>".to_owned(), |f| f.as_str().to_owned()),
         train_snapshot_hash
     ));
-    if placebo_family.is_none() {
+    if pilot.trace {
+        notes.push(
+            "placebo: skipped in --pilot-trace mode (placebo arm not run; \
+             no foreign train family trained)"
+                .to_owned(),
+        );
+    } else if placebo_family.is_none() {
         notes.push(
             "placebo: no foreign family available in the bank (every family is a \
              test family) — placebo arm is the honest placeholder"
@@ -6003,6 +6157,26 @@ async fn cmd_eval_bench_pilot(
     );
 
     // ---- Test phase (paired, budget-checked after every run) ----
+    // pc26 arm selection: --pilot-trace runs ONLY off+frozen+trace
+    // (+oracle with --pilot-oracle) on the same seeds; --pilot-oracle
+    // alone adds oracle to the default three arms; otherwise the
+    // default off/placebo/frozen set is unchanged.
+    let pilot_arms: Vec<PilotArm> = if pilot.trace {
+        let mut arms = vec![PilotArm::Off, PilotArm::Frozen, PilotArm::Trace];
+        if pilot.oracle {
+            arms.push(PilotArm::Oracle);
+        }
+        arms
+    } else if pilot.oracle {
+        vec![
+            PilotArm::Off,
+            PilotArm::Placebo,
+            PilotArm::Frozen,
+            PilotArm::Oracle,
+        ]
+    } else {
+        PilotArm::all().to_vec()
+    };
     let suite_tasks: Vec<primecortex_eval::SuiteTask> =
         test_bank.iter().map(|t| t.to_suite_task()).collect();
     let seeds_vec: Vec<u64> = (1..=u64::try_from(pilot.seeds).unwrap_or(0)).collect();
@@ -6014,7 +6188,7 @@ async fn cmd_eval_bench_pilot(
                 Arc::clone(&factory_provider)
             };
         let opts = PilotOpts {
-            arms: PilotArm::all().to_vec(),
+            arms: pilot_arms.clone(),
             seeds: seeds_vec.clone(),
             order_seed: 42,
             bootstrap_resamples: 1000,
@@ -6023,9 +6197,10 @@ async fn cmd_eval_bench_pilot(
             frozen_lessons: frozen_lessons.clone(),
             placebo_lessons: placebo_lessons.clone(),
         };
-        let (report, outcome) = run_pilot_paired_budgeted(
+        let (report, outcome) = run_pilot_paired_budgeted_with_trace(
             &suite_tasks,
             &opts,
+            &trace_lessons_by_family,
             Arc::clone(&tools),
             cfg.clone(),
             make_provider,
@@ -6096,18 +6271,22 @@ async fn cmd_eval_bench_pilot(
         "requested_tasks": pilot.tasks,
         "seeds": seeds_vec,
         "seed_count": pilot.seeds,
-        "arms": ["off", "placebo", "frozen"],
+        "arms": pilot_arms.iter().map(|a| a.as_str()).collect::<Vec<_>>(),
         "records_count": records_count,
         "records": records_json.clone(),
         "deltas": {
             "frozen_minus_off": delta_for("frozen"),
             "placebo_minus_off": delta_for("placebo"),
+            "trace_minus_off": delta_for("trace"),
+            "oracle_minus_off": delta_for("oracle"),
         },
         "paired_deltas": deltas_list,
         "leading_indicator": {
             "off": leading_for("off"),
             "placebo": leading_for("placebo"),
             "frozen": leading_for("frozen"),
+            "trace": leading_for("trace"),
+            "oracle": leading_for("oracle"),
         },
         "leading_indicators": leading_list,
         "budget_tokens_limit": pilot.budget_tokens,
@@ -6127,6 +6306,19 @@ async fn cmd_eval_bench_pilot(
         "placebo_source_family": placebo_family.map(|f| f.as_str()),
         "placebo_placeholder": placebo_placeholder,
         "pilot_keep": pilot.keep,
+        "pilot_trace": pilot.trace,
+        "pilot_oracle": pilot.oracle,
+        "trace_lessons_seeded": if pilot.trace {
+            trace_lessons_by_family.len()
+        } else {
+            0
+        },
+        "trace_excerpt_families": if pilot.trace {
+            trace_lessons_by_family.keys().cloned().collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        },
+        "trace_families": trace_family_reports,
         "keep_report": keep_report_used
             .as_ref()
             .map(|p| p.display().to_string()),
@@ -6159,10 +6351,16 @@ async fn cmd_eval_bench_pilot(
         println!("{}", serde_json::to_string_pretty(&report_json)?);
     } else {
         println!(
-            "eval bench --pilot: tasks={} seeds={} arms=3 records={records_count} \
+            "eval bench --pilot: tasks={} seeds={} arms={} ({}) records={records_count} \
              budget_used={budget_used} budget_exceeded={budget_exceeded}",
             test_bank.len(),
-            pilot.seeds
+            pilot.seeds,
+            pilot_arms.len(),
+            pilot_arms
+                .iter()
+                .map(|a| a.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
         );
         println!("records: {}", pilot.out.display());
         println!("report: {}", report_path.display());
@@ -6216,6 +6414,13 @@ async fn cmd_eval_bench_screen(
             "warning: --screen ignores --pilot-budget-tokens={} \
              (screening runner has no budget cap)",
             pilot.budget_tokens
+        );
+    }
+    if pilot.trace || pilot.oracle {
+        eprintln!(
+            "warning: --screen ignores --pilot-trace/--pilot-oracle (screening \
+             always runs off + oracle-via-frozen; trace excerpts need a \
+             train phase)"
         );
     }
 
@@ -6311,6 +6516,8 @@ async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
     let mut screen = false;
     let mut pilot_keep = false;
     let mut pilot_keep_report: Option<PathBuf> = None;
+    let mut pilot_trace = false;
+    let mut pilot_oracle = false;
     let mut pilot_tasks: usize = 3;
     let mut pilot_seeds: usize = 3;
     let mut pilot_budget_tokens: u64 = 0;
@@ -6332,6 +6539,18 @@ async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
                 // Keep-mode runs only screening survivors; like
                 // --screen it implies --pilot (pc24).
                 pilot_keep = true;
+                pilot = true;
+            }
+            "--pilot-trace" => {
+                // Trace-retrieval contrast mode (pc26): only
+                // off/frozen/trace arms run; implies --pilot.
+                pilot_trace = true;
+                pilot = true;
+            }
+            "--pilot-oracle" => {
+                // Add the oracle arm to the pilot arms (pc26);
+                // implies --pilot.
+                pilot_oracle = true;
                 pilot = true;
             }
             "--pilot-keep-report" => {
@@ -6456,6 +6675,8 @@ async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
             out: pilot_out,
             keep: pilot_keep,
             keep_report: pilot_keep_report,
+            trace: pilot_trace,
+            oracle: pilot_oracle,
         };
         if screen {
             return cmd_eval_bench_screen(flags, &profile_name, pilot_opts).await;
@@ -6573,7 +6794,7 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   rollback [--session ID] [--latest|<checkpoint-id>] [--cwd DIR]   (list/restore filesystem checkpoints)\n\
   eval|bench [--external] [--probe-only]|serve [--acp] [...flags]|acp [...flags]   (ACP stdio server; Dirigent launches `serve --acp`; bench --probe-only reports installed/not-installed per harness and exits 0)\n\
   eval bench [--held-out] [--profile rich|minimal|bash-only] [--json] [--fake]   (artifact-state bench rig v2: fresh temp workspace per scenario, file-state checks only; default train split only, --held-out adds heldout reported separately; profiles filter the scenario toolset; unknown profile exits 2)\n\
-  eval bench --pilot [--pilot-tasks N] [--pilot-seeds N] [--pilot-budget-tokens N] [--pilot-out PATH] [--pilot-keep] [--pilot-keep-report PATH] [--model M] [--provider P] [--fake]   (paired learning proof: per-family train phase in ReadWrite, frozen lesson store, arms off/placebo/frozen over test tasks; hard total token budget (0=unlimited+warning), stall shadow enforced; writes JSONL records to --pilot-out (default pilot-records.jsonl) + pilot-report.json next to it; exit 2 on budget_exceeded; --screen instead screens hidden-checker variants of the test split (off x3 + oracle x2, no train phase) and prints the ScreenReport JSON to stdout + screen-report.json next to --pilot-out; --pilot-keep instead runs only the hidden tasks kept in the screening report (default ./screen-report.json, override --pilot-keep-report; missing report = honest error before any run) and seeds the placebo arm with forced, token-matched foreign lessons)\n\
+  eval bench --pilot [--pilot-tasks N] [--pilot-seeds N] [--pilot-budget-tokens N] [--pilot-out PATH] [--pilot-keep] [--pilot-keep-report PATH] [--pilot-trace] [--pilot-oracle] [--model M] [--provider P] [--fake]   (paired learning proof: per-family train phase in ReadWrite, frozen lesson store, arms off/placebo/frozen over test tasks; hard total token budget (0=unlimited+warning), stall shadow enforced; writes JSONL records to --pilot-out (default pilot-records.jsonl) + pilot-report.json next to it; exit 2 on budget_exceeded; --screen instead screens hidden-checker variants of the test split (off x3 + oracle x2, no train phase) and prints the ScreenReport JSON to stdout + screen-report.json next to --pilot-out; --pilot-keep instead runs only the hidden tasks kept in the screening report (default ./screen-report.json, override --pilot-keep-report; missing report = honest error before any run) and seeds the placebo arm with forced, token-matched foreign lessons; --pilot-trace instead runs only arms off/frozen/trace (one top-1 verified-episode excerpt lesson per family, collected in-memory during the train phase, no persisted traces) and --pilot-oracle adds the oracle arm)\n\
   telegram [--fake] [--data-dir DIR] [--cwd DIR] [--model M] [--approve-all|--deny-gated]   (Telegram bot gateway: long-poll getUpdates, mandatory PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS allowlist, token only from PRIMECORTEX_TELEGRAM_BOT_TOKEN; Ctrl-C stops)\n\
 Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_PROVIDER, PRIMECORTEX_REASONING, PRIMECORTEX_DATA_DIR, PRIMECORTEX_CONFIG, PRIMECORTEX_ROLE, PRIMECORTEX_MAX_CONTEXT_TOKENS, PRIMECORTEX_KEEP_RECENT, PRIMECORTEX_EMBEDDER, PRIMECORTEX_EMBEDDING_MODEL, PRIMECORTEX_PERSONALITY, PRIMECORTEX_PERSONALITY_FILE, PRIMECORTEX_LEARNING (0=off), PRIMECORTEX_EFFECT_LEDGER (0=off), PRIMECORTEX_PAGE_BUDGET, PRIMECORTEX_PROFILE (rich|minimal|bash-only), PRIMECORTEX_TELEGRAM_BOT_TOKEN, PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS, PRIMECORTEX_TELEGRAM_API_BASE, PRIMECORTEX_TRIFECTA=off|confirm|block (lethal-trifecta egress policy; --approve-all is explicit riskier opt-in), AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION";
 #[tokio::main]
@@ -7548,6 +7769,100 @@ mod eval_bench_tests {
                 .as_str()
                 .is_some_and(|s| s.contains("placebo force (pc24)"))),
             "report notes disclose the forced-placebo seeding: {parsed}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn eval_bench_pilot_trace_fake_runs_only_contrast_arms() {
+        // pc26 CLI wiring, fake/local only: --pilot-trace (plus
+        // --pilot-oracle) runs exactly off/frozen/trace/oracle on
+        // the same seed; the text-only fake verifies no train
+        // episode, so the trace arm is the honest empty arm
+        // (seeded=0) rather than a fabricated excerpt.
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("pc-pilot-trace-e2e-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("fixture root");
+        let records = root.join("records.jsonl");
+        let mut cmd = std::process::Command::new(bin());
+        cmd.env_remove("PRIMECORTEX_API_KEY")
+            .env_remove("PRIMECORTEX_DATA_DIR")
+            .env_remove("PRIMECORTEX_CONFIG")
+            .env_remove("PRIMECORTEX_STALL_MODE")
+            .env_remove("PRIMECORTEX_CACHE_KEEPALIVE")
+            .env_remove("PRIMECORTEX_VERIFY_FILTER")
+            .env_remove("PRIMECORTEX_SHARED_CARGO_TARGET")
+            .args(["eval", "bench", "--fake", "--data-dir"])
+            .arg(root.join("data"))
+            .args([
+                "--pilot",
+                "--pilot-trace",
+                "--pilot-oracle",
+                "--pilot-tasks",
+                "1",
+                "--pilot-seeds",
+                "1",
+                "--pilot-budget-tokens",
+                "1000000",
+                "--pilot-out",
+            ])
+            .arg(&records)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let out = cmd
+            .output()
+            .expect("spawn primecortex eval bench --pilot-trace");
+        assert!(
+            out.status.success(),
+            "pilot-trace --fake must exit 0, stdout: {} stderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let records_text =
+            String::from_utf8_lossy(&std::fs::read(&records).expect("records written"))
+                .into_owned();
+        let mut arms = std::collections::BTreeSet::new();
+        for line in records_text.lines().filter(|l| !l.trim().is_empty()) {
+            let record: serde_json::Value = serde_json::from_str(line).expect("record parses");
+            arms.insert(record["arm"].as_str().expect("arm").to_owned());
+        }
+        assert_eq!(
+            arms,
+            ["frozen", "off", "oracle", "trace"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<std::collections::BTreeSet<_>>(),
+            "only the contrast arms ran: {records_text}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("pilot-report.json")).expect("report"),
+        )
+        .expect("report parses");
+        assert_eq!(parsed["pilot_trace"], true, "{parsed}");
+        assert_eq!(parsed["pilot_oracle"], true, "{parsed}");
+        assert_eq!(
+            parsed["arms"],
+            serde_json::json!(["off", "frozen", "trace", "oracle"]),
+            "{parsed}"
+        );
+        assert_eq!(
+            parsed["trace_lessons_seeded"], 0,
+            "fake train verifies nothing -> honest empty trace: {parsed}"
+        );
+        let families = parsed["trace_families"].as_array().expect("trace families");
+        assert_eq!(families.len(), 1, "{parsed}");
+        assert_eq!(families[0]["seeded"], false, "{parsed}");
+        assert_eq!(families[0]["verified_episodes"], 0, "{parsed}");
+        let notes = parsed["notes"].as_array().expect("notes");
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.as_str().is_some_and(|s| s.contains("trace arm (pc26)"))),
+            "report notes disclose the trace arm: {parsed}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
