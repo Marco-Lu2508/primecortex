@@ -3,194 +3,291 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>PrimeCortex · Hermes Agent Dashboard</title>
+<title>PrimeCortex</title>
 <style>
   :root {
-    --bg: #0b0e14;
-    --bg-elev: #111622;
-    --bg-card: #161d2d;
-    --bg-hover: #1d263b;
-    --border: #253047;
-    --text: #e6edf7;
-    --muted: #8b9bb4;
-    --amber: #f59e0b;
-    --amber-soft: rgba(245, 158, 11, 0.14);
-    --cyan: #38bdf8;
-    --cyan-soft: rgba(56, 189, 248, 0.14);
-    --green: #34d399;
-    --red: #f87171;
-    --radius: 10px;
-    --font: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --bg: #090a0d;
+    --bg-rail: #07080a;
+    --bg-drawer: #0c0e13;
+    --bg-elev: #11141c;
+    --bg-hover: #181c27;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --text: #eceef2;
+    --text-dim: #a8b1c0;
+    --muted: #828c9e;
+    --accent: #e5a00d;
+    --accent-soft: rgba(229, 160, 13, 0.12);
+    --cyan: #58a6ff;
+    --green: #3fb950;
+    --red: #f85149;
+    --font: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+    --mono: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, Consolas, monospace;
   }
-  * { box-sizing: border-box; }
-  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); font-family: var(--font); font-size: 14px; }
-  .shell { display: grid; grid-template-columns: 64px 270px 1fr; height: 100vh; overflow: hidden; }
-  /* Left icon rail (Hermes-style) */
+  * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: rgba(255,255,255,0.14) transparent; }
+  *::-webkit-scrollbar { width: 6px; height: 6px; }
+  *::-webkit-scrollbar-track { background: transparent; }
+  *::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.14); border-radius: 3px; }
+  *::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.24); }
+
+  html, body {
+    height: 100%; margin: 0; background: var(--bg); color: var(--text);
+    font-family: var(--font); font-size: 13.5px; -webkit-font-smoothing: antialiased;
+  }
+  .shell {
+    display: grid; grid-template-columns: 56px 256px minmax(0, 1fr);
+    height: 100vh; width: 100vw; overflow: hidden;
+  }
+
+  /* Left Navigation Rail */
   .rail {
-    background: #080b10; border-right: 1px solid var(--border);
-    display: flex; flex-direction: column; align-items: center; padding: 14px 8px; gap: 10px;
+    background: var(--bg-rail); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; align-items: center;
+    padding: 12px 6px; gap: 4px; min-height: 0; overflow-y: auto; overflow-x: hidden;
   }
   .brand-mark {
-    width: 40px; height: 40px; border-radius: 12px;
-    background: linear-gradient(135deg, var(--amber), #ea580c);
-    color: #0b0e14; font-weight: 800; font-size: 17px;
-    display: flex; align-items: center; justify-content: center;
-    box-shadow: 0 4px 16px rgba(245, 158, 11, 0.25); margin-bottom: 8px;
+    width: 34px; height: 34px; border-radius: 9px; margin-bottom: 10px; flex-shrink: 0;
+    background: linear-gradient(145deg, #f0b429, #c27803);
+    color: #090a0d; display: flex; align-items: center; justify-content: center;
+    box-shadow: 0 2px 10px rgba(229, 160, 13, 0.2);
   }
   .rail-btn {
-    width: 44px; height: 44px; border-radius: 10px; border: 1px solid transparent;
-    background: transparent; color: var(--muted); cursor: pointer; font-size: 18px;
-    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
-    transition: all 0.15s ease;
+    width: 44px; min-height: 44px; padding: 6px 2px; border-radius: 8px;
+    border: 1px solid transparent; background: transparent; color: var(--muted);
+    cursor: pointer; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 3px; flex-shrink: 0; transition: color 0.12s, background 0.12s;
   }
-  .rail-btn span { font-size: 9px; font-weight: 600; letter-spacing: 0.02em; }
-  .rail-btn:hover { background: var(--bg-card); color: var(--text); }
-  .rail-btn.active { background: var(--amber-soft); border-color: rgba(245, 158, 11, 0.4); color: var(--amber); }
+  .rail-btn svg { width: 17px; height: 17px; stroke: currentColor; fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+  .rail-btn span { font-size: 9.5px; font-weight: 500; letter-spacing: 0.01em; }
+  .rail-btn:hover { background: var(--bg-hover); color: var(--text); }
+  .rail-btn.active { background: var(--accent-soft); color: var(--accent); border-color: rgba(229, 160, 13, 0.25); }
+
   /* Sessions Drawer */
   .drawer {
-    background: var(--bg-elev); border-right: 1px solid var(--border);
-    display: flex; flex-direction: column; overflow: hidden;
+    background: var(--bg-drawer); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; min-height: 0; overflow: hidden;
   }
   .drawer-head {
-    padding: 14px; border-bottom: 1px solid var(--border);
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 12px 14px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0;
   }
-  .drawer-title { font-weight: 700; font-size: 13px; letter-spacing: 0.03em; text-transform: uppercase; color: var(--muted); }
+  .drawer-title { font-weight: 600; font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
   .btn {
-    padding: 6px 12px; border-radius: 8px; border: 1px solid transparent;
-    background: var(--amber); color: #0b0e14; font-weight: 600; font-size: 13px; cursor: pointer;
-    transition: opacity 0.15s;
+    height: 30px; padding: 0 11px; border-radius: 7px; border: 1px solid transparent;
+    background: var(--text); color: #090a0d; font-weight: 500; font-size: 12.5px;
+    cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    white-space: nowrap; transition: opacity 0.12s, background 0.12s;
   }
-  .btn:hover { opacity: 0.92; }
-  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
-  .btn.secondary { background: var(--bg-card); color: var(--text); border-color: var(--border); }
-  .btn.secondary:hover { background: var(--bg-hover); }
-  .btn.danger { background: rgba(248, 113, 113, 0.16); color: var(--red); border-color: rgba(248, 113, 113, 0.35); }
-  .drawer-search { padding: 10px 12px; border-bottom: 1px solid var(--border); }
+  .btn:hover { opacity: 0.9; }
+  .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  .btn.accent { background: var(--accent); color: #090a0d; font-weight: 600; }
+  .btn.secondary { background: var(--bg-elev); color: var(--text-dim); border-color: var(--border); }
+  .btn.secondary:hover { background: var(--bg-hover); color: var(--text); }
+  .btn.ghost { background: transparent; color: var(--text-dim); border-color: transparent; padding: 0 8px; }
+  .btn.ghost:hover { background: var(--bg-hover); color: var(--text); }
+  .btn.icon-only { width: 32px; padding: 0; }
+  .btn svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+
+  .drawer-search { padding: 8px 10px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
   .input, textarea, select {
     width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
-    border-radius: 8px; padding: 8px 10px; font-family: inherit; font-size: 13px; outline: none;
+    border-radius: 7px; padding: 7px 10px; font-family: inherit; font-size: 12.5px; outline: none;
   }
-  .input:focus, textarea:focus { border-color: var(--cyan); }
-  .sessions-list { list-style: none; margin: 0; padding: 8px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 4px; }
+  .input:focus, textarea:focus { border-color: var(--border-strong); }
+  .input::placeholder, textarea::placeholder { color: var(--muted); }
+
+  .sessions-list {
+    list-style: none; margin: 0; padding: 8px; overflow-y: auto; flex: 1; min-height: 0;
+    display: flex; flex-direction: column; gap: 2px;
+  }
+  .sessions-empty {
+    margin: auto 8px; text-align: center; color: var(--muted); font-size: 12px; line-height: 1.5;
+  }
   .session-row {
-    padding: 9px 10px; border-radius: 8px; cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 6px;
-    border: 1px solid transparent; transition: background 0.12s;
+    padding: 7px 9px; border-radius: 7px; cursor: pointer; display: flex; align-items: center;
+    justify-content: space-between; gap: 6px; border: 1px solid transparent; transition: background 0.1s;
   }
-  .session-row:hover { background: var(--bg-card); }
-  .session-row.active { background: var(--cyan-soft); border-color: rgba(56, 189, 248, 0.35); }
-  .session-row .stitle { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
-  .session-row .sdel { opacity: 0; border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 14px; padding: 2px 5px; }
+  .session-row:hover { background: var(--bg-hover); }
+  .session-row.active { background: var(--bg-elev); border-color: var(--border-strong); color: var(--text); }
+  .session-row .stitle { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--text-dim); }
+  .session-row.active .stitle { color: var(--text); font-weight: 500; }
+  .session-row .sdel { opacity: 0; border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 13px; padding: 1px 4px; }
   .session-row:hover .sdel { opacity: 1; }
   .session-row .sdel:hover { color: var(--red); }
-  .drawer-foot { padding: 10px 12px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
-  .pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; font-size: 11px; background: var(--bg-card); border: 1px solid var(--border); color: var(--muted); }
-  .pill.live { color: var(--green); border-color: rgba(52, 211, 153, 0.35); background: rgba(52, 211, 153, 0.1); }
+
+  .drawer-foot {
+    padding: 9px 12px; border-top: 1px solid var(--border); flex-shrink: 0;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-family: var(--mono); font-size: 11px; color: var(--muted);
+  }
+  .status-dot { display: inline-flex; align-items: center; gap: 6px; color: var(--green); white-space: nowrap; }
+  .status-dot::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--green); }
+
   /* Main Workspace */
-  .main { display: flex; flex-direction: column; height: 100vh; overflow: hidden; background: var(--bg); }
+  .main { display: flex; flex-direction: column; height: 100vh; min-height: 0; min-width: 0; overflow: hidden; background: var(--bg); }
   .topbar {
-    height: 54px; padding: 0 20px; border-bottom: 1px solid var(--border); background: var(--bg-elev);
+    height: 46px; padding: 0 18px; border-bottom: 1px solid var(--border); background: var(--bg-drawer);
     display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0;
   }
-  .topbar-left { display: flex; align-items: center; gap: 10px; }
-  .topbar-title { font-weight: 700; font-size: 15px; }
-  .topbar-right { display: flex; align-items: center; gap: 8px; }
-  .view { display: none; flex: 1; overflow: hidden; flex-direction: column; }
+  .topbar-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .topbar-title { font-weight: 600; font-size: 13.5px; letter-spacing: -0.01em; white-space: nowrap; }
+  .topbar-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .meta-pill {
+    display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 6px;
+    font-family: var(--mono); font-size: 11.5px; color: var(--text-dim);
+    background: var(--bg-elev); border: 1px solid var(--border); white-space: nowrap;
+  }
+  .view { display: none; flex: 1; min-height: 0; overflow: hidden; flex-direction: column; }
   .view.active { display: flex; }
+
   /* Chat View */
-  #transcript { flex: 1; overflow-y: auto; padding: 20px 28px; display: flex; flex-direction: column; gap: 14px; }
+  #transcript {
+    flex: 1; min-height: 0; overflow-y: auto; padding: 20px 24px;
+    display: flex; flex-direction: column; gap: 12px; align-items: center;
+  }
+  #transcript > * { width: 100%; max-width: 820px; }
   .hero {
-    margin: auto; max-width: 560px; text-align: center; padding: 32px;
-    background: var(--bg-elev); border: 1px solid var(--border); border-radius: 16px;
+    margin: auto; max-width: 520px; width: 100%; padding: 8px 0;
+    display: flex; flex-direction: column; align-items: flex-start; gap: 12px;
   }
-  .hero h2 { margin: 0 0 8px; font-size: 20px; }
-  .hero p { margin: 0 0 18px; color: var(--muted); line-height: 1.5; }
-  .hero-chips { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+  .hero-head { display: flex; align-items: center; gap: 10px; }
+  .hero-logo {
+    width: 28px; height: 28px; border-radius: 7px; background: var(--accent-soft);
+    border: 1px solid rgba(229, 160, 13, 0.3); color: var(--accent);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .hero h2 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: -0.02em; }
+  .hero-meta { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  .hero-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
   .chip {
-    background: var(--bg-card); border: 1px solid var(--border); color: var(--text);
-    padding: 6px 12px; border-radius: 999px; font-size: 12px; cursor: pointer;
+    background: var(--bg-elev); border: 1px solid var(--border); color: var(--text-dim);
+    padding: 6px 11px; border-radius: 7px; font-size: 12.5px; cursor: pointer;
+    transition: border-color 0.12s, color 0.12s, background 0.12s;
   }
-  .chip:hover { border-color: var(--amber); color: var(--amber); }
-  .msg { max-width: 860px; padding: 12px 16px; border-radius: 12px; line-height: 1.55; word-break: break-word; }
-  .msg.user { align-self: flex-end; background: #1a2742; border: 1px solid rgba(56, 189, 248, 0.3); }
-  .msg.assistant { align-self: flex-start; background: var(--bg-elev); border: 1px solid var(--border); width: 100%; }
-  .msg.system { align-self: center; background: transparent; color: var(--muted); font-size: 12px; padding: 4px 10px; }
-  .msg pre { background: #070a0f; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; overflow-x: auto; font-family: var(--mono); font-size: 12.5px; position: relative; }
-  .msg code { font-family: var(--mono); background: rgba(255,255,255,0.06); padding: 1px 5px; border-radius: 4px; font-size: 12.5px; }
-  .msg pre code { background: none; padding: 0; }
+  .chip:hover { border-color: var(--border-strong); background: var(--bg-hover); color: var(--text); }
+
+  .msg { padding: 10px 14px; border-radius: 10px; line-height: 1.55; word-break: break-word; }
+  .msg.user { width: fit-content; max-width: min(640px, 85%); margin-left: auto; background: #161d2e; border: 1px solid rgba(88, 166, 255, 0.25); }
+  .msg.assistant { background: transparent; border-left: 2px solid var(--accent); border-radius: 0; padding: 2px 0 2px 14px; }
+  .msg.system { text-align: center; color: var(--muted); font-family: var(--mono); font-size: 11.5px; padding: 3px 8px; }
+  .code-block { margin: 6px 0 8px; background: #0d1017; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .code-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 5px 10px; background: rgba(255,255,255,0.03); border-bottom: 1px solid var(--border);
+    font-family: var(--mono); font-size: 11px; color: var(--muted);
+  }
+  .copy-btn {
+    border: 0; background: transparent; color: var(--text-dim); cursor: pointer;
+    font-family: var(--mono); font-size: 11px; padding: 1px 6px; border-radius: 4px;
+  }
+  .copy-btn:hover { background: var(--bg-hover); color: var(--text); }
+  .code-block pre { margin: 0; padding: 10px 12px; overflow-x: auto; font-family: var(--mono); font-size: 12px; line-height: 1.5; }
+  .msg code { font-family: var(--mono); background: rgba(255,255,255,0.06); padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+  .code-block pre code { background: none; padding: 0; }
+  .tok-kw { color: #ff7b72; }
+  .tok-str { color: #a5d6ff; }
+  .tok-cm { color: #768390; font-style: italic; }
   .tool-card, .task-card, .refine, .steer-card {
-    max-width: 860px; background: var(--bg-card); border: 1px solid var(--border); border-left: 3px solid var(--cyan);
-    border-radius: 8px; padding: 8px 12px; font-family: var(--mono); font-size: 12px;
+    max-width: 820px; background: var(--bg-elev); border: 1px solid var(--border); border-left: 2px solid var(--cyan);
+    border-radius: 7px; padding: 7px 11px; font-family: var(--mono); font-size: 12px;
   }
   .tool-card.ok { border-left-color: var(--green); }
   .tool-card.err { border-left-color: var(--red); }
-  .tool-head { display: flex; justify-content: space-between; align-items: center; font-weight: 600; }
-  .tool-args { color: var(--muted); margin-top: 4px; white-space: pre-wrap; max-height: 120px; overflow: auto; }
+  .tool-head { font-weight: 500; color: var(--text); }
+  .tool-args { color: var(--text-dim); margin-top: 4px; white-space: pre-wrap; max-height: 120px; overflow: auto; }
   .approval {
-    max-width: 860px; background: var(--amber-soft); border: 1px solid rgba(245, 158, 11, 0.45);
-    border-radius: 10px; padding: 12px 14px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    max-width: 820px; background: var(--accent-soft); border: 1px solid rgba(229, 160, 13, 0.35);
+    border-radius: 8px; padding: 10px 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
   }
+
   .composer-wrap {
-    padding: 12px 24px 16px; border-top: 1px solid var(--border); background: var(--bg-elev); position: relative;
+    padding: 10px 24px 14px; border-top: 1px solid var(--border); background: var(--bg); position: relative; flex-shrink: 0;
   }
   .composer-box {
-    max-width: 900px; margin: 0 auto; display: flex; gap: 8px; align-items: flex-end;
-    background: var(--bg); border: 1px solid var(--border); border-radius: 12px; padding: 8px 10px;
+    max-width: 820px; margin: 0 auto; display: flex; gap: 6px; align-items: flex-end;
+    background: var(--bg-elev); border: 1px solid var(--border); border-radius: 10px; padding: 6px 8px;
   }
-  .composer-box textarea { border: 0; background: transparent; resize: none; min-height: 38px; max-height: 160px; padding: 6px; }
-  #mic.recording { background: rgba(248, 113, 113, 0.25); color: var(--red); border-color: var(--red); }
+  .composer-box:focus-within { border-color: var(--border-strong); }
+  .composer-box textarea {
+    border: 0; background: transparent; resize: none; height: 34px; min-height: 34px; max-height: 150px;
+    padding: 6px 8px; line-height: 1.45; overflow-y: hidden;
+  }
+  #mic.recording { background: rgba(248, 81, 73, 0.2); color: var(--red); border-color: rgba(248, 81, 73, 0.45); }
+
   #mention-picker {
-    display: none; position: absolute; bottom: 100%; left: 24px; right: 24px; max-width: 680px; margin: 0 auto 8px;
-    background: var(--bg-elev); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 32px rgba(0,0,0,0.45); z-index: 20; overflow: hidden;
+    display: none; position: absolute; bottom: 100%; left: 24px; right: 24px; max-width: 640px; margin: 0 auto 8px;
+    background: var(--bg-elev); border: 1px solid var(--border-strong); border-radius: 9px; box-shadow: 0 12px 32px rgba(0,0,0,0.5); z-index: 20; overflow: hidden;
   }
   #mention-picker.open { display: block; }
-  #mention-tabs { display: flex; border-bottom: 1px solid var(--border); background: #0d121c; }
-  #mention-tabs button { flex: 1; padding: 7px; border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 12px; font-weight: 600; }
-  #mention-tabs button.active { color: var(--amber); border-bottom: 2px solid var(--amber); }
-  #mention-items { list-style: none; margin: 0; padding: 6px; max-height: 190px; overflow-y: auto; }
-  #mention-items li { padding: 7px 10px; border-radius: 6px; cursor: pointer; font-size: 13px; }
+  #mention-tabs { display: flex; border-bottom: 1px solid var(--border); background: var(--bg-drawer); }
+  #mention-tabs button { flex: 1; padding: 7px; border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 12px; font-weight: 500; }
+  #mention-tabs button.active { color: var(--accent); border-bottom: 2px solid var(--accent); }
+  #mention-items { list-style: none; margin: 0; padding: 6px; max-height: 180px; overflow-y: auto; }
+  #mention-items li { padding: 6px 9px; border-radius: 6px; cursor: pointer; font-size: 12.5px; }
   #mention-items li:hover { background: var(--bg-hover); }
-  /* Dashboard Subviews (Hermes Panels) */
-  .panel-scroll { flex: 1; overflow-y: auto; padding: 22px 28px; display: flex; flex-direction: column; gap: 18px; }
-  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
-  .card { background: var(--bg-elev); border: 1px solid var(--border); border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
-  .card h3 { margin: 0; font-size: 15px; display: flex; align-items: center; justify-content: space-between; }
+
+  /* Dashboard Subviews */
+  .panel-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 20px 26px; display: flex; flex-direction: column; gap: 16px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+  .card { background: var(--bg-elev); border: 1px solid var(--border); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 9px; }
+  .card h3 { margin: 0; font-size: 13.5px; font-weight: 600; display: flex; align-items: center; justify-content: space-between; }
   .table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-  .table th, .table td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
-  .table th { color: var(--muted); font-weight: 600; text-transform: uppercase; font-size: 11px; }
-  .mono { font-family: var(--mono); font-size: 12px; }
+  .table th, .table td { text-align: left; padding: 7px 9px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  .table th { color: var(--muted); font-weight: 500; text-transform: uppercase; font-size: 11px; letter-spacing: 0.04em; }
+  .mono { font-family: var(--mono); font-size: 11.5px; }
   .hint { color: var(--muted); font-size: 12px; }
   .row { display: flex; gap: 8px; align-items: center; }
-  @media (max-width: 900px) { .shell { grid-template-columns: 56px 210px 1fr; } }
+  @media (max-width: 860px) { .shell { grid-template-columns: 52px 200px minmax(0, 1fr); } }
 </style>
 </head>
 <body>
 <div class="shell">
-  <!-- Hermes Navigation Rail -->
+  <!-- Navigation Rail (Crisp Inline SVGs) -->
   <nav class="rail" aria-label="Hermes Navigation">
-    <div class="brand-mark" title="PrimeCortex">◆</div>
-    <button class="rail-btn active" data-view="chat" title="Chat">💬<span>Chat</span></button>
-    <button class="rail-btn" data-view="teams" title="Teams & Bots">🤖<span>Teams</span></button>
-    <button class="rail-btn" data-view="routines" title="Routines & Webhooks">⚡<span>Routines</span></button>
-    <button class="rail-btn" data-view="plugins" title="Plugins">🧩<span>Plugins</span></button>
-    <button class="rail-btn" data-view="audit" title="Audit & OTel">🛡<span>Audit</span></button>
-    <button class="rail-btn" data-view="assistants" title="Assistants & Remote">🔗<span>Remote</span></button>
+    <div class="brand-mark" title="PrimeCortex">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 22 12 12 22 2 12 12 2"/></svg>
+    </div>
+    <button class="rail-btn active" data-view="chat" title="Chat">
+      <svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+      <span>Chat</span>
+    </button>
+    <button class="rail-btn" data-view="teams" title="Teams & Bots">
+      <svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+      <span>Teams</span>
+    </button>
+    <button class="rail-btn" data-view="routines" title="Routines & Webhooks">
+      <svg viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+      <span>Routines</span>
+    </button>
+    <button class="rail-btn" data-view="plugins" title="Plugins">
+      <svg viewBox="0 0 24 24"><path d="M12 2v4"/><path d="M6.8 15a6 6 0 1 0 10.4 0"/><rect x="5" y="9" width="14" height="6" rx="2"/></svg>
+      <span>Plugins</span>
+    </button>
+    <button class="rail-btn" data-view="audit" title="Audit & OTel">
+      <svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+      <span>Audit</span>
+    </button>
+    <button class="rail-btn" data-view="assistants" title="Assistants & Remote">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14"/></svg>
+      <span>Remote</span>
+    </button>
   </nav>
 
   <!-- Sessions Sidebar -->
   <aside class="drawer">
     <div class="drawer-head">
       <span class="drawer-title">Sessions</span>
-      <button id="new-session" class="btn" type="button">+ New</button>
+      <button id="new-session" class="btn accent" type="button">+ New</button>
     </div>
     <div class="drawer-search">
       <input id="session-filter" class="input" type="search" placeholder="Filter sessions…">
     </div>
-    <ul id="sessions" class="sessions-list"></ul>
+    <ul id="sessions" class="sessions-list">
+      <li class="sessions-empty">No sessions yet.<br>Send a prompt or click + New.</li>
+    </ul>
     <div class="drawer-foot">
-      <span class="pill live" id="health-pill">● connected</span>
-      <span id="background" class="hint">background: 0</span>
+      <span class="status-dot" id="health-pill">ready</span>
+      <span id="background">bg: 0</span>
     </div>
   </aside>
 
@@ -199,12 +296,18 @@
     <header class="topbar">
       <div class="topbar-left">
         <span class="topbar-title">PrimeCortex</span>
-        <span class="pill" id="model-pill">model: default</span>
-        <span class="pill" id="session-pill">session: new</span>
+        <span class="meta-pill" id="model-pill">model: default</span>
+        <span class="meta-pill" id="session-pill">session: draft</span>
       </div>
       <div class="topbar-right">
-        <button id="otel-btn" class="btn secondary" type="button" title="Inspect session OTel trace">OTel</button>
-        <button id="refresh-all" class="btn secondary" type="button">Refresh</button>
+        <button id="otel-btn" class="btn secondary" type="button" title="Inspect session OTel trace">
+          <svg viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          OTel
+        </button>
+        <button id="refresh-all" class="btn secondary" type="button" title="Refresh">
+          <svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+          Refresh
+        </button>
       </div>
     </header>
 
@@ -212,12 +315,17 @@
     <section id="view-chat" class="view active">
       <div id="transcript">
         <div class="hero" id="empty-hero">
-          <h2>◆ PrimeCortex · Hermes Web UI</h2>
-          <p>High-speed Rust agent harness with streaming tools, prompt caching, memory, skills, multi-bot teams &amp; audit tracing.</p>
+          <div class="hero-head">
+            <div class="hero-logo">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="12 2 22 12 12 22 2 12 12 2"/></svg>
+            </div>
+            <h2>New session</h2>
+          </div>
+          <div class="hero-meta" id="hero-meta">Enter to send · Shift+Enter for newline · @ to mention files, agents &amp; sessions</div>
           <div class="hero-chips">
-            <button class="chip" type="button" data-prompt="Summarize this repository structure and check cargo status.">Inspect workspace</button>
-            <button class="chip" type="button" data-prompt="Search my memory and skills for relevant project conventions.">Recall memory &amp; skills</button>
-            <button class="chip" type="button" data-prompt="Run diagnostics on the codebase and list any warnings or failing tests.">Run diagnostics</button>
+            <button class="chip" type="button" data-prompt="Summarize this repository and check git status.">Inspect workspace</button>
+            <button class="chip" type="button" data-prompt="Recall saved memory and skills for this project.">Recall memory</button>
+            <button class="chip" type="button" data-prompt="Run diagnostics and report any warnings or test failures.">Run diagnostics</button>
           </div>
         </div>
       </div>
@@ -228,9 +336,11 @@
           <ul id="mention-items"></ul>
         </div>
         <form id="chat-form" class="composer-box">
-          <textarea id="prompt" rows="1" placeholder="Ask PrimeCortex… (type @ for agents, assistants, files, sessions, commits)"></textarea>
-          <button id="mic" class="btn secondary" type="button" title="Dictate into the composer">🎤</button>
-          <button id="send" class="btn" type="submit">Send</button>
+          <textarea id="prompt" rows="1" placeholder="Message PrimeCortex… (@ to mention)"></textarea>
+          <button id="mic" class="btn secondary icon-only" type="button" title="Dictate into the composer">
+            <svg viewBox="0 0 24 24"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+          </button>
+          <button id="send" class="btn accent" type="submit">Send</button>
         </form>
       </div>
     </section>
@@ -243,14 +353,14 @@
             <h3>Create / Update Bot Team</h3>
             <input id="team-name" class="input" placeholder="Team name (e.g. code-council)">
             <input id="team-members" class="input" placeholder="Members JSON: [{&quot;name&quot;:&quot;sec&quot;,&quot;role&quot;:&quot;Security reviewer&quot;}]">
-            <input id="team-synth" class="input" placeholder="Synthesis prompt (optional)">
-            <button id="team-save" class="btn" type="button">Save Team</button>
+            <input id="team-synth" class="input" placeholder="Coordinator prompt (optional)">
+            <button id="team-save" class="btn accent" type="button">Save Team</button>
           </div>
           <div class="card">
             <h3>Run Team Parallel</h3>
             <select id="team-select" class="input"></select>
-            <textarea id="team-task" rows="3" placeholder="Task for all team members…"></textarea>
-            <button id="team-run" class="btn" type="button">Run Team</button>
+            <textarea id="team-task" rows="3" placeholder="Goal for all team members…"></textarea>
+            <button id="team-run" class="btn accent" type="button">Run Team</button>
           </div>
         </div>
         <div class="card">
@@ -274,7 +384,7 @@
             <input id="rt-kind" class="input" value="webhook" placeholder="Kind: webhook | digest">
             <input id="rt-prompt" class="input" placeholder="Prompt template ({{payload}})">
             <input id="rt-secret" class="input" placeholder="Optional secret env var (e.g. WEBHOOK_SECRET)">
-            <button id="rt-save" class="btn" type="button">Save Routine</button>
+            <button id="rt-save" class="btn accent" type="button">Save Routine</button>
           </div>
           <div class="card">
             <h3>Configured Routines &amp; Webhooks</h3>
@@ -300,7 +410,7 @@
         <div class="card">
           <h3>90-Day Action Audit <button id="audit-refresh" class="btn secondary" type="button">Reload</button></h3>
           <table class="table">
-            <thead><tr><th>When</th><th>Tool</th><th>Action</th><th>Summary</th></tr></thead>
+            <thead><tr><th>When</th><th>Tool</th><th>Status</th><th>Detail</th></tr></thead>
             <tbody id="audit-tbody"></tbody>
           </table>
         </div>
@@ -322,15 +432,15 @@
             <input id="as-agent" class="input" placeholder="Agent id">
             <input id="as-options" class="input" placeholder="Options (e.g. model=muse-ember-1.1)">
             <textarea id="as-instructions" rows="2" placeholder="Standing instructions"></textarea>
-            <button id="as-save" class="btn" type="button">Save Assistant</button>
+            <button id="as-save" class="btn accent" type="button">Save Assistant</button>
           </div>
           <div class="card">
             <h3>Local Remote Control &amp; Devices</h3>
             <div class="row">
               <input id="pair-label" class="input" placeholder="Device label (e.g. Phone)">
-              <button id="pair-start" class="btn" type="button">Start Pairing</button>
+              <button id="pair-start" class="btn accent" type="button">Start Pairing</button>
             </div>
-            <div id="pairing-code" class="pill live mono" hidden></div>
+            <div id="pairing-code" class="meta-pill mono" hidden></div>
             <div class="row">
               <input id="pair-code-input" class="input" placeholder="Enter pairing code">
               <button id="pair-complete" class="btn secondary" type="button">Pair</button>
@@ -341,7 +451,7 @@
             </div>
             <div class="row">
               <input id="steer-text" class="input" placeholder="Steer active session…">
-              <button id="steer-send" class="btn" type="button">Steer</button>
+              <button id="steer-send" class="btn accent" type="button">Steer</button>
             </div>
             <ul id="devices-list" class="sessions-list" style="max-height:180px;"></ul>
           </div>
@@ -358,7 +468,10 @@ let currentId = null;
 let sessionsCache = [];
 let busy = false;
 
-// --- Hermes Rail View Switcher ---
+const MIC_SVG = '<svg viewBox="0 0 24 24"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>';
+const STOP_SVG = '<svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>';
+
+// --- Rail View Switcher ---
 for (const btn of document.querySelectorAll(".rail-btn")) {
   btn.addEventListener("click", () => {
     const target = btn.dataset.view;
@@ -375,34 +488,69 @@ for (const btn of document.querySelectorAll(".rail-btn")) {
 document.querySelectorAll(".chip[data-prompt]").forEach((chip) => {
   chip.addEventListener("click", () => {
     $("prompt").value = chip.dataset.prompt;
+    autoSizePrompt();
     $("prompt").focus();
   });
 });
 
+function autoSizePrompt() {
+  const el = $("prompt");
+  el.style.height = "34px";
+  const next = Math.min(el.scrollHeight, 150);
+  el.style.height = next + "px";
+  el.style.overflowY = el.scrollHeight > 150 ? "auto" : "hidden";
+}
+
 function escapeHtml(s) {
-  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function highlightCode(escaped) {
+  return escaped.replace(
+    /(&quot;(?:\\.|(?!&quot;).)*&quot;|\/\/[^\n]*|\b(?:fn|let|mut|pub|struct|enum|impl|use|mod|async|await|return|if|else|match|for|while|loop|def|class|import|from|const|function|export)\b)/g,
+    (m) => {
+      if (m.startsWith("&quot;")) return `<span class="tok-str">${m}</span>`;
+      if (m.startsWith("//")) return `<span class="tok-cm">${m}</span>`;
+      return `<span class="tok-kw">${m}</span>`;
+    }
+  );
 }
 
 function renderMarkdown(text) {
-  let html = escapeHtml(text || "");
-  html = html.replace(/```([\w-]*)\n([\s\S]*?)```/g, (_, lang, code) =>
-    `<pre><code>${code}</code></pre>`
-  );
-  html = html.replace(/`([^`\n]+)`/g, "<code>$1</code>");
-  html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  html = html.replace(/\n/g, "<br>");
-  return html;
+  const blocks = [];
+  let raw = escapeHtml(text || "");
+  raw = raw.replace(/```([\w-]*)\n([\s\S]*?)```\n?/g, (_, lang, code) => {
+    const idx = blocks.length;
+    const label = lang || "code";
+    blocks.push(
+      `<div class="code-block"><div class="code-head"><span>${label}</span><button type="button" class="copy-btn" onclick="copyCodeBlock(this)">Copy</button></div><pre><code>${highlightCode(code.replace(/\n$/, ""))}</code></pre></div>`
+    );
+    return `@@CODE_${idx}@@`;
+  });
+  raw = raw.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  raw = raw.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  raw = raw.replace(/\n/g, "<br>");
+  raw = raw.replace(/@@CODE_(\d+)@@/g, (_, i) => blocks[Number(i)]);
+  return raw;
+}
+
+function copyCodeBlock(btn) {
+  const code = btn.closest(".code-block")?.querySelector("code")?.textContent || "";
+  if (navigator.clipboard) navigator.clipboard.writeText(code).catch(() => {});
+  btn.textContent = "Copied";
+  setTimeout(() => { btn.textContent = "Copy"; }, 1200);
 }
 
 function hideHero() {
   const hero = $("empty-hero");
   if (hero) hero.style.display = "none";
+  document.querySelectorAll(".empty-session-note").forEach((el) => el.remove());
 }
 
-function addMsg(role, text) {
-  hideHero();
+function addMsg(role, text, extraClass) {
+  if (!extraClass) hideHero();
   const d = document.createElement("div");
-  d.className = "msg " + role;
+  d.className = "msg " + role + (extraClass ? " " + extraClass : "");
   if (role === "assistant") d.innerHTML = renderMarkdown(text);
   else d.textContent = text;
   transcript.appendChild(d);
@@ -416,7 +564,7 @@ function addToolCard(name, args, done, isErr) {
   d.className = "tool-card " + (done ? (isErr ? "err" : "ok") : "");
   const head = document.createElement("div");
   head.className = "tool-head";
-  head.textContent = (done ? (isErr ? "✗ " : "✓ ") : "⚡ ") + name + (done ? (isErr ? " (error)" : " (ok)") : " (running)");
+  head.textContent = (done ? (isErr ? "ERR " : "OK  ") : "RUN ") + name;
   d.appendChild(head);
   if (args) {
     const body = document.createElement("div");
@@ -434,7 +582,7 @@ async function loadModelsHeader() {
     if (res.ok) {
       const data = await res.json();
       const first = (data.data || [])[0];
-      if (first && first.id) $("model-pill").textContent = "model: " + first.id;
+      if (first && first.id) $("model-pill").textContent = first.id;
     }
   } catch (e) {}
 }
@@ -451,27 +599,35 @@ function renderSessionsList() {
   const q = ($("session-filter").value || "").toLowerCase();
   const ul = $("sessions");
   ul.innerHTML = "";
-  for (const s of sessionsCache) {
-    const title = s.title || "(untitled)";
-    if (q && !title.toLowerCase().includes(q) && !s.id.toLowerCase().includes(q)) continue;
+  const filtered = sessionsCache.filter((s) => {
+    const title = (s.title || "(untitled)").toLowerCase();
+    return !q || title.includes(q) || s.id.toLowerCase().includes(q);
+  });
+  if (!filtered.length) {
+    const empty = document.createElement("li");
+    empty.className = "sessions-empty";
+    empty.innerHTML = q ? "No matching sessions." : "No sessions yet.<br>Send a prompt or click + New.";
+    ul.appendChild(empty);
+    return;
+  }
+  for (const s of filtered) {
     const li = document.createElement("li");
     li.className = "session-row" + (s.id === currentId ? " active" : "");
     const span = document.createElement("span");
     span.className = "stitle";
-    span.textContent = title;
+    span.textContent = s.title || "(untitled)";
     const del = document.createElement("button");
     del.type = "button";
     del.className = "sdel";
     del.title = "Delete session";
-    del.textContent = "✕";
+    del.textContent = "×";
     del.onclick = async (ev) => {
       ev.stopPropagation();
       await fetch("/api/sessions/" + encodeURIComponent(s.id), { method: "DELETE" });
-      if (currentId === s.id) { currentId = null; $("session-pill").textContent = "session: new"; transcript.innerHTML = ""; }
+      if (currentId === s.id) { currentId = null; $("session-pill").textContent = "session: draft"; transcript.innerHTML = ""; }
       await loadSessions();
     };
-    li.appendChild(span);
-    li.appendChild(del);
+    li.append(span, del);
     li.onclick = () => openSession(s.id);
     ul.appendChild(li);
   }
@@ -481,14 +637,12 @@ $("session-filter").addEventListener("input", renderSessionsList);
 
 async function openSession(id) {
   currentId = id;
-  $("session-pill").textContent = "session: " + id.slice(0, 8);
+  $("session-pill").textContent = id.slice(0, 8);
   const res = await fetch("/api/sessions/" + encodeURIComponent(id));
   if (!res.ok) return;
   const data = await res.json();
   transcript.innerHTML = "";
-  if (!(data.messages || []).length) {
-    addMsg("system", "Empty session (" + id + ")");
-  }
+  if (!(data.messages || []).length) addMsg("system", "Empty session (" + id.slice(0, 8) + ")", "empty-session-note");
   for (const m of data.messages || []) {
     if (m.role === "tool") addToolCard(m.tool_name || "tool", m.content, true, false);
     else addMsg(m.role, m.content);
@@ -502,7 +656,7 @@ async function newSession() {
   const data = await res.json();
   const s = data.session || data;
   currentId = s.id;
-  $("session-pill").textContent = "session: " + s.id.slice(0, 8);
+  $("session-pill").textContent = s.id.slice(0, 8);
   await loadSessions();
   await openSession(s.id);
 }
@@ -525,6 +679,7 @@ $("chat-form").addEventListener("submit", async (ev) => {
   if (!text) return;
   if (!currentId) await newSession();
   input.value = "";
+  autoSizePrompt();
   addMsg("user", text);
   busy = true;
   $("send").disabled = true;
@@ -542,10 +697,7 @@ $("chat-form").addEventListener("submit", async (ev) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text }),
     });
-    if (!res.ok || !res.body) {
-      addMsg("system", "HTTP " + res.status);
-      return;
-    }
+    if (!res.ok || !res.body) { addMsg("system", "HTTP " + res.status); return; }
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
@@ -602,15 +754,14 @@ async function askApproval(payload) {
   const label = document.createElement("div");
   label.textContent = "Approval needed: " + payload.tool + " " + JSON.stringify(payload.arguments || {});
   const yes = document.createElement("button");
-  yes.type = "button"; yes.className = "btn"; yes.textContent = "Approve (y)";
+  yes.type = "button"; yes.className = "btn accent"; yes.textContent = "Approve (y)";
   const no = document.createElement("button");
   no.type = "button"; no.className = "btn secondary"; no.textContent = "Deny (n)";
   const answer = async (approved) => {
     yes.disabled = true; no.disabled = true;
     label.textContent = (approved ? "Approved: " : "Denied: ") + payload.tool;
     await fetch("/api/sessions/" + encodeURIComponent(currentId) + "/approve", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
+      method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ approval_id: payload.approval_id, approved }),
     });
   };
@@ -625,8 +776,7 @@ const taskCards = new Map();
 function addTaskCard(payload) {
   let card = taskCards.get(payload.id);
   if (!card) {
-    card = document.createElement("div");
-    card.className = "task-card";
+    card = document.createElement("div"); card.className = "task-card";
     transcript.appendChild(card);
     if (payload.id) taskCards.set(payload.id, card);
   }
@@ -634,29 +784,21 @@ function addTaskCard(payload) {
   const head = document.createElement("div");
   head.textContent = "@" + (payload.agent_id || "agent") + " — " + (payload.status || "running");
   card.appendChild(head);
-  if (payload.result) {
-    const r = document.createElement("div"); r.textContent = payload.result; card.appendChild(r);
-  }
-  if (payload.error) {
-    const e = document.createElement("div"); e.style.color = "var(--red)"; e.textContent = payload.error; card.appendChild(e);
-  }
+  if (payload.result) { const r = document.createElement("div"); r.textContent = payload.result; card.appendChild(r); }
+  if (payload.error) { const e = document.createElement("div"); e.style.color = "var(--red)"; e.textContent = payload.error; card.appendChild(e); }
   transcript.scrollTop = transcript.scrollHeight;
 }
 
 function addRefineCard(payload) {
-  const d = document.createElement("div");
-  d.className = "refine";
+  const d = document.createElement("div"); d.className = "refine";
   d.textContent = "self-refine round " + payload.round + (payload.continue ? " (continue)" : " (final)") + ": " + (payload.feedback || "");
-  transcript.appendChild(d);
-  transcript.scrollTop = transcript.scrollHeight;
+  transcript.appendChild(d); transcript.scrollTop = transcript.scrollHeight;
 }
 
 function addSteerCard(payload) {
-  const d = document.createElement("div");
-  d.className = "steer-card";
+  const d = document.createElement("div"); d.className = "steer-card";
   d.textContent = "steer from " + (payload.from || "browser") + ": " + (payload.text || "");
-  transcript.appendChild(d);
-  transcript.scrollTop = transcript.scrollHeight;
+  transcript.appendChild(d); transcript.scrollTop = transcript.scrollHeight;
 }
 
 // --- @-mention picker ---
@@ -676,12 +818,10 @@ async function loadMentions() {
 }
 
 function renderMentionTabs() {
-  const tabs = $("mention-tabs");
-  tabs.innerHTML = "";
+  const tabs = $("mention-tabs"); tabs.innerHTML = "";
   for (const tab of MENTION_TABS) {
     const b = document.createElement("button");
-    b.type = "button";
-    b.textContent = tab;
+    b.type = "button"; b.textContent = tab;
     if (tab === mentionTab) b.className = "active";
     b.onclick = () => { mentionTab = tab; renderMentionTabs(); renderMentionItems(); };
     tabs.appendChild(b);
@@ -705,18 +845,14 @@ function mentionLabel(item) {
 }
 
 function renderMentionItems() {
-  const ul = $("mention-items");
-  ul.innerHTML = "";
+  const ul = $("mention-items"); ul.innerHTML = "";
   const items = mentionData && mentionData.tabs ? (mentionData.tabs[mentionTab] || []) : [];
   for (const item of items) {
-    const li = document.createElement("li");
-    li.textContent = mentionLabel(item);
+    const li = document.createElement("li"); li.textContent = mentionLabel(item);
     li.onclick = () => insertMention(mentionValue(item));
     ul.appendChild(li);
   }
-  if (!items.length) {
-    const li = document.createElement("li"); li.className = "hint"; li.textContent = "nothing here"; ul.appendChild(li);
-  }
+  if (!items.length) { const li = document.createElement("li"); li.className = "hint"; li.textContent = "nothing here"; ul.appendChild(li); }
 }
 
 function insertMention(value) {
@@ -725,11 +861,13 @@ function insertMention(value) {
   const at = before.lastIndexOf("@");
   const head = at >= 0 ? before.slice(0, at) : before;
   promptEl.value = head + value + " " + promptEl.value.slice(start);
+  autoSizePrompt();
   promptEl.focus();
   picker.classList.remove("open");
 }
 
 promptEl.addEventListener("input", () => {
+  autoSizePrompt();
   const before = promptEl.value.slice(0, promptEl.selectionStart || promptEl.value.length);
   const show = before.includes("@") && !before.slice(before.lastIndexOf("@")).includes(" ");
   picker.classList.toggle("open", show);
@@ -738,92 +876,70 @@ promptEl.addEventListener("input", () => {
 
 // --- Teams & Bots ---
 async function loadTeams() {
-  const box = $("teams-list");
-  const sel = $("team-select");
+  const box = $("teams-list"); const sel = $("team-select");
   try {
-    const res = await fetch("/api/teams");
-    if (!res.ok) return;
-    const data = await res.json();
-    const teams = data.teams || [];
+    const res = await fetch("/api/teams"); if (!res.ok) return;
+    const data = await res.json(); const teams = data.teams || [];
     sel.innerHTML = "";
-    if (!teams.length) {
-      box.textContent = "No teams registered yet.";
-      return;
-    }
+    if (!teams.length) { box.textContent = "No teams registered yet."; return; }
     box.innerHTML = "";
     for (const t of teams) {
       const opt = document.createElement("option");
       opt.value = t.name; opt.textContent = t.name + " (" + (t.members || []).length + " bots)";
       sel.appendChild(opt);
       const div = document.createElement("div");
-      div.style.padding = "8px 0";
-      div.style.borderBottom = "1px solid var(--border)";
-      div.innerHTML = `<strong>${escapeHtml(t.name)}</strong> · ${(t.members || []).map(m => `<span class="pill">${escapeHtml(m.name)}</span>`).join(" ")}`;
+      div.style.padding = "7px 0"; div.style.borderBottom = "1px solid var(--border)";
+      div.innerHTML = `<strong>${escapeHtml(t.name)}</strong> · ${(t.members || []).map(m => `<span class="meta-pill">${escapeHtml(m.name)}</span>`).join(" ")}`;
       box.appendChild(div);
     }
   } catch (e) { box.textContent = "Could not load teams."; }
 }
 
 $("team-save").addEventListener("click", async () => {
-  const name = $("team-name").value.trim();
-  if (!name) return;
+  const name = $("team-name").value.trim(); if (!name) return;
   let members = [];
   try { members = JSON.parse($("team-members").value || "[]"); } catch (e) { alert("Invalid members JSON"); return; }
   await fetch("/api/teams", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      name,
-      description: "",
-      members,
-      coordinator_prompt: $("team-synth").value.trim() || "",
-    }),
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, description: "", members, coordinator_prompt: $("team-synth").value.trim() || "" }),
   });
   await loadTeams();
 });
 
 $("team-run").addEventListener("click", async () => {
-  const name = $("team-select").value;
-  const goal = $("team-task").value.trim();
+  const name = $("team-select").value; const goal = $("team-task").value.trim();
   if (!name || !goal) return;
   $("team-run").disabled = true;
   try {
     const res = await fetch("/api/teams/" + encodeURIComponent(name) + "/run", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ goal }),
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ goal }),
     });
     const data = await res.json();
     $("team-output-card").style.display = "flex";
     $("team-output").textContent = JSON.stringify(data, null, 2);
-  } finally {
-    $("team-run").disabled = false;
-  }
+  } finally { $("team-run").disabled = false; }
 });
 
 // --- Routines & Webhooks ---
 async function loadRoutines() {
   const box = $("routines-list");
   try {
-    const res = await fetch("/api/routines");
-    if (!res.ok) return;
-    const data = await res.json();
-    const list = data.routines || [];
+    const res = await fetch("/api/routines"); if (!res.ok) return;
+    const data = await res.json(); const list = data.routines || [];
     if (!list.length) { box.textContent = "No routines configured."; return; }
     box.innerHTML = "";
     for (const r of list) {
       const kind = (r.trigger && r.trigger.kind) || "webhook";
       const d = document.createElement("div");
-      d.style.padding = "8px 0"; d.style.borderBottom = "1px solid var(--border)";
-      d.innerHTML = `<strong>${escapeHtml(r.id)}</strong> <span class="pill">${escapeHtml(kind)}</span> <span class="mono">/api/webhooks/${escapeHtml(r.id)}</span>`;
+      d.style.padding = "7px 0"; d.style.borderBottom = "1px solid var(--border)";
+      d.innerHTML = `<strong>${escapeHtml(r.id)}</strong> <span class="meta-pill">${escapeHtml(kind)}</span> <span class="mono">/api/webhooks/${escapeHtml(r.id)}</span>`;
       box.appendChild(d);
     }
   } catch (e) { box.textContent = "Could not load routines."; }
 }
 
 $("rt-save").addEventListener("click", async () => {
-  const id = $("rt-id").value.trim();
-  const prompt = $("rt-prompt").value.trim();
+  const id = $("rt-id").value.trim(); const prompt = $("rt-prompt").value.trim();
   if (!id || !prompt) return;
   const kind = $("rt-kind").value.trim() || "webhook";
   const secretEnv = $("rt-secret").value.trim();
@@ -831,8 +947,7 @@ $("rt-save").addEventListener("click", async () => {
     ? { kind: "digest", topic: id, sources: [], every_secs: 86400 }
     : { kind: "webhook", secret_env: secretEnv || null, event: "*" };
   await fetch("/api/routines", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
+    method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ id, name: id, trigger, prompt, enabled: true }),
   });
   await loadRoutines();
@@ -842,16 +957,14 @@ $("rt-save").addEventListener("click", async () => {
 async function loadPlugins() {
   const box = $("plugins-list");
   try {
-    const res = await fetch("/api/plugins");
-    if (!res.ok) return;
-    const data = await res.json();
-    const list = data.plugins || [];
+    const res = await fetch("/api/plugins"); if (!res.ok) return;
+    const data = await res.json(); const list = data.plugins || [];
     if (!list.length) { box.textContent = "No plugins found."; return; }
     box.innerHTML = "";
     for (const p of list) {
       const d = document.createElement("div");
-      d.style.padding = "8px 0"; d.style.borderBottom = "1px solid var(--border)";
-      d.innerHTML = `<strong>${escapeHtml(p.name)}</strong> <span class="pill">v${escapeHtml(p.version)}</span> ${escapeHtml(p.description || "")}`;
+      d.style.padding = "7px 0"; d.style.borderBottom = "1px solid var(--border)";
+      d.innerHTML = `<strong>${escapeHtml(p.name)}</strong> <span class="meta-pill">v${escapeHtml(p.version)}</span> ${escapeHtml(p.description || "")}`;
       box.appendChild(d);
     }
   } catch (e) { box.textContent = "Could not load plugins."; }
@@ -859,11 +972,9 @@ async function loadPlugins() {
 
 // --- Audit & OTel ---
 async function loadAudit() {
-  const tbody = $("audit-tbody");
-  tbody.innerHTML = "";
+  const tbody = $("audit-tbody"); tbody.innerHTML = "";
   try {
-    const res = await fetch("/api/audit?days=90&limit=50");
-    if (!res.ok) return;
+    const res = await fetch("/api/audit?days=90&limit=50"); if (!res.ok) return;
     const data = await res.json();
     for (const row of data.rows || data.entries || []) {
       const tr = document.createElement("tr");
@@ -878,42 +989,30 @@ $("otel-btn").addEventListener("click", async () => {
   if (!currentId) return;
   document.querySelector('.rail-btn[data-view="audit"]').click();
   const res = await fetch("/api/sessions/" + encodeURIComponent(currentId) + "/otel");
-  if (res.ok) {
-    const data = await res.json();
-    $("otel-output").textContent = JSON.stringify(data, null, 2);
-  }
+  if (res.ok) { $("otel-output").textContent = JSON.stringify(await res.json(), null, 2); }
 });
 
 // --- Personal Assistants ---
 async function loadAssistants() {
-  const ul = $("assistants-list");
-  ul.innerHTML = "";
+  const ul = $("assistants-list"); ul.innerHTML = "";
   try {
-    const res = await fetch("/api/assistants");
-    if (!res.ok) return;
+    const res = await fetch("/api/assistants"); if (!res.ok) return;
     const data = await res.json();
     for (const a of data.assistants || []) {
-      const li = document.createElement("li");
-      li.className = "session-row";
+      const li = document.createElement("li"); li.className = "session-row";
       li.textContent = "@assistant:" + a.name + " → " + a.agent_id;
       const del = document.createElement("button");
       del.type = "button"; del.className = "btn secondary"; del.textContent = "delete";
-      del.onclick = async () => {
-        await fetch("/api/assistants/" + encodeURIComponent(a.name), { method: "DELETE" });
-        await loadAssistants();
-      };
-      li.appendChild(del);
-      ul.appendChild(li);
+      del.onclick = async () => { await fetch("/api/assistants/" + encodeURIComponent(a.name), { method: "DELETE" }); await loadAssistants(); };
+      li.appendChild(del); ul.appendChild(li);
     }
   } catch (e) {}
 }
 
 $("as-save").addEventListener("click", async () => {
-  const name = $("as-name").value.trim();
-  const agent = $("as-agent").value.trim();
+  const name = $("as-name").value.trim(); const agent = $("as-agent").value.trim();
   if (!name || !agent) { addMsg("system", "Assistant needs a name and an agent id."); return; }
-  const rawOptions = $("as-options").value.trim();
-  const options = {};
+  const rawOptions = $("as-options").value.trim(); const options = {};
   if (rawOptions) {
     for (const pair of rawOptions.split(",")) {
       const eq = pair.indexOf("=");
@@ -921,8 +1020,7 @@ $("as-save").addEventListener("click", async () => {
     }
   }
   const res = await fetch("/api/assistants", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
+    method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ name, agent_id: agent, options, standing_instructions: $("as-instructions").value }),
   });
   if (res.ok) {
@@ -937,7 +1035,7 @@ async function pollBackground() {
     const res = await fetch("/api/background");
     if (res.ok) {
       const b = await res.json();
-      $("background").textContent = "background: " + b.total + " (" + b.running_delegations + " deleg, " + b.running_turns + " turns)";
+      $("background").textContent = "bg: " + b.total;
     }
   } catch (e) {}
 }
@@ -949,39 +1047,24 @@ function watchRemote() {
   if (!currentId) { addMsg("system", "Open a session first, then watch its live transcript."); return; }
   if (watchSource) { watchSource.close(); watchSource = null; }
   watchSource = new EventSource("/api/sessions/" + encodeURIComponent(currentId) + "/remote-stream");
-  watchSource.addEventListener("text_delta", (ev) => {
-    try { const p = JSON.parse(ev.data); addMsg("assistant", p.text || ""); } catch (e) {}
-  });
-  watchSource.addEventListener("tool_started", (ev) => {
-    try { const p = JSON.parse(ev.data); addToolCard(p.tool, p.arguments); } catch (e) {}
-  });
-  watchSource.addEventListener("tool_finished", (ev) => {
-    try { const p = JSON.parse(ev.data); addToolCard(p.tool, null, true, p.is_error); } catch (e) {}
-  });
-  watchSource.addEventListener("remote_steer", (ev) => {
-    try { addSteerCard(JSON.parse(ev.data)); } catch (e) {}
-  });
+  watchSource.addEventListener("text_delta", (ev) => { try { const p = JSON.parse(ev.data); addMsg("assistant", p.text || ""); } catch (e) {} });
+  watchSource.addEventListener("tool_started", (ev) => { try { const p = JSON.parse(ev.data); addToolCard(p.tool, p.arguments); } catch (e) {} });
+  watchSource.addEventListener("tool_finished", (ev) => { try { const p = JSON.parse(ev.data); addToolCard(p.tool, null, true, p.is_error); } catch (e) {} });
+  watchSource.addEventListener("remote_steer", (ev) => { try { addSteerCard(JSON.parse(ev.data)); } catch (e) {} });
 }
 
 async function loadDevices() {
-  const ul = $("devices-list");
-  ul.innerHTML = "";
+  const ul = $("devices-list"); ul.innerHTML = "";
   try {
-    const res = await fetch("/api/remote/devices");
-    if (!res.ok) return;
+    const res = await fetch("/api/remote/devices"); if (!res.ok) return;
     const data = await res.json();
     for (const d of data.devices || []) {
-      const li = document.createElement("li");
-      li.className = "session-row";
+      const li = document.createElement("li"); li.className = "session-row";
       li.textContent = d.label + " · " + new Date(d.paired_at * 1000).toLocaleString();
       const revoke = document.createElement("button");
       revoke.type = "button"; revoke.className = "btn secondary"; revoke.textContent = "revoke";
-      revoke.onclick = async () => {
-        await fetch("/api/remote/devices/" + encodeURIComponent(d.id), { method: "DELETE" });
-        await loadDevices();
-      };
-      li.appendChild(revoke);
-      ul.appendChild(li);
+      revoke.onclick = async () => { await fetch("/api/remote/devices/" + encodeURIComponent(d.id), { method: "DELETE" }); await loadDevices(); };
+      li.appendChild(revoke); ul.appendChild(li);
     }
   } catch (e) {}
 }
@@ -989,52 +1072,38 @@ async function loadDevices() {
 $("pair-start").addEventListener("click", async () => {
   const label = $("pair-label").value.trim();
   const res = await fetch("/api/remote/pair/start", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ label: label || undefined }),
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ label: label || undefined }),
   });
   if (!res.ok) return;
   const data = await res.json();
-  const box = $("pairing-code");
-  box.hidden = false;
-  box.textContent = data.pairing_code;
+  const box = $("pairing-code"); box.hidden = false; box.textContent = data.pairing_code;
 });
 
 $("pair-complete").addEventListener("click", async () => {
-  const code = $("pair-code-input").value.trim();
-  const label = $("pair-label").value.trim();
+  const code = $("pair-code-input").value.trim(); const label = $("pair-label").value.trim();
   if (!code) return;
   const res = await fetch("/api/remote/pair/complete", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ code, label: label || undefined }),
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code, label: label || undefined }),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) return;
-  const box = $("pair-credential");
-  box.hidden = false;
-  box.textContent = "device credential: " + data.credential;
+  const box = $("pair-credential"); box.hidden = false; box.textContent = "device credential: " + data.credential;
   try { localStorage.setItem("pc-device-credential", data.credential); } catch (e) {}
-  $("pairing-code").hidden = true;
-  $("pair-code-input").value = "";
-  await loadDevices();
+  $("pairing-code").hidden = true; $("pair-code-input").value = ""; await loadDevices();
 });
 
 $("remote-watch").addEventListener("click", watchRemote);
 
 $("steer-send").addEventListener("click", async () => {
   if (!currentId) return;
-  const text = $("steer-text").value.trim();
-  if (!text) return;
+  const text = $("steer-text").value.trim(); if (!text) return;
   const headers = { "Content-Type": "application/json" };
-  let cred = null;
-  try { cred = localStorage.getItem("pc-device-credential"); } catch (e) {}
+  let cred = null; try { cred = localStorage.getItem("pc-device-credential"); } catch (e) {}
   if (cred) headers["X-PrimeCortex-Device"] = cred;
   const res = await fetch("/api/sessions/" + encodeURIComponent(currentId) + "/steer", {
     method: "POST", headers, body: JSON.stringify({ text }),
   });
-  if (res.ok) {
-    $("steer-text").value = "";
-    addSteerCard({ from: "browser", text });
-  }
+  if (res.ok) { $("steer-text").value = ""; addSteerCard({ from: "browser", text }); }
 });
 
 // --- Voice dictation (Web Speech API, feature-detected) ---
@@ -1047,7 +1116,7 @@ let dictating = false;
 function setMicIdle(title) {
   dictating = false;
   micBtn.classList.remove("recording");
-  micBtn.textContent = "🎤";
+  micBtn.innerHTML = MIC_SVG;
   micBtn.disabled = false;
   micBtn.title = title;
 }
@@ -1070,8 +1139,7 @@ function initDictation() {
 
 function startDictation() {
   const rec = new SpeechRecognitionCtor();
-  rec.continuous = false;
-  rec.interimResults = false;
+  rec.continuous = false; rec.interimResults = false;
   rec.lang = document.documentElement.lang || "en";
   rec.onresult = (ev) => {
     let finalText = "";
@@ -1083,6 +1151,7 @@ function startDictation() {
     if (finalText) {
       const sep = promptEl.value && !promptEl.value.endsWith(" ") ? " " : "";
       promptEl.value += sep + finalText;
+      autoSizePrompt();
       promptEl.focus();
     }
   };
@@ -1090,34 +1159,20 @@ function startDictation() {
     addMsg("system", "Dictation error: " + (ev.error || "unknown"));
     setMicIdle("Dictate into the composer (Web Speech API)");
   };
-  rec.onend = () => {
-    if (dictation === rec) dictation = null;
-    setMicIdle("Dictate into the composer (Web Speech API)");
-  };
-  dictation = rec;
-  dictating = true;
-  micBtn.classList.add("recording");
-  micBtn.textContent = "⏹";
+  rec.onend = () => { if (dictation === rec) dictation = null; setMicIdle("Dictate into the composer (Web Speech API)"); };
+  dictation = rec; dictating = true;
+  micBtn.classList.add("recording"); micBtn.innerHTML = STOP_SVG;
   micBtn.title = "Recording — click to stop dictation";
-  try { rec.start(); } catch (e) {
-    dictation = null;
-    setMicIdle("Dictate into the composer (Web Speech API)");
-  }
+  try { rec.start(); } catch (e) { dictation = null; setMicIdle("Dictate into the composer (Web Speech API)"); }
 }
 
 micBtn.addEventListener("click", () => {
   if (micBtn.disabled) return;
-  if (dictating && dictation) {
-    dictation.stop();
-    setMicIdle("Dictate into the composer (Web Speech API)");
-    return;
-  }
+  if (dictating && dictation) { dictation.stop(); setMicIdle("Dictate into the composer (Web Speech API)"); return; }
   startDictation();
 });
 
-$("refresh-all").addEventListener("click", () => {
-  loadSessions(); loadModelsHeader(); loadMentions(); pollBackground();
-});
+$("refresh-all").addEventListener("click", () => { loadSessions(); loadModelsHeader(); loadMentions(); pollBackground(); });
 
 initDictation();
 loadModelsHeader();

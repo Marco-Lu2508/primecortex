@@ -136,7 +136,7 @@ fn draw_header(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
     };
     let mut parts = vec![
         Span::styled(
-            " ◆ PrimeCortex ",
+            " PrimeCortex ",
             Style::new()
                 .fg(Color::Black)
                 .bg(theme::ACCENT)
@@ -151,7 +151,7 @@ fn draw_header(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
             format!("  [{}]", state.profile),
             Style::new().fg(theme::MUTED),
         ),
-        Span::raw("  "),
+        Span::styled("  │  ", Style::new().fg(theme::BORDER)),
         status,
     ];
     if !state.reasoning_effort.is_empty() {
@@ -257,7 +257,30 @@ fn draw_context_sidebar(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
         format!("Tools ({})", state.tool_names.len()),
         Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
     )));
-    for name in state.tool_names.iter().take(8) {
+    let priority = [
+        "fs.read",
+        "fs.edit",
+        "fs.write",
+        "shell.run",
+        "memory.recall",
+        "tool_search",
+        "lsp.diagnostics",
+        "todo.list",
+    ];
+    let mut shown: Vec<&str> = priority
+        .iter()
+        .copied()
+        .filter(|p| state.tool_names.iter().any(|n| n == p))
+        .collect();
+    for name in &state.tool_names {
+        if shown.len() >= 8 {
+            break;
+        }
+        if !shown.contains(&name.as_str()) {
+            shown.push(name.as_str());
+        }
+    }
+    for name in shown {
         lines.push(Line::from(Span::styled(
             format!(" · {name}"),
             Style::new().fg(theme::MUTED),
@@ -330,40 +353,44 @@ fn transcript_lines(state: &TuiState) -> Vec<Line<'static>> {
     if state.lines.is_empty() {
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
-            Span::styled(
-                "  ◆ ",
-                Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
-            ),
+            Span::raw("   "),
             Span::styled(
                 "PrimeCortex",
                 Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
             ),
+            Span::raw("  "),
             Span::styled(
-                "  ·  fast Rust coding & autonomous agent",
-                Style::new().fg(theme::MUTED),
+                if state.model.is_empty() {
+                    "terminal agent".to_owned()
+                } else {
+                    state.model.clone()
+                },
+                Style::new().fg(theme::ACCENT),
             ),
         ]));
-        lines.push(Line::from(""));
-        lines.push(Line::from(vec![
-            Span::styled(
-                "  Ask anything, edit code, or mention ",
-                Style::new().fg(theme::MUTED),
-            ),
-            Span::styled("@file", Style::new().fg(theme::ACCENT)),
-            Span::styled(" / ", Style::new().fg(theme::MUTED)),
-            Span::styled("@git-diff", Style::new().fg(theme::ACCENT)),
-            Span::styled(".", Style::new().fg(theme::MUTED)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("  Press ", Style::new().fg(theme::MUTED)),
-            Span::styled("Ctrl-K", Style::new().fg(theme::WARN)),
-            Span::styled(
-                " for Command Palette or type ",
-                Style::new().fg(theme::MUTED),
-            ),
-            Span::styled("/help", Style::new().fg(theme::WARN)),
-            Span::styled(".", Style::new().fg(theme::MUTED)),
-        ]));
+        lines.push(Line::from(Span::styled(
+            "   ─────────────────────────────────────────",
+            Style::new().fg(theme::BORDER),
+        )));
+        for (k1, d1, k2, d2) in [
+            ("Ctrl-K", "Commands   ", "Tab  ", "Sessions"),
+            ("Ctrl-T", "Thinking   ", "@file", "Attach file"),
+            ("/new  ", "New session", "/help", "Shortcuts"),
+        ] {
+            lines.push(Line::from(vec![
+                Span::raw("   "),
+                Span::styled(
+                    k1,
+                    Style::new().fg(theme::WARN).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("  {d1}  "), Style::new().fg(theme::MUTED)),
+                Span::styled(
+                    k2,
+                    Style::new().fg(theme::WARN).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("  {d2}"), Style::new().fg(theme::MUTED)),
+            ]));
+        }
         return lines;
     }
     for line in &state.lines {
