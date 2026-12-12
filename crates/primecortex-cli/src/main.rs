@@ -5526,9 +5526,16 @@ fn pilot_all_lessons(store: &primecortex_memory::MemoryStore) -> Vec<primecortex
 /// bank instances run once through the agent (same provider as the
 /// test phase) in ReadWrite mode against a per-family train store;
 /// the lessons those runs wrote are then frozen (snapshot hash
-/// logged). A family outside the test selection is trained the same
-/// way to supply the placebo arm's foreign lessons (honest
-/// placeholder when that yields none, or no foreign family exists).
+/// logged). Every train workspace is scored with the bank scorer
+/// before deletion, and episodes / verified (scorer pass) /
+/// agent_verified (clean finish with executed tools) /
+/// lessons_written are reported separately, total and per family
+/// (`train_episodes`/`train_verified`/`train_agent_verified`/
+/// `train_lessons_written`/`train_families`), so a family with 0
+/// lessons reads as what it is instead of an opaque zero. A family
+/// outside the test selection is trained the same way to supply
+/// the placebo arm's foreign lessons (honest placeholder when that
+/// yields none, or no foreign family exists).
 /// Test phase: [`primecortex_eval::suite::run_pilot_paired_budgeted`]
 /// with arms off/placebo/frozen, fresh data dir + workspace per
 /// `(arm, task, seed)` inside the runner.
@@ -5791,6 +5798,16 @@ async fn cmd_eval_bench_pilot(
     let mut budget_used: u64 = 0;
     let mut budget_exceeded = false;
     let mut train_runs = 0usize;
+    // Report honesty (pc25): episodes / verified / lessons written
+    // are counted separately (total + per family) so a `lessons=0`
+    // family is readable: `verified` = bank-scorer pass on the
+    // post-turn workspace, `agent_verified` = clean finish with
+    // executed tools (the core verified-success shape), lessons =
+    // enumerated store rows at freeze time.
+    let mut train_verified = 0usize;
+    let mut train_agent_verified = 0usize;
+    let mut train_lessons_written = 0usize;
+    let mut train_family_reports: Vec<serde_json::Value> = Vec::new();
     let mut frozen_lessons: Vec<primecortex_memory::Lesson> = Vec::new();
     let mut placebo_lessons: Vec<primecortex_memory::Lesson> = Vec::new();
 
@@ -5809,6 +5826,9 @@ async fn cmd_eval_bench_pilot(
             .filter(|t| t.family == *family && t.split == primecortex_eval::TaskSplit::Train)
             .cloned()
             .collect();
+        let mut fam_episodes = 0usize;
+        let mut fam_verified = 0usize;
+        let mut fam_agent_verified = 0usize;
         for task in &train_instances {
             let root = fam_dir.join(format!("ws-{}", task.id));
             primecortex_eval::build_seed_workspace(task, &root)
@@ -5831,9 +5851,24 @@ async fn cmd_eval_bench_pilot(
                 session_id: session_id.clone(),
             };
             let mut history: Vec<Message> = Vec::new();
-            let _outcome = agent
+            let outcome = agent
                 .run_turn(&mut history, task.prompt.clone(), &ctx)
                 .await;
+            // Report honesty (pc25): score the post-turn workspace
+            // BEFORE it is deleted below. A cheap clean episode can
+            // be verified on both axes yet write no lesson (the pc12
+            // costly gate needs a costly signal) — the split counts
+            // make a `lessons=0` family readable instead of opaque.
+            let verdict = primecortex_eval::score_task(task, &root);
+            if verdict.passed {
+                fam_verified += 1;
+            }
+            if outcome
+                .as_ref()
+                .is_ok_and(|o| o.finished_cleanly && !o.tools_run.is_empty())
+            {
+                fam_agent_verified += 1;
+            }
             let traces = recorder.finish();
             let used: u64 = traces.iter().fold(0u64, |acc, t| {
                 acc.saturating_add(t.input_tokens.unwrap_or(0))
@@ -5841,6 +5876,7 @@ async fn cmd_eval_bench_pilot(
             });
             budget_used = budget_used.saturating_add(used);
             train_runs += 1;
+            fam_episodes += 1;
             let _ = std::fs::remove_dir_all(&root);
             if pilot.budget_tokens > 0 && budget_used > pilot.budget_tokens {
                 budget_exceeded = true;
@@ -5867,12 +5903,27 @@ async fn cmd_eval_bench_pilot(
             (lessons, store_hash, complete)
         };
         notes.push(format!(
-            "train[{}]: instances={} lessons={} snapshot_hash={} enumeration_complete={fam_complete}",
+            "train[{}]: instances={} episodes={fam_episodes} verified={fam_verified} \
+             agent_verified={fam_agent_verified} lessons={} snapshot_hash={} \
+             enumeration_complete={fam_complete}",
             family.as_str(),
             train_instances.len(),
             fam_lessons.len(),
             fam_hash
         ));
+        train_verified += fam_verified;
+        train_agent_verified += fam_agent_verified;
+        train_lessons_written += fam_lessons.len();
+        train_family_reports.push(serde_json::json!({
+            "family": family.as_str(),
+            "instances": train_instances.len(),
+            "episodes": fam_episodes,
+            "verified": fam_verified,
+            "agent_verified": fam_agent_verified,
+            "lessons_written": fam_lessons.len(),
+            "snapshot_hash": fam_hash,
+            "enumeration_complete": fam_complete,
+        }));
         if !fam_complete {
             notes.push(format!(
                 "train[{}]: WARNING scope-probe enumeration did not reproduce the \
@@ -6064,6 +6115,11 @@ async fn cmd_eval_bench_pilot(
         "budget_exceeded": budget_exceeded,
         "abort_reason": budget_exceeded.then_some("budget_exceeded"),
         "train_runs": train_runs,
+        "train_episodes": train_runs,
+        "train_verified": train_verified,
+        "train_agent_verified": train_agent_verified,
+        "train_lessons_written": train_lessons_written,
+        "train_families": train_family_reports,
         "train_tokens_used": train_tokens_used,
         "train_snapshot_hash": train_snapshot_hash,
         "frozen_lessons": frozen_lessons.len(),
@@ -7180,7 +7236,52 @@ mod eval_bench_tests {
         // placeholder and the frozen store is the empty snapshot.
         assert_eq!(parsed["placebo_placeholder"], true, "{parsed}");
         assert_eq!(parsed["frozen_lessons"], 0, "{parsed}");
+        // Train report honesty (pc25): episodes / verified / lessons
+        // are counted separately, total and per family. The fake
+        // text-only provider writes nothing, so every train episode
+        // is unverified (bank scorer) and writes no lesson — the
+        // three numbers must still be present and distinct, with
+        // fam-migration-name reporting its 2 episodes explicitly.
+        assert_eq!(parsed["train_runs"], 7, "{parsed}");
+        assert_eq!(parsed["train_episodes"], 7, "{parsed}");
+        assert_eq!(parsed["train_verified"], 0, "{parsed}");
+        assert_eq!(parsed["train_agent_verified"], 0, "{parsed}");
+        assert_eq!(parsed["train_lessons_written"], 0, "{parsed}");
+        let fams = parsed["train_families"].as_array().expect("train_families");
+        assert_eq!(fams.len(), 3, "{parsed}");
+        let migration = fams
+            .iter()
+            .find(|f| f["family"] == "fam-migration-name")
+            .expect("migration family report");
+        assert_eq!(migration["instances"], 2, "{migration}");
+        assert_eq!(migration["episodes"], 2, "{migration}");
+        assert_eq!(migration["verified"], 0, "{migration}");
+        assert_eq!(migration["agent_verified"], 0, "{migration}");
+        assert_eq!(migration["lessons_written"], 0, "{migration}");
+        assert_eq!(migration["enumeration_complete"], true, "{migration}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pilot_all_lessons_enumerates_migration_scopes() {
+        // Candidate (d) elimination: a lesson actually stored with
+        // scope `migrations/**` (or `*.sql`) IS found by the pilot
+        // scope-probe enumeration and reproduces the store snapshot
+        // hash — enumeration does not lose migration lessons.
+        let store = primecortex_memory::MemoryStore::in_memory().expect("memory");
+        for scope in ["migrations/**", "*.sql"] {
+            let mut lesson = primecortex_memory::Lesson::new(
+                "distilled migration advice",
+                primecortex_memory::LessonProvenance::verified("s-enum", "s-enum", 1_700_000_000),
+            );
+            lesson.scope_glob = scope.to_owned();
+            store.upsert_lesson(&lesson).expect("upsert");
+        }
+        let enumerated = crate::pilot_all_lessons(&store);
+        assert_eq!(enumerated.len(), 2, "{enumerated:?}");
+        let store_hash = store.lesson_store_snapshot_hash().expect("store hash");
+        let enum_hash = primecortex_memory::lessons::lesson_store_snapshot_hash(&enumerated);
+        assert_eq!(enum_hash, store_hash, "enumeration reproduces the snapshot");
     }
 
     #[test]
