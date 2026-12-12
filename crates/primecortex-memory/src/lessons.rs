@@ -85,6 +85,19 @@
 //! `upsert_lesson` persists the caller's value on insert and on
 //! replace — and it rides [`lesson_content_hash`], so flipping it
 //! changes the store snapshot/config hash.
+//!
+//! ## Sub-trajectories (pc27)
+//!
+//! [`LessonProvenance::sub_trajectory`] marks a lesson mined from a
+//! verified fail→fix→pass segment inside one (possibly failed)
+//! episode. The whole-episode gate is unchanged:
+//! `verified_outcome` stays `false` for such lessons (never
+//! upgraded — the episode as a whole did not verify), and
+//! [`MemoryStore::upsert_lesson`] admits them through the
+//! `sub_trajectory` flag instead. The flag is provenance, not
+//! content: it does not ride [`lesson_content_hash`] (unlike
+//! `force`, it changes no retrieval semantics) and pre-pc27 rows
+//! read back `false` via the column default.
 
 use crate::expel::normalize_error_string;
 use crate::rank::recency_score;
@@ -137,6 +150,7 @@ CREATE TABLE IF NOT EXISTS lessons (
     injections INTEGER NOT NULL DEFAULT 0,
     probation INTEGER NOT NULL DEFAULT 1,
     force INTEGER NOT NULL DEFAULT 0,
+    sub_trajectory INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     last_used_at INTEGER NOT NULL
 );
@@ -351,6 +365,16 @@ pub struct LessonProvenance {
     pub created_at: i64,
     /// True only when the source session ended in a verified outcome.
     pub verified_outcome: bool,
+    /// True iff this lesson was mined from a verified
+    /// sub-trajectory (fail→fix→pass segment) inside a possibly
+    /// failed episode (pc27). Such lessons carry
+    /// `verified_outcome = false` — the whole episode did not
+    /// verify — and enter the store through this flag instead
+    /// (see module docs "Sub-trajectories").
+    /// `#[serde(default)]` keeps pre-pc27 serialized provenances
+    /// deserializing as `false`.
+    #[serde(default)]
+    pub sub_trajectory: bool,
 }
 
 impl LessonProvenance {
@@ -366,6 +390,27 @@ impl LessonProvenance {
             source_session: source_session.into(),
             created_at,
             verified_outcome: true,
+            sub_trajectory: false,
+        }
+    }
+
+    /// Provenance for a verified sub-trajectory mined from a
+    /// (possibly failed) episode (pc27): `verified_outcome` stays
+    /// `false` — the whole-episode gate is unchanged — and the
+    /// store's write gate admits the lesson through this flag
+    /// instead (see module docs "Sub-trajectories").
+    #[must_use]
+    pub fn sub_trajectory(
+        trace_ref: impl Into<String>,
+        source_session: impl Into<String>,
+        created_at: i64,
+    ) -> Self {
+        Self {
+            trace_ref: trace_ref.into(),
+            source_session: source_session.into(),
+            created_at,
+            verified_outcome: false,
+            sub_trajectory: true,
         }
     }
 }
@@ -525,6 +570,7 @@ fn row_to_lesson(row: &rusqlite::Row<'_>) -> rusqlite::Result<Lesson> {
             source_session: row.get(6)?,
             verified_outcome: row.get::<_, i64>(7)? != 0,
             created_at: row.get(8)?,
+            sub_trajectory: row.get::<_, i64>(16)? != 0,
         },
         helpful: row.get(9)?,
         harmful: row.get(10)?,
@@ -538,7 +584,7 @@ fn row_to_lesson(row: &rusqlite::Row<'_>) -> rusqlite::Result<Lesson> {
 
 const LESSON_COLUMNS: &str = "id, text, scope_glob, trigger, error_signature, \
     trace_ref, source_session, verified_outcome, provenance_created_at, \
-    helpful, harmful, injections, probation, created_at, last_used_at, force";
+    helpful, harmful, injections, probation, created_at, last_used_at, force, sub_trajectory";
 
 /// Add the pc24 `force` column to a pre-existing `lessons` table that
 /// predates it (existing rows read back `force = false` via the
@@ -571,8 +617,36 @@ pub(crate) fn ensure_lesson_force_column(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Add the pc27 `sub_trajectory` provenance column to a pre-existing
+/// `lessons` table that predates it (existing rows read back
+/// `sub_trajectory = false` via the column default). Same
+/// idempotent `PRAGMA table_info` discovery as
+/// [`ensure_lesson_force_column`]; a missing table is left alone:
+/// the schema batch on open creates it with the column.
+pub(crate) fn ensure_lesson_sub_trajectory_column(conn: &Connection) -> Result<()> {
+    use std::collections::HashSet;
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(lessons)")
+        .map_err(storage)?;
+    let cols: HashSet<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(storage)?
+        .collect::<std::result::Result<_, _>>()
+        .map_err(storage)?;
+    drop(stmt);
+    if !cols.is_empty() && !cols.contains("sub_trajectory") {
+        conn.execute(
+            "ALTER TABLE lessons ADD COLUMN sub_trajectory INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(storage)?;
+    }
+    Ok(())
+}
+
 fn load_all_lessons(conn: &Connection) -> Result<Vec<Lesson>> {
     ensure_lesson_force_column(conn)?;
+    ensure_lesson_sub_trajectory_column(conn)?;
     let sql = format!("SELECT {LESSON_COLUMNS} FROM lessons ORDER BY id");
     let mut stmt = conn.prepare(&sql).map_err(storage)?;
     let rows = stmt.query_map([], row_to_lesson).map_err(storage)?;
@@ -687,7 +761,12 @@ impl MemoryStore {
     /// `verified_outcome` is rejected with
     /// [`PrimeCortexError::InvalidInput`] — unverified sessions cannot
     /// write lessons (Q6.7), and a rejected write is an error, never a
-    /// silent no-op or a downgrade. Empty text is rejected the same way.
+    /// silent no-op or a downgrade. pc27 exception: a lesson whose
+    /// provenance is `sub_trajectory` (verified fail→fix→pass
+    /// segment, whole-episode `verified_outcome` still `false`) is
+    /// admitted through that flag instead — the whole-episode gate
+    /// itself is unchanged (see module docs "Sub-trajectories").
+    /// Empty text is rejected the same way.
     ///
     /// Store-owned fields (see module docs): insert forces counters to
     /// zero and `probation = true`; replace by id preserves counters,
@@ -698,7 +777,7 @@ impl MemoryStore {
     /// normalization stores as `None`). Zero timestamps default to the
     /// provenance instant / now. The whole write is one transaction.
     pub fn upsert_lesson(&self, lesson: &Lesson) -> Result<String> {
-        if !lesson.provenance.verified_outcome {
+        if !lesson.provenance.verified_outcome && !lesson.provenance.sub_trajectory {
             return Err(PrimeCortexError::InvalidInput(format!(
                 "lesson refused: provenance is not verified_outcome \
                  (trace_ref={:?}, source_session={:?}); \
@@ -725,6 +804,7 @@ impl MemoryStore {
         };
         let trigger = lesson.trigger.as_str();
         ensure_lesson_force_column(self.conn())?;
+        ensure_lesson_sub_trajectory_column(self.conn())?;
         self.with_tx(|conn| {
             // (probation, created_at, last_used_at) of an existing row.
             let existing: Option<(i64, i64, i64)> = conn
@@ -745,9 +825,9 @@ impl MemoryStore {
                     conn.execute(
                         "UPDATE lessons SET text = ?1, scope_glob = ?2, trigger = ?3, \
                          error_signature = ?4, trace_ref = ?5, source_session = ?6, \
-                         verified_outcome = 1, provenance_created_at = ?7, last_used_at = ?8, \
-                         force = ?9 \
-                         WHERE id = ?10",
+                         verified_outcome = ?7, provenance_created_at = ?8, last_used_at = ?9, \
+                         force = ?10, sub_trajectory = ?11 \
+                         WHERE id = ?12",
                         params![
                             lesson.text,
                             scope_glob,
@@ -755,9 +835,11 @@ impl MemoryStore {
                             error_signature,
                             lesson.provenance.trace_ref,
                             lesson.provenance.source_session,
+                            i64::from(lesson.provenance.verified_outcome),
                             lesson.provenance.created_at,
                             new_last_used,
                             i64::from(lesson.force),
+                            i64::from(lesson.provenance.sub_trajectory),
                             id,
                         ],
                     )
@@ -785,7 +867,7 @@ impl MemoryStore {
                     conn.execute(
                         &format!(
                             "INSERT INTO lessons ({LESSON_COLUMNS}) \
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, 0, 0, 0, 1, ?9, ?10, ?11)"
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 0, 0, 1, ?10, ?11, ?12, ?13)"
                         ),
                         params![
                             id,
@@ -795,10 +877,12 @@ impl MemoryStore {
                             error_signature,
                             lesson.provenance.trace_ref,
                             lesson.provenance.source_session,
+                            i64::from(lesson.provenance.verified_outcome),
                             provenance_created,
                             created_eff,
                             last_used,
                             i64::from(lesson.force),
+                            i64::from(lesson.provenance.sub_trajectory),
                         ],
                     )
                     .map_err(storage)?;
@@ -811,6 +895,7 @@ impl MemoryStore {
     /// Fetch one lesson by id.
     pub fn get_lesson(&self, id: &str) -> Result<Option<Lesson>> {
         ensure_lesson_force_column(self.conn())?;
+        ensure_lesson_sub_trajectory_column(self.conn())?;
         let sql = format!("SELECT {LESSON_COLUMNS} FROM lessons WHERE id = ?1");
         let row = self
             .conn()
@@ -942,6 +1027,7 @@ impl MemoryStore {
     ) -> Result<Lesson> {
         let now = chrono::Utc::now().timestamp();
         ensure_lesson_force_column(self.conn())?;
+        ensure_lesson_sub_trajectory_column(self.conn())?;
         self.with_tx(|conn| {
             let current: Option<(String, i64, i64, i64, i64)> = conn
                 .query_row(
@@ -1707,6 +1793,113 @@ mod tests {
         );
         let hits = store.lessons_for_scope("anything.rs").expect("scope query");
         assert_eq!(hits.len(), 1, "legacy lesson retrievable: {hits:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sub_trajectory_lesson_writes_without_verified_outcome() {
+        let store = MemoryStore::in_memory().expect("store");
+        let mut sub = Lesson::new(
+            "after exit 1 from cargo test, run fs.write on the fixed path and rerun",
+            LessonProvenance::sub_trajectory("t-sub", "s-sub", BASE),
+        );
+        sub.scope_glob = "subtraj/**".to_owned();
+        sub.trigger = LessonTrigger::OnFailure;
+        sub.error_signature = Some("check failed: subtraj state broken".to_owned());
+        let id = store
+            .upsert_lesson(&sub)
+            .expect("sub-trajectory provenance admits the write");
+        let stored = store.get_lesson(&id).expect("get").expect("stored");
+        assert!(stored.provenance.sub_trajectory, "flag persisted");
+        assert!(
+            !stored.provenance.verified_outcome,
+            "whole-episode gate unchanged: verified_outcome stays false"
+        );
+        assert_eq!(stored.trigger, LessonTrigger::OnFailure);
+        assert_eq!(
+            stored.error_signature.as_deref(),
+            Some("check failed subtraj state broken")
+        );
+        // The whole-episode twin: verified_sub must not upgrade.
+        let mut plain = Lesson::new(
+            "plain unverified text",
+            LessonProvenance::sub_trajectory("t", "s", BASE),
+        );
+        plain.provenance.sub_trajectory = false;
+        assert!(
+            store.upsert_lesson(&plain).is_err(),
+            "neither flag -> still rejected"
+        );
+        // Retry through the public helper: verified_outcome false.
+        let via_helper = Lesson::new(
+            "helper sub lesson",
+            LessonProvenance::sub_trajectory("t2", "s2", BASE),
+        );
+        assert!(!via_helper.provenance.verified_outcome);
+        assert!(via_helper.provenance.sub_trajectory);
+    }
+
+    #[test]
+    fn old_schema_lessons_table_gains_sub_trajectory_column_on_open() {
+        let dir =
+            std::env::temp_dir().join(format!("pc27-old-subtraj-schema-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        let path = dir.join("memory.db");
+        {
+            let conn = rusqlite::Connection::open(&path).expect("raw conn");
+            conn.execute_batch(
+                "CREATE TABLE lessons (
+                    id TEXT PRIMARY KEY,
+                    text TEXT NOT NULL,
+                    scope_glob TEXT NOT NULL DEFAULT '',
+                    trigger TEXT NOT NULL DEFAULT 'task_start',
+                    error_signature TEXT,
+                    trace_ref TEXT NOT NULL DEFAULT '',
+                    source_session TEXT NOT NULL DEFAULT '',
+                    verified_outcome INTEGER NOT NULL DEFAULT 0,
+                    provenance_created_at INTEGER NOT NULL DEFAULT 0,
+                    helpful INTEGER NOT NULL DEFAULT 0,
+                    harmful INTEGER NOT NULL DEFAULT 0,
+                    injections INTEGER NOT NULL DEFAULT 0,
+                    probation INTEGER NOT NULL DEFAULT 1,
+                    force INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    last_used_at INTEGER NOT NULL
+                );",
+            )
+            .expect("old lessons DDL");
+            conn.execute(
+                "INSERT INTO lessons (id, text, scope_glob, trigger, trace_ref, \
+                 source_session, verified_outcome, provenance_created_at, probation, \
+                 created_at, last_used_at) \
+                 VALUES ('lesson-old27', 'legacy advice', '', 'task_start', 't', 's', 1, \
+                 ?1, 1, ?1, ?1)",
+                params![BASE],
+            )
+            .expect("legacy row");
+        }
+        let store = MemoryStore::open(&path).expect("open legacy db");
+        let row = store
+            .get_lesson("lesson-old27")
+            .expect("get legacy")
+            .expect("legacy row survives");
+        assert!(
+            !row.provenance.sub_trajectory,
+            "legacy row reads sub_trajectory=false via column default"
+        );
+        assert!(row.provenance.verified_outcome);
+        // And a new sub-trajectory row round-trips through the
+        // migrated table.
+        let mut sub = Lesson::new(
+            "migrated sub lesson",
+            LessonProvenance::sub_trajectory("t3", "s3", BASE),
+        );
+        sub.scope_glob = "x/**".to_owned();
+        let id = store.upsert_lesson(&sub).expect("sub write");
+        let back = store.get_lesson(&id).expect("get").expect("round-trip");
+        assert!(back.provenance.sub_trajectory);
+        assert!(!back.provenance.verified_outcome);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

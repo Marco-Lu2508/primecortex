@@ -117,6 +117,19 @@
 //! the triggering path alone never counts as followed. Costly-success
 //! reflections distil verified lessons back into the store — except
 //! episodes whose mutating calls touched test/verifier files.
+//! Verified sub-trajectories (pc27, Opus Runde 6 Q3 step 1): a
+//! check that fails, then — after at least one changing call —
+//! passes again inside the SAME turn (same check tool + program,
+//! pass proven by the tool's own exit signal, never by the model)
+//! is mined as a narrow `on_failure` lesson even when the episode
+//! as a whole failed: trigger `on_failure`, signature = the first
+//! failure's normalized error, scope from the affected paths, text
+//! = the changing calls' excerpt (≤600 chars, trace-arm shape).
+//! Provenance is `sub_trajectory` with `verified_outcome` still
+//! `false` — the whole-episode gate and the turn's own outcome
+//! label are unchanged (no success pooling from a sub-pass).
+//! Coverage floor: a task family with ≥5 mining attempts and zero
+//! verified sub-lessons warns once per qualifying turn on stderr.
 //! Lesson store modes + frozen measurements (Opus Runde 3, Punkte
 //! 1+5): [`AgentConfig::lesson_store_mode`] gates every lesson path
 //! — `Off` injects/attributes/writes nothing (empty-store arm),
@@ -2457,6 +2470,534 @@ fn write_distilled_lesson(
     let _ = guard.upsert_lesson(&lesson);
 }
 
+/// Hard cap on one mined sub-trajectory lesson's text, in Unicode
+/// scalar characters (pc27 — mirrors the trace-arm excerpt cap,
+/// `TRACE_EXCERPT_CHAR_CAP = 600` in primecortex-eval, which core
+/// cannot import): the changing calls' excerpt, never the full
+/// transcript.
+const SUB_TRAJECTORY_EXCERPT_CHAR_CAP: usize = 600;
+
+/// Coverage floor (pc27): a task family whose mining attempts reach
+/// this count without ever producing a verified sub-lesson warns
+/// once per qualifying turn (see [`mine_sub_trajectories`]).
+const SUB_TRAJECTORY_COVERAGE_MIN_ATTEMPTS: usize = 5;
+
+/// Verify-family programs of a `shell.run` command (pc27 check
+/// identity): argv[0]'s file name (and the grandchild for the
+/// `cargo <subcommand>` shape) classify the check. Narrow on
+/// purpose — a check the miner cannot name is never mined.
+fn shell_check_programs(command: &str) -> Vec<String> {
+    let mut tokens = command.split_whitespace();
+    let first = tokens.next().unwrap_or_default();
+    if first.is_empty() {
+        return Vec::new();
+    }
+    let program = first
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(first)
+        .to_ascii_lowercase();
+    let mut out = vec![program.clone()];
+    if program == "cargo"
+        && let Some(sub) = tokens.next()
+    {
+        out.push(format!("cargo {}", sub.to_ascii_lowercase()));
+    }
+    out
+}
+
+/// Whether a tool name/command pair counts as a CHECK for
+/// sub-trajectory mining (pc27): the shell exit-code family
+/// (`shell.run`, `code.exec`, PTY shell) plus tools whose name
+/// contains `verify`/`check`/`test`/`lint`. The PASS signal is
+/// always the tool's own result payload (see
+/// [`subtraj_check_signal`]), never the model's say-so.
+fn is_check_tool(name: &str, arguments: &serde_json::Value) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower == "shell.run" || lower == "code.exec" || lower.starts_with("shell.") {
+        return true;
+    }
+    lower.contains("verify")
+        || lower.contains("check")
+        || lower.contains("test")
+        || lower.contains("lint")
+        || shell_check_programs(&arg_command(arguments))
+            .iter()
+            .any(|p| {
+                p == "cargo test"
+                    || p == "cargo clippy"
+                    || p == "cargo check"
+                    || p == "cargo build"
+                    || p.ends_with("test")
+                    || p.ends_with("clippy")
+            })
+}
+
+/// First `command`/`cmd` string argument of a call (one level —
+/// check commands are flat shell invocations by construction).
+fn arg_command(arguments: &serde_json::Value) -> String {
+    let Some(map) = arguments.as_object() else {
+        return String::new();
+    };
+    for key in ["command", "cmd"] {
+        if let Some(serde_json::Value::String(s)) = map.get(key) {
+            return s.clone();
+        }
+    }
+    String::new()
+}
+
+/// The check verdict a tool result carries (pc27): `Some(true)` =
+/// pass, `Some(false)` = fail, `None` = NO signal (an unknown
+/// result shape never counts as a pass). Signal rules, documented
+/// and deliberately narrow:
+/// - an enclosing `is_error` result is a fail (the dispatch
+///   itself failed — denied/blocked/unknown tool), never a pass;
+/// - a JSON object with a numeric `exit_code` (the `shell.run` /
+///   `code.exec` envelope): `0` passes, any other value fails,
+///   a `timed_out` flag fails regardless;
+/// - a JSON object with a boolean `passed`/`success` field:
+///   that boolean is the verdict;
+/// - anything else: no signal (see the module docs — an ordinary
+///   successful read/fs call is NOT a check pass).
+fn subtraj_check_signal(is_error: bool, content: &serde_json::Value) -> Option<bool> {
+    if is_error {
+        return Some(false);
+    }
+    let map = content.as_object()?;
+    if map.get("timed_out").and_then(|v| v.as_bool()) == Some(true) {
+        return Some(false);
+    }
+    if let Some(code) = map.get("exit_code").and_then(|v| v.as_i64()) {
+        return Some(code == 0);
+    }
+    for key in ["passed", "success"] {
+        if let Some(verdict) = map.get(key).and_then(|v| v.as_bool()) {
+            return Some(verdict);
+        }
+    }
+    None
+}
+
+/// Whether a call CHANGES something for sub-trajectory purposes
+/// (pc27): a mutating-class call — a write/edit tool
+/// ([`is_mutating_tool_name`]), a shell/code/pty call (which may
+/// mutate through its command), or a tool whose own definition
+/// declares `mutates` — that is not itself a check call. Pure
+/// reads never count as the fix: the segment must contain a call
+/// that could have changed the checked state, which is what "the
+/// agent changed something" means mechanically here. (Shell
+/// verification commands are checks, not changes; a non-check
+/// shell command between fail and pass counts as changing.)
+fn subtraj_is_changing_call(
+    name: &str,
+    arguments: &serde_json::Value,
+    def_mutates: Option<bool>,
+) -> bool {
+    if is_check_tool(name, arguments) {
+        return false;
+    }
+    if is_mutating_tool_name(name) {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower == "shell.run" || lower == "code.exec" || lower.starts_with("shell.") {
+        return true;
+    }
+    def_mutates == Some(true)
+}
+
+/// One-line excerpt line for a call (pc27, trace-arm shape):
+/// `name target-path[: command] → ok|error: <result first line>`,
+/// truncated; file contents and full tool outputs never enter.
+/// Same anti-leak rules as the trace arm in primecortex-eval
+/// (which core cannot import — mirrored here).
+fn subtraj_excerpt_line(
+    name: &str,
+    arguments: &serde_json::Value,
+    cwd: &str,
+    is_error: bool,
+    result_summary: &str,
+) -> String {
+    let mut line = name.to_owned();
+    let paths = lesson_target_paths(arguments, cwd);
+    if let Some(path) = paths.first() {
+        line.push(' ');
+        line.push_str(path);
+    }
+    let command = arg_command(arguments);
+    if !command.is_empty() {
+        line.push_str(": ");
+        line.push_str(
+            &command
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or_default()
+                .chars()
+                .take(140)
+                .collect::<String>(),
+        );
+    } else if paths.is_empty()
+        && let Some(map) = arguments.as_object()
+        && !map.is_empty()
+    {
+        let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        line.push_str(&format!(" {{{}}}", keys.join(",")));
+    }
+    line.push_str(if is_error {
+        " → error: "
+    } else {
+        " → ok: "
+    });
+    line.push_str(result_summary);
+    line.chars().take(200).collect()
+}
+
+/// One-line result summary for an excerpt line (pc27, trace-arm
+/// shape): first non-empty line of a string payload (or of a
+/// well-known string field), else compact JSON — always truncated.
+fn subtraj_result_summary(content: &serde_json::Value) -> String {
+    let first_line = |s: &str| -> String {
+        s.lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or_default()
+            .chars()
+            .take(160)
+            .collect()
+    };
+    match content {
+        serde_json::Value::String(s) => first_line(s),
+        serde_json::Value::Object(map) => {
+            for key in ["output", "stdout", "stderr", "text", "message", "error"] {
+                if let Some(serde_json::Value::String(s)) = map.get(key) {
+                    let line = first_line(s);
+                    if !line.is_empty() {
+                        return line;
+                    }
+                }
+            }
+            content.to_string().chars().take(160).collect()
+        }
+        other => other.to_string().chars().take(160).collect(),
+    }
+}
+
+/// One verified sub-trajectory segment mined from the turn slice
+/// (pc27): first check failure → changing calls → same-check pass.
+struct SubTrajectory {
+    /// Normalized error signature of the FIRST failure (pc12 rule).
+    signature: String,
+    /// Scope glob derived from the segment's affected paths (the
+    /// first failure's + the fix calls' target paths).
+    scope_glob: String,
+    /// Excerpt of the changing calls between fail and pass
+    /// (≤ [`SUB_TRAJECTORY_EXCERPT_CHAR_CAP`] chars).
+    text: String,
+}
+
+/// Mine verified sub-trajectories from one turn slice (pc27,
+/// Opus Runde 6 Q3 step 1). Pattern, exactly: within the turn
+/// slice (from the last user message), a CHECK call (see
+/// [`is_check_tool`]) whose result carries a fail signal
+/// ([`subtraj_check_signal`] `Some(false)` — a tool error or a
+/// non-zero exit) is followed, later in the same slice, by a PASS
+/// signal (`Some(true)`) of the SAME check — same tool name and
+/// same command program (see [`shell_check_programs`]) — with at
+/// least one CHANGING call (mutating-class, non-check — see
+/// [`subtraj_is_changing_call`]) strictly between them. Each such
+/// segment yields one [`SubTrajectory`]: signature = the first
+/// failure's normalized error (pc12 [`normalize_error_string`]),
+/// scope from the segment's affected paths
+/// ([`lesson_scope_from_touched`]), text = the changing calls'
+/// excerpt capped at 600 chars. Segments are mined in order and
+/// never overlap: after a pass closes a segment, scanning resumes
+/// after it; a check that fails again opens a fresh segment.
+/// Segments without any changing call, and checks with no later
+/// same-check pass, mine NOTHING (hard gate — no model judgment
+/// is consulted anywhere in this fn).
+fn mine_sub_trajectories(
+    history: &[Message],
+    cwd: &str,
+    defs: &std::collections::HashMap<String, bool>,
+) -> Vec<SubTrajectory> {
+    let start = history
+        .iter()
+        .rposition(|m| m.role == Role::User)
+        .unwrap_or(0);
+    let slice = &history[start..];
+    // Flatten to (call, result) pairs in transcript order; a call
+    // without a recorded result (never dispatched) cannot open or
+    // close a segment.
+    let mut results: std::collections::HashMap<String, (bool, &serde_json::Value)> =
+        std::collections::HashMap::new();
+    for message in slice {
+        for part in &message.content {
+            if let ContentPart::ToolResult {
+                tool_call_id,
+                content,
+                is_error,
+                ..
+            } = part
+            {
+                results
+                    .entry(tool_call_id.clone())
+                    .or_insert((*is_error, content));
+            }
+        }
+    }
+    struct CallRow<'a> {
+        name: &'a str,
+        arguments: &'a serde_json::Value,
+        is_error: bool,
+        content: &'a serde_json::Value,
+        check: bool,
+        check_key: String,
+        signal: Option<bool>,
+        def_mutates: Option<bool>,
+    }
+    let mut rows: Vec<CallRow<'_>> = Vec::new();
+    for message in slice {
+        for part in &message.content {
+            if let ContentPart::ToolCall {
+                id,
+                name,
+                arguments,
+            } = part
+                && let Some((is_error, content)) = results.get(id)
+            {
+                let check = is_check_tool(name, arguments);
+                let programs = shell_check_programs(&arg_command(arguments));
+                let check_key = format!("{}|{}", name.to_ascii_lowercase(), programs.join(","));
+                rows.push(CallRow {
+                    name,
+                    arguments,
+                    is_error: *is_error,
+                    content,
+                    check,
+                    check_key,
+                    signal: subtraj_check_signal(*is_error, content),
+                    def_mutates: defs.get(&name.to_ascii_lowercase()).copied(),
+                });
+            }
+        }
+    }
+    let mut out: Vec<SubTrajectory> = Vec::new();
+    let mut i = 0usize;
+    while i < rows.len() {
+        let fail = &rows[i];
+        if !fail.check || fail.signal != Some(false) {
+            i += 1;
+            continue;
+        }
+        // Raw signature text of this first failure.
+        let raw_error = tool_content_error_text(fail.content);
+        let signature = primecortex_memory::expel::normalize_error_string(&raw_error);
+        if signature.is_empty() {
+            i += 1;
+            continue;
+        }
+        let fail_key = fail.check_key.clone();
+        // Scan forward for the same-check pass with ≥1 changing call.
+        let mut pass_idx: Option<usize> = None;
+        let mut changing: Vec<usize> = Vec::new();
+        for (j, row) in rows.iter().enumerate().skip(i + 1) {
+            if row.check && row.check_key == fail_key && row.signal == Some(true) {
+                pass_idx = Some(j);
+                break;
+            }
+            if subtraj_is_changing_call(row.name, row.arguments, row.def_mutates) {
+                changing.push(j);
+            }
+        }
+        let Some(pass) = pass_idx else {
+            // No later same-check pass: mine nothing for this fail;
+            // a later fail of the same check may still open a
+            // segment, so advance by one (never skip blindly).
+            i += 1;
+            continue;
+        };
+        if changing.is_empty() {
+            // Pass without any change in between: not a fix — mine
+            // nothing, and resume after the pass.
+            i = pass + 1;
+            continue;
+        }
+        let mut affected: Vec<String> = Vec::new();
+        for idx in std::iter::once(i).chain(changing.iter().copied()) {
+            for path in lesson_target_paths(rows[idx].arguments, cwd) {
+                if !affected.contains(&path) {
+                    affected.push(path);
+                }
+            }
+        }
+        let mut lines: Vec<String> = Vec::new();
+        for &idx in &changing {
+            let row = &rows[idx];
+            let line = subtraj_excerpt_line(
+                row.name,
+                row.arguments,
+                cwd,
+                row.is_error,
+                &subtraj_result_summary(row.content),
+            );
+            let line = line.trim().to_owned();
+            if !line.is_empty() && !lines.contains(&line) {
+                lines.push(line);
+            }
+        }
+        let text: String = lines
+            .join("\n")
+            .chars()
+            .take(SUB_TRAJECTORY_EXCERPT_CHAR_CAP)
+            .collect();
+        if !text.trim().is_empty() {
+            out.push(SubTrajectory {
+                signature,
+                scope_glob: lesson_scope_from_touched(&affected),
+                text,
+            });
+        }
+        i = pass + 1;
+    }
+    out
+}
+
+/// Coverage-floor note (pc27): true when the turn's task family
+/// has ≥ [`SUB_TRAJECTORY_COVERAGE_MIN_ATTEMPTS`] mining attempts
+/// and still zero verified sub-lessons, so the post-turn pass
+/// warns once on stderr. Honest-minimal accounting (no new
+/// schema): an "attempt" is one failed check call in the turn
+/// slice (see [`subtraj_failed_check_count`]); the family is the
+/// turn's expel task slug — a turn that mined nothing after ≥5
+/// failed checks, with zero sub-trajectory lessons stored for
+/// that slug's scope probe, reports the floor. This fn only
+/// decides; the caller renders the note.
+fn subtraj_coverage_note(
+    failed_checks: usize,
+    mined: usize,
+    stored_sub_lessons_for_slug: usize,
+) -> bool {
+    failed_checks >= SUB_TRAJECTORY_COVERAGE_MIN_ATTEMPTS
+        && mined == 0
+        && stored_sub_lessons_for_slug == 0
+}
+
+/// Count failed check calls in the turn slice (pc27 coverage
+/// input): check calls whose result carries a fail signal.
+fn subtraj_failed_check_count(history: &[Message]) -> usize {
+    let start = history
+        .iter()
+        .rposition(|m| m.role == Role::User)
+        .unwrap_or(0);
+    let mut results: std::collections::HashMap<String, (bool, &serde_json::Value)> =
+        std::collections::HashMap::new();
+    for message in &history[start..] {
+        for part in &message.content {
+            if let ContentPart::ToolResult {
+                tool_call_id,
+                content,
+                is_error,
+                ..
+            } = part
+            {
+                results
+                    .entry(tool_call_id.clone())
+                    .or_insert((*is_error, content));
+            }
+        }
+    }
+    let mut count = 0usize;
+    for message in &history[start..] {
+        for part in &message.content {
+            if let ContentPart::ToolCall {
+                id,
+                name,
+                arguments,
+            } = part
+                && is_check_tool(name, arguments)
+                && let Some((is_error, content)) = results.get(id)
+                && subtraj_check_signal(*is_error, content) == Some(false)
+            {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Persist mined sub-trajectories as narrow lessons (pc27 write
+/// path): trigger `on_failure`, signature = the segment's
+/// normalized first-failure signature, scope from the segment's
+/// affected paths, text = the changing calls' excerpt. Provenance
+/// is [`LessonProvenance::sub_trajectory`] — `verified_outcome`
+/// stays `false`; the store admits the row through the sub flag
+/// (the whole-episode gate is unchanged). Episodes whose mutating
+/// calls touched test/verifier files write NOTHING (same
+/// instrument-editing refusal as [`write_distilled_lesson`]).
+/// Dedup: an identical (scope, signature, normalized text) lesson
+/// already stored is not rewritten. Best effort throughout.
+/// Returns the number of lessons actually written.
+fn write_sub_trajectory_lessons(
+    profile_store: Option<&Arc<std::sync::Mutex<primecortex_memory::MemoryStore>>>,
+    lesson_store_mode: LessonStoreMode,
+    session_id: &str,
+    cwd: &str,
+    history: &[Message],
+    segments: &[SubTrajectory],
+) -> usize {
+    if !lesson_store_mode.allows_writes() || segments.is_empty() {
+        return 0;
+    }
+    let mutating = episode_mutating_touched_paths(history, cwd);
+    if mutating.iter().any(|p| path_is_test_or_verifier(p))
+        && !prompt_explicitly_requests_tests(history)
+    {
+        return 0;
+    }
+    let Some(store) = profile_store else {
+        return 0;
+    };
+    let Ok(guard) = store.lock() else {
+        return 0;
+    };
+    let now = chrono::Utc::now().timestamp();
+    let mut written = 0usize;
+    for segment in segments {
+        let normalized_new = primecortex_memory::normalize_text(&segment.text);
+        let duplicate = guard
+            .lessons_for_error(&segment.signature)
+            .map(|hits| {
+                hits.iter().any(|l| {
+                    l.trigger == primecortex_memory::LessonTrigger::OnFailure
+                        && l.scope_glob == segment.scope_glob
+                        && primecortex_memory::normalize_text(&l.text) == normalized_new
+                })
+            })
+            .unwrap_or(false);
+        if duplicate {
+            continue;
+        }
+        let mut lesson = primecortex_memory::Lesson::new(
+            segment.text.clone(),
+            primecortex_memory::LessonProvenance::sub_trajectory(
+                session_id.to_owned(),
+                session_id.to_owned(),
+                now,
+            ),
+        );
+        lesson.scope_glob = segment.scope_glob.clone();
+        lesson.trigger = primecortex_memory::LessonTrigger::OnFailure;
+        lesson.error_signature = Some(segment.signature.clone());
+        if guard.upsert_lesson(&lesson).is_ok() {
+            written += 1;
+        }
+    }
+    written
+}
+
 /// Lesson attribution at turn end (pc16): for every lesson REALLY
 /// rendered this turn (`sent_at_call` set — budget-dropped, stale
 /// and probation-withheld lessons never reach here), call
@@ -2622,6 +3163,7 @@ async fn run_learning_after_turn(
     lesson_call_log: Vec<String>,
     lesson_store_mode: LessonStoreMode,
     costly_success_p50_override: Option<usize>,
+    tool_defs_mutates: std::collections::HashMap<String, bool>,
 ) {
     if signal.cancelled {
         return;
@@ -2748,6 +3290,58 @@ async fn run_learning_after_turn(
     )
     .await;
     expel_and_curate_after_turn(profile_store.as_ref(), &history, &cwd, label, &signal).await;
+    // pc27 sub-trajectory mining: runs on EVERY label (a failed or
+    // neutral episode may still hold a verified fail→fix→pass
+    // segment). It never relabels the turn: `label` above (and the
+    // pool write inside `expel_and_curate_after_turn`) stay
+    // untouched — no success pooling from a sub-pass. Cancelled
+    // turns never reach here (`signal.cancelled` returned early).
+    let segments = mine_sub_trajectories(&history, &cwd, &tool_defs_mutates);
+    let written_sub = write_sub_trajectory_lessons(
+        profile_store.as_ref(),
+        lesson_store_mode,
+        &session_id,
+        &cwd,
+        &history,
+        &segments,
+    );
+    if written_sub > 0 {
+        eprintln!(
+            "primecortex: sub-trajectory lessons mined: {written_sub} \
+             (session {session_id}, episode label remains {label})"
+        );
+    }
+    // pc27 coverage floor: ≥5 failed checks in this turn's family
+    // (the expel task slug), nothing mined, and no sub-lesson
+    // stored for the slug — warn once per qualifying turn.
+    let failed_checks = subtraj_failed_check_count(&history);
+    if failed_checks >= SUB_TRAJECTORY_COVERAGE_MIN_ATTEMPTS && written_sub == 0 {
+        let slug = expel_task_slug(&history, &cwd);
+        let stored_sub = profile_store
+            .as_ref()
+            .and_then(|store| store.lock().ok())
+            .map(|guard| {
+                guard
+                    .lessons_for_scope("lesson-probe.rs")
+                    .map(|hits| {
+                        hits.iter()
+                            .filter(|l| {
+                                l.provenance.sub_trajectory
+                                    && l.provenance.source_session == session_id
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        if subtraj_coverage_note(failed_checks, written_sub, stored_sub) {
+            eprintln!(
+                "primecortex: WARN sub-trajectory coverage floor: task family \
+                 {slug} had {failed_checks} failed check(s) this turn and mined \
+                 0 verified sub-lessons (floor {SUB_TRAJECTORY_COVERAGE_MIN_ATTEMPTS} attempts)"
+            );
+        }
+    }
 }
 
 /// Playbook counter attribution: verified-success turns bump
@@ -5539,6 +6133,16 @@ impl Agent {
         let lesson_call_log = lesson_call_log.to_vec();
         let lesson_store_mode = self.cfg.lesson_store_mode;
         let costly_success_p50_override = self.cfg.costly_success_p50_override;
+        // pc27: tool-definition `mutates` bits for the miner's
+        // changing-call classification (built once per turn here,
+        // moved into the learning pass; definitions are static
+        // per agent).
+        let tool_defs_mutates: std::collections::HashMap<String, bool> = self
+            .tools
+            .definitions()
+            .into_iter()
+            .map(|d| (d.name.to_ascii_lowercase(), d.mutates))
+            .collect();
         if self.cfg.reflect_async {
             tokio::spawn(async move {
                 use futures::FutureExt as _;
@@ -5559,6 +6163,7 @@ impl Agent {
                     lesson_call_log,
                     lesson_store_mode,
                     costly_success_p50_override,
+                    tool_defs_mutates,
                 );
                 if std::panic::AssertUnwindSafe(fut)
                     .catch_unwind()
@@ -5590,6 +6195,7 @@ impl Agent {
             lesson_call_log,
             lesson_store_mode,
             costly_success_p50_override,
+            tool_defs_mutates,
         )
         .await;
     }
@@ -13290,6 +13896,341 @@ mod tests {
         assert_eq!(bash, ["shell.run"]);
         // Input registry untouched by construction-time filtering.
         assert!(builtins.contains("code.exec"));
+    }
+
+    // --- pc27: verified sub-trajectory mining (fake providers only) ---
+
+    /// Fake check tool: reads a marker file's state from the
+    /// workspace — `subtraj/state.txt` holds `fail` (exit 1) or
+    /// `pass` (exit 0). Mirrors the `shell.run` envelope
+    /// (`ToolOutput::ok` with a numeric `exit_code`) without any
+    /// real subprocess or approval gate.
+    struct FakeSubtrajCheckTool;
+    #[async_trait::async_trait]
+    impl primecortex_tools::Tool for FakeSubtrajCheckTool {
+        fn definition(&self) -> primecortex_types::ToolDefinition {
+            primecortex_types::ToolDefinition {
+                name: "shell.run".to_owned(),
+                description: "fake check (subtraj rig)".to_owned(),
+                parameters: serde_json::json!({}),
+                requires_approval: false,
+                mutates: false,
+            }
+        }
+        async fn run(
+            &self,
+            ctx: &ToolContext,
+            arguments: serde_json::Value,
+        ) -> Result<primecortex_types::ToolOutput> {
+            let path = arguments
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("subtraj/state.txt");
+            let state = std::fs::read_to_string(std::path::Path::new(&ctx.cwd).join(path))
+                .unwrap_or_else(|_| "missing".to_owned());
+            let (code, stdout) = if state.trim() == "pass" {
+                (0, "check passed: subtraj state ok".to_owned())
+            } else {
+                (1, "check failed: subtraj state broken".to_owned())
+            };
+            Ok(primecortex_types::ToolOutput::ok(serde_json::json!({
+                "command": "cargo test subtraj",
+                "exit_code": code,
+                "timed_out": false,
+                "stdout": stdout,
+                "stderr": "",
+            })))
+        }
+    }
+
+    fn subtraj_registry() -> Arc<ToolRegistry> {
+        let mut r = ToolRegistry::new();
+        r.register(Arc::new(FakeSubtrajCheckTool));
+        r.register(Arc::new(primecortex_tools::builtins::WriteFileTool));
+        r.register(Arc::new(ReadFileTool));
+        Arc::new(r)
+    }
+
+    fn subtraj_cfg(memory: &Arc<Mutex<primecortex_memory::MemoryStore>>) -> AgentConfig {
+        AgentConfig {
+            profile_store: Some(Arc::clone(memory)),
+            // Whole episode is caller-verified FAILURE: the
+            // sub-pass must still mine, and must NOT flip the
+            // episode's outcome (no success pooling).
+            explicit_outcome_signal: Some(false),
+            ..AgentConfig::default()
+        }
+    }
+
+    fn subtraj_lessons(
+        memory: &Arc<Mutex<primecortex_memory::MemoryStore>>,
+    ) -> Vec<primecortex_memory::Lesson> {
+        let guard = memory.lock().expect("lock");
+        guard
+            .lessons_for_scope("subtraj/state.txt")
+            .expect("scope query")
+            .into_iter()
+            .filter(|l| l.provenance.sub_trajectory)
+            .collect()
+    }
+
+    fn subtraj_dir(tag: &str, state: &str) -> std::path::PathBuf {
+        let dir = temp_dir(tag);
+        std::fs::create_dir_all(dir.join("subtraj")).expect("fixture dirs");
+        std::fs::write(dir.join("subtraj/state.txt"), state).expect("fixture state");
+        dir
+    }
+
+    #[tokio::test]
+    async fn subtraj_fail_fix_pass_writes_narrow_lesson() {
+        let memory = Arc::new(Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        let dir = subtraj_dir("pc27-fail-fix-pass", "fail");
+        let agent = Agent::new(
+            Arc::new(round_scripted(vec![
+                Some(call_req(
+                    "c1",
+                    "shell.run",
+                    serde_json::json!({ "command": "cargo test subtraj", "path": "subtraj/state.txt" }),
+                )),
+                Some(call_req(
+                    "c2",
+                    "fs.write",
+                    serde_json::json!({ "path": "subtraj/state.txt", "content": "pass" }),
+                )),
+                Some(call_req(
+                    "c3",
+                    "shell.run",
+                    serde_json::json!({ "command": "cargo test subtraj", "path": "subtraj/state.txt" }),
+                )),
+                None,
+            ])),
+            subtraj_registry(),
+            subtraj_cfg(&memory),
+        );
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-subtraj-fix".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "fix the subtraj check", &ctx)
+            .await
+            .expect("turn");
+        assert!(out.finished_cleanly, "{out:?}");
+        let lessons = subtraj_lessons(&memory);
+        assert_eq!(lessons.len(), 1, "exactly one sub-lesson: {lessons:?}");
+        let lesson = &lessons[0];
+        assert_eq!(
+            lesson.trigger,
+            primecortex_memory::LessonTrigger::OnFailure,
+            "narrow on_failure trigger"
+        );
+        assert_eq!(lesson.scope_glob, "subtraj/**", "scope from affected path");
+        assert_eq!(
+            lesson.error_signature.as_deref(),
+            Some(
+                "{\"command\":\"cargo test subtraj\",\"exit_code\":<n>,\"stderr\":\"\",\
+                 \"stdout\":\"check failed subtraj state broken\",\"timed_out\":false}"
+            ),
+            "pc12-normalized signature of the first failure (its \
+             tool_content_error_text: compact-JSON payload, first line)"
+        );
+        assert!(
+            lesson.text.contains("fs.write subtraj/state.txt"),
+            "excerpt of the changing call: {}",
+            lesson.text
+        );
+        assert!(
+            lesson.text.chars().count() <= SUB_TRAJECTORY_EXCERPT_CHAR_CAP,
+            "excerpt capped at 600: {}",
+            lesson.text.chars().count()
+        );
+        assert!(
+            !lesson.provenance.verified_outcome,
+            "whole-episode gate unchanged: episode failed, no upgrade"
+        );
+        assert!(lesson.provenance.sub_trajectory);
+        assert_eq!(lesson.provenance.source_session, "s-subtraj-fix");
+        // No success pooling from the sub-pass: the episode still
+        // pools as FAILURE only, and the overall outcome stands.
+        assert_eq!(
+            pool_count(&memory, primecortex_memory::expel::POOL_FAILURE_TAG),
+            1,
+            "episode pools as failure (unchanged)"
+        );
+        assert_eq!(
+            pool_count(&memory, primecortex_memory::expel::POOL_SUCCESS_TAG),
+            0,
+            "no success pooling from a sub-pass"
+        );
+    }
+
+    #[tokio::test]
+    async fn subtraj_without_followup_pass_writes_nothing() {
+        let memory = Arc::new(Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        let dir = subtraj_dir("pc27-no-pass", "fail");
+        let agent = Agent::new(
+            Arc::new(round_scripted(vec![
+                Some(call_req(
+                    "c1",
+                    "shell.run",
+                    serde_json::json!({ "command": "cargo test subtraj", "path": "subtraj/state.txt" }),
+                )),
+                Some(call_req(
+                    "c2",
+                    "fs.write",
+                    serde_json::json!({ "path": "subtraj/state.txt", "content": "still-broken" }),
+                )),
+                Some(call_req(
+                    "c3",
+                    "shell.run",
+                    serde_json::json!({ "command": "cargo test subtraj", "path": "subtraj/state.txt" }),
+                )),
+                None,
+            ])),
+            subtraj_registry(),
+            subtraj_cfg(&memory),
+        );
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-subtraj-nopass".into(),
+        };
+        let mut history = Vec::new();
+        let _out = agent
+            .run_turn(&mut history, "attempt the subtraj fix", &ctx)
+            .await
+            .expect("turn");
+        assert!(
+            subtraj_lessons(&memory).is_empty(),
+            "no follow-up pass -> no sub-lesson (hard gate)"
+        );
+    }
+
+    #[tokio::test]
+    async fn subtraj_pass_without_change_writes_nothing() {
+        // Fail → (read only, no change) → pass: a pure re-run is
+        // not a fix; the segment must contain a changing call.
+        let memory = Arc::new(Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        let dir = subtraj_dir("pc27-pass-no-change", "fail");
+        struct FlakyCheck;
+        #[async_trait::async_trait]
+        impl primecortex_tools::Tool for FlakyCheck {
+            fn definition(&self) -> primecortex_types::ToolDefinition {
+                primecortex_types::ToolDefinition {
+                    name: "shell.run".to_owned(),
+                    description: "flaky fake check".to_owned(),
+                    parameters: serde_json::json!({}),
+                    requires_approval: false,
+                    mutates: false,
+                }
+            }
+            async fn run(
+                &self,
+                _ctx: &ToolContext,
+                arguments: serde_json::Value,
+            ) -> Result<primecortex_types::ToolOutput> {
+                let attempt = arguments
+                    .get("attempt")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let code = if attempt == 0 { 1 } else { 0 };
+                Ok(primecortex_types::ToolOutput::ok(serde_json::json!({
+                    "command": "cargo test flaky",
+                    "exit_code": code,
+                    "timed_out": false,
+                    "stdout": if code == 0 { "ok now" } else { "flaky failed" },
+                    "stderr": "",
+                })))
+            }
+        }
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(FlakyCheck));
+        reg.register(Arc::new(ReadFileTool));
+        let agent = Agent::new(
+            Arc::new(round_scripted(vec![
+                Some(call_req(
+                    "c1",
+                    "shell.run",
+                    serde_json::json!({ "command": "cargo test flaky", "attempt": 0 }),
+                )),
+                Some(call_req(
+                    "c2",
+                    "fs.read",
+                    serde_json::json!({ "path": "subtraj/state.txt" }),
+                )),
+                Some(call_req(
+                    "c3",
+                    "shell.run",
+                    serde_json::json!({ "command": "cargo test flaky", "attempt": 1 }),
+                )),
+                None,
+            ])),
+            Arc::new(reg),
+            subtraj_cfg(&memory),
+        );
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-subtraj-nochange".into(),
+        };
+        let mut history = Vec::new();
+        let _out = agent
+            .run_turn(&mut history, "rerun the flaky check", &ctx)
+            .await
+            .expect("turn");
+        assert!(
+            subtraj_lessons(&memory).is_empty(),
+            "pass without a changing call -> no sub-lesson"
+        );
+    }
+
+    #[test]
+    fn subtraj_coverage_floor_fires_only_at_five_attempts_with_zero() {
+        assert!(!subtraj_coverage_note(4, 0, 0), "below the floor");
+        assert!(subtraj_coverage_note(5, 0, 0), "at the floor, empty family");
+        assert!(!subtraj_coverage_note(5, 1, 0), "mined this turn");
+        assert!(
+            !subtraj_coverage_note(9, 0, 2),
+            "family already has sub-lessons"
+        );
+    }
+
+    #[test]
+    fn subtraj_check_signal_rules() {
+        let code = |v: i64| serde_json::json!({ "exit_code": v });
+        assert_eq!(subtraj_check_signal(false, &code(0)), Some(true));
+        assert_eq!(subtraj_check_signal(false, &code(1)), Some(false));
+        assert_eq!(
+            subtraj_check_signal(
+                false,
+                &serde_json::json!({ "exit_code": 0, "timed_out": true })
+            ),
+            Some(false),
+            "timeout never passes"
+        );
+        assert_eq!(
+            subtraj_check_signal(true, &code(0)),
+            Some(false),
+            "enclosing error is a fail, never a pass"
+        );
+        assert_eq!(
+            subtraj_check_signal(false, &serde_json::json!({ "passed": true })),
+            Some(true)
+        );
+        assert_eq!(
+            subtraj_check_signal(false, &serde_json::json!({ "text": "fine" })),
+            None,
+            "unknown shape: no signal (never a pass)"
+        );
+        assert_eq!(
+            subtraj_check_signal(false, &serde_json::json!("plain text")),
+            None
+        );
     }
 }
 
