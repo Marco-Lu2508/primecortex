@@ -54,8 +54,9 @@ pub use scenario::{
     max_consecutive_repeat, safe_join, walk_relative_files,
 };
 pub use suite::{
-    SeedObservation, SuiteOpts, SuiteReport, SuiteTask, TaskReport, WorktreeSeed, bootstrap_ci,
-    fake_suite_provider, run_suite,
+    ArmEfficiency, PilotArm, RecordEfficiency, SeedObservation, SuiteOpts, SuiteReport, SuiteTask,
+    TaskReport, TokenPricesUsd, TurnDecompositionFacts, WorktreeSeed, bootstrap_ci,
+    efficiency_report, fake_suite_provider, run_suite,
 };
 pub use taskbank::{
     FakeMechanicsReport, ScorerVerdict, TaskBankTask, TaskFamily, TaskSplit, build_seed_workspace,
@@ -67,4 +68,8 @@ pub use taxonomy::{
     ClassifiedEpisode, EpisodeKey, EpisodeOutcomeHint, FailureClass, TaxonomyConfig,
     TaxonomyReport, classify_all, classify_all_with_hints, classify_episode,
 };
-pub use trace::{ToolTraceFact, TraceRecorder, TurnTraceRecord, parse_jsonl, records_to_jsonl};
+pub use trace::{
+    CARGO_SHARE_UNAVAILABLE_REASON, ToolTraceFact, TraceRecorder, TurnDecomposition,
+    TurnTraceRecord, is_cargo_tool_fact, parse_jsonl, records_to_jsonl, trace_retry_rate,
+    turn_decomposition,
+};

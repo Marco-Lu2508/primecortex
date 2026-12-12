@@ -16,6 +16,7 @@ fn tool(name: &str, is_error: bool) -> ToolTraceFact {
         latency_ms: 1,
         is_error,
         bytes_returned: 10,
+        command: String::new(),
     }
 }
 
@@ -34,6 +35,7 @@ fn rec(
         model: "fake-model".to_owned(),
         input_tokens: Some(1),
         cached_input_tokens: None,
+        cache_creation_tokens: None,
         output_tokens: Some(1),
         model_latency_ms: Some(1),
         tools,

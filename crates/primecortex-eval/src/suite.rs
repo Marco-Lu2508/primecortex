@@ -96,7 +96,10 @@ use crate::scenario::{
     ArtifactScenario, FixtureFile, Scenario, Split as ScenarioSplit, TraceInfo, safe_join,
 };
 use crate::taskbank::{TaskBankTask, oracle_lesson, score_task, taskbank_task_for_scorer};
-use crate::trace::{TraceRecorder, TurnTraceRecord};
+use crate::trace::{
+    CARGO_SHARE_UNAVAILABLE_REASON, TraceRecorder, TurnDecomposition, TurnTraceRecord,
+    trace_retry_rate, turn_decomposition,
+};
 
 /// How a task's fresh workspace is seeded before its turn.
 #[derive(Debug, Clone, PartialEq)]
@@ -770,7 +773,9 @@ where
 // ---------------------------------------------------------------------------
 
 /// One arm of the paired pilot (§2 of `docs/PROOF-DESIGN.md`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum PilotArm {
     /// Lesson store disabled (empty-store baseline).
     Off,
@@ -1393,6 +1398,37 @@ pub fn capped_seed_lessons(lessons: &[Lesson], per_scope: usize) -> Vec<Lesson> 
     out
 }
 
+/// Efficiency/decomposition facts of one pilot record (pc28,
+/// additive): the split cache counts (numerator/denominator inputs
+/// for the arm cache-read share), the turn's
+/// [`TurnDecomposition`] from its trace records, and the trace
+/// retry rate. Serialized in the pilot report per record under
+/// `efficiency` and aggregated per arm by [`efficiency_report`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RecordEfficiency {
+    /// Cache-read tokens alone; `None` when unreported.
+    #[serde(default)]
+    pub cache_read_tokens: Option<u64>,
+    /// Cache-creation tokens alone; `None` when unreported.
+    #[serde(default)]
+    pub cache_creation_tokens: Option<u64>,
+    /// Turn decomposition from the trace records (model / tool /
+    /// cargo time). Hand-built records without traces decompose to
+    /// all-`None` components (see [`turn_decomposition`]).
+    #[serde(default)]
+    pub decomposition: TurnDecompositionFacts,
+    /// Retries over the turn's steps ([`trace_retry_rate`]);
+    /// `None` with fewer than 2 traced steps.
+    #[serde(default)]
+    pub retry_rate: Option<f64>,
+}
+
+/// JSON-friendly mirror of [`crate::trace::TurnDecomposition`]
+/// added to the record because [`PilotRecord`] only carries the
+/// decomposition facts the runner chooses to stamp; see
+/// [`RecordEfficiency::decomposition`].
+pub type TurnDecompositionFacts = TurnDecomposition;
+
 /// One `(arm, task, seed)` pilot run, in execution order.
 #[derive(Debug, Clone)]
 pub struct PilotRecord {
@@ -1420,6 +1456,15 @@ pub struct PilotRecord {
     /// fallback); `None` when no step reported cache usage (honest
     /// absent, not 0).
     pub cache_tokens: Option<u64>,
+    /// Provider-reported cache-read tokens alone (additive pc28
+    /// split of `cache_tokens`; the numerator of
+    /// `cache_read_share`). `None` when cache usage was never
+    /// reported — never derived from the combined field.
+    pub cache_read_tokens: Option<u64>,
+    /// Provider-reported cache-creation tokens alone (additive pc28
+    /// split of `cache_tokens`; part of the share denominator).
+    /// `None` likewise.
+    pub cache_creation_tokens: Option<u64>,
     /// Harness wall time of the agent turn, milliseconds.
     pub wall_ms: u64,
     /// Turn config hash from the trace; `""` with an explanatory
@@ -1440,6 +1485,387 @@ pub struct PilotRecord {
     /// taskbank verdict reasons, placeholder/config-hash/seed notes
     /// and infra failures appear here).
     pub note: Option<String>,
+    /// Efficiency facts of this run (additive pc28): cache split,
+    /// turn decomposition, retry rate. Defaults to all-unknown
+    /// facts on hand-built records (see `RecordEfficiency`).
+    pub efficiency: RecordEfficiency,
+}
+
+impl Default for PilotRecord {
+    /// All-unknown record (additive pc28): zero counts, no tokens,
+    /// empty efficiency facts. Exists so test helpers can keep a
+    /// stable literal shape via `..Default::default()`; runners
+    /// always construct full records explicitly.
+    fn default() -> Self {
+        Self {
+            task: String::new(),
+            arm: PilotArm::Off,
+            seed: 0,
+            passed: false,
+            score: 0.0,
+            steps: 0,
+            prompt_tokens: None,
+            completion_tokens: None,
+            cache_tokens: None,
+            cache_read_tokens: None,
+            cache_creation_tokens: None,
+            wall_ms: 0,
+            config_hash: String::new(),
+            eligible_lessons: 0,
+            included_lessons: 0,
+            order_index: 0,
+            arm_order: Vec::new(),
+            note: None,
+            efficiency: RecordEfficiency::default(),
+        }
+    }
+}
+
+impl Default for RecordEfficiency {
+    fn default() -> Self {
+        Self {
+            cache_read_tokens: None,
+            cache_creation_tokens: None,
+            decomposition: TurnDecomposition {
+                model_latency_ms: None,
+                tool_latency_ms: None,
+                cargo_tool_latency_ms: None,
+                cargo_share_of_tool_time: None,
+                tool_dispatches: 0,
+                cargo_dispatches: 0,
+            },
+            retry_rate: None,
+        }
+    }
+}
+
+/// Per-arm efficiency aggregate (pc28, Opus R7 Q5): tokens and
+/// wall time per *verified* success (scorer `passed`), cache-read
+/// share, cargo share of tool time, and retry rate. Pure function
+/// of [`PilotRecord`]s — see [`efficiency_report`] for the exact
+/// metric definitions and the honest-`None` rules.
+///
+/// JSON-serializable (additive report field `efficiency`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ArmEfficiency {
+    /// Arm measured.
+    pub arm: PilotArm,
+    /// Records (sessions) of this arm.
+    pub sessions: usize,
+    /// Records with scorer `passed == true` (verified successes).
+    pub verified_successes: usize,
+    /// (Prompt + completion) summed over records that reported at
+    /// least one side; `None` when no record reported either side.
+    /// Unreported sides of a reporting record count as 0 here (the
+    /// provider reported usage; the missing side contributed
+    /// nothing) — the prompt/completion subtotals below disclose
+    /// each side's own reporting coverage.
+    pub total_tokens: Option<u64>,
+    /// Summed prompt tokens over records reporting them; `None`
+    /// when no record reported prompt tokens.
+    pub prompt_tokens: Option<u64>,
+    /// Summed completion tokens over records reporting them;
+    /// `None` likewise.
+    pub completion_tokens: Option<u64>,
+    /// Summed cache-read tokens over records reporting them;
+    /// `None` when no record reported cache reads.
+    pub cache_read_tokens: Option<u64>,
+    /// Summed cache-creation tokens over records reporting them;
+    /// `None` likewise.
+    pub cache_creation_tokens: Option<u64>,
+    /// Records that reported prompt tokens (coverage denominator
+    /// for the prompt subtotal above).
+    pub prompt_reporting_sessions: usize,
+    /// Records that reported completion tokens.
+    pub completion_reporting_sessions: usize,
+    /// Records that reported any cache usage (read or creation).
+    pub cache_reporting_sessions: usize,
+    /// `total_tokens / verified_successes`; `None` when there are
+    /// no verified successes (division by zero is never dressed up
+    /// as a cost) or when no record reported tokens.
+    pub tokens_per_success: Option<f64>,
+    /// Dollar cost per verified success under a caller-supplied
+    /// price model; `None` until a price model is configured (no
+    /// price table lives in this crate — see [`efficiency_report`]).
+    pub cost_per_success_usd: Option<f64>,
+    /// `cache_read / (prompt + cache_read + cache_creation)` over
+    /// the arm sums (prompt over prompt-reporting records, cache
+    /// over cache-reporting records — the same denominator shape
+    /// as `Usage::cache_rate`); `None` when no record reported
+    /// cache usage or the denominator is 0.
+    pub cache_read_share: Option<f64>,
+    /// Mean model steps per session (`steps` summed / sessions);
+    /// 0.0 for an arm with no sessions (such arms are omitted from
+    /// the report list instead, except when explicitly requested
+    /// via [`efficiency_report`](crate::suite::efficiency_report)
+    /// over an empty slice, which yields an empty list).
+    pub avg_steps: f64,
+    /// Mean harness wall time per session, seconds
+    /// (`wall_ms` summed / sessions / 1000).
+    pub avg_wall_s: f64,
+    /// Cargo/verify share of *tool* time:
+    /// `Σ cargo_tool_latency_ms / Σ tool_latency_ms` over records
+    /// whose decomposition carries both; `None` (with
+    /// `cargo_share_unavailable_reason`) when no record is
+    /// classifiable — unclassifiable is never reported as 0%.
+    pub cargo_share_of_tool_time: Option<f64>,
+    /// Why `cargo_share_of_tool_time` is `None`; `None` when the
+    /// share was computed (or when no record produced tool facts
+    /// at all — then the share denominator itself is absent and
+    /// the reason says so via the same constant).
+    pub cargo_share_unavailable_reason: Option<String>,
+    /// Share of sessions whose turn had a derivable retry rate
+    /// ([`trace_retry_rate`]) that were retry steps:
+    /// mean of per-record `retry_rate` over records carrying one;
+    /// `None` when no record of the arm carried ≥2 traced steps.
+    pub retry_rate: Option<f64>,
+    /// Summed model-latency milliseconds over records carrying it
+    /// (turn-decomposition component; `None` when none carried it).
+    pub model_latency_ms: Option<u64>,
+    /// Summed tool-latency milliseconds over records carrying tool
+    /// facts (turn-decomposition component; `None` likewise).
+    pub tool_latency_ms: Option<u64>,
+}
+
+/// Price model for [`efficiency_report`]'s dollar figures (pc28):
+/// USD per 1M tokens, per side. The crate ships **no** price
+/// table — prices are deployment facts (router, negotiated rates,
+/// cache discounts) and inventing one here would fabricate the
+/// very number this report exists to ground. Callers that know
+/// their rates pass them in; everyone else gets honest `None`s.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TokenPricesUsd {
+    /// USD per 1M uncached prompt tokens.
+    pub prompt_per_mtok: f64,
+    /// USD per 1M completion tokens.
+    pub completion_per_mtok: f64,
+    /// USD per 1M cache-read tokens (typically a fraction of the
+    /// prompt rate; 0.0 when unknown-but-free is wrong — pass the
+    /// real cached-input rate).
+    pub cache_read_per_mtok: f64,
+    /// USD per 1M cache-creation tokens.
+    pub cache_creation_per_mtok: f64,
+}
+
+/// Aggregate [`PilotRecord`]s into per-arm efficiency rows (pc28,
+/// pure: records in, numbers out, no I/O).
+///
+/// Metric definitions (exact):
+/// - `sessions` = records of the arm; `verified_successes` =
+///   records with `passed == true`.
+/// - Token subtotals sum only over records reporting that side
+///   (`None` stays absent, never zero-filled at record level); a
+///   subtotal is `None` when no record of the arm reported it.
+///   `total_tokens` = prompt + completion where a record counts
+///   when it reported at least one side (the other side then
+///   contributes its reported 0-equivalent — see field docs);
+///   `None` when no record reported either side.
+/// - `tokens_per_success` = `total_tokens / verified_successes`;
+///   `None` when `verified_successes == 0` (honest: a cost per
+///   success does not exist yet) or `total_tokens` is `None`.
+/// - `cost_per_success_usd` = (arm token sums × `prices`) /
+///   `verified_successes`, computed from the *reported sums* —
+///   unreported sides contribute 0 to the numerator and are
+///   disclosed by the `*_reporting_sessions` counts; `None` when
+///   `prices` is `None`, there are no verified successes, or no
+///   record reported any token side. Cache tokens price at their
+///   own rates; prompt tokens here are the *uncached* reported
+///   prompt counts (Anthropic wire shape), so no double counting.
+/// - `cache_read_share` = `Σ cache_read / (Σ prompt +
+///   Σ cache_read + Σ cache_creation)` over the respective
+///   reporting records (the `Usage::cache_rate` denominator
+///   shape); `None` when no record reported cache usage or the
+///   denominator is 0.
+/// - `avg_steps` / `avg_wall_s` = per-session means over all
+///   records of the arm.
+/// - `cargo_share_of_tool_time` pools the per-record
+///   decomposition sums (`Σ cargo / Σ tool` over records carrying
+///   both); `None` + [`CARGO_SHARE_UNAVAILABLE_REASON`] when no
+///   record is classifiable (pre-pc28 traces carry no `command`
+///   fact — see `trace` module docs).
+/// - `retry_rate` = mean of per-record [`trace_retry_rate`] over
+///   records carrying one; `None` when none do.
+///
+/// Arms appear in first-seen record order; an arm with zero
+/// records never appears. Empty input → empty list (honestly
+/// nothing measured). The result serializes via serde and is
+/// stamped into [`PilotReport::to_json`] under `efficiency`.
+#[must_use]
+pub fn efficiency_report(
+    records: &[PilotRecord],
+    prices: Option<&TokenPricesUsd>,
+) -> Vec<ArmEfficiency> {
+    let mut order: Vec<PilotArm> = Vec::new();
+    for record in records {
+        if !order.contains(&record.arm) {
+            order.push(record.arm);
+        }
+    }
+    order
+        .iter()
+        .map(|arm| {
+            let arm_records: Vec<&PilotRecord> = records.iter().filter(|r| r.arm == *arm).collect();
+            let sessions = arm_records.len();
+            let verified_successes = arm_records.iter().filter(|r| r.passed).count();
+            let sum_side = |pick: &dyn Fn(&PilotRecord) -> Option<u64>| -> Option<u64> {
+                let mut any = false;
+                let mut total = 0u64;
+                for record in &arm_records {
+                    if let Some(v) = pick(record) {
+                        any = true;
+                        total = total.saturating_add(v);
+                    }
+                }
+                any.then_some(total)
+            };
+            let prompt_tokens = sum_side(&|r| r.prompt_tokens);
+            let completion_tokens = sum_side(&|r| r.completion_tokens);
+            let cache_read_tokens = sum_side(&|r| effective_cache_read(r));
+            let cache_creation_tokens = sum_side(&|r| effective_cache_creation(r));
+            let prompt_reporting_sessions = arm_records
+                .iter()
+                .filter(|r| r.prompt_tokens.is_some())
+                .count();
+            let completion_reporting_sessions = arm_records
+                .iter()
+                .filter(|r| r.completion_tokens.is_some())
+                .count();
+            let cache_reporting_sessions = arm_records
+                .iter()
+                .filter(|r| {
+                    effective_cache_read(r).is_some() || effective_cache_creation(r).is_some()
+                })
+                .count();
+            let total_tokens = match (prompt_tokens, completion_tokens) {
+                (Some(p), Some(c)) => Some(p.saturating_add(c)),
+                (Some(p), None) => Some(p),
+                (None, Some(c)) => Some(c),
+                (None, None) => None,
+            };
+            let tokens_per_success = match (total_tokens, verified_successes) {
+                (Some(total), successes) if successes > 0 => Some(total as f64 / successes as f64),
+                _ => None,
+            };
+            let cost_per_success_usd = match (prices, verified_successes) {
+                (Some(prices), successes) if successes > 0 => {
+                    let any_reported = prompt_tokens.is_some()
+                        || completion_tokens.is_some()
+                        || cache_read_tokens.is_some()
+                        || cache_creation_tokens.is_some();
+                    any_reported.then(|| {
+                        let prompt_usd = prompt_tokens.unwrap_or(0) as f64 / 1_000_000.0
+                            * prices.prompt_per_mtok;
+                        let completion_usd = completion_tokens.unwrap_or(0) as f64 / 1_000_000.0
+                            * prices.completion_per_mtok;
+                        let read_usd = cache_read_tokens.unwrap_or(0) as f64 / 1_000_000.0
+                            * prices.cache_read_per_mtok;
+                        let creation_usd = cache_creation_tokens.unwrap_or(0) as f64 / 1_000_000.0
+                            * prices.cache_creation_per_mtok;
+                        (prompt_usd + completion_usd + read_usd + creation_usd) / successes as f64
+                    })
+                }
+                _ => None,
+            };
+            let cache_read_share = match (
+                cache_read_tokens,
+                prompt_tokens,
+                cache_creation_tokens,
+                cache_reporting_sessions,
+            ) {
+                (Some(read), prompt, creation, reporting) if reporting > 0 => {
+                    let denominator = prompt
+                        .unwrap_or(0)
+                        .saturating_add(read)
+                        .saturating_add(creation.unwrap_or(0));
+                    (denominator > 0).then_some(read as f64 / denominator as f64)
+                }
+                _ => None,
+            };
+            let (avg_steps, avg_wall_s) = if sessions == 0 {
+                (0.0, 0.0)
+            } else {
+                let steps_sum: usize = arm_records.iter().map(|r| r.steps).sum();
+                let wall_sum_ms: u64 = arm_records.iter().map(|r| r.wall_ms).sum();
+                (
+                    steps_sum as f64 / sessions as f64,
+                    wall_sum_ms as f64 / sessions as f64 / 1_000.0,
+                )
+            };
+            let mut cargo_sum: u64 = 0;
+            let mut tool_sum: u64 = 0;
+            let mut cargo_records = 0usize;
+            let mut model_sum: Option<u64> = None;
+            let mut tool_total: Option<u64> = None;
+            let mut retry_rates: Vec<f64> = Vec::new();
+            for record in &arm_records {
+                let d = &record.efficiency.decomposition;
+                if let Some(m) = d.model_latency_ms {
+                    model_sum = Some(model_sum.unwrap_or(0).saturating_add(m));
+                }
+                if let (Some(cargo), Some(tool)) = (d.cargo_tool_latency_ms, d.tool_latency_ms) {
+                    cargo_records += 1;
+                    cargo_sum = cargo_sum.saturating_add(cargo);
+                    tool_sum = tool_sum.saturating_add(tool);
+                    tool_total = Some(tool_total.unwrap_or(0).saturating_add(tool));
+                } else if let Some(tool) = d.tool_latency_ms {
+                    tool_total = Some(tool_total.unwrap_or(0).saturating_add(tool));
+                }
+                if let Some(rate) = record.efficiency.retry_rate {
+                    retry_rates.push(rate);
+                }
+            }
+            let (cargo_share_of_tool_time, cargo_share_unavailable_reason) =
+                if cargo_records > 0 && tool_sum > 0 {
+                    (Some(cargo_sum as f64 / tool_sum as f64), None)
+                } else {
+                    (None, Some(CARGO_SHARE_UNAVAILABLE_REASON.to_owned()))
+                };
+            let retry_rate = if retry_rates.is_empty() {
+                None
+            } else {
+                Some(retry_rates.iter().sum::<f64>() / retry_rates.len() as f64)
+            };
+            ArmEfficiency {
+                arm: *arm,
+                sessions,
+                verified_successes,
+                total_tokens,
+                prompt_tokens,
+                completion_tokens,
+                cache_read_tokens,
+                cache_creation_tokens,
+                prompt_reporting_sessions,
+                completion_reporting_sessions,
+                cache_reporting_sessions,
+                tokens_per_success,
+                cost_per_success_usd,
+                cache_read_share,
+                avg_steps,
+                avg_wall_s,
+                cargo_share_of_tool_time,
+                cargo_share_unavailable_reason,
+                retry_rate,
+                model_latency_ms: model_sum,
+                tool_latency_ms: tool_total,
+            }
+        })
+        .collect()
+}
+
+/// Cache-read count of a record for aggregation: the pc28 split
+/// field when present, else honest `None` (the combined
+/// `cache_tokens` field is *not* split by guessing).
+fn effective_cache_read(record: &PilotRecord) -> Option<u64> {
+    record
+        .cache_read_tokens
+        .or(record.efficiency.cache_read_tokens)
+}
+
+/// Cache-creation count of a record (see [`effective_cache_read`]).
+fn effective_cache_creation(record: &PilotRecord) -> Option<u64> {
+    record
+        .cache_creation_tokens
+        .or(record.efficiency.cache_creation_tokens)
 }
 
 /// Paired arm-vs-off delta over complete `(task, seed)` pairs
@@ -1504,6 +1930,11 @@ pub struct PilotReport {
     pub deltas: Vec<PairedDelta>,
     /// Leading indicator per arm that produced ≥1 record.
     pub leading_indicators: Vec<LeadingIndicator>,
+    /// Per-arm efficiency aggregates (pc28, additive; computed
+    /// from `records` by [`efficiency_report`] with no price
+    /// model — `cost_per_success_usd` stays honest `None` until a
+    /// caller prices it). Arms with ≥1 record, first-seen order.
+    pub efficiency: Vec<ArmEfficiency>,
     /// True when placebo ran as the byte-identical-off placeholder
     /// (no foreign lessons supplied; see [`PilotArm::Placebo`]).
     pub placebo_placeholder: bool,
@@ -1533,6 +1964,13 @@ impl PilotReport {
     #[must_use]
     pub fn leading_indicator_for(&self, arm: PilotArm) -> Option<&LeadingIndicator> {
         self.leading_indicators.iter().find(|l| l.arm == arm)
+    }
+
+    /// Efficiency aggregate for one arm, if it produced records
+    /// (pc28; see [`efficiency_report`]).
+    #[must_use]
+    pub fn efficiency_for(&self, arm: PilotArm) -> Option<&ArmEfficiency> {
+        self.efficiency.iter().find(|e| e.arm == arm)
     }
 
     /// JSON view (stable keys; records carry wall times by design —
@@ -1582,6 +2020,8 @@ impl PilotReport {
                         "prompt": r.prompt_tokens,
                         "completion": r.completion_tokens,
                         "cache": r.cache_tokens,
+                        "cache_read": r.cache_read_tokens,
+                        "cache_creation": r.cache_creation_tokens,
                     },
                     "wall_ms": r.wall_ms,
                     "config_hash": r.config_hash,
@@ -1589,6 +2029,17 @@ impl PilotReport {
                     "included_lessons": r.included_lessons,
                     "order_index": r.order_index,
                     "arm_order": r.arm_order.iter().map(arm_json).collect::<Vec<_>>(),
+                    "efficiency": {
+                        "cache_read_tokens": r.efficiency.cache_read_tokens,
+                        "cache_creation_tokens": r.efficiency.cache_creation_tokens,
+                        "model_latency_ms": r.efficiency.decomposition.model_latency_ms,
+                        "tool_latency_ms": r.efficiency.decomposition.tool_latency_ms,
+                        "cargo_tool_latency_ms": r.efficiency.decomposition.cargo_tool_latency_ms,
+                        "cargo_share_of_tool_time": r.efficiency.decomposition.cargo_share_of_tool_time,
+                        "tool_dispatches": r.efficiency.decomposition.tool_dispatches,
+                        "cargo_dispatches": r.efficiency.decomposition.cargo_dispatches,
+                        "retry_rate": r.efficiency.retry_rate,
+                    },
                     "note": r.note,
                 })
             }).collect::<Vec<_>>(),
@@ -1610,6 +2061,31 @@ impl PilotReport {
                     "sessions": l.sessions,
                     "with_included": l.with_included,
                     "share": l.share,
+                })
+            }).collect::<Vec<_>>(),
+            "efficiency": self.efficiency.iter().map(|e| {
+                serde_json::json!({
+                    "arm": e.arm.as_str(),
+                    "sessions": e.sessions,
+                    "verified_successes": e.verified_successes,
+                    "total_tokens": e.total_tokens,
+                    "prompt_tokens": e.prompt_tokens,
+                    "completion_tokens": e.completion_tokens,
+                    "cache_read_tokens": e.cache_read_tokens,
+                    "cache_creation_tokens": e.cache_creation_tokens,
+                    "prompt_reporting_sessions": e.prompt_reporting_sessions,
+                    "completion_reporting_sessions": e.completion_reporting_sessions,
+                    "cache_reporting_sessions": e.cache_reporting_sessions,
+                    "tokens_per_success": e.tokens_per_success,
+                    "cost_per_success_usd": e.cost_per_success_usd,
+                    "cache_read_share": e.cache_read_share,
+                    "avg_steps": e.avg_steps,
+                    "avg_wall_s": e.avg_wall_s,
+                    "cargo_share_of_tool_time": e.cargo_share_of_tool_time,
+                    "cargo_share_unavailable_reason": e.cargo_share_unavailable_reason,
+                    "retry_rate": e.retry_rate,
+                    "model_latency_ms": e.model_latency_ms,
+                    "tool_latency_ms": e.tool_latency_ms,
                 })
             }).collect::<Vec<_>>(),
         })
@@ -1995,27 +2471,45 @@ where
     // positive, or a trace step reported the side (a reported 0
     // still counts via the trace). A side never reported stays
     // honest `None` — never estimated, never zero-filled.
-    let (prompt_tokens, completion_tokens, cache_tokens) = match outcome_usage {
-        Some(usage) if usage.turns_reported > 0 => {
-            let trace_prompt = sum_token(&traces, |t| t.input_tokens);
-            let trace_completion = sum_token(&traces, |t| t.output_tokens);
-            (
-                (usage.prompt_tokens > 0 || trace_prompt.is_some()).then_some(usage.prompt_tokens),
-                (usage.completion_tokens > 0 || trace_completion.is_some())
-                    .then_some(usage.completion_tokens),
-                (usage.cache_turns_reported > 0).then_some(
-                    usage
-                        .cache_read_input_tokens
-                        .saturating_add(usage.cache_creation_input_tokens),
-                ),
-            )
-        }
-        _ => (
-            sum_token(&traces, |t| t.input_tokens),
-            sum_token(&traces, |t| t.output_tokens),
-            sum_token(&traces, |t| t.cached_input_tokens),
-        ),
-    };
+    //
+    // Cache split (additive pc28): the outcome usage carries read
+    // and creation separately (`cache_read_input_tokens` /
+    // `cache_creation_input_tokens`, gated by
+    // `cache_turns_reported`), so both halves land on the record
+    // (`cache_read_tokens` / `cache_creation_tokens`) beside the
+    // combined `cache_tokens`. The Err-path fallback sums the
+    // trace fields the same way. Turn decomposition + retry rate
+    // (pc28) come from the trace records via `trace.rs`.
+    let decomposition = turn_decomposition(&traces);
+    let retry_rate = trace_retry_rate(&traces);
+    let (prompt_tokens, completion_tokens, cache_tokens, cache_read_tokens, cache_creation_tokens) =
+        match outcome_usage {
+            Some(usage) if usage.turns_reported > 0 => {
+                let trace_prompt = sum_token(&traces, |t| t.input_tokens);
+                let trace_completion = sum_token(&traces, |t| t.output_tokens);
+                let cache_reported = usage.cache_turns_reported > 0;
+                (
+                    (usage.prompt_tokens > 0 || trace_prompt.is_some())
+                        .then_some(usage.prompt_tokens),
+                    (usage.completion_tokens > 0 || trace_completion.is_some())
+                        .then_some(usage.completion_tokens),
+                    cache_reported.then_some(
+                        usage
+                            .cache_read_input_tokens
+                            .saturating_add(usage.cache_creation_input_tokens),
+                    ),
+                    cache_reported.then_some(usage.cache_read_input_tokens),
+                    cache_reported.then_some(usage.cache_creation_input_tokens),
+                )
+            }
+            _ => (
+                sum_token(&traces, |t| t.input_tokens),
+                sum_token(&traces, |t| t.output_tokens),
+                sum_token(&traces, |t| t.cached_input_tokens),
+                sum_token(&traces, |t| t.cached_input_tokens),
+                sum_token(&traces, |t| t.cache_creation_tokens),
+            ),
+        };
 
     PilotRecord {
         task: task.id.clone(),
@@ -2027,6 +2521,8 @@ where
         prompt_tokens,
         completion_tokens,
         cache_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
         wall_ms,
         config_hash,
         eligible_lessons: eligible,
@@ -2034,6 +2530,12 @@ where
         order_index,
         arm_order,
         note: (!notes.is_empty()).then(|| notes.join("; ")),
+        efficiency: RecordEfficiency {
+            cache_read_tokens,
+            cache_creation_tokens,
+            decomposition,
+            retry_rate,
+        },
     }
 }
 
@@ -2402,6 +2904,7 @@ where
         }
     }
     let leading = leading_indicators(&records, &arms);
+    let efficiency = efficiency_report(&records, None);
     let trace_excerpt_families: Vec<String> = if arms.contains(&PilotArm::Trace) {
         trace_lessons_by_family.keys().cloned().collect()
     } else {
@@ -2416,6 +2919,7 @@ where
             bootstrap_resamples: resamples,
             bootstrap_seed: opts.bootstrap_seed,
             leading_indicators: leading,
+            efficiency,
             records,
             deltas,
             placebo_placeholder,
@@ -2819,6 +3323,9 @@ mod tests {
             Some(10),
             "cache read 7 + creation 3 from the outcome: {record:?}"
         );
+        // Additive pc28 split: both halves land separately.
+        assert_eq!(record.cache_read_tokens, Some(7), "{record:?}");
+        assert_eq!(record.cache_creation_tokens, Some(3), "{record:?}");
         assert_eq!(outcome.budget_used, 120, "{outcome:?}");
         assert!(!outcome.budget_exceeded, "{outcome:?}");
     }
@@ -2847,6 +3354,8 @@ mod tests {
         assert_eq!(record.prompt_tokens, None, "{record:?}");
         assert_eq!(record.completion_tokens, None, "{record:?}");
         assert_eq!(record.cache_tokens, None, "{record:?}");
+        assert_eq!(record.cache_read_tokens, None, "{record:?}");
+        assert_eq!(record.cache_creation_tokens, None, "{record:?}");
         assert_eq!(outcome.budget_used, 0, "{outcome:?}");
         assert!(!outcome.budget_exceeded, "{outcome:?}");
     }
@@ -2874,6 +3383,349 @@ mod tests {
         assert_eq!(report.records[0].completion_tokens, Some(20));
         assert_eq!(outcome.budget_used, 120, "{outcome:?}");
         assert!(outcome.budget_exceeded, "{outcome:?}");
+    }
+
+    fn efficiency_record(
+        arm: PilotArm,
+        seed: u64,
+        passed: bool,
+        tokens: (Option<u64>, Option<u64>, Option<u64>, Option<u64>),
+        steps: usize,
+        wall_ms: u64,
+    ) -> PilotRecord {
+        let (prompt, completion, cache_read, cache_creation) = tokens;
+        PilotRecord {
+            task: "task-x".to_owned(),
+            arm,
+            seed,
+            passed,
+            score: f64::from(passed),
+            steps,
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            cache_tokens: match (cache_read, cache_creation) {
+                (Some(r), Some(c)) => Some(r + c),
+                (Some(r), None) => Some(r),
+                (None, Some(c)) => Some(c),
+                (None, None) => None,
+            },
+            cache_read_tokens: cache_read,
+            cache_creation_tokens: cache_creation,
+            wall_ms,
+            config_hash: "cfg".to_owned(),
+            eligible_lessons: 0,
+            included_lessons: 0,
+            order_index: 0,
+            arm_order: PilotArm::all().to_vec(),
+            note: None,
+            efficiency: RecordEfficiency {
+                cache_read_tokens: cache_read,
+                cache_creation_tokens: cache_creation,
+                ..RecordEfficiency::default()
+            },
+        }
+    }
+
+    #[test]
+    fn efficiency_report_empty_input_is_empty() {
+        assert!(efficiency_report(&[], None).is_empty());
+    }
+
+    #[test]
+    fn efficiency_report_tokens_per_success_and_zero_success_none() {
+        // 2 passed of 3: total (120+30) => 150/2 = 75 per success.
+        let records = vec![
+            efficiency_record(
+                PilotArm::Off,
+                1,
+                true,
+                (Some(100), Some(20), None, None),
+                4,
+                1_000,
+            ),
+            efficiency_record(
+                PilotArm::Off,
+                2,
+                false,
+                (Some(10), Some(5), None, None),
+                2,
+                500,
+            ),
+            efficiency_record(
+                PilotArm::Off,
+                3,
+                true,
+                (Some(10), Some(5), None, None),
+                6,
+                1_500,
+            ),
+            // Other arm, zero successes: tokens exist, per-success
+            // cost must stay honest None (never total/max(1,0)).
+            efficiency_record(
+                PilotArm::Frozen,
+                1,
+                false,
+                (Some(50), Some(10), None, None),
+                3,
+                700,
+            ),
+        ];
+        let report = efficiency_report(&records, None);
+        assert_eq!(report.len(), 2, "{report:?}");
+        let off = report
+            .iter()
+            .find(|e| e.arm == PilotArm::Off)
+            .expect("off row");
+        assert_eq!(off.sessions, 3);
+        assert_eq!(off.verified_successes, 2);
+        assert_eq!(off.total_tokens, Some(150));
+        assert_eq!(off.tokens_per_success, Some(75.0), "{off:?}");
+        assert_eq!(off.cost_per_success_usd, None, "no price model: {off:?}");
+        assert!((off.avg_steps - 4.0).abs() < 1e-12, "{off:?}");
+        assert!((off.avg_wall_s - 1.0).abs() < 1e-12, "{off:?}");
+        let frozen = report
+            .iter()
+            .find(|e| e.arm == PilotArm::Frozen)
+            .expect("frozen row");
+        assert_eq!(frozen.verified_successes, 0);
+        assert_eq!(frozen.total_tokens, Some(60));
+        assert_eq!(frozen.tokens_per_success, None, "{frozen:?}");
+        assert_eq!(frozen.cost_per_success_usd, None, "{frozen:?}");
+        // JSON-serializable (additive report stamping relies on it).
+        // The derived `PilotArm` serde wire uses variant names.
+        let json = serde_json::to_value(&report).expect("serializes");
+        assert_eq!(json[0]["arm"], "Off");
+        assert_eq!(json[0]["tokens_per_success"], 75.0);
+        assert_eq!(json[1]["tokens_per_success"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn efficiency_report_cost_per_success_only_with_prices() {
+        let records = vec![
+            efficiency_record(
+                PilotArm::Off,
+                1,
+                true,
+                (Some(1_000_000), Some(500_000), Some(200_000), Some(100_000)),
+                1,
+                10,
+            ),
+            efficiency_record(
+                PilotArm::Off,
+                2,
+                true,
+                (Some(1_000_000), Some(500_000), None, None),
+                1,
+                10,
+            ),
+        ];
+        let prices = TokenPricesUsd {
+            prompt_per_mtok: 3.0,
+            completion_per_mtok: 15.0,
+            cache_read_per_mtok: 0.3,
+            cache_creation_per_mtok: 3.75,
+        };
+        let row = &efficiency_report(&records, Some(&prices))[0];
+        // prompt 2M*3 + completion 1M*15 + read 0.2M*0.3 +
+        // creation 0.1M*3.75 = 6 + 15 + 0.06 + 0.375 = 21.435 / 2.
+        let expected = 21.435 / 2.0;
+        let got = row.cost_per_success_usd.expect("priced");
+        assert!(
+            (got - expected).abs() < 1e-9,
+            "got {got} want {expected}: {row:?}"
+        );
+        // Without a price model the dollar figure stays None even
+        // though tokens are known.
+        let row = &efficiency_report(&records, None)[0];
+        assert_eq!(row.cost_per_success_usd, None, "{row:?}");
+        assert_eq!(row.tokens_per_success, Some(3_000_000.0 / 2.0), "{row:?}");
+    }
+
+    #[test]
+    fn efficiency_report_cache_share_none_and_present() {
+        // No cache reporting anywhere: share None, counts None.
+        let records = vec![efficiency_record(
+            PilotArm::Off,
+            1,
+            true,
+            (Some(100), Some(10), None, None),
+            1,
+            10,
+        )];
+        let row = &efficiency_report(&records, None)[0];
+        assert_eq!(row.cache_read_tokens, None, "{row:?}");
+        assert_eq!(row.cache_creation_tokens, None, "{row:?}");
+        assert_eq!(row.cache_reporting_sessions, 0, "{row:?}");
+        assert_eq!(row.cache_read_share, None, "{row:?}");
+
+        // Reported: read 800 / (prompt 100 + read 800 + creation 50).
+        let records = vec![efficiency_record(
+            PilotArm::Off,
+            1,
+            true,
+            (Some(100), Some(10), Some(800), Some(50)),
+            1,
+            10,
+        )];
+        let row = &efficiency_report(&records, None)[0];
+        assert_eq!(row.cache_read_tokens, Some(800), "{row:?}");
+        assert_eq!(row.cache_creation_tokens, Some(50), "{row:?}");
+        assert_eq!(row.cache_reporting_sessions, 1, "{row:?}");
+        let share = row.cache_read_share.expect("share present");
+        assert!(
+            (share - 800.0 / 950.0).abs() < 1e-12,
+            "share {share}: {row:?}"
+        );
+    }
+
+    #[test]
+    fn efficiency_report_unreported_sides_stay_none() {
+        // Provider reported nothing: every token figure None,
+        // per-success None even with successes present.
+        let records = vec![efficiency_record(
+            PilotArm::Off,
+            1,
+            true,
+            (None, None, None, None),
+            2,
+            100,
+        )];
+        let prices = TokenPricesUsd {
+            prompt_per_mtok: 3.0,
+            completion_per_mtok: 15.0,
+            cache_read_per_mtok: 0.3,
+            cache_creation_per_mtok: 3.75,
+        };
+        let row = &efficiency_report(&records, Some(&prices))[0];
+        assert_eq!(row.total_tokens, None, "{row:?}");
+        assert_eq!(row.prompt_tokens, None, "{row:?}");
+        assert_eq!(row.completion_tokens, None, "{row:?}");
+        assert_eq!(row.tokens_per_success, None, "{row:?}");
+        assert_eq!(row.cost_per_success_usd, None, "{row:?}");
+    }
+
+    #[test]
+    fn efficiency_report_cargo_share_from_tool_facts() {
+        let decomp = |cargo: Option<u64>, tool: Option<u64>| TurnDecomposition {
+            model_latency_ms: Some(10),
+            tool_latency_ms: tool,
+            cargo_tool_latency_ms: cargo,
+            cargo_share_of_tool_time: None,
+            tool_dispatches: 2,
+            cargo_dispatches: 1,
+        };
+        let mut with_cargo = efficiency_record(
+            PilotArm::Off,
+            1,
+            true,
+            (Some(10), Some(1), None, None),
+            2,
+            100,
+        );
+        with_cargo.efficiency.decomposition = decomp(Some(900), Some(1_300));
+        with_cargo.efficiency.retry_rate = Some(0.5);
+        let mut classifiable_no_cargo = efficiency_record(
+            PilotArm::Off,
+            2,
+            false,
+            (Some(10), Some(1), None, None),
+            2,
+            100,
+        );
+        classifiable_no_cargo.efficiency.decomposition = decomp(Some(0), Some(700));
+        // Pre-pc28 shape: tool time recorded, cargo unclassifiable.
+        let mut unclassifiable = efficiency_record(
+            PilotArm::Frozen,
+            1,
+            false,
+            (Some(10), Some(1), None, None),
+            2,
+            100,
+        );
+        unclassifiable.efficiency.decomposition = decomp(None, Some(400));
+
+        let report = efficiency_report(&[with_cargo, classifiable_no_cargo, unclassifiable], None);
+        let off = report
+            .iter()
+            .find(|e| e.arm == PilotArm::Off)
+            .expect("off row");
+        // Pooled: (900 + 0) / (1300 + 700) = 0.45.
+        let share = off.cargo_share_of_tool_time.expect("share pooled");
+        assert!((share - 0.45).abs() < 1e-12, "share {share}: {off:?}");
+        assert_eq!(off.cargo_share_unavailable_reason, None, "{off:?}");
+        assert_eq!(off.tool_latency_ms, Some(2_000), "{off:?}");
+        assert_eq!(off.model_latency_ms, Some(20), "{off:?}");
+        assert_eq!(off.retry_rate, Some(0.5), "{off:?}");
+
+        let frozen = report
+            .iter()
+            .find(|e| e.arm == PilotArm::Frozen)
+            .expect("frozen row");
+        assert_eq!(frozen.cargo_share_of_tool_time, None, "{frozen:?}");
+        assert_eq!(
+            frozen.cargo_share_unavailable_reason.as_deref(),
+            Some(CARGO_SHARE_UNAVAILABLE_REASON),
+            "{frozen:?}"
+        );
+        assert_eq!(frozen.retry_rate, None, "{frozen:?}");
+    }
+
+    #[test]
+    fn pilot_report_json_carries_efficiency_per_arm() {
+        // End-to-end additive stamping: a real (fake) pilot run's
+        // report JSON gains the `efficiency` array; the off arm's
+        // row reflects the outcome-reported tokens.
+        // (Executed via the async test below pattern-wise; here we
+        // stamp a hand-built report to pin the JSON shape cheaply.)
+        let records = vec![efficiency_record(
+            PilotArm::Off,
+            1,
+            true,
+            (Some(100), Some(20), Some(7), Some(3)),
+            2,
+            250,
+        )];
+        let report = PilotReport {
+            provider_label: "fake".to_owned(),
+            arms: vec![PilotArm::Off],
+            seeds: vec![1],
+            order_seed: 42,
+            bootstrap_resamples: 200,
+            bootstrap_seed: 42,
+            records,
+            deltas: Vec::new(),
+            leading_indicators: Vec::new(),
+            efficiency: efficiency_report(
+                &[efficiency_record(
+                    PilotArm::Off,
+                    1,
+                    true,
+                    (Some(100), Some(20), Some(7), Some(3)),
+                    2,
+                    250,
+                )],
+                None,
+            ),
+            placebo_placeholder: false,
+            trace_excerpt_families: Vec::new(),
+            notes: Vec::new(),
+        };
+        let json = report.to_json();
+        let rows = json["efficiency"].as_array().expect("efficiency array");
+        assert_eq!(rows.len(), 1, "{json}");
+        assert_eq!(rows[0]["arm"], "off");
+        assert_eq!(rows[0]["verified_successes"], 1);
+        assert_eq!(rows[0]["tokens_per_success"], 120.0);
+        assert_eq!(rows[0]["cost_per_success_usd"], serde_json::Value::Null);
+        let share = rows[0]["cache_read_share"].as_f64().expect("share");
+        assert!((share - 7.0 / 110.0).abs() < 1e-12, "share {share}");
+        assert_eq!(
+            report.efficiency_for(PilotArm::Off).map(|e| e.sessions),
+            Some(1)
+        );
+        // Per-record efficiency block rides along (additive keys).
+        assert_eq!(json["records"][0]["tokens"]["cache_read"], 7);
+        assert_eq!(json["records"][0]["efficiency"]["cache_read_tokens"], 7);
     }
 
     fn foreign_lesson(text: &str, scope: &str) -> Lesson {

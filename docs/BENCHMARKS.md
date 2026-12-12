@@ -266,3 +266,62 @@ and none are claimed.
 | Date | Machine | Command | Result |
 | --- | --- | --- | --- |
 | 2026-12-11 | shared Linux host (this worktree) | `cargo test -p primecortex-eval --test suite_trace` | Suite determinism, CI sanity, trace JSONL roundtrip, builtin-fake pass, empty-suite honesty — see commit `feat(eval): reproducible suite runner with CIs and per-turn trace schema`. Fake rig only; no live calls. |
+
+## Cost per verified success (pc28, 2026-12-12) — instrumentation only, no numbers yet
+
+`primecortex_eval::suite::efficiency_report(records, prices)` aggregates
+pilot records (`PilotRecord`) per arm into an `ArmEfficiency` row
+(stamped additively into `PilotReport::to_json` under `efficiency`,
+per record under `records[].efficiency`). Exact definitions (pure
+function, records in / numbers out):
+
+- `sessions` = records of the arm; `verified_successes` = records with
+  scorer `passed == true`. Token subtotals (`prompt_tokens`,
+  `completion_tokens`, `cache_read_tokens`, `cache_creation_tokens`)
+  sum only over records that *reported* that side (`None` stays
+  absent, never zero-filled); `total_tokens` = prompt + completion
+  over records reporting at least one side, `None` when none did.
+  `*_reporting_sessions` discloses each side's coverage.
+- `tokens_per_success` = `total_tokens / verified_successes`;
+  **`None` when `verified_successes == 0`** — a cost per success does
+  not exist yet and is never printed as `total / max(1, successes)`.
+- `cost_per_success_usd` = (reported token sums × caller-supplied
+  `TokenPricesUsd` per-1M rates) / `verified_successes`. **The crate
+  ships no price table** (prices are deployment facts); without a
+  price model the field stays `None`. Cache tokens price at their own
+  rates; prompt counts are the uncached reported counts (Anthropic
+  wire shape), so nothing is double-counted.
+- `cache_read_share` = `Σ cache_read / (Σ prompt + Σ cache_read +
+  Σ cache_creation)` (the `Usage::cache_rate` denominator shape);
+  `None` when no record reported cache usage or the denominator is 0.
+- `avg_steps` / `avg_wall_s` = per-session means over all records.
+- Turn decomposition (`trace::turn_decomposition`, per record):
+  `model_latency_ms` (Σ step latencies), `tool_latency_ms` (Σ tool
+  dispatch latencies), `cargo_tool_latency_ms` (subset in
+  cargo/verify shell dispatches), `cargo_share_of_tool_time` = cargo /
+  tool. A shell dispatch counts as cargo when the tool is
+  `shell.run`/`code.exec` **and** its recorded `command` fact
+  (`ToolCallFacts::command`, pc28) starts with `cargo` (path prefixes
+  and a leading `verify:` marker count). Without a command fact the
+  dispatch is unclassifiable: `cargo_tool_latency_ms` is `None`
+  (pre-pc28 traces) with reason
+  `CARGO_SHARE_UNAVAILABLE_REASON`, never a fabricated 0% — a
+  *classifiable* non-cargo shell command is an honest measured 0.
+  The arm figure pools the sums (`Σ cargo / Σ tool`).
+- `retry_rate` (per record, `trace::trace_retry_rate`): share of
+  steps after the first that dispatched no file-changing tool
+  (`fs.write`/`fs.edit`/`fs.mkdir`; shell never counts — no write
+  fact exists for it). `None` with <2 traced steps; arm figure = mean
+  over records carrying one. Heuristic, documented as such in code.
+
+**Honesty statement (binding for all earlier rounds): every number in
+the run log above and in Rounds 1–6 was taken WITHOUT a token basis.**
+Pilot records carried token fields only late (live-pilot token
+accounting landed with pc21; cache splits and tool/command facts
+arrive with pc28), several live runs reported 0 tokens (router
+stripping, see the screening row), and no round priced a verified
+success in tokens or dollars. Pass-rate comparisons from those rounds
+stand as *effect* measurements; no efficiency or cost claim can be
+back-derived from them. The first cost-per-verified-success numbers
+can only come from live runs whose records report usage on every
+side — until then this section deliberately carries no values.
