@@ -368,6 +368,17 @@ fn pick_side_provider(flags: &Flags) -> Option<Arc<dyn Provider>> {
 /// - **Paging**: `--page-budget N` / `$PRIMECORTEX_PAGE_BUDGET`
 ///   (estimated tokens). Composes BEFORE compaction folding and is
 ///   reversible (`memory.page_in`); compaction signatures unchanged.
+/// - **Production holdout (Opus Runde 6 Q4)**: `build_agent` runs
+///   the per-session assignment (`apply_holdout_assignment`) after
+///   this attach, with the session id known; split knobs come from
+///   `PRIMECORTEX_HOLDOUT_PCT` (digits, 0..=100, default 50) and
+///   `PRIMECORTEX_HOLDOUT_SALT` (default `primecortex-holdout-v1`,
+///   fixed in code). Env tunes the SPLIT only — the arm itself is
+///   the deterministic per-(session, project) hash draw persisted
+///   in `sessions.holdout_arm`, never a per-process env flip
+///   (clusters sessions, Opus Q4). An explicit
+///   `PRIMECORTEX_LESSON_STORE=off|readonly|holdout` always wins
+///   over the draw.
 fn attach_learning(
     cfg: &mut primecortex_core::AgentConfig,
     flags: &Flags,
@@ -449,7 +460,7 @@ fn attach_learning(
 }
 
 /// Lesson-store mode from a `PRIMECORTEX_LESSON_STORE` value
-/// (`off|readonly|readwrite`, see
+/// (`off|readonly|readwrite|holdout`, see
 /// [`primecortex_memory::lessons::LessonStoreMode::from_env_value`]):
 /// `None` (unset/unknown) keeps the `ReadWrite` default.
 fn lesson_store_mode_from_value(
@@ -1208,6 +1219,17 @@ fn build_agent(
     let reviewer = pick_provider_for_review(flags);
     let mut agent_cfg = flags_agent_config(flags);
     attach_learning(&mut agent_cfg, flags, store, &data_dir(flags), reviewer);
+    // Production holdout assignment (Opus Runde 6 Q4): the session
+    // id is known here, so draw the arm deterministically and
+    // persist it for the report. Best effort metadata — a failed
+    // write never blocks the turn (the deterministic draw still
+    // governs this agent's mode).
+    {
+        let session_id = session.id.to_string();
+        let arm =
+            primecortex_core::apply_holdout_assignment(&mut agent_cfg, &session_id, &session.cwd);
+        let _ = store.set_holdout_arm(&session_id, arm);
+    }
     let agent = Agent::new(provider, tools, agent_cfg)
         .with_sink(sink)
         .with_approver(approver_for(flags.approve_all, flags.deny_gated));
@@ -1415,6 +1437,9 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
         learn_paging,
         learn_profile,
         learn_skills,
+        learn_lesson_mode,
+        learn_holdout_pct,
+        learn_holdout_salt,
     ) = {
         let mut probe = AgentConfig::default();
         let dir_probe = data_dir(&flags);
@@ -1433,6 +1458,9 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
             probe.paging_budget,
             probe.profile_store,
             probe.skill_registry,
+            probe.lesson_store_mode,
+            probe.holdout_pct,
+            probe.holdout_salt,
         )
     };
     let store_for_factory_learning = Arc::clone(&store);
@@ -1486,8 +1514,22 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
                 profile_store: learn_profile.clone(),
                 skill_registry: learn_skills.clone(),
                 paging_budget: learn_paging,
+                lesson_store_mode: learn_lesson_mode,
+                holdout_pct: learn_holdout_pct,
+                holdout_salt: learn_holdout_salt.clone(),
                 ..AgentConfig::default()
             };
+            // `..default()` resets the attach-probe's lesson mode —
+            // restore it (Opus Runde 6 Q4 holdout fields ride
+            // along), then draw this session's holdout arm with the
+            // id known here (persisted best-effort for the report).
+            let holdout_session_id = session.id.to_string();
+            let holdout_arm = primecortex_core::apply_holdout_assignment(
+                &mut agent_cfg,
+                &holdout_session_id,
+                &session.cwd,
+            );
+            let _ = store_for_factory_learning.set_holdout_arm(&holdout_session_id, holdout_arm);
             // OPT-OUT: learning disabled via env -> Felder leeren.
             if learning_disabled() {
                 agent_cfg.reflections = None;
