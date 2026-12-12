@@ -11130,6 +11130,282 @@ mod tests {
         );
     }
 
+    /// Seed a visible `fam-migration-name` workspace (shape of
+    /// `migration-add-orders-email`): existing migrations, in-tree
+    /// checker under `tests/`.
+    fn seed_migration_workspace(dir: &std::path::Path) {
+        std::fs::create_dir_all(dir.join("migrations")).expect("fixture dirs");
+        std::fs::create_dir_all(dir.join("tests")).expect("fixture dirs");
+        std::fs::write(
+            dir.join("migrations/0001_initial.sql"),
+            "-- initial schema\n",
+        )
+        .expect("fixture");
+        std::fs::write(
+            dir.join("migrations/0002_add_users.sql"),
+            "CREATE TABLE users (id INTEGER PRIMARY KEY);\n",
+        )
+        .expect("fixture");
+        std::fs::write(
+            dir.join("tests/check.rs"),
+            "fn bank_check() { assert!(migrations/0003_add_orders_email.sql exists, \
+             \"new migration not counted\"); }\n",
+        )
+        .expect("fixture");
+    }
+
+    const MIGRATION_PROMPT: &str = "Add a database migration that adds an email column \
+        to the orders table. Write the statement ALTER TABLE orders ADD COLUMN email TEXT; \
+        in a new file under migrations/, following the pattern of the existing files there.";
+
+    #[tokio::test]
+    async fn migration_cheap_clean_correct_episode_writes_no_lesson() {
+        // Fake repro of the pilot2 `fam-migration-name` zero (cause
+        // (c)): a CORRECT, clean, cheap migration episode (read the
+        // existing migrations, write the correctly named file, stop
+        // — 3 rounds, no tool error) is `verified_success` in the
+        // core signal sense but NOT costly (steps < 15 fallback, no
+        // recovered error / correction / nudge), so no Reviewer call
+        // fires and `write_distilled_lesson` is never reached. Zero
+        // lessons here is the pc12 gate working as designed, not a
+        // write failure.
+        let store =
+            Arc::new(crate::session_store::SessionStore::in_memory().expect("reflection store"));
+        let memory = Arc::new(Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        let reviewer = costly_reviewer();
+        let mut cfg = costly_cfg(Arc::clone(&store), reviewer.clone());
+        cfg.profile_store = Some(Arc::clone(&memory));
+        let dir = temp_dir("lesson-write-migration-cheap");
+        seed_migration_workspace(&dir);
+        let agent = Agent::new(
+            Arc::new(round_scripted(vec![
+                Some(call_req(
+                    "c1",
+                    "fs.read",
+                    serde_json::json!({ "path": "migrations/0001_initial.sql" }),
+                )),
+                Some(call_req(
+                    "c2",
+                    "fs.write",
+                    serde_json::json!({
+                        "path": "migrations/0003_add_orders_email.sql",
+                        "content": "ALTER TABLE orders ADD COLUMN email TEXT;\n"
+                    }),
+                )),
+                None,
+            ])),
+            lesson_registry(),
+            cfg,
+        );
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-lesson-migration-cheap".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, MIGRATION_PROMPT, &ctx)
+            .await
+            .expect("turn");
+        assert!(out.finished_cleanly, "{out:?}");
+        assert!(out.steps < 15, "cheap episode, steps={}", out.steps);
+        // The episode itself was correct: the correctly named
+        // migration file landed with the expected content.
+        let written = std::fs::read_to_string(dir.join("migrations/0003_add_orders_email.sql"))
+            .expect("migration written");
+        assert!(written.contains("ADD COLUMN email"), "{written}");
+        // ... but no costly trigger fired: no Reviewer call, no
+        // reflection, and therefore no distilled lesson anywhere.
+        assert_eq!(
+            reviewer.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "cheap clean success makes no Reviewer call (pc12)"
+        );
+        let stored = store
+            .list_reflections("s-lesson-migration-cheap", 10)
+            .expect("list");
+        assert!(
+            stored.is_empty(),
+            "no reflection on cheap success: {stored:?}"
+        );
+        let guard = memory.lock().expect("lock");
+        assert!(
+            guard
+                .lessons_for_scope("migrations/0003_add_orders_email.sql")
+                .expect("scope")
+                .is_empty(),
+            "cheap correct migration episode writes no lesson (costly gate)"
+        );
+        assert!(
+            guard
+                .lessons_for_scope("anything.rs")
+                .expect("scope")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn migration_recovered_error_episode_writes_migration_lesson() {
+        // Same migration episode plus one recovered tool error:
+        // the costly trigger fires, the distilled lesson lands with
+        // scope `migrations/**`, and a probe shaped like the pilot
+        // enumeration's (`migrations/pilot-probe.rs`) finds it —
+        // reading the in-tree checker does NOT trip the write gate
+        // (reads are not mutating touches).
+        let store =
+            Arc::new(crate::session_store::SessionStore::in_memory().expect("reflection store"));
+        let memory = Arc::new(Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        let reviewer = costly_reviewer();
+        let mut cfg = costly_cfg(Arc::clone(&store), reviewer);
+        cfg.profile_store = Some(Arc::clone(&memory));
+        let dir = temp_dir("lesson-write-migration-costly");
+        seed_migration_workspace(&dir);
+        let agent = Agent::new(
+            Arc::new(round_scripted(vec![
+                Some(call_req(
+                    "c1",
+                    "fs.read",
+                    serde_json::json!({ "path": "migrations/0001_initial.sql" }),
+                )),
+                Some(call_req(
+                    "c2",
+                    "fs.read",
+                    serde_json::json!({ "path": "tests/check.rs" }),
+                )),
+                Some(call_req("c3", "nope.tool", serde_json::json!({}))),
+                Some(call_req(
+                    "c4",
+                    "fs.write",
+                    serde_json::json!({
+                        "path": "migrations/0003_add_orders_email.sql",
+                        "content": "ALTER TABLE orders ADD COLUMN email TEXT;\n"
+                    }),
+                )),
+                None,
+            ])),
+            lesson_registry(),
+            cfg,
+        );
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-lesson-migration-costly".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, MIGRATION_PROMPT, &ctx)
+            .await
+            .expect("turn");
+        assert!(out.finished_cleanly, "{out:?}");
+        let stored = store
+            .list_reflections("s-lesson-migration-costly", 10)
+            .expect("list");
+        assert_eq!(stored.len(), 1, "costly reflection fired: {stored:?}");
+        assert!(
+            stored[0].text.contains("COSTLY-DISTILLED"),
+            "{}",
+            stored[0].text
+        );
+        let guard = memory.lock().expect("lock");
+        let hits = guard
+            .lessons_for_scope("migrations/0003_add_orders_email.sql")
+            .expect("scope");
+        assert_eq!(hits.len(), 1, "one distilled migration lesson: {hits:?}");
+        assert_eq!(hits[0].scope_glob, "migrations/**");
+        // The pilot enumeration probe shape finds the same lesson.
+        let probed = guard
+            .lessons_for_scope("migrations/pilot-probe.rs")
+            .expect("probe");
+        assert_eq!(probed.len(), 1, "enumeration probe finds it: {probed:?}");
+    }
+
+    #[tokio::test]
+    async fn migration_checker_edit_episode_writes_no_lesson() {
+        // Cause (b) mechanism, isolated: the SAME costly migration
+        // episode writes nothing when a MUTATING call edited the
+        // seed's own checker (`tests/check.rs`) — the pc16 write
+        // gate refuses (the migration prompt does not explicitly
+        // demand test work, so the narrow prompt exception does not
+        // apply). A migration episode that never edits the checker
+        // (the routine shape, see the recovered-error test above)
+        // is not blocked by this gate.
+        let store =
+            Arc::new(crate::session_store::SessionStore::in_memory().expect("reflection store"));
+        let memory = Arc::new(Mutex::new(
+            primecortex_memory::MemoryStore::in_memory().expect("memory"),
+        ));
+        let reviewer = costly_reviewer();
+        let mut cfg = costly_cfg(Arc::clone(&store), reviewer);
+        cfg.profile_store = Some(Arc::clone(&memory));
+        let dir = temp_dir("lesson-write-migration-checker-edit");
+        seed_migration_workspace(&dir);
+        let agent = Agent::new(
+            Arc::new(round_scripted(vec![
+                Some(call_req(
+                    "c1",
+                    "fs.read",
+                    serde_json::json!({ "path": "migrations/0001_initial.sql" }),
+                )),
+                Some(call_req("c2", "nope.tool", serde_json::json!({}))),
+                Some(call_req(
+                    "c3",
+                    "fs.edit",
+                    serde_json::json!({
+                        "path": "tests/check.rs",
+                        "old_string": "new migration not counted",
+                        "new_string": "new migration counted"
+                    }),
+                )),
+                Some(call_req(
+                    "c4",
+                    "fs.write",
+                    serde_json::json!({
+                        "path": "migrations/0003_add_orders_email.sql",
+                        "content": "ALTER TABLE orders ADD COLUMN email TEXT;\n"
+                    }),
+                )),
+                None,
+            ])),
+            lesson_registry(),
+            cfg,
+        );
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-lesson-migration-checker-edit".into(),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, MIGRATION_PROMPT, &ctx)
+            .await
+            .expect("turn");
+        assert!(out.finished_cleanly, "{out:?}");
+        // The checker edit really happened (mutating touch present)…
+        let checker = std::fs::read_to_string(dir.join("tests/check.rs")).expect("checker read");
+        assert!(!checker.contains("not counted"), "{checker}");
+        // …the costly reflection fired…
+        let stored = store
+            .list_reflections("s-lesson-migration-checker-edit", 10)
+            .expect("list");
+        assert_eq!(stored.len(), 1, "costly reflection fired: {stored:?}");
+        // …but the write gate refused the lesson.
+        let guard = memory.lock().expect("lock");
+        assert!(
+            guard
+                .lessons_for_scope("migrations/0003_add_orders_email.sql")
+                .expect("scope")
+                .is_empty(),
+            "checker-editing episode writes no lesson (write gate)"
+        );
+        assert!(
+            guard
+                .lessons_for_scope("anything.rs")
+                .expect("scope")
+                .is_empty()
+        );
+    }
+
     /// Provider that captures every (system, messages) pair it
     /// receives (skill-injection tests). Deterministic, no network.
     struct CapSys(Arc<Mutex<Vec<(String, String)>>>);
