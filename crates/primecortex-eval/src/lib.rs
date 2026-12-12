@@ -13,6 +13,7 @@
 pub mod bench;
 pub mod cross_bench;
 pub mod perf;
+pub mod phase0;
 pub mod promotion;
 pub mod rank_eval;
 pub mod scenario;
@@ -33,6 +34,12 @@ pub use cross_bench::{
 pub use perf::{
     TokenScenario, measure_cold_start, measure_cold_start_median, measure_latency,
     measure_token_scenario, median_duration, primecortex_binary,
+};
+pub use phase0::{
+    CHECKER_READ_UNAVAILABLE_REASON, DiscordantPair, FailureByTask, FailureCounts,
+    Phase0FailureClass, Phase0Report, ReadsByArm, UNIQUE_LESSONS_UNAVAILABLE_REASON,
+    UniqueLessonReport, analyze_phase0, classify_failure_note, pilot_session_id,
+    read_lesson_injections, reads_before_first_edit,
 };
 pub use promotion::{
     PromotionOutcome, extract_eval_promote, promotion_scenarios, register_promoted, score_candidate,
