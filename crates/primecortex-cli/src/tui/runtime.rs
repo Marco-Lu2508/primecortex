@@ -247,6 +247,11 @@ impl TuiRuntime {
         &self.state
     }
 
+    /// Mutable access to TUI metadata fields (`cwd`, `profile`, `tool_names`).
+    pub fn state_mut(&mut self) -> &mut TuiState {
+        &mut self.state
+    }
+
     /// Whether the event loop should exit now.
     #[must_use]
     pub fn should_quit(&self) -> bool {

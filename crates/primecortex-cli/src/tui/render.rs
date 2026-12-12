@@ -1,21 +1,24 @@
-//! Thin ratatui rendering of [`crate::tui::state::TuiState`]: layout
-//! (session list | transcript | composer/status) and widget mapping only.
-//! All decisions live in the state machine; this module only draws.
+//! OpenCode-style ratatui rendering of [`crate::tui::state::TuiState`]:
+//! responsive 3-column layout (Sessions | Chat/Welcome | Context Inspector),
+//! rounded borders, semantic colors, and a Ctrl-K Command Palette modal.
 //!
-//! Layout facts the runtime needs for mouse mapping are exported as
-//! constants ([`SESSION_LIST_WIDTH`], [`HEADER_HEIGHT`],
-//! [`composer_height`]) so render and mouse translation cannot drift.
+//! Layout constants (`SESSION_LIST_WIDTH`, `HEADER_HEIGHT`, `composer_height`)
+//! are exported so mouse hit-testing stays aligned with rendering.
 
 use super::markdown::parse_lines;
-use super::state::{Focus, TranscriptLine, TuiState};
+use super::state::{Focus, PALETTE_ITEMS, TranscriptLine, TuiState};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
 /// Width of the session-list column.
 pub const SESSION_LIST_WIDTH: u16 = 28;
+/// Width of the right-hand OpenCode Context Inspector column (when terminal >= 112 cols).
+pub const CONTEXT_SIDEBAR_WIDTH: u16 = 30;
+/// Minimum terminal width to show the right-hand Context Inspector.
+pub const CONTEXT_SIDEBAR_MIN_COLS: u16 = 112;
 /// Height of the header row.
 pub const HEADER_HEIGHT: u16 = 1;
 /// Height of the status row.
@@ -23,25 +26,26 @@ pub const STATUS_HEIGHT: u16 = 1;
 /// Hard cap for the auto-sized composer (content rows).
 pub const MAX_COMPOSER_ROWS: u16 = 6;
 
-/// Theme tokens (basis only, no theme engine): accent marks the active
-/// session / running state, warn marks approvals.
+/// OpenCode-inspired terminal color palette.
 pub mod theme {
-    use ratatui::style::{Color, Style};
-    /// Accent for active session, running tools and the focused pane.
-    pub const ACCENT: Color = Color::Blue;
-    /// Warning for pending approvals.
+    use ratatui::style::{Color, Modifier, Style};
+    /// Primary brand accent (cyan/blue).
+    pub const ACCENT: Color = Color::Cyan;
+    /// Secondary highlight (indigo/blue).
+    pub const BRAND: Color = Color::LightBlue;
+    /// Warning / approval / active running highlight.
     pub const WARN: Color = Color::Yellow;
-    /// Muted text (thinking, hints, system notes).
+    /// Muted chrome / secondary labels.
     pub const MUTED: Color = Color::DarkGray;
     /// Success / user accent.
     pub const OK: Color = Color::Green;
-    /// Error.
+    /// Error / denied.
     pub const ERR: Color = Color::Red;
-    /// Style of dimmed thinking rows.
+    /// Border color for unfocused panes.
+    pub const BORDER: Color = Color::DarkGray;
+    /// Dimmed thinking style.
     pub fn thinking() -> Style {
-        Style::new()
-            .fg(MUTED)
-            .add_modifier(ratatui::style::Modifier::DIM)
+        Style::new().fg(MUTED).add_modifier(Modifier::DIM)
     }
 }
 
@@ -62,25 +66,45 @@ pub fn draw(frame: &mut Frame<'_>, state: &TuiState) {
         Constraint::Length(STATUS_HEIGHT),
     ];
     let rows = Layout::vertical(constraints).split(area);
-    let cols = Layout::horizontal([Constraint::Length(SESSION_LIST_WIDTH), Constraint::Min(10)])
-        .split(rows[1]);
+    let show_context = area.width >= CONTEXT_SIDEBAR_MIN_COLS;
+    let cols = if show_context {
+        Layout::horizontal([
+            Constraint::Length(SESSION_LIST_WIDTH),
+            Constraint::Min(20),
+            Constraint::Length(CONTEXT_SIDEBAR_WIDTH),
+        ])
+        .split(rows[1])
+    } else {
+        Layout::horizontal([Constraint::Length(SESSION_LIST_WIDTH), Constraint::Min(10)])
+            .split(rows[1])
+    };
 
     draw_header(frame, state, rows[0]);
     draw_sessions(frame, state, cols[0]);
     draw_transcript(frame, state, cols[1]);
+    if show_context {
+        draw_context_sidebar(frame, state, cols[2]);
+    }
     draw_composer(frame, state, rows[2]);
     draw_status(frame, state, rows[3]);
 
-    // Hardware cursor follows the composer when that pane is focused:
-    // line = newlines before the cursor, column = chars after the last.
-    if state.focus == Focus::Composer && state.pending_approval.is_none() {
+    if state.palette_open {
+        draw_palette_modal(frame, state, area);
+    }
+
+    // Hardware cursor follows the composer when focused and no modal owns keys.
+    if state.focus == Focus::Composer
+        && state.pending_approval.is_none()
+        && state.pending_delete.is_none()
+        && !state.palette_open
+    {
         let before: String = state.composer.chars().take(state.cursor).collect();
         let line_offset = before.matches('\n').count() as u16;
         let col_in_line = before
             .rsplit('\n')
             .next()
             .map_or(0, |s: &str| s.chars().count()) as u16;
-        let prompt_len = 2u16; // "⏳ " / "> " both render width 2 incl. space
+        let prompt_len = 2u16; // "⏳ " / "❯ " both render width 2 incl. space
         let x = rows[2].x.saturating_add(1 + prompt_len + col_in_line);
         let max_x = rows[2].x.saturating_add(rows[2].width.saturating_sub(1));
         let y = rows[2].y.saturating_add(1 + line_offset);
@@ -89,7 +113,7 @@ pub fn draw(frame: &mut Frame<'_>, state: &TuiState) {
     }
 }
 
-fn draw_header(frame: &mut Frame<'_>, state: &TuiState, area: ratatui::layout::Rect) {
+fn draw_header(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
     let model = if state.model.is_empty() {
         state
             .selected_session()
@@ -98,29 +122,57 @@ fn draw_header(frame: &mut Frame<'_>, state: &TuiState, area: ratatui::layout::R
         state.model.clone()
     };
     let status = if state.pending_approval.is_some() {
-        Span::styled("❓ approval?", Style::new().fg(theme::WARN))
+        Span::styled(
+            "● approval?",
+            Style::new().fg(theme::WARN).add_modifier(Modifier::BOLD),
+        )
     } else if state.running {
-        Span::styled("⏳ running", Style::new().fg(theme::ACCENT))
+        Span::styled(
+            "● streaming",
+            Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+        )
     } else {
-        Span::raw("idle")
+        Span::styled("● ready", Style::new().fg(theme::OK))
     };
     let mut parts = vec![
-        Span::styled(" PrimeCortex", Style::new().add_modifier(Modifier::BOLD)),
-        Span::raw(format!("  ·  {model}")),
-        Span::raw("  ·  "),
+        Span::styled(
+            " ◆ PrimeCortex ",
+            Style::new()
+                .fg(Color::Black)
+                .bg(theme::ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            model,
+            Style::new().fg(theme::BRAND).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  [{}]", state.profile),
+            Style::new().fg(theme::MUTED),
+        ),
+        Span::raw("  "),
+        status,
     ];
-    parts.push(status);
     if !state.reasoning_effort.is_empty() {
-        parts.push(Span::raw(format!(
-            "  ·  reasoning={}",
-            state.reasoning_effort
-        )));
+        parts.push(Span::styled(
+            format!("  ·  reasoning:{}", state.reasoning_effort),
+            Style::new().fg(theme::MUTED),
+        ));
+    }
+    if !state.cwd.is_empty() && area.width >= 90 {
+        let short_cwd = shorten_path(&state.cwd, 28);
+        parts.push(Span::styled(
+            format!("  ·  {short_cwd}"),
+            Style::new().fg(theme::MUTED),
+        ));
     }
     frame.render_widget(Paragraph::new(Line::from(parts)), area);
 }
 
-fn draw_sessions(frame: &mut Frame<'_>, state: &TuiState, area: ratatui::layout::Rect) {
-    let title = if state.focus == Focus::SessionList {
+fn draw_sessions(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
+    let focused = state.focus == Focus::SessionList;
+    let title = if focused {
         " Sessions (focused) "
     } else {
         " Sessions "
@@ -128,13 +180,17 @@ fn draw_sessions(frame: &mut Frame<'_>, state: &TuiState, area: ratatui::layout:
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
-        .border_style(if state.focus == Focus::SessionList {
+        .border_type(BorderType::Rounded)
+        .border_style(if focused {
             Style::new().fg(theme::ACCENT)
         } else {
-            Style::new()
+            Style::new().fg(theme::BORDER)
         });
     let items: Vec<ListItem<'_>> = if state.sessions.is_empty() {
-        vec![ListItem::new("(no sessions yet — type a prompt)")]
+        vec![ListItem::new(Span::styled(
+            "  No sessions yet",
+            Style::new().fg(theme::MUTED),
+        ))]
     } else {
         state
             .sessions
@@ -158,15 +214,89 @@ fn draw_sessions(frame: &mut Frame<'_>, state: &TuiState, area: ratatui::layout:
                 if Some(session.id) == state.active_session {
                     style = style.fg(theme::ACCENT).add_modifier(Modifier::BOLD);
                 }
-                if i == state.selected {
+                if i == state.selected && focused {
                     style = style.add_modifier(Modifier::REVERSED);
+                } else if i == state.selected {
+                    style = style.add_modifier(Modifier::UNDERLINED);
                 }
                 ListItem::new(format!("{marker} {short}")).style(style)
             })
             .collect()
     };
-    let list = List::new(items).block(block);
-    frame.render_widget(list, area);
+    frame.render_widget(List::new(items).block(block), area);
+}
+
+fn draw_context_sidebar(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
+    let block = Block::default()
+        .title(" Context ")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(theme::BORDER));
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let model = if state.model.is_empty() {
+        "—"
+    } else {
+        state.model.as_str()
+    };
+    lines.push(Line::from(vec![
+        Span::styled("Model   ", Style::new().fg(theme::MUTED)),
+        Span::styled(truncate(model, 18), Style::new().fg(theme::BRAND)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("Profile ", Style::new().fg(theme::MUTED)),
+        Span::styled(state.profile.clone(), Style::new().fg(theme::OK)),
+    ]));
+    if !state.cwd.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled("CWD     ", Style::new().fg(theme::MUTED)),
+            Span::raw(shorten_path(&state.cwd, 18)),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!("Tools ({})", state.tool_names.len()),
+        Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+    )));
+    for name in state.tool_names.iter().take(8) {
+        lines.push(Line::from(Span::styled(
+            format!(" · {name}"),
+            Style::new().fg(theme::MUTED),
+        )));
+    }
+    if state.tool_names.len() > 8 {
+        lines.push(Line::from(Span::styled(
+            format!(" +{} more (/tools)", state.tool_names.len() - 8),
+            Style::new().fg(theme::MUTED),
+        )));
+    }
+    if !state.last_usage.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Last Turn",
+            Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::styled(
+            truncate(&state.last_usage, 26),
+            Style::new().fg(theme::MUTED),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Keys",
+        Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+    )));
+    for (k, d) in [
+        ("^K", "palette"),
+        ("^T", "thinking"),
+        ("Tab", "sessions"),
+        ("/new", "new chat"),
+    ] {
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {k:<5}"), Style::new().fg(theme::WARN)),
+            Span::styled(d, Style::new().fg(theme::MUTED)),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn md_spans(text: &str, base_style: Style) -> Vec<Line<'static>> {
@@ -198,17 +328,50 @@ fn md_spans(text: &str, base_style: Style) -> Vec<Line<'static>> {
 fn transcript_lines(state: &TuiState) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
     if state.lines.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "No messages yet. Type below and press Enter.",
-            Style::new().fg(theme::MUTED),
-        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled(
+                "  ◆ ",
+                Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "PrimeCortex",
+                Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "  ·  fast Rust coding & autonomous agent",
+                Style::new().fg(theme::MUTED),
+            ),
+        ]));
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled(
+                "  Ask anything, edit code, or mention ",
+                Style::new().fg(theme::MUTED),
+            ),
+            Span::styled("@file", Style::new().fg(theme::ACCENT)),
+            Span::styled(" / ", Style::new().fg(theme::MUTED)),
+            Span::styled("@git-diff", Style::new().fg(theme::ACCENT)),
+            Span::styled(".", Style::new().fg(theme::MUTED)),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("  Press ", Style::new().fg(theme::MUTED)),
+            Span::styled("Ctrl-K", Style::new().fg(theme::WARN)),
+            Span::styled(
+                " for Command Palette or type ",
+                Style::new().fg(theme::MUTED),
+            ),
+            Span::styled("/help", Style::new().fg(theme::WARN)),
+            Span::styled(".", Style::new().fg(theme::MUTED)),
+        ]));
+        return lines;
     }
     for line in &state.lines {
         match line {
             TranscriptLine::User(text) => {
                 for (i, md) in parse_lines(text).into_iter().enumerate() {
                     let mut row: Vec<Span<'static>> = vec![Span::styled(
-                        if i == 0 { "you  " } else { "     " }.to_owned(),
+                        if i == 0 { "┃ you  " } else { "┃      " }.to_owned(),
                         Style::new().fg(theme::OK).add_modifier(Modifier::BOLD),
                     )];
                     for s in md {
@@ -226,14 +389,15 @@ fn transcript_lines(state: &TuiState) -> Vec<Line<'static>> {
                     }
                     lines.push(Line::from(row));
                 }
+                lines.push(Line::from(""));
             }
             TranscriptLine::Assistant(text) => {
                 if text.is_empty() {
-                    continue; // streaming placeholder: no row until text lands
+                    continue;
                 }
                 for (i, md) in parse_lines(text).into_iter().enumerate() {
                     let mut row: Vec<Span<'static>> = vec![Span::styled(
-                        if i == 0 { "pc   " } else { "     " }.to_owned(),
+                        if i == 0 { "◆ pc   " } else { "       " }.to_owned(),
                         Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
                     )];
                     for s in md {
@@ -251,6 +415,7 @@ fn transcript_lines(state: &TuiState) -> Vec<Line<'static>> {
                     }
                     lines.push(Line::from(row));
                 }
+                lines.push(Line::from(""));
             }
             TranscriptLine::Thinking(text) => {
                 if state.show_thinking {
@@ -258,7 +423,7 @@ fn transcript_lines(state: &TuiState) -> Vec<Line<'static>> {
                         continue;
                     }
                     for (i, part) in text.split('\n').enumerate() {
-                        let prefix = if i == 0 { "💭  " } else { "    " };
+                        let prefix = if i == 0 { "  💭 " } else { "     " };
                         lines.push(Line::from(vec![
                             Span::styled(prefix.to_owned(), theme::thinking()),
                             Span::styled(part.to_owned(), theme::thinking()),
@@ -266,7 +431,7 @@ fn transcript_lines(state: &TuiState) -> Vec<Line<'static>> {
                     }
                 } else if !text.trim().is_empty() {
                     lines.push(Line::from(Span::styled(
-                        "💭 thinking hidden (Ctrl-T)".to_owned(),
+                        "  💭 thinking hidden (Ctrl-T)".to_owned(),
                         theme::thinking(),
                     )));
                 }
@@ -274,9 +439,15 @@ fn transcript_lines(state: &TuiState) -> Vec<Line<'static>> {
             TranscriptLine::Tool { name, status, args } => {
                 let (icon, color) = tool_icon(status);
                 lines.push(Line::from(vec![
-                    Span::styled(format!("{icon} {name} "), Style::new().fg(color)),
+                    Span::styled(
+                        format!("  {icon} {name} "),
+                        Style::new().fg(color).add_modifier(Modifier::BOLD),
+                    ),
                     Span::styled(format!("[{status}]"), Style::new().fg(color)),
-                    Span::raw(format!(" {args}")),
+                    Span::styled(
+                        format!(" {}", truncate(args, 72)),
+                        Style::new().fg(theme::MUTED),
+                    ),
                 ]));
             }
             TranscriptLine::System(text) => {
@@ -289,13 +460,15 @@ fn transcript_lines(state: &TuiState) -> Vec<Line<'static>> {
     lines
 }
 
-fn draw_transcript(frame: &mut Frame<'_>, state: &TuiState, area: ratatui::layout::Rect) {
-    let block = Block::default().title(" Chat ").borders(Borders::ALL);
+fn draw_transcript(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
+    let block = Block::default()
+        .title(" Chat ")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(theme::BORDER));
     let lines = transcript_lines(state);
     let total = lines.len();
     let viewport = usize::from(area.height.saturating_sub(2));
-    // scroll = lines scrolled up from the tail; clamp so the first row
-    // never starts past the content.
     let max_scroll = total.saturating_sub(viewport);
     let offset = max_scroll.saturating_sub(state.scroll);
     let paragraph = Paragraph::new(lines)
@@ -307,7 +480,7 @@ fn draw_transcript(frame: &mut Frame<'_>, state: &TuiState, area: ratatui::layou
 
 fn tool_icon(status: &str) -> (&'static str, Color) {
     match status {
-        "running" => ("⏳", theme::WARN),
+        "running" => ("⚡", theme::WARN),
         "ok" => ("✓", theme::OK),
         "error" => ("✗", theme::ERR),
         "denied" => ("⊘", theme::ERR),
@@ -315,24 +488,28 @@ fn tool_icon(status: &str) -> (&'static str, Color) {
     }
 }
 
-fn draw_composer(frame: &mut Frame<'_>, state: &TuiState, area: ratatui::layout::Rect) {
+fn draw_composer(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
     let title = if state.pending_approval.is_some() {
-        " Approval "
+        " Approval Required "
     } else if state.pending_delete.is_some() {
-        " Delete session? "
+        " Confirm Delete "
     } else if state.focus == Focus::SessionList {
         " Composer (Tab/Esc: back) "
     } else {
         " Composer "
     };
+    let focused = state.focus == Focus::Composer && !state.palette_open;
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(
             if state.pending_approval.is_some() || state.pending_delete.is_some() {
                 Style::new().fg(theme::WARN)
+            } else if focused {
+                Style::new().fg(theme::ACCENT)
             } else {
-                Style::new()
+                Style::new().fg(theme::BORDER)
             },
         );
     let (text, style) = match &state.pending_approval {
@@ -350,7 +527,7 @@ fn draw_composer(frame: &mut Frame<'_>, state: &TuiState, area: ratatui::layout:
                 Style::new().fg(theme::WARN),
             ),
             None => {
-                let prompt = if state.running { "⏳ " } else { "> " };
+                let prompt = if state.running { "⏳ " } else { "❯ " };
                 (format!("{prompt}{}", state.composer), Style::new())
             }
         },
@@ -364,22 +541,71 @@ fn draw_composer(frame: &mut Frame<'_>, state: &TuiState, area: ratatui::layout:
     );
 }
 
-fn draw_status(frame: &mut Frame<'_>, state: &TuiState, area: ratatui::layout::Rect) {
+fn draw_palette_modal(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
+    let w = area.width.clamp(12, 54).min(area.width);
+    let h = (PALETTE_ITEMS.len() as u16 + 2).min(area.height.saturating_sub(2));
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    let modal = Rect::new(x, y, w, h);
+    frame.render_widget(Clear, modal);
+    let block = Block::default()
+        .title(" Command Palette (Enter: run · Esc: close) ")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(theme::ACCENT));
+    let items: Vec<ListItem<'_>> = PALETTE_ITEMS
+        .iter()
+        .enumerate()
+        .map(|(i, (label, hint))| {
+            let mut style = Style::new();
+            if i == state.palette_selected {
+                style = style
+                    .fg(Color::Black)
+                    .bg(theme::ACCENT)
+                    .add_modifier(Modifier::BOLD);
+            }
+            ListItem::new(format!(" {label:<30} {hint}")).style(style)
+        })
+        .collect();
+    frame.render_widget(List::new(items).block(block), modal);
+}
+
+fn draw_status(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
     let text = if state.pending_approval.is_some() {
-        "y = allow · n/Esc = deny · Ctrl-C = deny + quit"
+        "y allow · n/Esc deny · Ctrl-C quit"
     } else if state.pending_delete.is_some() {
-        "y = delete session · any other key = cancel"
+        "y delete · any other key cancel"
+    } else if state.palette_open {
+        "↑/↓ select command · Enter execute · Esc/Ctrl-K close"
     } else if state.running {
-        "streaming… · Enter/Esc = cancel turn · Ctrl-C = quit · ↑/↓ scroll (empty composer) · Ctrl-T thinking"
+        "streaming… · Enter/Esc cancel · Ctrl-K palette · Ctrl-T thinking · Ctrl-C quit"
     } else if state.focus == Focus::SessionList {
-        "↑/↓ select · Enter open · n new · q quit · Tab/Esc composer · /help in composer"
+        "↑/↓ select · Enter open · n new · Tab/Esc composer · Ctrl-K palette · q quit"
     } else {
-        "Enter send · Shift+Enter newline · ↑/↓ history/scroll · Ctrl-T thinking · Tab sessions · F5 refresh · /help"
+        "Enter send · Shift+Enter newline · Ctrl-K palette · Ctrl-T thinking · Tab sessions · /help"
     };
     frame.render_widget(
-        Paragraph::new(Span::styled(text, Style::new().fg(theme::MUTED))),
+        Paragraph::new(Span::styled(
+            format!(" {text}"),
+            Style::new().fg(theme::MUTED),
+        )),
         area,
     );
+}
+
+fn shorten_path(path: &str, max_chars: usize) -> String {
+    if path.chars().count() <= max_chars {
+        return path.to_owned();
+    }
+    let tail: String = path
+        .chars()
+        .rev()
+        .take(max_chars.saturating_sub(1))
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    format!("…{tail}")
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {
@@ -397,8 +623,8 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
-    fn render(state: &TuiState) -> String {
-        let backend = TestBackend::new(80, 24);
+    fn render_size(state: &TuiState, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("test terminal");
         terminal.draw(|f| super::draw(f, state)).expect("draw");
         let buf = terminal.backend().buffer().clone();
@@ -410,6 +636,10 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    fn render(state: &TuiState) -> String {
+        render_size(state, 80, 24)
     }
 
     #[test]
@@ -437,7 +667,6 @@ mod tests {
         let text = render(&st);
         assert!(text.contains("fettest"), "bold text missing:\n{text}");
         assert!(text.contains("plane nach"), "thinking missing:\n{text}");
-        // Collapsed: thinking row placeholder instead of the text.
         st.apply_key(Key::CtrlT);
         let text = render(&st);
         assert!(!text.contains("plane nach"), "thinking leaked:\n{text}");
@@ -458,5 +687,23 @@ mod tests {
         let text = render(&st);
         assert!(text.contains("zeile1"), "first line missing:\n{text}");
         assert!(text.contains("zeile2"), "second line missing:\n{text}");
+    }
+
+    #[test]
+    fn wide_terminal_shows_opencode_context_sidebar_and_ctrl_k_palette() {
+        let mut st = TuiState::new();
+        st.model = "meta/muse-ember-1.1".into();
+        st.cwd = "/workspace/demo".into();
+        st.tool_names = vec!["fs.read".into(), "fs.edit".into()];
+        let wide = render_size(&st, 120, 30);
+        assert!(wide.contains("Context"), "context sidebar missing:\n{wide}");
+        assert!(wide.contains("Command Palette") || wide.contains("Ctrl-K"));
+
+        st.apply_key(Key::CtrlK);
+        let with_palette = render_size(&st, 120, 30);
+        assert!(
+            with_palette.contains("Command Palette"),
+            "palette missing:\n{with_palette}"
+        );
     }
 }

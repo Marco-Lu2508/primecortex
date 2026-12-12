@@ -2,250 +2,560 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PrimeCortex</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PrimeCortex · Hermes Agent Dashboard</title>
 <style>
-  :root { color-scheme: dark; }
+  :root {
+    --bg: #0b0e14;
+    --bg-elev: #111622;
+    --bg-card: #161d2d;
+    --bg-hover: #1d263b;
+    --border: #253047;
+    --text: #e6edf7;
+    --muted: #8b9bb4;
+    --amber: #f59e0b;
+    --amber-soft: rgba(245, 158, 11, 0.14);
+    --cyan: #38bdf8;
+    --cyan-soft: rgba(56, 189, 248, 0.14);
+    --green: #34d399;
+    --red: #f87171;
+    --radius: 10px;
+    --font: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
   * { box-sizing: border-box; }
-  body { margin: 0; font-family: system-ui, sans-serif; background: #14161a; color: #e6e8eb; }
-  .layout { display: flex; height: 100vh; }
-  aside { width: 280px; border-right: 1px solid #2a2e35; display: flex; flex-direction: column; }
-  aside header { padding: 12px; border-bottom: 1px solid #2a2e35; display: flex; gap: 8px; align-items: center; }
-  aside header h1 { font-size: 15px; margin: 0; flex: 1; }
-  #sessions { list-style: none; margin: 0; padding: 8px; overflow-y: auto; flex: 1; }
-  #sessions li { padding: 8px; border-radius: 6px; cursor: pointer; display: flex; gap: 6px; align-items: center; }
-  #sessions li:hover { background: #1e2127; }
-  #sessions li.active { background: #262b33; }
-  #sessions .title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  #sessions .del { background: none; border: 0; color: #8a919c; cursor: pointer; }
-  main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
-  #transcript { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
-  .msg { max-width: 760px; padding: 10px 12px; border-radius: 8px; white-space: pre-wrap; word-break: break-word; }
-  .msg.user { background: #22304a; align-self: flex-end; }
-  .msg.assistant { background: #1e2127; align-self: flex-start; }
-  .msg.system { background: #2a2118; align-self: center; font-size: 13px; }
-  .tool-card { border: 1px solid #2a2e35; border-radius: 8px; padding: 8px 10px; background: #191c21; max-width: 760px; align-self: flex-start; font-size: 13px; }
-  .tool-card .tname { font-weight: 600; }
-  .approval { border: 1px solid #6b5518; background: #2b240f; border-radius: 8px; padding: 10px; max-width: 760px; align-self: center; }
-  form#composer { display: flex; gap: 8px; padding: 12px; border-top: 1px solid #2a2e35; }
-  form#composer textarea { flex: 1; background: #1e2127; color: #e6e8eb; border: 1px solid #2a2e35; border-radius: 8px; padding: 10px; resize: vertical; min-height: 42px; }
-  button { background: #2f6fed; color: #fff; border: 0; border-radius: 8px; padding: 8px 14px; cursor: pointer; }
-  button:disabled { opacity: .5; cursor: default; }
-  button.secondary { background: #2a2e35; }
-  .err { color: #ff8a80; }
-  #background { font-size: 12px; color: #8a919c; padding: 0 12px 8px; }
-  .task-card { border: 1px solid #2a2e35; border-radius: 8px; padding: 8px 10px; background: #191c21; max-width: 760px; align-self: flex-start; font-size: 13px; }
-  .task-card .tstatus { color: #8a919c; }
-  .refine { border-left: 3px solid #6b5518; padding: 6px 10px; background: #1e2127; max-width: 760px; align-self: flex-start; font-size: 13px; white-space: pre-wrap; }
-  #mention-picker { border-top: 1px solid #2a2e35; padding: 8px 12px; display: none; }
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); font-family: var(--font); font-size: 14px; }
+  .shell { display: grid; grid-template-columns: 64px 270px 1fr; height: 100vh; overflow: hidden; }
+  /* Left icon rail (Hermes-style) */
+  .rail {
+    background: #080b10; border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; align-items: center; padding: 14px 8px; gap: 10px;
+  }
+  .brand-mark {
+    width: 40px; height: 40px; border-radius: 12px;
+    background: linear-gradient(135deg, var(--amber), #ea580c);
+    color: #0b0e14; font-weight: 800; font-size: 17px;
+    display: flex; align-items: center; justify-content: center;
+    box-shadow: 0 4px 16px rgba(245, 158, 11, 0.25); margin-bottom: 8px;
+  }
+  .rail-btn {
+    width: 44px; height: 44px; border-radius: 10px; border: 1px solid transparent;
+    background: transparent; color: var(--muted); cursor: pointer; font-size: 18px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+    transition: all 0.15s ease;
+  }
+  .rail-btn span { font-size: 9px; font-weight: 600; letter-spacing: 0.02em; }
+  .rail-btn:hover { background: var(--bg-card); color: var(--text); }
+  .rail-btn.active { background: var(--amber-soft); border-color: rgba(245, 158, 11, 0.4); color: var(--amber); }
+  /* Sessions Drawer */
+  .drawer {
+    background: var(--bg-elev); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .drawer-head {
+    padding: 14px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .drawer-title { font-weight: 700; font-size: 13px; letter-spacing: 0.03em; text-transform: uppercase; color: var(--muted); }
+  .btn {
+    padding: 6px 12px; border-radius: 8px; border: 1px solid transparent;
+    background: var(--amber); color: #0b0e14; font-weight: 600; font-size: 13px; cursor: pointer;
+    transition: opacity 0.15s;
+  }
+  .btn:hover { opacity: 0.92; }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn.secondary { background: var(--bg-card); color: var(--text); border-color: var(--border); }
+  .btn.secondary:hover { background: var(--bg-hover); }
+  .btn.danger { background: rgba(248, 113, 113, 0.16); color: var(--red); border-color: rgba(248, 113, 113, 0.35); }
+  .drawer-search { padding: 10px 12px; border-bottom: 1px solid var(--border); }
+  .input, textarea, select {
+    width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px; font-family: inherit; font-size: 13px; outline: none;
+  }
+  .input:focus, textarea:focus { border-color: var(--cyan); }
+  .sessions-list { list-style: none; margin: 0; padding: 8px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 4px; }
+  .session-row {
+    padding: 9px 10px; border-radius: 8px; cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    border: 1px solid transparent; transition: background 0.12s;
+  }
+  .session-row:hover { background: var(--bg-card); }
+  .session-row.active { background: var(--cyan-soft); border-color: rgba(56, 189, 248, 0.35); }
+  .session-row .stitle { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+  .session-row .sdel { opacity: 0; border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 14px; padding: 2px 5px; }
+  .session-row:hover .sdel { opacity: 1; }
+  .session-row .sdel:hover { color: var(--red); }
+  .drawer-foot { padding: 10px 12px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
+  .pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; font-size: 11px; background: var(--bg-card); border: 1px solid var(--border); color: var(--muted); }
+  .pill.live { color: var(--green); border-color: rgba(52, 211, 153, 0.35); background: rgba(52, 211, 153, 0.1); }
+  /* Main Workspace */
+  .main { display: flex; flex-direction: column; height: 100vh; overflow: hidden; background: var(--bg); }
+  .topbar {
+    height: 54px; padding: 0 20px; border-bottom: 1px solid var(--border); background: var(--bg-elev);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0;
+  }
+  .topbar-left { display: flex; align-items: center; gap: 10px; }
+  .topbar-title { font-weight: 700; font-size: 15px; }
+  .topbar-right { display: flex; align-items: center; gap: 8px; }
+  .view { display: none; flex: 1; overflow: hidden; flex-direction: column; }
+  .view.active { display: flex; }
+  /* Chat View */
+  #transcript { flex: 1; overflow-y: auto; padding: 20px 28px; display: flex; flex-direction: column; gap: 14px; }
+  .hero {
+    margin: auto; max-width: 560px; text-align: center; padding: 32px;
+    background: var(--bg-elev); border: 1px solid var(--border); border-radius: 16px;
+  }
+  .hero h2 { margin: 0 0 8px; font-size: 20px; }
+  .hero p { margin: 0 0 18px; color: var(--muted); line-height: 1.5; }
+  .hero-chips { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+  .chip {
+    background: var(--bg-card); border: 1px solid var(--border); color: var(--text);
+    padding: 6px 12px; border-radius: 999px; font-size: 12px; cursor: pointer;
+  }
+  .chip:hover { border-color: var(--amber); color: var(--amber); }
+  .msg { max-width: 860px; padding: 12px 16px; border-radius: 12px; line-height: 1.55; word-break: break-word; }
+  .msg.user { align-self: flex-end; background: #1a2742; border: 1px solid rgba(56, 189, 248, 0.3); }
+  .msg.assistant { align-self: flex-start; background: var(--bg-elev); border: 1px solid var(--border); width: 100%; }
+  .msg.system { align-self: center; background: transparent; color: var(--muted); font-size: 12px; padding: 4px 10px; }
+  .msg pre { background: #070a0f; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; overflow-x: auto; font-family: var(--mono); font-size: 12.5px; position: relative; }
+  .msg code { font-family: var(--mono); background: rgba(255,255,255,0.06); padding: 1px 5px; border-radius: 4px; font-size: 12.5px; }
+  .msg pre code { background: none; padding: 0; }
+  .tool-card, .task-card, .refine, .steer-card {
+    max-width: 860px; background: var(--bg-card); border: 1px solid var(--border); border-left: 3px solid var(--cyan);
+    border-radius: 8px; padding: 8px 12px; font-family: var(--mono); font-size: 12px;
+  }
+  .tool-card.ok { border-left-color: var(--green); }
+  .tool-card.err { border-left-color: var(--red); }
+  .tool-head { display: flex; justify-content: space-between; align-items: center; font-weight: 600; }
+  .tool-args { color: var(--muted); margin-top: 4px; white-space: pre-wrap; max-height: 120px; overflow: auto; }
+  .approval {
+    max-width: 860px; background: var(--amber-soft); border: 1px solid rgba(245, 158, 11, 0.45);
+    border-radius: 10px; padding: 12px 14px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+  }
+  .composer-wrap {
+    padding: 12px 24px 16px; border-top: 1px solid var(--border); background: var(--bg-elev); position: relative;
+  }
+  .composer-box {
+    max-width: 900px; margin: 0 auto; display: flex; gap: 8px; align-items: flex-end;
+    background: var(--bg); border: 1px solid var(--border); border-radius: 12px; padding: 8px 10px;
+  }
+  .composer-box textarea { border: 0; background: transparent; resize: none; min-height: 38px; max-height: 160px; padding: 6px; }
+  #mic.recording { background: rgba(248, 113, 113, 0.25); color: var(--red); border-color: var(--red); }
+  #mention-picker {
+    display: none; position: absolute; bottom: 100%; left: 24px; right: 24px; max-width: 680px; margin: 0 auto 8px;
+    background: var(--bg-elev); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 32px rgba(0,0,0,0.45); z-index: 20; overflow: hidden;
+  }
   #mention-picker.open { display: block; }
-  #mention-picker .tabs { display: flex; gap: 6px; margin-bottom: 6px; flex-wrap: wrap; }
-  #mention-picker .tabs button { padding: 4px 10px; font-size: 12px; }
-  #mention-picker .tabs button.active { background: #2f6fed; }
-  #mention-picker ul { list-style: none; margin: 0; padding: 0; max-height: 160px; overflow-y: auto; }
-  #mention-picker li { padding: 5px 8px; border-radius: 6px; cursor: pointer; font-size: 13px; }
-  #mention-picker li:hover { background: #262b33; }
-  #mention-picker li .hint { color: #8a919c; }
-  #remote-panel { border-top: 1px solid #2a2e35; padding: 10px 12px; font-size: 13px; }
-  #remote-panel input { width: 100%; background: #1e2127; color: #e6e8eb; border: 1px solid #2a2e35; border-radius: 6px; padding: 6px 8px; margin: 2px 0 8px; }
-  #pairing-code { font-size: 22px; letter-spacing: 4px; font-weight: 700; }
-  .steer-card { border-left: 3px solid #2f6fed; padding: 6px 10px; background: #1e2127; max-width: 760px; align-self: flex-start; font-size: 13px; white-space: pre-wrap; }
-  #assistants-panel { border-top: 1px solid #2a2e35; padding: 10px 12px; font-size: 13px; }
-  #assistants-panel input, #assistants-panel textarea { width: 100%; background: #1e2127; color: #e6e8eb; border: 1px solid #2a2e35; border-radius: 6px; padding: 6px 8px; margin: 2px 0 8px; }
-  #assistants-panel .row { display: flex; gap: 8px; }
-  #assistants-panel .row > * { flex: 1; }
-  #mic { background: #2a2e35; padding: 8px 10px; }
-  #mic.recording { background: #a32318; }
-  #mic:disabled { opacity: .5; cursor: not-allowed; }
+  #mention-tabs { display: flex; border-bottom: 1px solid var(--border); background: #0d121c; }
+  #mention-tabs button { flex: 1; padding: 7px; border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 12px; font-weight: 600; }
+  #mention-tabs button.active { color: var(--amber); border-bottom: 2px solid var(--amber); }
+  #mention-items { list-style: none; margin: 0; padding: 6px; max-height: 190px; overflow-y: auto; }
+  #mention-items li { padding: 7px 10px; border-radius: 6px; cursor: pointer; font-size: 13px; }
+  #mention-items li:hover { background: var(--bg-hover); }
+  /* Dashboard Subviews (Hermes Panels) */
+  .panel-scroll { flex: 1; overflow-y: auto; padding: 22px 28px; display: flex; flex-direction: column; gap: 18px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+  .card { background: var(--bg-elev); border: 1px solid var(--border); border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+  .card h3 { margin: 0; font-size: 15px; display: flex; align-items: center; justify-content: space-between; }
+  .table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .table th, .table td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  .table th { color: var(--muted); font-weight: 600; text-transform: uppercase; font-size: 11px; }
+  .mono { font-family: var(--mono); font-size: 12px; }
+  .hint { color: var(--muted); font-size: 12px; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  @media (max-width: 900px) { .shell { grid-template-columns: 56px 210px 1fr; } }
 </style>
 </head>
 <body>
-<div class="layout">
-  <aside>
-    <header>
-      <h1>PrimeCortex</h1>
-      <button id="new-session" type="button">New</button>
-    </header>
-    <ul id="sessions"></ul>
-    <div id="background">background: 0</div>
-    <div id="assistants-panel">
-      <strong>Personal Assistants</strong>
-      <ul id="assistants-list" style="list-style:none;margin:8px 0;padding:0"></ul>
-      <input id="as-name" placeholder="name (for @assistant:name)">
-      <input id="as-agent" placeholder="agent id (e.g. primecortex)">
-      <input id="as-options" placeholder="options (reasoning=high, optional)">
-      <textarea id="as-instructions" placeholder="Standing instructions" rows="2"></textarea>
-      <button id="as-save" type="button">Save assistant</button>
+<div class="shell">
+  <!-- Hermes Navigation Rail -->
+  <nav class="rail" aria-label="Hermes Navigation">
+    <div class="brand-mark" title="PrimeCortex">◆</div>
+    <button class="rail-btn active" data-view="chat" title="Chat">💬<span>Chat</span></button>
+    <button class="rail-btn" data-view="teams" title="Teams & Bots">🤖<span>Teams</span></button>
+    <button class="rail-btn" data-view="routines" title="Routines & Webhooks">⚡<span>Routines</span></button>
+    <button class="rail-btn" data-view="plugins" title="Plugins">🧩<span>Plugins</span></button>
+    <button class="rail-btn" data-view="audit" title="Audit & OTel">🛡<span>Audit</span></button>
+    <button class="rail-btn" data-view="assistants" title="Assistants & Remote">🔗<span>Remote</span></button>
+  </nav>
+
+  <!-- Sessions Sidebar -->
+  <aside class="drawer">
+    <div class="drawer-head">
+      <span class="drawer-title">Sessions</span>
+      <button id="new-session" class="btn" type="button">+ New</button>
     </div>
-    <div id="remote-panel">
-      <strong>Remote control (local)</strong>
-      <div>Pair a second device/tab on this machine: start pairing here, enter the one-time code there. No cloud — loopback/token only.</div>
-      <button id="pair-start" type="button">Start pairing</button>
-      <div id="pairing-code" hidden></div>
-      <input id="pair-label" placeholder="device label (optional)">
-      <input id="pair-code-input" placeholder="pairing code from the other device">
-      <button id="pair-complete" type="button">Complete pairing</button>
-      <div id="pair-credential" hidden></div>
-      <ul id="devices-list" style="list-style:none;margin:8px 0;padding:0"></ul>
-      <button id="remote-watch" type="button">Watch live transcript</button>
-      <input id="steer-text" placeholder="Steer message for the current session">
-      <button id="steer-send" type="button">Send steer</button>
+    <div class="drawer-search">
+      <input id="session-filter" class="input" type="search" placeholder="Filter sessions…">
+    </div>
+    <ul id="sessions" class="sessions-list"></ul>
+    <div class="drawer-foot">
+      <span class="pill live" id="health-pill">● connected</span>
+      <span id="background" class="hint">background: 0</span>
     </div>
   </aside>
-  <main>
-    <div id="transcript"></div>
-    <div id="mention-picker">
-      <div class="tabs" id="mention-tabs"></div>
-      <ul id="mention-items"></ul>
-    </div>
-    <form id="composer">
-      <textarea id="prompt" placeholder="Message PrimeCortex…" rows="1" required></textarea>
-      <button type="button" id="mic" class="secondary" title="Dictate into the composer (Web Speech API) — needs a secure context (localhost or HTTPS)">🎤</button>
-      <button type="submit" id="send">Send</button>
-    </form>
+
+  <!-- Main Workspace -->
+  <main class="main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="topbar-title">PrimeCortex</span>
+        <span class="pill" id="model-pill">model: default</span>
+        <span class="pill" id="session-pill">session: new</span>
+      </div>
+      <div class="topbar-right">
+        <button id="otel-btn" class="btn secondary" type="button" title="Inspect session OTel trace">OTel</button>
+        <button id="refresh-all" class="btn secondary" type="button">Refresh</button>
+      </div>
+    </header>
+
+    <!-- VIEW: Chat -->
+    <section id="view-chat" class="view active">
+      <div id="transcript">
+        <div class="hero" id="empty-hero">
+          <h2>◆ PrimeCortex · Hermes Web UI</h2>
+          <p>High-speed Rust agent harness with streaming tools, prompt caching, memory, skills, multi-bot teams &amp; audit tracing.</p>
+          <div class="hero-chips">
+            <button class="chip" type="button" data-prompt="Summarize this repository structure and check cargo status.">Inspect workspace</button>
+            <button class="chip" type="button" data-prompt="Search my memory and skills for relevant project conventions.">Recall memory &amp; skills</button>
+            <button class="chip" type="button" data-prompt="Run diagnostics on the codebase and list any warnings or failing tests.">Run diagnostics</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="composer-wrap">
+        <div id="mention-picker">
+          <div id="mention-tabs"></div>
+          <ul id="mention-items"></ul>
+        </div>
+        <form id="chat-form" class="composer-box">
+          <textarea id="prompt" rows="1" placeholder="Ask PrimeCortex… (type @ for agents, assistants, files, sessions, commits)"></textarea>
+          <button id="mic" class="btn secondary" type="button" title="Dictate into the composer">🎤</button>
+          <button id="send" class="btn" type="submit">Send</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- VIEW: Teams & Bots -->
+    <section id="view-teams" class="view">
+      <div class="panel-scroll">
+        <div class="grid-2">
+          <div class="card">
+            <h3>Create / Update Bot Team</h3>
+            <input id="team-name" class="input" placeholder="Team name (e.g. code-council)">
+            <input id="team-members" class="input" placeholder="Members JSON: [{&quot;name&quot;:&quot;sec&quot;,&quot;role&quot;:&quot;Security reviewer&quot;}]">
+            <input id="team-synth" class="input" placeholder="Synthesis prompt (optional)">
+            <button id="team-save" class="btn" type="button">Save Team</button>
+          </div>
+          <div class="card">
+            <h3>Run Team Parallel</h3>
+            <select id="team-select" class="input"></select>
+            <textarea id="team-task" rows="3" placeholder="Task for all team members…"></textarea>
+            <button id="team-run" class="btn" type="button">Run Team</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Registered Teams</h3>
+          <div id="teams-list" class="hint">Loading…</div>
+        </div>
+        <div class="card" id="team-output-card" style="display:none;">
+          <h3>Last Team Synthesis</h3>
+          <pre id="team-output" class="mono" style="white-space:pre-wrap;margin:0;"></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW: Routines & Webhooks -->
+    <section id="view-routines" class="view">
+      <div class="panel-scroll">
+        <div class="grid-2">
+          <div class="card">
+            <h3>Add Routine / Webhook</h3>
+            <input id="rt-id" class="input" placeholder="ID (e.g. deploy-hook)">
+            <input id="rt-kind" class="input" value="webhook" placeholder="Kind: webhook | digest">
+            <input id="rt-prompt" class="input" placeholder="Prompt template ({{payload}})">
+            <input id="rt-secret" class="input" placeholder="Optional secret env var (e.g. WEBHOOK_SECRET)">
+            <button id="rt-save" class="btn" type="button">Save Routine</button>
+          </div>
+          <div class="card">
+            <h3>Configured Routines &amp; Webhooks</h3>
+            <div id="routines-list" class="hint">Loading…</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW: Plugins -->
+    <section id="view-plugins" class="view">
+      <div class="panel-scroll">
+        <div class="card">
+          <h3>Installed &amp; Bundled Plugins</h3>
+          <div id="plugins-list" class="hint">Loading…</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW: Audit & OTel -->
+    <section id="view-audit" class="view">
+      <div class="panel-scroll">
+        <div class="card">
+          <h3>90-Day Action Audit <button id="audit-refresh" class="btn secondary" type="button">Reload</button></h3>
+          <table class="table">
+            <thead><tr><th>When</th><th>Tool</th><th>Action</th><th>Summary</th></tr></thead>
+            <tbody id="audit-tbody"></tbody>
+          </table>
+        </div>
+        <div class="card">
+          <h3>Session OpenTelemetry Export</h3>
+          <pre id="otel-output" class="mono" style="white-space:pre-wrap;margin:0;max-height:320px;overflow:auto;">Click "OTel" in the top bar for the active session.</pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW: Assistants & Remote Control -->
+    <section id="view-assistants" class="view">
+      <div class="panel-scroll">
+        <div class="grid-2">
+          <div class="card">
+            <h3>Personal Assistants (@assistant:)</h3>
+            <ul id="assistants-list" class="sessions-list" style="max-height:220px;"></ul>
+            <input id="as-name" class="input" placeholder="Name (e.g. reviewer)">
+            <input id="as-agent" class="input" placeholder="Agent id">
+            <input id="as-options" class="input" placeholder="Options (e.g. model=muse-ember-1.1)">
+            <textarea id="as-instructions" rows="2" placeholder="Standing instructions"></textarea>
+            <button id="as-save" class="btn" type="button">Save Assistant</button>
+          </div>
+          <div class="card">
+            <h3>Local Remote Control &amp; Devices</h3>
+            <div class="row">
+              <input id="pair-label" class="input" placeholder="Device label (e.g. Phone)">
+              <button id="pair-start" class="btn" type="button">Start Pairing</button>
+            </div>
+            <div id="pairing-code" class="pill live mono" hidden></div>
+            <div class="row">
+              <input id="pair-code-input" class="input" placeholder="Enter pairing code">
+              <button id="pair-complete" class="btn secondary" type="button">Pair</button>
+            </div>
+            <div id="pair-credential" class="hint mono" hidden></div>
+            <div class="row">
+              <button id="remote-watch" class="btn secondary" type="button">Watch Active Session</button>
+            </div>
+            <div class="row">
+              <input id="steer-text" class="input" placeholder="Steer active session…">
+              <button id="steer-send" class="btn" type="button">Steer</button>
+            </div>
+            <ul id="devices-list" class="sessions-list" style="max-height:180px;"></ul>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 </div>
+
 <script>
-"use strict";
 const $ = (id) => document.getElementById(id);
 const transcript = $("transcript");
-const sessionsEl = $("sessions");
 let currentId = null;
+let sessionsCache = [];
 let busy = false;
 
+// --- Hermes Rail View Switcher ---
+for (const btn of document.querySelectorAll(".rail-btn")) {
+  btn.addEventListener("click", () => {
+    const target = btn.dataset.view;
+    document.querySelectorAll(".rail-btn").forEach((b) => b.classList.toggle("active", b === btn));
+    document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + target));
+    if (target === "teams") loadTeams();
+    if (target === "routines") loadRoutines();
+    if (target === "plugins") loadPlugins();
+    if (target === "audit") loadAudit();
+    if (target === "assistants") { loadAssistants(); loadDevices(); }
+  });
+}
+
+document.querySelectorAll(".chip[data-prompt]").forEach((chip) => {
+  chip.addEventListener("click", () => {
+    $("prompt").value = chip.dataset.prompt;
+    $("prompt").focus();
+  });
+});
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function renderMarkdown(text) {
+  let html = escapeHtml(text || "");
+  html = html.replace(/```([\w-]*)\n([\s\S]*?)```/g, (_, lang, code) =>
+    `<pre><code>${code}</code></pre>`
+  );
+  html = html.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  html = html.replace(/\n/g, "<br>");
+  return html;
+}
+
+function hideHero() {
+  const hero = $("empty-hero");
+  if (hero) hero.style.display = "none";
+}
+
 function addMsg(role, text) {
+  hideHero();
   const d = document.createElement("div");
   d.className = "msg " + role;
-  d.textContent = text;
+  if (role === "assistant") d.innerHTML = renderMarkdown(text);
+  else d.textContent = text;
   transcript.appendChild(d);
   transcript.scrollTop = transcript.scrollHeight;
   return d;
 }
 
-function addToolCard(name, args, done, isError) {
+function addToolCard(name, args, done, isErr) {
+  hideHero();
   const d = document.createElement("div");
-  d.className = "tool-card";
-  const t = document.createElement("span");
-  t.className = "tname";
-  t.textContent = name;
-  d.appendChild(t);
+  d.className = "tool-card " + (done ? (isErr ? "err" : "ok") : "");
+  const head = document.createElement("div");
+  head.className = "tool-head";
+  head.textContent = (done ? (isErr ? "✗ " : "✓ ") : "⚡ ") + name + (done ? (isErr ? " (error)" : " (ok)") : " (running)");
+  d.appendChild(head);
   if (args) {
-    const a = document.createElement("span");
-    a.textContent = " " + (typeof args === "string" ? args : JSON.stringify(args));
-    d.appendChild(a);
-  }
-  if (done !== undefined) {
-    const s = document.createElement("span");
-    s.textContent = isError ? " (error)" : " (done)";
-    d.appendChild(s);
+    const body = document.createElement("div");
+    body.className = "tool-args";
+    body.textContent = typeof args === "string" ? args : JSON.stringify(args, null, 2);
+    d.appendChild(body);
   }
   transcript.appendChild(d);
   transcript.scrollTop = transcript.scrollHeight;
-  return d;
 }
 
-async function loadSessions(selectId) {
+async function loadModelsHeader() {
+  try {
+    const res = await fetch("/v1/models");
+    if (res.ok) {
+      const data = await res.json();
+      const first = (data.data || [])[0];
+      if (first && first.id) $("model-pill").textContent = "model: " + first.id;
+    }
+  } catch (e) {}
+}
+
+async function loadSessions() {
   const res = await fetch("/api/sessions");
-  if (!res.ok) { addMsg("system", "Could not list sessions (HTTP " + res.status + ")"); return; }
+  if (!res.ok) return;
   const data = await res.json();
-  sessionsEl.innerHTML = "";
-  for (const s of data.sessions) {
+  sessionsCache = data.sessions || [];
+  renderSessionsList();
+}
+
+function renderSessionsList() {
+  const q = ($("session-filter").value || "").toLowerCase();
+  const ul = $("sessions");
+  ul.innerHTML = "";
+  for (const s of sessionsCache) {
+    const title = s.title || "(untitled)";
+    if (q && !title.toLowerCase().includes(q) && !s.id.toLowerCase().includes(q)) continue;
     const li = document.createElement("li");
-    if (s.id === currentId) li.className = "active";
-    const title = document.createElement("span");
-    title.className = "title";
-    title.textContent = s.title || "(untitled)";
-    title.title = s.id + " · " + s.provider + " · " + s.model;
-    title.onclick = () => openSession(s.id);
+    li.className = "session-row" + (s.id === currentId ? " active" : "");
+    const span = document.createElement("span");
+    span.className = "stitle";
+    span.textContent = title;
     const del = document.createElement("button");
-    del.className = "del";
     del.type = "button";
-    del.textContent = "×";
+    del.className = "sdel";
     del.title = "Delete session";
+    del.textContent = "✕";
     del.onclick = async (ev) => {
       ev.stopPropagation();
-      const r = await fetch("/api/sessions/" + encodeURIComponent(s.id), { method: "DELETE" });
-      if (r.ok) {
-        if (currentId === s.id) { currentId = null; transcript.innerHTML = ""; }
-        await loadSessions();
-      }
+      await fetch("/api/sessions/" + encodeURIComponent(s.id), { method: "DELETE" });
+      if (currentId === s.id) { currentId = null; $("session-pill").textContent = "session: new"; transcript.innerHTML = ""; }
+      await loadSessions();
     };
-    li.appendChild(title);
+    li.appendChild(span);
     li.appendChild(del);
-    sessionsEl.appendChild(li);
+    li.onclick = () => openSession(s.id);
+    ul.appendChild(li);
   }
-  if (selectId) { currentId = selectId; }
 }
+
+$("session-filter").addEventListener("input", renderSessionsList);
 
 async function openSession(id) {
   currentId = id;
-  transcript.innerHTML = "";
+  $("session-pill").textContent = "session: " + id.slice(0, 8);
   const res = await fetch("/api/sessions/" + encodeURIComponent(id));
-  if (!res.ok) { addMsg("system", "Could not open session (HTTP " + res.status + ")"); return; }
+  if (!res.ok) return;
   const data = await res.json();
-  for (const m of data.messages) {
-    const role = m.role === "user" ? "user" : m.role === "assistant" ? "assistant" : "system";
-    for (const part of m.content) {
-      if (part.type === "text") addMsg(role, part.text);
-      else if (part.type === "tool_call") addToolCard(part.name, part.arguments);
-      else if (part.type === "tool_result") addToolCard(part.name, part.content, true, part.is_error);
-      else if (part.type === "thinking") addMsg("system", part.text);
-    }
+  transcript.innerHTML = "";
+  if (!(data.messages || []).length) {
+    addMsg("system", "Empty session (" + id + ")");
   }
-  await loadSessions();
+  for (const m of data.messages || []) {
+    if (m.role === "tool") addToolCard(m.tool_name || "tool", m.content, true, false);
+    else addMsg(m.role, m.content);
+  }
+  renderSessionsList();
 }
 
-$("new-session").addEventListener("click", async () => {
-  const res = await fetch("/api/sessions", { method: "POST" });
-  if (!res.ok) { addMsg("system", "Could not create a session (HTTP " + res.status + ")"); return; }
+async function newSession() {
+  const res = await fetch("/api/sessions", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  if (!res.ok) return;
   const data = await res.json();
-  transcript.innerHTML = "";
-  await openSession(data.session.id);
+  const s = data.session || data;
+  currentId = s.id;
+  $("session-pill").textContent = "session: " + s.id.slice(0, 8);
+  await loadSessions();
+  await openSession(s.id);
+}
+
+$("new-session").addEventListener("click", newSession);
+
+$("prompt").addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter" && !ev.shiftKey) {
+    ev.preventDefault();
+    $("chat-form").requestSubmit();
+  }
+  if (ev.key === "Escape") $("mention-picker").classList.remove("open");
 });
 
-$("composer").addEventListener("submit", async (ev) => {
+$("chat-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   if (busy) return;
-  const prompt = $("prompt").value.trim();
-  if (!prompt) return;
-  if (!currentId) {
-    const res = await fetch("/api/sessions", { method: "POST" });
-    if (!res.ok) { addMsg("system", "Could not create a session (HTTP " + res.status + ")"); return; }
-    const data = await res.json();
-    currentId = data.session.id;
-    await loadSessions();
-  }
-  $("prompt").value = "";
-  addMsg("user", prompt);
+  const input = $("prompt");
+  const text = input.value.trim();
+  if (!text) return;
+  if (!currentId) await newSession();
+  input.value = "";
+  addMsg("user", text);
   busy = true;
   $("send").disabled = true;
-  let assistantEl = null;
+
+  let assistantNode = null;
   let assistantText = "";
   const ensureAssistant = () => {
-    if (!assistantEl) assistantEl = addMsg("assistant", "");
-    return assistantEl;
+    if (!assistantNode) assistantNode = addMsg("assistant", "");
+    return assistantNode;
   };
+
   try {
     const res = await fetch("/api/sessions/" + encodeURIComponent(currentId) + "/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: prompt }),
+      body: JSON.stringify({ text }),
     });
     if (!res.ok || !res.body) {
-      addMsg("system", "Chat failed (HTTP " + res.status + ")");
+      addMsg("system", "HTTP " + res.status);
       return;
     }
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
-    for (;;) {
-      const { done, value } = await reader.read();
+    while (true) {
+      const { value, done } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
-      let idx;
-      while ((idx = buffer.indexOf("\n\n")) >= 0) {
-        const frame = buffer.slice(0, idx);
-        buffer = buffer.slice(idx + 2);
+      const frames = buffer.split("\n\n");
+      buffer = frames.pop();
+      for (const frame of frames) {
         let event = "message";
         let data = "";
         for (const line of frame.split("\n")) {
@@ -257,7 +567,7 @@ $("composer").addEventListener("submit", async (ev) => {
         try { payload = JSON.parse(data); } catch (e) { continue; }
         if (event === "text_delta") {
           assistantText += payload.text || "";
-          ensureAssistant().textContent = assistantText;
+          ensureAssistant().innerHTML = renderMarkdown(assistantText);
           transcript.scrollTop = transcript.scrollHeight;
         } else if (event === "tool_started") {
           addToolCard(payload.tool, payload.arguments, false);
@@ -292,28 +602,21 @@ async function askApproval(payload) {
   const label = document.createElement("div");
   label.textContent = "Approval needed: " + payload.tool + " " + JSON.stringify(payload.arguments || {});
   const yes = document.createElement("button");
-  yes.type = "button";
-  yes.textContent = "Approve (y)";
+  yes.type = "button"; yes.className = "btn"; yes.textContent = "Approve (y)";
   const no = document.createElement("button");
-  no.type = "button";
-  no.className = "secondary";
-  no.textContent = "Deny (n)";
+  no.type = "button"; no.className = "btn secondary"; no.textContent = "Deny (n)";
   const answer = async (approved) => {
     yes.disabled = true; no.disabled = true;
     label.textContent = (approved ? "Approved: " : "Denied: ") + payload.tool;
     await fetch("/api/sessions/" + encodeURIComponent(currentId) + "/approve", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ approval_id: payload.approval_id, approved: approved }),
+      body: JSON.stringify({ approval_id: payload.approval_id, approved }),
     });
   };
   yes.onclick = () => answer(true);
   no.onclick = () => answer(false);
-  box.appendChild(label);
-  box.appendChild(document.createTextNode(" "));
-  box.appendChild(yes);
-  box.appendChild(document.createTextNode(" "));
-  box.appendChild(no);
+  box.append(label, yes, no);
   transcript.appendChild(box);
   transcript.scrollTop = transcript.scrollHeight;
 }
@@ -329,25 +632,13 @@ function addTaskCard(payload) {
   }
   card.innerHTML = "";
   const head = document.createElement("div");
-  const name = document.createElement("span");
-  name.className = "tname";
-  name.textContent = "@" + (payload.agent_id || "agent");
-  const status = document.createElement("span");
-  status.className = "tstatus";
-  status.textContent = " — " + (payload.status || "running");
-  head.appendChild(name);
-  head.appendChild(status);
+  head.textContent = "@" + (payload.agent_id || "agent") + " — " + (payload.status || "running");
   card.appendChild(head);
   if (payload.result) {
-    const r = document.createElement("div");
-    r.textContent = payload.result;
-    card.appendChild(r);
+    const r = document.createElement("div"); r.textContent = payload.result; card.appendChild(r);
   }
   if (payload.error) {
-    const e = document.createElement("div");
-    e.className = "err";
-    e.textContent = payload.error;
-    card.appendChild(e);
+    const e = document.createElement("div"); e.style.color = "var(--red)"; e.textContent = payload.error; card.appendChild(e);
   }
   transcript.scrollTop = transcript.scrollHeight;
 }
@@ -360,7 +651,15 @@ function addRefineCard(payload) {
   transcript.scrollTop = transcript.scrollHeight;
 }
 
-// --- @-mention picker (Agents / Assistants / Files / Sessions / Commits) ---
+function addSteerCard(payload) {
+  const d = document.createElement("div");
+  d.className = "steer-card";
+  d.textContent = "steer from " + (payload.from || "browser") + ": " + (payload.text || "");
+  transcript.appendChild(d);
+  transcript.scrollTop = transcript.scrollHeight;
+}
+
+// --- @-mention picker ---
 const MENTION_TABS = ["agents", "assistants", "files", "sessions", "commits"];
 let mentionData = null;
 let mentionTab = "agents";
@@ -371,7 +670,7 @@ async function loadMentions() {
   try {
     const res = await fetch("/api/mentions");
     if (res.ok) mentionData = await res.json();
-  } catch (e) { /* picker stays unavailable, typing still works */ }
+  } catch (e) {}
   renderMentionTabs();
   renderMentionItems();
 }
@@ -416,10 +715,7 @@ function renderMentionItems() {
     ul.appendChild(li);
   }
   if (!items.length) {
-    const li = document.createElement("li");
-    li.className = "hint";
-    li.textContent = "nothing here";
-    ul.appendChild(li);
+    const li = document.createElement("li"); li.className = "hint"; li.textContent = "nothing here"; ul.appendChild(li);
   }
 }
 
@@ -439,8 +735,153 @@ promptEl.addEventListener("input", () => {
   picker.classList.toggle("open", show);
   if (show && !mentionData) loadMentions();
 });
-promptEl.addEventListener("keydown", (ev) => {
-  if (ev.key === "Escape") picker.classList.remove("open");
+
+// --- Teams & Bots ---
+async function loadTeams() {
+  const box = $("teams-list");
+  const sel = $("team-select");
+  try {
+    const res = await fetch("/api/teams");
+    if (!res.ok) return;
+    const data = await res.json();
+    const teams = data.teams || [];
+    sel.innerHTML = "";
+    if (!teams.length) {
+      box.textContent = "No teams registered yet.";
+      return;
+    }
+    box.innerHTML = "";
+    for (const t of teams) {
+      const opt = document.createElement("option");
+      opt.value = t.name; opt.textContent = t.name + " (" + (t.members || []).length + " bots)";
+      sel.appendChild(opt);
+      const div = document.createElement("div");
+      div.style.padding = "8px 0";
+      div.style.borderBottom = "1px solid var(--border)";
+      div.innerHTML = `<strong>${escapeHtml(t.name)}</strong> · ${(t.members || []).map(m => `<span class="pill">${escapeHtml(m.name)}</span>`).join(" ")}`;
+      box.appendChild(div);
+    }
+  } catch (e) { box.textContent = "Could not load teams."; }
+}
+
+$("team-save").addEventListener("click", async () => {
+  const name = $("team-name").value.trim();
+  if (!name) return;
+  let members = [];
+  try { members = JSON.parse($("team-members").value || "[]"); } catch (e) { alert("Invalid members JSON"); return; }
+  await fetch("/api/teams", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name,
+      description: "",
+      members,
+      coordinator_prompt: $("team-synth").value.trim() || "",
+    }),
+  });
+  await loadTeams();
+});
+
+$("team-run").addEventListener("click", async () => {
+  const name = $("team-select").value;
+  const goal = $("team-task").value.trim();
+  if (!name || !goal) return;
+  $("team-run").disabled = true;
+  try {
+    const res = await fetch("/api/teams/" + encodeURIComponent(name) + "/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ goal }),
+    });
+    const data = await res.json();
+    $("team-output-card").style.display = "flex";
+    $("team-output").textContent = JSON.stringify(data, null, 2);
+  } finally {
+    $("team-run").disabled = false;
+  }
+});
+
+// --- Routines & Webhooks ---
+async function loadRoutines() {
+  const box = $("routines-list");
+  try {
+    const res = await fetch("/api/routines");
+    if (!res.ok) return;
+    const data = await res.json();
+    const list = data.routines || [];
+    if (!list.length) { box.textContent = "No routines configured."; return; }
+    box.innerHTML = "";
+    for (const r of list) {
+      const kind = (r.trigger && r.trigger.kind) || "webhook";
+      const d = document.createElement("div");
+      d.style.padding = "8px 0"; d.style.borderBottom = "1px solid var(--border)";
+      d.innerHTML = `<strong>${escapeHtml(r.id)}</strong> <span class="pill">${escapeHtml(kind)}</span> <span class="mono">/api/webhooks/${escapeHtml(r.id)}</span>`;
+      box.appendChild(d);
+    }
+  } catch (e) { box.textContent = "Could not load routines."; }
+}
+
+$("rt-save").addEventListener("click", async () => {
+  const id = $("rt-id").value.trim();
+  const prompt = $("rt-prompt").value.trim();
+  if (!id || !prompt) return;
+  const kind = $("rt-kind").value.trim() || "webhook";
+  const secretEnv = $("rt-secret").value.trim();
+  const trigger = kind === "digest"
+    ? { kind: "digest", topic: id, sources: [], every_secs: 86400 }
+    : { kind: "webhook", secret_env: secretEnv || null, event: "*" };
+  await fetch("/api/routines", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id, name: id, trigger, prompt, enabled: true }),
+  });
+  await loadRoutines();
+});
+
+// --- Plugins ---
+async function loadPlugins() {
+  const box = $("plugins-list");
+  try {
+    const res = await fetch("/api/plugins");
+    if (!res.ok) return;
+    const data = await res.json();
+    const list = data.plugins || [];
+    if (!list.length) { box.textContent = "No plugins found."; return; }
+    box.innerHTML = "";
+    for (const p of list) {
+      const d = document.createElement("div");
+      d.style.padding = "8px 0"; d.style.borderBottom = "1px solid var(--border)";
+      d.innerHTML = `<strong>${escapeHtml(p.name)}</strong> <span class="pill">v${escapeHtml(p.version)}</span> ${escapeHtml(p.description || "")}`;
+      box.appendChild(d);
+    }
+  } catch (e) { box.textContent = "Could not load plugins."; }
+}
+
+// --- Audit & OTel ---
+async function loadAudit() {
+  const tbody = $("audit-tbody");
+  tbody.innerHTML = "";
+  try {
+    const res = await fetch("/api/audit?days=90&limit=50");
+    if (!res.ok) return;
+    const data = await res.json();
+    for (const row of data.rows || data.entries || []) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td class="mono">${escapeHtml(new Date((row.created_at || 0) * 1000).toLocaleString())}</td><td class="mono">${escapeHtml(row.tool || "")}</td><td>${escapeHtml(row.status || "")}</td><td>${escapeHtml((row.detail || "").slice(0, 120))}</td>`;
+      tbody.appendChild(tr);
+    }
+  } catch (e) {}
+}
+$("audit-refresh").addEventListener("click", loadAudit);
+
+$("otel-btn").addEventListener("click", async () => {
+  if (!currentId) return;
+  document.querySelector('.rail-btn[data-view="audit"]').click();
+  const res = await fetch("/api/sessions/" + encodeURIComponent(currentId) + "/otel");
+  if (res.ok) {
+    const data = await res.json();
+    $("otel-output").textContent = JSON.stringify(data, null, 2);
+  }
 });
 
 // --- Personal Assistants ---
@@ -453,20 +894,18 @@ async function loadAssistants() {
     const data = await res.json();
     for (const a of data.assistants || []) {
       const li = document.createElement("li");
+      li.className = "session-row";
       li.textContent = "@assistant:" + a.name + " → " + a.agent_id;
       const del = document.createElement("button");
-      del.type = "button";
-      del.className = "secondary";
-      del.textContent = "delete";
+      del.type = "button"; del.className = "btn secondary"; del.textContent = "delete";
       del.onclick = async () => {
         await fetch("/api/assistants/" + encodeURIComponent(a.name), { method: "DELETE" });
         await loadAssistants();
       };
-      li.appendChild(document.createTextNode(" "));
       li.appendChild(del);
       ul.appendChild(li);
     }
-  } catch (e) { /* assistants panel is best-effort */ }
+  } catch (e) {}
 }
 
 $("as-save").addEventListener("click", async () => {
@@ -484,43 +923,27 @@ $("as-save").addEventListener("click", async () => {
   const res = await fetch("/api/assistants", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      name: name,
-      agent_id: agent,
-      options: options,
-      standing_instructions: $("as-instructions").value,
-    }),
+    body: JSON.stringify({ name, agent_id: agent, options, standing_instructions: $("as-instructions").value }),
   });
   if (res.ok) {
     $("as-name").value = ""; $("as-agent").value = ""; $("as-options").value = ""; $("as-instructions").value = "";
-    await loadAssistants();
-    await loadMentions();
-  } else {
-    addMsg("system", "Could not save assistant (HTTP " + res.status + ")");
+    await loadAssistants(); await loadMentions();
   }
 });
 
-// --- background-work counter (poll) ---
+// --- Background counter ---
 async function pollBackground() {
   try {
     const res = await fetch("/api/background");
     if (res.ok) {
       const b = await res.json();
-      $("background").textContent = "background: " + b.total + " (" + b.running_delegations + " delegations, " + b.running_turns + " turns)";
+      $("background").textContent = "background: " + b.total + " (" + b.running_delegations + " deleg, " + b.running_turns + " turns)";
     }
-  } catch (e) { /* keep last value */ }
+  } catch (e) {}
 }
-setInterval(pollBackground, 1500);
+setInterval(pollBackground, 2000);
 
-// --- Remote control (local variant): pairing, devices, live watch, steer ---
-function addSteerCard(payload) {
-  const d = document.createElement("div");
-  d.className = "steer-card";
-  d.textContent = "steer from " + (payload.from || "browser") + ": " + (payload.text || "");
-  transcript.appendChild(d);
-  transcript.scrollTop = transcript.scrollHeight;
-}
-
+// --- Remote control ---
 let watchSource = null;
 function watchRemote() {
   if (!currentId) { addMsg("system", "Open a session first, then watch its live transcript."); return; }
@@ -538,7 +961,6 @@ function watchRemote() {
   watchSource.addEventListener("remote_steer", (ev) => {
     try { addSteerCard(JSON.parse(ev.data)); } catch (e) {}
   });
-  addMsg("system", "Watching live transcript of session " + currentId + " (remote-stream).");
 }
 
 async function loadDevices() {
@@ -550,54 +972,46 @@ async function loadDevices() {
     const data = await res.json();
     for (const d of data.devices || []) {
       const li = document.createElement("li");
-      li.textContent = d.label + " · paired " + new Date(d.paired_at * 1000).toLocaleString();
+      li.className = "session-row";
+      li.textContent = d.label + " · " + new Date(d.paired_at * 1000).toLocaleString();
       const revoke = document.createElement("button");
-      revoke.type = "button";
-      revoke.className = "secondary";
-      revoke.textContent = "revoke";
+      revoke.type = "button"; revoke.className = "btn secondary"; revoke.textContent = "revoke";
       revoke.onclick = async () => {
         await fetch("/api/remote/devices/" + encodeURIComponent(d.id), { method: "DELETE" });
         await loadDevices();
       };
-      li.appendChild(document.createTextNode(" "));
       li.appendChild(revoke);
       ul.appendChild(li);
     }
-  } catch (e) { /* device list is best-effort */ }
+  } catch (e) {}
 }
 
 $("pair-start").addEventListener("click", async () => {
   const label = $("pair-label").value.trim();
   const res = await fetch("/api/remote/pair/start", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
+    method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ label: label || undefined }),
   });
-  if (!res.ok) { addMsg("system", "Could not start pairing (HTTP " + res.status + ")"); return; }
+  if (!res.ok) return;
   const data = await res.json();
   const box = $("pairing-code");
   box.hidden = false;
   box.textContent = data.pairing_code;
-  addMsg("system", "Pairing code shown above — enter it on the second device (expires when you start pairing again).");
 });
 
 $("pair-complete").addEventListener("click", async () => {
   const code = $("pair-code-input").value.trim();
   const label = $("pair-label").value.trim();
-  if (!code) { addMsg("system", "Enter the one-time pairing code first."); return; }
+  if (!code) return;
   const res = await fetch("/api/remote/pair/complete", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ code: code, label: label || undefined }),
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code, label: label || undefined }),
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    addMsg("system", "Pairing refused (HTTP " + res.status + "): " + (data.error || "unknown"));
-    return;
-  }
+  if (!res.ok) return;
   const box = $("pair-credential");
   box.hidden = false;
-  box.textContent = "device credential: " + data.credential + " (shown once — store it on this device)";
+  box.textContent = "device credential: " + data.credential;
   try { localStorage.setItem("pc-device-credential", data.credential); } catch (e) {}
   $("pairing-code").hidden = true;
   $("pair-code-input").value = "";
@@ -607,7 +1021,7 @@ $("pair-complete").addEventListener("click", async () => {
 $("remote-watch").addEventListener("click", watchRemote);
 
 $("steer-send").addEventListener("click", async () => {
-  if (!currentId) { addMsg("system", "Open a session first, then steer it."); return; }
+  if (!currentId) return;
   const text = $("steer-text").value.trim();
   if (!text) return;
   const headers = { "Content-Type": "application/json" };
@@ -615,26 +1029,15 @@ $("steer-send").addEventListener("click", async () => {
   try { cred = localStorage.getItem("pc-device-credential"); } catch (e) {}
   if (cred) headers["X-PrimeCortex-Device"] = cred;
   const res = await fetch("/api/sessions/" + encodeURIComponent(currentId) + "/steer", {
-    method: "POST",
-    headers: headers,
-    body: JSON.stringify({ text: text }),
+    method: "POST", headers, body: JSON.stringify({ text }),
   });
   if (res.ok) {
     $("steer-text").value = "";
-    addSteerCard({ from: "browser", text: text });
-  } else {
-    addMsg("system", "Steer refused (HTTP " + res.status + ")");
+    addSteerCard({ from: "browser", text });
   }
 });
 
 // --- Voice dictation (Web Speech API, feature-detected) ---
-// The browser's own SpeechRecognition does the transcription
-// locally in the browser; there is no backend call and nothing is
-// faked. Final transcripts are inserted into the composer
-// textarea. The API needs a secure context: localhost or HTTPS
-// in front of the binary (the binary itself serves plain HTTP on
-// loopback) — without one the button says so honestly via its
-// title and refuses to start.
 const micBtn = $("mic");
 const SpeechRecognitionCtor =
   window.SpeechRecognition || window.webkitSpeechRecognition || null;
@@ -696,12 +1099,9 @@ function startDictation() {
   micBtn.classList.add("recording");
   micBtn.textContent = "⏹";
   micBtn.title = "Recording — click to stop dictation";
-  try {
-    rec.start();
-  } catch (e) {
+  try { rec.start(); } catch (e) {
     dictation = null;
     setMicIdle("Dictate into the composer (Web Speech API)");
-    addMsg("system", "Dictation could not start: " + e);
   }
 }
 
@@ -715,13 +1115,15 @@ micBtn.addEventListener("click", () => {
   startDictation();
 });
 
-initDictation();
+$("refresh-all").addEventListener("click", () => {
+  loadSessions(); loadModelsHeader(); loadMentions(); pollBackground();
+});
 
+initDictation();
+loadModelsHeader();
 loadSessions();
-loadAssistants();
 loadMentions();
 pollBackground();
-loadDevices();
 </script>
 </body>
 </html>

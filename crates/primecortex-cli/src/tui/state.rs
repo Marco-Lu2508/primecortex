@@ -42,6 +42,8 @@ pub enum Key {
     Tab,
     /// Ctrl-T: toggle thinking visibility (composer only).
     CtrlT,
+    /// Ctrl-K: toggle the OpenCode-style command palette.
+    CtrlK,
     /// Shift+Enter: insert a line break in the composer.
     ShiftEnter,
     /// Refresh the session list from the store.
@@ -172,7 +174,29 @@ pub struct TuiState {
     /// Current personality preset label (`/personality` updates it;
     /// `default` until set).
     pub personality: String,
+    /// Working directory displayed in the OpenCode header & context pane.
+    pub cwd: String,
+    /// Harness profile label (`smart` | `rich` | `minimal` | `bash-only`).
+    pub profile: String,
+    /// Last finished turn usage/summary line shown in the context pane.
+    pub last_usage: String,
+    /// Whether the Ctrl-K command palette overlay is open.
+    pub palette_open: bool,
+    /// Selected row inside the command palette.
+    pub palette_selected: usize,
 }
+
+/// Interactive command palette actions (`Ctrl-K`).
+pub const PALETTE_ITEMS: &[(&str, &str)] = &[
+    ("New session", "/new"),
+    ("Toggle thinking", "Ctrl-T"),
+    ("Switch to sessions", "Tab"),
+    ("Refresh sessions", "F5"),
+    ("List active tools", "/tools"),
+    ("Clear chat view", "/clear"),
+    ("Show help & shortcuts", "/help"),
+    ("Quit PrimeCortex", "Ctrl-C"),
+];
 
 impl TuiState {
     /// A fresh state: no sessions, empty transcript, composer focused.
@@ -199,6 +223,11 @@ impl TuiState {
             model: String::new(),
             reasoning_effort: String::new(),
             personality: "default".to_owned(),
+            cwd: String::new(),
+            profile: "smart".to_owned(),
+            last_usage: String::new(),
+            palette_open: false,
+            palette_selected: 0,
         }
     }
 
@@ -298,9 +327,87 @@ impl TuiState {
             };
         }
 
+        if matches!(key, Key::CtrlK) {
+            self.palette_open = !self.palette_open;
+            if self.palette_open {
+                self.palette_selected = 0;
+            }
+            return Vec::new();
+        }
+
+        if self.palette_open {
+            return self.apply_key_palette(key);
+        }
+
         match self.focus {
             Focus::SessionList => self.apply_key_session_list(key),
             Focus::Composer => self.apply_key_composer(key),
+        }
+    }
+
+    fn apply_key_palette(&mut self, key: Key) -> Vec<Effect> {
+        match key {
+            Key::Esc | Key::CtrlK => {
+                self.palette_open = false;
+                Vec::new()
+            }
+            Key::Up => {
+                self.palette_selected = self.palette_selected.saturating_sub(1);
+                Vec::new()
+            }
+            Key::Down => {
+                if self.palette_selected + 1 < PALETTE_ITEMS.len() {
+                    self.palette_selected += 1;
+                }
+                Vec::new()
+            }
+            Key::Enter => {
+                self.palette_open = false;
+                match self.palette_selected {
+                    0 => {
+                        self.start_new_session();
+                        vec![Effect::NewSession]
+                    }
+                    1 => {
+                        self.show_thinking = !self.show_thinking;
+                        Vec::new()
+                    }
+                    2 => {
+                        self.focus = Focus::SessionList;
+                        vec![Effect::ShowSessions]
+                    }
+                    3 => vec![Effect::RefreshSessions],
+                    4 => {
+                        let tools_line = if self.tool_names.is_empty() {
+                            "tools: (none loaded yet)".to_owned()
+                        } else {
+                            format!(
+                                "tools ({}): {}",
+                                self.tool_names.len(),
+                                self.tool_names.join(", ")
+                            )
+                        };
+                        self.lines.push(TranscriptLine::System(tools_line));
+                        Vec::new()
+                    }
+                    5 => {
+                        self.lines.clear();
+                        self.scroll = 0;
+                        Vec::new()
+                    }
+                    6 => {
+                        self.lines
+                            .push(TranscriptLine::System(SLASH_HELP.to_owned()));
+                        Vec::new()
+                    }
+                    7 => {
+                        self.quit = true;
+                        vec![Effect::Quit]
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -434,7 +541,7 @@ impl TuiState {
                     Vec::new()
                 }
             }
-            Key::CtrlC | Key::Other => Vec::new(),
+            Key::CtrlC | Key::CtrlK | Key::Other => Vec::new(),
         }
     }
 
@@ -820,6 +927,7 @@ impl TuiState {
             TurnEvent::TurnFinished { summary } => {
                 self.running = false;
                 if !summary.is_empty() {
+                    self.last_usage = summary.clone();
                     self.lines.push(TranscriptLine::System(summary));
                 }
                 self.scroll = 0;

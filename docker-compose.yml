@@ -1,0 +1,24 @@
+services:
+  primecortex:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: primecortex:latest
+    container_name: primecortex-web
+    restart: unless-stopped
+    ports:
+      - "${PRIMECORTEX_PORT:-8765}:8765"
+    volumes:
+      - primecortex_data:/data
+      - "${PRIMECORTEX_WORKSPACE:-.}:/workspace"
+    environment:
+      PRIMECORTEX_PROVIDER: "${PRIMECORTEX_PROVIDER:-openai}"
+      PRIMECORTEX_BASE_URL: "${PRIMECORTEX_BASE_URL:-}"
+      PRIMECORTEX_API_KEY: "${PRIMECORTEX_API_KEY:-}"
+      PRIMECORTEX_MODEL: "${PRIMECORTEX_MODEL:-}"
+      PRIMECORTEX_PROFILE: "${PRIMECORTEX_PROFILE:-smart}"
+      PRIMECORTEX_WEB_TOKEN: "${PRIMECORTEX_WEB_TOKEN:-}"
+      SSL_CERT_FILE: "${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}"
+
+volumes:
+  primecortex_data:

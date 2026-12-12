@@ -1360,6 +1360,7 @@ fn map_crossterm_key(key: crossterm::event::KeyEvent) -> Option<TuiKey> {
         // the same way. Ctrl-J/K arrive as Enter/vertical-tab on some
         // terminals and are treated as plain chars below.
         KeyCode::Char('c' | 'q') if ctrl => TuiKey::CtrlC,
+        KeyCode::Char('k') if ctrl => TuiKey::CtrlK,
         KeyCode::Char('t') if ctrl => TuiKey::CtrlT,
         KeyCode::Char('m') if ctrl => TuiKey::Enter, // Ctrl-M == Enter on some terminals
         KeyCode::Char(_) if ctrl => TuiKey::Other,
@@ -1473,11 +1474,23 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
         }
     }
 
+    let profile = if flags.profile.is_some() || env_nonempty("PRIMECORTEX_PROFILE").is_some() {
+        profile_or_exit2(&flags)
+    } else {
+        HarnessProfile::Smart
+    };
     let reasoning = agent_config(flags.reasoning.as_deref()).reasoning_effort;
     // MCP tools are loaded once for the whole TUI session; `_mcp`
-    // owns the connections and must outlive every turn (see
-    // `registry_with_mcp`). The factory below clones this Arc.
-    let (tools_for_factory, _mcp) = registry_with_mcp(&dir).await?;
+    // owns the connections and must outlive every turn.
+    let (tools_for_factory, _mcp) = registry_with_mcp_for(&dir, profile).await?;
+    let tui_rules =
+        primecortex_core::PolicyRuleSet::load_default(Some(&dir), Some(Path::new(&cwd)))
+            .ok()
+            .filter(|r| !r.rules.is_empty());
+    let tui_hooks_cfg =
+        primecortex_core::HooksConfig::load_default(Some(&dir), Some(Path::new(&cwd)))
+            .ok()
+            .filter(|h| !h.hooks.is_empty());
     let provider_for_factory = Arc::clone(&provider);
     let store_for_factory = Arc::clone(&store);
     let approve_all_flag = flags.approve_all;
@@ -1576,6 +1589,7 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
             let mut agent_cfg = AgentConfig {
                 reasoning_effort: reasoning_now,
                 personality: personality_now,
+                profile,
                 reflections: learn_reflections
                     .clone()
                     .or_else(|| Some(Arc::clone(&store_for_factory_learning))),
@@ -1590,6 +1604,9 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
                 holdout_salt: learn_holdout_salt.clone(),
                 ..AgentConfig::default()
             };
+            if agent_cfg.guardrails.rules.is_none() {
+                agent_cfg.guardrails.rules = tui_rules.clone();
+            }
             // `..default()` resets the attach-probe's lesson mode —
             // restore it (Opus Runde 6 Q4 holdout fields ride
             // along), then draw this session's holdout arm with the
@@ -1612,6 +1629,12 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
                 agent_cfg.paging_budget = None;
             }
             let mut agent = Agent::new(turn_provider, registry, agent_cfg);
+            if let Some(hcfg) = tui_hooks_cfg.clone() {
+                agent = agent.with_hooks(Arc::new(primecortex_core::CompositeHooks::new(vec![
+                    Arc::new(primecortex_core::RedactingHook),
+                    Arc::new(primecortex_core::ConfigHooks::new(hcfg)),
+                ])));
+            }
             if let Some(compactor) = compactor_for_factory.clone() {
                 agent = agent.with_compactor(compactor);
             }
@@ -1639,7 +1662,7 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
 
     let mut runtime = TuiRuntime::new(
         store,
-        cwd,
+        cwd.clone(),
         agent_factory,
         new_session,
         initial_session,
@@ -1652,6 +1675,8 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
         .into_iter()
         .map(|d| d.name)
         .collect();
+    runtime.state_mut().cwd = cwd;
+    runtime.state_mut().profile = profile.as_str().to_owned();
     runtime.set_labels(tool_names, provider.default_model().to_owned(), reasoning);
     runtime.refresh_sessions();
 
@@ -7189,8 +7214,17 @@ Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_P
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let command = argv.first().map(String::as_str).unwrap_or("repl");
-    let args: &[String] = if argv.is_empty() { &[] } else { &argv[1..] };
+    let (command, args): (&str, &[String]) = if argv.is_empty() {
+        let default_cmd = if stdin_is_terminal() { "tui" } else { "repl" };
+        (default_cmd, &[])
+    } else if matches!(argv[0].as_str(), "--help" | "-h" | "--version" | "-V") {
+        (argv[0].as_str(), &argv[1..])
+    } else if argv[0].starts_with('-') {
+        let default_cmd = if stdin_is_terminal() { "tui" } else { "repl" };
+        (default_cmd, argv.as_slice())
+    } else {
+        (argv[0].as_str(), &argv[1..])
+    };
     // ACP mode: stdout is the JSON-RPC wire, so logs MUST go to stderr.
     let acp_mode = matches!(command, "acp" | "serve");
     let subscriber = tracing_subscriber::fmt().with_env_filter("primecortex=info");
