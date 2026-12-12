@@ -40,9 +40,10 @@ the CLI/TUI (`primecortex` binary) is the secondary surface. The ACP driver
 
 ## Provider default
 
-Live: **Muse Ember 1.1** (`meta/muse-ember-1.1`) via any OpenAI-compatible
-endpoint (LutzRouter, OpenRouter, Meta gateways, local servers), reasoning
-`max`, streaming SSE. Tests: fake provider only — no network, no keys.
+Live: any OpenAI-compatible endpoint (OpenRouter, OpenAI, vLLM, Ollama,
+LiteLLM, custom routers; default `anthropic/claude-sonnet-4`), native Anthropic
+Messages, OpenAI Responses, Amazon Bedrock Converse, or Google Gemini with
+reasoning `max` and streaming SSE. Tests: fake provider only — no network, no keys.
 
 ## Performance targets
 

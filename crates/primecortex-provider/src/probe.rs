@@ -247,13 +247,13 @@ mod tests {
             vec![(
                 "/models",
                 200,
-                "{\"data\":[{\"id\":\"meta/muse-ember-1.1\"},{\"id\":\"m2\"}]}",
+                "{\"data\":[{\"id\":\"anthropic/claude-sonnet-4\"},{\"id\":\"m2\"}]}",
             )],
             Arc::clone(&seen),
         )
         .await;
         let ids = probe_openai_models(&base, "test-key").await.expect("probe");
-        assert_eq!(ids, vec!["meta/muse-ember-1.1", "m2"]);
+        assert_eq!(ids, vec!["anthropic/claude-sonnet-4", "m2"]);
         assert_eq!(*seen.lock().expect("lock"), vec!["/models"]);
     }
 

@@ -93,7 +93,7 @@ description = "PrimeCortex: Rust agent harness (ACP over stdio)."
 # Werte NICHT ins Repo committen — nur Namen hier, Werte kommen aus der
 # Dirigent-Umgebung / Secret-Resolver (DIRIGENT_SECRET_PRIMECORTEX_*).
 PRIMECORTEX_PROVIDER = "openrouter"
-PRIMECORTEX_MODEL = "meta/muse-ember-1.1"
+PRIMECORTEX_MODEL = "anthropic/claude-sonnet-4"
 PRIMECORTEX_REASONING = "max"
 # PRIMECORTEX_API_KEY / PRIMECORTEX_BASE_URL: per Secret-Env setzen, nie literal.
 ```
@@ -115,8 +115,8 @@ derselbe `AcpDriver`-Pfad.
 |---|---|---|
 | `PRIMECORTEX_API_KEY` | — (ohne Key: deterministischer FakeProvider) | API-Key des OpenAI-kompatiblen Providers |
 | `PRIMECORTEX_BASE_URL` | `https://openrouter.ai/api/v1` | Endpoint (z. B. eigener Router) |
-| `PRIMECORTEX_MODEL` | `meta/muse-ember-1.1` | Modell-ID |
-| `PRIMECORTEX_PROVIDER` | `openrouter` | Provider-Slug (`lutzrouter`, …) |
+| `PRIMECORTEX_MODEL` | `anthropic/claude-sonnet-4` | Modell-ID |
+| `PRIMECORTEX_PROVIDER` | `openrouter` | Provider-Slug (`openai`, `anthropic`, …) |
 | `PRIMECORTEX_REASONING` | `max` | Reasoning-Effort |
 
 ## `_meta`-Erweiterungen (Prime-Extra)

@@ -85,7 +85,7 @@ predated the merge.)
   afterwards (`apply_env_overrides`). Without a config file the
   binary uses the single env-resolved endpoint
   (`PRIMECORTEX_BASE_URL`/`_API_KEY`/`_MODEL`/`_PROVIDER`/
-  `_REASONING`, default `meta/muse-ember-1.1` / `max`).
+  `_REASONING`, default `anthropic/claude-sonnet-4` / `max`).
 - **Broken-config honesty:** when a routing config exists but a role
   cannot be built from it, `pick_provider_for_role` falls through to
   the env-live/fake path instead of failing every command; `doctor`

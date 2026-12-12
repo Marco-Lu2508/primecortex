@@ -359,7 +359,7 @@ impl UsageAccounting {
 /// One model as reported by a provider's model listing.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModelInfo {
-    /// Model id, e.g. `meta/muse-ember-1.1`.
+    /// Model id, e.g. `anthropic/claude-sonnet-4`.
     pub id: String,
     /// Owning organization, when reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -369,7 +369,7 @@ pub struct ModelInfo {
 /// A model provider. Object-safe via `Arc<dyn Provider>`.
 #[async_trait]
 pub trait Provider: Send + Sync {
-    /// Provider slug, e.g. `lutzrouter`.
+    /// Provider slug, e.g. `openrouter`.
     fn slug(&self) -> &str;
     /// Default model id for this provider.
     fn default_model(&self) -> &str;

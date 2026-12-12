@@ -66,7 +66,7 @@ impl Default for AnthropicConfig {
         Self {
             base_url: "https://api.anthropic.com/v1".to_owned(),
             api_key: String::new(),
-            model: "meta/muse-ember-1.1".to_owned(),
+            model: "claude-sonnet-4-20250514".to_owned(),
             slug: "anthropic".to_owned(),
             retry: RetryConfig::default(),
         }

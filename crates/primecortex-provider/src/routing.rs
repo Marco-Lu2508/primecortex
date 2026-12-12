@@ -2,8 +2,8 @@
 //!
 //! A config maps each [`ModelRole`] (planner, worker, reviewer, compactor,
 //! embedder) to a provider slug + model id, with an ordered fallback chain.
-//! The worker default is Muse Ember 1.1 (`meta/muse-ember-1.1`, reasoning
-//! `max`) over the OpenAI-compatible chat wire; every other role honestly
+//! The worker default uses `anthropic/claude-sonnet-4` (reasoning `max`)
+//! over the OpenAI-compatible chat wire; every other role honestly
 //! defaults to the worker route until configured otherwise — no fake
 //! capability claims.
 //!
@@ -72,7 +72,7 @@ impl WireKind {
 /// here: `api_key_env` names an environment variable to read at build time.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ProviderRoute {
-    /// Provider slug, e.g. `lutzrouter`.
+    /// Provider slug, e.g. `openrouter`.
     pub slug: String,
     /// Wire this endpoint speaks.
     #[serde(default)]
@@ -99,16 +99,16 @@ fn default_api_key_env() -> String {
 }
 
 impl ProviderRoute {
-    /// The built-in live worker route: Muse Ember 1.1, reasoning `max`,
+    /// The built-in live worker route: `anthropic/claude-sonnet-4`, reasoning `max`,
     /// chat-completions wire. The base URL/key come from env at build time
     /// (see [`ProviderRegistry`]); this keeps secrets out of the config file.
     #[must_use]
-    pub fn ember_worker() -> Self {
+    pub fn default_worker() -> Self {
         Self {
             slug: "openai-compatible".to_owned(),
             wire: WireKind::ChatCompletions,
             base_url: "https://openrouter.ai/api/v1".to_owned(),
-            model: "meta/muse-ember-1.1".to_owned(),
+            model: "anthropic/claude-sonnet-4".to_owned(),
             api_key_env: default_api_key_env(),
             region: String::new(),
             reasoning_effort: Some("max".to_owned()),
@@ -214,13 +214,13 @@ pub struct RoutingConfig {
 }
 
 impl Default for RoutingConfig {
-    /// One live ember worker route; no other role configured yet, so every
+    /// One live worker route; no other role configured yet, so every
     /// role resolves to the worker (honest default, see module docs).
     fn default() -> Self {
         let mut providers = HashMap::new();
         providers.insert(
             "openai-compatible".to_owned(),
-            ProviderRoute::ember_worker(),
+            ProviderRoute::default_worker(),
         );
         let mut roles = HashMap::new();
         roles.insert(
@@ -568,7 +568,7 @@ mod tests {
 slug = "local"
 wire = "chat_completions"
 base_url = "http://127.0.0.1:9/v1"
-model = "meta/muse-ember-1.1"
+model = "anthropic/claude-sonnet-4"
 api_key_env = ""
 reasoning_effort = "max"
 
@@ -589,10 +589,10 @@ reasoning_effort = "low"
 "#;
 
     #[test]
-    fn defaults_worker_is_ember_max_and_rest_fall_back_to_it() {
+    fn defaults_worker_is_max_and_rest_fall_back_to_it() {
         let cfg = RoutingConfig::default();
         let worker = cfg.resolve(ModelRole::Worker).expect("worker");
-        assert_eq!(worker.model, "meta/muse-ember-1.1");
+        assert_eq!(worker.model, "anthropic/claude-sonnet-4");
         assert_eq!(worker.wire, WireKind::ChatCompletions);
         assert_eq!(worker.reasoning_effort.as_deref(), Some("max"));
         for role in [
@@ -617,7 +617,7 @@ reasoning_effort = "low"
         assert_eq!(planner.reasoning_effort.as_deref(), Some("low"));
 
         let worker = cfg.resolve(ModelRole::Worker).expect("worker");
-        assert_eq!(worker.model, "meta/muse-ember-1.1");
+        assert_eq!(worker.model, "anthropic/claude-sonnet-4");
         assert_eq!(worker.fallbacks.len(), 1);
         assert_eq!(worker.fallbacks[0].slug, "second");
 

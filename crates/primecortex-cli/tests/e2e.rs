@@ -316,7 +316,7 @@ fn models_without_key_is_fake_safe() {
     assert!(out.status.success());
     let text = stdout(&out);
     assert!(text.contains("no API key"), "got: {text}");
-    assert!(text.contains("meta/muse-ember-1.1"));
+    assert!(text.contains("anthropic/claude-sonnet-4"));
 
     let out = run(&data, &["models", "--fake"]);
     assert!(out.status.success());

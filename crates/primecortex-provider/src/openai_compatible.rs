@@ -1,8 +1,8 @@
 //! OpenAI-compatible chat-completions client (streaming SSE).
 //!
-//! Works with any `/v1/chat/completions` endpoint: LutzRouter, OpenRouter,
-//! OpenAI, Meta Model API gateways and local servers. The recommended live
-//! default is `meta/muse-ember-1.1` with `reasoning_effort: "max"`.
+//! Works with any `/v1/chat/completions` endpoint: OpenRouter, OpenAI,
+//! vLLM, Ollama, LiteLLM and custom gateways. The default model ID is
+//! `anthropic/claude-sonnet-4` with `reasoning_effort: "max"`.
 //!
 //! Hardening: requests and `GET /models` go through [`retry`] with
 //! exponential backoff + jitter for 429/5xx, honour a per-request timeout,
@@ -33,7 +33,7 @@ pub struct OpenAiCompatibleConfig {
     pub api_key: String,
     /// Model id to call.
     pub model: String,
-    /// Provider slug for telemetry, e.g. `lutzrouter`.
+    /// Provider slug for telemetry, e.g. `openrouter`.
     pub slug: String,
     /// Retry + timeout policy (`Default::default()` = sensible backoff).
     pub retry: RetryConfig,
@@ -44,7 +44,7 @@ impl Default for OpenAiCompatibleConfig {
         Self {
             base_url: "http://127.0.0.1:11434/v1".to_owned(),
             api_key: String::new(),
-            model: "meta/muse-ember-1.1".to_owned(),
+            model: "anthropic/claude-sonnet-4".to_owned(),
             slug: "openai-compatible".to_owned(),
             retry: RetryConfig::default(),
         }
@@ -907,15 +907,15 @@ mod tests {
     fn parses_models_body() {
         let body = serde_json::json!({
             "data": [
-                {"id": "meta/muse-ember-1.1", "owned_by": "lutzrouter"},
+                {"id": "anthropic/claude-sonnet-4", "owned_by": "openrouter"},
                 {"id": "other-model"},
                 {"no_id": true}
             ]
         });
         let models = parse_models(&body);
         assert_eq!(models.len(), 2);
-        assert_eq!(models[0].id, "meta/muse-ember-1.1");
-        assert_eq!(models[0].owned_by.as_deref(), Some("lutzrouter"));
+        assert_eq!(models[0].id, "anthropic/claude-sonnet-4");
+        assert_eq!(models[0].owned_by.as_deref(), Some("openrouter"));
     }
 
     // --- loopback HTTP fixtures (127.0.0.1 only, synthetic bodies) ---
@@ -1087,14 +1087,14 @@ mod tests {
             Arc::clone(&hits),
             0,
             500,
-            "{\"data\":[{\"id\":\"meta/muse-ember-1.1\",\"owned_by\":\"lutzrouter\"}]}",
+            "{\"data\":[{\"id\":\"anthropic/claude-sonnet-4\",\"owned_by\":\"openrouter\"}]}",
             "application/json",
         )
         .await;
         let p = test_provider(base);
         let models = p.list_models().await.expect("models");
         assert_eq!(models.len(), 1);
-        assert_eq!(models[0].id, "meta/muse-ember-1.1");
+        assert_eq!(models[0].id, "anthropic/claude-sonnet-4");
     }
 
     #[tokio::test]

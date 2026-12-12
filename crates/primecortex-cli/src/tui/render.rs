@@ -719,7 +719,7 @@ mod tests {
     #[test]
     fn wide_terminal_shows_opencode_context_sidebar_and_ctrl_k_palette() {
         let mut st = TuiState::new();
-        st.model = "meta/muse-ember-1.1".into();
+        st.model = "anthropic/claude-sonnet-4".into();
         st.cwd = "/workspace/demo".into();
         st.tool_names = vec!["fs.read".into(), "fs.edit".into()];
         let wide = render_size(&st, 120, 30);

@@ -54,9 +54,9 @@ pub struct Session {
     pub title: Option<String>,
     /// Lifecycle state.
     pub state: SessionState,
-    /// Provider slug that owns the model, e.g. `lutzrouter`.
+    /// Provider slug that owns the model, e.g. `openrouter`.
     pub provider: String,
-    /// Model id, e.g. `meta/muse-ember-1.1`.
+    /// Model id, e.g. `anthropic/claude-sonnet-4`.
     pub model: String,
     /// Working directory the agent operates in.
     pub cwd: String,
@@ -101,9 +101,9 @@ mod tests {
 
     #[test]
     fn draft_accepts_first_turn() {
-        let s = Session::new_draft("lutzrouter", "meta/muse-ember-1.1", "/tmp");
+        let s = Session::new_draft("openrouter", "anthropic/claude-sonnet-4", "/tmp");
         assert_eq!(s.state, SessionState::Draft);
         assert!(s.state.accepts_turn());
-        assert_eq!(s.model, "meta/muse-ember-1.1");
+        assert_eq!(s.model, "anthropic/claude-sonnet-4");
     }
 }

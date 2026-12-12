@@ -47,7 +47,7 @@ impl Default for ResponsesConfig {
         Self {
             base_url: "https://api.openai.com/v1".to_owned(),
             api_key: String::new(),
-            model: "meta/muse-ember-1.1".to_owned(),
+            model: "gpt-4o".to_owned(),
             slug: "responses".to_owned(),
             retry: RetryConfig::default(),
         }

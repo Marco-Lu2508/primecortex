@@ -83,7 +83,7 @@ impl Default for BedrockConfig {
             access_key_id: String::new(),
             secret_access_key: String::new(),
             session_token: None,
-            model: "meta/muse-ember-1.1".to_owned(),
+            model: "anthropic.claude-sonnet-4-20250514-v1:0".to_owned(),
             slug: "bedrock".to_owned(),
             retry: RetryConfig::default(),
         }

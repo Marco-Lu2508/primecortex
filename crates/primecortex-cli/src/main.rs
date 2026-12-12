@@ -7,9 +7,9 @@
 //! Configuration via env (never flags, never logged):
 //!   PRIMECORTEX_BASE_URL (default https://openrouter.ai/api/v1)
 //!   PRIMECORTEX_API_KEY  (required for live mode)
-//!   PRIMECORTEX_MODEL    (default meta/muse-ember-1.1)
+//!   PRIMECORTEX_MODEL    (default anthropic/claude-sonnet-4)
 //!   PRIMECORTEX_SIDE_MODEL (optional cheap model id for side-calls — reflection/profile/compaction; empty/unset = Reviewer/Compactor role routing unchanged)
-//!   PRIMECORTEX_PROVIDER (default openrouter; use lutzrouter with your router URL)
+//!   PRIMECORTEX_PROVIDER (default openrouter; override slug when using a custom endpoint)
 //!   PRIMECORTEX_REASONING (default max)
 //!   PRIMECORTEX_DATA_DIR (session/memory/skills/schedule storage root)
 //!   PRIMECORTEX_TELEGRAM_BOT_TOKEN / _ALLOWED_CHAT_IDS / _API_BASE (`telegram` gateway only)
@@ -75,7 +75,7 @@ fn live_config(model_override: Option<&str>) -> Option<LiveConfig> {
         model: model_override
             .map(str::to_owned)
             .or_else(|| env_nonempty("PRIMECORTEX_MODEL"))
-            .unwrap_or_else(|| "meta/muse-ember-1.1".to_owned()),
+            .unwrap_or_else(|| "anthropic/claude-sonnet-4".to_owned()),
         slug: env_nonempty("PRIMECORTEX_PROVIDER").unwrap_or_else(|| "openrouter".to_owned()),
     })
 }
@@ -2408,7 +2408,8 @@ async fn cmd_models(args: &[String]) -> anyhow::Result<()> {
         );
         println!(
             "default model would be: {}",
-            env_nonempty("PRIMECORTEX_MODEL").unwrap_or_else(|| "meta/muse-ember-1.1".to_owned())
+            env_nonempty("PRIMECORTEX_MODEL")
+                .unwrap_or_else(|| "anthropic/claude-sonnet-4".to_owned())
         );
         return Ok(());
     }
@@ -2444,7 +2445,7 @@ async fn cmd_doctor(args: &[String], online: bool) -> anyhow::Result<()> {
         .model
         .clone()
         .or_else(|| env_nonempty("PRIMECORTEX_MODEL"))
-        .unwrap_or_else(|| "meta/muse-ember-1.1".to_owned());
+        .unwrap_or_else(|| "anthropic/claude-sonnet-4".to_owned());
     let slug = env_nonempty("PRIMECORTEX_PROVIDER").unwrap_or_else(|| "openrouter".to_owned());
     let reasoning = flags
         .reasoning
