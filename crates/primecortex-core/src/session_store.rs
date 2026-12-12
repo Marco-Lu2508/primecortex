@@ -595,6 +595,160 @@ pub struct HoldoutArmMetrics {
     pub new_signature_rate: Option<f64>,
 }
 
+/// Pre-registered holdout thresholds (Opus Runde 6 Q4 / Runde 7
+/// Q2+Q4). Named constants so the power check in [`holdout_report`]
+/// and the sequential rule in [`holdout_decision`] can never drift
+/// apart.
+pub const HOLDOUT_MIN_ELIGIBLE_FRACTION: f64 = 0.15;
+/// New-signature harm threshold: treatment-arm new-signature rate
+/// more than 2 points above the holdout arm kills injection
+/// (Opus Runde 6 Q4, carried into Runde 7).
+pub const HOLDOUT_NEW_SIGNATURE_HARM_THRESHOLD: f64 = 0.02;
+/// ±5pp equivalence band for the sequential extension rule
+/// (Opus Runde 7, Q2).
+pub const HOLDOUT_REDUCTION_EPSILON: f64 = 0.05;
+/// First sequential look (assigned sessions, both arms).
+pub const HOLDOUT_FIRST_LOOK_SESSIONS: usize = 200;
+/// Extended total after the first look; stop extending there
+/// regardless of the CI (Opus Runde 7, Q2: "continue to n=400 and
+/// then stop").
+pub const HOLDOUT_EXTENSION_TOTAL_SESSIONS: usize = 400;
+/// Minimum assigned sessions before a sub-15% eligible fraction
+/// is read as a coverage problem (the R7 Q2 power check is
+/// computed from the first 50 sessions; below that the fraction
+/// itself is noise).
+pub const HOLDOUT_COVERAGE_MIN_ASSIGNED_SESSIONS: usize = 50;
+/// Two-sided α for the power arithmetic (z = 1.959964).
+pub const HOLDOUT_POWER_ALPHA: f64 = 0.05;
+/// Target power for the sample-size arithmetic (z = 0.841621).
+pub const HOLDOUT_POWER_TARGET: f64 = 0.80;
+
+/// Power-check verdict (Opus Runde 7, Q2). `CoverageProblem` is a
+/// distinct failure mode, not mere underpowering: with < 15%
+/// eligible sessions the layer rarely even gets a chance to act,
+/// so retrieval/coverage must be fixed before the repeat-rate
+/// effect can be read at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HoldoutPowerVerdict {
+    /// Current per-arm sessions meet the n needed for 80% power
+    /// at the observed rates.
+    Powered,
+    /// A required n could be computed but current sessions fall
+    /// short of it.
+    Underpowered,
+    /// Not enough data to size anything (no assigned sessions, a
+    /// missing repeat rate, or an observed reduction of exactly
+    /// zero — no finite n powers a zero effect). The honest
+    /// default, never a fabricated number.
+    #[default]
+    Inconclusive,
+    /// Eligible fraction < 15% at ≥ 50 assigned sessions: the
+    /// problem is coverage/retrieval, not lesson quality.
+    CoverageProblem,
+}
+
+impl HoldoutPowerVerdict {
+    /// Stable lowercase name (`"powered"`, `"underpowered"`,
+    /// `"inconclusive"`, `"coverage_problem"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Powered => "powered",
+            Self::Underpowered => "underpowered",
+            Self::Inconclusive => "inconclusive",
+            Self::CoverageProblem => "coverage_problem",
+        }
+    }
+}
+
+/// Power check attached to every [`HoldoutReport`] (Opus Runde 7,
+/// Q2). Computed from the first sessions' zero-eligible fraction
+/// and the observed repeat rates BEFORE anyone reads an effect at
+/// n = 200 — the guard against acting on noise.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HoldoutPowerCheck {
+    /// Fraction of assigned sessions with ≥1 eligible signature
+    /// (`None` when there are no assigned sessions). This is the
+    /// recruiting rate that converts eligible-n into sessions.
+    pub eligible_fraction: Option<f64>,
+    /// Fraction of assigned sessions with zero eligible lessons
+    /// (mirrors [`HoldoutReport::fraction_zero_eligible`]; a high
+    /// value inflates `required_sessions_per_arm`).
+    pub zero_eligible_fraction: Option<f64>,
+    /// Sessions per arm needed for 80% power at the observed
+    /// rates ([`HOLDOUT_POWER_ALPHA`] = 0.05 two-sided; formula in
+    /// the `holdout_power_check` docs). `None` when not computable
+    /// (missing rate, zero observed reduction, or no eligible
+    /// sessions yet).
+    pub required_sessions_per_arm: Option<usize>,
+    /// Current sessions in the smaller arm (the bottleneck).
+    pub current_sessions_per_arm: usize,
+    /// Eligible sessions per arm, `(on, holdout)`.
+    pub current_eligible_per_arm: (usize, usize),
+    /// Observed primary effect estimate: holdout-arm repeat rate
+    /// minus treatment-arm repeat rate (positive = treatment
+    /// repeats less = favourable). `None` when either arm's rate
+    /// is honestly absent.
+    pub repeat_rate_reduction: Option<f64>,
+    /// Wald 95% CI on `repeat_rate_reduction` (unpooled SE over
+    /// the eligible denominators; degenerate 0/1 rates smoothed
+    /// by +0.5/(n+1) for the SE only — see the helper docs).
+    pub repeat_rate_reduction_ci95: Option<(f64, f64)>,
+    /// Treatment-minus-holdout new-signature rate (positive =
+    /// treatment introduces more NEW mistakes = harm signal).
+    pub new_signature_increase: Option<f64>,
+    /// Overall verdict.
+    pub verdict: HoldoutPowerVerdict,
+}
+
+/// Pre-registered sequential decision for the production holdout
+/// (Opus Runde 7, Q2+Q4; see [`holdout_decision`] for the exact
+/// rule order). `Kill` is the R7 "injection off by default"
+/// recommendation — [`HoldoutDecision::DISABLED_RECOMMENDED`] is
+/// its alias so call sites can say what they mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HoldoutDecision {
+    /// Keep collecting; no pre-registered trigger fired (also the
+    /// honest answer for an empty report — the power verdict then
+    /// carries the `inconclusive`).
+    #[default]
+    Continue,
+    /// First look reached, 95% CI on the reduction spans both
+    /// −5pp and +5pp: extend to 400 assigned sessions, then stop
+    /// extending regardless.
+    ExtendTo400,
+    /// Stop: injection off by default (writes and shadow logging
+    /// stay on). Fired by a new-signature increase > 2pp (harm),
+    /// or by a non-positive point estimate once the extension
+    /// stage is exhausted/resolved.
+    Kill,
+    /// Reduction positive and the holdout is powered at 80%:
+    /// keep injection on in the treatment arm.
+    Keep,
+    /// Eligible fraction < 15% (≥ 50 assigned): fix coverage /
+    /// retrieval before reading any effect.
+    CoverageProblem,
+}
+
+impl HoldoutDecision {
+    /// R7 Q3/Q4 wording for [`HoldoutDecision::Kill`]: injection
+    /// off by default (writes + shadow remain on everywhere).
+    pub const DISABLED_RECOMMENDED: Self = Self::Kill;
+
+    /// Stable lowercase name (`"continue"`, `"extend_to_400"`,
+    /// `"kill"`, `"keep"`, `"coverage_problem"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Continue => "continue",
+            Self::ExtendTo400 => "extend_to_400",
+            Self::Kill => "kill",
+            Self::Keep => "keep",
+            Self::CoverageProblem => "coverage_problem",
+        }
+    }
+}
+
 /// Result of [`holdout_report`] (Opus Runde 6 Q4 primary/secondary
 /// metrics, purely read-side).
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -612,6 +766,16 @@ pub struct HoldoutReport {
     /// mean the learning layer is mostly inert (Opus Q4: below
     /// 15% eligible, fix retrieval/coverage before lesson quality).
     pub fraction_zero_eligible: Option<f64>,
+    /// Opus Runde 7 Q2 power check (additive): sizes the holdout
+    /// from the FIRST sessions' zero-eligible fraction and the
+    /// observed rates, so an underpowered read at n = 200 is
+    /// recognised before anyone acts on it.
+    pub power_check: HoldoutPowerCheck,
+    /// Convenience mirror of
+    /// `holdout_decision(report)` evaluated at build time — the
+    /// same pre-registered rule, cached so report consumers do
+    /// not each re-derive it. Purely derived; never persisted.
+    pub decision_hint: HoldoutDecision,
 }
 
 /// Repeat-mistake holdout report over assembled session inputs
@@ -627,6 +791,14 @@ pub struct HoldoutReport {
 /// eligible-session fraction < 15% means coverage/retrieval, not
 /// lesson quality, is the problem. H = 50 for the first ~400
 /// sessions, then 20.
+///
+/// Runde 7 hardening (additive): every report now also carries a
+/// [`HoldoutPowerCheck`] sized from the first sessions'
+/// zero-eligible fraction (so an underpowered n = 200 is named
+/// before it is read) and a pre-registered sequential decision
+/// from [`holdout_decision`] cached in
+/// [`HoldoutReport::decision_hint`]. Rates/counts above are
+/// unchanged — this only ADDS fields.
 #[must_use]
 pub fn holdout_report(sessions: &[HoldoutSessionInput]) -> HoldoutReport {
     use std::collections::HashSet;
@@ -711,12 +883,258 @@ pub fn holdout_report(sessions: &[HoldoutSessionInput]) -> HoldoutReport {
         on: finish(acc[0]),
         holdout: finish(acc[1]),
         fraction_zero_eligible: None,
+        power_check: HoldoutPowerCheck::default(),
+        decision_hint: HoldoutDecision::Continue,
     };
     if assigned > 0 {
         let zero = assigned - report.on.eligible_sessions - report.holdout.eligible_sessions;
         report.fraction_zero_eligible = Some(zero as f64 / assigned as f64);
     }
+    report.power_check = holdout_power_check(&report);
+    report.decision_hint = holdout_decision(&report);
     report
+}
+
+/// Normal quantile for the power arithmetic: the two z-values the
+/// constants name (α = 0.05 two-sided → 1.959964, power 0.80 →
+/// 0.841621). A table — no dependency, no approximation error
+/// beyond the named rounding.
+fn holdout_power_z(alpha_or_power: f64) -> f64 {
+    if alpha_or_power <= HOLDOUT_POWER_ALPHA {
+        1.959_964
+    } else {
+        0.841_621
+    }
+}
+
+/// Wald SE of a difference of two proportions. Returns `None`
+/// when either eligible denominator is 0 (the report then says
+/// what it honestly can: no CI). A degenerate 0/1 rate makes the
+/// naive SE collapse, so each rate is smoothed to
+/// `(k + 0.5) / (n + 1)` FOR THE SE ONLY — the point estimates
+/// and the reported rates stay unsmoothed.
+fn holdout_rate_se(k1: usize, n1: usize, k2: usize, n2: usize) -> Option<f64> {
+    if n1 == 0 || n2 == 0 {
+        return None;
+    }
+    let smoothed = |k: usize, n: usize| (k as f64 + 0.5) / (n as f64 + 1.0);
+    let (p1, p2) = (smoothed(k1, n1), smoothed(k2, n2));
+    Some(((p1 * (1.0 - p1) / n1 as f64) + (p2 * (1.0 - p2) / n2 as f64)).sqrt())
+}
+
+/// Opus Runde 7, Q2 power check over a finished report. Pure and
+/// read-only; called by [`holdout_report`] and usable standalone
+/// on a hand-built report (the sequential-rule tests do exactly
+/// that, which is why the denominators are re-derived from the
+/// report's own eligible counts + rates instead of scratch state).
+///
+/// **Formula** (normal approximation, two-sided α =
+/// [`HOLDOUT_POWER_ALPHA`], target power
+/// [`HOLDOUT_POWER_TARGET`]): with observed eligible-arm repeat
+/// rates p_t (treatment/`on`) and p_c (control/`holdout`) and the
+/// pooled mean p̄ = (p_t + p_c) / 2, the eligible sessions needed
+/// per arm are
+///
+/// `n_elig = (z_{1−α/2}·√(2·p̄·(1−p̄)) + z_{power}·√(p_t·(1−p_t) + p_c·(1−p_c)))² / (p_c − p_t)²`
+///
+/// mirroring the R7 worked example (30% → 15% needs ≈ 120 eligible
+/// per arm). Sessions per arm are then
+/// `ceil(n_elig / eligible_fraction)`, where `eligible_fraction`
+/// is estimated from the assigned sessions seen so far — this is
+/// exactly the R7 instruction to run the power check "from the
+/// first 50 sessions' zero-eligible fraction" (`n = 200` with
+/// 30% eligible gives only ~30 eligible per arm and is therefore
+/// underpowered for that effect). Rates are smoothed
+/// `(k+0.5)/(n+1)` inside the formula (see `holdout_rate_se`) so
+/// a degenerate 0/1 arm cannot collapse the required n to 0.
+///
+/// Denominator note (honest limit): the report exposes eligible
+/// session counts and rates but not the occurred-data denominators
+/// the rates were computed over; the power check therefore uses
+/// each arm's eligible-session count as the denominator. That is
+/// exact whenever occurrence data is complete (the normal case:
+/// an eligible session without occurrence data already poisons
+/// its arm's rate to `None`, and with it this whole check).
+///
+/// Verdicts, in order:
+///
+/// 1. [`HoldoutPowerVerdict::CoverageProblem`] — eligible
+///    fraction < 15% at ≥ 50 assigned sessions.
+/// 2. [`HoldoutPowerVerdict::Inconclusive`] — no assigned
+///    sessions, a missing repeat rate, a zero eligible fraction,
+///    or an observed reduction of exactly 0 (no finite n powers
+///    a null effect; a NEGATIVE reduction is sized by magnitude
+///    so the report still names the n a real effect would need).
+/// 3. [`HoldoutPowerVerdict::Powered`] — a required n exists and
+///    the smaller arm already meets it.
+/// 4. [`HoldoutPowerVerdict::Underpowered`] — otherwise.
+///
+/// Honest limits: the eligible fraction and the rates are point
+/// estimates from the same (early, small) data; the verdict says
+/// "at the observed rates", never "the true effect needs n".
+#[must_use]
+pub fn holdout_power_check(report: &HoldoutReport) -> HoldoutPowerCheck {
+    let assigned = report.assigned_sessions;
+    let eligible_total = report.on.eligible_sessions + report.holdout.eligible_sessions;
+    let eligible_fraction = if assigned > 0 {
+        Some(eligible_total as f64 / assigned as f64)
+    } else {
+        None
+    };
+    let current_per_arm = report.on.sessions.min(report.holdout.sessions);
+
+    let reduction = match (report.holdout.repeat_rate, report.on.repeat_rate) {
+        (Some(c), Some(t)) => Some(c - t),
+        _ => None,
+    };
+    // Numerators re-derived from rate × eligible denominator
+    // (rates from `holdout_report` are exact k/n over these
+    // denominators when present).
+    let den1 = report.on.eligible_sessions;
+    let den2 = report.holdout.eligible_sessions;
+    let k1 = report
+        .on
+        .repeat_rate
+        .map_or(0, |r| (r * den1 as f64).round() as usize);
+    let k2 = report
+        .holdout
+        .repeat_rate
+        .map_or(0, |r| (r * den2 as f64).round() as usize);
+    let ci95 = match (reduction, holdout_rate_se(k1, den1, k2, den2)) {
+        (Some(d), Some(se)) => {
+            let half = holdout_power_z(HOLDOUT_POWER_ALPHA) * se;
+            Some((d - half, d + half))
+        }
+        _ => None,
+    };
+    let new_increase = match (
+        report.on.new_signature_rate,
+        report.holdout.new_signature_rate,
+    ) {
+        (Some(t), Some(c)) => Some(t - c),
+        _ => None,
+    };
+
+    // Required sessions per arm at the observed rates.
+    let required = (|| {
+        let (Some(p_t), Some(p_c)) = (report.on.repeat_rate, report.holdout.repeat_rate) else {
+            return None;
+        };
+        let frac = eligible_fraction?;
+        if frac <= 0.0 || p_t == p_c || den1 == 0 || den2 == 0 {
+            return None;
+        }
+        let smooth = |k: usize, n: usize| (k as f64 + 0.5) / (n as f64 + 1.0);
+        let (pt, pc) = (smooth(k1, den1), smooth(k2, den2));
+        let p_bar = (pt + pc) / 2.0;
+        let z_a = holdout_power_z(HOLDOUT_POWER_ALPHA);
+        let z_b = holdout_power_z(HOLDOUT_POWER_TARGET);
+        let numer = z_a * (2.0 * p_bar * (1.0 - p_bar)).sqrt()
+            + z_b * (pt * (1.0 - pt) + pc * (1.0 - pc)).sqrt();
+        let n_elig = (numer / (pc - pt)).powi(2);
+        Some((n_elig / frac).ceil() as usize)
+    })();
+
+    let verdict = if assigned >= HOLDOUT_COVERAGE_MIN_ASSIGNED_SESSIONS
+        && eligible_fraction.is_some_and(|f| f < HOLDOUT_MIN_ELIGIBLE_FRACTION)
+    {
+        HoldoutPowerVerdict::CoverageProblem
+    } else {
+        match required {
+            Some(req) if current_per_arm >= req => HoldoutPowerVerdict::Powered,
+            Some(_) => HoldoutPowerVerdict::Underpowered,
+            None => HoldoutPowerVerdict::Inconclusive,
+        }
+    };
+
+    HoldoutPowerCheck {
+        eligible_fraction,
+        zero_eligible_fraction: report.fraction_zero_eligible,
+        required_sessions_per_arm: required,
+        current_sessions_per_arm: current_per_arm,
+        current_eligible_per_arm: (
+            report.on.eligible_sessions,
+            report.holdout.eligible_sessions,
+        ),
+        repeat_rate_reduction: reduction,
+        repeat_rate_reduction_ci95: ci95,
+        new_signature_increase: new_increase,
+        verdict,
+    }
+}
+
+/// Pre-registered sequential decision rule for the production
+/// holdout (Opus Runde 7, Q2 + Q4). Pure and read-only; it reads
+/// only the report's `power_check` and arm counts, so synthetic
+/// reports exercise the exact rule that live data will meet.
+///
+/// # The rule, verbatim in substance (R7 Q2/Q4)
+///
+/// 1. **Harm first.** New-signature rate up > 2pp in the treatment
+///    arm → [`HoldoutDecision::Kill`] (injection off by default;
+///    writes and shadow logging stay on). A suspected harm signal
+///    outranks every coverage/effect read.
+/// 2. **Coverage.** Eligible fraction < 15% at ≥ 50 assigned
+///    sessions → [`HoldoutDecision::CoverageProblem`] (fix
+///    retrieval/coverage before lesson quality).
+/// 3. **First look.** At n ≥ 200 assigned, if the 95% CI on the
+///    repeat-rate reduction spans BOTH −5pp and +5pp →
+///    [`HoldoutDecision::ExtendTo400`] — and only before the
+///    extension: at n ≥ 400 the extension is exhausted and this
+///    takes the final branch below instead of extending forever.
+/// 4. **Final / powered branch** (only at n ≥ 200 and powered):
+///    point estimate ≤ 0 → [`HoldoutDecision::Kill`]; point
+///    estimate > 0 → [`HoldoutDecision::Keep`].
+/// 5. Otherwise [`HoldoutDecision::Continue`].
+///
+/// Between the first look and the extension this rule is
+/// deliberately conservative in the OTHER direction too: an
+/// underpowered report at n ≥ 200 whose CI does not span the full
+/// ±5pp band also continues (it has not earned a verdict), while
+/// a powered, positive, non-spanning report keeps injection on.
+/// An empty report yields `Continue` with an `inconclusive`
+/// power verdict — never a fabricated decision.
+#[must_use]
+pub fn holdout_decision(report: &HoldoutReport) -> HoldoutDecision {
+    let pc = &report.power_check;
+    // 1) Harm outranks everything (R7 Q4 kill criterion in the
+    //    R6 harm form: new-signature increase > 2pp).
+    if let Some(inc) = pc.new_signature_increase
+        && inc > HOLDOUT_NEW_SIGNATURE_HARM_THRESHOLD
+    {
+        return HoldoutDecision::Kill;
+    }
+    // 2) Coverage problem (R7 Q2: < 15% eligible).
+    if pc.verdict == HoldoutPowerVerdict::CoverageProblem {
+        return HoldoutDecision::CoverageProblem;
+    }
+    let n = report.assigned_sessions;
+    if n < HOLDOUT_FIRST_LOOK_SESSIONS {
+        return HoldoutDecision::Continue;
+    }
+    let Some((ci_lo, ci_hi)) = pc.repeat_rate_reduction_ci95 else {
+        // No honest CI (missing rate/data): cannot extend, cannot
+        // kill — keep collecting; the power verdict says why.
+        return HoldoutDecision::Continue;
+    };
+    let spans_band = ci_lo < -HOLDOUT_REDUCTION_EPSILON && ci_hi > HOLDOUT_REDUCTION_EPSILON;
+    // 3) Sequential extension, exactly once.
+    if spans_band && n < HOLDOUT_EXTENSION_TOTAL_SESSIONS {
+        return HoldoutDecision::ExtendTo400;
+    }
+    // 4) Final branch — only once powered, or once the extension
+    //    stage is exhausted (n ≥ 400): the R7 "then stop
+    //    regardless" read.
+    let resolved =
+        pc.verdict == HoldoutPowerVerdict::Powered || n >= HOLDOUT_EXTENSION_TOTAL_SESSIONS;
+    if !resolved {
+        return HoldoutDecision::Continue;
+    }
+    match pc.repeat_rate_reduction {
+        Some(d) if d <= 0.0 => HoldoutDecision::Kill,
+        Some(_) => HoldoutDecision::Keep,
+        None => HoldoutDecision::Continue,
+    }
 }
 
 /// Result of [`SessionStore::ledger_verify`]: the chain verdict plus
@@ -3332,5 +3750,197 @@ mod persistence_repair_tests {
             let _ = std::fs::remove_file(format!("{}-wal", f.display()));
             let _ = std::fs::remove_file(format!("{}-shm", f.display()));
         }
+    }
+
+    // ---- Opus Runde 7: holdout power check + sequential rule ----
+
+    fn sig_any() -> MistakeSignature {
+        MistakeSignature::from_error_parts("not_found", "fs.read", "ENOENT missing", None)
+    }
+
+    /// `total` assigned sessions in one arm, of which the first
+    /// `eligible` carry one eligible signature and the first
+    /// `repeat` of those see it again (later turn); `new_sig` of
+    /// all sessions additionally see an unrelated occurred
+    /// signature. Occurrence data present everywhere, so rates are
+    /// exact k/eligible (repeat) and k/total (new).
+    fn arm_sessions(
+        arm: HoldoutArm,
+        prefix: &str,
+        total: usize,
+        eligible: usize,
+        repeat: usize,
+        new_sig: usize,
+    ) -> Vec<HoldoutSessionInput> {
+        let other = MistakeSignature::from_error_parts("timeout", "shell.run", "timed out", None);
+        let mut out = Vec::with_capacity(total);
+        for i in 0..total {
+            let elig: Vec<MistakeSignature> = if i < eligible {
+                vec![sig_any()]
+            } else {
+                vec![]
+            };
+            let repeated = i < repeat;
+            let is_new = i >= repeat && i < repeat + new_sig;
+            let occurred = Some(vec![if repeated { sig_any() } else { other.clone() }]);
+            let occurred = if !repeated && !is_new {
+                Some(vec![])
+            } else {
+                occurred
+            };
+            out.push(HoldoutSessionInput {
+                session_id: format!("{prefix}-{i}"),
+                arm: Some(arm),
+                eligible_signatures: elig,
+                occurred_signatures: occurred,
+            });
+        }
+        out
+    }
+
+    fn synthetic_report(
+        on: (usize, usize, usize, usize),
+        ho: (usize, usize, usize, usize),
+    ) -> HoldoutReport {
+        let mut sessions = arm_sessions(HoldoutArm::On, "on", on.0, on.1, on.2, on.3);
+        sessions.extend(arm_sessions(
+            HoldoutArm::Holdout,
+            "ho",
+            ho.0,
+            ho.1,
+            ho.2,
+            ho.3,
+        ));
+        holdout_report(&sessions)
+    }
+
+    #[test]
+    fn holdout_power_check_r7_worked_example_and_high_zero_fraction() {
+        // R7 worked example: 30% -> 15% needs ~120 eligible/arm
+        // unsmoothed. With 30 eligible/arm the smoothed formula
+        // must land in (90, 180) eligible — and /0.6 eligible
+        // fraction as sessions-per-arm.
+        let r = synthetic_report((50, 30, 4, 0), (50, 30, 9, 0));
+        let pc = &r.power_check;
+        assert_eq!(pc.current_sessions_per_arm, 50);
+        assert_eq!(pc.current_eligible_per_arm, (30, 30));
+        assert_eq!(pc.eligible_fraction, Some(0.6));
+        assert_eq!(pc.zero_eligible_fraction, Some(0.4));
+        let req = pc.required_sessions_per_arm.expect("sized");
+        assert!((150..=200).contains(&req), "required {req} ~174");
+        assert_eq!(pc.verdict, HoldoutPowerVerdict::Underpowered);
+        let d = pc.repeat_rate_reduction.expect("reduction");
+        assert!((d - 1.0 / 6.0).abs() < 1e-9, "9/30 - 4/30 = 5/30, got {d}");
+        let (lo, hi) = pc.repeat_rate_reduction_ci95.expect("ci");
+        assert!(lo < 0.0 && hi > 0.3, "wide CI at n=30/arm: ({lo}, {hi})");
+
+        // High zero-eligible fraction (80%) at the SAME rates
+        // inflates the required sessions ~3x => underpowered.
+        let r2 = synthetic_report((100, 20, 3, 0), (100, 20, 6, 0));
+        assert_eq!(r2.power_check.verdict, HoldoutPowerVerdict::Underpowered);
+        let req2 = r2.power_check.required_sessions_per_arm.expect("sized");
+        assert!(req2 > 500, "80% zero-eligible inflates n, got {req2}");
+        assert!(req2 > req);
+    }
+
+    #[test]
+    fn holdout_decision_extend_spans_band_at_first_look() {
+        // n=200, ~equal rates: CI spans -5pp..+5pp => extend once.
+        let r = synthetic_report((100, 50, 16, 0), (100, 50, 15, 0));
+        let (lo, hi) = r.power_check.repeat_rate_reduction_ci95.expect("ci");
+        assert!(lo < -0.05 && hi > 0.05, "spans band: ({lo}, {hi})");
+        assert_eq!(r.decision_hint, HoldoutDecision::ExtendTo400);
+        assert_eq!(holdout_decision(&r), HoldoutDecision::ExtendTo400);
+
+        // Same shape at n=400: extension exhausted, point estimate
+        // <= 0 => Kill (stop regardless).
+        let r400 = synthetic_report((200, 200, 64, 0), (200, 200, 60, 0));
+        assert_eq!(r400.assigned_sessions, 400);
+        assert_eq!(
+            r400.power_check.repeat_rate_reduction,
+            Some(60.0 / 200.0 - 64.0 / 200.0)
+        );
+        assert_eq!(holdout_decision(&r400), HoldoutDecision::Kill);
+    }
+
+    #[test]
+    fn holdout_decision_powered_keep_and_negative_kill() {
+        // Powered + positive reduction at n>=200 => Keep.
+        let keep = synthetic_report((200, 200, 20, 0), (200, 200, 60, 0));
+        assert_eq!(keep.power_check.verdict, HoldoutPowerVerdict::Powered);
+        assert_eq!(holdout_decision(&keep), HoldoutDecision::Keep);
+
+        // Powered-size data, negative point estimate => Kill.
+        let kill = synthetic_report((200, 200, 60, 0), (200, 200, 50, 0));
+        assert!(kill.power_check.repeat_rate_reduction.expect("d") < 0.0);
+        assert_eq!(holdout_decision(&kill), HoldoutDecision::Kill);
+        assert_eq!(
+            HoldoutDecision::DISABLED_RECOMMENDED,
+            HoldoutDecision::Kill,
+            "R7 'disabled recommended' alias"
+        );
+    }
+
+    #[test]
+    fn holdout_decision_harm_new_signature_kills_first() {
+        // Treatment new-signature 10% vs holdout 2% (+8pp > +2pp):
+        // Kill wins even before the first look and even with a
+        // favourable repeat reduction.
+        let r = synthetic_report((100, 40, 6, 10), (100, 40, 12, 2));
+        let inc = r.power_check.new_signature_increase.expect("inc");
+        assert!((inc - 0.08).abs() < 1e-9, "got {inc}");
+        assert_eq!(holdout_decision(&r), HoldoutDecision::Kill);
+        assert_eq!(r.decision_hint, HoldoutDecision::DISABLED_RECOMMENDED);
+    }
+
+    #[test]
+    fn holdout_decision_coverage_problem_below_15_percent() {
+        // 4/60 eligible (6.7% < 15%) at >= 50 assigned.
+        let r = synthetic_report((30, 2, 1, 0), (30, 2, 1, 0));
+        assert_eq!(r.power_check.verdict, HoldoutPowerVerdict::CoverageProblem);
+        assert_eq!(r.power_check.verdict.as_str(), "coverage_problem");
+        assert_eq!(holdout_decision(&r), HoldoutDecision::CoverageProblem);
+        // Below 50 assigned the same fraction is just noise:
+        // Continue, not a coverage verdict.
+        let small = synthetic_report((10, 1, 0, 0), (10, 1, 0, 0));
+        assert_ne!(
+            small.power_check.verdict,
+            HoldoutPowerVerdict::CoverageProblem
+        );
+        assert_eq!(holdout_decision(&small), HoldoutDecision::Continue);
+    }
+
+    #[test]
+    fn holdout_power_check_empty_and_zero_effect_are_honest_inconclusive() {
+        let empty = holdout_report(&[]);
+        assert_eq!(empty.power_check.eligible_fraction, None);
+        assert_eq!(empty.power_check.required_sessions_per_arm, None);
+        assert_eq!(empty.power_check.verdict, HoldoutPowerVerdict::Inconclusive);
+        assert_eq!(empty.power_check.verdict.as_str(), "inconclusive");
+        assert_eq!(holdout_decision(&empty), HoldoutDecision::Continue);
+        assert_eq!(empty.decision_hint, HoldoutDecision::Continue);
+
+        // Zero observed reduction: no finite n powers a null effect.
+        let flat = synthetic_report((100, 50, 15, 0), (100, 50, 15, 0));
+        assert_eq!(flat.power_check.repeat_rate_reduction, Some(0.0));
+        assert_eq!(flat.power_check.required_sessions_per_arm, None);
+        assert_eq!(flat.power_check.verdict, HoldoutPowerVerdict::Inconclusive);
+        // and small-n data never decides:
+        let early = synthetic_report((25, 15, 2, 0), (25, 15, 5, 0));
+        assert_eq!(holdout_decision(&early), HoldoutDecision::Continue);
+    }
+
+    #[test]
+    fn holdout_decision_names_are_stable() {
+        assert_eq!(HoldoutDecision::Continue.as_str(), "continue");
+        assert_eq!(HoldoutDecision::ExtendTo400.as_str(), "extend_to_400");
+        assert_eq!(HoldoutDecision::Kill.as_str(), "kill");
+        assert_eq!(HoldoutDecision::Keep.as_str(), "keep");
+        assert_eq!(HoldoutPowerVerdict::Powered.as_str(), "powered");
+        assert_eq!(HoldoutPowerVerdict::Underpowered.as_str(), "underpowered");
+        assert_eq!(HOLDOUT_MIN_ELIGIBLE_FRACTION, 0.15);
+        assert_eq!(HOLDOUT_REDUCTION_EPSILON, 0.05);
+        assert_eq!(HOLDOUT_FIRST_LOOK_SESSIONS, 200);
+        assert_eq!(HOLDOUT_EXTENSION_TOTAL_SESSIONS, 400);
     }
 }

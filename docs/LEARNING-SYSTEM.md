@@ -619,6 +619,76 @@ power, and add no features to the layer meanwhile; eligible
 fraction < 15% → the problem is coverage/retrieval relevance,
 not lesson quality — fix retrieval first.
 
+### Runde 7 hardening — power check + sequential rule (Punkte 2+3)
+
+R7 Q2: **the n = 200 read is probably underpowered — size it
+before reading it.** Every `holdout_report` now also carries a
+`HoldoutPowerCheck` (`report.power_check`, additive — counts and
+rates above are unchanged):
+
+- `eligible_fraction` / `zero_eligible_fraction` — estimated
+  from the assigned sessions seen so far (the R7 instruction:
+  compute the power check from the first 50 sessions'
+  zero-eligible fraction).
+- `repeat_rate_reduction` (+ Wald 95% CI,
+  `repeat_rate_reduction_ci95`) and `new_signature_increase`
+  (treatment − holdout).
+- `required_sessions_per_arm` — normal approximation, two-sided
+  α = 0.05, power 0.80:
+  `n_elig = (z_{1−α/2}·√(2p̄(1−p̄)) + z_power·√(p_t(1−p_t)+p_c(1−p_c)))²/(p_c−p_t)²`,
+  then `ceil(n_elig / eligible_fraction)` (R7 worked example:
+  30% → 15% repeat rate needs ≈ 120 eligible per arm; at ~30%
+  eligible, n = 200 gives only ~30 eligible per arm —
+  underpowered). Rates are smoothed `(k+0.5)/(n+1)` inside the
+  formula so a degenerate 0/1 arm cannot collapse the n; the
+  reported rates stay unsmoothed.
+- `verdict`: `powered` | `underpowered` | `inconclusive` |
+  `coverage_problem` (eligible fraction < 15% at ≥ 50 assigned).
+  Empty input and a zero observed reduction are honestly
+  `inconclusive` — no finite n powers a null effect.
+
+R7 Q2/Q4 sequential rule — `holdout_decision(report)` (pure,
+read-only; also cached as `report.decision_hint`), evaluated
+in this order, first match wins:
+
+1. **Harm:** new-signature increase > 2pp → `Kill`
+   (injection off by default — `HoldoutDecision::Kill`, alias
+   `DISABLED_RECOMMENDED`; writes and shadow logging stay on).
+2. **Coverage:** power verdict `coverage_problem` →
+   `CoverageProblem` (fix retrieval/coverage first).
+3. **First look (n ≥ 200):** 95% CI on the reduction spans
+   BOTH −5pp and +5pp → `ExtendTo400` — once only; at n ≥ 400
+   the extension is exhausted and the rule stops extending
+   regardless.
+4. **Final (n ≥ 200 and powered, or n ≥ 400):** point estimate
+   ≤ 0 → `Kill`; > 0 → `Keep`.
+5. Otherwise `Continue` (including an empty report:
+   `Continue` + `inconclusive` verdict).
+
+Defaults while the holdout runs (R7 Q3, now stated in code —
+`agent` module docs + `INJECTION_BUDGET_TOKENS_PER_SESSION`):
+injection on **only** in the treatment arm (no override turns
+it on in holdout sessions; an explicit
+`PRIMECORTEX_LESSON_STORE=off|readonly|holdout` always wins
+over the draw); lesson writes/mining **on in both arms**;
+shadow retrieval logging **always on** in both arms; injection
+budget **hard cap ≈ 1.5k tokens per session** — enforced bound
+6000 chars per turn (`MAX_LEARNED_CONTEXT_CHARS`, planner
+`plan_injection_budget`), token figure 1500 estimated. New
+installs: inject off by default until the holdout reads
+positive.
+
+Honest limits of the R7 additions: the power check sizes the
+effect *at the observed rates* (point estimates from the same
+early data); its eligible denominators are the report's
+eligible-session counts (exact when occurrence data is
+complete — incomplete data already poisons the rate, and with
+it the check, to `None`); the Wald CI is a normal approximation
+(smaller n are read via the `inconclusive`/`underpowered`
+verdicts, never via the point estimate alone); the 1500-token
+cap is a per-turn rendered-context cap re-applied each turn,
+not a lifetime session ledger.
+
 - **Active** (code default — normal operation unchanged): the
   nudge/abort behaviour above.
 - **Shadow**: a trigger neither nudges nor aborts. Instead the

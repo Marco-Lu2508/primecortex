@@ -160,6 +160,29 @@
 //! by default (writes/shadow stay on), a favorable estimate runs
 //! to the n needed for 80% power, and an eligible fraction < 15%
 //! means fix coverage/retrieval before lesson quality.
+//!
+//! Defaults while the holdout runs (Opus Runde 7, Q3 — clarified
+//! Runde 7 Punkte 2+3): **injection is on ONLY in the treatment
+//! (`on`) arm** — the holdout arm renders nothing and logs shadow
+//! rows instead, and no env override turns injection on in holdout
+//! sessions (an explicit `PRIMECORTEX_LESSON_STORE=off|readonly|
+//! holdout` always wins over the draw; see
+//! [`LessonStoreMode::Holdout`]). **Lesson writes/mining stay ON in
+//! both arms** (they are the data source and must not be
+//! arm-biased). **Shadow retrieval logging is ALWAYS on** in both
+//! arms (holdout: would-be injections as `store:shadow` rows;
+//! treatment: the real `store` rows) — the eligible denominators
+//! come from it. **Injection budget: hard cap of ≈ 1.5k estimated
+//! tokens per session** ([`INJECTION_BUDGET_TOKENS_PER_SESSION`] =
+//! [`MAX_LEARNED_CONTEXT_TOKEN_ESTIMATE`] = 1_500; enforced bound is
+//! the 6_000-char planner cap [`MAX_LEARNED_CONTEXT_CHARS`]),
+//! limiting the downside of the net-negative scenario. The powered
+//! read and the sequential rule itself
+//! ([`crate::session_store::holdout_decision`]) are pre-registered
+//! in `session_store` — a `Kill` there is the R7 "injection off by
+//! default" recommendation ([`crate::session_store::HoldoutDecision::DISABLED_RECOMMENDED`]);
+//! do not ship inject-on-by-default to new users until the holdout
+//! reads positive.
 //! Tool-effect ledger: when a session store is attached (the same
 //! `reflections` handle), every dispatched `mutates` tool is logged
 //! `pending` in the append-only ledger BEFORE it runs and finalized
@@ -1410,6 +1433,21 @@ pub const LEARNED_CONTEXT_CHARS_PER_TOKEN_ESTIMATE: usize = 4;
 /// (6_000 / 4 = 1_500 tokens).
 pub const MAX_LEARNED_CONTEXT_TOKEN_ESTIMATE: usize =
     MAX_LEARNED_CONTEXT_CHARS / LEARNED_CONTEXT_CHARS_PER_TOKEN_ESTIMATE;
+
+/// Pre-registered per-session injection budget (Opus Runde 7, Q3):
+/// **hard cap of ≈ 1.5k tokens per session**. The enforced bound is
+/// the char cap [`MAX_LEARNED_CONTEXT_CHARS`] (6_000 chars, applied
+/// by the injection planner in [`Agent::build_turn_context`] via
+/// `plan_injection_budget`/`MAX_LEARNED_CONTEXT_TOKEN_ESTIMATE`
+/// below); this alias names the same cap in the R7 unit so the
+/// defaults table and the planner can never drift apart. It is a
+/// PER-TURN rendered-context cap, re-applied every turn — the
+/// session total therefore depends on turn count, and the R7
+/// "per session" wording is honoured as the documented intended
+/// reading (a stricter cross-turn ledger would be a behaviour
+/// change, out of scope here). Existing tests pin
+/// `MAX_LEARNED_CONTEXT_TOKEN_ESTIMATE == 1_500`.
+pub const INJECTION_BUDGET_TOKENS_PER_SESSION: usize = MAX_LEARNED_CONTEXT_TOKEN_ESTIMATE;
 
 /// Estimate the token count of `chars` learned-context characters
 /// as `chars / 4` (ceiling). Honest limits: no tokenizer involved —
