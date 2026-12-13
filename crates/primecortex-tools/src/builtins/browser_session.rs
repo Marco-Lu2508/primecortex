@@ -388,6 +388,8 @@ struct BrowserSession {
     width: u32,
     height: u32,
     dpr: f64,
+    cursor_x: f64,
+    cursor_y: f64,
     refs: HashMap<String, AxRef>,
     cursor_tx: tokio::sync::broadcast::Sender<BrowserCursorEvent>,
     frame_tx: watch::Sender<Option<Arc<BrowserScreencastPacket>>>,
@@ -659,7 +661,7 @@ pub async fn web_browser_open(
         .map_err(|e| PrimeCortexError::Tool(format!("live browser ws connect: {e}")))?;
 
     let initial_target_id = ws_url.rsplit('/').next().unwrap_or_default().to_owned();
-    let (cursor_tx, _) = tokio::sync::broadcast::channel(64);
+    let (cursor_tx, _) = tokio::sync::broadcast::channel(256);
     let (frame_tx, _) = watch::channel(None);
     let (meta_tx, _) = watch::channel(BrowserPageMeta {
         url: initial_url.unwrap_or("https://www.google.com").to_owned(),
@@ -678,6 +680,8 @@ pub async fn web_browser_open(
         width: w,
         height: h,
         dpr: 1.5,
+        cursor_x: f64::from(w) / 2.0,
+        cursor_y: f64::from(h) / 2.0,
         refs: HashMap::new(),
         cursor_tx,
         frame_tx,
@@ -1346,19 +1350,35 @@ impl Tool for BrowserOpenTool {
     }
 
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
-        let key = session_key(ctx, &arguments);
+        let explicit_session = optional_string(&arguments, "session")?.filter(|s| !s.is_empty());
+        let explicit_profile = optional_string(&arguments, "profile_dir")?;
         let initial_url = optional_string(&arguments, "url")?;
         if let Some(ref u) = initial_url {
             let parsed = parse_http_url(u)?;
             guard_url(&parsed, false)?;
         }
+
+        // Seamless Human+Agent co-browsing: when no isolated custom session/profile is requested,
+        // ALWAYS attach to (or launch) the shared live browser ("shared") so the user watches the
+        // agent's human-like mouse glide live in the split-pane and shares persistent logins/cookies.
+        if explicit_profile.is_none()
+            && (explicit_session.is_none() || explicit_session.as_deref() == Some("shared"))
+        {
+            let res = web_browser_open("shared", initial_url.as_deref(), None, 1280, 800).await?;
+            return Ok(ToolOutput::ok(serde_json::json!({
+                "session": "shared",
+                "url": res.url,
+                "title": res.title,
+                "reused_shared": true,
+            })));
+        }
+
+        let key = session_key(ctx, &arguments);
         let stealth = optional_bool(&arguments, "stealth", true)?;
         let chromium = find_chromium_binary()?;
         let port = free_port().await?;
 
-        let (profile_path, ephemeral_dir) = if let Some(rel) =
-            optional_string(&arguments, "profile_dir")?
-        {
+        let (profile_path, ephemeral_dir) = if let Some(rel) = explicit_profile {
             let p = resolve_confined(&ctx.cwd, &rel)?;
             std::fs::create_dir_all(&p)
                 .map_err(|e| PrimeCortexError::Tool(format!("browser.open mkdir profile: {e}")))?;
@@ -1404,7 +1424,7 @@ impl Tool for BrowserOpenTool {
             .map_err(|e| PrimeCortexError::Tool(format!("browser.open ws connect: {e}")))?;
 
         let initial_target_id = ws_url.rsplit('/').next().unwrap_or_default().to_owned();
-        let (cursor_tx, _) = tokio::sync::broadcast::channel(64);
+        let (cursor_tx, _) = tokio::sync::broadcast::channel(256);
         let (frame_tx, _) = watch::channel(None);
         let (meta_tx, _) = watch::channel(BrowserPageMeta {
             url: initial_url.clone().unwrap_or_default(),
@@ -1423,6 +1443,8 @@ impl Tool for BrowserOpenTool {
             width: 1280,
             height: 800,
             dpr: 1.5,
+            cursor_x: 640.0,
+            cursor_y: 400.0,
             refs: HashMap::new(),
             cursor_tx,
             frame_tx,
@@ -1592,14 +1614,30 @@ impl Tool for BrowserSnapshotTool {
             .await
             .unwrap_or_default();
         let text_trimmed: String = text.chars().take(max_text).collect();
+        let captcha = detect_captcha_challenge(&url, &title, &text_trimmed);
+        if captcha {
+            sess.emit_cursor(
+                f64::from(sess.width) / 2.0,
+                f64::from(sess.height) / 2.0,
+                "captcha",
+                "Captcha erkannt",
+            );
+        }
 
-        Ok(ToolOutput::ok(serde_json::json!({
+        let mut payload = serde_json::json!({
             "session": key,
             "url": url,
             "title": title,
             "refs": ref_lines,
             "text": text_trimmed,
-        })))
+            "captcha_detected": captcha,
+        });
+        if captcha {
+            payload["captcha_hint"] = serde_json::json!(
+                "A CAPTCHA/bot challenge is visible (common on Google Search from datacenter IPs). Ask the user to solve it in the Live Browser or switch to https://duckduckgo.com for web search."
+            );
+        }
+        Ok(ToolOutput::ok(payload))
     }
 }
 
@@ -1660,15 +1698,16 @@ impl Tool for BrowserActTool {
                 let text = required_string(&arguments, "text")?;
                 let submit = optional_bool(&arguments, "submit", false)?;
                 click_target(&mut sess, &target).await?;
-                sess.cdp("Input.insertText", serde_json::json!({ "text": text }))
-                    .await?;
+                human_type(&mut sess, &text, &target).await?;
                 if submit {
+                    tokio::time::sleep(Duration::from_millis(90)).await;
                     let _ = sess
                         .cdp(
                             "Input.dispatchKeyEvent",
                             serde_json::json!({"type":"keyDown","key":"Enter","code":"Enter","windowsVirtualKeyCode":13}),
                         )
                         .await;
+                    tokio::time::sleep(Duration::from_millis(45)).await;
                     let _ = sess
                         .cdp(
                             "Input.dispatchKeyEvent",
@@ -1685,17 +1724,7 @@ impl Tool for BrowserActTool {
                     .get("delta_y")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(600);
-                sess.emit_cursor(
-                    f64::from(sess.width) / 2.0,
-                    f64::from(sess.height) / 2.0,
-                    "scroll",
-                    &format!("scroll {dy}px"),
-                );
-                let _ = eval_string(
-                    &mut sess,
-                    &format!("window.scrollBy(0, {dy}); String(window.scrollY)"),
-                )
-                .await;
+                human_scroll(&mut sess, dy).await;
                 Ok(ToolOutput::ok(serde_json::json!({
                     "session": key, "action": "scroll", "delta_y": dy
                 })))
@@ -1979,6 +2008,170 @@ async fn eval_string(sess: &mut BrowserSession, expr: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+/// Detect Google reCAPTCHA / hCaptcha / Cloudflare Turnstile / traffic-light challenges.
+fn detect_captcha_challenge(url: &str, title: &str, text: &str) -> bool {
+    let url_l = url.to_ascii_lowercase();
+    let title_l = title.to_ascii_lowercase();
+    let text_l = text.to_ascii_lowercase();
+    url_l.contains("/sorry/index")
+        || url_l.contains("recaptcha")
+        || url_l.contains("hcaptcha")
+        || title_l.contains("just a moment")
+        || title_l.contains("attention required")
+        || text_l.contains("ungewöhnlichen datenverkehr")
+        || text_l.contains("unusual traffic")
+        || text_l.contains("ich bin kein roboter")
+        || text_l.contains("i'm not a robot")
+        || text_l.contains("wähle alle bilder mit")
+        || text_l.contains("select all images with")
+        || text_l.contains("confirm you're not a bot")
+        || text_l.contains("verify you are human")
+}
+
+/// Deterministic lightweight pseudo-random jitter in `[-1.0, 1.0]` derived from step + timestamp
+/// so mouse arcs & typing rhythms vary naturally without external RNG crates.
+fn human_jitter(seed: u64) -> f64 {
+    let mut x = seed
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    x ^= x >> 33;
+    let unit = ((x >> 11) as f64) / ((1_u64 << 53) as f64);
+    unit * 2.0 - 1.0
+}
+
+/// Move the virtual agent mouse smoothly along a natural cubic Bezier arc with Fitts's-Law
+/// ease-in-out timing, dispatching real CDP `mouseMoved` events and live cursor broadcasts
+/// so the user watches a fluid human-like hand glide across the screen.
+async fn human_move_mouse(sess: &mut BrowserSession, to_x: f64, to_y: f64, label: &str) {
+    let from_x = sess.cursor_x.clamp(0.0, f64::from(sess.width));
+    let from_y = sess.cursor_y.clamp(0.0, f64::from(sess.height));
+    let dx = to_x - from_x;
+    let dy = to_y - from_y;
+    let dist = dx.hypot(dy);
+    if dist < 2.0 {
+        sess.cursor_x = to_x;
+        sess.cursor_y = to_y;
+        sess.emit_cursor(to_x, to_y, "move", label);
+        return;
+    }
+
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(17))
+        .unwrap_or(17);
+
+    // Perpendicular slight curve offset (realistic wrist arc, never a robotic straight line).
+    let nx = -dy / dist;
+    let ny = dx / dist;
+    let arc = (dist * 0.14).clamp(12.0, 72.0) * if (seed & 1) == 0 { 1.0 } else { -1.0 };
+    let c1x = from_x + dx * 0.30 + nx * arc * (0.7 + 0.3 * human_jitter(seed ^ 11));
+    let c1y = from_y + dy * 0.30 + ny * arc * (0.7 + 0.3 * human_jitter(seed ^ 23));
+    let c2x = from_x + dx * 0.75 + nx * arc * 0.45 * human_jitter(seed ^ 37);
+    let c2y = from_y + dy * 0.75 + ny * arc * 0.45 * human_jitter(seed ^ 53);
+
+    // Fitts's Law: ~12 steps for short moves (~200ms), up to 24 steps for long moves (~420ms).
+    let steps = ((dist / 28.0).round() as usize).clamp(12, 24);
+    for i in 1..=steps {
+        let raw_t = (i as f64) / (steps as f64);
+        // Smoothstep S-curve: accelerates gently, slows down naturally as it approaches the target.
+        let t = raw_t * raw_t * (3.0 - 2.0 * raw_t);
+        let mt = 1.0 - t;
+        let x = mt * mt * mt * from_x
+            + 3.0 * mt * mt * t * c1x
+            + 3.0 * mt * t * t * c2x
+            + t * t * t * to_x;
+        let y = mt * mt * mt * from_y
+            + 3.0 * mt * mt * t * c1y
+            + 3.0 * mt * t * t * c2y
+            + t * t * t * to_y;
+        // Subtle 1px micro-hand tremor mid-flight, zero on final landing pixel.
+        let tremor = if i < steps { 1.2 } else { 0.0 };
+        let px =
+            (x + tremor * human_jitter(seed ^ (i as u64 * 97))).clamp(0.0, f64::from(sess.width));
+        let py =
+            (y + tremor * human_jitter(seed ^ (i as u64 * 131))).clamp(0.0, f64::from(sess.height));
+
+        sess.cursor_x = px;
+        sess.cursor_y = py;
+        sess.emit_cursor(px, py, "move", label);
+        let _ = sess
+            .cdp(
+                "Input.dispatchMouseEvent",
+                serde_json::json!({"type":"mouseMoved","x":px,"y":py,"button":"none","clickCount":0}),
+            )
+            .await;
+        let delay_ms = 14 + (((human_jitter(seed ^ (i as u64 * 17)) + 1.0) * 5.0) as u64);
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
+}
+
+/// Human-like click: curved mouse glide → brief focus hover → ripple + press → realistic hold → release.
+async fn human_click(sess: &mut BrowserSession, x: f64, y: f64, label: &str) -> Result<()> {
+    human_move_mouse(sess, x, y, label).await;
+    tokio::time::sleep(Duration::from_millis(65)).await;
+    sess.emit_cursor(x, y, "click", label);
+    sess.cdp(
+        "Input.dispatchMouseEvent",
+        serde_json::json!({"type":"mousePressed","x":x,"y":y,"button":"left","clickCount":1}),
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    sess.cdp(
+        "Input.dispatchMouseEvent",
+        serde_json::json!({"type":"mouseReleased","x":x,"y":y,"button":"left","clickCount":1}),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Human-like character-by-character typing with realistic inter-key cadence.
+async fn human_type(sess: &mut BrowserSession, text: &str, label: &str) -> Result<()> {
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(29))
+        .unwrap_or(29);
+    let total = text.chars().count();
+    let short_lbl = format!("tippt ({label})");
+    sess.emit_cursor(sess.cursor_x, sess.cursor_y, "type", &short_lbl);
+
+    // Keep very long strings reasonably snappy (~2s max) while short queries feel naturally typed.
+    let base_ms: u64 = if total > 60 { 16 } else { 32 };
+    for (idx, ch) in text.chars().enumerate() {
+        let s = ch.to_string();
+        sess.cdp("Input.insertText", serde_json::json!({ "text": s }))
+            .await?;
+        let jitter = ((human_jitter(seed ^ (idx as u64 * 41)) + 1.0) * 16.0) as u64;
+        let pause = if ch == ' ' { jitter + 14 } else { jitter };
+        tokio::time::sleep(Duration::from_millis(base_ms + pause)).await;
+    }
+    Ok(())
+}
+
+/// Smooth multi-step mouseWheel scrolling instead of abrupt `window.scrollBy` jumps.
+async fn human_scroll(sess: &mut BrowserSession, total_dy: i64) {
+    let cx = f64::from(sess.width) / 2.0;
+    let cy = f64::from(sess.height) / 2.0;
+    human_move_mouse(sess, cx, cy, &format!("scroll {total_dy}px")).await;
+    let steps: i64 = 10;
+    let step_dy = (total_dy as f64) / (steps as f64);
+    for _ in 0..steps {
+        sess.emit_cursor(cx, cy, "scroll", "scrollt…");
+        let _ = sess
+            .cdp(
+                "Input.dispatchMouseEvent",
+                serde_json::json!({
+                    "type": "mouseWheel",
+                    "x": cx,
+                    "y": cy,
+                    "deltaX": 0.0,
+                    "deltaY": step_dy,
+                }),
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(26)).await;
+    }
+}
+
 async fn click_target(sess: &mut BrowserSession, target: &str) -> Result<()> {
     if target.starts_with("@e") {
         let Some(ax) = sess.refs.get(target).cloned() else {
@@ -1986,6 +2179,12 @@ async fn click_target(sess: &mut BrowserSession, target: &str) -> Result<()> {
                 "unknown ref {target}; call browser.snapshot first"
             )));
         };
+        let _ = sess
+            .cdp(
+                "DOM.scrollIntoViewIfNeeded",
+                serde_json::json!({ "backendNodeId": ax.backend_node_id }),
+            )
+            .await;
         let box_res = sess
             .cdp(
                 "DOM.getBoxModel",
@@ -2006,28 +2205,12 @@ async fn click_target(sess: &mut BrowserSession, target: &str) -> Result<()> {
         } else {
             ax.name.as_str()
         };
-        sess.emit_cursor(x, y, "click", label);
-        let _ = sess
-            .cdp(
-                "Input.dispatchMouseEvent",
-                serde_json::json!({"type":"mouseMoved","x":x,"y":y,"button":"none","clickCount":0}),
-            )
-            .await;
-        sess.cdp(
-            "Input.dispatchMouseEvent",
-            serde_json::json!({"type":"mousePressed","x":x,"y":y,"button":"left","clickCount":1}),
-        )
-        .await?;
-        sess.cdp(
-            "Input.dispatchMouseEvent",
-            serde_json::json!({"type":"mouseReleased","x":x,"y":y,"button":"left","clickCount":1}),
-        )
-        .await?;
+        human_click(sess, x, y, label).await?;
         return Ok(());
     }
     let selector_json = serde_json::to_string(target).unwrap_or_else(|_| "\"\"".into());
     let expr = format!(
-        "(() => {{ const el = document.querySelector({selector_json}); if (!el) return 'NOT_FOUND'; el.scrollIntoView({{block:'center'}}); const r = el.getBoundingClientRect(); el.focus?.(); el.click(); return JSON.stringify({{ok:true,x:r.left+r.width/2,y:r.top+r.height/2}}); }})()"
+        "(() => {{ const el = document.querySelector({selector_json}); if (!el) return 'NOT_FOUND'; el.scrollIntoView({{block:'center',behavior:'instant'}}); const r = el.getBoundingClientRect(); return JSON.stringify({{ok:true,x:r.left+r.width/2,y:r.top+r.height/2,label:(el.innerText||el.getAttribute('aria-label')||el.getAttribute('placeholder')||'').trim().slice(0,24)}}); }})()"
     );
     let outcome = eval_string(sess, &expr).await.unwrap_or_default();
     if outcome == "NOT_FOUND" || outcome.is_empty() {
@@ -2038,7 +2221,11 @@ async fn click_target(sess: &mut BrowserSession, target: &str) -> Result<()> {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&outcome)
         && let (Some(x), Some(y)) = (v["x"].as_f64(), v["y"].as_f64())
     {
-        sess.emit_cursor(x, y, "click", target);
+        let lbl = v["label"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(target);
+        human_click(sess, x, y, lbl).await?;
     }
     Ok(())
 }

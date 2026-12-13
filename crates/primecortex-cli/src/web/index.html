@@ -405,26 +405,59 @@
   .agent-cursor-overlay {
     position: absolute; top: 0; left: 0; pointer-events: none; z-index: 30;
     opacity: 0; transform: translate3d(-40px, -40px, 0);
-    transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease;
+    transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease;
     will-change: transform, opacity;
+    filter: drop-shadow(0 3px 8px rgba(0, 0, 0, 0.55));
+  }
+  .agent-cursor-overlay.moving {
+    transition: transform 28ms linear, opacity 0.15s ease;
   }
   .agent-cursor-overlay.visible { opacity: 1; }
   .agent-cursor-badge {
-    position: absolute; left: 16px; top: 14px; white-space: nowrap;
-    background: var(--accent); color: #fff; font-size: 10.5px; font-weight: 600;
-    padding: 2px 7px; border-radius: 999px; box-shadow: 0 3px 10px rgba(0,0,0,0.35);
-    letter-spacing: 0.01em;
+    position: absolute; left: 20px; top: 18px; white-space: nowrap;
+    background: var(--accent); color: #fff; font-size: 11px; font-weight: 600;
+    padding: 3px 9px; border-radius: 999px; box-shadow: 0 4px 14px rgba(0,0,0,0.45);
+    letter-spacing: 0.01em; border: 1px solid rgba(255,255,255,0.22);
   }
   .agent-cursor-ripple {
-    position: absolute; left: -12px; top: -12px; width: 24px; height: 24px;
-    border-radius: 50%; border: 2px solid var(--accent); opacity: 0;
+    position: absolute; left: -14px; top: -14px; width: 28px; height: 28px;
+    border-radius: 50%; border: 2.5px solid var(--accent); opacity: 0;
   }
   .agent-cursor-overlay.clicking .agent-cursor-ripple {
-    animation: pcCursorPulse 0.55s ease-out forwards;
+    animation: pcCursorPulse 0.52s ease-out forwards;
   }
   @keyframes pcCursorPulse {
-    0% { transform: scale(0.35); opacity: 0.95; }
-    100% { transform: scale(2.1); opacity: 0; }
+    0% { transform: scale(0.32); opacity: 0.98; }
+    100% { transform: scale(2.3); opacity: 0; }
+  }
+  #split-browser-stage.agent-active {
+    box-shadow: inset 0 0 0 2px color-mix(in oklab, var(--accent) 85%, transparent);
+  }
+  .agent-browser-banner {
+    position: absolute; top: 10px; left: 50%; transform: translateX(-50%) translateY(-8px);
+    z-index: 35; pointer-events: none; opacity: 0;
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 5px 13px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: rgba(18, 17, 15, 0.92); color: #f6f4f0;
+    border: 1px solid rgba(255,255,255,0.14);
+    box-shadow: 0 6px 20px rgba(0,0,0,0.45);
+    backdrop-filter: blur(8px);
+    transition: opacity 0.2s ease, transform 0.2s ease;
+    max-width: calc(100% - 24px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .agent-browser-banner.visible { opacity: 1; transform: translateX(-50%) translateY(0); }
+  .agent-browser-banner.working { border-color: color-mix(in oklab, var(--accent) 75%, transparent); }
+  .agent-browser-banner.done { border-color: rgba(74, 222, 128, 0.65); color: #bbf7d0; }
+  .agent-browser-banner.captcha { border-color: rgba(251, 191, 36, 0.8); color: #fde68a; }
+  .agent-banner-dot {
+    width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: var(--accent);
+  }
+  .agent-browser-banner.working .agent-banner-dot { animation: pcBannerPulse 1.1s infinite ease-in-out; }
+  .agent-browser-banner.done .agent-banner-dot { background: #4ade80; }
+  .agent-browser-banner.captcha .agent-banner-dot { background: #fbbf24; }
+  @keyframes pcBannerPulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.45; transform: scale(0.75); }
   }
 
   /* Approval Mode Chip in Composer (Codex-style orange for full_auto) */
@@ -1750,9 +1783,13 @@
         <div id="split-browser-stage" tabindex="0" style="flex:1;position:relative;overflow:hidden;background:#0a0908;outline:none;display:flex;align-items:center;justify-content:center;">
           <canvas id="split-browser-canvas" style="display:none;width:100%;height:100%;user-select:none;touch-action:none;cursor:default;"></canvas>
           <img id="split-browser-img" alt="Shared Human + Agent Live Browser" style="display:none;width:100%;height:100%;object-fit:fill;user-select:none;" draggable="false">
+          <div id="split-agent-banner" class="agent-browser-banner" aria-live="polite">
+            <span class="agent-banner-dot"></span>
+            <span id="split-agent-banner-text">Agent steuert…</span>
+          </div>
           <div id="split-agent-cursor" class="agent-cursor-overlay" aria-hidden="true">
             <div class="agent-cursor-ripple"></div>
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="#c8643c" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"><path d="M4 3l7.2 17 2.5-6.2L20 11.2 4 3z"/></svg>
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="#d97745" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"><path d="M4 3l7.2 17 2.5-6.2L20 11.2 4 3z"/></svg>
             <span id="split-agent-cursor-label" class="agent-cursor-badge">Agent</span>
           </div>
           <div id="split-browser-empty" style="text-align:center;max-width:340px;padding:24px;color:var(--muted);">
@@ -2146,13 +2183,19 @@ function addMsg(role, text, extraClass) {
 }
 
 let openToolCards = new Map();
+function toolStatusPrefix(done, isErr) {
+  const de = (typeof currentLang !== "undefined" && currentLang === "de");
+  if (!done) return de ? "⟳ Läuft · " : "⟳ Running · ";
+  if (isErr) return de ? "✕ Fehler · " : "✕ Error · ";
+  return de ? "✓ Fertig · " : "✓ Done · ";
+}
 function addToolCard(name, args, done, isErr, preview) {
   hideHero();
   if (done && openToolCards.has(name)) {
     const existing = openToolCards.get(name);
     existing.className = "tool-card " + (isErr ? "err" : "ok");
     const sum = existing.querySelector("summary");
-    if (sum) sum.textContent = (isErr ? "ERR " : "OK  ") + name;
+    if (sum) sum.textContent = toolStatusPrefix(true, isErr) + name;
     if (preview) {
       let out = existing.querySelector(".tool-out");
       if (!out) {
@@ -2161,17 +2204,26 @@ function addToolCard(name, args, done, isErr, preview) {
         existing.appendChild(out);
       }
       out.textContent = preview;
-      existing.open = true;
     }
     if (preview !== undefined) openToolCards.delete(name);
     transcript.scrollTop = transcript.scrollHeight;
     return;
   }
+  if (!done && openToolCards.has(name)) {
+    // Previous call with same tool name never received a preview — close it cleanly before starting a new one.
+    const prev = openToolCards.get(name);
+    if (!prev.classList.contains("err")) {
+      prev.className = "tool-card ok";
+      const ps = prev.querySelector("summary");
+      if (ps) ps.textContent = toolStatusPrefix(true, false) + name;
+    }
+    openToolCards.delete(name);
+  }
   const d = document.createElement("details");
   d.className = "tool-card " + (done ? (isErr ? "err" : "ok") : "");
   const head = document.createElement("summary");
   head.className = "tool-head";
-  head.textContent = (done ? (isErr ? "ERR " : "OK  ") : "RUN ") + name;
+  head.textContent = toolStatusPrefix(done, isErr) + name;
   d.appendChild(head);
   if (args) {
     const body = document.createElement("pre");
@@ -2182,6 +2234,16 @@ function addToolCard(name, args, done, isErr, preview) {
   if (!done) openToolCards.set(name, d);
   transcript.appendChild(d);
   transcript.scrollTop = transcript.scrollHeight;
+}
+function finalizeOpenToolCards() {
+  for (const [name, card] of openToolCards.entries()) {
+    if (!card.classList.contains("err")) {
+      card.className = "tool-card ok";
+      const sum = card.querySelector("summary");
+      if (sum) sum.textContent = toolStatusPrefix(true, false) + name;
+    }
+  }
+  openToolCards.clear();
 }
 
 async function loadModelsHeader() {
@@ -2329,6 +2391,7 @@ $("chat-form").addEventListener("submit", async (ev) => {
   let assistantText = "";
   let thinkingNode = null;
   let thinkingText = "";
+  let usedBrowserThisTurn = false;
   let thinkingStartMs = null;
   let thinkingFinalized = false;
   const finishThinking = () => {
@@ -2387,10 +2450,17 @@ $("chat-form").addEventListener("submit", async (ev) => {
           ensureThinking().textContent = thinkingText;
         } else if (event === "tool_started") {
           addToolCard(payload.tool, payload.arguments, false);
+          if (String(payload.tool || "").startsWith("browser.")) {
+            usedBrowserThisTurn = true;
+            notifyBrowserAgentState("working", payload.tool, payload.arguments);
+          }
         } else if (event === "tool_finished") {
           addToolCard(payload.tool, null, true, payload.is_error);
         } else if (event === "tool_result") {
           addToolCard(payload.tool, null, true, payload.is_error, payload.preview);
+          if (String(payload.tool || "").startsWith("browser.") && String(payload.preview || "").includes('"captcha_detected":true')) {
+            setSplitAgentBanner("captcha", "⚠ Abfrage / Captcha erkannt — bitte kurz im Browser lösen");
+          }
         } else if (event === "approval_requested") {
           await askApproval(payload);
         } else if (event === "self_refine_feedback") {
@@ -2403,6 +2473,10 @@ $("chat-form").addEventListener("submit", async (ev) => {
           addMsg("system", "Error: " + (payload.error || "unknown"));
         } else if (event === "done") {
           finishThinking();
+          finalizeOpenToolCards();
+          if (usedBrowserThisTurn) {
+            notifyBrowserAgentState("done");
+          }
           await loadSessions();
         }
       }
@@ -4723,27 +4797,82 @@ function activeSplitBrowserSurface() {
   if (img && img.style.display !== "none") return img;
   return null;
 }
+let splitBannerHideTimer = null;
+function setSplitAgentBanner(mode, text) {
+  const b = $("split-agent-banner");
+  const t = $("split-agent-banner-text");
+  const stage = $("split-browser-stage");
+  if (!b || !t) return;
+  clearTimeout(splitBannerHideTimer);
+  b.classList.remove("working", "done", "captcha", "visible");
+  if (stage) stage.classList.toggle("agent-active", mode === "working");
+  if (!mode) return;
+  t.textContent = text;
+  b.classList.add(mode, "visible");
+  if (mode === "done") {
+    splitBannerHideTimer = setTimeout(() => {
+      b.classList.remove("visible");
+    }, 6500);
+  }
+}
+
+function notifyBrowserAgentState(mode, toolName, args) {
+  const de = (typeof currentLang !== "undefined" && currentLang === "de");
+  if (mode === "working") {
+    if (typeof openSplitPane === "function") openSplitPane("browser");
+    if (!splitBrowserWs || splitBrowserWs.readyState !== WebSocket.OPEN) {
+      // Auto-connect to the shared live browser stream so the user immediately sees the mouse move!
+      setTimeout(() => {
+        if (typeof connectSplitBrowserWs === "function" && (!splitBrowserWs || splitBrowserWs.readyState !== WebSocket.OPEN)) {
+          splitBrowserId = "shared";
+          connectSplitBrowserWs("shared");
+        }
+      }, 350);
+    }
+    const act = (args && args.action) ? args.action : String(toolName || "").replace("browser.", "");
+    const tgt = (args && (args.target || args.url)) ? (" · " + String(args.target || args.url).slice(0, 28)) : "";
+    setSplitAgentBanner("working", (de ? "Agent steuert · " : "Agent controlling · ") + act + tgt);
+  } else if (mode === "done") {
+    const b = $("split-agent-banner");
+    if (!b || !b.classList.contains("captcha")) {
+      setSplitAgentBanner("done", de ? "✓ Fertig — du kannst übernehmen" : "✓ Done — you can take over");
+    }
+    const cur = $("split-agent-cursor");
+    if (cur) {
+      clearTimeout(splitCursorHideTimer);
+      splitCursorHideTimer = setTimeout(() => cur.classList.remove("visible", "moving"), 1400);
+    }
+  }
+}
+
 function showAgentCursor(ev) {
   const cur = $("split-agent-cursor");
   const surf = activeSplitBrowserSurface();
   if (!cur || !surf) return;
+  if (ev.action === "captcha") {
+    setSplitAgentBanner("captcha", "⚠ Abfrage / Captcha erkannt — bitte kurz im Browser lösen");
+    return;
+  }
   const r = surf.getBoundingClientRect();
   const stageR = $("split-browser-stage").getBoundingClientRect();
   if (!r.width || !r.height) return;
   const px = (r.left - stageR.left) + (ev.x / Math.max(1, splitNaturalW)) * r.width;
   const py = (r.top - stageR.top) + (ev.y / Math.max(1, splitNaturalH)) * r.height;
+  cur.classList.toggle("moving", ev.action === "move");
   cur.style.transform = `translate3d(${Math.round(px)}px, ${Math.round(py)}px, 0)`;
   cur.classList.add("visible");
   const lbl = $("split-agent-cursor-label");
   if (lbl) {
-    const short = (ev.label || ev.action || "Agent").slice(0, 22);
+    const short = (ev.label || ev.action || "Agent").slice(0, 24);
     lbl.textContent = `Agent · ${short}`;
   }
-  cur.classList.remove("clicking");
-  void cur.offsetWidth;
-  if (ev.action === "click" || ev.action === "type") cur.classList.add("clicking");
+  if (ev.action === "click" || ev.action === "type") {
+    cur.classList.remove("clicking");
+    void cur.offsetWidth;
+    cur.classList.add("clicking");
+  }
   clearTimeout(splitCursorHideTimer);
-  splitCursorHideTimer = setTimeout(() => cur.classList.remove("visible"), 4500);
+  splitCursorHideTimer = setTimeout(() => cur.classList.remove("visible", "moving"), 5000);
 }
 
 function sendSplitBrowserWs(payload) {
