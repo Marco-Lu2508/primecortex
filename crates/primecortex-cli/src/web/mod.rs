@@ -574,7 +574,7 @@ impl TurnObserver for SseObserver {
     }
 }
 
-/// 3-stage tool approval mode (matches Codex-style composer control).
+/// 3-stage tool approval mode (composer safety selector).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalMode {
     /// Ask before every gated (`requires_approval`) tool call.
@@ -989,7 +989,7 @@ fn truncate_title(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Non-blocking background AI chat-title generator (ChatGPT/Claude/Codex style):
+/// Non-blocking background AI chat-title generator:
 /// generates a crisp 2-5 word title after Turn 1 without slowing down the chat response.
 fn spawn_ai_session_title(
     provider: Arc<dyn Provider>,

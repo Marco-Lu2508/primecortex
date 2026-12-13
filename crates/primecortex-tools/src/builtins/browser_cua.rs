@@ -1,4 +1,4 @@
-//! Codex-style Computer/Browser Use Agent (`browser.cua`) — pure Rust over CDP.
+//! PrimeCortex Computer/Browser Use Agent (`browser.cua`) — pure Rust over CDP.
 //!
 //! Features:
 //! - Compact indented Accessibility Tree with stable numeric element IDs (`1`, `2`, `42`, ...)
@@ -59,7 +59,7 @@ pub struct AxTreeSnapshot {
 }
 
 impl AxTreeSnapshot {
-    /// Format one node as a compact Codex-style indented line: `<tabs><id> <role> [(settable)] <name> [= value]`.
+    /// Format one node as a compact indented AX line: `<tabs><id> <role> [(settable)] <name> [= value]`.
     #[must_use]
     pub fn format_node(n: &AxTreeNode) -> String {
         let indent = "\t".repeat(usize::from(n.depth.min(6)));
@@ -132,7 +132,7 @@ pub fn format_removed_ranges(mut ids: Vec<u32>) -> String {
     parts.join(", ")
 }
 
-/// Produce a Codex-style diff between `prev` and `curr` AX snapshots.
+/// Produce a compact diff between `prev` and `curr` AX snapshots.
 /// Falls back to full tree when the URL changed or when `disable_diffing` is true.
 #[must_use]
 pub fn diff_ax_snapshots(
@@ -322,7 +322,7 @@ pub async fn build_ax_snapshot(sess: &mut BrowserSession, max_nodes: usize) -> A
                             && p.pointer("/value/value").and_then(|v| v.as_bool()) == Some(true)
                     })
                 });
-            // Capture checked / expanded state markers like Codex (`(checked)`, `(collapsed)`).
+            // Capture checked / expanded / disabled / required state markers in AX output.
             let mut state_suffix = String::new();
             if let Some(props) = rn.get("properties").and_then(|v| v.as_array()) {
                 for p in props {
@@ -344,6 +344,18 @@ pub async fn build_ax_snapshot(sess: &mut BrowserSession, max_nodes: usize) -> A
                                 == Some(false) =>
                         {
                             state_suffix.push_str(" (collapsed)");
+                        }
+                        Some("disabled")
+                            if p.pointer("/value/value").and_then(|v| v.as_bool())
+                                == Some(true) =>
+                        {
+                            state_suffix.push_str(" (disabled)");
+                        }
+                        Some("required")
+                            if p.pointer("/value/value").and_then(|v| v.as_bool())
+                                == Some(true) =>
+                        {
+                            state_suffix.push_str(" (required)");
                         }
                         _ => {}
                     }
@@ -526,8 +538,8 @@ pub async fn build_ax_snapshot(sess: &mut BrowserSession, max_nodes: usize) -> A
     }
 }
 
-/// Resolve a Codex-style target (`42` element ID, `[x, y]` viewport coords, `"@e1"`, CSS selector,
-/// or visible button text) into `(x, y, label)`.
+/// Resolve a target (`42` element ID, `[x, y]` viewport coords, CSS selector,
+/// or visible element text) into `(x, y, label)`.
 async fn resolve_cua_target(
     sess: &mut BrowserSession,
     target: &serde_json::Value,
@@ -740,7 +752,7 @@ async fn resolve_dom_string_target(
     )))
 }
 
-/// Parsed keyboard event descriptor supporting Codex / xdotool syntax (`"Return"`, `"ctrl+a"`, `"super+c"`, `"Up"`, `"Tab"`).
+/// Parsed keyboard event descriptor supporting standard / xdotool syntax (`"Return"`, `"ctrl+a"`, `"super+c"`, `"Up"`, `"Tab"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedKeyCombo {
     pub key: String,
@@ -750,7 +762,7 @@ pub struct ParsedKeyCombo {
     pub text: Option<String>,
 }
 
-/// Parse an xdotool/Codex-style key or modifier combo into CDP `Input.dispatchKeyEvent` parameters.
+/// Parse a key or modifier combo into CDP `Input.dispatchKeyEvent` parameters.
 #[must_use]
 pub fn parse_key_combo(spec: &str) -> ParsedKeyCombo {
     let mut modifiers = 0i64;
@@ -881,29 +893,79 @@ fn action_field<'a>(act: &'a serde_json::Value, key: &str) -> Option<&'a serde_j
     matched
 }
 
-/// `browser.cua` — Codex/Operator-style unified human Browser Use tool.
+/// `browser.cua` — unified human-like Browser Use tool over CDP.
 pub struct BrowserCuaTool;
 
 #[async_trait]
 impl Tool for BrowserCuaTool {
     fn definition(&self) -> ToolDefinition {
+        let action_props = serde_json::json!({
+            "type": {
+                "type": "string",
+                "enum": [
+                    "open", "goto", "back", "forward", "reload",
+                    "new_tab", "switch_tab", "close_tab", "list_tabs",
+                    "move", "click", "drag", "type_text", "paste",
+                    "press_key", "scroll", "select_text", "set_value",
+                    "select_option", "set_checked", "upload_file",
+                    "set_viewport", "page_assets", "js_dialog",
+                    "youtube_transcript", "dismiss_cookies", "mark_handoff",
+                    "wait", "get_state", "screenshot"
+                ]
+            },
+            "url": {"type": "string", "description": "http(s) URL for open/goto/new_tab."},
+            "tab_id": {"type": "string", "description": "Target tab ID for switch_tab/close_tab."},
+            "target": {
+                "description": "AX element index (integer e.g. 42), viewport [x, y] pair, CSS selector, or visible text."
+            },
+            "from": {"type": "array", "items": {"type": "number"}, "description": "[x, y] drag start."},
+            "to": {"type": "array", "items": {"type": "number"}, "description": "[x, y] drag end."},
+            "text": {"type": "string", "description": "Text to type, paste, select, or prompt_text for js_dialog."},
+            "value": {"type": "string", "description": "Value for set_value or select_option."},
+            "paths": {"type": "array", "items": {"type": "string"}, "description": "Workspace file paths for upload_file (<input type=file>)."},
+            "width": {"type": "integer", "description": "Viewport width in CSS px for set_viewport (320..2560)."},
+            "height": {"type": "integer", "description": "Viewport height in CSS px for set_viewport (320..1600)."},
+            "checked": {"type": "boolean", "description": "Desired checked state for set_checked (default true)."},
+            "accept": {"type": "boolean", "description": "For js_dialog: true=accept, false=dismiss (default true)."},
+            "key": {"type": "string", "description": "Key or combo for press_key / click modifier."},
+            "button": {"type": "string", "enum": ["left", "right", "middle", "l", "r", "m"]},
+            "click_count": {"type": "integer", "description": "1=single, 2=double, 3=triple click."},
+            "duration_ms": {"type": "integer", "description": "Mouse/key hold duration in ms."},
+            "direction": {"type": "string", "enum": ["up", "down", "left", "right", "u", "d", "l", "r"]},
+            "pages": {"type": "number", "description": "Viewport pages to scroll (default 0.8)."},
+            "pixels": {"type": "number", "description": "Exact scroll distance in pixels."},
+            "reason": {"type": "string", "description": "User-facing reason for mark_handoff."},
+            "ms": {"type": "integer", "description": "Wait duration in ms (max 5000)."},
+            "full_page": {"type": "boolean", "description": "For screenshot: capture full scrollable page."},
+            "clip": {
+                "type": "object",
+                "description": "For screenshot: optional crop {x, y, width, height}.",
+                "properties": {
+                    "x": {"type": "number"},
+                    "y": {"type": "number"},
+                    "width": {"type": "number"},
+                    "height": {"type": "number"}
+                }
+            },
+            "path": {"type": "string", "description": "Optional workspace path to also save screenshot."}
+        });
         ToolDefinition {
             name: "browser.cua".to_owned(),
-            description: "Primary human-like Browser Use tool (Codex/Operator style). Always prefer \
+            description: "Primary human-like Browser Use tool. Always prefer \
                 `browser.cua` over `browser.eval` or `shell.run` for web browsing, clicking, typing, \
-                scrolling, reading pages, AND viewing images/graphs!\n\
+                scrolling, uploading files, inspecting page assets, reading pages, AND viewing images/graphs!\n\
                 - **EXAMPLE CALL:** `{\"actions\": [{\"type\": \"click\", \"target\": 22}, {\"type\": \"wait\", \"ms\": 800}]}` \
                 (always pass ONE `\"target\"` per click action — to click multiple items, add multiple click objects to `actions`).\n\
                 - Executes batched human UI actions (visible curved Bezier mouse motion) and \
                 automatically returns a compact Accessibility-Tree diff (`+`, `~`, `Removed element IDs`, \
-                `(checked)`/`(collapsed)`, focused element) covering Main DOM, Shadow DOMs, and Cross-Origin iframes.\n\
+                `(checked)`/`(collapsed)`/`(disabled)`/`(required)`, focused element) covering Main DOM, Shadow DOMs, and Cross-Origin iframes.\n\
                 - **VISUAL INSPECTION (IMAGES / GRAPHS / DIAGRAMS):** Set `include_screenshot: true` or add \
                 `{\"type\":\"screenshot\"}` ONLY when the page has a graph, function plot, diagram, or image \
                 you actually need to SEE (do NOT enable screenshots on pure-text pages — the AX tree already has all text!). \
                 NEVER use `shell.run` to inspect browser screenshots.\n\
-                - **STAY IN THE UI:** Complete quizzes, forms, and multi-step web tasks directly via `browser.cua` \
+                - **STAY IN THE UI:** Complete interactive tasks, forms, and workflows directly via `browser.cua` \
                 without trying to reverse-engineer internal site APIs with `browser.eval`, and keep commentary brief \
-                (do not repeat the same status/excuse line every step).\n\
+                (do not repeat the same status line every step).\n\
                 - **CONFIRMATION POLICY:** Cookie/GDPR consent popups require NO confirmation (auto-dismissed). \
                 For passwords/2FA/payments/security warnings/CAPTCHAs call `mark_handoff`."
                 .to_owned(),
@@ -915,62 +977,17 @@ impl Tool for BrowserCuaTool {
                         "description": "Ordered list of human UI actions to execute sequentially.",
                         "items": {
                             "type": "object",
-                            "properties": {
-                                "type": {
-                                    "type": "string",
-                                    "enum": [
-                                        "open", "goto", "back", "forward", "reload",
-                                        "new_tab", "switch_tab", "close_tab", "list_tabs",
-                                        "move", "click", "drag", "type_text", "paste",
-                                        "press_key", "scroll", "select_text", "set_value",
-                                        "select_option", "set_checked", "js_dialog",
-                                        "youtube_transcript", "dismiss_cookies", "mark_handoff",
-                                        "wait", "get_state", "screenshot"
-                                    ]
-                                },
-                                "url": {"type": "string", "description": "http(s) URL for open/goto/new_tab."},
-                                "tab_id": {"type": "string", "description": "Target tab ID for switch_tab/close_tab."},
-                                "target": {
-                                    "description": "AX element index (integer e.g. 42), viewport [x, y] pair, CSS selector, or visible button text."
-                                },
-                                "from": {"type": "array", "items": {"type": "number"}, "description": "[x, y] drag start."},
-                                "to": {"type": "array", "items": {"type": "number"}, "description": "[x, y] drag end."},
-                                "text": {"type": "string", "description": "Text to type, paste, select, or prompt_text for js_dialog."},
-                                "value": {"type": "string", "description": "Value for set_value or select_option (matches option value or label)."},
-                                "checked": {"type": "boolean", "description": "Desired checked state for set_checked (default true)."},
-                                "accept": {"type": "boolean", "description": "For js_dialog: true=accept, false=dismiss (default true)."},
-                                "key": {"type": "string", "description": "Key or combo for press_key / click modifier (e.g. 'Return', 'Tab', 'Escape', 'ctrl+a', 'Down')."},
-                                "button": {"type": "string", "enum": ["left", "right", "middle", "l", "r", "m"]},
-                                "click_count": {"type": "integer", "description": "1=single, 2=double, 3=triple click."},
-                                "duration_ms": {"type": "integer", "description": "Mouse/key hold duration in ms."},
-                                "direction": {"type": "string", "enum": ["up", "down", "left", "right", "u", "d", "l", "r"]},
-                                "pages": {"type": "number", "description": "Number of viewport pages to scroll (default 0.8)."},
-                                "pixels": {"type": "number", "description": "Exact scroll distance in pixels."},
-                                "reason": {"type": "string", "description": "User-facing reason for mark_handoff (e.g. 'Bitte Passwort/2FA eingeben')."},
-                                "ms": {"type": "integer", "description": "Wait duration in ms (max 5000)."},
-                                "full_page": {"type": "boolean", "description": "For screenshot: capture full scrollable page instead of viewport."},
-                                "clip": {
-                                    "type": "object",
-                                    "description": "For screenshot: optional crop rect {x, y, width, height} in CSS pixels.",
-                                    "properties": {
-                                        "x": {"type": "number"},
-                                        "y": {"type": "number"},
-                                        "width": {"type": "number"},
-                                        "height": {"type": "number"}
-                                    }
-                                },
-                                "path": {"type": "string", "description": "Optional workspace path to also save the screenshot file."}
-                            },
+                            "properties": action_props,
                             "required": ["type"]
                         }
                     },
                     "disable_diffing": {
                         "type": "boolean",
-                        "description": "Return a fresh full Accessibility Tree instead of a diff from the previous turn."
+                        "description": "Return a fresh full Accessibility Tree instead of a diff."
                     },
                     "include_screenshot": {
                         "type": "boolean",
-                        "description": "Attach a live multimodal JPEG screenshot of the final browser viewport so you can inspect graphs/images/layout directly."
+                        "description": "Attach a live multimodal JPEG screenshot for visual inspection of graphs/images."
                     },
                     "screenshot_path": {
                         "type": "string",
@@ -1026,6 +1043,7 @@ impl Tool for BrowserCuaTool {
         let mut saved_screenshot: Option<String> = None;
         let mut vision_data_url: Option<String> = None;
         let mut transcript_out: Option<String> = None;
+        let mut page_assets_out: Option<serde_json::Value> = None;
         let mut tabs_output: Option<serde_json::Value> = None;
 
         for (idx, act) in actions.iter().enumerate() {
@@ -1350,6 +1368,132 @@ impl Tool for BrowserCuaTool {
                     }
                     action_log.push(serde_json::json!({"type": "set_checked", "checked": desired, "toggled": currently != desired}));
                 }
+                "upload_file" => {
+                    let raw_paths = action_field(act, "paths")
+                        .and_then(|v| v.as_array())
+                        .ok_or_else(|| {
+                            PrimeCortexError::InvalidInput(
+                                "upload_file requires `paths` array of workspace file paths".into(),
+                            )
+                        })?;
+                    let mut abs_files: Vec<String> = Vec::with_capacity(raw_paths.len());
+                    for p in raw_paths {
+                        let rel = p.as_str().ok_or_else(|| {
+                            PrimeCortexError::InvalidInput(
+                                "upload_file paths must be strings".into(),
+                            )
+                        })?;
+                        let resolved = resolve_confined(&ctx.cwd, rel)?;
+                        if !resolved.is_file() {
+                            return Err(PrimeCortexError::NotFound(format!(
+                                "upload_file: file not found: {rel}"
+                            )));
+                        }
+                        abs_files.push(resolved.to_string_lossy().into_owned());
+                    }
+                    // Locate the target `<input type="file">` via explicit target or first file input on page.
+                    let selector_js = if let Some(tgt) = action_field(act, "target")
+                        && let Some(s) = tgt.as_str()
+                    {
+                        let qj = serde_json::to_string(s)
+                            .unwrap_or_else(|_| "\"input[type=file]\"".into());
+                        format!(
+                            "document.querySelector({qj}) || document.querySelector('input[type=file]')"
+                        )
+                    } else {
+                        "document.querySelector('input[type=file]')".to_owned()
+                    };
+                    let eval_res = sess
+                        .cdp(
+                            "Runtime.evaluate",
+                            serde_json::json!({ "expression": selector_js }),
+                        )
+                        .await?;
+                    let obj_id = eval_res
+                        .pointer("/result/objectId")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| {
+                            PrimeCortexError::NotFound(
+                                "upload_file: no <input type=\"file\"> element found on page"
+                                    .into(),
+                            )
+                        })?;
+                    let desc = sess
+                        .cdp(
+                            "DOM.describeNode",
+                            serde_json::json!({ "objectId": obj_id }),
+                        )
+                        .await?;
+                    let backend_id = desc
+                        .pointer("/node/backendNodeId")
+                        .and_then(|v| v.as_i64())
+                        .ok_or_else(|| {
+                            PrimeCortexError::Tool(
+                                "upload_file: could not resolve file input node".into(),
+                            )
+                        })?;
+                    sess.cdp(
+                        "DOM.setFileInputFiles",
+                        serde_json::json!({ "backendNodeId": backend_id, "files": abs_files }),
+                    )
+                    .await?;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    action_log
+                        .push(serde_json::json!({"type": "upload_file", "count": abs_files.len()}));
+                }
+                "set_viewport" => {
+                    let w = action_field(act, "width")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(1280)
+                        .clamp(320, 2560) as u32;
+                    let h = action_field(act, "height")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(800)
+                        .clamp(320, 1600) as u32;
+                    let mobile = w <= 500;
+                    sess.cdp(
+                        "Emulation.setDeviceMetricsOverride",
+                        serde_json::json!({
+                            "width": w,
+                            "height": h,
+                            "deviceScaleFactor": 1,
+                            "mobile": mobile,
+                        }),
+                    )
+                    .await?;
+                    sess.width = w;
+                    sess.height = h;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    action_log.push(serde_json::json!({"type": "set_viewport", "width": w, "height": h, "mobile": mobile}));
+                }
+                "page_assets" => {
+                    const ASSETS_JS: &str = r#"(() => {
+                      const links = Array.from(document.querySelectorAll('a[href]')).slice(0, 80).map(a => ({
+                        text: (a.innerText || a.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 80),
+                        href: a.href
+                      })).filter(x => x.href && !x.href.startsWith('javascript:'));
+                      const images = Array.from(document.querySelectorAll('img[src]')).filter(i => {
+                        const r = i.getBoundingClientRect();
+                        return r.width >= 24 && r.height >= 24;
+                      }).slice(0, 40).map(i => {
+                        const r = i.getBoundingClientRect();
+                        return { alt: (i.alt || '').slice(0, 80), src: i.currentSrc || i.src, width: Math.round(r.width), height: Math.round(r.height) };
+                      });
+                      return JSON.stringify({ links, images });
+                    })()"#;
+                    if let Some(raw) = eval_string(&mut sess, ASSETS_JS).await
+                        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+                    {
+                        let lcnt = v["links"].as_array().map_or(0, Vec::len);
+                        let icnt = v["images"].as_array().map_or(0, Vec::len);
+                        page_assets_out = Some(v);
+                        action_log.push(serde_json::json!({"type": "page_assets", "links": lcnt, "images": icnt}));
+                    } else {
+                        action_log.push(
+                            serde_json::json!({"type": "page_assets", "links": 0, "images": 0}),
+                        );
+                    }
+                }
                 "js_dialog" => {
                     let accept = act.get("accept").and_then(|v| v.as_bool()).unwrap_or(true);
                     let mut params = serde_json::json!({ "accept": accept });
@@ -1475,7 +1619,7 @@ impl Tool for BrowserCuaTool {
             }
         }
 
-        // Capture fresh Accessibility Tree + Codex-style diff automatically after the batch!
+        // Capture fresh Accessibility Tree + compact diff automatically after the batch!
         let arc = lookup_web_browser("shared")?;
         let mut sess = arc.lock().await;
         let snapshot = build_ax_snapshot(&mut sess, 180).await;
@@ -1547,6 +1691,9 @@ impl Tool for BrowserCuaTool {
         }
         if let Some(ref tr) = transcript_out {
             result["youtube_transcript"] = serde_json::json!(tr);
+        }
+        if let Some(ref pa) = page_assets_out {
+            result["page_assets"] = pa.clone();
         }
         if let Some(ref vurl) = vision_data_url {
             result["_vision_image_data_url"] = serde_json::json!(vurl);

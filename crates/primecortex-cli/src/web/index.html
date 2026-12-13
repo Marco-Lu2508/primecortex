@@ -8,7 +8,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;450;500;600&family=JetBrains+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500&display=swap" rel="stylesheet">
 <style>
-  /* PrimeCortex Web Design System v8 — Final 9/10 Polish (Claude Desktop × Linear × CodeG)
+  /* PrimeCortex Web Design System v8 — Editorial Dark & Light Workspace */
    * - Atomic theme switching (.theme-switching disables transitions for 2 frames — zero mixed dark/light artifacts)
    * - Flex 3-pane shell: drawer cleanly unmounts in Settings/Workspace; full-height CodeG Inspector (zero double-header, exact centered tabs)
    * - Warm espresso dark (#171614 / #1e1d1a / #2a2824) & true parchment Paper Light (#f0eee6 / #faf9f5 / #ffffff)
@@ -189,7 +189,7 @@
   .theme-swatch { width: 11px; height: 11px; border-radius: 50%; flex-shrink: 0; box-shadow: inset 0 0 0 1px var(--border-strong); }
 
   /* =====================================================================
-   * UNIFIED TACTILE BUTTON PRIMITIVES (OpenCode v2 × CodeG × Claude)
+   * UNIFIED TACTILE BUTTON PRIMITIVES (PrimeCortex UI)
    * ===================================================================== */
   .btn {
     position: relative; height: 30px; padding: 0 11px; border-radius: 8px; border: 0;
@@ -260,7 +260,7 @@
   .eye-btn:hover { background: var(--bg-hover); color: var(--text); }
   .eye-btn svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 1.75; }
 
-  /* Main Area + Borderless Chat Topbar (Claude Desktop) / Clean Settings Topbar */
+  /* Main Area + Borderless Chat Topbar / Clean Settings Topbar */
   .main { flex: 1; display: flex; flex-direction: column; height: 100vh; min-height: 0; min-width: 0; overflow: hidden; background: var(--bg); }
   .topbar {
     height: 52px; padding: 0 16px; background: var(--bg);
@@ -335,7 +335,7 @@
   .view { display: none; flex: 1; min-height: 0; overflow: hidden; flex-direction: column; }
   .view.active { display: flex; }
 
-  /* Full-Height Right Codex-Style Tabbed Live Split-Pane (Browser + Terminal + Canvas + Files) */
+  /* Full-Height Right Tabbed Live Split-Pane (Browser + Terminal + Canvas + Files) */
   .split-resizer {
     display: none; width: 5px; cursor: col-resize; flex-shrink: 0; height: 100vh;
     background: transparent; transition: background 0.15s; z-index: 20;
@@ -375,7 +375,7 @@
     display: flex; flex-direction: column; gap: 5px;
   }
   .shell.inspector-open #inspector-toggle { display: none; }
-  /* Codex-Style New Tab Launcher */
+  /* New Tab Launcher */
   .newtab-wrap {
     flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
     padding: 28px 24px; gap: 26px; background: var(--bg-panel);
@@ -462,7 +462,7 @@
     50% { opacity: 0.45; transform: scale(0.75); }
   }
 
-  /* Approval Mode Chip in Composer (Codex-style orange for full_auto) */
+  /* Approval Mode Chip in Composer (orange accent for full_auto) */
   .approval-chip {
     display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px;
     border-radius: 8px; border: 0; background: transparent; color: var(--text-dim);
@@ -506,7 +506,7 @@
   .plugin-toggle.on { background: var(--accent); }
   .plugin-toggle.on::after { transform: translateX(15px); background: #fff; }
 
-  /* Chat View — Centered Empty State (Claude Serif Greeting + Locked 688px Rail) */
+  /* Chat View — Centered Empty State (Editorial Serif Greeting + Locked 688px Rail) */
   #view-chat { position: relative; }
   #view-chat.is-empty { justify-content: center; padding-bottom: 5vh; }
   #view-chat.is-empty #transcript { flex: 0 0 auto; overflow: visible; padding: 0 24px 22px; }
@@ -618,7 +618,7 @@
   .tool-args { color: var(--text-dim); margin-top: 4px; white-space: pre-wrap; max-height: 180px; overflow: auto; }
   .tool-out { color: var(--muted); margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border); white-space: pre-wrap; max-height: 220px; overflow: auto; }
 
-  /* Iconic Claude × CodeG 16px Composer — cohesive ghost toolbar + warm terracotta send CTA */
+  /* 16px Composer — cohesive ghost toolbar + warm terracotta send CTA */
   .composer-wrap { padding: 8px 24px 16px; background: var(--bg); position: relative; flex-shrink: 0; }
   .composer-box {
     width: 100%; max-width: 688px; margin: 0 auto; display: flex; flex-direction: column; gap: 10px;
@@ -900,15 +900,15 @@
   </aside>
 
   <div id="theme-popover" class="theme-popover">
-    <button class="theme-opt active" data-theme="copper-graphite" type="button"><span class="theme-swatch" style="background:#0b0b0d;box-shadow:inset 0 0 0 2px #c8643c;"></span>CodeG Obsidian</button>
-    <button class="theme-opt" data-theme="paper-light" type="button"><span class="theme-swatch" style="background:#faf9f5;"></span>Claude Paper Light</button>
+    <button class="theme-opt active" data-theme="copper-graphite" type="button"><span class="theme-swatch" style="background:#0b0b0d;box-shadow:inset 0 0 0 2px #c8643c;"></span>Copper Graphite</button>
+    <button class="theme-opt" data-theme="paper-light" type="button"><span class="theme-swatch" style="background:#faf9f5;"></span>Paper Light</button>
     <button class="theme-opt" data-theme="tokyo-night" type="button"><span class="theme-swatch" style="background:#7aa2f7;"></span>Tokyo Night</button>
     <button class="theme-opt" data-theme="catppuccin-mocha" type="button"><span class="theme-swatch" style="background:#cba6f7;"></span>Catppuccin Mocha</button>
     <button class="theme-opt" data-theme="gruvbox-dark" type="button"><span class="theme-swatch" style="background:#d65d0e;"></span>Gruvbox Dark</button>
     <button class="theme-opt" data-theme="monochrome" type="button"><span class="theme-swatch" style="background:#d4d4d4;"></span>Monochrome</button>
     <select id="theme-select" style="display:none;">
-      <option value="copper-graphite">CodeG Obsidian</option>
-      <option value="paper-light">Claude Paper Light</option>
+      <option value="copper-graphite">Copper Graphite</option>
+      <option value="paper-light">Paper Light</option>
       <option value="tokyo-night">Tokyo Night</option>
       <option value="catppuccin-mocha">Catppuccin Mocha</option>
       <option value="gruvbox-dark">Gruvbox Dark</option>
@@ -1833,7 +1833,7 @@
         <div id="inspector-body" style="display:flex;flex-direction:column;gap:10px;">Loading workspace...</div>
       </div>
 
-      <!-- Split Panel 5: Codex-Style New Tab Launcher -->
+      <!-- Split Panel 5: New Tab Launcher -->
       <div id="split-panel-newtab" class="split-pane-panel">
         <div class="newtab-wrap">
           <form id="newtab-search-form" class="newtab-search">
@@ -1887,7 +1887,7 @@ function toggleSidebar() {
 $("drawer-toggle")?.addEventListener("click", toggleSidebar);
 $("sidebar-collapse")?.addEventListener("click", toggleSidebar);
 
-// Auto-center composer in empty chat state (Claude / Codex style) & hide thread actions when empty
+// Auto-center composer in empty chat state & hide thread actions when empty
 function syncChatEmptyState() {
   const view = $("view-chat");
   if (!view || !transcript) return;
@@ -2090,7 +2090,7 @@ async function loadInspector() {
     body.textContent = "Inspector unavailable.";
   }
 }
-// Split-pane toggle/close/tab listeners live in the Codex Split-Pane controller below.
+// Split-pane toggle/close/tab listeners live in the Split-Pane controller below.
 
 document.querySelectorAll(".chip[data-prompt]").forEach((chip) => {
   chip.addEventListener("click", () => {
@@ -4660,7 +4660,7 @@ $("link-save")?.addEventListener("click", async () => {
   if (res.ok) { await loadMemoryGraph(); }
 });
 
-// ---- Codex-Style Approval Mode Selector (Composer Footer) ----
+// ---- Approval Mode Selector (Composer Footer) ----
 const APPROVAL_LABELS = {
   ask: "Genehmigung fragen",
   workspace: "Workspace Auto",
@@ -4717,7 +4717,7 @@ document.addEventListener("click", (e) => {
   }
 });
 
-// ---- Codex-Style Right Split-Pane (Live Browser + Agent Mouse + Terminal + Canvas + New Tab) ----
+// ---- Right Split-Pane (Live Browser + Agent Mouse + Terminal + Canvas + New Tab) ----
 let activeSplitTab = "newtab";
 let splitBrowserWs = null;
 let splitBrowserId = null;
@@ -5536,7 +5536,7 @@ $("gh-device-start-btn")?.addEventListener("click", async () => {
   }, Math.max(5, dev.interval || 5) * 1000);
 });
 
-// Hook into Plugins view activation + open Codex split-pane by default on wide desktop!
+// Hook into Plugins view activation + open split-pane by default on wide desktop!
 document.querySelectorAll('[data-view="plugins"]').forEach((el) => {
   el.addEventListener("click", () => loadNativePlugins());
 });

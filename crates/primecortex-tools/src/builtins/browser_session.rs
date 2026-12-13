@@ -533,7 +533,7 @@ pub fn web_browser_available() -> Option<String> {
 }
 
 /// Ensure an X11 virtual display (`Xvfb`) is available so the shared live browser runs
-/// REAL non-headless desktop Chrome (identical to ChatGPT Operator: 100% crisp SVG icons,
+/// REAL non-headless desktop Chrome (native desktop rendering: 100% crisp SVG icons,
 /// zero `--headless=new` Blink compositor regressions, and far fewer bot flags).
 /// Falls back cleanly to `None` (`--headless=new`) when neither `DISPLAY` nor `Xvfb` exists.
 async fn ensure_x11_display() -> Option<String> {
