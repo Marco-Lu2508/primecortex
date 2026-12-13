@@ -1129,4 +1129,185 @@ mod tests {
             );
         }
     }
+
+    struct SlowProvider;
+
+    #[async_trait]
+    impl Provider for SlowProvider {
+        fn slug(&self) -> &str {
+            "slow"
+        }
+
+        fn default_model(&self) -> &str {
+            "slow-model"
+        }
+
+        async fn stream(
+            &self,
+            _req: CompletionRequest,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<ProviderEvent>> + Send>>> {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(Box::pin(stream::iter(vec![Ok(ProviderEvent::Done {
+                finish_reason: "stop".to_owned(),
+                prompt_tokens: None,
+                completion_tokens: None,
+            })])))
+        }
+    }
+
+    #[tokio::test]
+    async fn live_steer_running_subagent_rejects_continue_and_stop_cancels_cleanly() {
+        let provider: Arc<dyn Provider> = Arc::new(SlowProvider);
+        let mgr = SubagentManager::new();
+        let base = Arc::new(ToolRegistry::new());
+        let reg = attach_subagent_tools(
+            &base,
+            provider,
+            AgentConfig::default(),
+            Arc::clone(&mgr),
+            None,
+            0,
+            DEFAULT_SUBAGENT_MAX_DEPTH,
+            false,
+            CancellationToken::new(),
+        );
+        let delegate = reg.get("subagent.delegate").expect("delegate");
+        let manage = reg.get("subagent.manage").expect("manage");
+
+        let bg = delegate
+            .run(
+                &test_ctx(),
+                serde_json::json!({
+                    "background": true,
+                    "tasks": [{"goal": "long running analysis"}]
+                }),
+            )
+            .await
+            .expect("bg spawn");
+        let sid = bg.content["subagent_ids"][0]
+            .as_str()
+            .expect("sid")
+            .to_owned();
+        assert_eq!(mgr.active_count(), 1);
+
+        // Steering a running subagent succeeds.
+        let steered = manage
+            .run(
+                &test_ctx(),
+                serde_json::json!({
+                    "action": "steer",
+                    "subagent_id": sid,
+                    "message": "focus on error handling"
+                }),
+            )
+            .await
+            .expect("steer");
+        assert!(!steered.is_error);
+        assert_eq!(steered.content["steered"], true);
+
+        // Continuing a still-running subagent is rejected cleanly.
+        let bad_cont = manage
+            .run(
+                &test_ctx(),
+                serde_json::json!({
+                    "action": "continue",
+                    "subagent_id": sid,
+                    "message": "too early"
+                }),
+            )
+            .await
+            .expect("bad cont");
+        assert!(bad_cont.is_error);
+
+        // Short wait times out honestly.
+        let waited = manage
+            .run(
+                &test_ctx(),
+                serde_json::json!({
+                    "action": "wait",
+                    "subagent_id": sid,
+                    "timeout_ms": 120
+                }),
+            )
+            .await
+            .expect("wait timeout");
+        assert_eq!(waited.content["timed_out"], true);
+
+        // Stop transitions status to Stopped and drops active count to 0.
+        let stopped = manage
+            .run(
+                &test_ctx(),
+                serde_json::json!({
+                    "action": "stop",
+                    "subagent_id": sid
+                }),
+            )
+            .await
+            .expect("stop");
+        assert!(!stopped.is_error);
+        assert_eq!(stopped.content["subagent"]["status"], "stopped");
+        assert_eq!(mgr.active_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn parallel_six_task_fanout_and_input_validation_guards() {
+        let provider: Arc<dyn Provider> = Arc::new(
+            primecortex_provider::fake::FakeProvider::text_only("ok-worker"),
+        );
+        let mgr = SubagentManager::new();
+        let base = Arc::new(ToolRegistry::new());
+        // Requesting depth 99 must be capped at HARD_SUBAGENT_MAX_DEPTH (4).
+        let reg = attach_subagent_tools(
+            &base,
+            provider,
+            AgentConfig::default(),
+            Arc::clone(&mgr),
+            None,
+            0,
+            99,
+            false,
+            CancellationToken::new(),
+        );
+        let delegate = reg.get("subagent.delegate").expect("delegate");
+        let manage = reg.get("subagent.manage").expect("manage");
+
+        // 6 concurrent tasks succeed.
+        let tasks: Vec<_> = (0..MAX_SUBAGENT_TASKS_PER_CALL)
+            .map(|i| serde_json::json!({"goal": format!("worker {i}"), "read_only": true}))
+            .collect();
+        let out = delegate
+            .run(&test_ctx(), serde_json::json!({"tasks": tasks}))
+            .await
+            .expect("6 tasks");
+        assert!(!out.is_error);
+        assert_eq!(out.content["count"], MAX_SUBAGENT_TASKS_PER_CALL);
+        let list = mgr.list();
+        assert_eq!(list.len(), MAX_SUBAGENT_TASKS_PER_CALL);
+        assert!(list.iter().all(|s| s.max_depth == HARD_SUBAGENT_MAX_DEPTH));
+
+        // 7 tasks (> MAX) rejected cleanly.
+        let too_many: Vec<_> = (0..=MAX_SUBAGENT_TASKS_PER_CALL)
+            .map(|i| serde_json::json!({"goal": format!("worker {i}")}))
+            .collect();
+        let rej = delegate
+            .run(&test_ctx(), serde_json::json!({"tasks": too_many}))
+            .await
+            .expect("too many");
+        assert!(rej.is_error);
+
+        // Unknown subagent_id and unknown action return clean tool errors.
+        let unk_stop = manage
+            .run(
+                &test_ctx(),
+                serde_json::json!({"action": "stop", "subagent_id": "sub-missing"}),
+            )
+            .await
+            .expect("unk stop");
+        assert!(unk_stop.is_error);
+        let unk_act = manage
+            .run(&test_ctx(), serde_json::json!({"action": "explode"}))
+            .await
+            .expect("unk action");
+        assert!(unk_act.is_error);
+    }
 }

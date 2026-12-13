@@ -219,12 +219,28 @@ pub fn save_mcp_config(data_dir: &Path, cfg: &McpConfig) -> anyhow::Result<PathB
 }
 
 fn write_secret_file(path: &Path, content: &[u8]) -> anyhow::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, content)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret");
+    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(content)?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, content)?;
     }
     std::fs::rename(&tmp, path)?;
     Ok(())
@@ -807,6 +823,77 @@ mod tests {
         let after = list_mcp_summaries(&dir).expect("list after");
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].name, "my-local-tool");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_files_are_created_atomically_with_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "pc-integrations-perms-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        connect_github(&dir, "ghp_secret_perm_check_999", false).expect("connect");
+        let tok_mode = std::fs::metadata(github_token_path(&dir))
+            .expect("tok meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        let mcp_mode = std::fs::metadata(mcp_toml_path(&dir))
+            .expect("mcp meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(tok_mode, 0o600, "github.token must be 0600");
+        assert_eq!(mcp_mode, 0o600, "mcp.toml must be 0600");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_12_mcp_presets_install_validate_and_custom_http_masks_auth() {
+        let dir = std::env::temp_dir().join(format!(
+            "pc-integrations-presets-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        assert_eq!(MCP_PRESETS.len(), 12);
+        for p in MCP_PRESETS {
+            let tok = if p.requires_token {
+                Some("tok_test_value_abcdef")
+            } else {
+                None
+            };
+            let srv = install_mcp_preset(&dir, p.id, tok, None).expect("install preset");
+            assert_eq!(srv.name, p.id);
+        }
+        let custom = add_custom_mcp(
+            &dir,
+            "My HTTP API!",
+            "https://mcp.example.test/rpc",
+            vec![],
+            Some("bearer_secret_987654".to_owned()),
+            false,
+        )
+        .expect("custom http");
+        assert_eq!(custom.name, "my-http-api-");
+        assert_eq!(custom.transport.as_str(), "http");
+
+        let summaries = list_mcp_summaries(&dir).expect("summaries");
+        assert_eq!(summaries.len(), 13);
+        let row = summaries
+            .iter()
+            .find(|s| s.name == "my-http-api-")
+            .expect("custom row");
+        assert!(row.has_auth);
+        assert!(!row.auth_preview.contains("987654"));
+
+        // Invalid inputs fail honestly.
+        assert!(install_mcp_preset(&dir, "nonexistent-preset", None, None).is_err());
+        assert!(add_custom_mcp(&dir, "", "https://x", vec![], None, false).is_err());
+        assert!(add_custom_mcp(&dir, "valid", "", vec![], None, false).is_err());
+        assert!(!remove_mcp_server(&dir, "not-installed").expect("remove missing"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

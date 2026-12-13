@@ -40,5 +40,6 @@ cargo test --workspace
 ## Architecture
 
 See `docs/ARCHITECTURE.md` and `docs/ROADMAP.md`. Provider default in tests
-is a fake; the recommended live default is Muse Ember 1.1 via an
-OpenAI-compatible endpoint (LutzRouter/OpenRouter).
+is a deterministic offline fake; live runs support any of the 28 built-in
+providers or custom OpenAI/Anthropic/Gemini-compatible endpoints via
+`primecortex setup`.

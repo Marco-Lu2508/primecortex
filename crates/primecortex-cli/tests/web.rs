@@ -543,3 +543,149 @@ async fn session_create_show_delete_lifecycle() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn mcp_github_subagents_and_session_fork_compact_endpoints() {
+    let cwd = temp_cwd("integrations-web");
+    let state = test_state(
+        Arc::new(FakeProvider::text_only("ready")),
+        Arc::new(builtin_registry()),
+        None,
+        &cwd,
+    );
+    let (base, handle) = serve(state).await;
+    let client = reqwest::Client::new();
+
+    // 1. /api/mcp initially empty with 12 presets
+    let initial: serde_json::Value = client
+        .get(format!("{base}/api/mcp"))
+        .send()
+        .await
+        .expect("get mcp")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(initial["presets"].as_array().map(Vec::len), Some(12));
+
+    // 2. Install preset + add custom server + remove preset
+    let inst = client
+        .post(format!("{base}/api/mcp/install"))
+        .json(&serde_json::json!({"preset": "context7"}))
+        .send()
+        .await
+        .expect("install");
+    assert!(inst.status().is_success());
+
+    let added = client
+        .post(format!("{base}/api/mcp/add"))
+        .json(&serde_json::json!({
+            "name": "custom-http",
+            "target": "https://example.test/mcp",
+            "auth_header": "secret-token-xyz",
+            "deferred": true
+        }))
+        .send()
+        .await
+        .expect("add");
+    assert!(added.status().is_success());
+
+    let after: serde_json::Value = client
+        .get(format!("{base}/api/mcp"))
+        .send()
+        .await
+        .expect("get mcp after")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(after["servers"].as_array().map(Vec::len), Some(2));
+    assert!(!after.to_string().contains("secret-token-xyz"));
+
+    let del = client
+        .delete(format!("{base}/api/mcp/context7"))
+        .send()
+        .await
+        .expect("delete");
+    assert!(del.status().is_success());
+
+    // 3. GitHub connect + status + disconnect
+    let gh_conn = client
+        .post(format!("{base}/api/github/connect"))
+        .json(&serde_json::json!({"token": "ghp_webtest_token_424242"}))
+        .send()
+        .await
+        .expect("gh connect");
+    assert!(gh_conn.status().is_success());
+    let gh_st: serde_json::Value = client
+        .get(format!("{base}/api/github"))
+        .send()
+        .await
+        .expect("gh status")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(gh_st["connected"], true);
+    assert_eq!(gh_st["mcp_enabled"], true);
+    assert!(!gh_st.to_string().contains("424242"));
+
+    let gh_disc = client
+        .delete(format!("{base}/api/github"))
+        .send()
+        .await
+        .expect("gh disconnect");
+    assert!(gh_disc.status().is_success());
+
+    // 4. /api/subagents + unknown stop returns 404
+    let subs: serde_json::Value = client
+        .get(format!("{base}/api/subagents"))
+        .send()
+        .await
+        .expect("get subagents")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(subs["count"], 0);
+    assert_eq!(subs["max_depth"], 3);
+    let stop_missing = client
+        .post(format!("{base}/api/subagents/sub-missing/stop"))
+        .send()
+        .await
+        .expect("stop missing");
+    assert_eq!(stop_missing.status().as_u16(), 404);
+
+    // 5. Session fork + compact + workspace diff
+    let created: serde_json::Value = client
+        .post(format!("{base}/api/sessions"))
+        .send()
+        .await
+        .expect("create")
+        .json()
+        .await
+        .expect("json");
+    let sid = created["session"]["id"].as_str().expect("sid");
+    let forked: serde_json::Value = client
+        .post(format!("{base}/api/sessions/{sid}/fork"))
+        .send()
+        .await
+        .expect("fork")
+        .json()
+        .await
+        .expect("json");
+    assert_ne!(forked["session"]["id"].as_str(), Some(sid));
+    let compacted: serde_json::Value = client
+        .post(format!("{base}/api/sessions/{sid}/compact"))
+        .send()
+        .await
+        .expect("compact")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(compacted["session_id"], sid);
+    let diff = client
+        .get(format!("{base}/api/workspace/diff"))
+        .send()
+        .await
+        .expect("diff");
+    assert!(diff.status().is_success());
+
+    handle.abort();
+}

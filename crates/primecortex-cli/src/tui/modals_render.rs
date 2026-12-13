@@ -1120,3 +1120,96 @@ fn truncate(text: &str, max_chars: usize) -> String {
     out.push('~');
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::state::{ModalKind, TuiState};
+    use crate::tui::theme::{HubTab, LayoutHitboxes, ThemePalette};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn render_modal_text(state: &TuiState) -> (String, LayoutHitboxes) {
+        let backend = TestBackend::new(110, 32);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let mut hb = LayoutHitboxes::default();
+        let pal = ThemePalette::by_slug(&state.theme_slug);
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                if let Some(kind) = state.active_modal {
+                    draw_modal(f, state, kind, area, pal, &mut hb);
+                }
+            })
+            .expect("draw");
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        (out, hb)
+    }
+
+    #[test]
+    fn renders_providers_and_custom_provider_modals() {
+        let mut s = TuiState::new();
+        s.active_modal = Some(ModalKind::Providers);
+        let (text, hb) = render_modal_text(&s);
+        assert!(text.contains("Providers"));
+        assert!(hb.modal_rect.is_some());
+        assert!(!hb.modal_rows.is_empty());
+
+        s.active_modal = Some(ModalKind::CustomProvider);
+        let (ctext, chb) = render_modal_text(&s);
+        assert!(ctext.contains("Custom Provider"));
+        assert!(chb.modal_rect.is_some());
+    }
+
+    #[test]
+    fn renders_files_modal_with_colored_git_diff() {
+        let mut s = TuiState::new();
+        s.active_modal = Some(ModalKind::Files);
+        s.workspace_files = vec!["src/main.rs".to_owned(), "Cargo.toml".to_owned()];
+        s.file_preview_path = "git diff".to_owned();
+        s.file_preview_content =
+            "diff --git a/src/main.rs b/src/main.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n".to_owned();
+        let (text, hb) = render_modal_text(&s);
+        assert!(text.contains("git diff"));
+        assert!(text.contains("+new"));
+        assert!(hb.modal_rect.is_some());
+    }
+
+    #[test]
+    fn renders_all_hub_tabs_and_help_theme_models_modals() {
+        let mut s = TuiState::new();
+        for tab in HubTab::all() {
+            s.hub_tab = tab;
+            s.active_modal = Some(ModalKind::Hub(tab));
+            let (text, hb) = render_modal_text(&s);
+            assert!(
+                hb.modal_rect.is_some(),
+                "hub tab {tab:?} must set modal_rect"
+            );
+            assert!(
+                text.contains("Hub"),
+                "hub tab {tab:?} must render Hub title"
+            );
+        }
+        for kind in [
+            ModalKind::Models,
+            ModalKind::Theme,
+            ModalKind::Tools,
+            ModalKind::Help,
+        ] {
+            s.active_modal = Some(kind);
+            let (_, hb) = render_modal_text(&s);
+            assert!(
+                hb.modal_rect.is_some(),
+                "modal {kind:?} must set modal_rect"
+            );
+        }
+    }
+}
