@@ -8489,8 +8489,12 @@ fn cmd_audit(args: &[String]) -> anyhow::Result<()> {
 
 const USAGE: &str = "usage: primecortex <command> [options]\n\
   run \"<prompt>\" [--cwd DIR] [--model M] [--reasoning E] [--role R] [--config FILE] [--profile rich|smart|minimal|bash-only] [--max-context-tokens N] [--keep-recent N] [--approve-all|--deny-gated] [--data-dir DIR] [--fake] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD]\n\
-  repl|chat [<session-id>] [--cwd DIR] [--model M] [--role R] [--config FILE] [--profile rich|smart|minimal|bash-only] [--max-context-tokens N] [--data-dir DIR]   (alias: sessions resume <id>)\
+  repl|chat [<session-id>] [--cwd DIR] [--model M] [--role R] [--config FILE] [--profile rich|smart|minimal|bash-only] [--max-context-tokens N] [--data-dir DIR]   (alias: sessions resume <id>)\n\
   tui [<session-id>] [--cwd DIR] [--model M] [--role R] [--config FILE] [--max-context-tokens N] [--data-dir DIR] [--approve-all|--deny-gated] [--fake]   (needs a TTY)\n\
+  team|team-sync status|share \"<title>\" \"<body>\" [--topic T] [--tags a,b]|recall \"<q>\"|sync|config [--author A] [--hub URL] [--peers U1,U2] [--token T]\n\
+  inbox list|push \"<title>\" \"<body>\" [--priority info|warn|urgent]|read-all\n\
+  connectors list|search \"<q>\"|test <plugin_id>\n\
+  version|--version|-V\n\
   sessions list|show <id>|resume <id>|fork <id> [--at N]|delete <id>|export <id> [--format md|jsonl|transcript-json]|grep \"<query>\" [--limit N] [--role user|assistant|system|tool]|tree [--max-depth N]|ledger <id> [--limit N]|verify <id>|replay <id> [--limit N]\n\
   models [--provider …] [--model M]\n\
   providers list|connect <id> [--base-url URL] [--model M]|use <id> [--model M]|remove <id>   (alias: `connect <id>`)\n\
@@ -8672,6 +8676,9 @@ async fn main() -> anyhow::Result<()> {
         "team" | "team-sync" => cmd_team_sync(args).await?,
         "inbox" => cmd_inbox(args)?,
         "connectors" => cmd_connectors(args).await?,
+        "version" | "--version" | "-V" => {
+            println!("primecortex {}", env!("CARGO_PKG_VERSION"));
+        }
         "routines" => cmd_routines(args).await?,
         "plugins" => cmd_plugins(args)?,
         "providers" => cmd_providers(args, false)?,

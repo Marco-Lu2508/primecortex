@@ -1398,8 +1398,14 @@
               <strong style="font-size:12.5px;color:var(--text);">Teilen mit dem ganzen Team</strong>
               <input id="tk-title" class="input" placeholder="Titel (z. B. Core-Switch SW-01 Port 24 -> VLAN 40)">
               <div class="row">
-                <input id="tk-topic" class="input" value="infra" placeholder="Topic (infra, network, deploy, runbook)">
-                <input id="tk-tags" class="input" placeholder="Tags (kommagetrennt, z. B. switch,vlan)">
+                <label style="flex:1;display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--muted);">
+                  <span>Topic</span>
+                  <input id="tk-topic" class="input" value="infra" placeholder="infra, network, deploy, runbook">
+                </label>
+                <label style="flex:1;display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--muted);">
+                  <span>Tags (kommagetrennt)</span>
+                  <input id="tk-tags" class="input" placeholder="z. B. switch,vlan">
+                </label>
               </div>
               <textarea id="tk-body" class="input" rows="2" placeholder="Was wurde geändert / gelernt? Alle Container-Agenten im Team wissen es sofort..."></textarea>
               <button id="tk-share-btn" class="btn accent" type="button">Mit Team teilen</button>
@@ -2088,7 +2094,7 @@ $("focus-search")?.addEventListener("click", () => {
 let activeReasoningLevels = [];
 let currentReasoningLevel = "high";
 function formatEffortLabel(lvl) {
-  const m = { off: "Off", none: "Off", on: "On", low: "Low", medium: "Medium", high: "High", xhigh: "xHigh", max: "Max" };
+  const m = { off: "Off", none: "Off", on: "On", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "xHigh", max: "Max" };
   return m[(lvl || "").toLowerCase()] || lvl;
 }
 function renderEffortPopover() {
@@ -6198,8 +6204,14 @@ async function loadTeamKnowledge(query) {
     const st = sd.status || {};
     const meta = $("team-sync-meta");
     if (meta) {
-      const peersInfo = st.hub_url ? `Hub: ${st.hub_url}` : (st.peers?.length ? `${st.peers.length} peers` : "Standalone (bereit für Hub/Peers)");
-      meta.textContent = `Node: ${st.node_id || "-"} · Autor: ${st.author || "-"} · ${peersInfo} · ${st.entry_count || 0} Einträge`;
+      const peersInfo = st.hub_url ? `Hub: ${st.hub_url}` : (st.peers?.length ? `${st.peers.length} Peers` : "Standalone (bereit für Hub/Peers)");
+      meta.style.cssText = "margin-top:4px;display:flex;flex-wrap:wrap;gap:6px;";
+      meta.innerHTML = [
+        `Node: ${st.node_id || "-"}`,
+        `Autor: ${st.author || "-"}`,
+        peersInfo,
+        `${st.entry_count || 0} Einträge`,
+      ].map((t) => `<span class="meta-pill" style="font-size:11px;padding:2px 8px;">${escapeHtml(t)}</span>`).join("");
     }
     if ($("ts-author") && !$("ts-author").value) $("ts-author").value = st.author || "";
     if ($("ts-hub") && !$("ts-hub").value && st.hub_url) $("ts-hub").value = st.hub_url;
