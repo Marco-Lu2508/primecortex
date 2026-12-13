@@ -21,7 +21,6 @@ edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
 repository = "https://github.com/Marco-Lu2508/primecortex"
-homepage = "https://github.com/Marco-Lu2508/primecortex"
 documentation = "https://github.com/Marco-Lu2508/primecortex#readme"
 authors = ["Marco Lutz"]
 description = "PrimeCortex: a 100% Rust agent harness that learns — faster and better than Hermes, Prime, Claude Code, Codex and pi."
@@ -52,7 +51,6 @@ async-trait = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tokio = { version = "1", features = ["full"] }
-semver = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
@@ -99,7 +97,7 @@ rhai = { version = "1.21", default-features = false, features = ["std", "sync", 
 # primecortex-tools for the streamable-HTTP MCP fixture; promoted to a
 # workspace pin now that the binary itself serves the web UI). MSRV 1.80
 # <= workspace 1.89 — pinned exactly, raise together with the workspace.
-axum = "=0.8.9"
+axum = { version = "=0.8.9", features = ["ws"] }
 
 [profile.release]
 opt-level = 3

@@ -41,12 +41,18 @@ impl SharedVault {
         &self.root
     }
 
-    /// Register `vault.note`, `vault.search`, `vault.history`, and `vault.sync` into `registry`.
+    /// Register `vault.note`, `vault.search`, `vault.link`, `vault.graph`, `vault.history`, and `vault.sync` into `registry`.
     pub fn register_tools(&self, registry: &mut ToolRegistry) {
         registry.register(Arc::new(VaultNoteTool {
             vault: self.clone(),
         }));
         registry.register(Arc::new(VaultSearchTool {
+            vault: self.clone(),
+        }));
+        registry.register(Arc::new(VaultLinkTool {
+            vault: self.clone(),
+        }));
+        registry.register(Arc::new(VaultGraphTool {
             vault: self.clone(),
         }));
         registry.register(Arc::new(VaultHistoryTool {
@@ -320,5 +326,122 @@ impl Tool for VaultSyncTool {
         Ok(ToolOutput::ok(
             serde_json::to_value(report).unwrap_or_default(),
         ))
+    }
+}
+
+/// `vault.link` — add a directed Knowledge Graph edge (e.g. `host:app-01 --runs--> service:postgres`)
+/// inside the pure-Rust vault database and commit a VCS snapshot.
+pub struct VaultLinkTool {
+    vault: SharedVault,
+}
+
+#[async_trait]
+impl Tool for VaultLinkTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "vault.link".to_owned(),
+            description: "Record a directed Knowledge Graph relationship between two entities in \
+                the shared pure-Rust vault (e.g. from='host:app-01', relation='runs', to='service:redis')."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "from": {"type": "string", "description": "Source entity or note key."},
+                    "relation": {"type": "string", "description": "Directed relation verb (e.g. runs, depends_on, connects_to, owns)."},
+                    "to": {"type": "string", "description": "Target entity or note key."}
+                },
+                "required": ["from", "relation", "to"],
+                "additionalProperties": false
+            }),
+            requires_approval: false,
+            mutates: true,
+        }
+    }
+
+    async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let from = arguments
+            .get("from")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let relation = arguments
+            .get("relation")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let to = arguments
+            .get("to")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if from.is_empty() || relation.is_empty() || to.is_empty() {
+            return Err(PrimeCortexError::InvalidInput(
+                "vault.link requires non-empty 'from', 'relation', and 'to'".into(),
+            ));
+        }
+        let edge = {
+            let mut db = self
+                .vault
+                .db
+                .lock()
+                .map_err(|_| PrimeCortexError::Storage("vault db poisoned".into()))?;
+            db.add_edge(from, relation, to)?
+        };
+        let commit = self.vault.vcs.commit(
+            &self.vault.author,
+            &format!("vault.link {from} -{relation}-> {to}"),
+        )?;
+        Ok(ToolOutput::ok(serde_json::json!({
+            "edge": edge,
+            "commit": commit.sha,
+        })))
+    }
+}
+
+/// `vault.graph` — inspect directed Knowledge Graph edges for an entity or list the full topology.
+pub struct VaultGraphTool {
+    vault: SharedVault,
+}
+
+#[async_trait]
+impl Tool for VaultGraphTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "vault.graph".to_owned(),
+            description: "Query the pure-Rust vault Knowledge Graph: pass 'entity' to inspect \
+                1-hop neighbors, or omit 'entity' to list all stored relationships."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "entity": {"type": "string", "description": "Optional entity name to filter neighbors."}
+                },
+                "additionalProperties": false
+            }),
+            requires_approval: false,
+            mutates: false,
+        }
+    }
+
+    async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let entity = arguments
+            .get("entity")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let db = self
+            .vault
+            .db
+            .lock()
+            .map_err(|_| PrimeCortexError::Storage("vault db poisoned".into()))?;
+        let edges = match entity {
+            Some(e) => db.neighbors(e),
+            None => db.all_edges(),
+        };
+        Ok(ToolOutput::ok(serde_json::json!({
+            "entity": entity,
+            "count": edges.len(),
+            "edges": edges,
+        })))
     }
 }

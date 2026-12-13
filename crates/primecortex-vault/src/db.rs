@@ -381,6 +381,12 @@ impl RustVaultDb {
         out
     }
 
+    /// Return all directed Knowledge Graph edges currently stored in the vault.
+    #[must_use]
+    pub fn all_edges(&self) -> Vec<GraphEdge> {
+        self.edges.iter().cloned().collect()
+    }
+
     /// Return a document by key.
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&VaultDoc> {

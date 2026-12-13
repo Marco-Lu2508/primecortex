@@ -588,6 +588,26 @@ async fn registry_with_mcp(data: &Path) -> anyhow::Result<(Arc<ToolRegistry>, Lo
 /// dropped too (none of their names are on the profile allowlists) —
 /// the profile is the whole offered toolset, not built-ins only.
 /// `Rich` is the identity (historical behaviour).
+fn vault_prompt_addendum(data: &Path) -> String {
+    let vault_dir = std::env::var("PRIMECORTEX_VAULT_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| data.join("vault"));
+    let mut parts = Vec::new();
+    if let Ok(vdb) = primecortex_vault::RustVaultDb::open(&vault_dir) {
+        let digest = vdb.prompt_digest(12, 2400);
+        if !digest.is_empty() {
+            parts.push(digest);
+        }
+    }
+    parts.push(
+        "## Knowledge & Tool Efficiency\n\
+         - Proactively record newly discovered infrastructure, host details, service topology, user conventions, and reusable solutions in the shared vault via `vault.note` / `vault.link` (and `vault.sync` when a Git remote is linked).\n\
+         - When working with many MCP tools or multi-step tool pipelines, prefer `codemode.search` + `codemode.execute` to keep schemas out of context."
+            .to_owned(),
+    );
+    parts.join("\n\n")
+}
+
 async fn registry_with_mcp_for(
     data: &Path,
     profile: HarnessProfile,
@@ -1313,11 +1333,14 @@ fn build_agent(
     let reviewer = pick_provider_for_review(flags);
     let mut agent_cfg = flags_agent_config(flags);
     let plugin_addendum = primecortex_orchestrate::PluginStore::active_prompt_addendum(&data);
-    if !plugin_addendum.is_empty() {
-        if !agent_cfg.system.is_empty() {
-            agent_cfg.system.push_str("\n\n");
+    let vault_addendum = vault_prompt_addendum(&data);
+    for section in [vault_addendum, plugin_addendum] {
+        if !section.is_empty() {
+            if !agent_cfg.system.is_empty() {
+                agent_cfg.system.push_str("\n\n");
+            }
+            agent_cfg.system.push_str(&section);
         }
-        agent_cfg.system.push_str(&plugin_addendum);
     }
     attach_learning(&mut agent_cfg, flags, store, &data, reviewer);
     if agent_cfg.guardrails.rules.is_none()
@@ -1792,8 +1815,14 @@ async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
             };
             let plugin_addendum =
                 primecortex_orchestrate::PluginStore::active_prompt_addendum(&dir_for_factory);
+            let vault_addendum = vault_prompt_addendum(&dir_for_factory);
+            let combined_system = [vault_addendum, plugin_addendum]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n");
             let mut agent_cfg = AgentConfig {
-                system: plugin_addendum,
+                system: combined_system,
                 reasoning_effort: reasoning_now,
                 personality: personality_now,
                 profile,

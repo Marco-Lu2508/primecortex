@@ -58,12 +58,17 @@ struct PtySession {
     owner: String,
     /// Workspace-relative cwd display.
     cwd_display: String,
+    /// Full resolved working directory path for UI display.
+    cwd_full: String,
     /// Child pid (Unix process-group id == pid for a session leader).
     pid: Option<u32>,
+    master: Box<dyn portable_pty::MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     killer: Box<dyn ChildKiller + Send + Sync>,
     child: Option<PtyChild>,
     buffer: Arc<Mutex<String>>,
+    /// Live broadcast channel for zero-lag WebSocket terminal subscribers.
+    live_tx: tokio::sync::broadcast::Sender<String>,
     /// Set by the reader thread on EOF; also set on kill before reaping.
     eof: Arc<Mutex<bool>>,
     /// Exit status once reaped (`exit_code` + `signal` text).
@@ -163,11 +168,20 @@ fn kill_group(pid: Option<u32>, graceful: bool) {
 
 /// Spawn the platform shell on a fresh PTY inside `workdir`.
 fn spawn_shell(workdir: &std::path::Path) -> Result<PtySession> {
+    spawn_shell_with_term(workdir, "dumb", 24, 80)
+}
+
+fn spawn_shell_with_term(
+    workdir: &std::path::Path,
+    term: &str,
+    rows: u16,
+    cols: u16,
+) -> Result<PtySession> {
     let pty_system = NativePtySystem::default();
     let pair = pty_system
         .openpty(PtySize {
-            rows: 24,
-            cols: 80,
+            rows: rows.clamp(8, 200),
+            cols: cols.clamp(20, 400),
             pixel_width: 0,
             pixel_height: 0,
         })
@@ -180,9 +194,7 @@ fn spawn_shell(workdir: &std::path::Path) -> Result<PtySession> {
             cmd.env(key, value);
         }
     }
-    // A dumb-but-stable terminal identity keeps prompts parseable and
-    // avoids full-screen escape storms in the buffered output.
-    cmd.env("TERM", "dumb");
+    cmd.env("TERM", term);
     cmd.env("PS1", "$ ");
     cmd.cwd(workdir);
 
@@ -201,15 +213,14 @@ fn spawn_shell(workdir: &std::path::Path) -> Result<PtySession> {
         .master
         .take_writer()
         .map_err(|e| PrimeCortexError::Tool(format!("shell.open: writer failed: {e}")))?;
-    // `pair.master` (and its fd) is dropped here; reader/writer keep the
-    // slave side alive through the child. The reader thread must outlive
-    // the session: it ends on EOF when the child exits or is killed.
 
     let buffer = Arc::new(Mutex::new(String::new()));
     let eof = Arc::new(Mutex::new(false));
+    let (live_tx, _) = tokio::sync::broadcast::channel::<String>(256);
     {
         let buffer = Arc::clone(&buffer);
         let eof = Arc::clone(&eof);
+        let live_tx_reader = live_tx.clone();
         std::thread::spawn(move || {
             let mut chunk = [0u8; 4096];
             loop {
@@ -217,6 +228,7 @@ fn spawn_shell(workdir: &std::path::Path) -> Result<PtySession> {
                     Ok(0) => break,
                     Ok(n) => {
                         let text = String::from_utf8_lossy(&chunk[..n]).into_owned();
+                        let _ = live_tx_reader.send(text.clone());
                         if let Ok(mut buf) = buffer.lock() {
                             buf.push_str(&text);
                             if buf.chars().count() > MAX_BUFFER_CHARS {
@@ -238,11 +250,14 @@ fn spawn_shell(workdir: &std::path::Path) -> Result<PtySession> {
     Ok(PtySession {
         owner: String::new(),
         cwd_display: String::new(),
+        cwd_full: workdir.to_string_lossy().into_owned(),
         pid,
+        master: pair.master,
         writer,
         killer,
         child: Some(child),
         buffer,
+        live_tx,
         eof,
         exit: Arc::new(Mutex::new(None)),
     })
@@ -306,6 +321,7 @@ pub struct PtySessionInfo {
     pub id: String,
     pub owner: String,
     pub cwd: String,
+    pub cwd_full: String,
     pub pid: Option<u32>,
     pub buffered_chars: usize,
     pub alive: bool,
@@ -322,6 +338,7 @@ pub fn web_list_sessions() -> Result<Vec<PtySessionInfo>> {
                 id: id.clone(),
                 owner: s.owner.clone(),
                 cwd: s.cwd_display.clone(),
+                cwd_full: s.cwd_full.clone(),
                 pid: s.pid,
                 buffered_chars,
                 alive: exit.is_none(),
@@ -344,9 +361,11 @@ pub fn web_open_session(
         None => workspace_root.to_path_buf(),
     };
     let cwd_display = relative_display(workspace_root, &target);
-    let mut sess = spawn_shell(&target)?;
+    let cwd_full = target.to_string_lossy().into_owned();
+    let mut sess = spawn_shell_with_term(&target, "xterm-256color", 30, 120)?;
     sess.owner = "web".to_owned();
     sess.cwd_display = cwd_display.clone();
+    sess.cwd_full = cwd_full.clone();
     let pid = sess.pid;
     with_sessions(|table| {
         table.insert(session_id.to_owned(), sess);
@@ -354,10 +373,46 @@ pub fn web_open_session(
             id: session_id.to_owned(),
             owner: "web".to_owned(),
             cwd: cwd_display,
+            cwd_full,
             pid,
             buffered_chars: 0,
             alive: true,
         })
+    })
+}
+
+/// Resize a live PTY session (rows x cols) for interactive web terminal & TUI apps.
+pub fn web_resize_session(session_id: &str, cols: u16, rows: u16) -> Result<()> {
+    with_sessions(|table| {
+        let s = table.get_mut(session_id).ok_or_else(|| {
+            PrimeCortexError::NotFound(format!("terminal session {session_id:?} not found"))
+        })?;
+        s.master
+            .resize(PtySize {
+                rows: rows.clamp(8, 200),
+                cols: cols.clamp(20, 400),
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| PrimeCortexError::Tool(format!("pty resize: {e}")))
+    })
+}
+
+/// Subscribe to a live PTY session for zero-lag WebSocket streaming: returns any
+/// currently buffered output snapshot plus a broadcast receiver for future chunks.
+pub fn web_subscribe_session(
+    session_id: &str,
+) -> Result<(String, tokio::sync::broadcast::Receiver<String>)> {
+    with_sessions(|table| {
+        let s = table.get_mut(session_id).ok_or_else(|| {
+            PrimeCortexError::NotFound(format!("terminal session {session_id:?} not found"))
+        })?;
+        let initial = s
+            .buffer
+            .lock()
+            .map(|mut b| std::mem::take(&mut *b))
+            .unwrap_or_default();
+        Ok((initial, s.live_tx.subscribe()))
     })
 }
 

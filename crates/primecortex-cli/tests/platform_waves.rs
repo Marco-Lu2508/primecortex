@@ -346,3 +346,93 @@ async fn models_dev_local_sync_reasoning_capabilities_and_oauth_pkce() {
     assert_eq!(disc["removed"], true);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn websocket_pty_live_stream_resize_and_vault_graph_edges() {
+    use futures::{SinkExt, StreamExt};
+    let dir = temp_dir("ws-pty-graph");
+    let (addr, client) = spawn_web_with_data_dir(&dir).await;
+
+    // 1. Vault Knowledge Graph edge API
+    let edge_res: serde_json::Value = client
+        .post(format!("http://{addr}/api/vault/edge"))
+        .json(&serde_json::json!({
+            "from": "host:edge-01",
+            "relation": "runs",
+            "to": "service:caddy"
+        }))
+        .send()
+        .await
+        .expect("add edge")
+        .json()
+        .await
+        .expect("edge json");
+    assert_eq!(edge_res["ok"], true);
+    let notes_res: serde_json::Value = client
+        .get(format!("http://{addr}/api/vault/notes"))
+        .send()
+        .await
+        .expect("notes")
+        .json()
+        .await
+        .expect("notes json");
+    assert_eq!(notes_res["edge_count"], 1);
+    assert_eq!(notes_res["edges"][0]["relation"], "runs");
+
+    // 2. Open persistent PTY session & stream live via WebSocket
+    let opened: serde_json::Value = client
+        .post(format!("http://{addr}/api/terminal/open"))
+        .json(&serde_json::json!({ "id": "ws-term-1" }))
+        .send()
+        .await
+        .expect("open")
+        .json()
+        .await
+        .expect("open json");
+    assert_eq!(opened["ok"], true);
+
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/api/terminal/ws/ws-term-1"))
+            .await
+            .expect("ws connect");
+
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        serde_json::json!({ "type": "resize", "cols": 100, "rows": 30 })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("ws resize");
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        serde_json::json!({ "type": "input", "data": "echo WS_STREAM_OK\n" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("ws input");
+
+    let mut received = String::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) =
+            tokio::time::timeout(std::time::Duration::from_millis(300), ws.next()).await
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt)
+            && let Some(data) = val["data"].as_str()
+        {
+            received.push_str(data);
+            if received.contains("WS_STREAM_OK") {
+                break;
+            }
+        }
+    }
+    assert!(
+        received.contains("WS_STREAM_OK"),
+        "expected WebSocket PTY stream to contain WS_STREAM_OK, got: {received:?}"
+    );
+    let _ = ws.close(None).await;
+    let _ = client
+        .delete(format!("http://{addr}/api/terminal/ws-term-1"))
+        .send()
+        .await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

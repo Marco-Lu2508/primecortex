@@ -1234,7 +1234,7 @@
         <div class="page-head" style="margin-bottom:0;">
           <div>
             <h2>Persistent PTY Terminal</h2>
-            <p class="hint">Shared live shells across agent tools and web UI — keep SSH connections, builds, and interactive sessions open.</p>
+            <p class="hint">Live WebSocket-streamed shells shared across agent tools and web UI — keep SSH, builds, and interactive sessions open.</p>
           </div>
           <div style="display:flex;gap:8px;align-items:center;">
             <button id="term-new-btn" class="btn accent" type="button">+ New Shell</button>
@@ -1242,19 +1242,23 @@
           </div>
         </div>
         <div id="term-sessions-bar" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;"></div>
-        <div class="card" style="flex:1;display:flex;flex-direction:column;min-height:360px;padding:0;overflow:hidden;background:#121110;border:1px solid var(--border);">
-          <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 12px;border-bottom:1px solid var(--border);background:var(--bg-rail);">
-            <span id="term-active-meta" class="mono hint" style="font-size:12px;">No active session — click "+ New Shell" to start a persistent PTY.</span>
-            <div style="display:flex;gap:6px;">
-              <button id="term-ctrlc-btn" class="btn ghost" style="height:26px;font-size:12px;" type="button" title="Send Ctrl+C">Ctrl+C</button>
-              <button id="term-clear-btn" class="btn ghost" style="height:26px;font-size:12px;" type="button">Clear</button>
-              <button id="term-kill-btn" class="btn ghost" style="height:26px;font-size:12px;color:var(--red);" type="button">Kill</button>
+        <div class="card" style="flex:1;display:flex;flex-direction:column;min-height:380px;padding:0;overflow:hidden;background:#121110;border:1px solid var(--border);">
+          <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 14px;border-bottom:1px solid var(--border);background:var(--bg-rail);">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+              <span id="term-status-dot" style="width:8px;height:8px;border-radius:50%;background:var(--text-faint);flex-shrink:0;"></span>
+              <span id="term-active-meta" class="mono hint" style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">No active session — click "+ New Shell" to start a persistent PTY.</span>
+            </div>
+            <div style="display:flex;gap:6px;flex-shrink:0;">
+              <button id="term-ctrlc-btn" class="btn secondary" style="height:26px;font-size:11.5px;padding:0 8px;" type="button" title="Send Ctrl+C">Ctrl+C</button>
+              <button id="term-ctrld-btn" class="btn secondary" style="height:26px;font-size:11.5px;padding:0 8px;" type="button" title="Send Ctrl+D (EOF)">Ctrl+D</button>
+              <button id="term-clear-btn" class="btn secondary" style="height:26px;font-size:11.5px;padding:0 8px;" type="button">Clear</button>
+              <button id="term-kill-btn" class="btn secondary" style="height:26px;font-size:11.5px;padding:0 8px;color:var(--red);border-color:rgba(224,108,117,0.35);margin-left:4px;" type="button">Kill</button>
             </div>
           </div>
-          <pre id="term-output" class="mono" style="flex:1;margin:0;padding:12px 14px;overflow:auto;font-size:12.5px;line-height:1.5;color:#e6e2da;white-space:pre-wrap;word-break:break-word;"></pre>
-          <form id="term-form" style="display:flex;gap:8px;padding:10px 12px;border-top:1px solid var(--border);background:var(--bg-rail);">
-            <span class="mono" style="color:var(--accent);align-self:center;">$</span>
-            <input id="term-input" class="input mono" style="flex:1;height:32px;" placeholder="Type command (e.g. ssh user@host, git status, docker ps) and press Enter...">
+          <pre id="term-output" class="mono" style="flex:1;margin:0;padding:12px 14px;overflow:auto;font-size:12.5px;line-height:1.55;color:#e6e2da;white-space:pre-wrap;word-break:break-word;"></pre>
+          <form id="term-form" style="display:flex;gap:8px;padding:10px 14px;border-top:1px solid var(--border);background:var(--bg-rail);">
+            <span class="mono" style="color:var(--accent);align-self:center;font-weight:600;">$</span>
+            <input id="term-input" class="input mono" style="flex:1;height:32px;" autocomplete="off" placeholder="Command (↑/↓ history · e.g. ssh user@host, git status, docker ps) — Enter to run">
             <button class="btn secondary" style="height:32px;" type="submit">Send</button>
           </form>
         </div>
@@ -1264,45 +1268,71 @@
     <section id="view-memory" class="view">
       <div class="panel-scroll">
         <div class="card" style="margin-bottom:16px;">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
             <div>
               <h3 style="margin:0;">Shared Pure-Rust Knowledge Vault &amp; Git Sync</h3>
               <div id="vault-meta" class="hint mono" style="margin-top:3px;">Loading vault...</div>
             </div>
             <div style="display:flex;gap:8px;align-items:center;">
-              <button id="vault-sync-btn" class="btn accent" style="height:30px;" type="button">Sync with Git</button>
+              <button id="vault-sync-btn" class="btn secondary" style="height:30px;" type="button">Sync with Git</button>
               <button id="vault-reload-btn" class="btn secondary" style="height:30px;" type="button">Reload</button>
             </div>
           </div>
-          <div class="row" style="margin-bottom:12px;">
-            <input id="vault-remote-url" class="input mono" style="flex:1;" placeholder="Optional real Git remote (e.g. git@github.com:org/team-vault.git)">
-            <button id="vault-attach-remote" class="btn secondary" type="button">Attach Git Remote</button>
+          <div style="padding-bottom:14px;margin-bottom:14px;border-bottom:1px solid var(--border);">
+            <label for="vault-remote-url" class="hint" style="display:block;font-size:11.5px;margin-bottom:5px;">Optional Git remote (multi-container sync)</label>
+            <div class="row">
+              <input id="vault-remote-url" class="input mono" style="flex:1;" placeholder="git@github.com:org/team-vault.git or /path/to/bare.git">
+              <button id="vault-attach-remote" class="btn secondary" type="button">Attach Git Remote</button>
+            </div>
           </div>
-          <div class="grid-2" style="gap:14px;">
+          <div class="grid-2" style="gap:16px;">
             <div style="display:flex;flex-direction:column;gap:8px;">
+              <div style="font-size:12px;font-weight:600;color:var(--text);">Create / Update Note</div>
               <div class="row">
-                <input id="vault-key" class="input mono" style="flex:1;" placeholder="infra/servers">
-                <select id="vault-category" class="input" style="width:130px;">
-                  <option value="infra">infra</option>
-                  <option value="memory">memory</option>
-                  <option value="skill">skill</option>
-                  <option value="runbook">runbook</option>
-                </select>
+                <div style="flex:1;display:flex;flex-direction:column;gap:4px;">
+                  <label for="vault-key" class="hint" style="font-size:11px;">Note key</label>
+                  <input id="vault-key" class="input mono" placeholder="infra/servers">
+                </div>
+                <div style="width:130px;display:flex;flex-direction:column;gap:4px;">
+                  <label for="vault-category" class="hint" style="font-size:11px;">Category</label>
+                  <select id="vault-category" class="input">
+                    <option value="infra">infra</option>
+                    <option value="memory">memory</option>
+                    <option value="skill">skill</option>
+                    <option value="runbook">runbook</option>
+                  </select>
+                </div>
               </div>
-              <input id="vault-title" class="input" placeholder="Note title (e.g. Production Hosts &amp; Services)">
-              <textarea id="vault-body" class="input" rows="3" placeholder="Markdown note stored in pure-Rust DB + content-addressed VCS..."></textarea>
-              <div class="row" style="justify-content:space-between;">
-                <span id="vault-status" class="hint mono"></span>
+              <div style="display:flex;flex-direction:column;gap:4px;">
+                <label for="vault-title" class="hint" style="font-size:11px;">Title</label>
+                <input id="vault-title" class="input" placeholder="Production Hosts &amp; Services">
+              </div>
+              <div style="display:flex;flex-direction:column;gap:4px;">
+                <label for="vault-body" class="hint" style="font-size:11px;">Markdown body</label>
+                <textarea id="vault-body" class="input mono" rows="3" style="resize:vertical;" placeholder="Durable Markdown note indexed by pure-Rust BM25 + content-addressed VCS..."></textarea>
+              </div>
+              <div class="row" style="justify-content:space-between;align-items:center;">
+                <span id="vault-status" class="hint mono" style="font-size:11.5px;"></span>
                 <button id="vault-save-btn" class="btn accent" type="button">Save &amp; Commit Note</button>
               </div>
             </div>
             <div style="display:flex;flex-direction:column;gap:8px;">
+              <div style="font-size:12px;font-weight:600;color:var(--text);">Vault Notes &amp; Topology Graph</div>
               <div class="row">
                 <input id="vault-search-q" class="input" style="flex:1;" placeholder="BM25 full-text search across vault notes...">
                 <button id="vault-search-btn" class="btn secondary" type="button">Search</button>
               </div>
-              <div id="vault-notes-list" style="max-height:200px;overflow:auto;display:flex;flex-direction:column;gap:6px;"></div>
-              <div id="vault-commits-list" class="hint mono" style="font-size:11.5px;max-height:90px;overflow:auto;"></div>
+              <div id="vault-notes-list" style="max-height:175px;overflow:auto;display:flex;flex-direction:column;gap:6px;"></div>
+              <div style="padding-top:8px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:6px;">
+                <div class="row">
+                  <input id="vault-edge-from" class="input mono" style="flex:1;" placeholder="host:app-01">
+                  <input id="vault-edge-rel" class="input mono" style="width:95px;" placeholder="runs">
+                  <input id="vault-edge-to" class="input mono" style="flex:1;" placeholder="svc:db">
+                  <button id="vault-edge-add" class="btn secondary" type="button">Link</button>
+                </div>
+                <div id="vault-edges-list" class="hint mono" style="font-size:11.5px;max-height:60px;overflow:auto;"></div>
+                <div id="vault-commits-list" class="hint mono" style="font-size:11px;max-height:70px;overflow:auto;"></div>
+              </div>
             </div>
           </div>
         </div>
@@ -3053,11 +3083,16 @@ async function loadVault(queryText) {
       if ($("vault-remote-url") && d.git_remote && !$("vault-remote-url").value) {
         $("vault-remote-url").value = d.git_remote;
       }
+      const syncBtn = $("vault-sync-btn");
+      if (syncBtn) {
+        syncBtn.classList.toggle("accent", Boolean(d.git_remote));
+        syncBtn.classList.toggle("secondary", !d.git_remote);
+      }
     }
     const list = $("vault-notes-list");
     if (list) {
       if (!notes.length) {
-        list.innerHTML = `<div class="hint">No notes yet. Create one or ask the agent to record infrastructure / conventions via vault.note.</div>`;
+        list.innerHTML = `<div class="hint" style="padding:10px;border-radius:7px;background:var(--bg-track);">No notes yet. Create one on the left or ask the agent to record infrastructure via <code>vault.note</code>.</div>`;
       } else {
         list.innerHTML = notes.map((n) => `
           <div style="padding:8px 10px;border-radius:7px;background:var(--bg-track);display:flex;flex-direction:column;gap:2px;">
@@ -3071,16 +3106,37 @@ async function loadVault(queryText) {
         `).join("");
       }
     }
+    if (!queryText && $("vault-edges-list")) {
+      const edges = d.edges || [];
+      $("vault-edges-list").innerHTML = edges.length
+        ? edges.slice(0, 8).map((e) => `${escapeHtml(e.from)} <span style="color:var(--accent);">—${escapeHtml(e.relation)}→</span> ${escapeHtml(e.to)}`).join("<br>")
+        : "No topology edges yet (use Link above or agent tool vault.link).";
+    }
     if (!queryText && $("vault-commits-list")) {
       const cs = d.recent_commits || [];
       $("vault-commits-list").innerHTML = cs.length
-        ? "Recent Rust-VCS commits:<br>" + cs.slice(0, 5).map((c) => `${escapeHtml((c.sha || "").slice(0, 10))} · ${escapeHtml(c.author || "")} · ${escapeHtml(c.message || "")}`).join("<br>")
+        ? "Recent Rust-VCS commits:<br>" + cs.slice(0, 4).map((c) => `${escapeHtml((c.sha || "").slice(0, 10))} · ${escapeHtml(c.author || "")} · ${escapeHtml(c.message || "")}`).join("<br>")
         : "";
     }
   } catch (e) {}
 }
 $("vault-reload-btn")?.addEventListener("click", () => loadVault());
 $("vault-search-btn")?.addEventListener("click", () => loadVault(($("vault-search-q")?.value || "").trim()));
+$("vault-edge-add")?.addEventListener("click", async () => {
+  const from = ($("vault-edge-from")?.value || "").trim();
+  const relation = ($("vault-edge-rel")?.value || "").trim() || "links_to";
+  const to = ($("vault-edge-to")?.value || "").trim();
+  if (!from || !to) return;
+  const res = await fetch("/api/vault/edge", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ from, relation, to }),
+  });
+  if (res.ok) {
+    $("vault-edge-from").value = "";
+    $("vault-edge-to").value = "";
+    await loadVault();
+  }
+});
 $("vault-save-btn")?.addEventListener("click", async () => {
   const key = ($("vault-key")?.value || "").trim();
   const title = ($("vault-title")?.value || "").trim() || key;
@@ -3114,45 +3170,135 @@ $("vault-sync-btn")?.addEventListener("click", async () => {
   if (res.ok) await loadVault();
 });
 
-// ---- Persistent PTY Web Terminal ----
+// ---- Persistent PTY Web Terminal (WebSocket Live Stream + ANSI Color Renderer) ----
 let activeTermId = null;
 let termPollTimer = null;
+let termWs = null;
 const termBuffers = {};
-function stripAnsi(s) { return (s || "").replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "").replace(/\r\n/g, "\n"); }
+const termHistory = [];
+let termHistoryIdx = -1;
+
+const ANSI_COLORS = {
+  30: "#55524d", 31: "#e06c75", 32: "#8cc265", 33: "#e5c07b",
+  34: "#61afef", 35: "#c678dd", 36: "#56b6c2", 37: "#e6e2da",
+  90: "#7f7a72", 91: "#ff7b86", 92: "#a6e27a", 93: "#ffd88a",
+  94: "#7cc2ff", 95: "#dd92f5", 96: "#70d6e3", 97: "#ffffff",
+};
+function ansiToHtml(raw) {
+  const clean = (raw || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-9;?]*[A-LN-Za-ln-z]/g, "");
+  let out = "", fg = null, bold = false, dim = false, underline = false;
+  const re = /\x1b\[([0-9;]*)m/g;
+  let last = 0, m;
+  const emit = (txt) => {
+    if (!txt) return;
+    const esc = escapeHtml(txt);
+    if (!fg && !bold && !dim && !underline) { out += esc; return; }
+    const styles = [];
+    if (fg) styles.push(`color:${fg}`);
+    if (bold) styles.push("font-weight:600");
+    if (dim) styles.push("opacity:0.65");
+    if (underline) styles.push("text-decoration:underline");
+    out += `<span style="${styles.join(";")}">${esc}</span>`;
+  };
+  while ((m = re.exec(clean)) !== null) {
+    emit(clean.slice(last, m.index));
+    last = re.lastIndex;
+    const codes = (m[1] || "0").split(";").map((n) => parseInt(n, 10) || 0);
+    for (const c of codes) {
+      if (c === 0) { fg = null; bold = false; dim = false; underline = false; }
+      else if (c === 1) bold = true;
+      else if (c === 2) dim = true;
+      else if (c === 4) underline = true;
+      else if (c === 22) { bold = false; dim = false; }
+      else if (c === 24) underline = false;
+      else if (c === 39) fg = null;
+      else if (ANSI_COLORS[c]) fg = ANSI_COLORS[c];
+    }
+  }
+  emit(clean.slice(last));
+  return out;
+}
+function renderTermOutput() {
+  const out = $("term-output");
+  if (!out || !activeTermId) return;
+  out.innerHTML = ansiToHtml(termBuffers[activeTermId] || "");
+  out.scrollTop = out.scrollHeight;
+}
+function appendTermChunk(id, chunk) {
+  if (!chunk) return;
+  termBuffers[id] = (termBuffers[id] || "") + chunk;
+  if (termBuffers[id].length > 90000) termBuffers[id] = termBuffers[id].slice(-65000);
+  if (id === activeTermId) renderTermOutput();
+}
+function closeTermWs() {
+  if (termWs) { try { termWs.close(); } catch (e) {} termWs = null; }
+}
+function connectTermWs(id) {
+  closeTermWs();
+  if (!id) return;
+  try {
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(`${proto}//${location.host}/api/terminal/ws/${encodeURIComponent(id)}`);
+    termWs = ws;
+    ws.onopen = () => {
+      try { ws.send(JSON.stringify({ type: "resize", cols: 120, rows: 32 })); } catch (e) {}
+    };
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "output" && msg.data) appendTermChunk(id, msg.data);
+      } catch (e) {}
+    };
+    ws.onclose = () => {
+      if (termWs === ws) termWs = null;
+    };
+  } catch (e) {}
+}
 async function loadTerminalSessions() {
   try {
     const res = await fetch("/api/terminal/sessions");
     if (!res.ok) return;
     const d = await res.json();
     const list = d.sessions || [];
-    const bar = $("term-sessions-bar");
+    const prev = activeTermId;
     if (!activeTermId && list.length) activeTermId = list[0].id;
     if (activeTermId && !list.some((s) => s.id === activeTermId)) activeTermId = list[0]?.id || null;
+    const bar = $("term-sessions-bar");
     if (bar) {
       bar.innerHTML = list.map((s) => `
         <button class="btn ${s.id === activeTermId ? "accent" : "secondary"}" style="height:28px;font-size:12px;" type="button" data-term-id="${escapeHtml(s.id)}">
-          ${escapeHtml(s.id)} <span style="opacity:0.7;">(${escapeHtml(s.owner)}${s.pid ? " · " + s.pid : ""})</span>
+          ${escapeHtml(s.id)} <span style="opacity:0.75;">(${escapeHtml(s.owner)}${s.pid ? " · " + s.pid : ""})</span>
         </button>
       `).join("");
       bar.querySelectorAll("[data-term-id]").forEach((b) => {
         b.onclick = () => {
           activeTermId = b.dataset.termId;
-          if ($("term-output")) $("term-output").textContent = termBuffers[activeTermId] || "";
+          renderTermOutput();
+          connectTermWs(activeTermId);
           loadTerminalSessions();
-          pollActiveTerminal();
         };
       });
     }
     const cur = list.find((s) => s.id === activeTermId);
+    if ($("term-status-dot")) {
+      $("term-status-dot").style.background = !cur ? "var(--text-faint)" : (cur.alive ? "#8cc265" : "#e06c75");
+    }
     if ($("term-active-meta")) {
+      const streamMode = (termWs && termWs.readyState === 1) ? "live ws" : "ready";
       $("term-active-meta").textContent = cur
-        ? `Session ${cur.id} · owner: ${cur.owner} · cwd: ${cur.cwd || "."} · ${cur.alive ? "running" : "exited"}`
+        ? `cwd: ${cur.cwd_full || cur.cwd || "."} · ${cur.alive ? "running" : "exited"} · ${streamMode}`
         : 'No active session — click "+ New Shell" to start a persistent PTY.';
+    }
+    if (activeTermId && (prev !== activeTermId || !termWs || termWs.readyState > 1)) {
+      connectTermWs(activeTermId);
     }
   } catch (e) {}
 }
 async function pollActiveTerminal() {
-  if (!activeTermId) return;
+  if (!activeTermId || (termWs && termWs.readyState === 1)) return;
   try {
     const res = await fetch("/api/terminal/read", {
       method: "POST", headers: { "Content-Type": "application/json" },
@@ -3160,21 +3306,29 @@ async function pollActiveTerminal() {
     });
     if (!res.ok) return;
     const d = await res.json();
-    if (d.output) {
-      termBuffers[activeTermId] = (termBuffers[activeTermId] || "") + stripAnsi(d.output);
-      if (termBuffers[activeTermId].length > 80000) termBuffers[activeTermId] = termBuffers[activeTermId].slice(-60000);
-      const out = $("term-output");
-      if (out) { out.textContent = termBuffers[activeTermId]; out.scrollTop = out.scrollHeight; }
-    }
+    if (d.output) appendTermChunk(activeTermId, d.output);
   } catch (e) {}
 }
 function startTerminalPolling() {
   stopTerminalPolling();
-  pollActiveTerminal();
-  termPollTimer = setInterval(pollActiveTerminal, 750);
+  if (activeTermId) connectTermWs(activeTermId);
+  termPollTimer = setInterval(pollActiveTerminal, 1200);
 }
 function stopTerminalPolling() {
   if (termPollTimer) { clearInterval(termPollTimer); termPollTimer = null; }
+  closeTermWs();
+}
+async function sendTermInput(raw) {
+  if (!activeTermId) return;
+  if (termWs && termWs.readyState === 1) {
+    termWs.send(JSON.stringify({ type: "input", data: raw }));
+    return;
+  }
+  await fetch("/api/terminal/write", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: activeTermId, input: raw }),
+  });
+  setTimeout(pollActiveTerminal, 150);
 }
 $("term-new-btn")?.addEventListener("click", async () => {
   const res = await fetch("/api/terminal/open", {
@@ -3184,31 +3338,39 @@ $("term-new-btn")?.addEventListener("click", async () => {
   if (res.ok && d.session) {
     activeTermId = d.session.id;
     termBuffers[activeTermId] = "";
-    if ($("term-output")) $("term-output").textContent = "";
+    renderTermOutput();
+    connectTermWs(activeTermId);
     await loadTerminalSessions();
-    setTimeout(pollActiveTerminal, 250);
   }
 });
 $("term-refresh-btn")?.addEventListener("click", () => { loadTerminalSessions(); pollActiveTerminal(); });
 $("term-clear-btn")?.addEventListener("click", () => {
   if (activeTermId) termBuffers[activeTermId] = "";
-  if ($("term-output")) $("term-output").textContent = "";
+  if ($("term-output")) $("term-output").innerHTML = "";
 });
-$("term-ctrlc-btn")?.addEventListener("click", async () => {
-  if (!activeTermId) return;
-  await fetch("/api/terminal/write", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ id: activeTermId, input: "\u0003" }),
-  });
-  setTimeout(pollActiveTerminal, 150);
-});
+$("term-ctrlc-btn")?.addEventListener("click", () => sendTermInput("\u0003"));
+$("term-ctrld-btn")?.addEventListener("click", () => sendTermInput("\u0004"));
 $("term-kill-btn")?.addEventListener("click", async () => {
   if (!activeTermId) return;
+  closeTermWs();
   await fetch("/api/terminal/" + encodeURIComponent(activeTermId), { method: "DELETE" });
   delete termBuffers[activeTermId];
   activeTermId = null;
-  if ($("term-output")) $("term-output").textContent = "";
+  if ($("term-output")) $("term-output").innerHTML = "";
   await loadTerminalSessions();
+});
+$("term-input")?.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowUp" && termHistory.length) {
+    e.preventDefault();
+    termHistoryIdx = termHistoryIdx < 0 ? termHistory.length - 1 : Math.max(0, termHistoryIdx - 1);
+    $("term-input").value = termHistory[termHistoryIdx] || "";
+  } else if (e.key === "ArrowDown" && termHistory.length) {
+    e.preventDefault();
+    if (termHistoryIdx < 0) return;
+    termHistoryIdx++;
+    $("term-input").value = termHistoryIdx >= termHistory.length ? "" : (termHistory[termHistoryIdx] || "");
+    if (termHistoryIdx >= termHistory.length) termHistoryIdx = -1;
+  }
 });
 $("term-form")?.addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -3216,15 +3378,16 @@ $("term-form")?.addEventListener("submit", async (e) => {
   const cmd = inp?.value || "";
   if (!activeTermId) {
     await $("term-new-btn")?.click();
-    await new Promise((r) => setTimeout(r, 200));
+    await new Promise((r) => setTimeout(r, 250));
   }
   if (!activeTermId) return;
-  await fetch("/api/terminal/write", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ id: activeTermId, input: cmd + "\n" }),
-  });
+  if (cmd.trim()) {
+    termHistory.push(cmd);
+    if (termHistory.length > 100) termHistory.shift();
+    termHistoryIdx = -1;
+  }
+  await sendTermInput(cmd + "\n");
   if (inp) inp.value = "";
-  setTimeout(pollActiveTerminal, 180);
 });
 $("prov-save")?.addEventListener("click", async () => {
   const id = $("prov-id").value.trim(); if (!id) return;

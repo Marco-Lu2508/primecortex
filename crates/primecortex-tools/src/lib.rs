@@ -23,7 +23,7 @@ pub mod registry;
 
 pub use builtins::pty_shell::{
     PtySessionInfo, web_kill_session, web_list_sessions, web_open_session, web_read_session,
-    web_write_session,
+    web_resize_session, web_subscribe_session, web_write_session,
 };
 pub use builtins::{
     BridgedProgrammaticTool, BrowserActTool, BrowserClickTool, BrowserCloseTool, BrowserEvalTool,

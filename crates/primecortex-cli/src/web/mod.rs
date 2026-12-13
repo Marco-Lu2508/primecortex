@@ -1140,6 +1140,7 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/providers/{id}/models", get(fetch_provider_models))
         .route("/api/vault/notes", get(list_vault_notes_handler))
         .route("/api/vault/note", post(save_vault_note_handler))
+        .route("/api/vault/edge", post(save_vault_edge_handler))
         .route("/api/vault/search", get(search_vault_handler))
         .route("/api/vault/remote", post(attach_vault_remote_handler))
         .route("/api/vault/sync", post(sync_vault_handler))
@@ -1150,6 +1151,11 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/terminal/open", post(open_terminal_session_handler))
         .route("/api/terminal/write", post(write_terminal_session_handler))
         .route("/api/terminal/read", post(read_terminal_session_handler))
+        .route(
+            "/api/terminal/resize",
+            post(resize_terminal_session_handler),
+        )
+        .route("/api/terminal/ws/{id}", get(ws_terminal_handler))
         .route("/api/terminal/{id}", delete(kill_terminal_session_handler))
         .route("/api/mcp", get(list_mcp_handler))
         .route("/api/mcp/install", post(install_mcp_preset_handler))
@@ -3533,9 +3539,48 @@ async fn list_vault_notes_handler(
         "edge_count": db.edge_count(),
         "keys": db.list_keys(),
         "notes": notes,
+        "edges": db.all_edges(),
         "head": vcs.head(),
         "git_remote": vcs.git_remote_url(),
         "recent_commits": vcs.log(15),
+    })))
+}
+
+#[derive(Deserialize)]
+struct SaveVaultEdgeBody {
+    from: String,
+    relation: String,
+    to: String,
+}
+
+async fn save_vault_edge_handler(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<SaveVaultEdgeBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if body.from.trim().is_empty() || body.relation.trim().is_empty() || body.to.trim().is_empty() {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            "from, relation, and to are required",
+        ));
+    }
+    let vault_dir = vault_dir_for(&state);
+    let mut db = primecortex_vault::RustVaultDb::open(&vault_dir).map_err(|e| store_err(&e))?;
+    let edge = db
+        .add_edge(body.from.trim(), body.relation.trim(), body.to.trim())
+        .map_err(|e| store_err(&e))?;
+    let vcs = primecortex_vault::VaultVcs::open(&vault_dir).map_err(|e| store_err(&e))?;
+    let instance =
+        std::env::var("PRIMECORTEX_INSTANCE_ID").unwrap_or_else(|_| "primecortex-web".to_owned());
+    let commit = vcs
+        .commit(
+            &instance,
+            &format!("vault.link {} -{}-> {}", edge.from, edge.relation, edge.to),
+        )
+        .map_err(|e| store_err(&e))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "edge": edge,
+        "commit": commit.sha,
     })))
 }
 
@@ -3716,6 +3761,77 @@ async fn read_terminal_session_handler(
         "alive": alive,
         "exit_code": exit_code,
     })))
+}
+
+#[derive(Deserialize)]
+struct ResizeTerminalBody {
+    id: String,
+    cols: u16,
+    rows: u16,
+}
+
+async fn resize_terminal_session_handler(
+    Json(body): Json<ResizeTerminalBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    primecortex_tools::web_resize_session(&body.id, body.cols, body.rows)
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn ws_terminal_handler(
+    AxPath(id): AxPath<String>,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    let (initial, mut rx) = primecortex_tools::web_subscribe_session(&id)
+        .map_err(|e| err_json(StatusCode::NOT_FOUND, &e.to_string()))?;
+    Ok(ws.on_upgrade(move |socket| async move {
+        use axum::extract::ws::Message;
+        use futures::{SinkExt, StreamExt};
+        let (mut sender, mut receiver) = socket.split();
+        if !initial.is_empty() {
+            let payload = serde_json::json!({ "type": "output", "data": initial }).to_string();
+            let _ = sender.send(Message::Text(payload.into())).await;
+        }
+        let send_task = tokio::spawn(async move {
+            while let Ok(chunk) = rx.recv().await {
+                let payload = serde_json::json!({ "type": "output", "data": chunk }).to_string();
+                if sender.send(Message::Text(payload.into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+        while let Some(Ok(msg)) = receiver.next().await {
+            match msg {
+                Message::Text(txt) => {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
+                        match val.get("type").and_then(|v| v.as_str()) {
+                            Some("input") => {
+                                if let Some(data) = val.get("data").and_then(|v| v.as_str()) {
+                                    let _ = primecortex_tools::web_write_session(&id, data);
+                                }
+                            }
+                            Some("resize") => {
+                                if let (Some(c), Some(r)) = (
+                                    val.get("cols").and_then(|v| v.as_u64()),
+                                    val.get("rows").and_then(|v| v.as_u64()),
+                                ) {
+                                    let _ = primecortex_tools::web_resize_session(
+                                        &id,
+                                        u16::try_from(c).unwrap_or(120),
+                                        u16::try_from(r).unwrap_or(30),
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+        send_task.abort();
+    }))
 }
 
 async fn kill_terminal_session_handler(
