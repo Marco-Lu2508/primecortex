@@ -593,6 +593,15 @@ async fn registry_with_mcp_for(
     profile: HarnessProfile,
 ) -> anyhow::Result<(Arc<ToolRegistry>, LoadedMcp)> {
     let mut reg = builtin_registry();
+    let vault_dir = std::env::var("PRIMECORTEX_VAULT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| data.join("vault"));
+    let instance_id =
+        std::env::var("PRIMECORTEX_INSTANCE_ID").unwrap_or_else(|_| "primecortex".to_owned());
+    if let Ok(vault) = primecortex_vault::SharedVault::open(vault_dir, instance_id) {
+        vault.register_tools(&mut reg);
+    }
+    primecortex_a2a::register_a2a_tools(&mut reg);
     let mem_store = open_memory_store(data)
         .ok()
         .map(|m| Arc::new(std::sync::Mutex::new(m)));
@@ -2614,6 +2623,24 @@ fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
 }
 
 async fn cmd_models(args: &[String]) -> anyhow::Result<()> {
+    if args.first().map(String::as_str) == Some("sync") {
+        let flags = parse_flags(&args[1..])?;
+        let dir = data_dir(&flags);
+        let url = std::env::var("PRIMECORTEX_MODELS_DEV_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| primecortex_provider::models_dev::MODELS_DEV_API_URL.to_owned());
+        let cat = primecortex_provider::models_dev::ModelsDevCatalog::sync_from_url(&url, &dir)
+            .await
+            .map_err(|e| anyhow::anyhow!("models.dev sync failed: {e}"))?;
+        println!(
+            "synced {} providers ({} models) from {url} -> {}",
+            cat.provider_count(),
+            cat.model_count(),
+            dir.join("models_dev_cache.json").display()
+        );
+        return Ok(());
+    }
     let flags = parse_flags(args)?;
     if flags.fake && load_routing_config(&flags)?.is_none() {
         println!("fake provider: model listing unsupported (deterministic fake has no catalogue)");
@@ -8020,6 +8047,140 @@ fn cmd_providers(args: &[String], direct_connect: bool) -> anyhow::Result<()> {
     }
 }
 
+async fn cmd_oauth(args: &[String]) -> anyhow::Result<()> {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let rest = if args.is_empty() { args } else { &args[1..] };
+    let flags = parse_flags(rest)?;
+    let dir = data_dir(&flags);
+    match sub {
+        "list" | "status" => {
+            let store =
+                primecortex_provider::oauth::OAuthTokenStore::load(&dir).unwrap_or_default();
+            for p in primecortex_provider::oauth::OAUTH_PROFILES {
+                let status = if store.get(p.provider_id).is_some() {
+                    "connected"
+                } else {
+                    "not connected"
+                };
+                println!("{:<14} {:<30} [{}]", p.provider_id, p.label, status);
+            }
+        }
+        "start" | "login" => {
+            let Some(pid) = rest.first() else {
+                anyhow::bail!(
+                    "usage: primecortex oauth start <provider> (openai-codex|anthropic|google|kiro)"
+                );
+            };
+            let Some(prof) = primecortex_provider::oauth::find_oauth_profile(pid) else {
+                anyhow::bail!("no OAuth profile for provider {pid}");
+            };
+            let sess = primecortex_provider::oauth::start_pkce_session(prof, None, None)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("provider:      {}", prof.provider_id);
+            println!("authorize_url: {}", sess.authorize_url);
+            println!("redirect_uri:  {}", sess.redirect_uri);
+            println!("note:          {}", prof.note);
+        }
+        "logout" => {
+            let Some(pid) = rest.first() else {
+                anyhow::bail!("usage: primecortex oauth logout <provider>");
+            };
+            let mut store =
+                primecortex_provider::oauth::OAuthTokenStore::load(&dir).unwrap_or_default();
+            let removed = store
+                .remove(pid, &dir)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("oauth logout {pid}: removed={removed}");
+        }
+        other => anyhow::bail!("unknown oauth subcommand {other:?} (list|start|logout)"),
+    }
+    Ok(())
+}
+
+fn cmd_vault(args: &[String]) -> anyhow::Result<()> {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    let rest = if args.is_empty() { args } else { &args[1..] };
+    let flags = parse_flags(rest)?;
+    let dir = data_dir(&flags);
+    let vault_dir = std::env::var("PRIMECORTEX_VAULT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| dir.join("vault"));
+    let db =
+        primecortex_vault::RustVaultDb::open(&vault_dir).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let vcs = primecortex_vault::VaultVcs::open(&vault_dir).map_err(|e| anyhow::anyhow!("{e}"))?;
+    match sub {
+        "status" => {
+            println!("vault:   {}", vault_dir.display());
+            println!("docs:    {}", db.doc_count());
+            println!("edges:   {}", db.edge_count());
+            println!(
+                "head:    {}",
+                vcs.head().unwrap_or_else(|| "(empty)".into())
+            );
+        }
+        "search" => {
+            let q = rest.join(" ");
+            let hits = db.search(&q, None, 15);
+            for (i, h) in hits.iter().enumerate() {
+                println!(
+                    "{}. [{}] {} (score {:.2})",
+                    i + 1,
+                    h.doc.category,
+                    h.doc.key,
+                    h.score
+                );
+            }
+        }
+        "log" => {
+            for c in vcs.log(20) {
+                println!(
+                    "{} {} ({}) — {}",
+                    &c.sha[..12.min(c.sha.len())],
+                    c.author,
+                    c.timestamp,
+                    c.message
+                );
+            }
+        }
+        "sync" => {
+            let report = vcs
+                .sync_with_git_remote("primecortex cli vault sync")
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!(
+                "synced: pulled={} pushed={} branch={} ({})",
+                report.pulled, report.pushed, report.branch, report.detail
+            );
+        }
+        other => anyhow::bail!("unknown vault subcommand {other:?} (status|search|log|sync)"),
+    }
+    Ok(())
+}
+
+async fn cmd_a2a(args: &[String]) -> anyhow::Result<()> {
+    let sub = args.first().map(String::as_str).unwrap_or("card");
+    match sub {
+        "card" => {
+            let base = args
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| "http://127.0.0.1:8765".to_owned());
+            let card = primecortex_a2a::AgentCard::primecortex_default(&base);
+            println!("{}", serde_json::to_string_pretty(&card)?);
+        }
+        "discover" => {
+            let Some(url) = args.get(1) else {
+                anyhow::bail!("usage: primecortex a2a discover <base-url>");
+            };
+            let card = primecortex_a2a::discover_agent(url)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{}", serde_json::to_string_pretty(&card)?);
+        }
+        other => anyhow::bail!("unknown a2a subcommand {other:?} (card|discover)"),
+    }
+    Ok(())
+}
+
 fn cmd_audit(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
     let dir = data_dir(&flags);
@@ -8240,6 +8401,9 @@ async fn main() -> anyhow::Result<()> {
         "plugins" => cmd_plugins(args)?,
         "providers" => cmd_providers(args, false)?,
         "connect" => cmd_providers(args, true)?,
+        "oauth" => cmd_oauth(args).await?,
+        "vault" => cmd_vault(args)?,
+        "a2a" => cmd_a2a(args).await?,
         "audit" => cmd_audit(args)?,
         "bench" => {
             // Cross-harness fake bench (--external probes foreign CLIs honestly;

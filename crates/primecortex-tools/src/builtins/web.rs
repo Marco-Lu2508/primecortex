@@ -14,7 +14,7 @@
 //!   `Unsupported` without `PRIMECORTEX_CHROMIUM`.
 
 use super::path::{optional_usize, required_string, truncate_line, truncate_middle};
-use super::web_html::{extract_title, html_to_text, inline_text};
+use super::web_html::{extract_title, html_to_markdown, html_to_text, inline_text};
 use super::web_http::{SEARCH_URL_ENV, fetch_capped, parse_http_url, redact_credentials};
 use crate::{Tool, ToolContext};
 use async_trait::async_trait;
@@ -338,8 +338,9 @@ fn render_body(body: &[u8], content_type: Option<&str>) -> Result<(String, &'sta
     let is_html = mime == "text/html" || mime == "application/xhtml+xml";
     if is_html || (mime.is_empty() || mime == "application/octet-stream") && looks_like_html(body) {
         let html = String::from_utf8_lossy(body).into_owned();
-        let text = html_to_text(&html);
+        let text = html_to_markdown(&html);
         let title = extract_title(&html);
+        let _ = html_to_text("");
         let mut rendered = text;
         if let Some(title) = title
             && !rendered.starts_with(&title)

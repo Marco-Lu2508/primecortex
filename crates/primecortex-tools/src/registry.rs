@@ -1,14 +1,27 @@
-//! Named tool registry with dispatch and approval gating.
+//! Named tool registry with dynamic lazy/deferred activation, dispatch, and approval gating.
+//!
+//! Tools registered via [`ToolRegistry::register`] are immediately advertised in
+//! [`ToolRegistry::definitions`]. Tools registered via [`ToolRegistry::register_deferred`]
+//! stay completely hidden from `definitions()` (**zero name-leak**) until activated
+//! on demand via [`ToolRegistry::activate_deferred`] (or invoked via Code Mode).
 
 use super::{Tool, ToolContext};
 use primecortex_types::{PrimeCortexError, Result, ToolCall, ToolDefinition, ToolOutput};
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, RwLock};
 
-/// All tools the agent may call, keyed by name.
+#[derive(Default)]
+struct DeferredLayer {
+    tools: HashMap<String, Arc<dyn Tool>>,
+    activated: BTreeSet<String>,
+}
+
+/// All tools the agent may call, keyed by name, with an optional dynamic
+/// lazy/deferred layer that hides unactivated tool schemas & names from the model.
 #[derive(Clone, Default)]
 pub struct ToolRegistry {
     tools: HashMap<String, Arc<dyn Tool>>,
+    deferred: Arc<RwLock<DeferredLayer>>,
 }
 
 impl ToolRegistry {
@@ -18,9 +31,40 @@ impl ToolRegistry {
         Self::default()
     }
 
-    /// Register a tool (later registration replaces an earlier one).
+    /// Register an eagerly visible tool (later registration replaces an earlier one).
     pub fn register(&mut self, tool: Arc<dyn Tool>) {
         self.tools.insert(tool.definition().name, tool);
+    }
+
+    /// Register a lazy/deferred tool that is **hidden** from [`Self::definitions`]
+    /// (zero name-leak, zero schema tokens) until [`Self::activate_deferred`] is called.
+    pub fn register_deferred(&mut self, tool: Arc<dyn Tool>) {
+        let name = tool.definition().name;
+        if let Ok(mut guard) = self.deferred.write() {
+            guard.tools.insert(name, tool);
+        }
+    }
+
+    /// Register a lazy/deferred tool even through a shared `&self` reference.
+    pub fn register_deferred_shared(&self, tool: Arc<dyn Tool>) {
+        let name = tool.definition().name;
+        if let Ok(mut guard) = self.deferred.write() {
+            guard.tools.insert(name, tool);
+        }
+    }
+
+    /// Activate one deferred tool by exact name so subsequent [`Self::definitions`]
+    /// snapshots expose its real schema and [`Self::dispatch`] allows calling it.
+    pub fn activate_deferred(&self, name: &str) -> bool {
+        let Ok(mut guard) = self.deferred.write() else {
+            return false;
+        };
+        if guard.tools.contains_key(name) {
+            guard.activated.insert(name.to_owned());
+            true
+        } else {
+            false
+        }
     }
 
     /// Replace whatever is registered under `name` with `tool` while
@@ -30,30 +74,146 @@ impl ToolRegistry {
         self.tools.insert(name.to_owned(), tool);
     }
 
-    /// Definitions for the provider, sorted by name (stable prompt prefix).
+    /// Definitions currently advertised to the provider (active + activated deferred),
+    /// sorted by name (stable prompt prefix).
     #[must_use]
     pub fn definitions(&self) -> Vec<ToolDefinition> {
-        let mut defs: Vec<ToolDefinition> = self.tools.values().map(|t| t.definition()).collect();
+        let mut by_name: HashMap<String, ToolDefinition> = self
+            .tools
+            .values()
+            .map(|t| {
+                let d = t.definition();
+                (d.name.clone(), d)
+            })
+            .collect();
+        if let Ok(guard) = self.deferred.read() {
+            for name in &guard.activated {
+                if let Some(tool) = guard.tools.get(name) {
+                    let d = tool.definition();
+                    by_name.entry(d.name.clone()).or_insert(d);
+                }
+            }
+        }
+        let mut defs: Vec<ToolDefinition> = by_name.into_values().collect();
         defs.sort_by(|a, b| a.name.cmp(&b.name));
         defs
     }
 
-    /// The registered tool under `name`, if any (for wrapping).
+    /// Full catalog definitions (active + ALL deferred tools, even unactivated ones).
+    /// Used inside `codemode.search` and `tool_search` so the model can discover
+    /// hidden tools without paying for their schemas in the main prompt.
+    #[must_use]
+    pub fn all_catalog_definitions(&self) -> Vec<ToolDefinition> {
+        let mut by_name: HashMap<String, ToolDefinition> = self
+            .tools
+            .values()
+            .map(|t| {
+                let d = t.definition();
+                (d.name.clone(), d)
+            })
+            .collect();
+        if let Ok(guard) = self.deferred.read() {
+            for tool in guard.tools.values() {
+                let d = tool.definition();
+                by_name.entry(d.name.clone()).or_insert(d);
+            }
+        }
+        let mut defs: Vec<ToolDefinition> = by_name.into_values().collect();
+        defs.sort_by(|a, b| a.name.cmp(&b.name));
+        defs
+    }
+
+    /// Count of hidden (not yet activated) deferred tools.
+    #[must_use]
+    pub fn hidden_deferred_count(&self) -> usize {
+        let Ok(guard) = self.deferred.read() else {
+            return 0;
+        };
+        guard
+            .tools
+            .keys()
+            .filter(|k| !guard.activated.contains(*k))
+            .count()
+    }
+
+    /// Search across the full tool catalog (active + deferred), ranked by relevance.
+    #[must_use]
+    pub fn search_catalog(&self, query: &str, limit: usize) -> Vec<ToolDefinition> {
+        let tokens: Vec<String> = query
+            .to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.' && c != '-')
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        let all = self.all_catalog_definitions();
+        if tokens.is_empty() {
+            return all.into_iter().take(limit.max(1)).collect();
+        }
+        let mut scored: Vec<(usize, ToolDefinition)> = all
+            .into_iter()
+            .filter_map(|def| {
+                let name_l = def.name.to_ascii_lowercase();
+                let desc_l = def.description.to_ascii_lowercase();
+                let mut score = 0usize;
+                for tok in &tokens {
+                    if name_l == *tok {
+                        score += 10;
+                    } else if name_l.contains(tok) {
+                        score += 4;
+                    }
+                    if desc_l.contains(tok) {
+                        score += 2;
+                    }
+                }
+                if score > 0 { Some((score, def)) } else { None }
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        scored
+            .into_iter()
+            .take(limit.max(1))
+            .map(|(_, d)| d)
+            .collect()
+    }
+
+    /// The registered tool under `name`, if visible (eager or activated deferred).
     #[must_use]
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        self.tools.get(name).cloned()
+        if let Some(t) = self.tools.get(name) {
+            return Some(Arc::clone(t));
+        }
+        if let Ok(guard) = self.deferred.read()
+            && guard.activated.contains(name)
+            && let Some(t) = guard.tools.get(name)
+        {
+            return Some(Arc::clone(t));
+        }
+        None
     }
 
-    /// Whether a tool name is registered.
+    /// Look up any tool in the catalog (including unactivated deferred tools, for Code Mode).
+    #[must_use]
+    pub fn get_any(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        if let Some(t) = self.tools.get(name) {
+            return Some(Arc::clone(t));
+        }
+        if let Ok(guard) = self.deferred.read()
+            && let Some(t) = guard.tools.get(name)
+        {
+            return Some(Arc::clone(t));
+        }
+        None
+    }
+
+    /// Whether a tool name is currently active/visible.
     #[must_use]
     pub fn contains(&self, name: &str) -> bool {
-        self.tools.contains_key(name)
+        self.get(name).is_some()
     }
 
-    /// Dispatch one call. Approval gating is the caller's job: the registry
-    /// only reports `requires_approval` via [`ToolRegistry::definitions`].
+    /// Dispatch one call against active (or activated deferred) tools.
     pub async fn dispatch(&self, ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutput> {
-        let Some(tool) = self.tools.get(&call.name) else {
+        let Some(tool) = self.get(&call.name) else {
             return Err(PrimeCortexError::NotFound(format!(
                 "unknown tool: {}",
                 call.name
@@ -66,7 +226,7 @@ impl ToolRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::builtins::ReadFileTool;
+    use crate::builtins::{ReadFileTool, WriteFileTool};
     use std::sync::Arc;
 
     #[tokio::test]
@@ -91,5 +251,29 @@ mod tests {
         reg.register(Arc::new(ReadFileTool));
         let defs = reg.definitions();
         assert_eq!(defs[0].name, "fs.read");
+    }
+
+    #[test]
+    fn deferred_tools_have_zero_name_leak_until_activated() {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(ReadFileTool));
+        reg.register_deferred(Arc::new(WriteFileTool));
+
+        // Zero name-leak in prompt definitions before activation.
+        let visible_names: Vec<String> = reg.definitions().into_iter().map(|d| d.name).collect();
+        assert_eq!(visible_names, vec!["fs.read"]);
+        assert_eq!(reg.hidden_deferred_count(), 1);
+        assert!(!reg.contains("fs.write"));
+
+        // Discoverable via catalog search.
+        let hits = reg.search_catalog("write file", 5);
+        assert!(hits.iter().any(|d| d.name == "fs.write"));
+
+        // Activation exposes it on the very next definitions() snapshot.
+        assert!(reg.activate_deferred("fs.write"));
+        assert_eq!(reg.hidden_deferred_count(), 0);
+        assert!(reg.contains("fs.write"));
+        let after: Vec<String> = reg.definitions().into_iter().map(|d| d.name).collect();
+        assert_eq!(after, vec!["fs.read", "fs.write"]);
     }
 }

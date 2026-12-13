@@ -93,7 +93,7 @@ async fn same_seed_same_ci_deterministic_report() {
     let strip = |report: &primecortex_eval::SuiteReport| {
         let mut value = report.to_json();
         value["tasks"][0]["observations"] = serde_json::json!([]);
-        value["tasks"][0]["ci95"].to_string() + &value["overall"].to_string()
+        value["tasks"][0]["ci95"].to_string() + value["overall"].to_string().as_str()
     };
     assert_eq!(strip(&first), strip(&second));
 }

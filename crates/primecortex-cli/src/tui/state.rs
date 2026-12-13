@@ -2266,21 +2266,53 @@ impl TuiState {
                 }
                 "reasoning" => {
                     state.clear_composer();
+                    let info = primecortex_provider::models_dev::resolve_model_info(
+                        None,
+                        "",
+                        &state.model,
+                    );
+                    let supported = &info.reasoning_levels;
                     if arg.is_empty() {
+                        let avail = if supported.is_empty() {
+                            "none (model does not support reasoning)".to_owned()
+                        } else {
+                            supported.join("|")
+                        };
                         state.lines.push(TranscriptLine::System(format!(
-                            "reasoning: {} (usage: /reasoning <effort>)",
-                            state.reasoning_effort
+                            "reasoning: {} (supported for {}: {})",
+                            state.reasoning_effort, state.model, avail
                         )));
                         Vec::new()
-                    } else if matches!(arg, "low" | "medium" | "high" | "max" | "none") {
-                        state.reasoning_effort = arg.to_owned();
-                        state.lines.push(TranscriptLine::System(format!(
-                            "reasoning effort set to {arg} for subsequent turns"
-                        )));
-                        vec![Effect::SetReasoning(arg.to_owned())]
+                    } else if matches!(
+                        arg,
+                        "low" | "medium" | "high" | "xhigh" | "max" | "none" | "off" | "on"
+                    ) {
+                        if !supported.is_empty()
+                            && !matches!(arg, "none" | "off")
+                            && !supported.iter().any(|s| s == arg)
+                        {
+                            state.lines.push(TranscriptLine::System(format!(
+                                "reasoning {arg:?} not supported by {} (allowed: {})",
+                                state.model,
+                                supported.join("|")
+                            )));
+                            Vec::new()
+                        } else {
+                            let canonical = if arg == "off" { "none" } else { arg };
+                            state.reasoning_effort = canonical.to_owned();
+                            state.lines.push(TranscriptLine::System(format!(
+                                "reasoning effort set to {canonical} for subsequent turns"
+                            )));
+                            vec![Effect::SetReasoning(canonical.to_owned())]
+                        }
                     } else {
                         state.lines.push(TranscriptLine::System(format!(
-                            "unknown reasoning effort {arg:?} (low|medium|high|max|none)"
+                            "unknown reasoning effort {arg:?} (allowed: {})",
+                            if supported.is_empty() {
+                                "low|medium|high|max|none".to_owned()
+                            } else {
+                                supported.join("|")
+                            }
                         )));
                         Vec::new()
                     }

@@ -1,0 +1,22 @@
+[package]
+name = "primecortex-vault"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+authors.workspace = true
+description = "Pure-Rust embedded database (WAL + BM25 + Knowledge Graph) & Git-compatible versioned memory/skills vault for multi-container PrimeCortex fleets."
+
+[dependencies]
+primecortex-types.workspace = true
+primecortex-tools.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

@@ -23,7 +23,9 @@
 
 pub(crate) mod browser_cdp;
 pub mod browser_dom;
+pub mod browser_session;
 pub mod code_exec;
+pub mod codemode;
 pub(crate) mod computer;
 pub mod diff_view;
 pub mod edit;
@@ -741,7 +743,12 @@ pub use shell::{is_secret_key, scrubbed_env};
 
 pub use browser_cdp::BrowserFetchTool;
 pub use browser_dom::{BrowserClickTool, BrowserScreenshotTool, BrowserTypeTool};
+pub use browser_session::{
+    BrowserActTool, BrowserCloseTool, BrowserEvalTool, BrowserGotoTool, BrowserOpenTool,
+    BrowserSnapshotTool,
+};
 pub use code_exec::CodeExecTool;
+pub use codemode::{CodeModeExecuteTool, CodeModeSearchTool, register_codemode_tools};
 pub use computer::{
     ComputerClickTool, ComputerScreenshotTool, ComputerTypeTool, ScreenshotBackend,
 };
@@ -753,7 +760,9 @@ pub use image::ImageReadTool;
 pub use lsp::LspDiagnosticsTool;
 pub use media::{ImageGenerateTool, VisionAnalyzeTool};
 pub use programmatic::{BridgedProgrammaticTool, ProgrammaticTool, RlmSpawnBridge};
-pub use pty_shell::{ShellKillTool, ShellOpenTool, ShellReadTool, ShellWriteTool};
+pub use pty_shell::{
+    ShellKillTool, ShellListTool, ShellOpenTool, ShellReadTool, ShellWaitTool, ShellWriteTool,
+};
 pub use repo_map::RepoMapTool;
 pub use sandbox::{SandboxBackend, SandboxOutput};
 pub use shell::ShellRunTool;

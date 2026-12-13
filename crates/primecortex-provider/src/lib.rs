@@ -20,6 +20,8 @@ pub mod catalog;
 pub mod embeddings;
 pub mod fake;
 pub mod gemini;
+pub mod models_dev;
+pub mod oauth;
 pub mod openai_compatible;
 pub mod probe;
 pub mod responses;

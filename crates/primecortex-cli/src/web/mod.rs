@@ -643,21 +643,56 @@ impl TurnRunner for AgentTurnRunner {
         Box::pin(async move {
             let mut active_provider = Arc::clone(&self.provider);
             let mut cfg = self.cfg.clone();
+            let mut turn_tools = (*self.tools).clone();
             if !self.fake_locked
                 && let Some(dir) = &self.data_dir
             {
+                let mcat = primecortex_provider::models_dev::ModelsDevCatalog::load_cached(dir);
+                let oauth_store =
+                    primecortex_provider::oauth::OAuthTokenStore::load(dir).unwrap_or_default();
                 if let Ok(pcfg) = primecortex_provider::catalog::ProvidersConfig::load(dir)
                     && let Some(r) = pcfg.resolve_active_any(None)
                 {
+                    let effective_key = if r.api_key.is_empty() {
+                        oauth_store
+                            .get(&r.id)
+                            .map(|t| t.access_token.clone())
+                            .unwrap_or_default()
+                    } else {
+                        r.api_key.clone()
+                    };
+                    let model_info = primecortex_provider::models_dev::resolve_model_info(
+                        Some(&mcat),
+                        &r.id,
+                        &r.model,
+                    );
+                    let requested_effort = pcfg
+                        .reasoning_effort
+                        .as_deref()
+                        .unwrap_or(&cfg.reasoning_effort);
+                    cfg.reasoning_effort = model_info
+                        .reasoning
+                        .clamp_level(requested_effort)
+                        .unwrap_or_default();
                     active_provider = primecortex_provider::catalog::build_provider_for_wire(
                         &r.id,
                         r.wire,
-                        r.api_key,
+                        effective_key,
                         r.base_url,
                         r.model,
                         r.region.as_deref(),
                     );
                 }
+                // Attach pure-Rust SharedVault (`vault.note`/`search`/`history`/`sync`) + A2A tools.
+                let vault_dir = std::env::var("PRIMECORTEX_VAULT_DIR")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|_| dir.join("vault"));
+                let instance = std::env::var("PRIMECORTEX_INSTANCE_ID")
+                    .unwrap_or_else(|_| "primecortex".to_owned());
+                if let Ok(vault) = primecortex_vault::SharedVault::open(vault_dir, instance) {
+                    vault.register_tools(&mut turn_tools);
+                }
+                primecortex_a2a::register_a2a_tools(&mut turn_tools);
                 let addendum = primecortex_orchestrate::PluginStore::active_prompt_addendum(dir);
                 if !addendum.is_empty() {
                     if cfg.system.is_empty() {
@@ -667,7 +702,7 @@ impl TurnRunner for AgentTurnRunner {
                     }
                 }
             }
-            let mut agent = Agent::new(Arc::clone(&active_provider), Arc::clone(&self.tools), cfg);
+            let mut agent = Agent::new(Arc::clone(&active_provider), Arc::new(turn_tools), cfg);
             let steer_queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
             let cancel_token = tokio_util::sync::CancellationToken::new();
             if let Some(hub) = &self.remote {
@@ -813,6 +848,10 @@ pub struct WebState {
     pub schedules: Option<Arc<primecortex_orchestrate::JobRegistry>>,
     /// Live recursive subagent manager (`/api/subagents`).
     pub subagents: Arc<primecortex_core::SubagentManager>,
+    /// Google A2A JSON-RPC server (`/.well-known/agent.json`, `POST /a2a`).
+    pub a2a: Arc<primecortex_a2a::A2aServer>,
+    /// Pending OAuth PKCE sessions keyed by provider slug.
+    pub pending_oauth: Arc<Mutex<HashMap<String, primecortex_provider::oauth::PkceSession>>>,
 }
 
 impl WebState {
@@ -851,6 +890,8 @@ impl WebState {
             skills_dir: None,
             schedules: None,
             subagents: primecortex_core::SubagentManager::new(),
+            a2a: Arc::new(primecortex_a2a::A2aServer::new()),
+            pending_oauth: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1065,10 +1106,22 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/routines", get(list_routines).post(upsert_routine))
         .route("/api/plugins", get(list_plugins).post(manage_plugins))
         .route("/api/providers", get(list_providers))
+        .route("/api/providers/sync", post(sync_models_dev_handler))
+        .route("/api/providers/oauth/start", post(oauth_start_handler))
+        .route(
+            "/api/providers/oauth/exchange",
+            post(oauth_exchange_handler),
+        )
+        .route(
+            "/api/providers/oauth/{id}",
+            delete(oauth_disconnect_handler),
+        )
         .route("/api/providers/connect", post(connect_provider))
         .route("/api/providers/custom", post(save_custom_provider))
         .route("/api/providers/use", post(use_provider))
         .route("/api/providers/{id}/models", get(fetch_provider_models))
+        .route("/api/vault/notes", get(list_vault_notes_handler))
+        .route("/api/vault/sync", post(sync_vault_handler))
         .route("/api/mcp", get(list_mcp_handler))
         .route("/api/mcp/install", post(install_mcp_preset_handler))
         .route("/api/mcp/add", post(add_custom_mcp_handler))
@@ -1101,6 +1154,8 @@ pub fn router(state: Arc<WebState>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/", get(index))
+        .route("/.well-known/agent.json", get(a2a_agent_card))
+        .route("/a2a", post(a2a_rpc_handler))
         .route("/api/webhooks/{id}", post(trigger_webhook))
         .merge(api)
         .with_state(state)
@@ -2838,12 +2893,28 @@ async fn manage_plugins(
 async fn list_providers(
     State(state): State<Arc<WebState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    use primecortex_provider::catalog::{PROVIDER_CATALOG, ProvidersConfig, mask_key};
+    use primecortex_provider::catalog::{
+        PROVIDER_CATALOG, ProvidersConfig, endpoint_presets_for, mask_key,
+    };
+    use primecortex_provider::models_dev::{ModelsDevCatalog, resolve_model_info};
+    use primecortex_provider::oauth::{OAuthTokenStore, find_oauth_profile};
+
     let cfg = state
         .data_dir
         .as_deref()
         .and_then(|d| ProvidersConfig::load(d).ok())
         .unwrap_or_default();
+    let mcat = state
+        .data_dir
+        .as_deref()
+        .map(ModelsDevCatalog::load_cached)
+        .unwrap_or_default();
+    let oauth_store = state
+        .data_dir
+        .as_deref()
+        .and_then(|d| OAuthTokenStore::load(d).ok())
+        .unwrap_or_default();
+
     let active_resolved = cfg.resolve_active_any(None);
     let active_provider = cfg
         .active_provider
@@ -2855,10 +2926,15 @@ async fn list_providers(
         .clone()
         .or_else(|| active_resolved.as_ref().map(|r| r.model.clone()))
         .unwrap_or_else(|| state.model.clone());
+    let active_model_info = resolve_model_info(Some(&mcat), &active_provider, &active_model);
+
+    let mut seen_ids = std::collections::HashSet::new();
     let mut list: Vec<serde_json::Value> = cfg
         .custom_providers
         .values()
         .map(|c| {
+            seen_ids.insert(c.id.clone());
+            let mi = resolve_model_info(Some(&mcat), &c.id, &c.default_model);
             serde_json::json!({
                 "id": c.id,
                 "name": c.name,
@@ -2869,33 +2945,121 @@ async fn list_providers(
                 "base_url": c.base_url,
                 "default_model": c.default_model,
                 "models": [c.default_model],
+                "models_info": [mi],
+                "endpoint_presets": [],
+                "oauth": serde_json::Value::Null,
                 "key_optional": true,
                 "is_custom": true,
                 "active": active_provider == c.id,
             })
         })
         .collect();
+
     for spec in PROVIDER_CATALOG {
+        seen_ids.insert(spec.id.to_owned());
         let key = cfg.effective_key(spec).unwrap_or_default();
+        let dyn_entry = mcat.providers.get(spec.id);
+        let mut model_ids: Vec<String> = Vec::new();
+        let mut models_info = Vec::new();
+        if let Some(de) = dyn_entry {
+            for m in de.models.iter().take(40) {
+                model_ids.push(m.id.clone());
+                models_info.push(m.clone());
+            }
+        }
+        for &m in spec.models {
+            if !model_ids.iter().any(|x| x == m) {
+                model_ids.push(m.to_owned());
+                models_info.push(resolve_model_info(Some(&mcat), spec.id, m));
+            }
+        }
+        let oauth_info = find_oauth_profile(spec.id).map(|prof| {
+            let stored = oauth_store.get(spec.id);
+            serde_json::json!({
+                "supported": true,
+                "profile_id": prof.provider_id,
+                "label": prof.label,
+                "flow": prof.flow,
+                "note": prof.note,
+                "connected": stored.is_some(),
+                "summary": stored.map(|t| t.safe_summary()),
+            })
+        });
+        let status = if oauth_store.get(spec.id).is_some() {
+            "oauth"
+        } else {
+            cfg.status_label(spec)
+        };
+        let saved_region = cfg.providers.get(spec.id).and_then(|e| e.region.clone());
         list.push(serde_json::json!({
             "id": spec.id,
             "name": spec.name,
             "category": spec.category.label(),
             "wire": spec.wire.as_str(),
-            "status": cfg.status_label(spec),
+            "status": status,
             "masked_key": mask_key(&key),
             "base_url": cfg.effective_base_url(spec),
+            "region": saved_region,
             "default_model": cfg.effective_model(spec),
-            "models": spec.models,
+            "models": model_ids,
+            "models_info": models_info,
+            "endpoint_presets": endpoint_presets_for(spec.id),
+            "oauth": oauth_info,
             "key_optional": spec.key_optional,
             "is_custom": false,
             "note": spec.note,
             "active": active_provider == spec.id,
         }));
     }
+
+    // Append every additional provider from models.dev cache (330+ OpenCode catalog parity!).
+    for (pid, de) in &mcat.providers {
+        if seen_ids.contains(pid) || de.models.is_empty() {
+            continue;
+        }
+        let saved = cfg.providers.get(pid);
+        let has_env = !de.env_var.is_empty() && std::env::var(&de.env_var).is_ok();
+        let status = if saved.is_some_and(|e| !e.api_key.is_empty()) {
+            "saved"
+        } else if has_env {
+            "env"
+        } else {
+            "not set"
+        };
+        let def_model = saved
+            .and_then(|e| e.default_model.clone())
+            .or_else(|| de.models.first().map(|m| m.id.clone()))
+            .unwrap_or_default();
+        let model_ids: Vec<String> = de.models.iter().take(10).map(|m| m.id.clone()).collect();
+        let models_info: Vec<_> = de.models.iter().take(10).cloned().collect();
+        list.push(serde_json::json!({
+            "id": de.id,
+            "name": de.name,
+            "category": "OpenCode",
+            "wire": de.wire.as_str(),
+            "status": status,
+            "masked_key": saved.map(|e| mask_key(&e.api_key)).unwrap_or_default(),
+            "base_url": saved.and_then(|e| e.base_url.clone()).unwrap_or_else(|| de.base_url.clone()),
+            "default_model": def_model,
+            "models": model_ids,
+            "models_info": models_info,
+            "endpoint_presets": endpoint_presets_for(&de.id),
+            "oauth": serde_json::Value::Null,
+            "key_optional": false,
+            "is_custom": false,
+            "note": format!("Synced from models.dev ({} models)", de.models.len()),
+            "active": active_provider == de.id,
+        }));
+    }
+
     Ok(Json(serde_json::json!({
         "active_provider": active_provider,
         "active_model": active_model,
+        "active_model_info": active_model_info,
+        "reasoning_effort": cfg.reasoning_effort.unwrap_or_else(|| "high".to_owned()),
+        "models_dev_synced_at": mcat.synced_at_unix,
+        "models_dev_provider_count": mcat.provider_count(),
+        "models_dev_model_count": mcat.model_count(),
         "theme": cfg.theme.unwrap_or_else(|| "copper-graphite".to_owned()),
         "providers": list,
     })))
@@ -2908,6 +3072,8 @@ struct ConnectProviderBody {
     api_key: String,
     base_url: Option<String>,
     default_model: Option<String>,
+    region: Option<String>,
+    deployment: Option<String>,
     #[serde(default = "default_true_web")]
     activate: bool,
 }
@@ -2926,21 +3092,64 @@ async fn connect_provider(
         ));
     };
     let mut cfg = primecortex_provider::catalog::ProvidersConfig::load(dir).unwrap_or_default();
-    let spec = cfg
-        .connect_provider(
-            &body.id,
-            body.api_key,
-            body.base_url.filter(|s| !s.trim().is_empty()),
-            body.default_model.filter(|s| !s.trim().is_empty()),
+    if let Ok(spec) = cfg.connect_provider(
+        &body.id,
+        body.api_key.clone(),
+        body.base_url.clone().filter(|s| !s.trim().is_empty()),
+        body.default_model.clone().filter(|s| !s.trim().is_empty()),
+        body.activate,
+    ) {
+        if let Some(entry) = cfg.providers.get_mut(spec.id) {
+            if let Some(r) = body.region.filter(|s| !s.trim().is_empty()) {
+                entry.region = Some(r);
+            }
+            if let Some(d) = body.deployment.filter(|s| !s.trim().is_empty()) {
+                entry.deployment = Some(d);
+            }
+        }
+        cfg.save(dir).map_err(|e| store_err(&e))?;
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "provider": spec.id,
+            "model": cfg.effective_model(spec),
+        })));
+    }
+    // Dynamic provider from models.dev cache: save as a custom/synced provider entry.
+    let mcat = primecortex_provider::models_dev::ModelsDevCatalog::load_cached(dir);
+    if let Some(de) = mcat.providers.get(&body.id) {
+        let model = body
+            .default_model
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| de.models.first().map(|m| m.id.clone()))
+            .unwrap_or_else(|| "default".to_owned());
+        let base_url = body
+            .base_url
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| de.base_url.clone());
+        cfg.save_custom_provider(
+            primecortex_provider::catalog::CustomProviderSpec {
+                id: de.id.clone(),
+                name: de.name.clone(),
+                wire: de.wire,
+                base_url,
+                api_key: body.api_key,
+                default_model: model.clone(),
+                enabled: true,
+            },
             body.activate,
         )
         .map_err(|e| store_err(&e))?;
-    cfg.save(dir).map_err(|e| store_err(&e))?;
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "provider": spec.id,
-        "model": cfg.effective_model(spec),
-    })))
+        cfg.save(dir).map_err(|e| store_err(&e))?;
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "provider": de.id,
+            "model": model,
+        })));
+    }
+    Err(err_json(
+        StatusCode::BAD_REQUEST,
+        &format!("unknown provider: {}", body.id),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -3005,6 +3214,7 @@ struct UseProviderBody {
     provider: Option<String>,
     model: Option<String>,
     theme: Option<String>,
+    reasoning_effort: Option<String>,
 }
 
 async fn use_provider(
@@ -3027,13 +3237,245 @@ async fn use_provider(
     if let Some(t) = body.theme.filter(|s| !s.trim().is_empty()) {
         cfg.theme = Some(t);
     }
+    if let Some(re) = body.reasoning_effort.filter(|s| !s.trim().is_empty()) {
+        cfg.reasoning_effort = Some(re.trim().to_ascii_lowercase());
+    }
     cfg.save(dir).map_err(|e| store_err(&e))?;
     Ok(Json(serde_json::json!({
         "ok": true,
         "active_provider": cfg.active_provider,
         "active_model": cfg.active_model,
+        "reasoning_effort": cfg.reasoning_effort,
         "theme": cfg.theme,
     })))
+}
+
+async fn sync_models_dev_handler(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let dir = web_data_dir(&state);
+    let url = std::env::var("PRIMECORTEX_MODELS_DEV_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| primecortex_provider::models_dev::MODELS_DEV_API_URL.to_owned());
+    let cat = primecortex_provider::models_dev::ModelsDevCatalog::sync_from_url(&url, &dir)
+        .await
+        .map_err(|e| err_json(StatusCode::BAD_GATEWAY, &e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "providers": cat.provider_count(),
+        "models": cat.model_count(),
+        "synced_at_unix": cat.synced_at_unix,
+    })))
+}
+
+#[derive(Deserialize)]
+struct OAuthStartBody {
+    provider: String,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    redirect_uri: Option<String>,
+}
+
+async fn oauth_start_handler(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<OAuthStartBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(prof) = primecortex_provider::oauth::find_oauth_profile(&body.provider) else {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            &format!("OAuth not configured for provider {}", body.provider),
+        ));
+    };
+    let sess = primecortex_provider::oauth::start_pkce_session(
+        prof,
+        body.client_id.as_deref(),
+        body.redirect_uri.as_deref(),
+    )
+    .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    let auth_url = sess.authorize_url.clone();
+    let state_param = sess.state.clone();
+    let redirect = sess.redirect_uri.clone();
+    state
+        .pending_oauth
+        .lock()
+        .await
+        .insert(prof.provider_id.to_owned(), sess);
+    Ok(Json(serde_json::json!({
+        "provider": prof.provider_id,
+        "label": prof.label,
+        "authorize_url": auth_url,
+        "redirect_uri": redirect,
+        "state": state_param,
+        "note": prof.note,
+    })))
+}
+
+#[derive(Deserialize)]
+struct OAuthExchangeBody {
+    provider: String,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    access_token: Option<String>,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    client_id: Option<String>,
+}
+
+async fn oauth_exchange_handler(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<OAuthExchangeBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let dir = web_data_dir(&state);
+    let Some(prof) = primecortex_provider::oauth::find_oauth_profile(&body.provider) else {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            &format!("OAuth not configured for provider {}", body.provider),
+        ));
+    };
+    let token = if let Some(direct) = body.access_token.filter(|s| !s.trim().is_empty()) {
+        primecortex_provider::oauth::StoredOAuthToken {
+            access_token: direct.trim().to_owned(),
+            refresh_token: body.refresh_token.filter(|s| !s.trim().is_empty()),
+            token_type: "Bearer".into(),
+            expires_at_unix: None,
+            account_hint: Some("imported".into()),
+            token_url: Some(prof.token_url.to_owned()),
+            client_id: body.client_id,
+        }
+    } else {
+        let code = body
+            .code
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| err_json(StatusCode::BAD_REQUEST, "code or access_token required"))?;
+        let sess = state
+            .pending_oauth
+            .lock()
+            .await
+            .remove(prof.provider_id)
+            .ok_or_else(|| {
+                err_json(
+                    StatusCode::BAD_REQUEST,
+                    "no pending PKCE session; click Start OAuth first",
+                )
+            })?;
+        primecortex_provider::oauth::exchange_pkce_code(
+            prof,
+            &sess,
+            &code,
+            body.client_id.as_deref(),
+            None,
+        )
+        .await
+        .map_err(|e| err_json(StatusCode::BAD_GATEWAY, &e.to_string()))?
+    };
+    let mut store = primecortex_provider::oauth::OAuthTokenStore::load(&dir).unwrap_or_default();
+    let summary = token.safe_summary();
+    store
+        .upsert(prof.provider_id, token, &dir)
+        .map_err(|e| store_err(&e))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "provider": prof.provider_id,
+        "oauth": summary,
+    })))
+}
+
+async fn oauth_disconnect_handler(
+    State(state): State<Arc<WebState>>,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let dir = web_data_dir(&state);
+    let mut store = primecortex_provider::oauth::OAuthTokenStore::load(&dir).unwrap_or_default();
+    let removed = store.remove(&id, &dir).map_err(|e| store_err(&e))?;
+    Ok(Json(serde_json::json!({ "ok": true, "removed": removed })))
+}
+
+async fn a2a_agent_card(State(_state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+    let base = std::env::var("PRIMECORTEX_PUBLIC_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:8765".to_owned());
+    let card = primecortex_a2a::AgentCard::primecortex_default(&base);
+    Json(serde_json::to_value(card).unwrap_or_default())
+}
+
+struct WebA2aExecutor {
+    state: Arc<WebState>,
+}
+
+#[async_trait::async_trait]
+impl primecortex_a2a::A2aTaskExecutor for WebA2aExecutor {
+    async fn execute(&self, _task_id: &str, prompt: &str) -> primecortex_types::Result<String> {
+        let mut history = Vec::new();
+        let (tx, mut rx) = mpsc::channel(64);
+        let sid = SessionId::new_v4();
+        let runner = Arc::clone(&self.state.runner);
+        let approvals = Arc::clone(&self.state.approvals);
+        let cwd = self.state.cwd.clone();
+        let prompt_s = prompt.to_owned();
+        let collect_handle = tokio::spawn(async move {
+            let mut text = String::new();
+            while let Some(ev) = rx.recv().await {
+                if let TurnUiEvent::TextDelta(t) = ev {
+                    text.push_str(&t);
+                }
+            }
+            text
+        });
+        let res = runner
+            .run_turn(sid, &mut history, prompt_s, tx, approvals, &cwd, false)
+            .await;
+        let streamed = collect_handle.await.unwrap_or_default();
+        match res {
+            Ok(_) => Ok(streamed),
+            Err(e) => Err(primecortex_types::PrimeCortexError::Tool(e)),
+        }
+    }
+}
+
+async fn a2a_rpc_handler(
+    State(state): State<Arc<WebState>>,
+    Json(req): Json<primecortex_a2a::JsonRpcRequest>,
+) -> Json<primecortex_a2a::JsonRpcResponse> {
+    let exec = WebA2aExecutor {
+        state: Arc::clone(&state),
+    };
+    Json(state.a2a.handle(req, &exec).await)
+}
+
+async fn list_vault_notes_handler(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let dir = web_data_dir(&state);
+    let vault_dir = std::env::var("PRIMECORTEX_VAULT_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| dir.join("vault"));
+    let db = primecortex_vault::RustVaultDb::open(&vault_dir).map_err(|e| store_err(&e))?;
+    let vcs = primecortex_vault::VaultVcs::open(&vault_dir).map_err(|e| store_err(&e))?;
+    Ok(Json(serde_json::json!({
+        "root": vault_dir.to_string_lossy(),
+        "doc_count": db.doc_count(),
+        "edge_count": db.edge_count(),
+        "keys": db.list_keys(),
+        "head": vcs.head(),
+        "recent_commits": vcs.log(10),
+    })))
+}
+
+async fn sync_vault_handler(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let dir = web_data_dir(&state);
+    let vault_dir = std::env::var("PRIMECORTEX_VAULT_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| dir.join("vault"));
+    let vcs = primecortex_vault::VaultVcs::open(&vault_dir).map_err(|e| store_err(&e))?;
+    let report = vcs
+        .sync_with_git_remote("sync primecortex shared vault")
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    Ok(Json(serde_json::to_value(report).unwrap_or_default()))
 }
 
 async fn fetch_provider_models(

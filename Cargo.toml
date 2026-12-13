@@ -9,6 +9,8 @@ members = [
     "crates/primecortex-core",
     "crates/primecortex-orchestrate",
     "crates/primecortex-acp",
+    "crates/primecortex-a2a",
+    "crates/primecortex-vault",
     "crates/primecortex-eval",
     "crates/primecortex-cli",
 ]
@@ -36,6 +38,8 @@ primecortex-skills = { path = "crates/primecortex-skills", version = "0.1.0" }
 primecortex-core = { path = "crates/primecortex-core", version = "0.1.0" }
 primecortex-orchestrate = { path = "crates/primecortex-orchestrate", version = "0.1.0" }
 primecortex-acp = { path = "crates/primecortex-acp", version = "0.1.0" }
+primecortex-a2a = { path = "crates/primecortex-a2a", version = "0.1.0" }
+primecortex-vault = { path = "crates/primecortex-vault", version = "0.1.0" }
 primecortex-eval = { path = "crates/primecortex-eval", version = "0.1.0" }
 
 # Shared
@@ -89,6 +93,8 @@ ratatui = "0.30"
 # Terminal input backend for ratatui 0.30 (its crossterm ^0.29 dependency line).
 # `event-stream` enables the async EventStream the TUI loop polls.
 crossterm = { version = "0.29", features = ["event-stream"] }
+# Embedded pure-Rust scripting sandbox for Cloudflare-style Code Mode (`codemode.search`/`execute`).
+rhai = { version = "1.21", default-features = false, features = ["std", "sync", "serde", "no_module"] }
 # HTTP server for `primecortex web` (axum 0.8.9, previously test-only in
 # primecortex-tools for the streamable-HTTP MCP fixture; promoted to a
 # workspace pin now that the binary itself serves the web UI). MSRV 1.80

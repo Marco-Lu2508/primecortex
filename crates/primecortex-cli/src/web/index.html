@@ -238,6 +238,11 @@
     box-shadow: var(--input-shadow); border-radius: 8px; padding: 0 11px;
     font-family: inherit; font-size: 13px; outline: none; transition: box-shadow 0.12s, background-color 0.12s;
   }
+  select.input {
+    appearance: none; -webkit-appearance: none; padding-right: 30px; cursor: pointer;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239b968e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+    background-repeat: no-repeat; background-position: right 10px center;
+  }
   textarea.input { height: auto; padding: 9px 11px; resize: vertical; }
   .input:focus, select:focus, textarea:focus { box-shadow: var(--focus-ring); }
   .input::placeholder, textarea::placeholder { color: var(--muted); }
@@ -440,8 +445,27 @@
     background: var(--bg-elev); border: 1px solid var(--border); border-left: 2px solid var(--accent);
     border-radius: 9px; padding: 8px 12px; font-family: var(--mono); font-size: 12px;
   }
-  .thinking-card { border-left-color: var(--muted); color: var(--muted); }
-  .thinking-card summary, .tool-card summary { cursor: pointer; font-weight: 500; color: var(--text); outline: none; }
+  .thinking-card {
+    background: var(--bg-track); border: 0; border-left: 2px solid var(--accent);
+    border-radius: 10px; padding: 8px 12px; font-family: var(--font); font-size: 12.5px; color: var(--text-dim);
+  }
+  .thinking-card summary {
+    cursor: pointer; font-weight: 500; color: var(--text-dim); outline: none;
+    list-style: none; display: inline-flex; align-items: center; gap: 7px; user-select: none;
+  }
+  .thinking-card summary::-webkit-details-marker { display: none; }
+  .thinking-card summary:hover { color: var(--text); }
+  .thinking-pulse {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--accent);
+    animation: pc-pulse 1.3s ease-in-out infinite;
+  }
+  .thinking-card.done .thinking-pulse { animation: none; background: var(--muted); opacity: 0.7; }
+  @keyframes pc-pulse { 0%, 100% { opacity: 0.35; transform: scale(0.9); } 50% { opacity: 1; transform: scale(1.15); } }
+  .thinking-body {
+    margin: 8px 0 2px; padding-top: 8px; border-top: 1px solid var(--border);
+    white-space: pre-wrap; font-family: var(--font); font-size: 12.5px; line-height: 1.55;
+    color: var(--muted); max-height: 320px; overflow-y: auto;
+  }
   .tool-card.ok { border-left-color: var(--green); }
   .tool-card.err { border-left-color: var(--red); }
   .tool-head { font-weight: 500; color: var(--text); }
@@ -907,17 +931,24 @@
               <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
               <input id="prov-filter" class="input" style="height:32px;" placeholder="Filter providers...">
             </div>
-            <button id="open-custom-prov-modal" class="btn secondary" style="height:32px;" type="button">
-              <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-              Custom endpoint
-            </button>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <button id="sync-models-dev-btn" class="btn secondary" style="height:32px;" type="button" title="Fetch latest 330+ OpenCode providers &amp; models from models.dev">
+                <svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                Sync models.dev
+              </button>
+              <button id="open-custom-prov-modal" class="btn secondary" style="height:32px;" type="button">
+                <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                Custom endpoint
+              </button>
+            </div>
           </div>
+          <div id="models-dev-meta" class="hint" style="margin-top:-10px;display:none;"></div>
           <div id="providers-grid" class="prov-list">Loading...</div>
         </div>
       </div>
 
       <div id="prov-modal" class="modal-backdrop">
-        <div class="modal-card">
+        <div class="modal-card" style="max-width:520px;">
           <div class="modal-head">
             <h3 id="prov-modal-title">Configure Provider</h3>
             <button id="prov-modal-close" class="btn ghost icon-only" type="button" aria-label="Close">×</button>
@@ -929,18 +960,47 @@
               <button id="prov-fetch-models" class="btn secondary" type="button">Fetch /models</button>
             </div>
           </div>
+          <div id="prov-oauth-box" class="field" style="display:none;padding:10px 12px;border-radius:8px;background:var(--bg-track);">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <label style="margin:0;color:var(--text);">Subscription OAuth Login</label>
+              <span id="prov-oauth-badge" class="meta-pill">Not connected</span>
+            </div>
+            <span id="prov-oauth-note" class="helper"></span>
+            <div class="row" style="margin-top:4px;">
+              <button id="prov-oauth-start" class="btn secondary" style="height:30px;" type="button">Start OAuth Login</button>
+              <button id="prov-oauth-disconnect" class="btn ghost" style="height:30px;display:none;color:var(--red);" type="button">Disconnect OAuth</button>
+            </div>
+            <div id="prov-oauth-step2" style="display:none;margin-top:6px;flex-direction:column;gap:6px;">
+              <a id="prov-oauth-link" href="#" target="_blank" rel="noopener" style="font-size:12px;color:var(--accent);word-break:break-all;">Open authorization page ↗</a>
+              <div class="row">
+                <input id="prov-oauth-code" class="input mono" style="height:30px;" placeholder="Paste OAuth authorization code or token...">
+                <button id="prov-oauth-complete" class="btn accent" style="height:30px;" type="button">Complete</button>
+              </div>
+            </div>
+          </div>
+          <div id="prov-preset-wrap" class="field" style="display:none;">
+            <label for="prov-endpoint-preset">Region / Endpoint Preset</label>
+            <select id="prov-endpoint-preset" class="input"></select>
+          </div>
           <div class="field">
             <label for="prov-key">API Key</label>
             <input id="prov-key" class="input mono" type="password" placeholder="sk-...">
-            <span class="helper">Stored locally with 0600 permissions. Leave blank to keep existing key.</span>
+            <span class="helper">Stored locally with 0600 permissions. Leave blank to keep existing key or use OAuth.</span>
           </div>
           <div class="field">
             <label for="prov-model">Default Model</label>
+            <select id="prov-model-picker" class="input" style="display:none;margin-bottom:4px;"></select>
             <input id="prov-model" class="input mono" placeholder="anthropic/claude-sonnet-4">
           </div>
-          <div class="field">
-            <label for="prov-url">Base URL Override (optional)</label>
-            <input id="prov-url" class="input mono" placeholder="https://api.example.com/v1">
+          <div class="row">
+            <div class="field" style="flex:2;">
+              <label for="prov-url">Base URL / Endpoint (optional)</label>
+              <input id="prov-url" class="input mono" placeholder="https://api.example.com/v1">
+            </div>
+            <div id="prov-region-wrap" class="field" style="flex:1;display:none;">
+              <label for="prov-region">Region</label>
+              <input id="prov-region" class="input mono" placeholder="eu-central-1">
+            </div>
           </div>
           <div id="prov-status" class="hint mono"></div>
           <div class="modal-foot">
@@ -1444,11 +1504,35 @@ $("focus-search")?.addEventListener("click", () => {
   $("session-filter")?.focus();
 });
 
-const EFFORT_LEVELS = ["Standard", "High", "Max"];
-let effortIdx = 1;
-$("effort-cycle")?.addEventListener("click", () => {
-  effortIdx = (effortIdx + 1) % EFFORT_LEVELS.length;
-  if ($("effort-label")) $("effort-label").textContent = EFFORT_LEVELS[effortIdx];
+let activeReasoningLevels = [];
+let currentReasoningLevel = "high";
+function formatEffortLabel(lvl) {
+  const m = { off: "Off", none: "Off", on: "On", low: "Low", medium: "Medium", high: "High", xhigh: "xHigh", max: "Max" };
+  return m[(lvl || "").toLowerCase()] || lvl;
+}
+function syncEffortUi() {
+  const btn = $("effort-cycle");
+  if (!btn) return;
+  if (!activeReasoningLevels || activeReasoningLevels.length === 0) {
+    btn.style.display = "none";
+    return;
+  }
+  btn.style.display = "inline-flex";
+  if (!activeReasoningLevels.includes(currentReasoningLevel)) {
+    currentReasoningLevel = activeReasoningLevels[Math.min(activeReasoningLevels.length - 1, Math.floor(activeReasoningLevels.length / 2))];
+  }
+  if ($("effort-label")) $("effort-label").textContent = formatEffortLabel(currentReasoningLevel);
+}
+$("effort-cycle")?.addEventListener("click", async () => {
+  if (!activeReasoningLevels.length) return;
+  const idx = activeReasoningLevels.indexOf(currentReasoningLevel);
+  currentReasoningLevel = activeReasoningLevels[(idx + 1) % activeReasoningLevels.length];
+  syncEffortUi();
+  await fetch("/api/providers/use", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ reasoning_effort: currentReasoningLevel }),
+  }).catch(() => {});
 });
 $("gh-eye-btn")?.addEventListener("click", () => {
   const inp = $("gh-token-input");
@@ -1798,15 +1882,30 @@ $("chat-form").addEventListener("submit", async (ev) => {
   let assistantText = "";
   let thinkingNode = null;
   let thinkingText = "";
-  const ensureAssistant = () => { if (!assistantNode) assistantNode = addMsg("assistant", ""); return assistantNode; };
+  let thinkingStartMs = null;
+  let thinkingFinalized = false;
+  const finishThinking = () => {
+    if (!thinkingNode || thinkingFinalized) return;
+    thinkingFinalized = true;
+    const secs = thinkingStartMs ? Math.max(0.1, (Date.now() - thinkingStartMs) / 1000).toFixed(1) : "0.1";
+    thinkingNode.classList.add("done");
+    const sum = thinkingNode.querySelector("summary");
+    if (sum) sum.innerHTML = `<span class="thinking-pulse"></span><span>Thought for ${secs}s</span><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>`;
+  };
+  const ensureAssistant = () => {
+    finishThinking();
+    if (!assistantNode) assistantNode = addMsg("assistant", "");
+    return assistantNode;
+  };
   const ensureThinking = () => {
     if (!thinkingNode) {
+      thinkingStartMs = Date.now();
       thinkingNode = document.createElement("details");
       thinkingNode.className = "thinking-card";
-      thinkingNode.innerHTML = "<summary>Reasoning</summary><pre class='tool-args'></pre>";
+      thinkingNode.innerHTML = `<summary><span class="thinking-pulse"></span><span>Thinking…</span><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg></summary><div class="thinking-body"></div>`;
       transcript.appendChild(thinkingNode);
     }
-    return thinkingNode.querySelector("pre");
+    return thinkingNode.querySelector(".thinking-body");
   };
 
   try {
@@ -1856,6 +1955,7 @@ $("chat-form").addEventListener("submit", async (ev) => {
         } else if (event === "error") {
           addMsg("system", "Error: " + (payload.error || "unknown"));
         } else if (event === "done") {
+          finishThinking();
           await loadSessions();
         }
       }
@@ -2639,10 +2739,23 @@ async function loadProviders() {
     const data = await res.json();
     providersCache = data.providers || [];
     if (data.theme && !userPickedTheme) applyWebTheme(data.theme);
-    const pillLabel = (data.active_model && data.active_model !== "-")
-      ? `${data.active_provider || "default"} · ${data.active_model}`
+    const mi = data.active_model_info || null;
+    const prettyName = (mi && mi.name) ? mi.name : (data.active_model || "");
+    const pillLabel = (prettyName && data.active_model !== "-")
+      ? prettyName
       : (data.active_provider || "offline");
     if ($("provider-pill-text")) $("provider-pill-text").textContent = pillLabel;
+    activeReasoningLevels = (mi && Array.isArray(mi.reasoning_levels)) ? mi.reasoning_levels : [];
+    if (data.reasoning_effort) currentReasoningLevel = data.reasoning_effort;
+    syncEffortUi();
+    if ($("models-dev-meta")) {
+      if (data.models_dev_provider_count > 0) {
+        $("models-dev-meta").style.display = "block";
+        $("models-dev-meta").textContent = `Catalog synced: ${data.models_dev_provider_count} providers · ${data.models_dev_model_count} models from models.dev`;
+      } else {
+        $("models-dev-meta").style.display = "none";
+      }
+    }
     const sel = $("model-select");
     if (sel) {
       sel.innerHTML = "";
@@ -2655,7 +2768,7 @@ async function loadProviders() {
       };
       addOpt(data.active_model, data.active_provider);
       for (const p of providersCache) {
-        if (p.active || p.status === "saved" || p.status === "env" || p.status === "local") {
+        if (p.active || p.status === "saved" || p.status === "env" || p.status === "local" || p.status === "oauth") {
           for (const m of (p.models || [p.default_model])) addOpt(m, p.id);
         }
       }
@@ -2678,16 +2791,17 @@ function renderProvidersGrid() {
   for (const p of providersCache) {
     if (q && !p.id.toLowerCase().includes(q) && !p.name.toLowerCase().includes(q)) continue;
     const row = document.createElement("div");
-    const isConnected = p.active || p.status === "saved" || p.status === "env" || p.status === "local";
+    const isConnected = p.active || p.status === "saved" || p.status === "env" || p.status === "local" || p.status === "oauth";
     const statusHtml = isConnected
       ? `<span class="meta-pill ok" style="justify-self:end;"><span class="status-pill-dot on"></span>${escapeHtml(p.status)}</span>`
       : `<span style="justify-self:end;"></span>`;
     const code = PROV_CODES[p.id] || (p.id || "??").slice(0, 2).toUpperCase();
-    const shortModel = (p.default_model || "").replace(/^accounts\/fireworks\/models\//, "");
+    const firstInfo = (p.models_info || []).find((m) => m.id === p.default_model) || (p.models_info || [])[0];
+    const shortModel = (firstInfo && firstInfo.name) ? firstInfo.name : (p.default_model || "").replace(/^accounts\/fireworks\/models\//, "");
     row.className = "prov-row" + (p.active ? " active" : "");
     row.innerHTML =
       `<span class="prov-name"><span class="prov-mono-badge ${isConnected ? "on" : ""}">${escapeHtml(code)}</span>${escapeHtml(p.name)}</span>` +
-      `<span class="prov-model" style="${isConnected ? "" : "opacity:0.7;"}">${escapeHtml(shortModel)}</span>` +
+      `<span class="prov-model" style="${isConnected ? "" : "opacity:0.75;"}">${escapeHtml(shortModel)}</span>` +
       statusHtml +
       `<span class="prov-chev">›</span>`;
     row.onclick = () => {
@@ -2695,12 +2809,118 @@ function renderProvidersGrid() {
       $("prov-id").value = p.id;
       $("prov-url").value = p.base_url || "";
       $("prov-model").value = p.default_model || "";
+      if ($("prov-region")) $("prov-region").value = p.region || "";
       $("prov-status").textContent = p.note || "";
+
+      // Populate curated model picker with pretty names + reasoning indicators
+      const mp = $("prov-model-picker");
+      if (mp) {
+        const infos = p.models_info || [];
+        if (infos.length > 0) {
+          mp.style.display = "block";
+          mp.innerHTML = infos.map((m) => {
+            const ctx = m.context_limit ? ` · ${Math.round(m.context_limit / 1000)}k` : "";
+            const reas = (m.reasoning_levels && m.reasoning_levels.length) ? " · reasoning" : "";
+            return `<option value="${escapeHtml(m.id)}" ${m.id === p.default_model ? "selected" : ""}>${escapeHtml(m.name || m.id)}${ctx}${reas}</option>`;
+          }).join("");
+        } else {
+          mp.style.display = "none";
+        }
+      }
+
+      // Populate cloud endpoint/region presets (AWS Bedrock, Google Vertex, Azure, Cloudflare)
+      const presets = p.endpoint_presets || [];
+      const pwrap = $("prov-preset-wrap");
+      const psel = $("prov-endpoint-preset");
+      const rwrap = $("prov-region-wrap");
+      if (pwrap && psel) {
+        if (presets.length > 0) {
+          pwrap.style.display = "flex";
+          if (rwrap) rwrap.style.display = "flex";
+          psel.innerHTML = `<option value="">Select preset or enter custom URL below...</option>` +
+            presets.map((pr, i) => `<option value="${i}">${escapeHtml(pr.label)}</option>`).join("");
+          psel.onchange = () => {
+            const pr = presets[Number(psel.value)];
+            if (!pr) return;
+            $("prov-url").value = pr.base_url || "";
+            if ($("prov-region") && pr.region) $("prov-region").value = pr.region;
+          };
+        } else {
+          pwrap.style.display = "none";
+          if (rwrap) rwrap.style.display = "none";
+        }
+      }
+
+      // Populate OAuth subscription login section (OpenAI Codex, Anthropic, Google, Kiro)
+      const obox = $("prov-oauth-box");
+      if (obox) {
+        if (p.oauth && p.oauth.supported) {
+          obox.style.display = "flex";
+          if ($("prov-oauth-note")) $("prov-oauth-note").textContent = p.oauth.note || "";
+          if ($("prov-oauth-badge")) {
+            $("prov-oauth-badge").textContent = p.oauth.connected ? "Connected" : "Not connected";
+            $("prov-oauth-badge").classList.toggle("ok", Boolean(p.oauth.connected));
+          }
+          if ($("prov-oauth-disconnect")) $("prov-oauth-disconnect").style.display = p.oauth.connected ? "inline-flex" : "none";
+          if ($("prov-oauth-step2")) $("prov-oauth-step2").style.display = "none";
+        } else {
+          obox.style.display = "none";
+        }
+      }
       $("prov-modal")?.classList.add("open");
     };
     grid.appendChild(row);
   }
 }
+$("prov-model-picker")?.addEventListener("change", () => {
+  if ($("prov-model") && $("prov-model-picker").value) $("prov-model").value = $("prov-model-picker").value;
+});
+$("sync-models-dev-btn")?.addEventListener("click", async () => {
+  const btn = $("sync-models-dev-btn");
+  if (btn) { btn.disabled = true; btn.textContent = "Syncing..."; }
+  try {
+    const res = await fetch("/api/providers/sync", { method: "POST" });
+    const d = await res.json().catch(() => ({}));
+    if ($("models-dev-meta")) {
+      $("models-dev-meta").style.display = "block";
+      $("models-dev-meta").textContent = res.ok
+        ? `Synced ${d.providers} providers · ${d.models} models from models.dev`
+        : `Sync failed: ${d.error || "offline"}`;
+    }
+    if (res.ok) await loadProviders();
+  } finally {
+    if (btn) { btn.disabled = false; btn.innerHTML = `<svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>Sync models.dev`; }
+  }
+});
+$("prov-oauth-start")?.addEventListener("click", async () => {
+  const provider = $("prov-id").value.trim(); if (!provider) return;
+  const res = await fetch("/api/providers/oauth/start", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ provider }),
+  });
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok) { $("prov-status").textContent = d.error || "OAuth start failed"; return; }
+  if ($("prov-oauth-link")) { $("prov-oauth-link").href = d.authorize_url; $("prov-oauth-link").textContent = d.authorize_url; }
+  if ($("prov-oauth-step2")) $("prov-oauth-step2").style.display = "flex";
+  $("prov-status").textContent = "Open the authorization URL, approve access, and paste the returned code.";
+});
+$("prov-oauth-complete")?.addEventListener("click", async () => {
+  const provider = $("prov-id").value.trim();
+  const code = ($("prov-oauth-code")?.value || "").trim();
+  if (!provider || !code) return;
+  const body = code.startsWith("sk-") || code.length > 80 ? { provider, access_token: code } : { provider, code };
+  const res = await fetch("/api/providers/oauth/exchange", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  const d = await res.json().catch(() => ({}));
+  $("prov-status").textContent = res.ok ? `OAuth connected for ${d.provider}` : (d.error || "OAuth failed");
+  if (res.ok) { $("prov-oauth-code").value = ""; await loadProviders(); }
+});
+$("prov-oauth-disconnect")?.addEventListener("click", async () => {
+  const provider = $("prov-id").value.trim(); if (!provider) return;
+  await fetch("/api/providers/oauth/" + encodeURIComponent(provider), { method: "DELETE" });
+  await loadProviders();
+  $("prov-modal")?.classList.remove("open");
+});
 $("prov-filter")?.addEventListener("input", renderProvidersGrid);
 $("model-select")?.addEventListener("change", async () => {
   const model = $("model-select").value;
@@ -2712,9 +2932,10 @@ $("prov-save")?.addEventListener("click", async () => {
   const api_key = $("prov-key").value;
   const base_url = $("prov-url").value.trim();
   const default_model = $("prov-model").value.trim();
+  const region = ($("prov-region")?.value || "").trim();
   const res = await fetch("/api/providers/connect", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ id, api_key, base_url, default_model, activate: true }),
+    body: JSON.stringify({ id, api_key, base_url, default_model, region: region || undefined, activate: true }),
   });
   const d = await res.json().catch(() => ({}));
   $("prov-status").textContent = res.ok ? `Connected ${d.provider} (${d.model})` : (d.error || "Failed");

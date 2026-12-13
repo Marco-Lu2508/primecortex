@@ -57,6 +57,52 @@ pub(crate) fn html_to_text(html: &str) -> String {
     collapse_lines(&decoded)
 }
 
+/// Readability-style HTML → clean Markdown extractor for scraping & research.
+/// Strips `<script>`, `<style>`, `<nav>`, `<footer>`, `<aside>`, `<noscript>` chrome,
+/// converts headings (`<h1>`–`<h3>`), list items (`<li>`), and `<pre>` code blocks
+/// into clean Markdown, and decodes HTML entities.
+pub(crate) fn html_to_markdown(html: &str) -> String {
+    let mut s = remove_block(html, "<script", "</script");
+    s = remove_block(&s, "<style", "</style");
+    s = remove_block(&s, "<noscript", "</noscript");
+    s = remove_block(&s, "<nav", "</nav");
+    s = remove_block(&s, "<footer", "</footer");
+    s = remove_block(&s, "<aside", "</aside");
+    s = remove_block(&s, "<!--", "-->");
+
+    // Promote structural tags into Markdown markers before stripping remaining tags.
+    let replacements = [
+        ("<h1", "\n\n# <h1"),
+        ("<h2", "\n\n## <h2"),
+        ("<h3", "\n\n### <h3"),
+        ("<li", "\n- <li"),
+        ("<pre", "\n```\n<pre"),
+        ("</pre>", "\n```\n"),
+        ("<blockquote", "\n> <blockquote"),
+    ];
+    for (pat, rep) in replacements {
+        s = replace_ascii_case_insensitive(&s, pat, rep);
+    }
+    let stripped = strip_tags(&s, true);
+    let decoded = decode_entities(&stripped);
+    collapse_lines(&decoded)
+}
+
+fn replace_ascii_case_insensitive(input: &str, needle: &str, replacement: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let needle_l = needle.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find(&needle_l) {
+        let start = cursor + rel;
+        out.push_str(&input[cursor..start]);
+        out.push_str(replacement);
+        cursor = start + needle_l.len();
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
 /// Extract the document `<title>` text, if present and non-empty.
 pub(crate) fn extract_title(html: &str) -> Option<String> {
     let lower = html.to_ascii_lowercase();

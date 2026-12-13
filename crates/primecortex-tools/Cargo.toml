@@ -27,6 +27,7 @@ rmcp.workspace = true # MCP stdio client + fake server for tests (mcp::)
 tokio-util.workspace = true # CancellationToken for the fake MCP server binary
 portable-pty.workspace = true # shell.open/write/read/kill PTY sessions (builtins::pty_shell)
 tokio-tungstenite.workspace = true # CDP WebSocket client for browser.fetch (builtins::browser_cdp)
+rhai.workspace = true # Pure-Rust sandboxed scripting for Cloudflare Code Mode (builtins::codemode)
 
 [dev-dependencies]
 axum.workspace = true # test-only streamable-HTTP MCP fixture server (mcp_bridge http test); workspace pin (see root Cargo.toml)

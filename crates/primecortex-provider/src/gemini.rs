@@ -192,12 +192,20 @@ impl GeminiProvider {
                 .collect();
             body["tools"] = serde_json::json!([{ "functionDeclarations": decls }]);
         }
+        let mut gen_cfg = serde_json::Map::new();
         if let Some(max) = req.max_tokens {
-            body["generationConfig"] = serde_json::json!({ "maxOutputTokens": max });
+            gen_cfg.insert("maxOutputTokens".to_owned(), serde_json::json!(max));
         }
-        // Honest omissions (documented in the module docs):
-        // `response_format`, prompt-cache env settings and
-        // `reasoning_effort` have no field sent on this wire.
+        if let Some(budget) = gemini_thinking_budget(&req.reasoning_effort) {
+            let mut tc = serde_json::json!({ "thinkingBudget": budget });
+            if budget > 0 {
+                tc["includeThoughts"] = serde_json::json!(true);
+            }
+            gen_cfg.insert("thinkingConfig".to_owned(), tc);
+        }
+        if !gen_cfg.is_empty() {
+            body["generationConfig"] = serde_json::Value::Object(gen_cfg);
+        }
         body
     }
 
@@ -228,6 +236,23 @@ impl GeminiProvider {
         } else {
             Err(status_error(resp).await)
         }
+    }
+}
+
+/// Map a normalized `reasoning_effort` label into Gemini `thinkingBudget` tokens.
+/// Returns `None` when empty (provider default); `Some(0)` when explicitly `off`/`none`.
+fn gemini_thinking_budget(effort: &str) -> Option<u32> {
+    let e = effort.trim().to_ascii_lowercase();
+    if e.is_empty() {
+        return None;
+    }
+    match e.as_str() {
+        "none" | "off" => Some(0),
+        "minimal" | "low" => Some(2_048),
+        "medium" | "standard" => Some(8_192),
+        "high" | "on" => Some(16_384),
+        "xhigh" | "max" => Some(24_576),
+        _ => Some(8_192),
     }
 }
 

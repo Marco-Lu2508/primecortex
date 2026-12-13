@@ -574,6 +574,138 @@ impl Tool for ShellKillTool {
     }
 }
 
+/// `shell.list` — list open interactive PTY sessions owned by this agent session.
+pub struct ShellListTool;
+
+#[async_trait]
+impl Tool for ShellListTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "shell.list".to_owned(),
+            description: "List all open interactive PTY shell sessions (e.g. persistent SSH or \
+                long-running shells) owned by the current agent session."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            requires_approval: false,
+            mutates: false,
+        }
+    }
+
+    async fn run(&self, ctx: &ToolContext, _arguments: serde_json::Value) -> Result<ToolOutput> {
+        let rows = with_sessions(|table| {
+            let mut out = Vec::new();
+            for (id, s) in table.iter_mut() {
+                if s.owner != ctx.session_id {
+                    continue;
+                }
+                let exit = s
+                    .exit
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .or_else(|| s.poll_exit());
+                let exited = s.eof.lock().map(|f| *f).unwrap_or(false) || exit.is_some();
+                let buffered_chars = s.buffer.lock().map(|b| b.chars().count()).unwrap_or(0);
+                out.push(serde_json::json!({
+                    "session": id,
+                    "cwd": s.cwd_display,
+                    "pid": s.pid,
+                    "exited": exited,
+                    "exit_code": exit.as_ref().map(|(c, _)| *c),
+                    "buffered_chars": buffered_chars,
+                }));
+            }
+            Ok(out)
+        })?;
+        Ok(ToolOutput::ok(serde_json::json!({
+            "count": rows.len(),
+            "sessions": rows,
+        })))
+    }
+}
+
+/// `shell.wait` — wait until a PTY session's output matches a regex/prompt pattern or timeout.
+/// Makes interactive SSH sessions & CLI wizards 100 % reliable without blind sleeps.
+pub struct ShellWaitTool;
+
+#[async_trait]
+impl Tool for ShellWaitTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "shell.wait".to_owned(),
+            description: "Wait on an open PTY shell session until its output matches a regex \
+                pattern (e.g. a shell prompt `[$#>] $`, `password:`, or a marker) or timeout, \
+                returning all accumulated output."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string", "description": "Session id from shell.open (default: agent session id)."},
+                    "pattern": {"type": "string", "description": "Regex pattern to wait for in the PTY output."},
+                    "timeout_ms": {"type": "integer", "description": "Max wait in milliseconds (default 5000, max 30000)."},
+                    "max_chars": {"type": "integer", "description": "Max returned output chars (default 30000)."}
+                },
+                "required": ["pattern"],
+                "additionalProperties": false
+            }),
+            requires_approval: false,
+            mutates: false,
+        }
+    }
+
+    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let key = session_key(ctx, &arguments)?;
+        let pattern = required_string(&arguments, "pattern")?;
+        let re = regex::Regex::new(&pattern).map_err(|e| {
+            PrimeCortexError::InvalidInput(format!("shell.wait invalid regex: {e}"))
+        })?;
+        let timeout_ms = optional_usize(&arguments, "timeout_ms")?
+            .unwrap_or(5_000)
+            .min(MAX_READ_WAIT_MS as usize);
+        let max_chars = optional_usize(&arguments, "max_chars")?.unwrap_or(30_000);
+
+        let (buffer, eof) = with_sessions(|table| {
+            let session = owned(table, ctx, &key)?;
+            Ok((Arc::clone(&session.buffer), Arc::clone(&session.eof)))
+        })?;
+
+        let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms as u64);
+        let mut matched = false;
+        loop {
+            let has_match = buffer.lock().map(|b| re.is_match(&b)).unwrap_or(false);
+            if has_match {
+                matched = true;
+                break;
+            }
+            let done = eof.lock().map(|f| *f).unwrap_or(false);
+            if done || std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let raw = {
+            let mut buf = buffer
+                .lock()
+                .map_err(|_| PrimeCortexError::Tool("shell.wait: buffer poisoned".into()))?;
+            std::mem::take(&mut *buf)
+        };
+        let (output, truncated) = truncate_middle(&raw, max_chars);
+        let exited = eof.lock().map(|f| *f).unwrap_or(false);
+        Ok(ToolOutput::ok(serde_json::json!({
+            "session": key,
+            "matched": matched,
+            "pattern": pattern,
+            "output": output,
+            "truncated": truncated,
+            "exited": exited,
+        })))
+    }
+}
+
 #[cfg(test)]
 #[path = "pty_shell_tests.rs"]
 mod tests;

@@ -22,14 +22,16 @@ pub mod mcp_bridge;
 pub mod registry;
 
 pub use builtins::{
-    BridgedProgrammaticTool, BrowserClickTool, BrowserFetchTool, BrowserScreenshotTool,
-    BrowserTypeTool, CodeExecTool, ComputerClickTool, ComputerScreenshotTool, ComputerTypeTool,
-    DiffViewTool, EditFileTool, GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool, GrepTool,
-    ImageGenerateTool, ImageReadTool, ListDirTool, LspDiagnosticsTool, ProgrammaticTool,
-    ReadFileTool, RepoMapTool, RlmSpawnBridge, SandboxBackend, SandboxOutput, ScreenshotBackend,
-    ShellKillTool, ShellOpenTool, ShellReadTool, ShellRunTool, ShellWriteTool, TodoListTool,
-    VisionAnalyzeTool, VoiceSpeakTool, VoiceStatus, VoiceTranscribeTool, WebFetchTool,
-    WebSearchTool, WriteFileTool, voice_status,
+    BridgedProgrammaticTool, BrowserActTool, BrowserClickTool, BrowserCloseTool, BrowserEvalTool,
+    BrowserFetchTool, BrowserGotoTool, BrowserOpenTool, BrowserScreenshotTool, BrowserSnapshotTool,
+    BrowserTypeTool, CodeExecTool, CodeModeExecuteTool, CodeModeSearchTool, ComputerClickTool,
+    ComputerScreenshotTool, ComputerTypeTool, DiffViewTool, EditFileTool, GitCommitTool,
+    GitDiffTool, GitLogTool, GitStatusTool, GrepTool, ImageGenerateTool, ImageReadTool,
+    ListDirTool, LspDiagnosticsTool, ProgrammaticTool, ReadFileTool, RepoMapTool, RlmSpawnBridge,
+    SandboxBackend, SandboxOutput, ScreenshotBackend, ShellKillTool, ShellListTool, ShellOpenTool,
+    ShellReadTool, ShellRunTool, ShellWaitTool, ShellWriteTool, TodoListTool, VisionAnalyzeTool,
+    VoiceSpeakTool, VoiceStatus, VoiceTranscribeTool, WebFetchTool, WebSearchTool, WriteFileTool,
+    register_codemode_tools, voice_status,
 };
 pub use mcp_bridge::{
     DeferredBuiltinTool, DeferredStore, LoadedMcp, McpConfig, McpServerConfig, ToolSearchTool,
@@ -56,6 +58,8 @@ pub fn builtin_registry() -> ToolRegistry {
     registry.register(std::sync::Arc::new(ShellOpenTool));
     registry.register(std::sync::Arc::new(ShellWriteTool));
     registry.register(std::sync::Arc::new(ShellReadTool));
+    registry.register(std::sync::Arc::new(ShellWaitTool));
+    registry.register(std::sync::Arc::new(ShellListTool));
     registry.register(std::sync::Arc::new(ShellKillTool));
     registry.register(std::sync::Arc::new(VoiceTranscribeTool));
     // voice.speak is real when a local TTS binary (espeak/piper/flite) is
@@ -105,12 +109,21 @@ pub fn builtin_registry() -> ToolRegistry {
     registry.register(std::sync::Arc::new(BrowserClickTool));
     registry.register(std::sync::Arc::new(BrowserTypeTool));
     registry.register(std::sync::Arc::new(BrowserScreenshotTool));
+    // Persistent stealth Rust-CDP browser sessions (zero Playwright / zero Node).
+    registry.register(std::sync::Arc::new(BrowserOpenTool));
+    registry.register(std::sync::Arc::new(BrowserGotoTool));
+    registry.register(std::sync::Arc::new(BrowserSnapshotTool));
+    registry.register(std::sync::Arc::new(BrowserActTool));
+    registry.register(std::sync::Arc::new(BrowserEvalTool));
+    registry.register(std::sync::Arc::new(BrowserCloseTool));
     registry.register(std::sync::Arc::new(TodoListTool));
     registry.register(std::sync::Arc::new(LspDiagnosticsTool));
     // tool_search activates deferred MCP + built-in extension tools.
     registry.register(std::sync::Arc::new(ToolSearchTool::new(
         std::sync::Arc::new(mcp_bridge::DeferredStore::new()),
     )));
+    // Cloudflare-style pure-Rust Code Mode (`codemode.search` + `codemode.execute`).
+    register_codemode_tools(&mut registry);
     registry
 }
 
@@ -118,9 +131,15 @@ pub fn builtin_registry() -> ToolRegistry {
 /// until `tool_search` activates them (shrinks prefix tokens by >50% while
 /// keeping 100% capability on demand).
 pub const SMART_DEFERRED_BUILTINS: &[&str] = &[
+    "browser.act",
     "browser.click",
+    "browser.close",
+    "browser.eval",
     "browser.fetch",
+    "browser.goto",
+    "browser.open",
     "browser.screenshot",
+    "browser.snapshot",
     "browser.type",
     "code.exec",
     "computer.click",
@@ -130,8 +149,10 @@ pub const SMART_DEFERRED_BUILTINS: &[&str] = &[
     "image.read",
     "programmatic",
     "shell.kill",
+    "shell.list",
     "shell.open",
     "shell.read",
+    "shell.wait",
     "shell.write",
     "vision.analyze",
     "voice.speak",
@@ -362,7 +383,7 @@ mod tests {
         );
         assert_eq!(
             defs.len(),
-            35,
+            45,
             "audited built-in count changed; update docs/TOOL-AUDIT.md with the change"
         );
         // Audit snapshot for docs/TOOL-AUDIT.md (run with --nocapture):
@@ -517,7 +538,7 @@ mod tests {
                 &primecortex_types::ToolCall {
                     id: "2".into(),
                     name: "tool_search".into(),
-                    arguments: serde_json::json!({"query": "browser"}),
+                    arguments: serde_json::json!({"query": "browser", "limit": 10}),
                 },
             )
             .await
@@ -541,7 +562,7 @@ mod tests {
                 &primecortex_types::ToolCall {
                     id: "1".into(),
                     name: "tool_search".into(),
-                    arguments: serde_json::json!({"query": "browser"}),
+                    arguments: serde_json::json!({"query": "browser", "limit": 10}),
                 },
             )
             .await
