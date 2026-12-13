@@ -430,8 +430,10 @@
     0% { transform: scale(0.32); opacity: 0.98; }
     100% { transform: scale(2.3); opacity: 0; }
   }
-  #split-browser-stage.agent-active {
-    box-shadow: inset 0 0 0 2px color-mix(in oklab, var(--accent) 85%, transparent);
+  #split-browser-stage.agent-active::after {
+    content: ""; position: absolute; inset: 0; pointer-events: none; z-index: 25;
+    box-shadow: inset 0 0 0 3px var(--accent), inset 0 0 24px color-mix(in oklab, var(--accent) 30%, transparent);
+    border-radius: 2px;
   }
   .agent-browser-banner {
     position: absolute; top: 10px; left: 50%; transform: translateX(-50%) translateY(-8px);
@@ -2449,6 +2451,9 @@ $("chat-form").addEventListener("submit", async (ev) => {
           thinkingText += payload.text || "";
           ensureThinking().textContent = thinkingText;
         } else if (event === "tool_started") {
+          // Start a fresh assistant message bubble AFTER the tool cards so final replies appear below them cleanly!
+          assistantNode = null;
+          assistantText = "";
           addToolCard(payload.tool, payload.arguments, false);
           if (String(payload.tool || "").startsWith("browser.")) {
             usedBrowserThisTurn = true;
@@ -4840,7 +4845,7 @@ function notifyBrowserAgentState(mode, toolName, args) {
     const cur = $("split-agent-cursor");
     if (cur) {
       clearTimeout(splitCursorHideTimer);
-      splitCursorHideTimer = setTimeout(() => cur.classList.remove("visible", "moving"), 1400);
+      cur.classList.remove("visible", "moving", "clicking");
     }
   }
 }
