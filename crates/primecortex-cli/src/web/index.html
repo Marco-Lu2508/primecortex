@@ -2496,6 +2496,25 @@ $("chat-form").addEventListener("submit", async (ev) => {
           if (usedBrowserThisTurn) {
             notifyBrowserAgentState("done");
           }
+          if (payload && payload.finished_cleanly === false && !payload.cancelled) {
+            const de = (typeof currentLang !== "undefined" && currentLang === "de");
+            const sr = String(payload.stop_reason || "");
+            let notice = "";
+            if (sr === "max_steps") {
+              notice = de
+                ? `Hinweis: Maximale Schrittzahl erreicht (${payload.steps || 80} Schritte). Schreib einfach „weiter“, dann mache ich direkt weiter.`
+                : `Note: Reached max step limit (${payload.steps || 80} steps). Send "continue" to keep going.`;
+            } else if (sr === "stall_aborted") {
+              notice = de
+                ? "Hinweis: Ich habe mehrere Schritte keinen Fortschritt mehr erkannt und pausiert. Sag mir kurz, wie ich weitermachen soll, oder schreib „weiter“."
+                : "Note: Paused after detecting no further progress. Give a quick hint or send \"continue\".";
+            } else if (!assistantText.trim()) {
+              notice = de
+                ? "Hinweis: Vorgang ohne Abschlussantwort beendet. Schreib „weiter“, falls ich fortfahren soll."
+                : "Note: Turn ended without a final reply. Send \"continue\" if you want me to proceed.";
+            }
+            if (notice) addMsg("system", notice);
+          }
           await loadSessions();
           // Refresh sidebar again shortly after so background AI-generated chat titles appear automatically!
           setTimeout(() => { void loadSessions(); }, 2400);

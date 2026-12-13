@@ -367,6 +367,8 @@ pub enum TurnUiEvent {
         steps: usize,
         /// Whether the model stopped cleanly.
         finished_cleanly: bool,
+        /// Machine-readable stop reason (`completed`, `max_steps`, `stall_aborted`, `cancelled`, `quiet_stop`).
+        stop_reason: String,
         /// Whether the turn was cancelled.
         cancelled: bool,
         /// Prompt tokens reported by the provider.
@@ -713,6 +715,9 @@ impl TurnRunner for AgentTurnRunner {
         Box::pin(async move {
             let mut active_provider = Arc::clone(&self.provider);
             let mut cfg = self.cfg.clone();
+            // Long interactive browser/quiz/coding workflows need generous step headroom
+            // (never stop silently mid-task after 25 steps).
+            cfg.guardrails.max_steps = cfg.guardrails.max_steps.max(80);
             let mut turn_tools = (*self.tools).clone();
             if let Some(dir) = &self.data_dir {
                 primecortex_tools::register_native_plugin_tools(&mut turn_tools, dir);
@@ -1076,7 +1081,26 @@ impl SessionSink for WebPersistSink {
         }
         s.updated_at = chrono::Utc::now().timestamp();
         s.state = SessionState::Idle;
-        self.store.save(&s, history)
+        // Strip transient base64 vision screenshot blobs before writing session history to disk.
+        let clean_history: Vec<Message> = history
+            .iter()
+            .map(|m| {
+                if m.role != Role::Tool {
+                    return m.clone();
+                }
+                let mut cloned = m.clone();
+                for part in &mut cloned.content {
+                    if let ContentPart::ToolResult { content, .. } = part
+                        && let Some(obj) = content.as_object_mut()
+                        && obj.remove("_vision_image_data_url").is_some()
+                    {
+                        obj.insert("vision_attached".to_owned(), serde_json::json!(true));
+                    }
+                }
+                cloned
+            })
+            .collect();
+        self.store.save(&s, &clean_history)
     }
 }
 
@@ -2573,6 +2597,7 @@ fn sse_frame(event: &TurnUiEvent) -> String {
             tools_run,
             steps,
             finished_cleanly,
+            stop_reason,
             cancelled,
             prompt_tokens,
             completion_tokens,
@@ -2583,6 +2608,7 @@ fn sse_frame(event: &TurnUiEvent) -> String {
                 "tools_run": tools_run,
                 "steps": steps,
                 "finished_cleanly": finished_cleanly,
+                "stop_reason": stop_reason,
                 "cancelled": cancelled,
                 "usage": {
                     "prompt_tokens": prompt_tokens,
@@ -2768,12 +2794,14 @@ async fn chat(
         running.lock().await.remove(&id);
         match result {
             Ok(outcome) => {
+                let stop_reason = outcome.stop_reason().to_owned();
                 let _ = tx
                     .send(TurnUiEvent::Done {
                         text: outcome.text,
                         tools_run: outcome.tools_run,
                         steps: outcome.steps,
                         finished_cleanly: outcome.finished_cleanly,
+                        stop_reason,
                         cancelled: outcome.cancelled,
                         prompt_tokens: outcome.usage.prompt_tokens,
                         completion_tokens: outcome.usage.completion_tokens,
@@ -2930,12 +2958,14 @@ async fn openai_chat_completions(
             .await;
         match result {
             Ok(outcome) => {
+                let stop_reason = outcome.stop_reason().to_owned();
                 let _ = tx
                     .send(TurnUiEvent::Done {
                         text: outcome.text,
                         tools_run: outcome.tools_run,
                         steps: outcome.steps,
                         finished_cleanly: outcome.finished_cleanly,
+                        stop_reason,
                         cancelled: outcome.cancelled,
                         prompt_tokens: outcome.usage.prompt_tokens,
                         completion_tokens: outcome.usage.completion_tokens,

@@ -109,8 +109,37 @@ impl OpenAiCompatibleProvider {
         if !req.system.is_empty() {
             messages.push(serde_json::json!({ "role": "system", "content": req.system }));
         }
-        for m in &req.messages {
-            messages.push(message_to_wire(m));
+        // Track the newest 2 tool-attached vision screenshots so long multi-step browser
+        // sessions never blow up context while the model always sees the latest images visually.
+        let vision_indices: Vec<usize> = req
+            .messages
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, m)| extract_tool_vision_url(m).map(|_| idx))
+            .collect();
+        let keep_from = vision_indices.len().saturating_sub(2);
+        let kept_vision: std::collections::HashSet<usize> =
+            vision_indices[keep_from..].iter().copied().collect();
+
+        let mut pending_images: Vec<String> = Vec::new();
+        for (idx, m) in req.messages.iter().enumerate() {
+            if m.role != Role::Tool && !pending_images.is_empty() {
+                messages.push(build_vision_user_message(&pending_images));
+                pending_images.clear();
+            }
+            if m.role == Role::Tool
+                && let Some(data_url) = extract_tool_vision_url(m)
+            {
+                messages.push(message_to_wire_stripped_vision(m));
+                if kept_vision.contains(&idx) {
+                    pending_images.push(data_url);
+                }
+            } else {
+                messages.push(message_to_wire(m));
+            }
+        }
+        if !pending_images.is_empty() {
+            messages.push(build_vision_user_message(&pending_images));
         }
         let tools: Vec<serde_json::Value> = req
             .tools
@@ -206,6 +235,67 @@ async fn status_error(resp: reqwest::Response) -> PrimeCortexError {
             text.chars().take(300).collect::<String>()
         ),
     }
+}
+
+/// Extract an attached multimodal vision data URL (`_vision_image_data_url`) from a tool result.
+fn extract_tool_vision_url(m: &Message) -> Option<String> {
+    if m.role != Role::Tool {
+        return None;
+    }
+    for part in &m.content {
+        if let ContentPart::ToolResult { content, .. } = part
+            && let Some(url) = content
+                .get("_vision_image_data_url")
+                .and_then(|v| v.as_str())
+                .filter(|s| s.starts_with("data:image/"))
+        {
+            return Some(url.to_owned());
+        }
+    }
+    None
+}
+
+/// Serialize a `Role::Tool` message with `_vision_image_data_url` replaced by `"vision_attached": true`
+/// so megabytes of base64 text never pollute the text token stream.
+fn message_to_wire_stripped_vision(m: &Message) -> serde_json::Value {
+    let mut tool_call_id = String::new();
+    let mut text = String::new();
+    for part in &m.content {
+        if let ContentPart::ToolResult {
+            tool_call_id: tid,
+            content,
+            ..
+        } = part
+        {
+            tool_call_id = tid.clone();
+            let mut cloned = content.clone();
+            if let Some(obj) = cloned.as_object_mut() {
+                obj.remove("_vision_image_data_url");
+                obj.insert("vision_attached".to_owned(), serde_json::json!(true));
+            }
+            text = cloned.to_string();
+        }
+    }
+    serde_json::json!({
+        "role": "tool",
+        "tool_call_id": tool_call_id,
+        "content": text,
+    })
+}
+
+/// Build an OpenAI-compatible multimodal `role: "user"` message carrying browser screenshot(s).
+fn build_vision_user_message(data_urls: &[String]) -> serde_json::Value {
+    let mut parts: Vec<serde_json::Value> = vec![serde_json::json!({
+        "type": "text",
+        "text": "[Browser screenshot attached from the preceding tool result — inspect it visually for graphs, diagrams, images, or page layout.]"
+    })];
+    for u in data_urls {
+        parts.push(serde_json::json!({
+            "type": "image_url",
+            "image_url": { "url": u, "detail": "high" }
+        }));
+    }
+    serde_json::json!({ "role": "user", "content": parts })
 }
 
 fn message_to_wire(m: &Message) -> serde_json::Value {
