@@ -37,18 +37,12 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 type CdpWs = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// Stealth initialization script injected before page scripts via CDP.
+/// Note: we deliberately avoid clobbering native Chrome properties when real
+/// `google-chrome-stable` is running — only mask `navigator.webdriver` cleanly.
 pub const STEALTH_INIT_SCRIPT: &str = r#"
 (() => {
   try {
     Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-    Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
-    Object.defineProperty(navigator, 'plugins', { get: () => [
-      { name: 'Chrome PDF Plugin', filename: 'internal-pdf-viewer' },
-      { name: 'Chrome PDF Viewer', filename: 'mhjfbmdgcfjbbpaeojofohoefgiehjai' },
-      { name: 'Native Client', filename: 'internal-nacl-plugin' }
-    ] });
-    Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 8 });
-    Object.defineProperty(navigator, 'deviceMemory', { get: () => 8 });
     if (!window.chrome) { window.chrome = { runtime: {}, app: {} }; }
     const origQuery = window.navigator.permissions?.query;
     if (origQuery) {
@@ -61,8 +55,66 @@ pub const STEALTH_INIT_SCRIPT: &str = r#"
 })();
 "#;
 
-/// Realistic non-headless Chrome User-Agent so sites treat the shared browser like a normal desktop browser.
-const HUMAN_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+/// Build a matching, authentic User-Agent + Sec-CH-UA metadata directly from
+/// the running Chromium's own `Browser.getVersion` so TLS, V8, User-Agent,
+/// and Client Hints NEVER mismatch (eliminates Cloudflare/Google bot checks).
+async fn apply_authentic_browser_identity(s: &mut BrowserSession) {
+    let ver = s
+        .cdp("Browser.getVersion", serde_json::json!({}))
+        .await
+        .ok();
+    let raw_ua = ver
+        .as_ref()
+        .and_then(|v| v.get("userAgent"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36");
+    let clean_ua = raw_ua.replace("HeadlessChrome/", "Chrome/");
+    let product = ver
+        .as_ref()
+        .and_then(|v| v.get("product"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("Chrome/136.0.0.0");
+    let full_ver = product.rsplit('/').next().unwrap_or("136.0.0.0").to_owned();
+    let major = full_ver.split('.').next().unwrap_or("136").to_owned();
+    let _ = s
+        .cdp(
+            "Emulation.setUserAgentOverride",
+            serde_json::json!({
+                "userAgent": clean_ua,
+                "acceptLanguage": "de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7",
+                "platform": "Linux x86_64",
+                "userAgentMetadata": {
+                    "brands": [
+                        { "brand": "Chromium", "version": major },
+                        { "brand": "Google Chrome", "version": major },
+                        { "brand": "Not_A Brand", "version": "24" }
+                    ],
+                    "fullVersionList": [
+                        { "brand": "Chromium", "version": full_ver },
+                        { "brand": "Google Chrome", "version": full_ver },
+                        { "brand": "Not_A Brand", "version": "24.0.0.0" }
+                    ],
+                    "fullVersion": full_ver,
+                    "platform": "Linux",
+                    "platformVersion": "6.8.0",
+                    "architecture": "x86",
+                    "model": "",
+                    "mobile": false,
+                    "bitness": "64",
+                    "wow64": false
+                }
+            }),
+        )
+        .await;
+    let _ = s
+        .cdp(
+            "Emulation.setEmulatedMedia",
+            serde_json::json!({
+                "features": [{ "name": "prefers-color-scheme", "value": "dark" }]
+            }),
+        )
+        .await;
+}
 
 /// Public summary of a live browser session (shared across agent tools and web UI).
 #[derive(Debug, Clone, serde::Serialize)]
@@ -567,9 +619,18 @@ pub async fn web_browser_open(
     let chromium_str = chromium.to_string_lossy().into_owned();
     let mut argv = chromium_argv(&chromium_str, port, &profile_path);
     let tail_url = argv.pop();
+    // Enable full WebGL + GPU compositor (SwiftShader) so YouTube, SVG icons, Canvas & anti-bot checks work natively.
+    argv.retain(|a| a != "--disable-gpu");
+    argv.push("--use-gl=angle".to_owned());
+    argv.push("--use-angle=swiftshader-webgl".to_owned());
+    argv.push("--enable-webgl".to_owned());
+    argv.push("--enable-unsafe-swiftshader".to_owned());
     argv.push("--disable-blink-features=AutomationControlled".to_owned());
+    argv.push("--no-first-run".to_owned());
+    argv.push("--no-default-browser-check".to_owned());
+    argv.push("--disable-infobars".to_owned());
+    argv.push("--lang=de-DE".to_owned());
     argv.push(format!("--window-size={w},{h}"));
-    argv.push(format!("--user-agent={HUMAN_USER_AGENT}"));
     if let Some(u) = tail_url {
         argv.push(u);
     }
@@ -639,16 +700,7 @@ pub async fn web_browser_open(
             }),
         )
         .await;
-    let _ = sess
-        .cdp(
-            "Emulation.setUserAgentOverride",
-            serde_json::json!({
-                "userAgent": HUMAN_USER_AGENT,
-                "acceptLanguage": "en-US,en;q=0.9,de;q=0.8",
-                "platform": "Linux x86_64"
-            }),
-        )
-        .await;
+    apply_authentic_browser_identity(&mut sess).await;
     let _ = sess
         .cdp(
             "Page.addScriptToEvaluateOnNewDocument",
@@ -1091,16 +1143,7 @@ async fn attach_session_to_target(
             }),
         )
         .await;
-    let _ = s
-        .cdp(
-            "Emulation.setUserAgentOverride",
-            serde_json::json!({
-                "userAgent": HUMAN_USER_AGENT,
-                "acceptLanguage": "en-US,en;q=0.9,de;q=0.8",
-                "platform": "Linux x86_64"
-            }),
-        )
-        .await;
+    apply_authentic_browser_identity(s).await;
     let _ = s
         .cdp(
             "Page.addScriptToEvaluateOnNewDocument",
@@ -1336,7 +1379,6 @@ impl Tool for BrowserOpenTool {
         if stealth {
             argv.push("--disable-blink-features=AutomationControlled".to_owned());
             argv.push("--window-size=1280,800".to_owned());
-            argv.push(format!("--user-agent={HUMAN_USER_AGENT}"));
         }
         if let Some(u) = tail_url {
             argv.push(u);
@@ -1393,6 +1435,7 @@ impl Tool for BrowserOpenTool {
             .cdp("Accessibility.enable", serde_json::json!({}))
             .await;
         if stealth {
+            apply_authentic_browser_identity(&mut sess).await;
             let _ = sess
                 .cdp(
                     "Page.addScriptToEvaluateOnNewDocument",
