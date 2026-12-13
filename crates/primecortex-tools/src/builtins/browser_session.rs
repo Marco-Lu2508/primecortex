@@ -1407,11 +1407,20 @@ impl Tool for BrowserOpenTool {
             && (explicit_session.is_none() || explicit_session.as_deref() == Some("shared"))
         {
             let res = web_browser_open("shared", initial_url.as_deref(), None, 1280, 800).await?;
+            let mut dismissed: Option<String> = None;
+            if initial_url.is_some()
+                && let Ok(arc) = lookup_web_browser("shared")
+            {
+                let mut sess = arc.lock().await;
+                tokio::time::sleep(Duration::from_millis(850)).await;
+                dismissed = try_dismiss_consent_banner(&mut sess).await;
+            }
             return Ok(ToolOutput::ok(serde_json::json!({
                 "session": "shared",
                 "url": res.url,
                 "title": res.title,
                 "reused_shared": true,
+                "dismissed_consent": dismissed,
             })));
         }
 
@@ -1570,7 +1579,7 @@ impl Tool for BrowserGotoTool {
 
         let arc = get_owned_session(ctx, &key)?;
         let mut sess = arc.lock().await;
-        if sess.owner != ctx.session_id {
+        if sess.owner != ctx.session_id && sess.owner != "shared" {
             return Err(PrimeCortexError::Tool(
                 "browser session owned by another session".into(),
             ));
@@ -1578,6 +1587,7 @@ impl Tool for BrowserGotoTool {
         sess.cdp("Page.navigate", serde_json::json!({ "url": url }))
             .await?;
         tokio::time::sleep(Duration::from_millis(wait_ms as u64)).await;
+        let dismissed = try_dismiss_consent_banner(&mut sess).await;
         let title = eval_string(&mut sess, "document.title")
             .await
             .unwrap_or_default();
@@ -1586,6 +1596,7 @@ impl Tool for BrowserGotoTool {
             "session": key,
             "url": current,
             "title": title,
+            "dismissed_consent": dismissed,
         })))
     }
 }
@@ -1692,15 +1703,17 @@ impl Tool for BrowserActTool {
         ToolDefinition {
             name: "browser.act".to_owned(),
             description: "Interact with the active page of a persistent browser session: \
-                `click` or `type` using either an Accessibility ref (`@e1` from browser.snapshot) \
-                or a CSS selector, `scroll` by delta_y, or `screenshot` to a workspace PNG."
+                `click` or `type` using either an Accessibility ref (`@e1` from browser.snapshot), \
+                a CSS selector (searches Shadow DOMs too), or visible button text; `scroll` by \
+                delta_y; `dismiss_cookies` to click Cookie/GDPR consent buttons (Zustimmen/Accept) \
+                even inside Shadow DOMs or cross-origin iframes; or `screenshot` to a workspace PNG."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "session": {"type": "string"},
-                    "action": {"type": "string", "enum": ["click", "type", "scroll", "screenshot"]},
-                    "target": {"type": "string", "description": "`@e1` ref from browser.snapshot or CSS selector."},
+                    "action": {"type": "string", "enum": ["click", "type", "scroll", "dismiss_cookies", "screenshot"]},
+                    "target": {"type": "string", "description": "`@e1` ref from browser.snapshot, CSS selector, or visible button text."},
                     "text": {"type": "string", "description": "Text to type (for action=type)."},
                     "submit": {"type": "boolean", "description": "Press Enter after typing."},
                     "delta_y": {"type": "integer", "description": "Scroll delta in pixels (default 600)."},
@@ -1769,6 +1782,15 @@ impl Tool for BrowserActTool {
                 human_scroll(&mut sess, dy).await;
                 Ok(ToolOutput::ok(serde_json::json!({
                     "session": key, "action": "scroll", "delta_y": dy
+                })))
+            }
+            "dismiss_cookies" => {
+                let clicked = try_dismiss_consent_banner(&mut sess).await;
+                Ok(ToolOutput::ok(serde_json::json!({
+                    "session": key,
+                    "action": "dismiss_cookies",
+                    "dismissed": clicked.is_some(),
+                    "clicked_label": clicked,
                 })))
             }
             "screenshot" => {
@@ -2214,6 +2236,208 @@ async fn human_scroll(sess: &mut BrowserSession, total_dy: i64) {
     }
 }
 
+/// Normalize a button label for cookie/GDPR consent matching.
+fn is_consent_accept_label(raw: &str) -> bool {
+    let norm: String = raw
+        .trim()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    matches!(
+        norm.as_str(),
+        "zustimmen"
+            | "alle akzeptieren"
+            | "akzeptieren"
+            | "alles akzeptieren"
+            | "akzeptieren und weiter"
+            | "akzeptieren & weiter"
+            | "alle cookies akzeptieren"
+            | "einverstanden"
+            | "alle zulassen"
+            | "accept all"
+            | "accept"
+            | "accept cookies"
+            | "accept all cookies"
+            | "agree"
+            | "i agree"
+            | "allow all"
+            | "allow all cookies"
+            | "ok, verstanden"
+            | "verstanden"
+    )
+}
+
+/// Collect child frame IDs from `Page.getFrameTree` (excluding main frame).
+fn collect_child_frames(node: &serde_json::Value, is_root: bool, out: &mut Vec<String>) {
+    if !is_root
+        && let Some(fid) = node
+            .pointer("/frame/id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    {
+        out.push(fid.to_owned());
+    }
+    if let Some(children) = node.get("childFrames").and_then(|v| v.as_array()) {
+        for ch in children {
+            collect_child_frames(ch, false, out);
+        }
+    }
+}
+
+/// Automatically detect and human-click Cookie/GDPR consent dialogs ("Zustimmen", "Alle akzeptieren",
+/// "Accept all", etc.) across Main DOM, nested Shadow DOMs (Consentmanager/Usercentrics/OneTrust/Cookiebot),
+/// and Cross-Origin `<iframe>`s (Sourcepoint/Funding Choices/Quantcast).
+async fn try_dismiss_consent_banner(sess: &mut BrowserSession) -> Option<String> {
+    const SHADOW_CONSENT_JS: &str = r#"(() => {
+      const LABELS = new Set([
+        'zustimmen','alle akzeptieren','akzeptieren','alles akzeptieren','akzeptieren und weiter',
+        'akzeptieren & weiter','alle cookies akzeptieren','einverstanden','alle zulassen',
+        'accept all','accept','accept cookies','accept all cookies','agree','i agree',
+        'allow all','allow all cookies','ok, verstanden'
+      ]);
+      const CMP_RE = /cookie|consent|privacy|datenschutz|gdpr|cmp|onetrust|usercentrics|didomi|sp_message|qc-cmp|quantcast|truste|cookiebot|borlabs|klaro|tcf|dialog|modal|overlay/i;
+      const roots = [document];
+      const seen = new Set();
+      let best = null;
+      while (roots.length) {
+        const root = roots.shift();
+        if (!root || seen.has(root)) continue;
+        seen.add(root);
+        const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+        for (const el of all) {
+          if (el.shadowRoot) roots.push(el.shadowRoot);
+          const tag = (el.tagName || '').toUpperCase();
+          const role = (el.getAttribute && el.getAttribute('role')) || '';
+          if (tag !== 'BUTTON' && tag !== 'A' && role !== 'button' && !(tag === 'INPUT' && (el.type === 'button' || el.type === 'submit'))) continue;
+          const txt = ((el.innerText || el.textContent || el.value || el.getAttribute?.('aria-label') || '') + '').trim().toLowerCase().replace(/\s+/g, ' ');
+          if (!LABELS.has(txt)) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width < 32 || r.height < 18 || r.bottom < 0 || r.top > window.innerHeight || r.right < 0 || r.left > window.innerWidth) continue;
+          const cs = getComputedStyle(el);
+          if (cs.visibility === 'hidden' || cs.display === 'none' || parseFloat(cs.opacity) < 0.1) continue;
+          let inCtx = false;
+          let cur = el;
+          for (let d = 0; d < 10 && cur; d++) {
+            const idCls = ((cur.id || '') + ' ' + (typeof cur.className === 'string' ? cur.className : '') + ' ' + (cur.getAttribute?.('aria-label') || '')).toString();
+            if (CMP_RE.test(idCls)) { inCtx = true; break; }
+            if (cur.nodeType === 1) {
+              const pcs = getComputedStyle(cur);
+              if (pcs.position === 'fixed' || cur.getAttribute?.('role') === 'dialog' || cur.tagName === 'DIALOG') { inCtx = true; break; }
+            }
+            cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+          }
+          if (!inCtx) continue;
+          const label = ((el.innerText || el.textContent || el.value || 'Zustimmen') + '').trim().slice(0, 28);
+          best = { x: r.left + r.width / 2, y: r.top + r.height / 2, label };
+          break;
+        }
+        if (best) break;
+      }
+      return best ? JSON.stringify(best) : '';
+    })()"#;
+
+    if let Some(raw) = eval_string(sess, SHADOW_CONSENT_JS).await
+        && !raw.is_empty()
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let (Some(x), Some(y)) = (v["x"].as_f64(), v["y"].as_f64())
+    {
+        let label = v["label"].as_str().unwrap_or("Zustimmen").to_owned();
+        if human_click(sess, x, y, &label).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            return Some(label);
+        }
+    }
+
+    let Ok(ft) = sess.cdp("Page.getFrameTree", serde_json::json!({})).await else {
+        return None;
+    };
+    let mut child_frames = Vec::new();
+    if let Some(tree) = ft.get("frameTree") {
+        collect_child_frames(tree, true, &mut child_frames);
+    }
+    for fid in child_frames.into_iter().take(12) {
+        let Ok(ax) = sess
+            .cdp(
+                "Accessibility.getFullAXTree",
+                serde_json::json!({ "frameId": fid }),
+            )
+            .await
+        else {
+            continue;
+        };
+        let Some(nodes) = ax.get("nodes").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for node in nodes {
+            let role = node
+                .pointer("/role/value")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            if role != "button" && role != "link" {
+                continue;
+            }
+            let name = node
+                .pointer("/name/value")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            if !is_consent_accept_label(name) {
+                continue;
+            }
+            let Some(bid) = node.get("backendDOMNodeId").and_then(|v| v.as_i64()) else {
+                continue;
+            };
+            let Ok(bm) = sess
+                .cdp(
+                    "DOM.getBoxModel",
+                    serde_json::json!({ "backendNodeId": bid }),
+                )
+                .await
+            else {
+                continue;
+            };
+            let Some(c) = bm.pointer("/model/content").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            if c.len() < 8 {
+                continue;
+            }
+            let mut x = (c[0].as_f64().unwrap_or(0.0) + c[4].as_f64().unwrap_or(0.0)) / 2.0;
+            let mut y = (c[1].as_f64().unwrap_or(0.0) + c[5].as_f64().unwrap_or(0.0)) / 2.0;
+            if let Ok(owner) = sess
+                .cdp("DOM.getFrameOwner", serde_json::json!({ "frameId": fid }))
+                .await
+                && let Some(obid) = owner.get("backendNodeId").and_then(|v| v.as_i64())
+                && let Ok(obm) = sess
+                    .cdp(
+                        "DOM.getBoxModel",
+                        serde_json::json!({ "backendNodeId": obid }),
+                    )
+                    .await
+                && let Some(oc) = obm.pointer("/model/content").and_then(|v| v.as_array())
+                && oc.len() >= 8
+            {
+                let ox = oc[0].as_f64().unwrap_or(0.0);
+                let oy = oc[1].as_f64().unwrap_or(0.0);
+                let ow = oc[4].as_f64().unwrap_or(0.0) - ox;
+                let oh = oc[5].as_f64().unwrap_or(0.0) - oy;
+                if ox > 1.0 && x < ow && y < oh && x < ox {
+                    x += ox;
+                    y += oy;
+                }
+            }
+            if x > 5.0 && y > 5.0 && x < f64::from(sess.width) && y < f64::from(sess.height) {
+                let label = name.trim().to_owned();
+                if human_click(sess, x, y, &label).await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    return Some(label);
+                }
+            }
+        }
+    }
+    None
+}
+
 async fn click_target(sess: &mut BrowserSession, target: &str) -> Result<()> {
     if target.starts_with("@e") {
         let Some(ax) = sess.refs.get(target).cloned() else {
@@ -2252,7 +2476,46 @@ async fn click_target(sess: &mut BrowserSession, target: &str) -> Result<()> {
     }
     let selector_json = serde_json::to_string(target).unwrap_or_else(|_| "\"\"".into());
     let expr = format!(
-        "(() => {{ const el = document.querySelector({selector_json}); if (!el) return 'NOT_FOUND'; el.scrollIntoView({{block:'center',behavior:'instant'}}); const r = el.getBoundingClientRect(); return JSON.stringify({{ok:true,x:r.left+r.width/2,y:r.top+r.height/2,label:(el.innerText||el.getAttribute('aria-label')||el.getAttribute('placeholder')||'').trim().slice(0,24)}}); }})()"
+        r#"(() => {{
+          const q = {selector_json};
+          const roots = [document];
+          const seen = new Set();
+          let el = null;
+          while (roots.length && !el) {{
+            const root = roots.shift();
+            if (!root || seen.has(root)) continue;
+            seen.add(root);
+            try {{ el = root.querySelector(q); }} catch (_) {{}}
+            if (el) break;
+            for (const n of (root.querySelectorAll ? root.querySelectorAll('*') : [])) {{
+              if (n.shadowRoot) roots.push(n.shadowRoot);
+            }}
+          }}
+          if (!el) {{
+            const want = q.replace(/^text:/i, '').trim().toLowerCase();
+            const roots2 = [document];
+            const seen2 = new Set();
+            while (roots2.length && !el) {{
+              const root = roots2.shift();
+              if (!root || seen2.has(root)) continue;
+              seen2.add(root);
+              for (const n of (root.querySelectorAll ? root.querySelectorAll('*') : [])) {{
+                if (n.shadowRoot) roots2.push(n.shadowRoot);
+                const tag = (n.tagName || '').toUpperCase();
+                if (tag !== 'BUTTON' && tag !== 'A' && n.getAttribute?.('role') !== 'button') continue;
+                const t = ((n.innerText || n.textContent || n.getAttribute?.('aria-label') || '') + '').trim().toLowerCase();
+                if (t === want) {{
+                  const rr = n.getBoundingClientRect();
+                  if (rr.width > 4 && rr.height > 4) {{ el = n; break; }}
+                }}
+              }}
+            }}
+          }}
+          if (!el) return 'NOT_FOUND';
+          el.scrollIntoView({{block:'center',behavior:'instant'}});
+          const r = el.getBoundingClientRect();
+          return JSON.stringify({{ok:true,x:r.left+r.width/2,y:r.top+r.height/2,label:(el.innerText||el.getAttribute('aria-label')||el.getAttribute('placeholder')||'').trim().slice(0,24)}});
+        }})()"#
     );
     let outcome = eval_string(sess, &expr).await.unwrap_or_default();
     if outcome == "NOT_FOUND" || outcome.is_empty() {
