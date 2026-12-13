@@ -432,6 +432,7 @@
     display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px;
     border-radius: 8px; border: 0; background: transparent; color: var(--text-dim);
     font-family: inherit; font-size: 12px; font-weight: 500; cursor: pointer;
+    white-space: nowrap; flex-shrink: 0;
     transition: background 0.12s, color 0.12s;
   }
   .approval-chip:hover { background: var(--bg-hover); color: var(--text); }
@@ -2266,8 +2267,27 @@ async function openSession(id) {
   transcript.innerHTML = "";
   if (!(data.messages || []).length) addMsg("system", "Empty session (" + id.slice(0, 8) + ")", "empty-session-note");
   for (const m of data.messages || []) {
-    if (m.role === "tool") addToolCard(m.tool_name || "tool", m.content, true, false);
-    else addMsg(m.role, m.content);
+    if (typeof m.content === "string") {
+      if (m.role === "tool") addToolCard(m.tool_name || "tool", m.content, true, false);
+      else if (m.content.trim()) addMsg(m.role, m.content);
+      continue;
+    }
+    const parts = Array.isArray(m.content) ? m.content : [];
+    const textChunks = [];
+    for (const p of parts) {
+      if (!p || typeof p !== "object") continue;
+      if (p.type === "text" && typeof p.text === "string" && p.text.trim()) {
+        textChunks.push(p.text);
+      } else if (p.type === "tool_result") {
+        const preview = typeof p.content === "string"
+          ? p.content
+          : JSON.stringify(p.content ?? {}, null, 2);
+        addToolCard(p.name || m.tool_name || "tool", preview.slice(0, 1200), true, Boolean(p.is_error));
+      }
+    }
+    if (textChunks.length) {
+      addMsg(m.role, textChunks.join("\n\n"));
+    }
   }
   renderSessionsList();
 }
@@ -5301,6 +5321,19 @@ function applyLanguage(lang) {
   if ($("split-browser-hint") && splitBrowserId === null) $("split-browser-hint").textContent = t.browser_empty_hint;
   setText("#split-b-empty-launch", t.browser_launch_btn);
   if ($("split-b-url")) $("split-b-url").placeholder = t.url_ph;
+  if (code === "de") {
+    setText(".nav-section-label span:first-child", "Chats");
+    if ($("session-filter")) $("session-filter").placeholder = "Chats filtern...";
+    setText("#health-pill", "Bereit");
+    setText("#compact-btn", "Komprimieren");
+    setText("#fork-btn", "Abzweigen");
+  } else if (code === "en") {
+    setText(".nav-section-label span:first-child", "Threads");
+    if ($("session-filter")) $("session-filter").placeholder = "Filter threads...";
+    setText("#health-pill", "Ready");
+    setText("#compact-btn", "Compact");
+    setText("#fork-btn", "Fork");
+  }
 }
 
 async function syncHarnessConfig(initial = false) {
