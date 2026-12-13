@@ -434,5 +434,18 @@ async fn websocket_pty_live_stream_resize_and_vault_graph_edges() {
         .delete(format!("http://{addr}/api/terminal/ws-term-1"))
         .send()
         .await;
+
+    // 3. Shared Human + Agent Live Browser API responds cleanly with honest availability
+    let browser_status: serde_json::Value = client
+        .get(format!("http://{addr}/api/browser/sessions"))
+        .send()
+        .await
+        .expect("browser sessions")
+        .json()
+        .await
+        .expect("browser json");
+    assert!(browser_status["available"].is_boolean());
+    assert!(browser_status["sessions"].is_array());
+
     let _ = std::fs::remove_dir_all(&dir);
 }

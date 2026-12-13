@@ -173,7 +173,7 @@ pub fn record_playbook_outcome(
 ) -> Result<usize> {
     let now = chrono::Utc::now().timestamp();
     let mut updated = 0usize;
-    store.with_tx(|_conn| {
+    store.with_tx(|| {
         let mut seen: HashSet<&str> = HashSet::new();
         for id in bullet_ids {
             if id.is_empty() || !seen.insert(id.as_str()) {

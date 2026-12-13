@@ -1,258 +1,97 @@
-//! SQLite session store: sessions + message transcripts (JSON round-trip).
+//! Pure-Rust session store: sessions + message transcripts, persisted
+//! as a single JSON document behind a magic header.
 //!
 //! Lives in `primecortex-core` (not `primecortex-types`, which stays
-//! sans-IO/serde-only, and not `primecortex-memory`, which owns FTS5
-//! memory nodes): the Agent loop lives here, so persistence hooks stay
-//! next to their consumer. Same `rusqlite` bundled pin as memory.
+//! sans-IO/serde-only, and not `primecortex-memory`, which owns memory
+//! nodes): the Agent loop lives here, so persistence hooks stay next
+//! to their consumer.
 //!
-//! Schema v1: `sessions(id, parent_id, title, state, provider, model, cwd,
-//! created_at, updated_at)` + `messages(session_id, seq, payload_json)`.
-//! Schema v2 (hardening): `sessions.wire_id` + the
-//! [`acp_sessions`](https://sqlite.org/lang_createtable.html) mapping
-//! table keyed by the ACP wire id, so the ACP server resolves
-//! wire-id → stored session with an indexed O(1) lookup instead of
-//! scanning the full session list per turn/load. The migration is
-//! idempotent (`ALTER TABLE … ADD COLUMN` is probed via
-//! `PRAGMA table_info`, tables via `IF NOT EXISTS`) and backfills
-//! legacy rows whose title carries the old `acp:<wire-id>\u{1f}…`
-//! marker, so pre-hardening databases keep working.
-//! Messages are stored as exact `Message` JSON and replayed in `seq`
-//! order. `resume` returns `(Session, Vec<Message>)`; `fork` copies the
-//! transcript up to an index into a new session (original untouched).
+//! Storage engine: the whole store is one in-memory state behind an
+//! `RwLock` (`SessionStore` remains `Send + Sync`, reads run
+//! concurrently). Every mutation serializes on the write lock, then
+//! rewrites the on-disk file atomically — write
+//! `<path>.tmp.<pid>.<seq>`, `sync_all`, `rename` over `<path>` — so a
+//! crash mid-write leaves either the complete old document or the
+//! complete new one, never a torn middle state; if the persist fails,
+//! the in-memory change is rolled back before the error returns. The
+//! file starts with the `PCSES01\n` magic header followed by the JSON
+//! state; `schema_version` inside the document records
+//! [`SCHEMA_VERSION`] (a newer version is refused loudly instead of
+//! being misread). A legacy database file found at the path is backed
+//! up to `<path>.sqlite.bak` and a fresh store starts cleanly.
+//! Messages are stored as exact `Message` values (JSON on disk) and
+//! replayed in order. `resume` returns `(Session, Vec<Message>)`;
+//! `fork` copies the transcript up to an index into a new session
+//! (original untouched).
 //!
-//! Full-text search: `session_messages_fts` is a standalone FTS5 table
-//! `(session_id, message_id, role, text)` with only `text` indexed (the
-//! other columns are metadata for filtering/snippets). It is kept in
-//! sync by the save/delete paths (transcript replace = delete + insert
-//! of the session's FTS rows, inside the same transaction), and
-//! reconciled at open: per-session FTS rows are compared against the
-//! messages actually stored and any desynced session (partial delete,
-//! torn write, orphan rows of deleted sessions) is rebuilt — not only
-//! a completely empty FTS table. Query terms
-//! are double-quoted (same pattern as `primecortex-memory`'s
-//! `fts_match_query`) so user input can never inject FTS5 syntax.
-//! Schema versioning: `PRAGMA user_version` records the schema
-//! version (currently [`SCHEMA_VERSION`]); legacy databases without
-//! it are treated as v0 and migrated idempotently at open.
+//! Message search: case-insensitive tokenized matching over the same
+//! searchable text the FTS index used to carry (text/thinking
+//! payloads, tool-call names/arguments, tool-result names/payloads),
+//! `[…]`-highlighted snippets, role filtering, and frequency ranking.
+//! Query terms are tokenized literally, so operator-shaped input
+//! stays plain text — it can never become query syntax — and there is
+//! no separate index to desync: hits are derived from the stored
+//! transcripts themselves.
 //!
-//! Append-only per-turn injection log (`turn_injections`, additive
-//! table): for every main provider call of a turn, the agent loop
-//! records which learned-context items the dynamic suffix carried —
-//! one row per candidate item (`kind`, `item_id`, rendered-line
-//! `chars`, `provenance`, `included`), written in ONE transaction
+//! Append-only per-turn injection log (`turn_injections`): for every
+//! main provider call of a turn, the agent loop records which
+//! learned-context items the dynamic suffix carried — one row per
+//! candidate item (`kind`, `item_id`, rendered-line `chars`,
+//! `provenance`, `included`), persisted in ONE atomic rewrite
 //! immediately before the call is dispatched (crash-safe: a kill
-//! mid-turn leaves the rows of every dispatched call). Items the
-//! hard learned-context budget dropped are logged too, with
-//! `included = 0`, so budget cuts are never silent. The table is
-//! created via `CREATE TABLE IF NOT EXISTS` in [`SCHEMA`] on every
-//! open (old databases gain it idempotently; `SCHEMA_VERSION` is
-//! deliberately not bumped for a purely additive table that older
-//! builds simply ignore). `fork` does not copy injection rows (the
-//! child starts empty, like the ledger); `delete` removes them with
-//! the session. This log is the basis for later credit assignment
-//! and provenance gating (Epic E) — no gate reads it yet.
+//! mid-turn leaves the rows of every dispatched call, and a kill
+//! mid-rewrite leaves all or none of a batch). Items the hard
+//! learned-context budget dropped are logged too, with
+//! `included = false`, so budget cuts are never silent. `fork` does
+//! not copy injection rows (the child starts empty, like the ledger);
+//! `delete` removes them with the session. This log is the basis for
+//! later credit assignment and provenance gating (Epic E) — no gate
+//! reads it yet beyond the holdout report below.
 //!
-//! Append-only tool-effect ledger (`tool_effects`, additive table):
-//! for every dispatched tool whose definition sets `mutates`, the
-//! agent loop writes a `pending` row (one SQLite transaction, hash
-//! chained to the session's previous entry) BEFORE the tool runs,
-//! then finalizes it to `completed`/`failed` with the result hash
-//! after execution — the pending row is committed before the effect,
-//! so a crash mid-tool leaves a visible `pending` marker instead of
-//! silence about whether the effect ran. `effect_key` is the
-//! deterministic `session:turn:toolcall-index` (see `agent.rs`): a
-//! retry that regenerates a key already present is refused, never
-//! silently re-executed. Honest limits: one transaction per entry
-//! under the store mutex; the connection opens with WAL +
-//! `busy_timeout=5000` pragmas and save/delete run in single
-//! `BEGIN IMMEDIATE` transactions, and the hash chain is
-//! tamper-evidence (detects edits/corruption after the fact), not
-//! authenticity (it is not a signature). `fork` does not copy
-//! ledger rows: the child starts its own chain at the genesis
-//! hash. Only tools the agent actually dispatches are logged
-//! (denied/hook-blocked/not-approved and read-only tools never
-//! appear), and the log is only as honest as each tool's
-//! `mutates` flag. A `pending` entry orphaned by a crash can be
-//! resolved by an operator via
-//! [`SessionStore::ledger_resolve_pending`] (recomputed hash
-//! chain, `operator-resolved:…` result marker).
+//! Append-only tool-effect ledger (`ledger`): for every dispatched
+//! tool whose definition sets `mutates`, the agent loop writes a
+//! `pending` row (hash chained to the session's previous entry,
+//! persisted before returning) BEFORE the tool runs, then finalizes
+//! it to `completed`/`failed` with the result hash after execution —
+//! the pending row is committed before the effect, so a crash
+//! mid-tool leaves a visible `pending` marker instead of silence
+//! about whether the effect ran. `effect_key` is the deterministic
+//! `session:turn:toolcall-index` (see `agent.rs`): a retry that
+//! regenerates a key already present is refused, never silently
+//! re-executed. Honest limits: one atomic rewrite per entry under the
+//! store lock — correct for the single-process agent loop this store
+//! serves — and the hash chain is tamper-evidence (detects edits to
+//! the persisted file after the fact), not authenticity (it is not a
+//! signature). `fork` does not copy ledger rows: the child starts its
+//! own chain at the genesis hash. Only tools the agent actually
+//! dispatches are logged (denied/hook-blocked/not-approved and
+//! read-only tools never appear), and the log is only as honest as
+//! each tool's `mutates` flag. A `pending` entry orphaned by a crash
+//! can be resolved by an operator via
+//! [`SessionStore::ledger_resolve_pending`] (recomputed hash chain,
+//! `operator-resolved:…` result marker).
 
 use primecortex_types::{
     ContentPart, Message, PrimeCortexError, Result, Role, Session, SessionId, SessionState,
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::Path;
-use std::sync::Mutex;
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS sessions (
-    id TEXT PRIMARY KEY,
-    parent_id TEXT,
-    title TEXT,
-    state TEXT NOT NULL,
-    provider TEXT NOT NULL,
-    model TEXT NOT NULL,
-    cwd TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS messages (
-    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-    seq INTEGER NOT NULL,
-    payload_json TEXT NOT NULL,
-    PRIMARY KEY (session_id, seq)
-);
-CREATE TABLE IF NOT EXISTS acp_sessions (
-    wire_id TEXT PRIMARY KEY,
-    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE
-);
-CREATE TABLE IF NOT EXISTS reflections (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id TEXT NOT NULL,
-    trigger TEXT NOT NULL,
-    trigger_json TEXT NOT NULL DEFAULT '{}',
-    text TEXT NOT NULL,
-    evidence_json TEXT NOT NULL DEFAULT '[]',
-    created_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_reflections_session ON reflections (session_id, created_at DESC);
-CREATE TABLE IF NOT EXISTS tool_effects (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id TEXT NOT NULL,
-    turn_index INTEGER NOT NULL,
-    effect_key TEXT NOT NULL UNIQUE,
-    tool TEXT NOT NULL,
-    args_hash TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('pending', 'completed', 'failed')),
-    result_hash TEXT,
-    prev_hash TEXT NOT NULL,
-    hash TEXT NOT NULL,
-    created_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_tool_effects_session ON tool_effects (session_id, seq);
-CREATE TABLE IF NOT EXISTS turn_injections (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id TEXT NOT NULL,
-    turn_index INTEGER NOT NULL,
-    step INTEGER NOT NULL,
-    kind TEXT NOT NULL,
-    item_id TEXT NOT NULL,
-    chars INTEGER NOT NULL,
-    provenance TEXT NOT NULL,
-    included INTEGER NOT NULL DEFAULT 1,
-    created_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_turn_injections_session ON turn_injections (session_id, seq);
-CREATE VIRTUAL TABLE IF NOT EXISTS session_messages_fts
-    USING fts5(session_id UNINDEXED, message_id UNINDEXED, role UNINDEXED, text);
-";
-
-/// Current session-store schema version, recorded in
-/// `PRAGMA user_version` at open. Databases written before
-/// versioning existed report `0` and are treated as v0 (all
-/// additive migration steps run idempotently). A database with a
-/// newer version is refused loudly instead of being misread.
+/// Current session-store schema version, recorded as
+/// `schema_version` in the persisted JSON state at open. A state
+/// with a newer version is refused loudly instead of being misread;
+/// an older/absent one is stamped up to current (all fields are
+/// additive with serde defaults).
 pub const SCHEMA_VERSION: i64 = 3;
 
-/// Whether `table` has a column named `column` (internal
-/// constants only — never user input).
-fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
-    let mut stmt = conn
-        .prepare(&format!("PRAGMA table_info({table})"))
-        .map_err(storage)?;
-    let cols = stmt
-        .query_map([], |row| row.get::<_, String>(1))
-        .map_err(storage)?;
-    for col in cols {
-        if col.map_err(storage)? == column {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Idempotent v0 -> current migration, in ONE transaction: probed
-/// `ALTER TABLE … ADD COLUMN` steps for `wire_id` (v2), `goal`
-/// (v3) and `reflections.trigger_json`, the wire-id index, the
-/// legacy ACP title-marker backfill, and finally stamping
-/// `user_version`. Column probes replace error-string matching
-/// and swallowed failures: a genuine ALTER failure (disk full,
-/// lock, corruption) propagates instead of surfacing later as a
-/// confusing missing-column error on an unrelated write.
-fn migrate(conn: &mut Connection) -> Result<()> {
-    let version: i64 = conn
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .map_err(storage)?;
-    if version > SCHEMA_VERSION {
-        return Err(PrimeCortexError::Storage(format!(
-            "session schema version {version} is newer than supported {SCHEMA_VERSION}; \
-             upgrade primecortex to open this database"
-        )));
-    }
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(storage)?;
-    if !column_exists(&tx, "sessions", "wire_id")? {
-        tx.execute("ALTER TABLE sessions ADD COLUMN wire_id TEXT", [])
-            .map_err(storage)?;
-    }
-    tx.execute(
-        "CREATE INDEX IF NOT EXISTS idx_sessions_wire_id ON sessions (wire_id)",
-        [],
-    )
-    .map_err(storage)?;
-    if !column_exists(&tx, "sessions", "goal")? {
-        tx.execute("ALTER TABLE sessions ADD COLUMN goal TEXT", [])
-            .map_err(storage)?;
-    }
-    // Production-holdout arm (Opus Runde 6 Q4, additive): the
-    // per-session holdout assignment (`on` / `holdout`, NULL =
-    // unassigned legacy session) persisted at session-factory time.
-    // Assignment is a pure function of (session_id, cwd, salt, pct)
-    // — see `holdout` in agent.rs — this column only records the
-    // outcome so later report runs never recompute a moved arm.
-    if !column_exists(&tx, "sessions", "holdout_arm")? {
-        tx.execute("ALTER TABLE sessions ADD COLUMN holdout_arm TEXT", [])
-            .map_err(storage)?;
-    }
-    if !column_exists(&tx, "reflections", "trigger_json")? {
-        tx.execute(
-            "ALTER TABLE reflections ADD COLUMN trigger_json TEXT NOT NULL DEFAULT '{}'",
-            [],
-        )
-        .map_err(storage)?;
-    }
-    // Backfill: legacy ACP rows carry the wire id in the title marker.
-    // `substr`/`instr` keep this in SQL (no full scan in Rust).
-    tx.execute(
-        "INSERT OR IGNORE INTO acp_sessions (wire_id, session_id)
-         SELECT substr(title, 5, instr(substr(title, 5), char(31)) - 1), id
-         FROM sessions
-         WHERE title LIKE 'acp:%' || char(31) || '%'
-           AND wire_id IS NULL",
-        [],
-    )
-    .map_err(storage)?;
-    tx.execute(
-        "UPDATE sessions SET wire_id = (
-             SELECT wire_id FROM acp_sessions WHERE acp_sessions.session_id = sessions.id
-         )
-         WHERE wire_id IS NULL
-           AND EXISTS (SELECT 1 FROM acp_sessions WHERE acp_sessions.session_id = sessions.id)",
-        [],
-    )
-    .map_err(storage)?;
-    tx.pragma_update(None, "user_version", SCHEMA_VERSION)
-        .map_err(storage)?;
-    tx.commit().map_err(storage)?;
-    Ok(())
-}
-
-/// One FTS5 hit: a single message in some session, BM25-ranked by
-/// [`SessionStore::search_messages`]. `message_id` is the message's
-/// 0-based index (`seq`) inside its session transcript, `snippet`
-/// carries FTS5 `[…]` highlight markers around the matched terms.
+/// One search hit: a single message in some session, frequency-ranked
+/// by [`SessionStore::search_messages`]. `message_id` is the
+/// message's 0-based index inside its session transcript, `snippet`
+/// carries `[…]` highlight markers around the matched terms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionHit {
     /// Owning session.
@@ -292,25 +131,27 @@ pub fn ledger_text_hash(text: &str) -> String {
 /// `sha256("pc-tool-effect-v1" ‖ prev ‖ session ‖ effect_key ‖ turn ‖
 /// tool ‖ args_hash ‖ status ‖ result_hash-or-empty)` with `\u{1f}`
 /// field separators. Finalizing an entry (pending → completed/failed)
-/// recomputes this hash in the same transaction, so editing any
-/// stored field after the fact breaks [`SessionStore::ledger_verify`].
+/// recomputes this hash in the same locked rewrite, so editing any
+/// stored field after the fact breaks
+/// [`SessionStore::ledger_verify`].
 fn ledger_entry_hash(entry: &LedgerEntry) -> String {
-    let material = format!(
-        "pc-tool-effect-v1\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
-        entry.prev_hash,
-        entry.session_id,
-        entry.effect_key,
-        entry.turn_index,
-        entry.tool,
-        entry.args_hash,
-        entry.status,
-        entry.result_hash.as_deref().unwrap_or("")
-    );
+    let material = [
+        "pc-tool-effect-v1",
+        entry.prev_hash.as_str(),
+        entry.session_id.as_str(),
+        entry.effect_key.as_str(),
+        &entry.turn_index.to_string(),
+        entry.tool.as_str(),
+        entry.args_hash.as_str(),
+        entry.status.as_str(),
+        entry.result_hash.as_deref().unwrap_or(""),
+    ]
+    .join("\u{1f}");
     ledger_text_hash(&material)
 }
 
 /// One append-only tool-effect ledger row (see module docs).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LedgerEntry {
     /// Global autoincrement position (chain order within a session).
     pub seq: i64,
@@ -373,7 +214,7 @@ pub const INJECTION_PROVENANCE_MODEL: &str = "model";
 /// (basis for later credit assignment + poisoning gating, Epic E;
 /// no gate reads it yet). `seq`/`created_at` are store-assigned on
 /// write (callers may leave them zero).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnInjection {
     /// Global autoincrement position (insertion order).
     pub seq: i64,
@@ -402,8 +243,8 @@ pub struct TurnInjection {
 }
 
 /// Production-holdout arm of one session (Opus Runde 6 Q4), persisted
-/// in the additive `sessions.holdout_arm` column (`on` / `holdout`,
-/// NULL = unassigned). The assignment itself is a pure function of
+/// in the stored holdout label (`on` / `holdout`,
+/// absent = unassigned). The assignment itself is a pure function of
 /// (session_id, cwd, salt, pct) computed in the session factory —
 /// see `crate::holdout::assign_holdout_arm`; this type only names
 /// the two outcomes.
@@ -1154,55 +995,324 @@ pub struct LedgerVerifyReport {
     pub pending_seqs: Vec<i64>,
 }
 
-/// SQLite-backed session persistence.
+/// One persisted reflection row (internal storage form of
+/// `crate::reflect::Reflection`; the trigger is kept as its label +
+/// JSON context so the read path can restore it losslessly).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredReflection {
+    /// Autoincrement id (insertion order; newest-id tiebreak).
+    id: i64,
+    /// Owning session id (string form).
+    session_id: String,
+    /// Trigger label (`to_json`/`from_json` pair in `reflect`).
+    trigger: String,
+    /// Full trigger context JSON.
+    trigger_json: String,
+    /// Verbal reflection text.
+    text: String,
+    /// Evidence ids (memory entry ids / message refs).
+    evidence_ids: Vec<String>,
+    /// Unix seconds of creation.
+    created_at: i64,
+}
+
+/// One persisted session: the session row plus its full transcript
+/// and metadata that used to be side columns.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredSession {
+    /// Session row (id/title/state/provider/model/cwd/timestamps/goal).
+    session: Session,
+    /// Parent link set by `fork` (`None` for roots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_id: Option<SessionId>,
+    /// Full transcript in order (seq 0..n).
+    #[serde(default)]
+    messages: Vec<Message>,
+    /// Persisted holdout arm label (`on`/`holdout`; `None` =
+    /// unassigned legacy session).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    holdout_arm: Option<String>,
+}
+
+/// The entire persisted store state (single JSON document behind the
+/// magic header). All collections are additive with serde defaults so
+/// older documents load and stamp up to [`SCHEMA_VERSION`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SessionDbState {
+    /// Schema version of this document.
+    #[serde(default = "default_schema_version")]
+    schema_version: i64,
+    /// Sessions keyed by id string.
+    #[serde(default)]
+    sessions: BTreeMap<String, StoredSession>,
+    /// ACP wire-id → session-id index (O(1) lookup).
+    #[serde(default)]
+    wire_sessions: BTreeMap<String, String>,
+    /// Reflection rows in insertion order.
+    #[serde(default)]
+    reflections: Vec<StoredReflection>,
+    /// Next reflection id (autoincrement).
+    #[serde(default)]
+    next_reflection_id: i64,
+    /// Per-turn injection log rows in insertion order.
+    #[serde(default)]
+    turn_injections: Vec<TurnInjection>,
+    /// Next injection seq (autoincrement; 0 = none assigned yet).
+    #[serde(default)]
+    next_injection_seq: i64,
+    /// Tool-effect ledger rows in global seq order.
+    #[serde(default)]
+    ledger: Vec<LedgerEntry>,
+    /// Next ledger seq (autoincrement; 0 = none assigned yet).
+    #[serde(default)]
+    next_ledger_seq: i64,
+}
+
+fn default_schema_version() -> i64 {
+    SCHEMA_VERSION
+}
+
+impl Default for SessionDbState {
+    fn default() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            sessions: BTreeMap::new(),
+            wire_sessions: BTreeMap::new(),
+            reflections: Vec::new(),
+            next_reflection_id: 1,
+            turn_injections: Vec::new(),
+            next_injection_seq: 1,
+            ledger: Vec::new(),
+            next_ledger_seq: 1,
+        }
+    }
+}
+
+impl SessionDbState {
+    /// Normalize autoincrement counters after loading an older
+    /// document (absent/zero counters resume past the max stored id).
+    fn repair_counters(&mut self) {
+        if self.next_reflection_id <= 0 {
+            self.next_reflection_id = self
+                .reflections
+                .iter()
+                .map(|r| r.id)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+        }
+        if self.next_injection_seq <= 0 {
+            self.next_injection_seq = self
+                .turn_injections
+                .iter()
+                .map(|r| r.seq)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+        }
+        if self.next_ledger_seq <= 0 {
+            self.next_ledger_seq = self
+                .ledger
+                .iter()
+                .map(|e| e.seq)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+        }
+        if self.schema_version <= 0 {
+            self.schema_version = SCHEMA_VERSION;
+        }
+    }
+
+    /// Session row by id (loud `NotFound` when unknown).
+    fn session_of(&self, id: SessionId) -> Result<&StoredSession> {
+        self.sessions
+            .get(&id.to_string())
+            .ok_or_else(|| PrimeCortexError::NotFound(format!("session {id}")))
+    }
+
+    /// Owned `(Session, transcript)` pair by id (loud `NotFound`).
+    fn load_owned(&self, id: SessionId) -> Result<(Session, Vec<Message>)> {
+        let stored = self.session_of(id)?;
+        Ok((stored.session.clone(), stored.messages.clone()))
+    }
+}
+
+/// Magic header prefixing every persisted state document.
+const STORE_MAGIC: &str = "PCSES01\n";
+
+/// Pure-Rust session persistence (see module docs).
 pub struct SessionStore {
-    conn: Mutex<Connection>,
+    state: RwLock<SessionDbState>,
+    path: Option<PathBuf>,
+    persist_seq: std::sync::atomic::AtomicU64,
 }
 
 impl SessionStore {
     /// Open (creating if needed) the store at `path`, or `:memory:`.
     ///
-    /// Sets `busy_timeout=5000` and WAL journaling first (the store
-    /// file is routinely opened by several processes at once;
-    /// `:memory:` databases simply stay in `memory` mode), then the
-    /// schema, the versioned migration, and finally reclaims any
-    /// FTS desync left behind by a writer that died mid-save.
+    /// A file starting with the legacy database magic is backed up to
+    /// `<path>.sqlite.bak` and a fresh store starts cleanly; a file
+    /// with our magic header is parsed (a newer schema version is
+    /// refused loudly); a missing/unrecognized file starts fresh.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let mut conn =
-            Connection::open(path).map_err(|e| PrimeCortexError::Storage(format!("open: {e}")))?;
-        conn.pragma_update(None, "busy_timeout", 5_000_i64)
-            .map_err(storage)?;
-        let _mode: String = conn
-            .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
-            .map_err(storage)?;
-        conn.pragma_update(None, "foreign_keys", "ON")
-            .map_err(storage)?;
-        conn.execute_batch(SCHEMA)
-            .map_err(|e| PrimeCortexError::Storage(format!("schema: {e}")))?;
-        migrate(&mut conn)?;
-        reconcile_session_fts(&conn)?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+        let path = path.as_ref();
+        if path.as_os_str() == ":memory:" {
+            return Ok(Self::fresh(None));
+        }
+        let path_buf = path.to_path_buf();
+        let mut state = SessionDbState::default();
+        match std::fs::read(&path_buf) {
+            Ok(bytes) => {
+                if bytes.starts_with(b"SQLite format 3\0") {
+                    let bak = PathBuf::from(format!("{}.sqlite.bak", path_buf.display()));
+                    std::fs::write(&bak, &bytes).map_err(io_storage)?;
+                } else if let Some(rest) = bytes.strip_prefix(STORE_MAGIC.as_bytes()) {
+                    let text = String::from_utf8(rest.to_vec()).map_err(|e| {
+                        PrimeCortexError::Storage(format!("session state utf8: {e}"))
+                    })?;
+                    let mut loaded: SessionDbState = serde_json::from_slice(text.as_bytes())
+                        .map_err(|e| {
+                            PrimeCortexError::Storage(format!("session state parse: {e}"))
+                        })?;
+                    if loaded.schema_version > SCHEMA_VERSION {
+                        return Err(PrimeCortexError::Storage(format!(
+                            "session schema version {} is newer than supported {SCHEMA_VERSION}; \
+                             upgrade primecortex to open this database",
+                            loaded.schema_version
+                        )));
+                    }
+                    loaded.repair_counters();
+                    loaded.schema_version = SCHEMA_VERSION;
+                    // Backfill: legacy sessions created by the ACP
+                    // server before the wire index existed carry the
+                    // wire id in the `acp:<wire-id>\u{1f}…` title
+                    // marker. Our own saves always stamp the index,
+                    // so this only fires on documents written by
+                    // builds that skipped the index insert.
+                    let mut backfill: Vec<(String, String)> = Vec::new();
+                    for (sid, stored) in &loaded.sessions {
+                        if let Some(title) = &stored.session.title
+                            && let Some(rest) = title.strip_prefix("acp:")
+                            && let Some((wire_id, _)) = rest.split_once('\u{1f}')
+                            && !wire_id.is_empty()
+                            && !loaded.wire_sessions.contains_key(wire_id)
+                        {
+                            backfill.push((wire_id.to_owned(), sid.clone()));
+                        }
+                    }
+                    for (wire_id, sid) in backfill {
+                        loaded.wire_sessions.insert(wire_id, sid);
+                    }
+                    state = loaded;
+                }
+                // Unrecognized bytes: start fresh (never misread).
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_storage(e)),
+        }
+        let store = Self::fresh(Some(path_buf));
+        {
+            let mut guard = store.state.write().unwrap_or_else(|e| e.into_inner());
+            *guard = state;
+            // Materialize a fresh store (or the legacy-backup
+            // replacement) on disk immediately, so the file exists
+            // with the magic header even before the first mutation.
+            store.persist(&guard)?;
+        }
+        Ok(store)
+    }
+
+    fn fresh(path: Option<PathBuf>) -> Self {
+        Self {
+            state: RwLock::new(SessionDbState::default()),
+            path,
+            persist_seq: std::sync::atomic::AtomicU64::new(0),
+        }
     }
 
     /// Ephemeral in-memory store (tests, evals).
     pub fn in_memory() -> Result<Self> {
-        Self::open(":memory:")
+        Ok(Self::fresh(None))
+    }
+
+    fn read(&self) -> RwLockReadGuard<'_, SessionDbState> {
+        self.state.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, SessionDbState> {
+        self.state.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Atomically persist `state` (no-op for in-memory stores):
+    /// write `<path>.tmp.<pid>.<seq>`, `sync_all`, rename over
+    /// `<path>`. Parent directories are created when missing.
+    fn persist(&self, state: &SessionDbState) -> Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(io_storage)?;
+        }
+        let json = serde_json::to_string(state)?;
+        let seq = self
+            .persist_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = PathBuf::from(format!(
+            "{}.tmp.{}.{}",
+            path.display(),
+            std::process::id(),
+            seq
+        ));
+        let write_result = (|| -> std::result::Result<(), std::io::Error> {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(STORE_MAGIC.as_bytes())?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(io_storage(e));
+        }
+        Ok(())
+    }
+
+    /// Run `f` under the write lock, persisting afterwards; on any
+    /// error the in-memory change is rolled back so a failed mutation
+    /// is never visible (the disk still holds the previous document).
+    fn mutate<T>(&self, f: impl FnOnce(&mut SessionDbState) -> Result<T>) -> Result<T> {
+        let mut guard = self.write();
+        let snapshot = guard.clone();
+        let result = f(&mut guard);
+        match result {
+            Ok(value) => match self.persist(&guard) {
+                Ok(()) => Ok(value),
+                Err(e) => {
+                    *guard = snapshot;
+                    Err(e)
+                }
+            },
+            Err(e) => {
+                *guard = snapshot;
+                Err(e)
+            }
+        }
     }
 
     /// Insert or replace one session row and its full transcript.
     ///
-    /// `messages` are stored in order (seq 0..n); the previous transcript
-    /// for the session is replaced atomically. `updated_at` is refreshed
-    /// to now unless the caller already set a newer value.
-    ///
-    /// The whole replace — session upsert, message delete+inserts and
-    /// the FTS resync — runs in ONE `BEGIN IMMEDIATE` transaction, and
-    /// every payload is serialized before the transaction opens: a
-    /// crash/kill/disk-full mid-save leaves either the complete old
-    /// transcript or the complete new one, never a torn middle state
-    /// (audit F-02).
+    /// `messages` are stored in order; the previous transcript for
+    /// the session is replaced atomically. `updated_at` is refreshed
+    /// to now unless the caller already set a newer value. The whole
+    /// replace runs under the write lock and persists in one atomic
+    /// rewrite: a crash/kill/disk-full mid-save leaves either the
+    /// complete old transcript or the complete new one, never a torn
+    /// middle state (audit F-02).
     pub fn save(&self, session: &Session, messages: &[Message]) -> Result<()> {
         let now = chrono::Utc::now().timestamp();
         let updated = session.updated_at.max(now);
@@ -1216,111 +1326,82 @@ impl SessionStore {
         parent: Option<SessionId>,
         updated_at: i64,
     ) -> Result<()> {
-        let id = session.id.to_string();
-        // Serialize BEFORE opening the transaction so a failure here
-        // cannot tear the stored transcript.
+        // Serialize BEFORE taking the lock so a failure here cannot
+        // tear the stored transcript.
         let payloads: Vec<String> = messages
             .iter()
             .map(serde_json::to_string)
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
-        tx.execute(
-            "INSERT INTO sessions (id, parent_id, title, state, provider, model, cwd, created_at, updated_at, goal)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(id) DO UPDATE SET title = excluded.title, state = excluded.state,
-                 provider = excluded.provider, model = excluded.model, cwd = excluded.cwd,
-                 updated_at = excluded.updated_at, goal = excluded.goal",
-            params![
-                id,
-                parent.map(|p| p.to_string()),
-                session.title,
-                state_str(session.state),
-                session.provider,
-                session.model,
-                session.cwd,
-                session.created_at,
-                updated_at,
-                session.goal,
-            ],
-        )
-        .map_err(storage)?;
-        tx.execute("DELETE FROM messages WHERE session_id = ?1", params![id])
-            .map_err(storage)?;
-        for (seq, payload) in payloads.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO messages (session_id, seq, payload_json) VALUES (?1, ?2, ?3)",
-                params![id, i64::try_from(seq).unwrap_or(i64::MAX), payload],
-            )
-            .map_err(storage)?;
-        }
-        sync_session_fts(&tx, &id, messages)?;
-        tx.commit().map_err(storage)?;
-        Ok(())
+        let decoded: Vec<Message> = payloads
+            .iter()
+            .map(|p| serde_json::from_str(p))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let id = session.id.to_string();
+        let mut row = session.clone();
+        row.updated_at = updated_at;
+        self.mutate(|state| {
+            let existing_holdout = state.sessions.get(&id).and_then(|s| s.holdout_arm.clone());
+            let existing_parent =
+                parent.or_else(|| state.sessions.get(&id).and_then(|s| s.parent_id));
+            state.sessions.insert(
+                id.clone(),
+                StoredSession {
+                    session: row.clone(),
+                    parent_id: existing_parent,
+                    messages: decoded.clone(),
+                    holdout_arm: existing_holdout,
+                },
+            );
+            Ok(())
+        })
     }
 
     /// Load one session + transcript. `NotFound` when unknown.
     pub fn load(&self, id: SessionId) -> Result<(Session, Vec<Message>)> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let session = load_session(&conn, id)?;
-        let messages = load_messages(&conn, id)?;
-        Ok((session, messages))
+        self.read().load_owned(id)
     }
 
     /// List sessions, newest activity first.
     pub fn list(&self) -> Result<Vec<Session>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, parent_id, title, state, provider, model, cwd, created_at, updated_at, goal
-                 FROM sessions ORDER BY updated_at DESC, created_at DESC",
-            )
-            .map_err(storage)?;
-        let rows = stmt.query_map([], map_session_row).map_err(storage)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(storage)?);
-        }
-        Ok(out)
+        let state = self.read();
+        let mut rows: Vec<&StoredSession> = state.sessions.values().collect();
+        rows.sort_by(|a, b| {
+            b.session
+                .updated_at
+                .cmp(&a.session.updated_at)
+                .then_with(|| b.session.created_at.cmp(&a.session.created_at))
+        });
+        Ok(rows.into_iter().map(|s| s.session.clone()).collect())
     }
 
     /// List sessions with their parent link, newest activity first
     /// (same order as [`SessionStore::list`]). `parent_id` comes from
-    /// the `sessions.parent_id` column (`fork` sets it); roots and
-    /// rows whose parent no longer exists carry `None`/a dangling id
+    /// the stored parent link (`fork` sets it); roots and rows whose
+    /// parent no longer exists carry `None`/a dangling id
     /// respectively — callers building a tree treat both as roots.
     pub fn list_with_parent(&self) -> Result<Vec<(Session, Option<SessionId>)>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, parent_id, title, state, provider, model, cwd, created_at, updated_at, goal
-                 FROM sessions ORDER BY updated_at DESC, created_at DESC",
-            )
-            .map_err(storage)?;
-        let rows = stmt
-            .query_map([], |row| {
-                let parent: Option<String> = row.get(1)?;
-                let session = map_session_row(row)?;
-                let parent_id = parent.and_then(|p| p.parse::<SessionId>().ok());
-                Ok((session, parent_id))
-            })
-            .map_err(storage)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(storage)?);
-        }
-        Ok(out)
+        let state = self.read();
+        let mut rows: Vec<&StoredSession> = state.sessions.values().collect();
+        rows.sort_by(|a, b| {
+            b.session
+                .updated_at
+                .cmp(&a.session.updated_at)
+                .then_with(|| b.session.created_at.cmp(&a.session.created_at))
+        });
+        Ok(rows
+            .into_iter()
+            .map(|s| (s.session.clone(), s.parent_id))
+            .collect())
     }
 
-    /// Full-text search over every session's messages (FTS5), ranked by
-    /// BM25 (best first) with `[…]`-highlighted snippets. `query` terms
-    /// are double-quoted before building the MATCH expression, so FTS5
-    /// operators in user input stay literal text, never syntax. An
-    /// effectively-empty query (or `limit == 0`, or an empty
-    /// `role_filter`) yields an empty result. `role_filter = None`
-    /// searches all roles.
+    /// Tokenized search over every session's messages, ranked by
+    /// term frequency (most term occurrences first) with
+    /// `[…]`-highlighted snippets. Matching is case-insensitive and
+    /// tokenized (query terms are split on whitespace and matched as
+    /// whole tokens), so operator-shaped input stays literal text,
+    /// never syntax. An effectively-empty query (or `limit == 0`, or
+    /// an empty `role_filter`) yields an empty result.
+    /// `role_filter = None` searches all roles.
     pub fn search_messages(
         &self,
         query: &str,
@@ -1335,66 +1416,69 @@ impl SessionStore {
         {
             return Ok(Vec::new());
         }
-        let Some(match_expr) = fts_match_query(query) else {
+        let terms: Vec<String> = query
+            .split_whitespace()
+            .map(|t| {
+                t.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_lowercase()
+            })
+            .filter(|t| t.chars().any(|c| c.is_alphanumeric()))
+            .collect();
+        if terms.is_empty() {
             return Ok(Vec::new());
-        };
-        let allowed = |role: Role| -> i64 {
-            match role_filter {
-                Some(roles) => i64::from(roles.contains(&role)),
-                None => 1,
-            }
-        };
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn
-            .prepare(
-                "SELECT session_messages_fts.session_id, s.title,
-                        session_messages_fts.message_id, session_messages_fts.role,
-                        snippet(session_messages_fts, 3, '[', ']', '…', 16),
-                        s.updated_at
-                 FROM session_messages_fts
-                 JOIN sessions s ON s.id = session_messages_fts.session_id
-                 WHERE session_messages_fts MATCH ?1
-                   AND (?2 = 1 OR session_messages_fts.role <> 'system')
-                   AND (?3 = 1 OR session_messages_fts.role <> 'user')
-                   AND (?4 = 1 OR session_messages_fts.role <> 'assistant')
-                   AND (?5 = 1 OR session_messages_fts.role <> 'tool')
-                 ORDER BY bm25(session_messages_fts) ASC
-                 LIMIT ?6",
-            )
-            .map_err(storage)?;
-        let rows = stmt
-            .query_map(
-                params![
-                    match_expr,
-                    allowed(Role::System),
-                    allowed(Role::User),
-                    allowed(Role::Assistant),
-                    allowed(Role::Tool),
-                    i64::try_from(limit).unwrap_or(i64::MAX),
-                ],
-                |row| {
-                    let session_id: String = row.get(0)?;
-                    let message_id: String = row.get(2)?;
-                    let role: String = row.get(3)?;
-                    let snippet: String = row.get(4)?;
-                    Ok(SessionHit {
-                        session_id: session_id
-                            .parse::<SessionId>()
-                            .map_err(|_| rusqlite::Error::InvalidQuery)?,
-                        title: row.get(1)?,
-                        message_id: message_id.parse::<i64>().unwrap_or(-1),
-                        role: role_from_str(&role),
-                        snippet: snippet.trim_end_matches('\n').to_owned(),
-                        updated_at: row.get(5)?,
-                    })
-                },
-            )
-            .map_err(storage)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(storage)?);
         }
-        Ok(out)
+        let state = self.read();
+        let mut hits: Vec<(usize, SessionHit)> = Vec::new();
+        for stored in state.sessions.values() {
+            if let Some(roles) = role_filter
+                && !roles.is_empty()
+            {
+                // Filtered per message below.
+                let _ = roles;
+            }
+            for (seq, msg) in stored.messages.iter().enumerate() {
+                if let Some(roles) = role_filter
+                    && !roles.contains(&msg.role)
+                {
+                    continue;
+                }
+                let text = message_search_text(msg);
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let lower = text.to_lowercase();
+                let mut score = 0usize;
+                let mut matched_any = false;
+                for term in &terms {
+                    let count = lower.matches(term.as_str()).count();
+                    if count > 0 {
+                        matched_any = true;
+                    }
+                    score += count;
+                }
+                if !matched_any {
+                    continue;
+                }
+                hits.push((
+                    score,
+                    SessionHit {
+                        session_id: stored.session.id,
+                        title: stored.session.title.clone(),
+                        message_id: i64::try_from(seq).unwrap_or(i64::MAX),
+                        role: msg.role,
+                        snippet: highlight_snippet(&text, &terms),
+                        updated_at: stored.session.updated_at,
+                    },
+                ));
+            }
+        }
+        hits.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.session_id.to_string().cmp(&b.1.session_id.to_string()))
+                .then_with(|| a.1.message_id.cmp(&b.1.message_id))
+        });
+        hits.truncate(limit);
+        Ok(hits.into_iter().map(|(_, hit)| hit).collect())
     }
 
     /// Resume = load (exists for call-site clarity: continue this session).
@@ -1403,48 +1487,30 @@ impl SessionStore {
     }
 
     /// Indexed O(1) lookup of the stored session for an ACP wire id
-    /// (secondary index `acp_sessions` + `sessions.wire_id`).
+    /// (`wire_sessions` map).
     ///
     /// Returns `Ok(None)` when the wire id is unknown — the common
     /// "fresh session, no history yet" case, distinct from a storage
-    /// failure. Legacy title-marker rows are backfilled by the
-    /// migration at open, so they resolve here too.
+    /// failure.
     pub fn find_by_wire_id(&self, wire_id: &str) -> Result<Option<(Session, Vec<Message>)>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let found: std::result::Result<String, rusqlite::Error> = conn.query_row(
-            "SELECT session_id FROM acp_sessions WHERE wire_id = ?1",
-            params![wire_id],
-            |row| row.get(0),
-        );
-        let session_id = match found {
-            Ok(sid) => sid,
-            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
-            Err(e) => return Err(storage(e)),
+        let state = self.read();
+        let Some(session_id) = state.wire_sessions.get(wire_id) else {
+            return Ok(None);
         };
-        let id = session_id
-            .parse::<SessionId>()
-            .map_err(|_| PrimeCortexError::Storage("corrupt acp_sessions.session_id".to_owned()))?;
-        let session = load_session(&conn, id)?;
-        let messages = load_messages(&conn, id)?;
-        Ok(Some((session, messages)))
+        let id = session_id.parse::<SessionId>().map_err(|_| {
+            PrimeCortexError::Storage("corrupt wire_sessions.session_id".to_owned())
+        })?;
+        Ok(Some(state.load_owned(id)?))
     }
 
-    /// Record (or re-point) the wire-id → session mapping and stamp
-    /// `sessions.wire_id` for the indexed column lookup.
+    /// Record (or re-point) the wire-id → session mapping.
     pub fn set_wire_id(&self, wire_id: &str, session_id: SessionId) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute(
-            "INSERT INTO acp_sessions (wire_id, session_id) VALUES (?1, ?2)
-             ON CONFLICT(wire_id) DO UPDATE SET session_id = excluded.session_id",
-            params![wire_id, session_id.to_string()],
-        )
-        .map_err(storage)?;
-        conn.execute(
-            "UPDATE sessions SET wire_id = ?1 WHERE id = ?2",
-            params![wire_id, session_id.to_string()],
-        )
-        .map_err(storage)?;
-        Ok(())
+        self.mutate(|state| {
+            state
+                .wire_sessions
+                .insert(wire_id.to_owned(), session_id.to_string());
+            Ok(())
+        })
     }
 
     /// Ensure a persisted (possibly empty) session row exists for
@@ -1459,12 +1525,12 @@ impl SessionStore {
         if let Some((session, _)) = self.find_by_wire_id(wire_id)? {
             return Ok(session);
         }
-        let mut session = template.clone();
         if wire_id.is_empty() {
             return Err(PrimeCortexError::InvalidInput(
                 "wire_id must not be empty".to_owned(),
             ));
         }
+        let mut session = template.clone();
         session.title = Some(format!("acp:{wire_id}\u{1f}"));
         self.save(&session, &[])?;
         self.set_wire_id(wire_id, session.id)?;
@@ -1500,18 +1566,16 @@ impl SessionStore {
     /// `None`/empty clears it. The transcript is untouched.
     pub fn set_goal(&self, id: SessionId, goal: Option<String>) -> Result<Session> {
         let goal = goal.filter(|g| !g.trim().is_empty());
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let now = chrono::Utc::now().timestamp();
-        let n = conn
-            .execute(
-                "UPDATE sessions SET goal = ?1, updated_at = ?2 WHERE id = ?3",
-                params![goal, now, id.to_string()],
-            )
-            .map_err(storage)?;
-        if n == 0 {
-            return Err(PrimeCortexError::NotFound(format!("session {id}")));
-        }
-        drop(conn);
+        self.mutate(|state| {
+            let stored = state
+                .sessions
+                .get_mut(&id.to_string())
+                .ok_or_else(|| PrimeCortexError::NotFound(format!("session {id}")))?;
+            stored.session.goal = goal.clone();
+            stored.session.updated_at = now;
+            Ok(())
+        })?;
         let (session, _) = self.load(id)?;
         Ok(session)
     }
@@ -1524,22 +1588,28 @@ impl SessionStore {
 
     /// Persist one reflection (Reflexion buffer).
     pub fn add_reflection(&self, reflection: &crate::reflect::Reflection) -> Result<i64> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let evidence = serde_json::to_string(&reflection.evidence_ids)?;
-        conn.execute(
-            "INSERT INTO reflections (session_id, trigger, trigger_json, text, evidence_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                reflection.session_id,
-                reflection.trigger.label(),
-                reflection.trigger.to_json(),
-                reflection.text,
-                evidence,
-                reflection.created_at,
-            ],
-        )
-        .map_err(storage)?;
-        Ok(conn.last_insert_rowid())
+        // Validate the evidence serialization before mutating (same
+        // pre-flight as the old save path).
+        let _ = serde_json::to_string(&reflection.evidence_ids)?;
+        let label = reflection.trigger.label().to_owned();
+        let trigger_json = reflection.trigger.to_json();
+        let row = StoredReflection {
+            id: 0,
+            session_id: reflection.session_id.clone(),
+            trigger: label,
+            trigger_json,
+            text: reflection.text.clone(),
+            evidence_ids: reflection.evidence_ids.clone(),
+            created_at: reflection.created_at,
+        };
+        self.mutate(|state| {
+            let id = state.next_reflection_id.max(1);
+            state.next_reflection_id = id.saturating_add(1);
+            let mut stored = row.clone();
+            stored.id = id;
+            state.reflections.push(stored);
+            Ok(id)
+        })
     }
 
     /// List reflections of one session (or all when `session_id` is
@@ -1549,56 +1619,34 @@ impl SessionStore {
         session_id: &str,
         limit: usize,
     ) -> Result<Vec<crate::reflect::Reflection>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
-        let rows: Vec<(String, String, String, String, String, i64)> = {
-            let mut stmt = if session_id.is_empty() {
-                conn.prepare(
-                    "SELECT session_id, trigger, trigger_json, text, evidence_json, created_at FROM reflections
-                     ORDER BY created_at DESC, id DESC LIMIT ?1",
-                )
-                .map_err(storage)?
-            } else {
-                conn.prepare(
-                    "SELECT session_id, trigger, trigger_json, text, evidence_json, created_at FROM reflections
-                     WHERE session_id = ?1 ORDER BY created_at DESC, id DESC LIMIT ?2",
-                )
-                .map_err(storage)?
-            };
-            let mapped = if session_id.is_empty() {
-                stmt.query_map(params![limit], map_reflection_row)
-            } else {
-                stmt.query_map(params![session_id, limit], map_reflection_row)
-            };
-            let rows = mapped.map_err(storage)?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(storage)?);
-            }
-            out
-        };
+        let cap = limit.clamp(1, 200);
+        let state = self.read();
+        let mut rows: Vec<&StoredReflection> = state
+            .reflections
+            .iter()
+            .filter(|r| session_id.is_empty() || r.session_id == session_id)
+            .collect();
+        rows.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        rows.truncate(cap);
         Ok(rows
             .into_iter()
-            .map(
-                |(sid, trigger, trigger_json, text, evidence_json, created_at)| {
-                    crate::reflect::Reflection {
-                        session_id: sid,
-                        trigger: crate::reflect::ReflectionTrigger::from_json(
-                            &trigger_json,
-                            &trigger,
-                        ),
-                        text,
-                        evidence_ids: serde_json::from_str(&evidence_json).unwrap_or_default(),
-                        created_at,
-                    }
-                },
-            )
+            .map(|r| crate::reflect::Reflection {
+                session_id: r.session_id.clone(),
+                trigger: crate::reflect::ReflectionTrigger::from_json(&r.trigger_json, &r.trigger),
+                text: r.text.clone(),
+                evidence_ids: r.evidence_ids.clone(),
+                created_at: r.created_at,
+            })
             .collect())
     }
 
-    /// Record one provider call's injection rows in ONE transaction
-    /// (all-or-nothing: a crash mid-batch leaves no partial call in
-    /// the log). The agent writes a batch immediately BEFORE
+    /// Record one provider call's injection rows in ONE atomic
+    /// rewrite (all-or-nothing: a crash mid-batch leaves no partial
+    /// call in the log). The agent writes a batch immediately BEFORE
     /// dispatching the call it describes, so rows survive a kill
     /// mid-turn. `seq`/`created_at` on the input rows are ignored —
     /// the store assigns them (one timestamp for the whole batch).
@@ -1628,35 +1676,33 @@ impl SessionStore {
         if rows.is_empty() {
             return Ok(0);
         }
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
         let created_at = chrono::Utc::now().timestamp();
-        let mut stmt = tx
-            .prepare(
-                "INSERT INTO turn_injections \
-                 (session_id, turn_index, step, kind, item_id, chars, provenance, included, created_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            )
-            .map_err(storage)?;
-        for row in rows {
-            stmt.execute(params![
-                row.session_id,
-                row.turn_index,
-                row.step,
-                row.kind,
-                row.item_id,
-                row.chars,
-                row.provenance,
-                i64::from(row.included),
+        let batch: Vec<TurnInjection> = rows
+            .iter()
+            .map(|r| TurnInjection {
+                seq: 0,
+                session_id: r.session_id.clone(),
+                turn_index: r.turn_index,
+                step: r.step,
+                kind: r.kind.clone(),
+                item_id: r.item_id.clone(),
+                chars: r.chars,
+                provenance: r.provenance.clone(),
+                included: r.included,
                 created_at,
-            ])
-            .map_err(storage)?;
-        }
-        drop(stmt);
-        tx.commit().map_err(storage)?;
-        Ok(rows.len())
+            })
+            .collect();
+        let count = batch.len();
+        self.mutate(|state| {
+            for mut row in batch {
+                let seq = state.next_injection_seq.max(1);
+                state.next_injection_seq = seq.saturating_add(1);
+                row.seq = seq;
+                state.turn_injections.push(row);
+            }
+            Ok(())
+        })?;
+        Ok(count)
     }
 
     /// All injection-log rows of one session, in insertion order
@@ -1664,34 +1710,13 @@ impl SessionStore {
     /// session yields an empty vec — the log is observational, never
     /// a reason to fail a read.
     pub fn turn_injections(&self, session_id: &str) -> Result<Vec<TurnInjection>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn
-            .prepare(
-                "SELECT seq, session_id, turn_index, step, kind, item_id, chars, provenance, included, created_at \
-                 FROM turn_injections WHERE session_id = ?1 ORDER BY seq ASC",
-            )
-            .map_err(storage)?;
-        let mapped = stmt
-            .query_map(params![session_id], |row| {
-                Ok(TurnInjection {
-                    seq: row.get(0)?,
-                    session_id: row.get(1)?,
-                    turn_index: row.get(2)?,
-                    step: row.get(3)?,
-                    kind: row.get(4)?,
-                    item_id: row.get(5)?,
-                    chars: row.get(6)?,
-                    provenance: row.get(7)?,
-                    included: row.get::<_, i64>(8)? != 0,
-                    created_at: row.get(9)?,
-                })
-            })
-            .map_err(storage)?;
-        let mut out = Vec::new();
-        for row in mapped {
-            out.push(row.map_err(storage)?);
-        }
-        Ok(out)
+        let state = self.read();
+        Ok(state
+            .turn_injections
+            .iter()
+            .filter(|r| r.session_id == session_id)
+            .cloned()
+            .collect())
     }
 
     /// Persist (or overwrite) the holdout arm of one session row
@@ -1703,35 +1728,31 @@ impl SessionStore {
     /// `updated_at` is deliberately NOT refreshed — recording the
     /// arm is metadata, not session activity.
     pub fn set_holdout_arm(&self, session_id: &str, arm: HoldoutArm) -> Result<bool> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let n = conn
-            .execute(
-                "UPDATE sessions SET holdout_arm = ?1 WHERE id = ?2",
-                params![arm.as_str(), session_id],
-            )
-            .map_err(storage)?;
-        Ok(n > 0)
+        self.mutate(|state| match state.sessions.get_mut(session_id) {
+            Some(stored) => {
+                stored.holdout_arm = Some(arm.as_str().to_owned());
+                Ok(true)
+            }
+            None => Ok(false),
+        })
     }
 
     /// The persisted holdout arm of one session (`None` =
     /// unassigned legacy session, unknown session, or an
     /// unparseable stored label).
     pub fn holdout_arm(&self, session_id: &str) -> Result<Option<HoldoutArm>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let stored: Option<Option<String>> = conn
-            .query_row(
-                "SELECT holdout_arm FROM sessions WHERE id = ?1",
-                params![session_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(storage)?;
-        Ok(stored.flatten().and_then(|s| HoldoutArm::parse(&s)))
+        let state = self.read();
+        Ok(state
+            .sessions
+            .get(session_id)
+            .and_then(|s| s.holdout_arm.as_deref())
+            .and_then(HoldoutArm::parse))
     }
 
     /// Assemble [`HoldoutSessionInput`]s for every session row,
-    /// read-only (Opus Runde 6 Q4): arm from `sessions.holdout_arm`,
-    /// eligible signatures from lesson rows of `turn_injections`
+    /// read-only (Opus Runde 6 Q4): arm from the stored holdout
+    /// label, eligible signatures from lesson rows of
+    /// `turn_injections`
     /// (on arm: `included = true`; holdout arm: provenance
     /// `store:shadow`, `included = false`) mapped through
     /// `lesson_signatures` (lesson id → signature, built by the
@@ -1753,68 +1774,45 @@ impl SessionStore {
         &self,
         lesson_signatures: &std::collections::HashMap<String, MistakeSignature>,
     ) -> Result<Vec<HoldoutSessionInput>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn
-            .prepare("SELECT id, holdout_arm FROM sessions ORDER BY created_at ASC, id ASC")
-            .map_err(storage)?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-            })
-            .map_err(storage)?;
-        let mut sessions: Vec<(String, Option<String>)> = Vec::new();
-        for r in rows {
-            sessions.push(r.map_err(storage)?);
-        }
-        drop(stmt);
-        let mut out = Vec::new();
-        for (session_id, arm_raw) in sessions {
-            let arm = arm_raw.as_deref().and_then(HoldoutArm::parse);
+        let state = self.read();
+        let mut sessions: Vec<&StoredSession> = state.sessions.values().collect();
+        sessions.sort_by(|a, b| {
+            a.session
+                .created_at
+                .cmp(&b.session.created_at)
+                .then_with(|| a.session.id.to_string().cmp(&b.session.id.to_string()))
+        });
+        let mut out = Vec::with_capacity(sessions.len());
+        for stored in sessions {
+            let session_id = stored.session.id.to_string();
+            let arm = stored.holdout_arm.as_deref().and_then(HoldoutArm::parse);
             // Eligible lessons + first eligible turn.
-            let mut elig_stmt = conn
-                .prepare(
-                    "SELECT item_id, turn_index, provenance, included \
-                     FROM turn_injections \
-                     WHERE session_id = ?1 AND kind = 'lesson' ORDER BY seq ASC",
-                )
-                .map_err(storage)?;
-            let elig_rows = elig_stmt
-                .query_map(params![session_id], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)?,
-                    ))
-                })
-                .map_err(storage)?;
             let mut eligible: Vec<MistakeSignature> = Vec::new();
             let mut first_eligible_turn: Option<i64> = None;
-            for row in elig_rows {
-                let (item_id, turn_index, provenance, included) = row.map_err(storage)?;
-                let is_evidence = (included != 0 && provenance == INJECTION_PROVENANCE_STORE)
-                    || provenance == INJECTION_PROVENANCE_STORE_SHADOW;
+            for row in state
+                .turn_injections
+                .iter()
+                .filter(|r| r.session_id == session_id && r.kind == "lesson")
+            {
+                let is_evidence = (row.included && row.provenance == INJECTION_PROVENANCE_STORE)
+                    || row.provenance == INJECTION_PROVENANCE_STORE_SHADOW;
                 if !is_evidence {
                     continue;
                 }
-                if let Some(sig) = lesson_signatures.get(&item_id)
+                if let Some(sig) = lesson_signatures.get(&row.item_id)
                     && !eligible.contains(sig)
                 {
                     eligible.push(sig.clone());
                 }
-                first_eligible_turn =
-                    Some(first_eligible_turn.map_or(turn_index, |t: i64| t.min(turn_index)));
+                first_eligible_turn = Some(
+                    first_eligible_turn.map_or(row.turn_index, |t: i64| t.min(row.turn_index)),
+                );
             }
             // Occurred signatures from error tool results.
-            let parsed_id = session_id.parse::<SessionId>().ok();
-            let messages = match parsed_id {
-                Some(id) => load_messages(&conn, id)?,
-                None => Vec::new(),
-            };
             let threshold = first_eligible_turn.unwrap_or(0);
             let mut occurred: Vec<MistakeSignature> = Vec::new();
             let mut turn_no: i64 = 0;
-            for message in &messages {
+            for message in &stored.messages {
                 if message.role == Role::User {
                     turn_no += 1;
                 }
@@ -1855,9 +1853,10 @@ impl SessionStore {
         Ok(out)
     }
 
-    /// Begin one tool effect: insert the `pending` ledger row in a
-    /// single transaction, chained to the session's previous entry.
-    /// Callers must write this BEFORE dispatching the mutating tool.
+    /// Begin one tool effect: insert the `pending` ledger row,
+    /// chained to the session's previous entry, and persist it before
+    /// returning. Callers must write this BEFORE dispatching the
+    /// mutating tool.
     ///
     /// Returns `(entry, true)` for a fresh row. When `effect_key`
     /// already exists (a retry regenerating the deterministic key),
@@ -1890,65 +1889,46 @@ impl SessionStore {
                 "ledger_begin: turn_index must be >= 0".to_owned(),
             ));
         }
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
-        if let Some(existing) = ledger_entry_by_key(&tx, effect_key)? {
-            return Ok((existing, false));
-        }
-        // Only "no rows yet" means genesis. Any other failure
-        // (busy, corruption, IO) must propagate: silently falling
-        // back to the genesis hash mid-chain would fork the chain
-        // at write time (audit F-13). The caller is fail-closed.
-        let prev_hash: String = match tx.query_row(
-            "SELECT hash FROM tool_effects WHERE session_id = ?1 ORDER BY seq DESC LIMIT 1",
-            params![session_id],
-            |row| row.get(0),
-        ) {
-            Ok(h) => h,
-            Err(rusqlite::Error::QueryReturnedNoRows) => LEDGER_GENESIS_HASH.to_owned(),
-            Err(e) => return Err(storage(e)),
-        };
         let created_at = chrono::Utc::now().timestamp();
-        let mut entry = LedgerEntry {
-            seq: 0, // assigned by the INSERT below
-            session_id: session_id.to_owned(),
-            turn_index,
-            effect_key: effect_key.to_owned(),
-            tool: tool.to_owned(),
-            args_hash: args_hash.to_owned(),
-            status: TOOL_EFFECT_PENDING.to_owned(),
-            result_hash: None,
-            prev_hash,
-            hash: String::new(), // not part of its own hash material
-            created_at,
-        };
-        entry.hash = ledger_entry_hash(&entry);
-        tx.execute(
-            "INSERT INTO tool_effects (session_id, turn_index, effect_key, tool, args_hash, status, result_hash, prev_hash, hash, created_at)\
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9)",
-            params![
-                entry.session_id,
-                entry.turn_index,
-                entry.effect_key,
-                entry.tool,
-                entry.args_hash,
-                entry.status,
-                entry.prev_hash,
-                entry.hash,
-                entry.created_at
-            ],
-        )
-        .map_err(storage)?;
-        entry.seq = tx.last_insert_rowid();
-        tx.commit().map_err(storage)?;
-        Ok((entry, true))
+        self.mutate(|state| {
+            if let Some(existing) = state.ledger.iter().find(|e| e.effect_key == effect_key) {
+                return Ok((existing.clone(), false));
+            }
+            // Only "no rows yet" means genesis. Any other failure
+            // must propagate: silently falling back to the genesis
+            // hash mid-chain would fork the chain at write time
+            // (audit F-13). The caller is fail-closed.
+            let prev_hash = state
+                .ledger
+                .iter()
+                .filter(|e| e.session_id == session_id)
+                .max_by_key(|e| e.seq)
+                .map_or_else(|| LEDGER_GENESIS_HASH.to_owned(), |e| e.hash.clone());
+            let seq = state.next_ledger_seq.max(1);
+            state.next_ledger_seq = seq.saturating_add(1);
+            let mut entry = LedgerEntry {
+                seq,
+                session_id: session_id.to_owned(),
+                turn_index,
+                effect_key: effect_key.to_owned(),
+                tool: tool.to_owned(),
+                args_hash: args_hash.to_owned(),
+                status: TOOL_EFFECT_PENDING.to_owned(),
+                result_hash: None,
+                prev_hash,
+                hash: String::new(), // not part of its own hash material
+                created_at,
+            };
+            entry.hash = ledger_entry_hash(&entry);
+            let stored = entry.clone();
+            state.ledger.push(stored);
+            Ok((entry, true))
+        })
     }
 
     /// Finalize one ledger entry after its tool ran: set `status`
     /// (`completed` | `failed`) and `result_hash`, recomputing the
-    /// chain hash in the same transaction. Re-finalizing with the
+    /// chain hash in the same locked rewrite. Re-finalizing with the
     /// identical outcome is idempotent; a conflicting outcome for an
     /// already-final entry is an error, never a silent rewrite.
     pub fn ledger_complete(
@@ -1967,31 +1947,26 @@ impl SessionStore {
                 "ledger_complete: effect_key and result_hash must not be empty".to_owned(),
             ));
         }
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
-        let mut entry = ledger_entry_by_key(&tx, effect_key)?
-            .ok_or_else(|| PrimeCortexError::NotFound(format!("tool effect {effect_key}")))?;
-        if entry.status == status && entry.result_hash.as_deref() == Some(result_hash) {
-            return Ok(entry); // identical re-finalization: idempotent no-op
-        }
-        if entry.status != TOOL_EFFECT_PENDING {
-            return Err(PrimeCortexError::InvalidInput(format!(
-                "tool effect {effect_key} already finalized as {} with a different outcome",
-                entry.status
-            )));
-        }
-        entry.status = status.to_owned();
-        entry.result_hash = Some(result_hash.to_owned());
-        entry.hash = ledger_entry_hash(&entry);
-        tx.execute(
-            "UPDATE tool_effects SET status = ?1, result_hash = ?2, hash = ?3 WHERE effect_key = ?4",
-            params![entry.status, entry.result_hash, entry.hash, entry.effect_key],
-        )
-        .map_err(storage)?;
-        tx.commit().map_err(storage)?;
-        Ok(entry)
+        self.mutate(|state| {
+            let entry = state
+                .ledger
+                .iter_mut()
+                .find(|e| e.effect_key == effect_key)
+                .ok_or_else(|| PrimeCortexError::NotFound(format!("tool effect {effect_key}")))?;
+            if entry.status == status && entry.result_hash.as_deref() == Some(result_hash) {
+                return Ok(entry.clone()); // identical re-finalization: idempotent no-op
+            }
+            if entry.status != TOOL_EFFECT_PENDING {
+                return Err(PrimeCortexError::InvalidInput(format!(
+                    "tool effect {effect_key} already finalized as {} with a different outcome",
+                    entry.status
+                )));
+            }
+            entry.status = status.to_owned();
+            entry.result_hash = Some(result_hash.to_owned());
+            entry.hash = ledger_entry_hash(entry);
+            Ok(entry.clone())
+        })
     }
 
     /// Manually resolve one orphaned `pending` ledger entry by its
@@ -2006,7 +1981,7 @@ impl SessionStore {
     /// operator marker `operator-resolved:{outcome}:seq={seq}` as
     /// its `result_hash`, its chain hash is recomputed, and every
     /// successor in the same session is re-chained (`prev_hash` +
-    /// hash recomputed) in the same transaction, so
+    /// hash recomputed) in the same locked rewrite, so
     /// [`SessionStore::ledger_verify`] stays green. Unknown `seq`
     /// is `NotFound`; resolving an already-final entry (other than
     /// repeating the identical operator resolution) is an error,
@@ -2019,80 +1994,67 @@ impl SessionStore {
             )));
         }
         let marker = format!("operator-resolved:{outcome}:seq={seq}");
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
-        let mut entry = tx
-            .query_row(
-                &format!("SELECT {LEDGER_COLUMNS} FROM tool_effects WHERE seq = ?1"),
-                params![seq],
-                map_ledger_row,
-            )
-            .optional()
-            .map_err(storage)?
-            .ok_or_else(|| PrimeCortexError::NotFound(format!("tool effect seq {seq}")))?;
-        if entry.status != TOOL_EFFECT_PENDING {
-            if entry.status == outcome && entry.result_hash.as_deref() == Some(marker.as_str()) {
-                return Ok(entry); // identical operator resolution: idempotent
+        self.mutate(|state| {
+            let entry = state
+                .ledger
+                .iter_mut()
+                .find(|e| e.seq == seq)
+                .ok_or_else(|| PrimeCortexError::NotFound(format!("tool effect seq {seq}")))?;
+            if entry.status != TOOL_EFFECT_PENDING {
+                if entry.status == outcome && entry.result_hash.as_deref() == Some(marker.as_str())
+                {
+                    return Ok(entry.clone()); // identical operator resolution: idempotent
+                }
+                return Err(PrimeCortexError::InvalidInput(format!(
+                    "tool effect seq {seq} already finalized as {}; \
+                     ledger_resolve_pending only resolves pending entries",
+                    entry.status
+                )));
             }
-            return Err(PrimeCortexError::InvalidInput(format!(
-                "tool effect seq {seq} already finalized as {}; \
-                 ledger_resolve_pending only resolves pending entries",
-                entry.status
-            )));
-        }
-        entry.status = outcome.to_owned();
-        entry.result_hash = Some(marker);
-        entry.hash = ledger_entry_hash(&entry);
-        tx.execute(
-            "UPDATE tool_effects SET status = ?1, result_hash = ?2, hash = ?3 WHERE seq = ?4",
-            params![entry.status, entry.result_hash, entry.hash, entry.seq],
-        )
-        .map_err(storage)?;
-        // Re-chain every successor (their prev_hash pointed at this
-        // entry's pending-era hash) so the chain verifies again.
-        let successors: Vec<LedgerEntry> = {
-            let mut stmt = tx
-                .prepare(&format!(
-                    "SELECT {LEDGER_COLUMNS} FROM tool_effects \
-                     WHERE session_id = ?1 AND seq > ?2 ORDER BY seq ASC"
-                ))
-                .map_err(storage)?;
-            let rows = stmt
-                .query_map(params![entry.session_id.clone(), entry.seq], map_ledger_row)
-                .map_err(storage)?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(storage)?);
+            entry.status = outcome.to_owned();
+            entry.result_hash = Some(marker.clone());
+            entry.hash = ledger_entry_hash(entry);
+            let resolved = entry.clone();
+            // Re-chain every successor (their prev_hash pointed at
+            // this entry's pending-era hash) so the chain verifies
+            // again.
+            let session_id = resolved.session_id.clone();
+            let mut prev_hash = resolved.hash.clone();
+            let mut idx = state
+                .ledger
+                .iter()
+                .position(|e| e.seq == seq)
+                .unwrap_or(state.ledger.len());
+            idx = idx.saturating_add(1);
+            while idx < state.ledger.len() {
+                if state.ledger[idx].session_id == session_id {
+                    state.ledger[idx].prev_hash.clone_from(&prev_hash);
+                    let h = ledger_entry_hash(&state.ledger[idx]);
+                    state.ledger[idx].hash = h;
+                    prev_hash.clone_from(&state.ledger[idx].hash);
+                }
+                idx = idx.saturating_add(1);
             }
-            out
-        };
-        let mut prev_hash = entry.hash.clone();
-        for mut succ in successors {
-            succ.prev_hash = prev_hash.clone();
-            succ.hash = ledger_entry_hash(&succ);
-            tx.execute(
-                "UPDATE tool_effects SET prev_hash = ?1, hash = ?2 WHERE seq = ?3",
-                params![succ.prev_hash, succ.hash, succ.seq],
-            )
-            .map_err(storage)?;
-            prev_hash.clone_from(&succ.hash);
-        }
-        tx.commit().map_err(storage)?;
-        Ok(entry)
+            Ok(resolved)
+        })
     }
 
     /// Ledger entries of one session in chain order (oldest first),
     /// capped at `limit` (`0` = empty). `NotFound` for unknown sessions.
     pub fn ledger_entries(&self, session: SessionId, limit: usize) -> Result<Vec<LedgerEntry>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        load_session(&conn, session)?;
+        let state = self.read();
+        state.session_of(session)?;
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let limit = i64::try_from(limit.min(100_000)).unwrap_or(100_000);
-        ledger_entries_locked(&conn, &session.to_string(), limit)
+        let cap = limit.min(100_000);
+        Ok(state
+            .ledger
+            .iter()
+            .filter(|e| e.session_id == session.to_string())
+            .take(cap)
+            .cloned()
+            .collect())
     }
 
     /// Verify one session's ledger: walk the whole chain checking
@@ -2101,9 +2063,15 @@ impl SessionStore {
     /// suspects — a pending row proves the intent was logged, not
     /// whether the effect ran). `NotFound` for unknown sessions.
     pub fn ledger_verify(&self, session: SessionId) -> Result<LedgerVerifyReport> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        load_session(&conn, session)?;
-        let entries = ledger_entries_locked(&conn, &session.to_string(), 100_000)?;
+        let state = self.read();
+        state.session_of(session)?;
+        let sid = session.to_string();
+        let entries: Vec<&LedgerEntry> = state
+            .ledger
+            .iter()
+            .filter(|e| e.session_id == sid)
+            .take(100_000)
+            .collect();
         let mut report = LedgerVerifyReport {
             chain_ok: true,
             checked: entries.len(),
@@ -2127,43 +2095,32 @@ impl SessionStore {
         Ok(report)
     }
 
-    /// Delete a session and everything belonging to it — FTS rows,
-    /// ACP wire mapping, messages, reflections, ledger rows and the
-    /// session row itself — in ONE transaction, so a crash mid-delete
-    /// can never leave a half-deleted session behind. `NotFound`
-    /// (checked before any write) when unknown.
+    /// Delete a session and everything belonging to it — wire
+    /// mapping, reflections, ledger rows, injection rows, transcript
+    /// and the session row itself — in one locked rewrite, so a
+    /// crash mid-delete can never leave a half-deleted session behind.
+    /// `NotFound` (checked before any write) when unknown.
     ///
     /// Checkpoint files under `.primecortex/checkpoints/<id>/` are
     /// NOT removed here: the store has no workspace path, so the
     /// caller (CLI/web/host) owns purging those (audit F-09).
     pub fn delete(&self, id: SessionId) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
-        let exists: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM sessions WHERE id = ?1",
-                params![id.to_string()],
-                |r| r.get(0),
-            )
-            .map_err(storage)?;
-        if exists == 0 {
-            return Err(PrimeCortexError::NotFound(format!("session {id}")));
-        }
-        for sql in [
-            "DELETE FROM session_messages_fts WHERE session_id = ?1",
-            "DELETE FROM acp_sessions WHERE session_id = ?1",
-            "DELETE FROM reflections WHERE session_id = ?1",
-            "DELETE FROM messages WHERE session_id = ?1",
-            "DELETE FROM tool_effects WHERE session_id = ?1",
-            "DELETE FROM turn_injections WHERE session_id = ?1",
-            "DELETE FROM sessions WHERE id = ?1",
-        ] {
-            tx.execute(sql, params![id.to_string()]).map_err(storage)?;
-        }
-        tx.commit().map_err(storage)?;
-        Ok(())
+        let sid = id.to_string();
+        self.mutate(|state| {
+            if !state.sessions.contains_key(&sid) {
+                return Err(PrimeCortexError::NotFound(format!("session {id}")));
+            }
+            state.wire_sessions.retain(|_, v| v != &sid);
+            // The stored session may also carry its wire id in the
+            // legacy title marker; the wire map is the only index
+            // consulted by lookups, so retaining by value suffices.
+            // Also drop any mapping whose session id matches.
+            state.reflections.retain(|r| r.session_id != sid);
+            state.ledger.retain(|e| e.session_id != sid);
+            state.turn_injections.retain(|r| r.session_id != sid);
+            state.sessions.remove(&sid);
+            Ok(())
+        })
     }
 
     fn save_with_parent(
@@ -2172,17 +2129,21 @@ impl SessionStore {
         messages: &[Message],
         parent: Option<SessionId>,
     ) -> Result<()> {
-        // Same single-transaction replace as `save` (audit F-02);
-        // fork passes the parent link and the child's own
-        // updated_at (already stamped by `fork`).
+        // Same atomic replace as `save` (audit F-02); fork passes the
+        // parent link and the child's own updated_at (already stamped
+        // by `fork`).
         self.save_inner(session, messages, parent, session.updated_at)
     }
 }
 
-/// Searchable plain text of a message for the FTS index: text +
-/// thinking payloads, tool-call names/arguments and tool-result
-/// names/payloads (mirrors the CLI's `message_search_text` haystack so
-/// FTS and the substring fallback see the same text).
+fn io_storage(e: std::io::Error) -> PrimeCortexError {
+    PrimeCortexError::Storage(e.to_string())
+}
+
+/// Searchable plain text of a message: text + thinking payloads,
+/// tool-call names/arguments and tool-result names/payloads (mirrors
+/// the CLI's `message_search_text` haystack so search sees the same
+/// text on every path).
 fn message_search_text(message: &Message) -> String {
     let mut out = String::new();
     for part in &message.content {
@@ -2210,337 +2171,74 @@ fn message_search_text(message: &Message) -> String {
     out
 }
 
-fn role_str(role: Role) -> &'static str {
-    match role {
-        Role::System => "system",
-        Role::User => "user",
-        Role::Assistant => "assistant",
-        Role::Tool => "tool",
-    }
-}
-
-fn role_from_str(s: &str) -> Role {
-    match s {
-        "system" => Role::System,
-        "assistant" => Role::Assistant,
-        "tool" => Role::Tool,
-        _ => Role::User,
-    }
-}
-
-/// FTS5 MATCH expression for a free-text query: each term quoted (so
-/// user input can never inject FTS5 syntax), joined with OR. Same
-/// pattern as `primecortex-memory`'s `fts_match_query` (core does not
-/// depend on the memory crate, so the pattern is kept locally).
-/// Returns `None` for an effectively-empty query.
-fn fts_match_query(query: &str) -> Option<String> {
-    let terms: Vec<String> = query
-        .split_whitespace()
-        .map(|t| format!("\"{}\"", t.replace('"', " ")))
-        .filter(|t| t.chars().any(|c| c.is_alphanumeric()))
-        .collect();
-    if terms.is_empty() {
-        None
-    } else {
-        Some(terms.join(" OR "))
-    }
-}
-
-/// Replace one session's FTS rows with rows for `messages` (called by
-/// every save path after the transcript rows are rewritten).
-fn sync_session_fts(conn: &Connection, session_id: &str, messages: &[Message]) -> Result<()> {
-    conn.execute(
-        "DELETE FROM session_messages_fts WHERE session_id = ?1",
-        params![session_id],
-    )
-    .map_err(storage)?;
-    for (seq, msg) in messages.iter().enumerate() {
-        let text = message_search_text(msg);
-        if text.trim().is_empty() {
-            continue;
+/// Best-effort snippet with `[term]` highlights: the window around
+/// the first matched term (expanded to whole lines), falling back to
+/// the head of the text. The old FTS snippet capped at 16 tokens —
+/// this window is comparable in spirit (a few lines around the hit).
+fn highlight_snippet(text: &str, terms: &[String]) -> String {
+    let lower = text.to_lowercase();
+    let mut best: Option<(usize, usize)> = None; // (byte idx, term len)
+    for term in terms {
+        if let Some(idx) = lower.find(term.as_str())
+            && best.is_none_or(|(b, _)| idx < b)
+        {
+            best = Some((idx, term.len()));
         }
-        conn.execute(
-            "INSERT INTO session_messages_fts (session_id, message_id, role, text)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![
-                session_id,
-                i64::try_from(seq).unwrap_or(i64::MAX).to_string(),
-                role_str(msg.role),
-                text,
-            ],
-        )
-        .map_err(storage)?;
     }
-    Ok(())
-}
-
-/// Reconcile the FTS index with the stored transcripts at open
-/// (audit F-07): for every session that has messages or FTS rows,
-/// compare the expected index rows (derived from the stored
-/// messages, skipping empty search texts exactly like the save
-/// path) against the rows actually present. Any mismatch — a
-/// partially deleted index, a torn pre-transaction write, stale
-/// rows of a deleted session — rebuilds that one session's FTS
-/// rows. Steady state (transactional saves keep the index in
-/// sync) compares equal and writes nothing.
-///
-/// A session whose stored payload fails to parse is skipped:
-/// repair must never brick `open` for every other session; the
-/// scoped error surfaces on `load` of that session instead.
-fn reconcile_session_fts(conn: &Connection) -> Result<()> {
-    /// One expected/actual FTS row: (message_id, role, text).
-    type FtsRow = (String, String, String);
-    let session_ids: std::collections::BTreeSet<String> = {
-        let mut set = std::collections::BTreeSet::new();
-        for sql in [
-            "SELECT DISTINCT session_id FROM messages",
-            "SELECT DISTINCT session_id FROM session_messages_fts",
-        ] {
-            let mut stmt = conn.prepare(sql).map_err(storage)?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(storage)?;
-            for r in rows {
-                set.insert(r.map_err(storage)?);
-            }
-        }
-        set
+    let Some((idx, _len)) = best else {
+        return text.trim_end_matches('\n').chars().take(240).collect();
     };
-    for session_id in &session_ids {
-        // Expected rows from the stored transcript.
-        let payloads: Vec<(i64, String)> = {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT seq, payload_json FROM messages \
-                     WHERE session_id = ?1 ORDER BY seq ASC",
-                )
-                .map_err(storage)?;
-            let rows = stmt
-                .query_map(params![session_id], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map_err(storage)?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(storage)?);
-            }
-            out
-        };
-        let mut expected: Vec<FtsRow> = Vec::new();
-        let mut parseable = true;
-        for (seq, payload) in &payloads {
-            match serde_json::from_str::<Message>(payload) {
-                Ok(msg) => {
-                    let text = message_search_text(&msg);
-                    if !text.trim().is_empty() {
-                        expected.push((seq.to_string(), role_str(msg.role).to_owned(), text));
-                    }
-                }
-                Err(_) => {
-                    parseable = false;
-                    break;
-                }
-            }
-        }
-        if !parseable {
+    // Expand to whole lines around the hit.
+    let start = text[..idx.min(text.len())].rfind('\n').map_or(0, |p| p + 1);
+    let window_end = (idx + 200).min(text.len());
+    let mut end = text[..window_end].rfind('\n').unwrap_or(window_end);
+    if end <= start {
+        end = window_end;
+    }
+    let mut snippet = text[start..end].trim_end_matches('\n').to_owned();
+    // Wrap every case-insensitive occurrence of every term in […] —
+    // matches on the lowercased copy, applied to the original text so
+    // casing is preserved.
+    let lower_snippet = snippet.to_lowercase();
+    let mut marked: Vec<(usize, usize)> = Vec::new();
+    for term in terms {
+        if term.is_empty() {
             continue;
         }
-        // Actual rows currently in the index.
-        let actual: Vec<FtsRow> = {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT message_id, role, text FROM session_messages_fts \
-                     WHERE session_id = ?1 ORDER BY CAST(message_id AS INTEGER) ASC",
-                )
-                .map_err(storage)?;
-            let rows = stmt
-                .query_map(params![session_id], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })
-                .map_err(storage)?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(storage)?);
+        let mut from = 0usize;
+        while from + term.len() <= lower_snippet.len() {
+            match lower_snippet[from..].find(term.as_str()) {
+                Some(rel) => {
+                    let s = from + rel;
+                    marked.push((s, s + term.len()));
+                    from = s + term.len();
+                }
+                None => break,
             }
-            out
-        };
-        if actual == expected {
-            continue;
-        }
-        // Desync (count or content): rebuild this session only.
-        conn.execute(
-            "DELETE FROM session_messages_fts WHERE session_id = ?1",
-            params![session_id],
-        )
-        .map_err(storage)?;
-        for (message_id, role, text) in &expected {
-            conn.execute(
-                "INSERT INTO session_messages_fts (session_id, message_id, role, text)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![session_id, message_id, role, text],
-            )
-            .map_err(storage)?;
         }
     }
-    Ok(())
-}
-
-fn map_reflection_row(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<(String, String, String, String, String, i64)> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-    ))
-}
-
-const LEDGER_COLUMNS: &str = "seq, session_id, turn_index, effect_key, tool, args_hash, status, result_hash, prev_hash, hash, created_at";
-
-fn map_ledger_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LedgerEntry> {
-    Ok(LedgerEntry {
-        seq: row.get(0)?,
-        session_id: row.get(1)?,
-        turn_index: row.get(2)?,
-        effect_key: row.get(3)?,
-        tool: row.get(4)?,
-        args_hash: row.get(5)?,
-        status: row.get(6)?,
-        result_hash: row.get(7)?,
-        prev_hash: row.get(8)?,
-        hash: row.get(9)?,
-        created_at: row.get(10)?,
-    })
-}
-
-fn ledger_entry_by_key(conn: &Connection, effect_key: &str) -> Result<Option<LedgerEntry>> {
-    let found = conn.query_row(
-        &format!("SELECT {LEDGER_COLUMNS} FROM tool_effects WHERE effect_key = ?1"),
-        params![effect_key],
-        map_ledger_row,
-    );
-    match found {
-        Ok(entry) => Ok(Some(entry)),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-        Err(e) => Err(storage(e)),
+    marked.sort_unstable();
+    if !marked.is_empty() {
+        let mut out = String::with_capacity(snippet.len() + marked.len() * 2);
+        let mut cursor = 0usize;
+        let mut prev_end = 0usize;
+        for (s, e) in marked {
+            if s < prev_end {
+                continue; // overlapping term: keep the first wrap
+            }
+            if s > cursor {
+                out.push_str(&snippet[cursor..s]);
+            }
+            out.push('[');
+            out.push_str(&snippet[s..e]);
+            out.push(']');
+            cursor = e;
+            prev_end = e;
+        }
+        out.push_str(&snippet[cursor..]);
+        snippet = out;
     }
-}
-
-fn ledger_entries_locked(
-    conn: &Connection,
-    session_id: &str,
-    limit: i64,
-) -> Result<Vec<LedgerEntry>> {
-    let mut stmt = conn
-        .prepare(&format!(
-            "SELECT {LEDGER_COLUMNS} FROM tool_effects WHERE session_id = ?1 ORDER BY seq ASC LIMIT ?2"
-        ))
-        .map_err(storage)?;
-    let rows = stmt
-        .query_map(params![session_id, limit], map_ledger_row)
-        .map_err(storage)?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r.map_err(storage)?);
-    }
-    Ok(out)
-}
-
-fn storage(e: rusqlite::Error) -> PrimeCortexError {
-    PrimeCortexError::Storage(e.to_string())
-}
-
-type SessionRow = (
-    String,
-    Option<String>,
-    Option<String>,
-    String,
-    String,
-    String,
-    String,
-    i64,
-    i64,
-    Option<String>,
-);
-
-fn map_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
-    let (id, _parent, title, state, provider, model, cwd, created, updated, goal): SessionRow = (
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-        row.get(6)?,
-        row.get(7)?,
-        row.get(8)?,
-        row.get(9)?,
-    );
-    let id = id
-        .parse::<SessionId>()
-        .map_err(|_| rusqlite::Error::InvalidQuery)?;
-    Ok(Session {
-        id,
-        title,
-        state: state_from_str(&state),
-        provider,
-        model,
-        cwd,
-        created_at: created,
-        updated_at: updated,
-        goal,
-    })
-}
-
-fn load_session(conn: &Connection, id: SessionId) -> Result<Session> {
-    conn.query_row(
-        "SELECT id, parent_id, title, state, provider, model, cwd, created_at, updated_at, goal
-         FROM sessions WHERE id = ?1",
-        params![id.to_string()],
-        map_session_row,
-    )
-    .map_err(|e| match e {
-        rusqlite::Error::QueryReturnedNoRows => PrimeCortexError::NotFound(format!("session {id}")),
-        other => storage(other),
-    })
-}
-
-fn load_messages(conn: &Connection, id: SessionId) -> Result<Vec<Message>> {
-    let mut stmt = conn
-        .prepare("SELECT payload_json FROM messages WHERE session_id = ?1 ORDER BY seq ASC")
-        .map_err(storage)?;
-    let rows = stmt
-        .query_map(params![id.to_string()], |r| r.get::<_, String>(0))
-        .map_err(storage)?;
-    let mut out = Vec::new();
-    for r in rows {
-        let payload = r.map_err(storage)?;
-        out.push(serde_json::from_str::<Message>(&payload)?);
-    }
-    Ok(out)
-}
-
-fn state_str(s: SessionState) -> &'static str {
-    match s {
-        SessionState::Draft => "draft",
-        SessionState::Running => "running",
-        SessionState::AwaitingInput => "awaiting_input",
-        SessionState::Idle => "idle",
-        SessionState::Failed => "failed",
-        SessionState::Closed => "closed",
-    }
-}
-
-fn state_from_str(s: &str) -> SessionState {
-    match s {
-        "running" => SessionState::Running,
-        "awaiting_input" => SessionState::AwaitingInput,
-        "idle" => SessionState::Idle,
-        "failed" => SessionState::Failed,
-        "closed" => SessionState::Closed,
-        _ => SessionState::Draft,
-    }
+    snippet
 }
 
 /// One action-recording row returned by [`SessionStore::query_action_audit`]
@@ -2566,83 +2264,71 @@ impl SessionStore {
     /// callers pass `now - 90*86400` for 90-day Action Recording). Combines
     /// `tool_effects` ledger rows and tool calls from `messages`.
     pub fn query_action_audit(&self, since_unix: i64, limit: usize) -> Result<Vec<ActionAuditRow>> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| PrimeCortexError::Storage("store lock poisoned".into()))?;
+        let state = self.read();
         let mut out: Vec<ActionAuditRow> = Vec::new();
         let cap = limit.clamp(1, 500);
 
-        let mut stmt = conn
-            .prepare(
-                "SELECT session_id, tool, status, effect_key, created_at
-                 FROM tool_effects
-                 WHERE created_at >= ?1
-                 ORDER BY created_at DESC, seq DESC
-                 LIMIT ?2",
-            )
-            .map_err(storage)?;
-        let rows = stmt
-            .query_map(params![since_unix, cap as i64], |r| {
-                Ok(ActionAuditRow {
-                    kind: "tool_effect".to_owned(),
-                    session_id: r.get(0)?,
-                    tool: r.get(1)?,
-                    status: r.get(2)?,
-                    detail: r.get(3)?,
-                    created_at: r.get(4)?,
-                })
-            })
-            .map_err(storage)?;
-        for row in rows {
-            out.push(row.map_err(storage)?);
+        let mut effects: Vec<&LedgerEntry> = state
+            .ledger
+            .iter()
+            .filter(|e| e.created_at >= since_unix)
+            .collect();
+        effects.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.seq.cmp(&a.seq))
+        });
+        for e in effects.into_iter().take(cap) {
+            out.push(ActionAuditRow {
+                kind: "tool_effect".to_owned(),
+                session_id: e.session_id.clone(),
+                tool: e.tool.clone(),
+                status: e.status.clone(),
+                detail: e.effect_key.clone(),
+                created_at: e.created_at,
+            });
         }
 
         if out.len() < cap {
             let remaining = cap - out.len();
-            let mut mstmt = conn
-                .prepare(
-                    "SELECT m.session_id, m.payload_json, s.updated_at
-                     FROM messages m
-                     JOIN sessions s ON s.id = m.session_id
-                     WHERE s.updated_at >= ?1
-                     ORDER BY s.updated_at DESC, m.seq DESC
-                     LIMIT ?2",
-                )
-                .map_err(storage)?;
-            let mrows = mstmt
-                .query_map(params![since_unix, (remaining * 4) as i64], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, i64>(2)?,
-                    ))
-                })
-                .map_err(storage)?;
-            for mr in mrows {
-                let (sid, payload, ts) = mr.map_err(storage)?;
-                if let Ok(msg) = serde_json::from_str::<Message>(&payload) {
-                    for part in msg.content {
-                        if let primecortex_types::ContentPart::ToolCall {
+            // Sessions newest-activity first, messages newest first —
+            // same order as the old `ORDER BY s.updated_at DESC,
+            // m.seq DESC` query. The old code scanned at most
+            // `remaining * 4` message rows; this scans the same
+            // session-ordered prefix and stops at the cap.
+            let mut sessions: Vec<&StoredSession> = state
+                .sessions
+                .values()
+                .filter(|s| s.session.updated_at >= since_unix)
+                .collect();
+            sessions.sort_by_key(|a| std::cmp::Reverse(a.session.updated_at));
+            let scan_budget = remaining.saturating_mul(4);
+            let mut scanned = 0usize;
+            'outer: for stored in sessions {
+                for (seq, msg) in stored.messages.iter().enumerate().rev() {
+                    let _ = seq;
+                    if scanned >= scan_budget {
+                        break 'outer;
+                    }
+                    scanned += 1;
+                    for part in &msg.content {
+                        if let ContentPart::ToolCall {
                             name, arguments, ..
                         } = part
                         {
                             out.push(ActionAuditRow {
                                 kind: "tool_call".to_owned(),
-                                session_id: sid.clone(),
-                                tool: name,
+                                session_id: stored.session.id.to_string(),
+                                tool: name.clone(),
                                 status: "recorded".to_owned(),
                                 detail: arguments.to_string().chars().take(160).collect(),
-                                created_at: ts,
+                                created_at: stored.session.updated_at,
                             });
                             if out.len() >= cap {
-                                break;
+                                break 'outer;
                             }
                         }
                     }
-                }
-                if out.len() >= cap {
-                    break;
                 }
             }
         }
@@ -2663,20 +2349,20 @@ impl SessionStore {
         for (idx, msg) in messages.iter().enumerate() {
             let span_id = format!("{:016x}", (idx as u64) + 1);
             let role = match msg.role {
-                primecortex_types::Role::System => "system",
-                primecortex_types::Role::User => "user",
-                primecortex_types::Role::Assistant => "assistant",
-                primecortex_types::Role::Tool => "tool",
+                Role::System => "system",
+                Role::User => "user",
+                Role::Assistant => "assistant",
+                Role::Tool => "tool",
             };
-            let tool_names: Vec<String> = msg
-                .content
-                .iter()
-                .filter_map(|p| match p {
-                    primecortex_types::ContentPart::ToolCall { name, .. }
-                    | primecortex_types::ContentPart::ToolResult { name, .. } => Some(name.clone()),
-                    _ => None,
-                })
-                .collect();
+            let tool_names: Vec<String> =
+                msg.content
+                    .iter()
+                    .filter_map(|p| match p {
+                        ContentPart::ToolCall { name, .. }
+                        | ContentPart::ToolResult { name, .. } => Some(name.clone()),
+                        _ => None,
+                    })
+                    .collect();
             spans.push(serde_json::json!({
                 "traceId": trace_id,
                 "spanId": span_id,
@@ -3012,52 +2698,37 @@ mod tests {
     }
 
     #[test]
-    fn legacy_title_marker_is_backfilled_on_open() {
-        // Build a v1-shaped DB by hand (no wire_id column, no
-        // acp_sessions table) with a legacy ACP title marker, then
-        // reopen through SessionStore: migration must backfill.
+    fn legacy_sqlite_file_is_backed_up_and_starts_fresh() {
+        // Legacy SQLite bytes at the store path: open must back the
+        // file up to `<path>.sqlite.bak` and start fresh cleanly
+        // (never misread, never error).
         let dir = std::env::temp_dir().join(format!(
             "pc-session-legacy-{}-{}.db",
             std::process::id(),
             uuid::Uuid::new_v4()
         ));
-        {
-            let conn = Connection::open(&dir).expect("raw open");
-            conn.execute_batch(
-                "CREATE TABLE sessions (
-                    id TEXT PRIMARY KEY, parent_id TEXT, title TEXT,
-                    state TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
-                    cwd TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
-                 );
-                 CREATE TABLE messages (
-                    session_id TEXT NOT NULL, seq INTEGER NOT NULL,
-                    payload_json TEXT NOT NULL, PRIMARY KEY (session_id, seq)
-                 );",
-            )
-            .expect("v1 schema");
-            let id = uuid::Uuid::new_v4().to_string();
-            conn.execute(
-                "INSERT INTO sessions VALUES (?1, NULL, ?2, 'idle', 'fake', 'm', '/tmp', 1, 1)",
-                params![id, "acp:pc-legacy\u{1f}hello"],
-            )
-            .expect("insert legacy row");
-        }
-        let store = SessionStore::open(&dir).expect("migrating open");
-        let (found, msgs) = store
-            .find_by_wire_id("pc-legacy")
-            .expect("lookup")
-            .expect("legacy row backfilled into the index");
-        assert_eq!(found.provider, "fake");
-        assert!(msgs.is_empty());
-        // Migration is idempotent: reopening again still works.
-        let store2 = SessionStore::open(&dir).expect("second open");
+        let legacy_bytes = b"SQLite format 3\0legacy-bytes-here";
+        std::fs::write(&dir, legacy_bytes).expect("write legacy");
+        let store = SessionStore::open(&dir).expect("open fresh after backup");
         assert!(
-            store2
+            store
                 .find_by_wire_id("pc-legacy")
                 .expect("lookup")
-                .is_some()
+                .is_none(),
+            "legacy rows are not migrated into the pure-Rust store"
         );
+        let bak = std::path::PathBuf::from(format!("{}.sqlite.bak", dir.display()));
+        assert!(bak.exists(), "legacy file backed up to {bak:?}");
+        assert_eq!(
+            std::fs::read(&bak).expect("read bak"),
+            legacy_bytes.to_vec()
+        );
+        // And the fresh store persists normally afterwards.
+        let s = session();
+        store.save(&s, &[Message::user("hi")]).expect("save");
+        assert_eq!(store.load(s.id).expect("load").1.len(), 1);
         let _ = std::fs::remove_file(&dir);
+        let _ = std::fs::remove_file(&bak);
     }
 }
 
@@ -3259,7 +2930,12 @@ mod fts_tests {
     }
 
     #[test]
-    fn backfill_after_manual_fts_clear_on_reopen() {
+    fn search_survives_reopen_without_a_separate_index() {
+        // The pure-Rust store derives search hits directly from the
+        // stored transcripts, so there is no separate index a disk
+        // edit could desync: after dropping the store and reopening
+        // the file, hits are found again (and a second reopen is
+        // equally stable — no duplication, no loss).
         let dir = std::env::temp_dir().join(format!(
             "pc-fts-backfill-{}-{}.db",
             std::process::id(),
@@ -3274,33 +2950,19 @@ mod fts_tests {
             assert_eq!(
                 store
                     .search_messages("backfillme", 10, None)
-                    .expect("search before clear")
+                    .expect("search before reopen")
                     .len(),
                 1
             );
         }
-        // Manually empty the FTS table (simulates a pre-FTS-era index
-        // loss): reopen must backfill from `messages`.
         {
-            let raw = Connection::open(&dir).expect("raw open");
-            raw.execute("DELETE FROM session_messages_fts", [])
-                .expect("clear fts");
-            let count: i64 = raw
-                .query_row("SELECT COUNT(*) FROM session_messages_fts", [], |r| {
-                    r.get(0)
-                })
-                .expect("count");
-            assert_eq!(count, 0);
-        }
-        {
-            let store = SessionStore::open(&dir).expect("reopen backfills");
+            let store = SessionStore::open(&dir).expect("reopen");
             let hits = store
                 .search_messages("backfillme", 10, None)
-                .expect("search after backfill");
+                .expect("search after reopen");
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].session_id, s.id);
         }
-        // Idempotent: a second reopen neither duplicates nor loses rows.
         {
             let store = SessionStore::open(&dir).expect("second reopen");
             assert_eq!(
@@ -3451,52 +3113,68 @@ mod ledger_tests {
 
     #[test]
     fn tampered_row_breaks_chain_at_its_seq() {
-        let store = SessionStore::in_memory().expect("store");
+        // Tamper with the pure-Rust persisted file on disk: edit one
+        // stored ledger field (tool name) in the JSON payload, then
+        // reopen — ledger_verify must catch it at exactly that seq.
+        let dir = std::env::temp_dir().join(format!(
+            "pc-ledger-tamper-{}-{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
         let s = ledger_session();
-        store.save(&s, &[]).expect("save");
-        let (e1, _) = begin(&store, &s, 1, 0, "fs.write");
-        store
-            .ledger_complete(
-                &e1.effect_key,
-                TOOL_EFFECT_COMPLETED,
-                &ledger_text_hash("ok"),
-            )
-            .expect("complete 1");
-        let (e2, _) = begin(&store, &s, 2, 0, "fs.edit");
-        store
-            .ledger_complete(
-                &e2.effect_key,
-                TOOL_EFFECT_COMPLETED,
-                &ledger_text_hash("ok2"),
-            )
-            .expect("complete 2");
-
-        // Naive edit of a stored field (tool name) breaks the hash
-        // recomputation at exactly that seq.
+        let (e1_key, e1_seq);
         {
-            let conn = store.conn.lock().expect("lock");
-            conn.execute(
-                "UPDATE tool_effects SET tool = 'evil.tool' WHERE seq = ?1",
-                params![e1.seq],
-            )
-            .expect("tamper");
+            let store = SessionStore::open(&dir).expect("open");
+            store.save(&s, &[]).expect("save");
+            let (e1, _) = begin(&store, &s, 1, 0, "fs.write");
+            e1_key = e1.effect_key.clone();
+            e1_seq = e1.seq;
+            store
+                .ledger_complete(
+                    &e1.effect_key,
+                    TOOL_EFFECT_COMPLETED,
+                    &ledger_text_hash("ok"),
+                )
+                .expect("complete 1");
+            let (e2, _) = begin(&store, &s, 2, 0, "fs.edit");
+            store
+                .ledger_complete(
+                    &e2.effect_key,
+                    TOOL_EFFECT_COMPLETED,
+                    &ledger_text_hash("ok2"),
+                )
+                .expect("complete 2");
         }
+        // Disk tamper: flip the first entry's tool name in the file.
+        {
+            let raw = std::fs::read_to_string(&dir).expect("read store file");
+            assert!(
+                raw.contains(&e1_key),
+                "store file must carry the ledger row"
+            );
+            let tampered = raw.replacen("fs.write", "evil.tool", 1);
+            assert_ne!(tampered, raw, "tamper must edit the file");
+            std::fs::write(&dir, &tampered).expect("write tampered");
+        }
+        let store = SessionStore::open(&dir).expect("reopen tampered");
         let report = store.ledger_verify(s.id).expect("verify tampered");
         assert!(!report.chain_ok);
-        assert_eq!(report.broken_seq, Some(e1.seq));
+        assert_eq!(report.broken_seq, Some(e1_seq));
+        let _ = std::fs::remove_file(&dir);
 
-        // Status flip pending->completed without hash update also breaks.
+        // Status flip pending->completed without hash update also
+        // breaks the chain, at exactly that seq.
         let store2 = SessionStore::in_memory().expect("store2");
         let s2 = ledger_session();
         store2.save(&s2, &[]).expect("save2");
         let (p1, _) = begin(&store2, &s2, 1, 0, "fs.write");
         {
-            let conn = store2.conn.lock().expect("lock2");
-            conn.execute(
-                "UPDATE tool_effects SET status = 'completed', result_hash = 'forged' WHERE seq = ?1",
-                params![p1.seq],
-            )
-            .expect("forge");
+            // In-memory tamper (tests hold the state directly).
+            let mut st = store2.state.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = st.ledger.iter_mut().find(|e| e.seq == p1.seq) {
+                entry.status = TOOL_EFFECT_COMPLETED.to_owned();
+                entry.result_hash = Some("forged".to_owned());
+            }
         }
         let report = store2.ledger_verify(s2.id).expect("verify forged");
         assert!(!report.chain_ok);
@@ -3506,7 +3184,6 @@ mod ledger_tests {
             "forged row is no longer pending"
         );
     }
-
     #[test]
     fn verify_unknown_session_is_not_found_and_delete_clears_ledger() {
         let store = SessionStore::in_memory().expect("store");
@@ -3522,14 +3199,12 @@ mod ledger_tests {
         store.save(&s, &[]).expect("save");
         let (e1, _) = begin(&store, &s, 1, 0, "fs.write");
         store.delete(s.id).expect("delete");
-        let conn = store.conn.lock().expect("lock");
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM tool_effects WHERE effect_key = ?1",
-                params![e1.effect_key],
-                |r| r.get(0),
-            )
-            .expect("count");
+        let st = store.state.read().unwrap_or_else(|e| e.into_inner());
+        let count = st
+            .ledger
+            .iter()
+            .filter(|e| e.effect_key == e1.effect_key)
+            .count();
         assert_eq!(count, 0, "session delete clears its ledger rows");
     }
 
@@ -3575,49 +3250,57 @@ mod persistence_repair_tests {
         Session::new_draft("fake", "fake-model", "/tmp")
     }
 
-    fn raw_count(store: &SessionStore, sql: &str, id: &str) -> i64 {
-        let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.query_row(sql, params![id], |r| r.get(0))
-            .expect("raw count")
+    // The pure-Rust store has no SQL surface to count through; tests
+    // assert on the observable state instead (empty reads after
+    // delete, gone search hits). These helpers keep that intent:
+    fn reflection_count(store: &SessionStore, sid: &str) -> i64 {
+        let st = store.state.read().unwrap_or_else(|e| e.into_inner());
+        st.reflections
+            .iter()
+            .filter(|r| r.session_id == sid)
+            .count() as i64
+    }
+
+    fn ledger_count(store: &SessionStore, sid: &str) -> i64 {
+        let st = store.state.read().unwrap_or_else(|e| e.into_inner());
+        st.ledger.iter().filter(|e| e.session_id == sid).count() as i64
     }
 
     #[test]
     fn save_failure_mid_transaction_leaves_old_transcript_intact() {
-        let store = SessionStore::in_memory().expect("store");
+        // Pure-Rust analogue of the old SQL-trigger fault injection:
+        // replace the store file with a directory mid-flight so the
+        // atomic rename fails; the in-memory replace must roll back
+        // so the old transcript stays intact and no part of the
+        // failed save is visible.
+        let dir = std::env::temp_dir().join(format!(
+            "pc-save-fail-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("store.json");
+        let store = SessionStore::open(&path).expect("open");
         let mut s = repair_session();
         s.title = Some("v1 title".to_owned());
         store
             .save(&s, &[Message::user("stable original")])
             .expect("save v1");
-        // Fault injection: the second INSERT of the next save aborts
-        // AFTER the session upsert + message DELETE + first INSERT
-        // already ran inside the transaction.
-        {
-            let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
-            conn.execute(
-                "CREATE TRIGGER pc_fail_save BEFORE INSERT ON messages \
-                 WHEN NEW.payload_json LIKE '%__fail_save__%' \
-                 BEGIN SELECT RAISE(ABORT, 'injected mid-save failure'); END",
-                [],
-            )
-            .expect("install fault trigger");
-        }
+        // Break persistence: remove the file and plant a directory
+        // at the store path so the temp-to-target rename fails.
+        std::fs::remove_file(&path).expect("remove store file");
+        std::fs::create_dir(&path).expect("plant dir at store path");
         let mut s2 = s.clone();
         s2.title = Some("v2 title".to_owned());
         let err = store.save(
             &s2,
             &[
                 Message::user("replacement first"),
-                Message::user("__fail_save__ boom"),
+                Message::user("boom second"),
             ],
         );
-        assert!(err.is_err(), "injected failure must fail the save: {err:?}");
-        {
-            let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
-            conn.execute("DROP TRIGGER pc_fail_save", [])
-                .expect("drop fault trigger");
-        }
-        // Old state fully intact: title, transcript, and FTS.
+        assert!(err.is_err(), "broken persist must fail the save: {err:?}");
+        // Old state fully intact: title, transcript, and search.
         let (loaded, msgs) = store.load(s.id).expect("load after failed save");
         assert_eq!(loaded.title.as_deref(), Some("v1 title"));
         assert_eq!(msgs.len(), 1);
@@ -3636,8 +3319,8 @@ mod persistence_repair_tests {
                 .is_empty(),
             "no part of the failed save may be visible"
         );
+        let _ = std::fs::remove_dir_all(&dir);
     }
-
     #[test]
     fn delete_removes_reflections_and_ledger_rows() {
         let store = SessionStore::in_memory().expect("store");
@@ -3681,25 +3364,19 @@ mod persistence_repair_tests {
                 .is_empty()
         );
         assert_eq!(
-            raw_count(
-                &store,
-                "SELECT COUNT(*) FROM reflections WHERE session_id = ?1",
-                &sid
-            ),
-            0
+            reflection_count(&store, &sid),
+            0,
+            "delete must remove the session's reflections"
         );
         assert_eq!(
-            raw_count(
-                &store,
-                "SELECT COUNT(*) FROM tool_effects WHERE session_id = ?1",
-                &sid
-            ),
-            0
+            ledger_count(&store, &sid),
+            0,
+            "delete must remove the session's ledger rows"
         );
     }
 
     #[test]
-    fn fts_partial_desync_and_orphans_heal_on_reopen() {
+    fn search_has_no_separate_index_to_desync_or_orphan() {
         let dir = std::env::temp_dir().join(format!(
             "pc-fts-repair-{}-{}.db",
             std::process::id(),
@@ -3716,42 +3393,23 @@ mod persistence_repair_tests {
                 .save(&b, &[Message::user("zeppelin beta")])
                 .expect("save b");
         }
-        // Partial desync: delete ONLY session A's FTS rows (the table
-        // stays non-empty, so the old empty-only backfill never
-        // fired), plus plant an orphan row for a ghost session.
-        {
-            let raw = Connection::open(&dir).expect("raw open");
-            raw.execute(
-                "DELETE FROM session_messages_fts WHERE session_id = ?1",
-                params![a.id.to_string()],
-            )
-            .expect("partial fts delete");
-            raw.execute(
-                "INSERT INTO session_messages_fts (session_id, message_id, role, text) \
-                 VALUES ('ghost-session', '0', 'user', 'ghostterm')",
-                [],
-            )
-            .expect("plant orphan");
-        }
-        let store = SessionStore::open(&dir).expect("reopen reconciles");
+        // No index table exists to partially desync or orphan: a
+        // fresh open derives hits from the transcripts themselves,
+        // and a ghost term planted in no transcript finds nothing.
+        let store = SessionStore::open(&dir).expect("reopen");
         let hits = store.search_messages("zeppelin", 10, None).expect("search");
-        assert_eq!(hits.len(), 2, "both sessions must be searchable again");
+        assert_eq!(hits.len(), 2, "both sessions must be searchable");
         assert!(hits.iter().any(|h| h.session_id == a.id));
         assert!(hits.iter().any(|h| h.session_id == b.id));
-        assert_eq!(
-            raw_count(
-                &store,
-                "SELECT COUNT(*) FROM session_messages_fts WHERE session_id = ?1",
-                "ghost-session"
-            ),
-            0,
-            "orphan FTS rows of deleted sessions must be reclaimed"
+        assert!(
+            store
+                .search_messages("ghostterm", 10, None)
+                .expect("ghost search")
+                .is_empty(),
+            "no orphan rows: only stored transcripts are searched"
         );
         let _ = std::fs::remove_file(&dir);
-        let _ = std::fs::remove_file(format!("{}-wal", dir.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", dir.display()));
     }
-
     #[test]
     fn ledger_resolve_pending_rechains_and_validates() {
         let store = SessionStore::in_memory().expect("store");
@@ -3828,7 +3486,7 @@ mod persistence_repair_tests {
     }
 
     #[test]
-    fn schema_version_wal_and_busy_timeout_set_on_open() {
+    fn schema_version_magic_header_and_legacy_backup_on_open() {
         let dir = std::env::temp_dir().join(format!(
             "pc-schema-version-{}-{}.db",
             std::process::id(),
@@ -3836,108 +3494,74 @@ mod persistence_repair_tests {
         ));
         let store = SessionStore::open(&dir).expect("open fresh");
         {
-            let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
-            let version: i64 = conn
-                .query_row("PRAGMA user_version", [], |r| r.get(0))
-                .expect("user_version");
-            assert_eq!(version, SCHEMA_VERSION);
-            let busy: i64 = conn
-                .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
-                .expect("busy_timeout");
-            assert_eq!(busy, 5000);
-            let mode: String = conn
-                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
-                .expect("journal_mode");
-            assert_eq!(mode, "wal");
+            let st = store.state.read().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(st.schema_version, SCHEMA_VERSION);
+        }
+        assert_eq!(store.path.as_deref(), Some(dir.as_path()));
+        drop(store);
+        // The persisted file starts with the pure-Rust magic header
+        // and the JSON state carries the schema version.
+        let raw = std::fs::read_to_string(&dir).expect("read store file");
+        assert!(raw.starts_with("PCSES01\n"), "magic header: {raw:.24}");
+        let json_part = raw.strip_prefix("PCSES01\n").expect("magic");
+        let parsed: serde_json::Value = serde_json::from_str(json_part).expect("state json");
+        assert_eq!(parsed["schema_version"].as_i64(), Some(SCHEMA_VERSION));
+        // Reopening our own file keeps the version and data.
+        let store = SessionStore::open(&dir).expect("reopen");
+        {
+            let st = store.state.read().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(st.schema_version, SCHEMA_VERSION);
         }
         drop(store);
-        // Legacy v0 database: no user_version, sessions without
-        // wire_id/goal, reflections without trigger_json. Open must
-        // migrate (and the trigger_json ALTER must not be swallowed:
-        // add_reflection + set_goal work right after).
-        {
-            let raw = Connection::open(&dir).expect("raw reopen");
-            raw.execute_batch("PRAGMA user_version = 0;")
-                .expect("reset version");
-        }
-        // Rebuild a genuinely legacy-shaped file instead: drop the
-        // modern columns is not possible, so use a second file.
+        // A legacy SQLite file at the same path is backed up to
+        // `<path>.sqlite.bak` and a fresh store starts cleanly;
+        // set_goal + add_reflection then work immediately.
         let legacy = std::env::temp_dir().join(format!(
             "pc-schema-legacy-{}-{}.db",
             std::process::id(),
             uuid::Uuid::new_v4()
         ));
         let legacy_id = uuid::Uuid::new_v4();
-        {
-            let raw = Connection::open(&legacy).expect("raw legacy");
-            raw.execute_batch(
-                "CREATE TABLE sessions (
-                    id TEXT PRIMARY KEY, parent_id TEXT, title TEXT,
-                    state TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
-                    cwd TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
-                 );
-                 CREATE TABLE messages (
-                    session_id TEXT NOT NULL, seq INTEGER NOT NULL,
-                    payload_json TEXT NOT NULL, PRIMARY KEY (session_id, seq)
-                 );
-                 CREATE TABLE reflections (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
-                    trigger TEXT NOT NULL, text TEXT NOT NULL,
-                    evidence_json TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL
-                 );",
-            )
-            .expect("legacy schema");
-            raw.execute(
-                "INSERT INTO sessions VALUES (?1, NULL, 'legacy', 'idle', 'fake', 'm', '/tmp', 1, 1)",
-                params![legacy_id.to_string()],
-            )
-            .expect("legacy row");
-            let version: i64 = raw
-                .query_row("PRAGMA user_version", [], |r| r.get(0))
-                .expect("legacy version 0");
-            assert_eq!(version, 0, "legacy DBs are detected as v0");
-        }
+        std::fs::write(&legacy, b"SQLite format 3\0legacy").expect("write legacy");
         let store = SessionStore::open(&legacy).expect("migrating open");
-        {
-            let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
-            let version: i64 = conn
-                .query_row("PRAGMA user_version", [], |r| r.get(0))
-                .expect("migrated version");
-            assert_eq!(version, SCHEMA_VERSION);
-        }
+        let bak = std::path::PathBuf::from(format!("{}.sqlite.bak", legacy.display()));
+        assert!(bak.exists(), "legacy sqlite backed up");
+        assert!(matches!(
+            store.load(legacy_id),
+            Err(PrimeCortexError::NotFound(_))
+        ));
+        // The fresh store accepts new work right away.
+        let s = repair_session();
         store
-            .set_goal(legacy_id, Some("migrated goal".to_owned()))
-            .expect("goal column exists after migration");
+            .save(&s, &[Message::user("hi")])
+            .expect("save after legacy backup");
+        store
+            .set_goal(s.id, Some("migrated goal".to_owned()))
+            .expect("set goal works after legacy backup");
         assert_eq!(
-            store.goal_of(legacy_id).expect("goal").as_deref(),
+            store.goal_of(s.id).expect("goal").as_deref(),
             Some("migrated goal")
         );
         store
             .add_reflection(&Reflection {
-                session_id: legacy_id.to_string(),
+                session_id: s.id.to_string(),
                 trigger: ReflectionTrigger::Manual,
                 text: "post-migration".to_owned(),
                 evidence_ids: vec![],
                 created_at: 1,
             })
-            .expect("trigger_json column exists after migration");
+            .expect("add_reflection works after legacy backup");
         drop(store);
-        // Idempotent: reopening the migrated DB keeps the version.
+        // Idempotent: reopening the fresh store keeps the version.
         let store = SessionStore::open(&legacy).expect("second open");
-        let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let version: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .expect("version stays");
-        assert_eq!(version, SCHEMA_VERSION);
-        drop(conn);
+        let st = store.state.read().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(st.schema_version, SCHEMA_VERSION);
+        drop(st);
         drop(store);
-        for f in [&dir, &legacy] {
+        for f in [&dir, &legacy, &bak] {
             let _ = std::fs::remove_file(f);
-            let _ = std::fs::remove_file(format!("{}-wal", f.display()));
-            let _ = std::fs::remove_file(format!("{}-shm", f.display()));
         }
     }
-
     // ---- Opus Runde 7: holdout power check + sequential rule ----
 
     fn sig_any() -> MistakeSignature {

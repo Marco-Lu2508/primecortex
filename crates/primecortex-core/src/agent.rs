@@ -3893,8 +3893,8 @@ async fn extract_profile_after_turn(
     let (Some(store), Some(provider)) = (profile_store, provider) else {
         return;
     };
-    // `Mutex<MemoryStore>`: the rusqlite connection inside is not
-    // `Sync`, so the raw store cannot sit in an `Arc` on the shared
+    // `Mutex<MemoryStore>`: the store holds its state behind a
+    // lock, so the raw store cannot sit in an `Arc` on the shared
     // Agent. Lock briefly per call below; a poisoned lock skips
     // extraction (best effort, never fails the turn).
     // NOTE: no FakeProvider fallback here (unlike reflection):

@@ -1157,6 +1157,15 @@ pub fn router(state: Arc<WebState>) -> Router {
         )
         .route("/api/terminal/ws/{id}", get(ws_terminal_handler))
         .route("/api/terminal/{id}", delete(kill_terminal_session_handler))
+        .route("/api/browser/sessions", get(list_browser_sessions_handler))
+        .route("/api/browser/open", post(open_browser_session_handler))
+        .route("/api/browser/navigate", post(navigate_browser_handler))
+        .route("/api/browser/action", post(action_browser_handler))
+        .route("/api/browser/frame/{id}", get(frame_browser_handler))
+        .route("/api/browser/mouse", post(mouse_browser_handler))
+        .route("/api/browser/key", post(key_browser_handler))
+        .route("/api/browser/ws/{id}", get(ws_browser_handler))
+        .route("/api/browser/{id}", delete(close_browser_session_handler))
         .route("/api/mcp", get(list_mcp_handler))
         .route("/api/mcp/install", post(install_mcp_preset_handler))
         .route("/api/mcp/add", post(add_custom_mcp_handler))
@@ -3840,6 +3849,262 @@ async fn kill_terminal_session_handler(
     let killed = primecortex_tools::web_kill_session(&id)
         .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
     Ok(Json(serde_json::json!({ "ok": true, "killed": killed })))
+}
+
+async fn list_browser_sessions_handler() -> Json<serde_json::Value> {
+    let chromium = primecortex_tools::web_browser_available();
+    let sessions = primecortex_tools::web_browser_list().await;
+    Json(serde_json::json!({
+        "available": chromium.is_some(),
+        "chromium_path": chromium,
+        "sessions": sessions,
+    }))
+}
+
+#[derive(Deserialize)]
+struct OpenBrowserBody {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default = "default_bw")]
+    width: u32,
+    #[serde(default = "default_bh")]
+    height: u32,
+}
+const fn default_bw() -> u32 {
+    1280
+}
+const fn default_bh() -> u32 {
+    800
+}
+
+async fn open_browser_session_handler(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<OpenBrowserBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let id = body
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "shared".to_owned());
+    let profile_dir = web_data_dir(&state).join("browser-profile").join(&id);
+    let info = primecortex_tools::web_browser_open(
+        &id,
+        body.url.as_deref(),
+        Some(&profile_dir),
+        body.width,
+        body.height,
+    )
+    .await
+    .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "session": info })))
+}
+
+#[derive(Deserialize)]
+struct NavigateBrowserBody {
+    id: String,
+    url: String,
+}
+
+async fn navigate_browser_handler(
+    Json(body): Json<NavigateBrowserBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let frame = primecortex_tools::web_browser_navigate(&body.id, &body.url)
+        .await
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "frame": frame })))
+}
+
+#[derive(Deserialize)]
+struct ActionBrowserBody {
+    id: String,
+    action: String,
+}
+
+async fn action_browser_handler(
+    Json(body): Json<ActionBrowserBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let frame = primecortex_tools::web_browser_action(&body.id, &body.action)
+        .await
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "frame": frame })))
+}
+
+async fn frame_browser_handler(
+    AxPath(id): AxPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let frame = primecortex_tools::web_browser_frame(&id)
+        .await
+        .map_err(|e| err_json(StatusCode::NOT_FOUND, &e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "frame": frame })))
+}
+
+#[derive(Deserialize)]
+struct MouseBrowserBody {
+    id: String,
+    kind: String,
+    x: f64,
+    y: f64,
+    #[serde(default = "default_mouse_btn")]
+    button: String,
+    #[serde(default = "default_click_cnt")]
+    click_count: u32,
+    #[serde(default)]
+    delta_x: f64,
+    #[serde(default)]
+    delta_y: f64,
+}
+fn default_mouse_btn() -> String {
+    "left".to_owned()
+}
+const fn default_click_cnt() -> u32 {
+    1
+}
+
+async fn mouse_browser_handler(
+    Json(body): Json<MouseBrowserBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    primecortex_tools::web_browser_mouse(
+        &body.id,
+        &body.kind,
+        body.x,
+        body.y,
+        &body.button,
+        body.click_count,
+        body.delta_x,
+        body.delta_y,
+    )
+    .await
+    .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct KeyBrowserBody {
+    id: String,
+    kind: String,
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    modifiers: u32,
+}
+
+async fn key_browser_handler(
+    Json(body): Json<KeyBrowserBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    primecortex_tools::web_browser_key(
+        &body.id,
+        &body.kind,
+        body.key.as_deref(),
+        body.code.as_deref(),
+        body.text.as_deref(),
+        body.modifiers,
+    )
+    .await
+    .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn ws_browser_handler(
+    AxPath(id): AxPath<String>,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    // Verify session exists before upgrading.
+    let _ = primecortex_tools::web_browser_frame(&id)
+        .await
+        .map_err(|e| err_json(StatusCode::NOT_FOUND, &e.to_string()))?;
+    Ok(ws.on_upgrade(move |socket| async move {
+        use axum::extract::ws::Message;
+        use futures::{SinkExt, StreamExt};
+        let (mut sender, mut receiver) = socket.split();
+        let (poke_tx, mut poke_rx) = tokio::sync::mpsc::channel::<()>(8);
+        let id_send = id.clone();
+        let send_task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(280));
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    Some(()) = poke_rx.recv() => {}
+                }
+                match primecortex_tools::web_browser_frame(&id_send).await {
+                    Ok(frame) => {
+                        let payload =
+                            serde_json::json!({ "type": "frame", "frame": frame }).to_string();
+                        if sender.send(Message::Text(payload.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        while let Some(Ok(msg)) = receiver.next().await {
+            match msg {
+                Message::Text(txt) => {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
+                        match val.get("type").and_then(|v| v.as_str()) {
+                            Some("mouse") => {
+                                let kind = val["kind"].as_str().unwrap_or("click");
+                                let x = val["x"].as_f64().unwrap_or(0.0);
+                                let y = val["y"].as_f64().unwrap_or(0.0);
+                                let btn = val["button"].as_str().unwrap_or("left");
+                                let cnt = u32::try_from(val["click_count"].as_u64().unwrap_or(1))
+                                    .unwrap_or(1);
+                                let dx = val["delta_x"].as_f64().unwrap_or(0.0);
+                                let dy = val["delta_y"].as_f64().unwrap_or(0.0);
+                                let _ = primecortex_tools::web_browser_mouse(
+                                    &id, kind, x, y, btn, cnt, dx, dy,
+                                )
+                                .await;
+                                let _ = poke_tx.try_send(());
+                            }
+                            Some("key") => {
+                                let kind = val["kind"].as_str().unwrap_or("keyDown");
+                                let key = val["key"].as_str();
+                                let code = val["code"].as_str();
+                                let text = val["text"].as_str();
+                                let mods = u32::try_from(val["modifiers"].as_u64().unwrap_or(0))
+                                    .unwrap_or(0);
+                                let _ = primecortex_tools::web_browser_key(
+                                    &id, kind, key, code, text, mods,
+                                )
+                                .await;
+                                let _ = poke_tx.try_send(());
+                            }
+                            Some("navigate") => {
+                                if let Some(u) = val["url"].as_str() {
+                                    let _ = primecortex_tools::web_browser_navigate(&id, u).await;
+                                    let _ = poke_tx.try_send(());
+                                }
+                            }
+                            Some("action") => {
+                                if let Some(a) = val["action"].as_str() {
+                                    let _ = primecortex_tools::web_browser_action(&id, a).await;
+                                    let _ = poke_tx.try_send(());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+        send_task.abort();
+    }))
+}
+
+async fn close_browser_session_handler(
+    AxPath(id): AxPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let closed = primecortex_tools::web_browser_close(&id)
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "closed": closed })))
 }
 
 async fn fetch_provider_models(

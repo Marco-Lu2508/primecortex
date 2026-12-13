@@ -1,6 +1,6 @@
 //! Knowledge-graph edges: `supports|contradicts|supersedes|derived_from|extends`.
 //!
-//! Edges live in their own table so graph traversal stays cheap SQL instead
+//! Edges live in their own records so graph traversal stays cheap instead
 //! of a second store. The relation vocabulary is fixed on purpose (Blueprint
 //! §2.5): free-form relations would fragment the graph before it exists.
 

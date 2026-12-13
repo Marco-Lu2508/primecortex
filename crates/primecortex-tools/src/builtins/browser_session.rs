@@ -40,11 +40,49 @@ pub const STEALTH_INIT_SCRIPT: &str = r#"
   try {
     Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
     Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
-    Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
-    if (!window.chrome) { window.chrome = { runtime: {} }; }
+    Object.defineProperty(navigator, 'plugins', { get: () => [
+      { name: 'Chrome PDF Plugin', filename: 'internal-pdf-viewer' },
+      { name: 'Chrome PDF Viewer', filename: 'mhjfbmdgcfjbbpaeojofohoefgiehjai' },
+      { name: 'Native Client', filename: 'internal-nacl-plugin' }
+    ] });
+    Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 8 });
+    Object.defineProperty(navigator, 'deviceMemory', { get: () => 8 });
+    if (!window.chrome) { window.chrome = { runtime: {}, app: {} }; }
+    const origQuery = window.navigator.permissions?.query;
+    if (origQuery) {
+      window.navigator.permissions.query = (p) =>
+        p.name === 'notifications'
+          ? Promise.resolve({ state: Notification.permission })
+          : origQuery.call(window.navigator.permissions, p);
+    }
   } catch (_) {}
 })();
 "#;
+
+/// Realistic non-headless Chrome User-Agent so sites treat the shared browser like a normal desktop browser.
+const HUMAN_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/// Public summary of a live browser session (shared across agent tools and web UI).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BrowserSessionInfo {
+    pub id: String,
+    pub owner: String,
+    pub url: String,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+    pub persistent_profile: bool,
+}
+
+/// Live viewport JPEG frame + metadata streamed to the Web UI.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BrowserFrame {
+    pub jpeg_base64: String,
+    pub url: String,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+}
 
 /// Interactive Accessibility-Tree element reference returned by `browser.snapshot`.
 #[derive(Debug, Clone)]
@@ -61,6 +99,8 @@ struct BrowserSession {
     ws: CdpWs,
     next_id: u64,
     ephemeral_dir: Option<PathBuf>,
+    width: u32,
+    height: u32,
     refs: HashMap<String, AxRef>,
 }
 
@@ -177,15 +217,397 @@ fn get_owned_session(
     let table = sessions_table()
         .lock()
         .map_err(|_| PrimeCortexError::Tool("browser sessions lock poisoned".into()))?;
-    let Some(s) = table.get(key) else {
+    // Allow seamless human -> agent hand-off: if the agent's own session id isn't open,
+    // fall back to the shared human-authenticated browser session ("shared") or any single active session.
+    let found = table.get(key).or_else(|| table.get("shared")).or_else(|| {
+        if table.len() == 1 {
+            table.values().next()
+        } else {
+            None
+        }
+    });
+    let Some(s) = found else {
         return Err(PrimeCortexError::NotFound(format!(
-            "browser session {key:?} not found (call browser.open first)"
+            "browser session {key:?} not found (open one via browser.open or Workspace -> Live Browser)"
         )));
     };
     let s_clone = Arc::clone(s);
     drop(table);
     let _ = ctx;
     Ok(s_clone)
+}
+
+/// Check if a local Chromium/Chrome binary is available for Live Browser sessions.
+#[must_use]
+pub fn web_browser_available() -> Option<String> {
+    find_chromium_binary()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// List all live browser sessions (both human web UI and agent-opened sessions).
+pub async fn web_browser_list() -> Vec<BrowserSessionInfo> {
+    let entries: Vec<(String, Arc<tokio::sync::Mutex<BrowserSession>>)> = {
+        let Ok(table) = sessions_table().lock() else {
+            return Vec::new();
+        };
+        table
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect()
+    };
+    let mut out = Vec::with_capacity(entries.len());
+    for (id, arc) in entries {
+        let mut s = arc.lock().await;
+        let url = eval_string(&mut s, "location.href")
+            .await
+            .unwrap_or_default();
+        let title = eval_string(&mut s, "document.title")
+            .await
+            .unwrap_or_default();
+        out.push(BrowserSessionInfo {
+            id,
+            owner: s.owner.clone(),
+            url,
+            title,
+            width: s.width,
+            height: s.height,
+            persistent_profile: s.ephemeral_dir.is_none(),
+        });
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+/// Open (or reuse) a shared Human + Agent stealth Chromium session from the Web UI.
+/// Uses a persistent `profile_dir` so logins, cookies, and sessions survive restarts.
+pub async fn web_browser_open(
+    id: &str,
+    initial_url: Option<&str>,
+    profile_dir: Option<&std::path::Path>,
+    width: u32,
+    height: u32,
+) -> Result<BrowserSessionInfo> {
+    let w = width.clamp(640, 1920);
+    let h = height.clamp(480, 1200);
+    if let Some(existing) = {
+        sessions_table()
+            .lock()
+            .ok()
+            .and_then(|t| t.get(id).cloned())
+    } {
+        let mut s = existing.lock().await;
+        if let Some(u) = initial_url.map(str::trim).filter(|u| !u.is_empty()) {
+            let _ = s
+                .cdp("Page.navigate", serde_json::json!({ "url": u }))
+                .await;
+        }
+        let url = eval_string(&mut s, "location.href")
+            .await
+            .unwrap_or_default();
+        let title = eval_string(&mut s, "document.title")
+            .await
+            .unwrap_or_default();
+        return Ok(BrowserSessionInfo {
+            id: id.to_owned(),
+            owner: s.owner.clone(),
+            url,
+            title,
+            width: s.width,
+            height: s.height,
+            persistent_profile: s.ephemeral_dir.is_none(),
+        });
+    }
+
+    let chromium = find_chromium_binary()?;
+    let port = free_port().await?;
+    let (profile_path, ephemeral_dir) = if let Some(dir) = profile_dir {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| PrimeCortexError::Tool(format!("browser mkdir profile: {e}")))?;
+        (dir.to_path_buf(), None)
+    } else {
+        let dir = std::env::temp_dir().join(format!(
+            "primecortex-web-browser-{}-{port}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| PrimeCortexError::Tool(format!("browser mkdir temp profile: {e}")))?;
+        (dir.clone(), Some(dir))
+    };
+
+    let chromium_str = chromium.to_string_lossy().into_owned();
+    let mut argv = chromium_argv(&chromium_str, port, &profile_path);
+    argv.push("--disable-blink-features=AutomationControlled".to_owned());
+    argv.push(format!("--window-size={w},{h}"));
+    argv.push(format!("--user-agent={HUMAN_USER_AGENT}"));
+
+    let mut cmd = Command::new(&chromium);
+    cmd.args(&argv)
+        .env_clear()
+        .envs(chromium_env(&profile_path))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let child = cmd.spawn().map_err(|e| {
+        PrimeCortexError::Tool(format!(
+            "live browser failed to spawn {}: {e}",
+            chromium.display()
+        ))
+    })?;
+
+    let ws_url = discover_page(port, Duration::from_secs(12)).await?;
+    let (ws, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .map_err(|e| PrimeCortexError::Tool(format!("live browser ws connect: {e}")))?;
+
+    let mut sess = BrowserSession {
+        owner: "shared".to_owned(),
+        child,
+        ws,
+        next_id: 0,
+        ephemeral_dir,
+        width: w,
+        height: h,
+        refs: HashMap::new(),
+    };
+    let _ = sess.cdp("Page.enable", serde_json::json!({})).await;
+    let _ = sess.cdp("Runtime.enable", serde_json::json!({})).await;
+    let _ = sess.cdp("DOM.enable", serde_json::json!({})).await;
+    let _ = sess
+        .cdp("Accessibility.enable", serde_json::json!({}))
+        .await;
+    let _ = sess
+        .cdp(
+            "Emulation.setDeviceMetricsOverride",
+            serde_json::json!({
+                "width": w,
+                "height": h,
+                "deviceScaleFactor": 1,
+                "mobile": false
+            }),
+        )
+        .await;
+    let _ = sess
+        .cdp(
+            "Emulation.setUserAgentOverride",
+            serde_json::json!({
+                "userAgent": HUMAN_USER_AGENT,
+                "acceptLanguage": "en-US,en;q=0.9,de;q=0.8",
+                "platform": "Linux x86_64"
+            }),
+        )
+        .await;
+    let _ = sess
+        .cdp(
+            "Page.addScriptToEvaluateOnNewDocument",
+            serde_json::json!({ "source": STEALTH_INIT_SCRIPT }),
+        )
+        .await;
+
+    let start_url = initial_url
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .unwrap_or("https://example.com");
+    let _ = sess
+        .cdp("Page.navigate", serde_json::json!({ "url": start_url }))
+        .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let url = eval_string(&mut sess, "location.href")
+        .await
+        .unwrap_or_else(|| start_url.to_owned());
+    let title = eval_string(&mut sess, "document.title")
+        .await
+        .unwrap_or_default();
+    let info = BrowserSessionInfo {
+        id: id.to_owned(),
+        owner: "shared".to_owned(),
+        url,
+        title,
+        width: w,
+        height: h,
+        persistent_profile: sess.ephemeral_dir.is_none(),
+    };
+    if let Ok(mut table) = sessions_table().lock() {
+        table.insert(id.to_owned(), Arc::new(tokio::sync::Mutex::new(sess)));
+    }
+    Ok(info)
+}
+
+fn lookup_web_browser(id: &str) -> Result<Arc<tokio::sync::Mutex<BrowserSession>>> {
+    let table = sessions_table()
+        .lock()
+        .map_err(|_| PrimeCortexError::Tool("browser sessions lock poisoned".into()))?;
+    table
+        .get(id)
+        .cloned()
+        .ok_or_else(|| PrimeCortexError::NotFound(format!("browser session {id:?} not found")))
+}
+
+/// Capture a fresh live viewport JPEG frame + current URL/title from a session.
+pub async fn web_browser_frame(id: &str) -> Result<BrowserFrame> {
+    let arc = lookup_web_browser(id)?;
+    let mut s = arc.lock().await;
+    let shot = s
+        .cdp(
+            "Page.captureScreenshot",
+            serde_json::json!({ "format": "jpeg", "quality": 75 }),
+        )
+        .await?;
+    let jpeg_base64 = shot
+        .get("data")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let url = eval_string(&mut s, "location.href")
+        .await
+        .unwrap_or_default();
+    let title = eval_string(&mut s, "document.title")
+        .await
+        .unwrap_or_default();
+    Ok(BrowserFrame {
+        jpeg_base64,
+        url,
+        title,
+        width: s.width,
+        height: s.height,
+    })
+}
+
+/// Navigate a live shared browser session to a URL (adds `https://` if missing).
+pub async fn web_browser_navigate(id: &str, raw_url: &str) -> Result<BrowserFrame> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err(PrimeCortexError::InvalidInput("url is required".into()));
+    }
+    let normalized = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_owned()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let arc = lookup_web_browser(id)?;
+    {
+        let mut s = arc.lock().await;
+        s.cdp("Page.navigate", serde_json::json!({ "url": normalized }))
+            .await?;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    web_browser_frame(id).await
+}
+
+/// Run browser navigation controls (`back`, `forward`, `reload`).
+pub async fn web_browser_action(id: &str, action: &str) -> Result<BrowserFrame> {
+    let arc = lookup_web_browser(id)?;
+    {
+        let mut s = arc.lock().await;
+        match action {
+            "back" => {
+                let _ = eval_string(&mut s, "history.back(); ''").await;
+            }
+            "forward" => {
+                let _ = eval_string(&mut s, "history.forward(); ''").await;
+            }
+            "reload" => {
+                let _ = s.cdp("Page.reload", serde_json::json!({})).await;
+            }
+            other => {
+                return Err(PrimeCortexError::InvalidInput(format!(
+                    "unknown browser action {other:?} (use back|forward|reload)"
+                )));
+            }
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    web_browser_frame(id).await
+}
+
+/// Dispatch a real human mouse event (`mousePressed`, `mouseReleased`, `mouseMoved`, `mouseWheel`, or `click`).
+#[allow(clippy::too_many_arguments)]
+pub async fn web_browser_mouse(
+    id: &str,
+    kind: &str,
+    x: f64,
+    y: f64,
+    button: &str,
+    click_count: u32,
+    delta_x: f64,
+    delta_y: f64,
+) -> Result<()> {
+    let arc = lookup_web_browser(id)?;
+    let mut s = arc.lock().await;
+    if kind == "click" {
+        for ev in ["mouseMoved", "mousePressed", "mouseReleased"] {
+            let _ = s
+                .cdp(
+                    "Input.dispatchMouseEvent",
+                    serde_json::json!({
+                        "type": ev,
+                        "x": x,
+                        "y": y,
+                        "button": button,
+                        "clickCount": click_count.max(1)
+                    }),
+                )
+                .await;
+        }
+        return Ok(());
+    }
+    let mut params = serde_json::json!({
+        "type": kind,
+        "x": x,
+        "y": y,
+        "button": button,
+        "clickCount": click_count.max(1)
+    });
+    if kind == "mouseWheel" {
+        params["deltaX"] = serde_json::json!(delta_x);
+        params["deltaY"] = serde_json::json!(delta_y);
+    }
+    s.cdp("Input.dispatchMouseEvent", params).await?;
+    Ok(())
+}
+
+/// Dispatch a real human keyboard event (`keyDown`, `keyUp`, `char`, or `text`).
+pub async fn web_browser_key(
+    id: &str,
+    kind: &str,
+    key: Option<&str>,
+    code: Option<&str>,
+    text: Option<&str>,
+    modifiers: u32,
+) -> Result<()> {
+    let arc = lookup_web_browser(id)?;
+    let mut s = arc.lock().await;
+    if kind == "text" {
+        if let Some(t) = text.filter(|t| !t.is_empty()) {
+            s.cdp("Input.insertText", serde_json::json!({ "text": t }))
+                .await?;
+        }
+        return Ok(());
+    }
+    let mut params = serde_json::json!({
+        "type": kind,
+        "modifiers": modifiers
+    });
+    if let Some(k) = key {
+        params["key"] = serde_json::json!(k);
+    }
+    if let Some(c) = code {
+        params["code"] = serde_json::json!(c);
+    }
+    if let Some(t) = text {
+        params["text"] = serde_json::json!(t);
+    }
+    s.cdp("Input.dispatchKeyEvent", params).await?;
+    Ok(())
+}
+
+/// Close and terminate a live shared browser session.
+pub fn web_browser_close(id: &str) -> Result<bool> {
+    let mut table = sessions_table()
+        .lock()
+        .map_err(|_| PrimeCortexError::Tool("browser sessions lock poisoned".into()))?;
+    Ok(table.remove(id).is_some())
 }
 
 /// `browser.open` — launch a persistent stealth Rust-CDP Chromium session.
@@ -274,6 +696,8 @@ impl Tool for BrowserOpenTool {
             ws,
             next_id: 0,
             ephemeral_dir,
+            width: 1280,
+            height: 800,
             refs: HashMap::new(),
         };
         let _ = sess.cdp("Page.enable", serde_json::json!({})).await;

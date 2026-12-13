@@ -81,10 +81,6 @@ tokio-tungstenite = "=0.30.0"
 chrono-tz = "0.10.4"
 # CancellationToken for wave/ACP cancel propagation (orchestrate)
 tokio-util = "0.7.20"
-# SQLite sessions (bundled, same pin as primecortex-memory; local-first store)
-# rusqlite 0.41 needs rustc 1.89 and bundles libsqlite3-sys with SQLite >= 3.54
-# (fixes RUSTSEC-2026-0459) — see docs/MSRV-UPGRADE.md.
-rusqlite = { version = "0.41", features = ["bundled"] }
 # TUI (primecortex-cli `tui`): crates.io latest ratatui 0.30.2 needs rustc 1.88;
 # workspace MSRV raised to 1.89 together with this pin.
 ratatui = "0.30"

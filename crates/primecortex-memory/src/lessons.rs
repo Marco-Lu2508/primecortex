@@ -7,23 +7,20 @@
 //! decides per injection whether probation lessons are eligible (see
 //! [`ScopeOptions::include_probation`]).
 //!
-//! ## Schema decision: dedicated `lessons` table (not tags)
+//! ## Schema decision: dedicated lesson records (not tags)
 //!
-//! Lessons live in their own `lessons` table on the same SQLite file as
-//! [`crate::store::MemoryStore`], created additively with
-//! `CREATE TABLE IF NOT EXISTS` (the `memory_entries` schema and
-//! `PRAGMA user_version` are untouched — a version-1 database gains the
-//! table on next `open`, a fresh database gets it in the legacy
-//! migration). A dedicated table — rather than encoding lessons as
+//! Lessons live in their own records inside the same pure-Rust store
+//! file as [`crate::store::MemoryStore`] (the engine's `lessons` map).
+//! Dedicated records — rather than encoding lessons as
 //! tagged `memory_entries` rows like the playbook does — because
 //! lessons carry structured, queryable state the ranking and pruning
-//! rules need in SQL: attribution counters (`helpful`/`harmful`/
-//! `injections`) that must update atomically, a normalized
-//! `error_signature` column, a `scope_glob`, trigger, provenance and
-//! probation. Encoding counters in entry-text suffixes (playbook
-//! style) would force read-modify-write parsing on every outcome and
-//! make scope/error scans parse text; the table keeps every hot path
-//! a typed row operation and leaves `memory_entries` recall untouched.
+//! rules need: attribution counters (`helpful`/`harmful`/`injections`)
+//! that must update atomically, a normalized `error_signature`, a
+//! `scope_glob`, trigger, provenance and probation. Encoding counters
+//! in entry-text suffixes (playbook style) would force read-modify-
+//! write parsing on every outcome and make scope/error scans parse
+//! text; dedicated records keep every hot path a typed map operation
+//! and leave memory-entry recall untouched.
 //!
 //! ## Write gate (Q6.7)
 //!
@@ -66,8 +63,7 @@
 //! ## Force (pc24 forced placebo)
 //!
 //! [`Lesson::force`] (additive, `#[serde(default)]` = `false` for
-//! pre-existing serialized lessons; DB column `force` added by
-//! [`ensure_lesson_force_column`] for pre-existing tables) marks a
+//! pre-existing serialized lessons) marks a
 //! lesson that retrieval must return **unfiltered by scope and
 //! probation**: a force lesson matches every
 //! [`MemoryStore::lessons_for_scope`] path (its `scope_glob` is
@@ -96,14 +92,13 @@
 //! [`MemoryStore::upsert_lesson`] admits them through the
 //! `sub_trajectory` flag instead. The flag is provenance, not
 //! content: it does not ride [`lesson_content_hash`] (unlike
-//! `force`, it changes no retrieval semantics) and pre-pc27 rows
-//! read back `false` via the column default.
+//! `force`, it changes no retrieval semantics) and pre-pc27 records
+//! read back `false` via the serde default.
 
 use crate::expel::normalize_error_string;
 use crate::rank::recency_score;
-use crate::store::{MemoryStore, storage};
+use crate::store::MemoryStore;
 use primecortex_types::{PrimeCortexError, Result};
-use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -128,36 +123,6 @@ pub const LESSON_ERROR_NEAR_JACCARD: f64 = 0.6;
 pub const LESSON_RECENCY_WEIGHT: f32 = 0.1;
 /// Half-life (seconds) of the recency term in [`Lesson::rank_score`].
 pub const LESSON_RECENCY_HALF_LIFE_SECS: i64 = 30 * 24 * 60 * 60;
-
-/// `lessons` table DDL (additive, idempotent). Created by
-/// `MemoryStore::open` on both the legacy-migration and the
-/// current-version fast path, so pre-existing version-1 databases gain
-/// the table without a schema-version bump or any change to
-/// `memory_entries`.
-pub(crate) const LESSONS_SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS lessons (
-    id TEXT PRIMARY KEY,
-    text TEXT NOT NULL,
-    scope_glob TEXT NOT NULL DEFAULT '',
-    trigger TEXT NOT NULL DEFAULT 'task_start',
-    error_signature TEXT,
-    trace_ref TEXT NOT NULL DEFAULT '',
-    source_session TEXT NOT NULL DEFAULT '',
-    verified_outcome INTEGER NOT NULL DEFAULT 0,
-    provenance_created_at INTEGER NOT NULL DEFAULT 0,
-    helpful INTEGER NOT NULL DEFAULT 0,
-    harmful INTEGER NOT NULL DEFAULT 0,
-    injections INTEGER NOT NULL DEFAULT 0,
-    probation INTEGER NOT NULL DEFAULT 1,
-    force INTEGER NOT NULL DEFAULT 0,
-    sub_trajectory INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL,
-    last_used_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_lessons_scope ON lessons (scope_glob);
-CREATE INDEX IF NOT EXISTS idx_lessons_error ON lessons (error_signature);
-CREATE INDEX IF NOT EXISTS idx_lessons_last_used ON lessons (last_used_at);
-";
 
 /// When a lesson becomes eligible for retrieval (Q6.5/Q6.6 triggers).
 /// Stored as `task_start` / `first_touch` / `on_failure`.
@@ -199,7 +164,7 @@ impl LessonTrigger {
 /// Store mode for the lesson store (Opus Runde 3, Punkte 1+5):
 /// frozen-store test arms must not let a test run write back into the
 /// store it reads. The mode lives beside the lessons (not in the
-/// profile/memory-entry paths, which share the same SQLite file but
+/// profile/memory-entry paths, which share the same store file but
 /// are a different surface) and is enforced by the agent loop:
 ///
 /// - [`Off`](Self::Off): no lesson injection, no lesson writes, no
@@ -591,103 +556,11 @@ fn generate_lesson_id(text: &str) -> String {
     format!("lesson-{nanos:x}-{seq:x}-{:x}", hasher.finish())
 }
 
-fn row_to_lesson(row: &rusqlite::Row<'_>) -> rusqlite::Result<Lesson> {
-    Ok(Lesson {
-        id: row.get(0)?,
-        text: row.get(1)?,
-        scope_glob: row.get(2)?,
-        trigger: LessonTrigger::parse(&row.get::<_, String>(3)?),
-        error_signature: row.get(4)?,
-        provenance: LessonProvenance {
-            trace_ref: row.get(5)?,
-            source_session: row.get(6)?,
-            verified_outcome: row.get::<_, i64>(7)? != 0,
-            created_at: row.get(8)?,
-            sub_trajectory: row.get::<_, i64>(16)? != 0,
-        },
-        helpful: row.get(9)?,
-        harmful: row.get(10)?,
-        injections: row.get(11)?,
-        probation: row.get::<_, i64>(12)? != 0,
-        force: row.get::<_, i64>(15)? != 0,
-        created_at: row.get(13)?,
-        last_used_at: row.get(14)?,
-    })
-}
-
-const LESSON_COLUMNS: &str = "id, text, scope_glob, trigger, error_signature, \
-    trace_ref, source_session, verified_outcome, provenance_created_at, \
-    helpful, harmful, injections, probation, created_at, last_used_at, force, sub_trajectory";
-
-/// Add the pc24 `force` column to a pre-existing `lessons` table that
-/// predates it (existing rows read back `force = false` via the
-/// column default). `CREATE TABLE IF NOT EXISTS` in
-/// [`LESSONS_SCHEMA`] cannot extend an existing table, and
-/// `store.rs` (outside this task's file scope) applies that schema on
-/// open — so the column is ensured here, at first lessons-table
-/// access, using the same `PRAGMA table_info` discovery as
-/// `store.rs::ensure_columns` (never trial-and-error ALTERs). A
-/// missing table (empty `table_info`) is left alone: the schema
-/// batch on open creates it with the column. Idempotent.
-pub(crate) fn ensure_lesson_force_column(conn: &Connection) -> Result<()> {
-    use std::collections::HashSet;
-    let mut stmt = conn
-        .prepare("PRAGMA table_info(lessons)")
-        .map_err(storage)?;
-    let cols: HashSet<String> = stmt
-        .query_map([], |r| r.get::<_, String>(1))
-        .map_err(storage)?
-        .collect::<std::result::Result<_, _>>()
-        .map_err(storage)?;
-    drop(stmt);
-    if !cols.is_empty() && !cols.contains("force") {
-        conn.execute(
-            "ALTER TABLE lessons ADD COLUMN force INTEGER NOT NULL DEFAULT 0",
-            [],
-        )
-        .map_err(storage)?;
-    }
-    Ok(())
-}
-
-/// Add the pc27 `sub_trajectory` provenance column to a pre-existing
-/// `lessons` table that predates it (existing rows read back
-/// `sub_trajectory = false` via the column default). Same
-/// idempotent `PRAGMA table_info` discovery as
-/// [`ensure_lesson_force_column`]; a missing table is left alone:
-/// the schema batch on open creates it with the column.
-pub(crate) fn ensure_lesson_sub_trajectory_column(conn: &Connection) -> Result<()> {
-    use std::collections::HashSet;
-    let mut stmt = conn
-        .prepare("PRAGMA table_info(lessons)")
-        .map_err(storage)?;
-    let cols: HashSet<String> = stmt
-        .query_map([], |r| r.get::<_, String>(1))
-        .map_err(storage)?
-        .collect::<std::result::Result<_, _>>()
-        .map_err(storage)?;
-    drop(stmt);
-    if !cols.is_empty() && !cols.contains("sub_trajectory") {
-        conn.execute(
-            "ALTER TABLE lessons ADD COLUMN sub_trajectory INTEGER NOT NULL DEFAULT 0",
-            [],
-        )
-        .map_err(storage)?;
-    }
-    Ok(())
-}
-
-fn load_all_lessons(conn: &Connection) -> Result<Vec<Lesson>> {
-    ensure_lesson_force_column(conn)?;
-    ensure_lesson_sub_trajectory_column(conn)?;
-    let sql = format!("SELECT {LESSON_COLUMNS} FROM lessons ORDER BY id");
-    let mut stmt = conn.prepare(&sql).map_err(storage)?;
-    let rows = stmt.query_map([], row_to_lesson).map_err(storage)?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r.map_err(storage)?);
-    }
-    Ok(out)
+/// All stored lessons (id order), after the freshness check.
+fn load_all_lessons(store: &MemoryStore) -> Result<Vec<Lesson>> {
+    store.ensure_fresh()?;
+    let guard = store.read_inner()?;
+    Ok(guard.state.lessons.values().cloned().collect())
 }
 
 /// Normalize a candidate path for glob matching: forward slashes, no
@@ -838,49 +711,41 @@ impl MemoryStore {
         } else {
             lesson.id.clone()
         };
-        let trigger = lesson.trigger.as_str();
-        ensure_lesson_force_column(self.conn())?;
-        ensure_lesson_sub_trajectory_column(self.conn())?;
-        self.with_tx(|conn| {
-            // (probation, created_at, last_used_at) of an existing row.
-            let existing: Option<(i64, i64, i64)> = conn
-                .query_row(
-                    "SELECT probation, created_at, last_used_at FROM lessons WHERE id = ?1",
-                    params![id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()
-                .map_err(storage)?;
-            match existing {
-                Some((probation, created_at, last_used_at)) => {
+        self.with_tx(|| {
+            let mut guard = self.write_inner()?;
+            let state = &mut guard.state;
+            match state.lessons.get(&id) {
+                Some(existing) => {
+                    // Replace: content fields (text/timestamps rules as
+                    // before) move; counters/probation/created_at are
+                    // store-owned and preserved.
                     let new_last_used = if lesson.last_used_at != 0 {
                         lesson.last_used_at
                     } else {
-                        last_used_at
+                        existing.last_used_at
                     };
-                    conn.execute(
-                        "UPDATE lessons SET text = ?1, scope_glob = ?2, trigger = ?3, \
-                         error_signature = ?4, trace_ref = ?5, source_session = ?6, \
-                         verified_outcome = ?7, provenance_created_at = ?8, last_used_at = ?9, \
-                         force = ?10, sub_trajectory = ?11 \
-                         WHERE id = ?12",
-                        params![
-                            lesson.text,
-                            scope_glob,
-                            trigger,
-                            error_signature,
-                            lesson.provenance.trace_ref,
-                            lesson.provenance.source_session,
-                            i64::from(lesson.provenance.verified_outcome),
-                            lesson.provenance.created_at,
-                            new_last_used,
-                            i64::from(lesson.force),
-                            i64::from(lesson.provenance.sub_trajectory),
-                            id,
-                        ],
-                    )
-                    .map_err(storage)?;
-                    let _ = (probation, created_at); // preserved, not rewritten
+                    let created_at = existing.created_at;
+                    let probation = existing.probation;
+                    let (helpful, harmful, injections) =
+                        (existing.helpful, existing.harmful, existing.injections);
+                    state.lessons.insert(
+                        id.clone(),
+                        Lesson {
+                            id: id.clone(),
+                            text: lesson.text.clone(),
+                            scope_glob: scope_glob.clone(),
+                            trigger: lesson.trigger,
+                            error_signature: error_signature.clone(),
+                            provenance: lesson.provenance.clone(),
+                            helpful,
+                            harmful,
+                            injections,
+                            probation,
+                            force: lesson.force,
+                            created_at,
+                            last_used_at: new_last_used,
+                        },
+                    );
                 }
                 None => {
                     let created_eff = if lesson.created_at != 0 {
@@ -900,28 +765,26 @@ impl MemoryStore {
                     } else {
                         created_eff
                     };
-                    conn.execute(
-                        &format!(
-                            "INSERT INTO lessons ({LESSON_COLUMNS}) \
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 0, 0, 1, ?10, ?11, ?12, ?13)"
-                        ),
-                        params![
-                            id,
-                            lesson.text,
-                            scope_glob,
-                            trigger,
-                            error_signature,
-                            lesson.provenance.trace_ref,
-                            lesson.provenance.source_session,
-                            i64::from(lesson.provenance.verified_outcome),
-                            provenance_created,
-                            created_eff,
-                            last_used,
-                            i64::from(lesson.force),
-                            i64::from(lesson.provenance.sub_trajectory),
-                        ],
-                    )
-                    .map_err(storage)?;
+                    let mut provenance = lesson.provenance.clone();
+                    provenance.created_at = provenance_created;
+                    state.lessons.insert(
+                        id.clone(),
+                        Lesson {
+                            id: id.clone(),
+                            text: lesson.text.clone(),
+                            scope_glob: scope_glob.clone(),
+                            trigger: lesson.trigger,
+                            error_signature: error_signature.clone(),
+                            provenance,
+                            helpful: 0,
+                            harmful: 0,
+                            injections: 0,
+                            probation: true,
+                            force: lesson.force,
+                            created_at: created_eff,
+                            last_used_at: last_used,
+                        },
+                    );
                 }
             }
             Ok(id.clone())
@@ -930,15 +793,9 @@ impl MemoryStore {
 
     /// Fetch one lesson by id.
     pub fn get_lesson(&self, id: &str) -> Result<Option<Lesson>> {
-        ensure_lesson_force_column(self.conn())?;
-        ensure_lesson_sub_trajectory_column(self.conn())?;
-        let sql = format!("SELECT {LESSON_COLUMNS} FROM lessons WHERE id = ?1");
-        let row = self
-            .conn()
-            .query_row(&sql, params![id], row_to_lesson)
-            .optional()
-            .map_err(storage)?;
-        Ok(row)
+        self.ensure_fresh()?;
+        let guard = self.read_inner()?;
+        Ok(guard.state.lessons.get(id).cloned())
     }
 
     /// All lessons whose `scope_glob` matches `path` (empty/global
@@ -963,7 +820,7 @@ impl MemoryStore {
     /// ranked result, force lessons included.
     pub fn lessons_for_scope_opts(&self, path: &str, opts: &ScopeOptions) -> Result<Vec<Lesson>> {
         let now = chrono::Utc::now().timestamp();
-        let mut matched: Vec<Lesson> = load_all_lessons(self.conn())?
+        let mut matched: Vec<Lesson> = load_all_lessons(self)?
             .into_iter()
             .filter(|l| l.force || scope_matches(&l.scope_glob, path))
             .filter(|l| l.force || opts.include_probation || !l.probation)
@@ -1010,7 +867,7 @@ impl MemoryStore {
         let now = chrono::Utc::now().timestamp();
         let query_tokens = error_tokens(&query);
         let mut hits: Vec<(u8, f64, Lesson)> = Vec::new();
-        for lesson in load_all_lessons(self.conn())? {
+        for lesson in load_all_lessons(self)? {
             let Some(stored) = &lesson.error_signature else {
                 if lesson.force {
                     hits.push((2, 0.0, lesson));
@@ -1062,55 +919,24 @@ impl MemoryStore {
         task_passed: bool,
     ) -> Result<Lesson> {
         let now = chrono::Utc::now().timestamp();
-        ensure_lesson_force_column(self.conn())?;
-        ensure_lesson_sub_trajectory_column(self.conn())?;
-        self.with_tx(|conn| {
-            let current: Option<(String, i64, i64, i64, i64)> = conn
-                .query_row(
-                    "SELECT id, helpful, harmful, injections, probation \
-                     FROM lessons WHERE id = ?1",
-                    params![lesson_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                )
-                .optional()
-                .map_err(storage)?;
-            let Some((id, helpful, harmful, injections, probation)) = current else {
+        self.with_tx(|| {
+            let mut guard = self.write_inner()?;
+            let Some(current) = guard.state.lessons.get_mut(lesson_id) else {
                 return Err(PrimeCortexError::NotFound(format!(
                     "lesson not found: {lesson_id}"
                 )));
             };
-            let new_helpful = helpful + i64::from(followed && task_passed);
-            let new_harmful = harmful + i64::from(followed && !task_passed);
-            let new_injections = injections + 1;
-            let new_probation = if probation != 0
-                && new_injections >= LESSON_PROBATION_MIN_INJECTIONS
-                && new_helpful > new_harmful
+            current.helpful += i64::from(followed && task_passed);
+            current.harmful += i64::from(followed && !task_passed);
+            current.injections += 1;
+            if current.probation
+                && current.injections >= LESSON_PROBATION_MIN_INJECTIONS
+                && current.helpful > current.harmful
             {
-                0
-            } else {
-                probation
-            };
-            conn.execute(
-                "UPDATE lessons SET helpful = ?1, harmful = ?2, injections = ?3, \
-                 probation = ?4, last_used_at = ?5 WHERE id = ?6",
-                params![
-                    new_helpful,
-                    new_harmful,
-                    new_injections,
-                    new_probation,
-                    now,
-                    id,
-                ],
-            )
-            .map_err(storage)?;
-            let sql = format!("SELECT {LESSON_COLUMNS} FROM lessons WHERE id = ?1");
-            let updated: Option<Lesson> = conn
-                .query_row(&sql, params![id], row_to_lesson)
-                .optional()
-                .map_err(storage)?;
-            updated.ok_or_else(|| {
-                PrimeCortexError::NotFound(format!("lesson vanished mid-update: {id}"))
-            })
+                current.probation = false;
+            }
+            current.last_used_at = now;
+            Ok(current.clone())
         })
     }
 
@@ -1135,7 +961,7 @@ impl MemoryStore {
     /// fn for the exact preimage). Equal stores hash equal across
     /// processes; any content/counter change flips the hash.
     pub fn lesson_store_snapshot_hash(&self) -> Result<String> {
-        let lessons = load_all_lessons(self.conn())?;
+        let lessons = load_all_lessons(self)?;
         Ok(lesson_store_snapshot_hash(&lessons))
     }
 
@@ -1158,16 +984,14 @@ impl MemoryStore {
     /// injection count. Returns how many lessons were deleted.
     pub fn prune_lessons_at(&self, now: i64) -> Result<usize> {
         let cutoff = now - LESSON_TTL_SECS;
-        self.with_tx(|conn| {
-            let n = conn
-                .execute(
-                    "DELETE FROM lessons \
-                     WHERE (injections >= ?1 AND harmful > helpful) \
-                        OR (injections = 0 AND last_used_at < ?2)",
-                    params![LESSON_PRUNE_MIN_INJECTIONS, cutoff],
-                )
-                .map_err(storage)?;
-            Ok(n)
+        self.with_tx(|| {
+            let mut guard = self.write_inner()?;
+            let before = guard.state.lessons.len();
+            guard.state.lessons.retain(|_, l| {
+                !((l.injections >= LESSON_PRUNE_MIN_INJECTIONS && l.harmful > l.helpful)
+                    || (l.injections == 0 && l.last_used_at < cutoff))
+            });
+            Ok(before - guard.state.lessons.len())
         })
     }
 }
@@ -1903,53 +1727,34 @@ mod tests {
     }
 
     #[test]
-    fn old_schema_lessons_table_gains_force_column_on_open() {
-        let dir =
-            std::env::temp_dir().join(format!("pc24-old-lessons-schema-{}", std::process::id()));
+    fn legacy_lessons_without_force_key_default_false_on_open() {
+        let dir = std::env::temp_dir().join(format!("pc-lessons-legacy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("fixture dir");
         let path = dir.join("memory.db");
-        {
-            let conn = rusqlite::Connection::open(&path).expect("raw conn");
-            conn.execute_batch(
-                "CREATE TABLE lessons (
-                    id TEXT PRIMARY KEY,
-                    text TEXT NOT NULL,
-                    scope_glob TEXT NOT NULL DEFAULT '',
-                    trigger TEXT NOT NULL DEFAULT 'task_start',
-                    error_signature TEXT,
-                    trace_ref TEXT NOT NULL DEFAULT '',
-                    source_session TEXT NOT NULL DEFAULT '',
-                    verified_outcome INTEGER NOT NULL DEFAULT 0,
-                    provenance_created_at INTEGER NOT NULL DEFAULT 0,
-                    helpful INTEGER NOT NULL DEFAULT 0,
-                    harmful INTEGER NOT NULL DEFAULT 0,
-                    injections INTEGER NOT NULL DEFAULT 0,
-                    probation INTEGER NOT NULL DEFAULT 1,
-                    created_at INTEGER NOT NULL,
-                    last_used_at INTEGER NOT NULL
-                );",
-            )
-            .expect("old lessons DDL");
-            conn.execute(
-                "INSERT INTO lessons (id, text, scope_glob, trigger, trace_ref, \
-                 source_session, verified_outcome, provenance_created_at, probation, \
-                 created_at, last_used_at) \
-                 VALUES ('lesson-old', 'legacy advice', '', 'task_start', 't', 's', 1, \
-                 ?1, 1, ?1, ?1)",
-                params![BASE],
-            )
-            .expect("legacy row");
-        }
-        let store = MemoryStore::open(&path).expect("open legacy db");
+        // A pre-force-era state file: the lesson JSON carries no
+        // `force` key at all (hand-built, like an old writer left it).
+        let mut value = serde_json::to_value(lesson("legacy advice", "")).expect("serialize");
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("force")
+            .expect("force key present before removal");
+        let legacy: Lesson = serde_json::from_value(value).expect("old JSON parses");
+        assert!(!legacy.force, "missing force key -> false");
+        let state = crate::store::MemoryDbState {
+            lessons: [("lesson-old".to_owned(), legacy)].into_iter().collect(),
+            ..Default::default()
+        };
+        let mut bytes = b"PCMEM01\n".to_vec();
+        bytes.extend_from_slice(&serde_json::to_vec(&state).expect("state"));
+        std::fs::write(&path, &bytes).expect("write state file");
+        let store = MemoryStore::open(&path).expect("open legacy file");
         let row = store
             .get_lesson("lesson-old")
             .expect("get legacy")
             .expect("legacy row survives");
-        assert!(
-            !row.force,
-            "legacy row reads force=false via column default"
-        );
+        assert!(!row.force, "legacy row reads force=false via serde default");
         let hits = store.lessons_for_scope("anything.rs").expect("scope query");
         assert_eq!(hits.len(), 1, "legacy lesson retrievable: {hits:?}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1999,57 +1804,44 @@ mod tests {
     }
 
     #[test]
-    fn old_schema_lessons_table_gains_sub_trajectory_column_on_open() {
-        let dir =
-            std::env::temp_dir().join(format!("pc27-old-subtraj-schema-{}", std::process::id()));
+    fn legacy_lessons_without_sub_trajectory_key_default_false_on_open() {
+        let dir = std::env::temp_dir().join(format!("pc27-legacy-subtraj-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("fixture dir");
         let path = dir.join("memory.db");
-        {
-            let conn = rusqlite::Connection::open(&path).expect("raw conn");
-            conn.execute_batch(
-                "CREATE TABLE lessons (
-                    id TEXT PRIMARY KEY,
-                    text TEXT NOT NULL,
-                    scope_glob TEXT NOT NULL DEFAULT '',
-                    trigger TEXT NOT NULL DEFAULT 'task_start',
-                    error_signature TEXT,
-                    trace_ref TEXT NOT NULL DEFAULT '',
-                    source_session TEXT NOT NULL DEFAULT '',
-                    verified_outcome INTEGER NOT NULL DEFAULT 0,
-                    provenance_created_at INTEGER NOT NULL DEFAULT 0,
-                    helpful INTEGER NOT NULL DEFAULT 0,
-                    harmful INTEGER NOT NULL DEFAULT 0,
-                    injections INTEGER NOT NULL DEFAULT 0,
-                    probation INTEGER NOT NULL DEFAULT 1,
-                    force INTEGER NOT NULL DEFAULT 0,
-                    created_at INTEGER NOT NULL,
-                    last_used_at INTEGER NOT NULL
-                );",
-            )
-            .expect("old lessons DDL");
-            conn.execute(
-                "INSERT INTO lessons (id, text, scope_glob, trigger, trace_ref, \
-                 source_session, verified_outcome, provenance_created_at, probation, \
-                 created_at, last_used_at) \
-                 VALUES ('lesson-old27', 'legacy advice', '', 'task_start', 't', 's', 1, \
-                 ?1, 1, ?1, ?1)",
-                params![BASE],
-            )
-            .expect("legacy row");
-        }
-        let store = MemoryStore::open(&path).expect("open legacy db");
+        // Pre-pc27 writer: provenance JSON without `sub_trajectory`.
+        let mut legacy = lesson("legacy advice", "");
+        legacy.id = "lesson-old27".into();
+        let mut value = serde_json::to_value(&legacy).expect("serialize");
+        value
+            .as_object_mut()
+            .expect("object")
+            .get_mut("provenance")
+            .expect("provenance object")
+            .as_object_mut()
+            .expect("provenance object")
+            .remove("sub_trajectory")
+            .expect("sub_trajectory key present before removal");
+        let legacy: Lesson = serde_json::from_value(value).expect("old JSON parses");
+        assert!(!legacy.provenance.sub_trajectory);
+        let state = crate::store::MemoryDbState {
+            lessons: [("lesson-old27".to_owned(), legacy)].into_iter().collect(),
+            ..Default::default()
+        };
+        let mut bytes = b"PCMEM01\n".to_vec();
+        bytes.extend_from_slice(&serde_json::to_vec(&state).expect("state"));
+        std::fs::write(&path, &bytes).expect("write state file");
+        let store = MemoryStore::open(&path).expect("open legacy file");
         let row = store
             .get_lesson("lesson-old27")
             .expect("get legacy")
             .expect("legacy row survives");
         assert!(
             !row.provenance.sub_trajectory,
-            "legacy row reads sub_trajectory=false via column default"
+            "legacy row reads sub_trajectory=false via serde default"
         );
         assert!(row.provenance.verified_outcome);
-        // And a new sub-trajectory row round-trips through the
-        // migrated table.
+        // And a new sub-trajectory row round-trips through the store.
         let mut sub = Lesson::new(
             "migrated sub lesson",
             LessonProvenance::sub_trajectory("t3", "s3", BASE),

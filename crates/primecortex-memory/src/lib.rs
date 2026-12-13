@@ -1,10 +1,10 @@
-//! Durable memory: SQLite store with hybrid recall and a knowledge graph.
+//! Durable memory: pure-Rust store with hybrid recall and a knowledge graph.
 //!
-//! Recall combines FTS5 text relevance, recency decay, stored confidence and
+//! Recall combines text relevance, recency decay, stored confidence and
 //! tag overlap into one deterministic score (see [`rank`]). Upsert dedups on
 //! normalized text + kind (a repeat sighting boosts confidence instead of
 //! duplicating the row), and [`graph`] edges give the store a light
-//! knowledge-graph foundation. Everything is local-first: one SQLite file,
+//! knowledge-graph foundation. Everything is local-first: one store file,
 //! no server, no network.
 
 pub mod expel;

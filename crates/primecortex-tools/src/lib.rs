@@ -21,6 +21,11 @@ pub mod builtins;
 pub mod mcp_bridge;
 pub mod registry;
 
+pub use builtins::browser_session::{
+    BrowserFrame, BrowserSessionInfo, web_browser_action, web_browser_available, web_browser_close,
+    web_browser_frame, web_browser_key, web_browser_list, web_browser_mouse, web_browser_navigate,
+    web_browser_open,
+};
 pub use builtins::pty_shell::{
     PtySessionInfo, web_kill_session, web_list_sessions, web_open_session, web_read_session,
     web_resize_session, web_subscribe_session, web_write_session,
