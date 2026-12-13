@@ -141,7 +141,7 @@ pub struct BrowserPageMeta {
 struct CdpConn {
     out_tx: mpsc::UnboundedSender<String>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value>>>>>,
-    next_id: AtomicU64,
+    next_id: Arc<AtomicU64>,
     tasks: [tokio::task::JoinHandle<()>; 2],
 }
 
@@ -166,6 +166,8 @@ impl CdpConn {
 
         let pending_rd = Arc::clone(&pending);
         let ack_tx = out_tx.clone();
+        let next_id = Arc::new(AtomicU64::new(1));
+        let ack_next_id = Arc::clone(&next_id);
         let read_task = tokio::spawn(async move {
             let mut seq: u64 = 0;
             while let Some(Ok(msg)) = ws_stream.next().await {
@@ -197,9 +199,10 @@ impl CdpConn {
                             continue;
                         };
                         if let Some(sid) = params.get("sessionId").and_then(|v| v.as_u64()) {
-                            // ACK immediately so Chromium compositor renders the next frame at full FPS.
+                            // ACK immediately with a valid 32-bit CDP id so Chromium renders at full 60 FPS.
+                            let ack_id = ack_next_id.fetch_add(1, Ordering::Relaxed);
                             let ack = serde_json::json!({
-                                "id": 9_000_000_000u64.wrapping_add(seq),
+                                "id": ack_id,
                                 "method": "Page.screencastFrameAck",
                                 "params": { "sessionId": sid }
                             });
@@ -265,7 +268,7 @@ impl CdpConn {
         Arc::new(Self {
             out_tx,
             pending,
-            next_id: AtomicU64::new(1),
+            next_id,
             tasks: [write_task, read_task],
         })
     }
