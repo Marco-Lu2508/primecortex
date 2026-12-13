@@ -1069,6 +1069,15 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/providers/custom", post(save_custom_provider))
         .route("/api/providers/use", post(use_provider))
         .route("/api/providers/{id}/models", get(fetch_provider_models))
+        .route("/api/mcp", get(list_mcp_handler))
+        .route("/api/mcp/install", post(install_mcp_preset_handler))
+        .route("/api/mcp/add", post(add_custom_mcp_handler))
+        .route("/api/mcp/{name}", delete(remove_mcp_handler))
+        .route(
+            "/api/github",
+            get(get_github_status).delete(disconnect_github_handler),
+        )
+        .route("/api/github/connect", post(connect_github_handler))
         .route("/api/workspace/files", get(workspace_files_handler))
         .route("/api/workspace/file", get(read_workspace_file))
         .route("/api/workspace/diff", get(workspace_diff_handler))
@@ -1284,6 +1293,139 @@ async fn stop_subagent_handler(
         Ok(snap) => Ok(Json(serde_json::json!({"stopped": true, "subagent": snap}))),
         Err(e) => Err(err_json(StatusCode::NOT_FOUND, &e)),
     }
+}
+
+fn web_data_dir(state: &WebState) -> std::path::PathBuf {
+    state
+        .data_dir
+        .clone()
+        .unwrap_or_else(|| std::path::PathBuf::from(&state.cwd))
+}
+
+async fn list_mcp_handler(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+    let dir = web_data_dir(&state);
+    let servers = crate::integrations::list_mcp_summaries(&dir).unwrap_or_default();
+    let github = crate::integrations::github_status(&dir);
+    Json(serde_json::json!({
+        "servers": servers,
+        "presets": crate::integrations::MCP_PRESETS,
+        "github": github,
+    }))
+}
+
+#[derive(Deserialize)]
+struct InstallMcpBody {
+    preset: String,
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    direct: bool,
+}
+
+async fn install_mcp_preset_handler(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<InstallMcpBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let dir = web_data_dir(&state);
+    let srv = crate::integrations::install_mcp_preset(
+        &dir,
+        &body.preset,
+        body.token.as_deref(),
+        if body.direct { Some(false) } else { None },
+    )
+    .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "installed": srv.name,
+        "transport": srv.transport.as_str(),
+        "exposure": srv.exposure.as_str(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct AddCustomMcpBody {
+    name: String,
+    target: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    auth_header: Option<String>,
+    #[serde(default)]
+    deferred: bool,
+}
+
+async fn add_custom_mcp_handler(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<AddCustomMcpBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let dir = web_data_dir(&state);
+    let srv = crate::integrations::add_custom_mcp(
+        &dir,
+        &body.name,
+        &body.target,
+        body.args,
+        body.auth_header,
+        body.deferred,
+    )
+    .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "added": srv.name,
+        "transport": srv.transport.as_str(),
+        "exposure": srv.exposure.as_str(),
+    })))
+}
+
+async fn remove_mcp_handler(
+    State(state): State<Arc<WebState>>,
+    AxPath(name): AxPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let dir = web_data_dir(&state);
+    let removed = crate::integrations::remove_mcp_server(&dir, &name)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    Ok(Json(serde_json::json!({"removed": removed, "name": name})))
+}
+
+async fn get_github_status(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+    let dir = web_data_dir(&state);
+    Json(serde_json::json!(crate::integrations::github_status(&dir)))
+}
+
+#[derive(Deserialize)]
+struct ConnectGitHubBody {
+    #[serde(default)]
+    token: String,
+    #[serde(default)]
+    direct: bool,
+}
+
+async fn connect_github_handler(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<ConnectGitHubBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let dir = web_data_dir(&state);
+    let tok = if body.token.trim().is_empty() {
+        crate::integrations::detect_ambient_github_token()
+            .map(|(t, _)| t)
+            .ok_or_else(|| {
+                err_json(
+                    StatusCode::BAD_REQUEST,
+                    "paste a GitHub PAT or log in with `gh auth login`",
+                )
+            })?
+    } else {
+        body.token
+    };
+    let status = crate::integrations::connect_github(&dir, &tok, body.direct)
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    Ok(Json(serde_json::json!(status)))
+}
+
+async fn disconnect_github_handler(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let dir = web_data_dir(&state);
+    crate::integrations::disconnect_github(&dir)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    Ok(Json(serde_json::json!({"disconnected": true})))
 }
 
 async fn cancel_session_turn(

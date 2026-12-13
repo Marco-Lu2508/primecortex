@@ -3463,6 +3463,106 @@ async fn cmd_mcp(args: &[String]) -> anyhow::Result<()> {
             loaded.close().await?;
             Ok(())
         }
+        "list" => {
+            let items = primecortex_cli::integrations::list_mcp_summaries(&dir)?;
+            if items.is_empty() {
+                println!(
+                    "no MCP servers configured in {} — run `primecortex mcp catalog` or `primecortex setup`",
+                    mcp_config_path(&dir).display()
+                );
+                return Ok(());
+            }
+            for s in items {
+                let auth = if s.has_auth {
+                    format!(" auth={}", s.auth_preview)
+                } else {
+                    String::new()
+                };
+                let args_str = if s.args.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", s.args.join(" "))
+                };
+                println!(
+                    "  {:<15} [{:<5}] {:<8} {}{}{}",
+                    s.name, s.transport, s.exposure, s.target, args_str, auth
+                );
+            }
+            Ok(())
+        }
+        "catalog" => {
+            for p in primecortex_cli::integrations::MCP_PRESETS {
+                let tok = if p.requires_token { " [token]" } else { "" };
+                println!(
+                    "  {:<14} ({:<5}) [{:<12}]{} — {}",
+                    p.id, p.transport, p.category, tok, p.description
+                );
+            }
+            println!("\nInstall any preset: primecortex mcp install <id> [--token TOKEN]");
+            Ok(())
+        }
+        "install" => {
+            let Some(preset_id) = flags.positional.first() else {
+                eprintln!("usage: primecortex mcp install <preset-id> [--token TOKEN] [--direct]");
+                std::process::exit(2);
+            };
+            let direct = rest.iter().any(|a| a == "--direct");
+            let token = rest
+                .windows(2)
+                .find(|w| w[0] == "--token" || w[0] == "--auth")
+                .map(|w| w[1].as_str());
+            let srv = primecortex_cli::integrations::install_mcp_preset(
+                &dir,
+                preset_id,
+                token,
+                if direct { Some(false) } else { None },
+            )?;
+            println!(
+                "installed MCP preset `{}` into {} (exposure: {})",
+                srv.name,
+                mcp_config_path(&dir).display(),
+                srv.exposure.as_str()
+            );
+            Ok(())
+        }
+        "add" => {
+            if flags.positional.len() < 2 {
+                eprintln!(
+                    "usage: primecortex mcp add <name> <url-or-command> [args...] [--auth TOKEN] [--deferred]"
+                );
+                std::process::exit(2);
+            }
+            let name = &flags.positional[0];
+            let target = &flags.positional[1];
+            let extra_args: Vec<String> = flags.positional[2..].to_vec();
+            let deferred = rest.iter().any(|a| a == "--deferred");
+            let auth = rest
+                .windows(2)
+                .find(|w| w[0] == "--auth" || w[0] == "--token")
+                .map(|w| w[1].clone());
+            let srv = primecortex_cli::integrations::add_custom_mcp(
+                &dir, name, target, extra_args, auth, deferred,
+            )?;
+            println!(
+                "added MCP server `{}` ({}) to {}",
+                srv.name,
+                srv.transport.as_str(),
+                mcp_config_path(&dir).display()
+            );
+            Ok(())
+        }
+        "remove" | "rm" => {
+            let Some(name) = flags.positional.first() else {
+                eprintln!("usage: primecortex mcp remove <name>");
+                std::process::exit(2);
+            };
+            if primecortex_cli::integrations::remove_mcp_server(&dir, name)? {
+                println!("removed MCP server `{name}`");
+            } else {
+                println!("MCP server `{name}` was not configured");
+            }
+            Ok(())
+        }
         "serve" => {
             let serve_cwd = cwd(&flags);
             eprintln!(
@@ -3478,11 +3578,77 @@ async fn cmd_mcp(args: &[String]) -> anyhow::Result<()> {
         }
         other => {
             eprintln!(
-                "unknown mcp subcommand: {other}\nusage: primecortex mcp tools|serve [--data-dir DIR] [--cwd DIR]"
+                "unknown mcp subcommand: {other}\nusage: primecortex mcp list|catalog|install|add|remove|tools|serve [--data-dir DIR] [--cwd DIR]"
             );
             std::process::exit(2);
         }
     }
+}
+
+fn cmd_github(args: &[String]) -> anyhow::Result<()> {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
+    let flags = parse_flags(rest)?;
+    let dir = data_dir(&flags);
+    match sub {
+        "status" => {
+            let st = primecortex_cli::integrations::github_status(&dir);
+            println!(
+                "github: connected={} source={} token={} mcp={} gh_cli={}",
+                st.connected,
+                st.source,
+                if st.token_preview.is_empty() {
+                    "none"
+                } else {
+                    &st.token_preview
+                },
+                st.mcp_enabled,
+                st.gh_cli_available
+            );
+            Ok(())
+        }
+        "connect" => {
+            let direct = rest.iter().any(|a| a == "--direct");
+            let token = if let Some(tok) = flags.positional.first() {
+                tok.clone()
+            } else if let Some((tok, src)) =
+                primecortex_cli::integrations::detect_ambient_github_token()
+            {
+                println!("detected GitHub token from {src}");
+                tok
+            } else {
+                eprintln!(
+                    "usage: primecortex github connect <PAT>\n\
+                     (or log in with `gh auth login` / set GITHUB_TOKEN and run `primecortex github connect`)"
+                );
+                std::process::exit(2);
+            };
+            let st = primecortex_cli::integrations::connect_github(&dir, &token, direct)?;
+            println!(
+                "connected GitHub ({}) and enabled official GitHub Remote MCP in {}",
+                st.token_preview,
+                mcp_config_path(&dir).display()
+            );
+            Ok(())
+        }
+        "disconnect" => {
+            primecortex_cli::integrations::disconnect_github(&dir)?;
+            println!("disconnected GitHub and removed github MCP entry");
+            Ok(())
+        }
+        other => {
+            eprintln!(
+                "unknown github subcommand: {other}\nusage: primecortex github status|connect [PAT]|disconnect"
+            );
+            std::process::exit(2);
+        }
+    }
+}
+
+fn cmd_setup(args: &[String]) -> anyhow::Result<()> {
+    let flags = parse_flags(args)?;
+    let dir = data_dir(&flags);
+    primecortex_cli::integrations::run_setup_wizard(&dir)
 }
 
 fn kind_label(kind: MemoryKind) -> &'static str {
@@ -7897,7 +8063,9 @@ const USAGE: &str = "usage: primecortex <command> [options]\n\
   providers list|connect <id> [--base-url URL] [--model M]|use <id> [--model M]|remove <id>   (alias: `connect <id>`)\n\
   doctor [--online] [--data-dir DIR]\n\
   voice status   (STT/TTS configuration probe; no model calls)\n\
-  mcp tools|serve [--data-dir DIR] [--cwd DIR]   (list MCP servers from <data-dir>/mcp.toml, or expose tools as MCP server over stdio)\n\
+  setup|onboard [--data-dir DIR]                 (guided 4-step setup wizard: provider, GitHub, MCP presets, theme)\n\
+  github status|connect [PAT]|disconnect         (connect GitHub token + Official Remote GitHub MCP)\n\
+  mcp list|catalog|install|add|remove|tools|serve (manage MCP servers in <data-dir>/mcp.toml or expose built-ins over stdio)\n\
   memory recall \"<query>\" [--limit N]|add [--kind fact|preference|lesson|procedure|insight] \"<text>\"|lessons|list|reflect [--force]|insight add|edit|upvote|downvote <id>\n\
   reflect list [--session ID]|show <n>   (episodic reflection buffer, newest first; positional = session id or --session)\n\
   playbook list|show <id>|prune|curate   (ACE evolving playbook: heading/bullet/helpful/harmful; curate = curator cycle over fresh lessons)\n\
@@ -8053,6 +8221,8 @@ async fn main() -> anyhow::Result<()> {
         "whatsapp" => cmd_whatsapp(args).await?,
         "handoff" => cmd_handoff(args).await?,
         "mcp" => cmd_mcp(args).await?,
+        "github" => cmd_github(args)?,
+        "setup" | "onboard" => cmd_setup(args)?,
         "memory" => cmd_memory_async(args).await?,
         "skills" => cmd_skills(args).await?,
         "schedule" => cmd_schedule(args).await?,

@@ -40,18 +40,40 @@ Then open `http://127.0.0.1:8765` (put a TLS reverse proxy in front before expos
 
 ## Quick Start
 
+### Guided 60-Second Setup (Recommended)
+
+```bash
+primecortex setup
+```
+
+The interactive wizard walks you step-by-step through:
+1. **LLM Provider** — choose from 28 built-in OpenCode providers (Anthropic, OpenAI, OpenRouter, Gemini, Ollama, vLLM, …) or any custom OpenAI/Anthropic/Gemini endpoint.
+2. **GitHub Integration** — auto-detects `gh auth token` / `$GITHUB_TOKEN` or accepts a PAT (stored `0600`) and wires the official remote GitHub MCP (`Issues`, `PRs`, `Reviews`, `Actions`, `Code Search`).
+3. **MCP Servers** — 1-click presets (`github`, `context7`, `deepwiki`, `playwright`, `filesystem`, `fetch`, `postgres`, `sqlite`, `memory`, `brave-search`, `linear`, `notion`) or custom HTTP/stdio servers.
+4. **Theme** — 5 dark multi-surface palettes (`Copper Graphite`, `Tokyo Night`, `Catppuccin Mocha`, `Gruvbox Dark`, `Monochrome`).
+
+### CLI Shortcuts for Providers, GitHub & MCP
+
+```bash
+primecortex providers list
+primecortex providers connect openrouter
+primecortex providers connect-custom my-proxy https://example.com/v1 API_KEY --model my-model
+primecortex github connect               # auto-detects gh CLI or pass a PAT
+primecortex mcp catalog                  # list 12 curated MCP presets
+primecortex mcp install context7         # 1-click remote MCP install
+primecortex mcp add my-tool https://example.com/mcp --deferred
+primecortex mcp tools                    # inspect live connected MCP tools
+```
+
 ### Interactive Terminal (TUI)
 
 ```bash
-export PRIMECORTEX_API_KEY="sk-or-..."
-# Optional overrides:
-# export PRIMECORTEX_BASE_URL="https://openrouter.ai/api/v1"
-# export PRIMECORTEX_MODEL="anthropic/claude-sonnet-4"
-
 primecortex
 ```
 
-Without `PRIMECORTEX_API_KEY`, PrimeCortex safely runs against an offline deterministic fake provider so you can explore the UI and run tests without spending tokens.
+Inside the TUI: `Ctrl-P` Providers, `Ctrl-M` Models, `Ctrl-G` Hub (Plugins/Skills/Memory/MCP/Cron), `Ctrl-E` Files & colored Git Diff, `Ctrl-K` Command Palette, `/compact`, `/copy` (OSC-52 clipboard over SSH), `/diff`, `/agents` (recursive subagent trees up to depth 3 with `steer`, `continue`, `stop`).
+
+Without any configured provider key, PrimeCortex safely runs against an offline deterministic fake provider so you can explore the UI and run tests without spending tokens.
 
 ### Single-Shot & Offline Diagnostics
 

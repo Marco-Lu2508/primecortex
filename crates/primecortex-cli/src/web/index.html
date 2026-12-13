@@ -292,6 +292,10 @@
       <svg viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
       <span>Models</span>
     </button>
+    <button class="rail-btn" data-view="mcp" title="Setup, GitHub & MCP Servers">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+      <span>MCP</span>
+    </button>
     <button class="rail-btn" data-view="teams" title="Teams">
       <svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
       <span>Teams</span>
@@ -470,6 +474,41 @@
           <h3>All 28 OpenCode + custom providers</h3>
           <input id="prov-filter" class="input" placeholder="Search providers...">
           <div id="providers-grid" class="prov-grid">Loading...</div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-mcp" class="view">
+      <div class="panel-scroll">
+        <div class="card">
+          <h3>Guided Setup &amp; GitHub Integration</h3>
+          <div id="setup-checklist" class="hint" style="margin-bottom:10px;">Loading setup status...</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <input id="gh-token-input" class="input" type="password" placeholder="GitHub PAT (ghp_... / github_pat_...) — leave blank to auto-detect gh cli / GITHUB_TOKEN" style="flex:1;min-width:260px;">
+            <button id="gh-connect-btn" class="btn accent" type="button">Connect GitHub MCP</button>
+            <button id="gh-disconnect-btn" class="btn secondary" type="button">Disconnect</button>
+          </div>
+          <div id="gh-status-line" class="hint mono" style="margin-top:8px;"></div>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>Configured MCP Servers (<span id="mcp-count">0</span>)</h3>
+            <div id="mcp-active-list" class="hint">Loading...</div>
+          </div>
+          <div class="card">
+            <h3>Add Custom MCP Server (HTTP or stdio)</h3>
+            <input id="mcp-add-name" class="input" placeholder="Server slug (e.g. my-mcp)">
+            <input id="mcp-add-target" class="input" placeholder="https://example.com/mcp  OR  npx -y @pkg/server">
+            <input id="mcp-add-auth" class="input" type="password" placeholder="Optional Bearer token (HTTP only)">
+            <label class="hint" style="display:flex;align-items:center;gap:6px;margin:6px 0;">
+              <input id="mcp-add-deferred" type="checkbox" checked> Deferred exposure (load on demand via tool_search)
+            </label>
+            <button id="mcp-add-btn" class="btn accent" type="button">Add MCP Server</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3>1-Click MCP Catalog (12 Curated Presets)</h3>
+          <div id="mcp-presets-grid" class="grid-2"></div>
         </div>
       </div>
     </section>
@@ -702,6 +741,7 @@ for (const btn of document.querySelectorAll(".rail-btn")) {
     $("drawer").classList.remove("open");
     if (target === "files") loadWorkspaceFiles();
     if (target === "providers") loadProviders();
+    if (target === "mcp") loadMcpIntegrations();
     if (target === "teams") { loadTeams(); loadSubagentsTree(); }
     if (target === "routines") { loadRoutines(); loadSchedules(); }
     if (target === "memory") { loadMemory(); loadMemoryGraph(); }
@@ -1134,7 +1174,7 @@ function handleWebSlash(text) {
   if (cmd === "/clear") { transcript.innerHTML = ""; return true; }
   if (cmd === "/fork") { $("fork-btn")?.click(); return true; }
   if (cmd === "/compact") { $("compact-btn")?.click(); return true; }
-  const map = { "/providers": "providers", "/models": "providers", "/files": "files", "/memory": "memory", "/skills": "skills", "/plugins": "plugins", "/teams": "teams", "/audit": "audit" };
+  const map = { "/providers": "providers", "/models": "providers", "/mcp": "mcp", "/github": "mcp", "/setup": "mcp", "/files": "files", "/memory": "memory", "/skills": "skills", "/plugins": "plugins", "/teams": "teams", "/audit": "audit" };
   if (map[cmd]) { document.querySelector(`.rail-btn[data-view="${map[cmd]}"]`)?.click(); return true; }
   return false;
 }
@@ -1878,6 +1918,119 @@ async function loadSubagentsTree() {
   }
 }
 $("subagents-refresh")?.addEventListener("click", loadSubagentsTree);
+
+async function loadMcpIntegrations() {
+  const r = await fetch("/api/mcp"); if (!r.ok) return;
+  const d = await r.json();
+  const gh = d.github || {};
+  const servers = d.servers || [];
+  const presets = d.presets || [];
+  if ($("mcp-count")) $("mcp-count").textContent = String(servers.length);
+  if ($("setup-checklist")) {
+    $("setup-checklist").innerHTML =
+      `1. Provider: <strong>${escapeHtml($("provider-pill")?.textContent || "default")}</strong> &nbsp;·&nbsp; ` +
+      `2. GitHub: <strong>${gh.connected ? "connected (" + escapeHtml(gh.source) + ")" : "not connected"}</strong> &nbsp;·&nbsp; ` +
+      `3. MCP Servers: <strong>${servers.length} active</strong> &nbsp;·&nbsp; ` +
+      `CLI wizard: <code>primecortex setup</code>`;
+  }
+  if ($("gh-status-line")) {
+    $("gh-status-line").textContent = gh.connected
+      ? `Connected via ${gh.source} (${gh.token_preview || "token"}) · GitHub MCP: ${gh.mcp_enabled ? "enabled" : "disabled"} · gh CLI: ${gh.gh_cli_available ? "installed" : "absent"}`
+      : `Not connected · gh CLI: ${gh.gh_cli_available ? "detected (click Connect to reuse)" : "not installed"}`;
+  }
+  const activeBox = $("mcp-active-list");
+  if (activeBox) {
+    if (!servers.length) {
+      activeBox.textContent = "No MCP servers configured yet. Click Install on any preset below or add a custom URL/command.";
+    } else {
+      activeBox.innerHTML = "";
+      for (const s of servers) {
+        const row = document.createElement("div");
+        row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid var(--border);";
+        const info = document.createElement("div");
+        info.innerHTML = `<strong>${escapeHtml(s.name)}</strong> <span class="hint mono">[${escapeHtml(s.transport)} · ${escapeHtml(s.exposure)}]</span><div class="hint mono">${escapeHtml(s.target)}${s.args && s.args.length ? " " + escapeHtml(s.args.join(" ")) : ""}${s.auth_preview ? " · auth=" + escapeHtml(s.auth_preview) : ""}</div>`;
+        const rm = document.createElement("button");
+        rm.className = "btn secondary"; rm.type = "button"; rm.textContent = "Remove";
+        rm.onclick = async () => {
+          await fetch("/api/mcp/" + encodeURIComponent(s.name), { method: "DELETE" });
+          loadMcpIntegrations();
+        };
+        row.append(info, rm);
+        activeBox.appendChild(row);
+      }
+    }
+  }
+  const grid = $("mcp-presets-grid");
+  if (grid) {
+    grid.innerHTML = "";
+    const installed = new Set(servers.map((s) => s.name));
+    for (const p of presets) {
+      const card = document.createElement("div");
+      card.style.cssText = "padding:10px;border:1px solid var(--border);border-radius:8px;display:flex;flex-direction:column;gap:6px;";
+      const isInst = installed.has(p.id);
+      card.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;"><strong>${escapeHtml(p.name)}</strong><span class="hint mono">${escapeHtml(p.transport)}</span></div><div class="hint">${escapeHtml(p.description)}</div>`;
+      const btn = document.createElement("button");
+      btn.className = isInst ? "btn secondary" : "btn accent";
+      btn.type = "button";
+      btn.textContent = isInst ? "Reinstall / Update" : "Install " + p.id;
+      btn.onclick = async () => {
+        let token = null;
+        if (p.requires_token) {
+          token = prompt(`Token for ${p.name} (${p.token_hint || "API token"}):`);
+          if (token === null) return;
+        }
+        await fetch("/api/mcp/install", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ preset: p.id, token: token || undefined }),
+        });
+        loadMcpIntegrations();
+      };
+      card.appendChild(btn);
+      grid.appendChild(card);
+    }
+  }
+}
+$("gh-connect-btn")?.addEventListener("click", async () => {
+  const token = $("gh-token-input")?.value || "";
+  const r = await fetch("/api/github/connect", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token }),
+  });
+  if (r.ok) {
+    if ($("gh-token-input")) $("gh-token-input").value = "";
+    loadMcpIntegrations();
+  } else {
+    const err = await r.json().catch(() => ({}));
+    alert(err.error || "GitHub connect failed");
+  }
+});
+$("gh-disconnect-btn")?.addEventListener("click", async () => {
+  await fetch("/api/github", { method: "DELETE" });
+  loadMcpIntegrations();
+});
+$("mcp-add-btn")?.addEventListener("click", async () => {
+  const name = ($("mcp-add-name")?.value || "").trim();
+  const target = ($("mcp-add-target")?.value || "").trim();
+  const auth_header = ($("mcp-add-auth")?.value || "").trim() || undefined;
+  const deferred = Boolean($("mcp-add-deferred")?.checked);
+  if (!name || !target) return;
+  const r = await fetch("/api/mcp/add", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, target, auth_header, deferred }),
+  });
+  if (r.ok) {
+    $("mcp-add-name").value = "";
+    $("mcp-add-target").value = "";
+    $("mcp-add-auth").value = "";
+    loadMcpIntegrations();
+  } else {
+    const err = await r.json().catch(() => ({}));
+    alert(err.error || "Failed to add MCP server");
+  }
+});
 $("fork-btn")?.addEventListener("click", async () => {
   if (!currentId) return;
   const r = await fetch("/api/sessions/" + encodeURIComponent(currentId) + "/fork", { method: "POST" });
