@@ -27,9 +27,11 @@ use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 
 type CdpWs = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -112,18 +114,229 @@ pub struct BrowserCursorEvent {
     pub ts_ms: u64,
 }
 
+/// One live compositor screencast frame pushed by Chromium (`Page.screencastFrame`).
+#[derive(Debug, Clone)]
+pub struct BrowserScreencastPacket {
+    pub jpeg: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub seq: u64,
+}
+
+/// Live page metadata pushed when URL, title, or viewport changes.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct BrowserPageMeta {
+    pub url: String,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Non-blocking, split-socket CDP actor:
+/// - `fire()` dispatches input events (`Input.dispatchMouseEvent/KeyEvent/insertText`)
+///   in <1 ms with zero mutex contention and strict FIFO ordering.
+/// - `call()` runs request/response CDP methods concurrently without blocking input.
+/// - Background reader immediately ACKs `Page.screencastFrame` and pushes raw JPEG
+///   bytes into the session's `watch` channel (30–60 FPS, zero backlog).
+struct CdpConn {
+    out_tx: mpsc::UnboundedSender<String>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value>>>>>,
+    next_id: AtomicU64,
+    tasks: [tokio::task::JoinHandle<()>; 2],
+}
+
+impl CdpConn {
+    fn spawn(
+        ws: CdpWs,
+        frame_tx: watch::Sender<Option<Arc<BrowserScreencastPacket>>>,
+        meta_tx: watch::Sender<BrowserPageMeta>,
+    ) -> Arc<Self> {
+        let (mut ws_sink, mut ws_stream) = ws.split();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        let write_task = tokio::spawn(async move {
+            while let Some(txt) = out_rx.recv().await {
+                if ws_sink.send(Message::Text(txt.into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let pending_rd = Arc::clone(&pending);
+        let ack_tx = out_tx.clone();
+        let read_task = tokio::spawn(async move {
+            let mut seq: u64 = 0;
+            while let Some(Ok(msg)) = ws_stream.next().await {
+                let Message::Text(txt) = msg else {
+                    continue;
+                };
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) else {
+                    continue;
+                };
+                if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
+                    let tx = pending_rd.lock().ok().and_then(|mut map| map.remove(&id));
+                    if let Some(tx) = tx {
+                        if let Some(err) = val.get("error") {
+                            let _ = tx.send(Err(PrimeCortexError::Tool(format!(
+                                "browser cdp error: {err}"
+                            ))));
+                        } else {
+                            let _ = tx.send(Ok(val
+                                .get("result")
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!({}))));
+                        }
+                    }
+                    continue;
+                }
+                match val.get("method").and_then(|v| v.as_str()) {
+                    Some("Page.screencastFrame") => {
+                        let Some(params) = val.get("params") else {
+                            continue;
+                        };
+                        if let Some(sid) = params.get("sessionId").and_then(|v| v.as_u64()) {
+                            // ACK immediately so Chromium compositor renders the next frame at full FPS.
+                            let ack = serde_json::json!({
+                                "id": 9_000_000_000u64.wrapping_add(seq),
+                                "method": "Page.screencastFrameAck",
+                                "params": { "sessionId": sid }
+                            });
+                            let _ = ack_tx.send(ack.to_string());
+                        }
+                        if let Some(b64) = params.get("data").and_then(|v| v.as_str())
+                            && let Ok(jpeg) = decode_base64_std(b64)
+                        {
+                            seq = seq.wrapping_add(1);
+                            let meta = params.get("metadata");
+                            let cur_meta = meta_tx.borrow().clone();
+                            let w = meta
+                                .and_then(|m| m.get("deviceWidth"))
+                                .and_then(|v| v.as_f64())
+                                .map(|f| f.max(1.0) as u32)
+                                .unwrap_or(cur_meta.width.max(1));
+                            let h = meta
+                                .and_then(|m| m.get("deviceHeight"))
+                                .and_then(|v| v.as_f64())
+                                .map(|f| f.max(1.0) as u32)
+                                .unwrap_or(cur_meta.height.max(1));
+                            let _ = frame_tx.send(Some(Arc::new(BrowserScreencastPacket {
+                                jpeg,
+                                width: w,
+                                height: h,
+                                seq,
+                            })));
+                        }
+                    }
+                    Some("Page.frameNavigated") => {
+                        if let Some(frame) = val.get("params").and_then(|p| p.get("frame"))
+                            && frame.get("parentId").is_none()
+                            && let Some(url) = frame.get("url").and_then(|v| v.as_str())
+                        {
+                            meta_tx.send_modify(|m| {
+                                m.url = url.to_owned();
+                            });
+                        }
+                    }
+                    Some("Page.navigatedWithinDocument") => {
+                        if let Some(url) = val
+                            .get("params")
+                            .and_then(|p| p.get("url"))
+                            .and_then(|v| v.as_str())
+                        {
+                            meta_tx.send_modify(|m| {
+                                m.url = url.to_owned();
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Ok(mut map) = pending_rd.lock() {
+                for (_, tx) in map.drain() {
+                    let _ = tx.send(Err(PrimeCortexError::Tool(
+                        "browser cdp socket closed".into(),
+                    )));
+                }
+            }
+        });
+
+        Arc::new(Self {
+            out_tx,
+            pending,
+            next_id: AtomicU64::new(1),
+            tasks: [write_task, read_task],
+        })
+    }
+
+    /// Fire-and-forget CDP command (used for <1ms mouse/keyboard/scroll input).
+    fn fire(&self, method: &str, params: serde_json::Value) -> Result<()> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let req = serde_json::json!({ "id": id, "method": method, "params": params });
+        self.out_tx
+            .send(req.to_string())
+            .map_err(|_| PrimeCortexError::Tool(format!("browser cdp closed sending {method}")))
+    }
+
+    /// Request/response CDP call (concurrent-safe, never blocks fire-and-forget inputs).
+    async fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut map = self
+                .pending
+                .lock()
+                .map_err(|_| PrimeCortexError::Tool("browser cdp pending lock poisoned".into()))?;
+            map.insert(id, tx);
+        }
+        let req = serde_json::json!({ "id": id, "method": method, "params": params });
+        if self.out_tx.send(req.to_string()).is_err() {
+            if let Ok(mut map) = self.pending.lock() {
+                map.remove(&id);
+            }
+            return Err(PrimeCortexError::Tool(format!(
+                "browser cdp send {method}: socket closed"
+            )));
+        }
+        match tokio::time::timeout(Duration::from_secs(20), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(PrimeCortexError::Tool(format!(
+                "browser cdp {method}: response dropped"
+            ))),
+            Err(_) => {
+                if let Ok(mut map) = self.pending.lock() {
+                    map.remove(&id);
+                }
+                Err(PrimeCortexError::Tool(format!(
+                    "browser cdp timeout waiting for {method}"
+                )))
+            }
+        }
+    }
+}
+
+impl Drop for CdpConn {
+    fn drop(&mut self) {
+        self.tasks[0].abort();
+        self.tasks[1].abort();
+    }
+}
+
 struct BrowserSession {
     owner: String,
     child: Child,
-    ws: CdpWs,
+    conn: Arc<CdpConn>,
     debug_port: u16,
     active_target_id: String,
-    next_id: u64,
     ephemeral_dir: Option<PathBuf>,
     width: u32,
     height: u32,
+    dpr: f64,
     refs: HashMap<String, AxRef>,
     cursor_tx: tokio::sync::broadcast::Sender<BrowserCursorEvent>,
+    frame_tx: watch::Sender<Option<Arc<BrowserScreencastPacket>>>,
+    meta_tx: watch::Sender<BrowserPageMeta>,
 }
 
 impl BrowserSession {
@@ -140,48 +353,25 @@ impl BrowserSession {
             ts_ms,
         });
     }
-    async fn cdp(&mut self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
-        self.next_id += 1;
-        let id = self.next_id;
-        let req = serde_json::json!({ "id": id, "method": method, "params": params });
-        self.ws
-            .send(Message::Text(req.to_string().into()))
-            .await
-            .map_err(|e| PrimeCortexError::Tool(format!("browser cdp send {method}: {e}")))?;
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(PrimeCortexError::Tool(format!(
-                    "browser cdp timeout waiting for {method}"
-                )));
-            }
-            let frame = tokio::time::timeout(remaining, self.ws.next())
-                .await
-                .map_err(|_| {
-                    PrimeCortexError::Tool(format!("browser cdp timeout waiting for {method}"))
-                })?;
-            let Some(msg) = frame else {
-                return Err(PrimeCortexError::Tool("browser cdp socket closed".into()));
-            };
-            let msg = msg.map_err(|e| PrimeCortexError::Tool(format!("browser cdp read: {e}")))?;
-            let Message::Text(txt) = msg else {
-                continue;
-            };
-            let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) else {
-                continue;
-            };
-            if val.get("id").and_then(|v| v.as_u64()) != Some(id) {
-                continue;
-            }
-            if let Some(err) = val.get("error") {
-                return Err(PrimeCortexError::Tool(format!(
-                    "browser cdp {method} error: {err}"
-                )));
-            }
-            return Ok(val.get("result").cloned().unwrap_or(serde_json::json!({})));
-        }
+    async fn cdp(&mut self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+        self.conn.call(method, params).await
+    }
+
+    async fn start_screencast(&self) {
+        let max_w = ((f64::from(self.width) * self.dpr).round() as u32).clamp(360, 2560);
+        let max_h = ((f64::from(self.height) * self.dpr).round() as u32).clamp(300, 1600);
+        let _ = self.conn.fire("Page.stopScreencast", serde_json::json!({}));
+        let _ = self.conn.fire(
+            "Page.startScreencast",
+            serde_json::json!({
+                "format": "jpeg",
+                "quality": 82,
+                "maxWidth": max_w,
+                "maxHeight": max_h,
+                "everyNthFrame": 1
+            }),
+        );
     }
 
     fn shutdown(&mut self) {
@@ -382,6 +572,10 @@ pub async fn web_browser_open(
     }
 
     let mut cmd = Command::new(&chromium);
+    // Clean up any stale Chromium profile locks left behind by a prior server crash/restart.
+    for lock_name in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
+        let _ = std::fs::remove_file(profile_path.join(lock_name));
+    }
     cmd.args(&argv[1..])
         .env_clear()
         .envs(chromium_env(&profile_path))
@@ -402,18 +596,28 @@ pub async fn web_browser_open(
 
     let initial_target_id = ws_url.rsplit('/').next().unwrap_or_default().to_owned();
     let (cursor_tx, _) = tokio::sync::broadcast::channel(64);
+    let (frame_tx, _) = watch::channel(None);
+    let (meta_tx, _) = watch::channel(BrowserPageMeta {
+        url: initial_url.unwrap_or("https://example.com").to_owned(),
+        title: String::new(),
+        width: w,
+        height: h,
+    });
+    let conn = CdpConn::spawn(ws, frame_tx.clone(), meta_tx.clone());
     let mut sess = BrowserSession {
         owner: "shared".to_owned(),
         child,
-        ws,
+        conn,
         debug_port: port,
         active_target_id: initial_target_id,
-        next_id: 0,
         ephemeral_dir,
         width: w,
         height: h,
+        dpr: 1.5,
         refs: HashMap::new(),
         cursor_tx,
+        frame_tx,
+        meta_tx,
     };
     let _ = sess.cdp("Page.enable", serde_json::json!({})).await;
     let _ = sess.cdp("Runtime.enable", serde_json::json!({})).await;
@@ -427,7 +631,7 @@ pub async fn web_browser_open(
             serde_json::json!({
                 "width": w,
                 "height": h,
-                "deviceScaleFactor": 1,
+                "deviceScaleFactor": sess.dpr,
                 "mobile": false
             }),
         )
@@ -464,6 +668,13 @@ pub async fn web_browser_open(
     let title = eval_string(&mut sess, "document.title")
         .await
         .unwrap_or_default();
+    sess.meta_tx.send_modify(|m| {
+        m.url = url.clone();
+        m.title = title.clone();
+        m.width = w;
+        m.height = h;
+    });
+    sess.start_screencast().await;
     let info = BrowserSessionInfo {
         id: id.to_owned(),
         owner: "shared".to_owned(),
@@ -647,29 +858,158 @@ pub async fn web_browser_key(
     Ok(())
 }
 
-/// Dynamically resize the Chromium viewport to fill the split-pane edge-to-edge (no black bars).
-pub async fn web_browser_resize(id: &str, width: u32, height: u32) -> Result<()> {
+/// Lock-free, <1ms fire-and-forget mouse event directly over the split CDP actor.
+#[allow(clippy::too_many_arguments)]
+pub async fn web_browser_mouse_fast(
+    id: &str,
+    kind: &str,
+    x: f64,
+    y: f64,
+    button: &str,
+    buttons: u32,
+    click_count: u32,
+    delta_x: f64,
+    delta_y: f64,
+    modifiers: u32,
+) -> Result<()> {
+    let conn = {
+        let arc = lookup_web_browser(id)?;
+        let s = arc.lock().await;
+        Arc::clone(&s.conn)
+    };
+    if kind == "click" {
+        for ev in ["mouseMoved", "mousePressed", "mouseReleased"] {
+            let _ = conn.fire(
+                "Input.dispatchMouseEvent",
+                serde_json::json!({
+                    "type": ev,
+                    "x": x,
+                    "y": y,
+                    "button": button,
+                    "buttons": if ev == "mousePressed" { buttons.max(1) } else { 0 },
+                    "clickCount": click_count.max(1),
+                    "modifiers": modifiers
+                }),
+            );
+        }
+        return Ok(());
+    }
+    let mut params = serde_json::json!({
+        "type": kind,
+        "x": x,
+        "y": y,
+        "button": button,
+        "buttons": buttons,
+        "modifiers": modifiers
+    });
+    if kind == "mousePressed" || kind == "mouseReleased" {
+        params["clickCount"] = serde_json::json!(click_count.max(1));
+    }
+    if kind == "mouseWheel" {
+        params["deltaX"] = serde_json::json!(delta_x);
+        params["deltaY"] = serde_json::json!(delta_y);
+    }
+    conn.fire("Input.dispatchMouseEvent", params)
+}
+
+/// Lock-free, <1ms fire-and-forget keyboard / paste event directly over the split CDP actor.
+#[allow(clippy::too_many_arguments)]
+pub async fn web_browser_key_fast(
+    id: &str,
+    kind: &str,
+    key: Option<&str>,
+    code: Option<&str>,
+    text: Option<&str>,
+    key_code: u32,
+    modifiers: u32,
+) -> Result<()> {
+    let conn = {
+        let arc = lookup_web_browser(id)?;
+        let s = arc.lock().await;
+        Arc::clone(&s.conn)
+    };
+    if kind == "text" || kind == "insert_text" {
+        if let Some(t) = text.filter(|t| !t.is_empty()) {
+            conn.fire("Input.insertText", serde_json::json!({ "text": t }))?;
+        }
+        return Ok(());
+    }
+    let mut params = serde_json::json!({
+        "type": kind,
+        "modifiers": modifiers,
+        "windowsVirtualKeyCode": key_code,
+        "nativeVirtualKeyCode": key_code,
+    });
+    if let Some(k) = key {
+        params["key"] = serde_json::json!(k);
+    }
+    if let Some(c) = code {
+        params["code"] = serde_json::json!(c);
+    }
+    if let Some(t) = text.filter(|t| !t.is_empty()) {
+        params["text"] = serde_json::json!(t);
+        params["unmodifiedText"] = serde_json::json!(t);
+    }
+    conn.fire("Input.dispatchKeyEvent", params)
+}
+
+/// Dynamically resize the Chromium viewport with HiDPI DPR support & restart screencast.
+pub async fn web_browser_resize_dpr(id: &str, width: u32, height: u32, dpr: f64) -> Result<()> {
     let w = width.clamp(360, 2560);
     let h = height.clamp(300, 1600);
+    let scale = if dpr.is_finite() {
+        dpr.clamp(1.0, 2.0)
+    } else {
+        1.5
+    };
     let arc = lookup_web_browser(id)?;
     let mut s = arc.lock().await;
-    if s.width == w && s.height == h {
+    if s.width == w && s.height == h && (s.dpr - scale).abs() < 0.05 {
         return Ok(());
     }
     s.width = w;
     s.height = h;
+    s.dpr = scale;
     let _ = s
         .cdp(
             "Emulation.setDeviceMetricsOverride",
             serde_json::json!({
                 "width": w,
                 "height": h,
-                "deviceScaleFactor": 1,
+                "deviceScaleFactor": scale,
                 "mobile": false
             }),
         )
         .await;
+    s.meta_tx.send_modify(|m| {
+        m.width = w;
+        m.height = h;
+    });
+    s.start_screencast().await;
     Ok(())
+}
+
+/// Dynamically resize the Chromium viewport to fill the split-pane edge-to-edge (no black bars).
+pub async fn web_browser_resize(id: &str, width: u32, height: u32) -> Result<()> {
+    web_browser_resize_dpr(id, width, height, 1.5).await
+}
+
+/// Subscribe to the live 60-FPS screencast frames, page metadata, and agent cursor events.
+pub async fn web_browser_subscribe_stream(
+    id: &str,
+) -> Result<(
+    watch::Receiver<Option<Arc<BrowserScreencastPacket>>>,
+    watch::Receiver<BrowserPageMeta>,
+    tokio::sync::broadcast::Receiver<BrowserCursorEvent>,
+)> {
+    let arc = lookup_web_browser(id)?;
+    let s = arc.lock().await;
+    s.start_screencast().await;
+    Ok((
+        s.frame_tx.subscribe(),
+        s.meta_tx.subscribe(),
+        s.cursor_tx.subscribe(),
+    ))
 }
 
 /// Subscribe to live agent cursor movements & click events on a browser session.
@@ -689,7 +1029,7 @@ async fn attach_session_to_target(
     let (ws, _) = tokio_tungstenite::connect_async(ws_url)
         .await
         .map_err(|e| PrimeCortexError::Tool(format!("browser tab ws connect: {e}")))?;
-    s.ws = ws;
+    s.conn = CdpConn::spawn(ws, s.frame_tx.clone(), s.meta_tx.clone());
     s.active_target_id = target_id.to_owned();
     s.refs.clear();
     let _ = s.cdp("Page.enable", serde_json::json!({})).await;
@@ -702,7 +1042,7 @@ async fn attach_session_to_target(
             serde_json::json!({
                 "width": s.width,
                 "height": s.height,
-                "deviceScaleFactor": 1,
+                "deviceScaleFactor": s.dpr,
                 "mobile": false
             }),
         )
@@ -723,6 +1063,15 @@ async fn attach_session_to_target(
             serde_json::json!({ "source": STEALTH_INIT_SCRIPT }),
         )
         .await;
+    let url = eval_string(s, "location.href").await.unwrap_or_default();
+    let title = eval_string(s, "document.title").await.unwrap_or_default();
+    s.meta_tx.send_modify(|m| {
+        m.url = url;
+        m.title = title;
+        m.width = s.width;
+        m.height = s.height;
+    });
+    s.start_screencast().await;
     Ok(())
 }
 
@@ -970,18 +1319,28 @@ impl Tool for BrowserOpenTool {
 
         let initial_target_id = ws_url.rsplit('/').next().unwrap_or_default().to_owned();
         let (cursor_tx, _) = tokio::sync::broadcast::channel(64);
+        let (frame_tx, _) = watch::channel(None);
+        let (meta_tx, _) = watch::channel(BrowserPageMeta {
+            url: initial_url.clone().unwrap_or_default(),
+            title: String::new(),
+            width: 1280,
+            height: 800,
+        });
+        let conn = CdpConn::spawn(ws, frame_tx.clone(), meta_tx.clone());
         let mut sess = BrowserSession {
             owner: ctx.session_id.clone(),
             child,
-            ws,
+            conn,
             debug_port: port,
             active_target_id: initial_target_id,
-            next_id: 0,
             ephemeral_dir,
             width: 1280,
             height: 800,
+            dpr: 1.5,
             refs: HashMap::new(),
             cursor_tx,
+            frame_tx,
+            meta_tx,
         };
         let _ = sess.cdp("Page.enable", serde_json::json!({})).await;
         let _ = sess.cdp("Runtime.enable", serde_json::json!({})).await;

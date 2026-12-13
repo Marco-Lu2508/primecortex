@@ -22,11 +22,13 @@ pub mod mcp_bridge;
 pub mod registry;
 
 pub use builtins::browser_session::{
-    BrowserCursorEvent, BrowserFrame, BrowserSessionInfo, BrowserTabInfo, web_browser_action,
-    web_browser_available, web_browser_close, web_browser_close_tab, web_browser_frame,
-    web_browser_key, web_browser_list, web_browser_mouse, web_browser_navigate,
-    web_browser_new_tab, web_browser_open, web_browser_resize, web_browser_subscribe_cursor,
-    web_browser_switch_tab, web_browser_tabs,
+    BrowserCursorEvent, BrowserFrame, BrowserPageMeta, BrowserScreencastPacket, BrowserSessionInfo,
+    BrowserTabInfo, web_browser_action, web_browser_available, web_browser_close,
+    web_browser_close_tab, web_browser_frame, web_browser_key, web_browser_key_fast,
+    web_browser_list, web_browser_mouse, web_browser_mouse_fast, web_browser_navigate,
+    web_browser_new_tab, web_browser_open, web_browser_resize, web_browser_resize_dpr,
+    web_browser_subscribe_cursor, web_browser_subscribe_stream, web_browser_switch_tab,
+    web_browser_tabs,
 };
 pub use builtins::harness_config::{
     HarnessConfig, SUPPORTED_LANGUAGES, SUPPORTED_THEMES, register_harness_tools,

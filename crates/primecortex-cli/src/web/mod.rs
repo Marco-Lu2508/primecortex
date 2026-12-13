@@ -4190,54 +4190,61 @@ async fn ws_browser_handler(
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     validate_ws_origin(&headers)?;
-    // Verify session exists before upgrading.
-    let _ = primecortex_tools::web_browser_frame(&id)
-        .await
-        .map_err(|e| err_json(StatusCode::NOT_FOUND, &e.to_string()))?;
+    // Subscribe to the 60-FPS compositor screencast + live metadata + agent cursor stream.
+    let (mut frame_rx, mut meta_rx, mut cursor_rx) =
+        primecortex_tools::web_browser_subscribe_stream(&id)
+            .await
+            .map_err(|e| err_json(StatusCode::NOT_FOUND, &e.to_string()))?;
     Ok(ws.on_upgrade(move |socket| async move {
         use axum::extract::ws::Message;
         use futures::{SinkExt, StreamExt};
         let (mut sender, mut receiver) = socket.split();
-        let (poke_tx, mut poke_rx) = tokio::sync::mpsc::channel::<()>(8);
-        let mut cursor_rx = primecortex_tools::web_browser_subscribe_cursor(&id)
-            .await
-            .ok();
-        let id_send = id.clone();
         let send_task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_millis(260));
+            // Immediately push current metadata & latest cached frame (if any) on connect.
+            let initial_meta = meta_rx.borrow().clone();
+            let meta_json = serde_json::json!({ "type": "meta", "meta": initial_meta }).to_string();
+            if sender.send(Message::Text(meta_json.into())).await.is_err() {
+                return;
+            }
+            let initial_pkt = frame_rx.borrow().clone();
+            if let Some(pkt) = initial_pkt
+                && sender
+                    .send(Message::Binary(pkt.jpeg.clone().into()))
+                    .await
+                    .is_err()
+            {
+                return;
+            }
             loop {
                 tokio::select! {
-                    _ = interval.tick() => {
-                        match primecortex_tools::web_browser_frame(&id_send).await {
-                            Ok(frame) => {
-                                let payload =
-                                    serde_json::json!({ "type": "frame", "frame": frame }).to_string();
+                    biased;
+                    changed = frame_rx.changed() => {
+                        if changed.is_err() { break; }
+                        let maybe_pkt = frame_rx.borrow_and_update().clone();
+                        if let Some(pkt) = maybe_pkt
+                            && sender.send(Message::Binary(pkt.jpeg.clone().into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    changed = meta_rx.changed() => {
+                        if changed.is_err() { break; }
+                        let meta = meta_rx.borrow_and_update().clone();
+                        let payload = serde_json::json!({ "type": "meta", "meta": meta }).to_string();
+                        if sender.send(Message::Text(payload.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    ev = cursor_rx.recv() => {
+                        match ev {
+                            Ok(c) => {
+                                let payload = serde_json::json!({ "type": "cursor", "cursor": c }).to_string();
                                 if sender.send(Message::Text(payload.into())).await.is_err() {
                                     break;
                                 }
                             }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                             Err(_) => break,
-                        }
-                    }
-                    Some(()) = poke_rx.recv() => {
-                        if let Ok(frame) = primecortex_tools::web_browser_frame(&id_send).await {
-                            let payload =
-                                serde_json::json!({ "type": "frame", "frame": frame }).to_string();
-                            if sender.send(Message::Text(payload.into())).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    Ok(ev) = async {
-                        match &mut cursor_rx {
-                            Some(rx) => rx.recv().await,
-                            None => std::future::pending().await,
-                        }
-                    } => {
-                        let payload =
-                            serde_json::json!({ "type": "cursor", "cursor": ev }).to_string();
-                        if sender.send(Message::Text(payload.into())).await.is_err() {
-                            break;
                         }
                     }
                 }
@@ -4253,47 +4260,66 @@ async fn ws_browser_handler(
                                     .unwrap_or(1280);
                                 let h = u32::try_from(val["height"].as_u64().unwrap_or(800))
                                     .unwrap_or(800);
-                                let _ = primecortex_tools::web_browser_resize(&id, w, h).await;
-                                let _ = poke_tx.try_send(());
+                                let dpr = val["dpr"].as_f64().unwrap_or(1.5);
+                                let _ = primecortex_tools::web_browser_resize_dpr(&id, w, h, dpr)
+                                    .await;
                             }
                             Some("mouse") => {
-                                let kind = val["kind"].as_str().unwrap_or("click");
+                                let kind = val["kind"].as_str().unwrap_or("mouseMoved");
                                 let x = val["x"].as_f64().unwrap_or(0.0);
                                 let y = val["y"].as_f64().unwrap_or(0.0);
-                                let btn = val["button"].as_str().unwrap_or("left");
+                                let btn = val["button"].as_str().unwrap_or("none");
+                                let buttons =
+                                    u32::try_from(val["buttons"].as_u64().unwrap_or(0))
+                                        .unwrap_or(0);
                                 let cnt = u32::try_from(val["click_count"].as_u64().unwrap_or(1))
                                     .unwrap_or(1);
                                 let dx = val["delta_x"].as_f64().unwrap_or(0.0);
                                 let dy = val["delta_y"].as_f64().unwrap_or(0.0);
-                                let _ = primecortex_tools::web_browser_mouse(
-                                    &id, kind, x, y, btn, cnt, dx, dy,
+                                let mods = u32::try_from(val["modifiers"].as_u64().unwrap_or(0))
+                                    .unwrap_or(0);
+                                let _ = primecortex_tools::web_browser_mouse_fast(
+                                    &id, kind, x, y, btn, buttons, cnt, dx, dy, mods,
                                 )
                                 .await;
-                                let _ = poke_tx.try_send(());
                             }
                             Some("key") => {
                                 let kind = val["kind"].as_str().unwrap_or("keyDown");
                                 let key = val["key"].as_str();
                                 let code = val["code"].as_str();
                                 let text = val["text"].as_str();
+                                let key_code =
+                                    u32::try_from(val["key_code"].as_u64().unwrap_or(0))
+                                        .unwrap_or(0);
                                 let mods = u32::try_from(val["modifiers"].as_u64().unwrap_or(0))
                                     .unwrap_or(0);
-                                let _ = primecortex_tools::web_browser_key(
-                                    &id, kind, key, code, text, mods,
+                                let _ = primecortex_tools::web_browser_key_fast(
+                                    &id, kind, key, code, text, key_code, mods,
                                 )
                                 .await;
-                                let _ = poke_tx.try_send(());
+                            }
+                            Some("insert_text") => {
+                                if let Some(t) = val["text"].as_str() {
+                                    let _ = primecortex_tools::web_browser_key_fast(
+                                        &id,
+                                        "insert_text",
+                                        None,
+                                        None,
+                                        Some(t),
+                                        0,
+                                        0,
+                                    )
+                                    .await;
+                                }
                             }
                             Some("navigate") => {
                                 if let Some(u) = val["url"].as_str() {
                                     let _ = primecortex_tools::web_browser_navigate(&id, u).await;
-                                    let _ = poke_tx.try_send(());
                                 }
                             }
                             Some("action") => {
                                 if let Some(a) = val["action"].as_str() {
                                     let _ = primecortex_tools::web_browser_action(&id, a).await;
-                                    let _ = poke_tx.try_send(());
                                 }
                             }
                             _ => {}

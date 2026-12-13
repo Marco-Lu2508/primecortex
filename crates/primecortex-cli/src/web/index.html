@@ -1748,7 +1748,8 @@
           <button id="split-b-close" class="btn ghost" style="height:28px;padding:0 8px;font-size:11.5px;color:var(--red);display:none;" type="button" title="Stop browser">Stop</button>
         </form>
         <div id="split-browser-stage" tabindex="0" style="flex:1;position:relative;overflow:hidden;background:#0a0908;outline:none;display:flex;align-items:center;justify-content:center;">
-          <img id="split-browser-img" alt="Shared Human + Agent Live Browser" style="display:none;width:100%;height:100%;object-fit:fill;user-select:none;cursor:pointer;" draggable="false">
+          <canvas id="split-browser-canvas" style="display:none;width:100%;height:100%;user-select:none;touch-action:none;cursor:default;"></canvas>
+          <img id="split-browser-img" alt="Shared Human + Agent Live Browser" style="display:none;width:100%;height:100%;object-fit:fill;user-select:none;" draggable="false">
           <div id="split-agent-cursor" class="agent-cursor-overlay" aria-hidden="true">
             <div class="agent-cursor-ripple"></div>
             <svg width="20" height="20" viewBox="0 0 24 24" fill="#c8643c" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"><path d="M4 3l7.2 17 2.5-6.2L20 11.2 4 3z"/></svg>
@@ -3800,17 +3801,33 @@ function applyBrowserFrame(frame) {
     $("browser-status-badge").textContent = `shared · ${activeBrowserId || "live"}`;
   }
 }
+let browserBlobUrl = null;
 function connectBrowserWs(id) {
   stopBrowserWs();
   if (!id) return;
   try {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${proto}//${location.host}/api/browser/ws/${encodeURIComponent(id)}`);
+    ws.binaryType = "arraybuffer";
     browserWs = ws;
     ws.onmessage = (ev) => {
+      if (ev.data instanceof ArrayBuffer) {
+        const img = $("browser-live-img");
+        const empty = $("browser-empty-state");
+        if (img) {
+          const nextUrl = URL.createObjectURL(new Blob([ev.data], { type: "image/jpeg" }));
+          if (browserBlobUrl) URL.revokeObjectURL(browserBlobUrl);
+          browserBlobUrl = nextUrl;
+          img.src = nextUrl;
+          img.style.display = "block";
+          if (empty) empty.style.display = "none";
+        }
+        return;
+      }
       try {
         const msg = JSON.parse(ev.data);
-        if (msg.type === "frame" && msg.frame) applyBrowserFrame(msg.frame);
+        if (msg.type === "meta" && msg.meta) applyBrowserFrame(msg.meta);
+        else if (msg.type === "frame" && msg.frame) applyBrowserFrame(msg.frame);
       } catch (e) {}
     };
     ws.onclose = () => { if (browserWs === ws) browserWs = null; };
@@ -4699,11 +4716,18 @@ $("inspector-toggle")?.addEventListener("click", () => {
 })();
 
 // Animated Agent Mouse Cursor inside Shared Browser
+function activeSplitBrowserSurface() {
+  const cv = $("split-browser-canvas");
+  if (cv && cv.style.display !== "none") return cv;
+  const img = $("split-browser-img");
+  if (img && img.style.display !== "none") return img;
+  return null;
+}
 function showAgentCursor(ev) {
   const cur = $("split-agent-cursor");
-  const img = $("split-browser-img");
-  if (!cur || !img || img.style.display === "none") return;
-  const r = img.getBoundingClientRect();
+  const surf = activeSplitBrowserSurface();
+  if (!cur || !surf) return;
+  const r = surf.getBoundingClientRect();
   const stageR = $("split-browser-stage").getBoundingClientRect();
   if (!r.width || !r.height) return;
   const px = (r.left - stageR.left) + (ev.x / Math.max(1, splitNaturalW)) * r.width;
@@ -4737,34 +4761,88 @@ function scheduleSplitBrowserResize() {
     if (!stage) return;
     const r = stage.getBoundingClientRect();
     const w = Math.round(r.width), h = Math.round(r.height);
+    const dpr = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
     if (w >= 360 && h >= 260) {
-      sendSplitBrowserWs({ type: "resize", width: w, height: h });
+      splitNaturalW = w;
+      splitNaturalH = h;
+      sendSplitBrowserWs({ type: "resize", width: w, height: h, dpr });
     }
-  }, 180);
+  }, 120);
 }
 if (typeof ResizeObserver !== "undefined" && $("split-browser-stage")) {
   new ResizeObserver(scheduleSplitBrowserResize).observe($("split-browser-stage"));
 }
 
+// GPU-accelerated 60-FPS Binary JPEG Screencast renderer (drops stale frames during decode -> zero backlog!)
+let splitCanvasDecoding = false;
+let splitCanvasQueuedBuf = null;
+function renderSplitBinaryFrame(arrayBuf) {
+  const cv = $("split-browser-canvas");
+  if (!cv) return;
+  if (splitCanvasDecoding) {
+    splitCanvasQueuedBuf = arrayBuf;
+    return;
+  }
+  splitCanvasDecoding = true;
+  const blob = new Blob([arrayBuf], { type: "image/jpeg" });
+  const drawBitmap = (bmp) => {
+    try {
+      if (cv.width !== bmp.width || cv.height !== bmp.height) {
+        cv.width = bmp.width;
+        cv.height = bmp.height;
+      }
+      const ctx = cv.getContext("2d", { alpha: false });
+      if (ctx) ctx.drawImage(bmp, 0, 0);
+      cv.style.display = "block";
+      if ($("split-browser-img")) $("split-browser-img").style.display = "none";
+      if ($("split-browser-empty")) $("split-browser-empty").style.display = "none";
+      if ($("split-browser-dot")) $("split-browser-dot").classList.add("live");
+    } finally {
+      if (bmp && typeof bmp.close === "function") bmp.close();
+      splitCanvasDecoding = false;
+      if (splitCanvasQueuedBuf) {
+        const next = splitCanvasQueuedBuf;
+        splitCanvasQueuedBuf = null;
+        renderSplitBinaryFrame(next);
+      }
+    }
+  };
+  if (typeof createImageBitmap === "function") {
+    createImageBitmap(blob).then(drawBitmap).catch(() => { splitCanvasDecoding = false; });
+  } else {
+    const url = URL.createObjectURL(blob);
+    const im = new Image();
+    im.onload = () => { URL.revokeObjectURL(url); drawBitmap(im); };
+    im.onerror = () => { URL.revokeObjectURL(url); splitCanvasDecoding = false; };
+    im.src = url;
+  }
+}
+
+function applySplitBrowserMeta(meta) {
+  if (!meta) return;
+  if (meta.width) splitNaturalW = meta.width;
+  if (meta.height) splitNaturalH = meta.height;
+  const urlInp = $("split-b-url");
+  if (urlInp && meta.url && document.activeElement !== urlInp) {
+    urlInp.value = meta.url;
+  }
+  if ($("split-browser-tab-title") && meta.title) {
+    $("split-browser-tab-title").textContent = meta.title.slice(0, 26);
+  }
+  if ($("split-browser-dot")) $("split-browser-dot").classList.add("live");
+}
+
 function applySplitBrowserFrame(frame) {
   if (!frame) return;
+  applySplitBrowserMeta(frame);
   const img = $("split-browser-img");
+  const cv = $("split-browser-canvas");
   const empty = $("split-browser-empty");
-  if (frame.width) splitNaturalW = frame.width;
-  if (frame.height) splitNaturalH = frame.height;
-  if (img && frame.jpeg_base64) {
+  if (img && frame.jpeg_base64 && (!cv || cv.style.display === "none")) {
     img.src = "data:image/jpeg;base64," + frame.jpeg_base64;
     img.style.display = "block";
     if (empty) empty.style.display = "none";
   }
-  const urlInp = $("split-b-url");
-  if (urlInp && frame.url && document.activeElement !== urlInp) {
-    urlInp.value = frame.url;
-  }
-  if ($("split-browser-tab-title") && frame.title) {
-    $("split-browser-tab-title").textContent = frame.title.slice(0, 26);
-  }
-  if ($("split-browser-dot")) $("split-browser-dot").classList.add("live");
 }
 
 function connectSplitBrowserWs(id) {
@@ -4772,12 +4850,18 @@ function connectSplitBrowserWs(id) {
   if (!id) return;
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${proto}//${location.host}/api/browser/ws/${encodeURIComponent(id)}`);
+  ws.binaryType = "arraybuffer";
   splitBrowserWs = ws;
   ws.onopen = () => scheduleSplitBrowserResize();
   ws.onmessage = (ev) => {
+    if (ev.data instanceof ArrayBuffer) {
+      renderSplitBinaryFrame(ev.data);
+      return;
+    }
     try {
       const msg = JSON.parse(ev.data);
-      if (msg.type === "frame" && msg.frame) applySplitBrowserFrame(msg.frame);
+      if (msg.type === "meta" && msg.meta) applySplitBrowserMeta(msg.meta);
+      else if (msg.type === "frame" && msg.frame) applySplitBrowserFrame(msg.frame);
       else if (msg.type === "cursor" && msg.cursor) showAgentCursor(msg.cursor);
     } catch (e) {}
   };
@@ -4808,6 +4892,7 @@ async function syncSplitBrowserSessions() {
       if (!splitBrowserWs || splitBrowserWs.readyState > 1) connectSplitBrowserWs(splitBrowserId);
     } else {
       if (splitBrowserWs) { try { splitBrowserWs.close(); } catch (e) {} splitBrowserWs = null; }
+      if ($("split-browser-canvas")) $("split-browser-canvas").style.display = "none";
       if ($("split-browser-img")) $("split-browser-img").style.display = "none";
       if ($("split-browser-empty")) $("split-browser-empty").style.display = "block";
       if ($("split-browser-tab-title")) $("split-browser-tab-title").textContent = "Live Browser";
@@ -4867,38 +4952,143 @@ for (const [bid, act] of [["split-b-back", "back"], ["split-b-fwd", "forward"], 
   });
 }
 function splitBrowserCoords(ev) {
-  const img = $("split-browser-img");
-  if (!img) return null;
-  const r = img.getBoundingClientRect();
+  const surf = activeSplitBrowserSurface();
+  if (!surf) return null;
+  const r = surf.getBoundingClientRect();
   if (!r.width || !r.height) return null;
   return {
     x: Math.round(Math.max(0, Math.min(splitNaturalW, ((ev.clientX - r.left) / r.width) * splitNaturalW))),
     y: Math.round(Math.max(0, Math.min(splitNaturalH, ((ev.clientY - r.top) / r.height) * splitNaturalH))),
   };
 }
-$("split-browser-img")?.addEventListener("click", (e) => {
-  const c = splitBrowserCoords(e);
-  if (!c || !splitBrowserId) return;
-  $("split-browser-stage")?.focus();
-  sendSplitBrowserWs({ type: "mouse", kind: "click", x: c.x, y: c.y, button: "left", click_count: e.detail || 1 });
-});
-$("split-browser-img")?.addEventListener("wheel", (e) => {
-  const c = splitBrowserCoords(e);
-  if (!c || !splitBrowserId) return;
-  e.preventDefault();
-  sendSplitBrowserWs({ type: "mouse", kind: "mouseWheel", x: c.x, y: c.y, delta_x: e.deltaX, delta_y: e.deltaY });
-}, { passive: false });
-$("split-browser-stage")?.addEventListener("keydown", (e) => {
-  if (!splitBrowserId) return;
-  e.preventDefault();
-  const mods = (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
-  if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
-    sendSplitBrowserWs({ type: "key", kind: "text", text: e.key, modifiers: mods });
-  } else {
-    sendSplitBrowserWs({ type: "key", kind: "keyDown", key: e.key, code: e.code, modifiers: mods });
-    sendSplitBrowserWs({ type: "key", kind: "keyUp", key: e.key, code: e.code, modifiers: mods });
-  }
-});
+function cdpButtonName(btn) {
+  return btn === 2 ? "right" : btn === 1 ? "middle" : btn === 0 ? "left" : "none";
+}
+function cdpMods(e) {
+  return (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+}
+// Full native Chrome-like pointer, hover, drag/text-select, right-click, smooth wheel, keyboard & paste!
+(() => {
+  const cv = $("split-browser-canvas");
+  const stage = $("split-browser-stage");
+  if (!cv || !stage) return;
+
+  let pendingMove = null;
+  let moveRaf = 0;
+  let wheelDx = 0, wheelDy = 0, wheelPos = null, wheelMods = 0, wheelRaf = 0;
+
+  cv.addEventListener("pointerdown", (e) => {
+    const c = splitBrowserCoords(e);
+    if (!c || !splitBrowserId) return;
+    e.preventDefault();
+    stage.focus();
+    try { cv.setPointerCapture(e.pointerId); } catch (_) {}
+    sendSplitBrowserWs({
+      type: "mouse", kind: "mousePressed",
+      x: c.x, y: c.y, button: cdpButtonName(e.button), buttons: e.buttons,
+      click_count: Math.max(1, e.detail || 1), modifiers: cdpMods(e),
+    });
+  });
+
+  cv.addEventListener("pointermove", (e) => {
+    if (!splitBrowserId) return;
+    const c = splitBrowserCoords(e);
+    if (!c) return;
+    pendingMove = { x: c.x, y: c.y, buttons: e.buttons, modifiers: cdpMods(e) };
+    if (!moveRaf) {
+      moveRaf = requestAnimationFrame(() => {
+        moveRaf = 0;
+        if (!pendingMove) return;
+        const m = pendingMove;
+        pendingMove = null;
+        sendSplitBrowserWs({
+          type: "mouse", kind: "mouseMoved",
+          x: m.x, y: m.y, button: "none", buttons: m.buttons, modifiers: m.modifiers,
+        });
+      });
+    }
+  });
+
+  cv.addEventListener("pointerup", (e) => {
+    const c = splitBrowserCoords(e);
+    if (!c || !splitBrowserId) return;
+    e.preventDefault();
+    try { cv.releasePointerCapture(e.pointerId); } catch (_) {}
+    sendSplitBrowserWs({
+      type: "mouse", kind: "mouseReleased",
+      x: c.x, y: c.y, button: cdpButtonName(e.button), buttons: e.buttons,
+      click_count: Math.max(1, e.detail || 1), modifiers: cdpMods(e),
+    });
+  });
+
+  cv.addEventListener("contextmenu", (e) => {
+    if (splitBrowserId) e.preventDefault();
+  });
+
+  cv.addEventListener("wheel", (e) => {
+    const c = splitBrowserCoords(e);
+    if (!c || !splitBrowserId) return;
+    e.preventDefault();
+    wheelDx += e.deltaX;
+    wheelDy += e.deltaY;
+    wheelPos = c;
+    wheelMods = cdpMods(e);
+    if (!wheelRaf) {
+      wheelRaf = requestAnimationFrame(() => {
+        wheelRaf = 0;
+        if (!wheelPos) return;
+        sendSplitBrowserWs({
+          type: "mouse", kind: "mouseWheel",
+          x: wheelPos.x, y: wheelPos.y,
+          delta_x: wheelDx, delta_y: wheelDy, modifiers: wheelMods,
+        });
+        wheelDx = 0; wheelDy = 0;
+      });
+    }
+  }, { passive: false });
+
+  stage.addEventListener("keydown", (e) => {
+    if (!splitBrowserId) return;
+    // Allow native paste event to fire for Ctrl/Cmd+V so clipboard text is forwarded via insert_text
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") return;
+    e.preventDefault();
+    const mods = cdpMods(e);
+    const kc = e.keyCode || e.which || 0;
+    const printable = e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey;
+    sendSplitBrowserWs({
+      type: "key",
+      kind: printable ? "keyDown" : "rawKeyDown",
+      key: e.key,
+      code: e.code,
+      text: printable ? e.key : (e.key === "Enter" ? "\r" : ""),
+      key_code: kc,
+      modifiers: mods,
+    });
+  });
+
+  stage.addEventListener("keyup", (e) => {
+    if (!splitBrowserId) return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") return;
+    e.preventDefault();
+    sendSplitBrowserWs({
+      type: "key",
+      kind: "keyUp",
+      key: e.key,
+      code: e.code,
+      key_code: e.keyCode || e.which || 0,
+      modifiers: cdpMods(e),
+    });
+  });
+
+  stage.addEventListener("paste", (e) => {
+    if (!splitBrowserId) return;
+    const text = e.clipboardData?.getData("text");
+    if (text) {
+      e.preventDefault();
+      sendSplitBrowserWs({ type: "insert_text", text });
+    }
+  });
+})();
 
 // Split Terminal quick mirror
 async function openSplitTerminalSession() {
