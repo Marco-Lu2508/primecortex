@@ -4821,18 +4821,26 @@ function setSplitAgentBanner(mode, text) {
   }
 }
 
+let splitWsAutoRetryTimer = null;
+function ensureSplitBrowserStreamConnected(attempt = 0) {
+  clearTimeout(splitWsAutoRetryTimer);
+  if (splitBrowserWs && splitBrowserWs.readyState === WebSocket.OPEN) return;
+  if (attempt > 18) return;
+  if (typeof connectSplitBrowserWs === "function" && (!splitBrowserWs || splitBrowserWs.readyState === WebSocket.CLOSED)) {
+    splitBrowserId = "shared";
+    connectSplitBrowserWs("shared");
+  }
+  splitWsAutoRetryTimer = setTimeout(() => ensureSplitBrowserStreamConnected(attempt + 1), 350);
+}
+
 function notifyBrowserAgentState(mode, toolName, args) {
   const de = (typeof currentLang !== "undefined" && currentLang === "de");
   if (mode === "working") {
     if (typeof openSplitPane === "function") openSplitPane("browser");
     if (!splitBrowserWs || splitBrowserWs.readyState !== WebSocket.OPEN) {
-      // Auto-connect to the shared live browser stream so the user immediately sees the mouse move!
-      setTimeout(() => {
-        if (typeof connectSplitBrowserWs === "function" && (!splitBrowserWs || splitBrowserWs.readyState !== WebSocket.OPEN)) {
-          splitBrowserId = "shared";
-          connectSplitBrowserWs("shared");
-        }
-      }, 350);
+      // Retry connecting to the shared live browser stream until Chromium finishes booting
+      // so the user watches EVERY single human Bezier mouse glide starting from click #1!
+      ensureSplitBrowserStreamConnected(0);
     }
     const act = (args && args.action) ? args.action : String(toolName || "").replace("browser.", "");
     const tgt = (args && (args.target || args.url)) ? (" · " + String(args.target || args.url).slice(0, 28)) : "";
