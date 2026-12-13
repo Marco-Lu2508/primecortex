@@ -335,14 +335,19 @@ pub async fn web_browser_open(
         (dir.clone(), Some(dir))
     };
 
+    let profile_path = std::fs::canonicalize(&profile_path).unwrap_or(profile_path);
     let chromium_str = chromium.to_string_lossy().into_owned();
     let mut argv = chromium_argv(&chromium_str, port, &profile_path);
+    let tail_url = argv.pop();
     argv.push("--disable-blink-features=AutomationControlled".to_owned());
     argv.push(format!("--window-size={w},{h}"));
     argv.push(format!("--user-agent={HUMAN_USER_AGENT}"));
+    if let Some(u) = tail_url {
+        argv.push(u);
+    }
 
     let mut cmd = Command::new(&chromium);
-    cmd.args(&argv)
+    cmd.args(&argv[1..])
         .env_clear()
         .envs(chromium_env(&profile_path))
         .stdin(Stdio::null())
@@ -664,15 +669,21 @@ impl Tool for BrowserOpenTool {
             (dir.clone(), Some(dir))
         };
 
+        let profile_path = std::fs::canonicalize(&profile_path).unwrap_or(profile_path);
         let chromium_str = chromium.to_string_lossy().into_owned();
         let mut argv = chromium_argv(&chromium_str, port, &profile_path);
+        let tail_url = argv.pop();
         if stealth {
             argv.push("--disable-blink-features=AutomationControlled".to_owned());
             argv.push("--window-size=1280,800".to_owned());
+            argv.push(format!("--user-agent={HUMAN_USER_AGENT}"));
+        }
+        if let Some(u) = tail_url {
+            argv.push(u);
         }
 
         let mut cmd = Command::new(&chromium);
-        cmd.args(&argv)
+        cmd.args(&argv[1..])
             .env_clear()
             .envs(chromium_env(&profile_path))
             .stdin(Stdio::null())
