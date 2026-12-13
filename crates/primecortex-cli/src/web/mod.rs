@@ -1005,8 +1005,8 @@ fn spawn_ai_session_title(
             system: "Write a concise 2 to 5 word chat sidebar title in the same language as the user. Output ONLY the title text — no quotes, no markdown, no URLs, no trailing period.".to_owned(),
             messages: vec![Message::user(prompt)],
             tools: Vec::new(),
-            reasoning_effort: "low".to_owned(),
-            max_tokens: Some(32),
+            reasoning_effort: "none".to_owned(),
+            max_tokens: Some(256),
             response_format: None,
         };
         let Ok(Ok(mut stream)) =
