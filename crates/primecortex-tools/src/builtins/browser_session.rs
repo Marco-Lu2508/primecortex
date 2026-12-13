@@ -532,13 +532,17 @@ pub fn web_browser_available() -> Option<String> {
 /// zero `--headless=new` Blink compositor regressions, and far fewer bot flags).
 /// Falls back cleanly to `None` (`--headless=new`) when neither `DISPLAY` nor `Xvfb` exists.
 async fn ensure_x11_display() -> Option<String> {
-    if let Ok(d) = std::env::var("DISPLAY")
-        && !d.trim().is_empty()
-    {
-        return Some(d);
-    }
     #[cfg(unix)]
     {
+        if let Ok(d) = std::env::var("DISPLAY") {
+            let trimmed = d.trim();
+            if let Some(num) = trimmed.strip_prefix(':').and_then(|s| s.split('.').next())
+                && !num.is_empty()
+                && std::path::Path::new(&format!("/tmp/.X11-unix/X{num}")).exists()
+            {
+                return Some(trimmed.to_owned());
+            }
+        }
         if std::path::Path::new("/tmp/.X11-unix/X99").exists() {
             return Some(":99".to_owned());
         }
@@ -550,7 +554,7 @@ async fn ensure_x11_display() -> Option<String> {
             .spawn()
             .is_ok()
         {
-            for _ in 0..20 {
+            for _ in 0..30 {
                 if std::path::Path::new("/tmp/.X11-unix/X99").exists() {
                     return Some(":99".to_owned());
                 }
