@@ -175,6 +175,16 @@ pub enum Effect {
     },
     /// Load file preview for the Files Explorer modal.
     LoadFilePreview(String),
+    /// Load `git diff` into the Files Explorer modal preview.
+    LoadGitDiff,
+    /// Compact the active session's conversation history to reclaim context budget.
+    CompactSession,
+    /// Copy the last assistant reply to the terminal clipboard via OSC-52.
+    CopyLastReply,
+    /// Refresh the live recursive subagent tree snapshot.
+    RefreshSubagents,
+    /// Stop a running subagent (and its descendant subtree) by id.
+    StopSubagent(String),
     /// Export the current transcript to a markdown file in CWD.
     ExportTranscript,
     /// Quit the TUI (terminal already restored by the runtime).
@@ -340,6 +350,10 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/new", "Start a new session"),
     ("/fork", "Fork current session"),
     ("/export", "Export current transcript as Markdown"),
+    ("/compact", "Compact session context to save tokens"),
+    ("/copy", "Copy last assistant reply (OSC-52 clipboard)"),
+    ("/diff", "Show colored git diff in Files explorer"),
+    ("/agents", "List recursive subagents (/agents stop <id>)"),
     ("/delete", "Delete active session"),
     ("/model ", "Set model directly: /model <id>"),
     ("/reasoning ", "Set effort: low|medium|high|max|none"),
@@ -407,6 +421,10 @@ pub struct TuiState {
     pub cwd: String,
     pub profile: String,
     pub last_usage: String,
+    pub total_prompt_tokens: u64,
+    pub total_completion_tokens: u64,
+    pub total_cached_tokens: u64,
+    pub subagents: Vec<primecortex_core::SubagentSnapshot>,
     pub theme_slug: String,
     /// Legacy mirror kept true iff `active_modal == Some(ModalKind::Palette)` for test compatibility.
     pub palette_open: bool,
@@ -499,6 +517,10 @@ impl TuiState {
             cwd: String::new(),
             profile: "smart".to_owned(),
             last_usage: String::new(),
+            total_prompt_tokens: 0,
+            total_completion_tokens: 0,
+            total_cached_tokens: 0,
+            subagents: Vec::new(),
             theme_slug: "copper-graphite".to_owned(),
             palette_open: false,
             palette_selected: 0,
@@ -2158,6 +2180,31 @@ impl TuiState {
                     state.clear_composer();
                     vec![Effect::ExportTranscript]
                 }
+                "compact" => {
+                    state.clear_composer();
+                    vec![Effect::CompactSession]
+                }
+                "copy" => {
+                    state.clear_composer();
+                    vec![Effect::CopyLastReply]
+                }
+                "diff" => {
+                    state.clear_composer();
+                    let mut eff = state.open_modal(ModalKind::Files);
+                    eff.push(Effect::LoadGitDiff);
+                    eff
+                }
+                "agents" | "subagents" => {
+                    state.clear_composer();
+                    if let Some(id) = arg
+                        .strip_prefix("stop ")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return vec![Effect::StopSubagent(id.to_owned())];
+                    }
+                    vec![Effect::RefreshSubagents]
+                }
                 "theme" => {
                     state.clear_composer();
                     if !arg.is_empty() {
@@ -2640,6 +2687,20 @@ impl TuiState {
                 self.file_preview_content = content;
                 self.file_git_status = git_status;
             }
+            TurnEvent::UsageUpdated {
+                prompt_tokens,
+                completion_tokens,
+                cached_tokens,
+            } => {
+                self.total_prompt_tokens = self.total_prompt_tokens.saturating_add(prompt_tokens);
+                self.total_completion_tokens = self
+                    .total_completion_tokens
+                    .saturating_add(completion_tokens);
+                self.total_cached_tokens = self.total_cached_tokens.saturating_add(cached_tokens);
+            }
+            TurnEvent::SubagentsLoaded(items) => {
+                self.subagents = items;
+            }
             TurnEvent::ApprovalRequested {
                 tool,
                 arguments_summary,
@@ -2753,7 +2814,7 @@ pub enum MouseKind {
 }
 
 /// Help text printed by `/help`.
-pub const SLASH_HELP: &str = "/help · /new · /connect [provider] · /models · /hub · /files · /plugins · /skills · /memory · /mcp · /schedule · /export · /theme · /sidebars · /sessions · /fork · /delete · /model <name> · /reasoning <effort> · /personality <name> · /tools · /clear · /quit — Ctrl-K palette · Ctrl-P providers · Ctrl-M models · Ctrl-G hub · Ctrl-E files · Ctrl-O tool outputs · Ctrl-B zen · Ctrl-T thinking · Shift+Enter newline";
+pub const SLASH_HELP: &str = "/help · /new · /connect [provider] · /models · /hub · /files · /diff · /agents [stop <id>] · /compact · /copy · /plugins · /skills · /memory · /mcp · /schedule · /export · /theme · /sidebars · /sessions · /fork · /delete · /model <name> · /reasoning <effort> · /personality <name> · /tools · /clear · /quit — Ctrl-K palette · Ctrl-P providers · Ctrl-M models · Ctrl-G hub · Ctrl-E files · Ctrl-O tool outputs · Ctrl-B zen · Ctrl-T thinking · Shift+Enter newline";
 
 /// Events arriving from the agent run or async hub tasks.
 #[derive(Debug, Clone)]
@@ -2779,6 +2840,12 @@ pub enum TurnEvent {
         content: String,
         git_status: String,
     },
+    UsageUpdated {
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        cached_tokens: u64,
+    },
+    SubagentsLoaded(Vec<primecortex_core::SubagentSnapshot>),
     ApprovalRequested {
         tool: String,
         arguments_summary: String,

@@ -61,6 +61,58 @@ fn span(text: &str, style: SpanStyle) -> MdSpan {
     }
 }
 
+/// Structured display line produced by [`parse_blocks`], preserving fenced code language tags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MdLine {
+    /// Normal inline-styled markdown text line.
+    Text(Vec<MdSpan>),
+    /// Heading line (`#`, `##`, `###`).
+    Heading(String),
+    /// One line inside a fenced code block, with the fence's language tag (may be empty).
+    Code { lang: String, line: String },
+}
+
+/// Parse `text` into structured [`MdLine`]s, keeping each fenced block's language tag
+/// (` ```rust `, ` ```diff `, ` ```python `, …) for syntax highlighting.
+#[must_use]
+pub fn parse_blocks(text: &str) -> Vec<MdLine> {
+    let mut lines: Vec<MdLine> = Vec::new();
+    let mut fence_lang: Option<String> = None;
+    for raw in text.split('\n') {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            if fence_lang.is_some() {
+                fence_lang = None;
+            } else {
+                let lang = rest
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                fence_lang = Some(lang);
+            }
+            continue;
+        }
+        if let Some(lang) = &fence_lang {
+            lines.push(MdLine::Code {
+                lang: lang.clone(),
+                line: raw.to_owned(),
+            });
+            continue;
+        }
+        if let Some(heading) = heading_text(trimmed) {
+            lines.push(MdLine::Heading(heading.to_owned()));
+            continue;
+        }
+        lines.push(MdLine::Text(parse_inline(raw)));
+    }
+    if lines.is_empty() {
+        lines.push(MdLine::Text(vec![span("", SpanStyle::PLAIN)]));
+    }
+    lines
+}
+
 /// Parse `text` into display lines of styled spans. Fenced code blocks
 /// become `CODE` spans (fence lines dropped, language tag dropped);
 /// headings become `BOLD` spans with the `#` prefix stripped.

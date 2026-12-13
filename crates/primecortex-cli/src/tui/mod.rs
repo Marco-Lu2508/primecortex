@@ -12,6 +12,7 @@ pub mod modals_render;
 pub mod render;
 pub mod runtime;
 pub mod state;
+pub mod syntax;
 pub mod theme;
 
 #[cfg(test)]

@@ -4121,15 +4121,34 @@ impl Agent {
         self
     }
 
-    /// Enable native parallel subagent delegation (`subagent.delegate`) using
-    /// this agent's active provider, filtered toolset, and configuration.
+    /// Enable native recursive parallel & background subagent delegation
+    /// (`subagent.delegate` + `subagent.manage`, default depth 3) using a fresh manager.
     #[must_use]
-    pub fn with_subagents(mut self) -> Self {
-        self.tools = crate::agent_tools::with_subagent_tool(
+    pub fn with_subagents(self) -> Self {
+        self.with_subagent_manager(
+            crate::subagent::SubagentManager::new(),
+            crate::subagent::DEFAULT_SUBAGENT_MAX_DEPTH,
+        )
+    }
+
+    /// Enable native recursive subagents backed by a shared [`crate::subagent::SubagentManager`]
+    /// so external surfaces (TUI, Web UI, API) can observe, steer, continue, and stop subtrees live.
+    #[must_use]
+    pub fn with_subagent_manager(
+        mut self,
+        manager: Arc<crate::subagent::SubagentManager>,
+        max_depth: u8,
+    ) -> Self {
+        self.tools = crate::subagent::attach_subagent_tools(
             &self.tools,
             Arc::clone(&self.provider),
             self.cfg.clone(),
+            manager,
+            None,
             0,
+            max_depth,
+            false,
+            CancellationToken::new(),
         );
         self
     }

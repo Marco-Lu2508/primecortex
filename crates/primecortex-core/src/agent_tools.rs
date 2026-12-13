@@ -9,11 +9,9 @@
 //! - `skill.list` / `skill.view` / `skill.manage`
 //! - `clarify`
 
-use crate::agent::{Agent, AgentConfig};
 use crate::session_store::SessionStore;
 use async_trait::async_trait;
 use primecortex_memory::{MemoryStore, RecallQuery, RelationKind};
-use primecortex_provider::Provider;
 use primecortex_skills::{SkillDocument, SkillRegistry};
 use primecortex_tools::{Tool, ToolContext, ToolRegistry};
 use primecortex_types::{
@@ -786,204 +784,10 @@ impl Tool for ClarifyTool {
     }
 }
 
-/// Default recursion cap for nested [`SubagentDelegateTool`] calls.
-pub const DEFAULT_SUBAGENT_MAX_DEPTH: u8 = 2;
-
-/// Clone `registry` and attach [`SubagentDelegateTool`] when `depth < DEFAULT_SUBAGENT_MAX_DEPTH`.
-#[must_use]
-pub fn with_subagent_tool(
-    registry: &Arc<ToolRegistry>,
-    provider: Arc<dyn Provider>,
-    cfg: AgentConfig,
-    depth: u8,
-) -> Arc<ToolRegistry> {
-    if depth >= DEFAULT_SUBAGENT_MAX_DEPTH {
-        return Arc::clone(registry);
-    }
-    let mut next = (**registry).clone();
-    next.register_replacing(
-        "subagent.delegate",
-        Arc::new(SubagentDelegateTool {
-            provider,
-            base_tools: Arc::clone(registry),
-            base_cfg: cfg,
-            depth,
-            max_depth: DEFAULT_SUBAGENT_MAX_DEPTH,
-        }),
-    );
-    Arc::new(next)
-}
-
-/// `subagent.delegate` — spawn 1..6 isolated parallel subagents with clean
-/// histories, optional read-only tool filtering, and recursion depth caps.
-pub struct SubagentDelegateTool {
-    provider: Arc<dyn Provider>,
-    base_tools: Arc<ToolRegistry>,
-    base_cfg: AgentConfig,
-    depth: u8,
-    max_depth: u8,
-}
-
-#[async_trait]
-impl Tool for SubagentDelegateTool {
-    fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: "subagent.delegate".to_owned(),
-            description: "Spawn 1 to 6 isolated parallel subagents to research, analyze, or \
-                execute independent subtasks concurrently. Each subagent gets a clean context \
-                window, its own tool loop, and returns a concise summary. Use for parallel \
-                workstreams or heavy codebase exploration that would bloat the main context."
-                .to_owned(),
-            parameters: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "tasks": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 6,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "goal": {
-                                    "type": "string",
-                                    "description": "Specific, self-contained goal for this subagent."
-                                },
-                                "context": {
-                                    "type": "string",
-                                    "description": "Optional background paths, constraints, or findings this subagent needs."
-                                },
-                                "read_only": {
-                                    "type": "boolean",
-                                    "description": "If true, restrict this subagent to non-gated read/search tools only."
-                                }
-                            },
-                            "required": ["goal"]
-                        }
-                    }
-                },
-                "required": ["tasks"]
-            }),
-            requires_approval: false,
-            mutates: false,
-        }
-    }
-
-    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
-        if self.depth >= self.max_depth {
-            return Ok(ToolOutput::error(format!(
-                "subagent recursion depth limit ({}) reached",
-                self.max_depth
-            )));
-        }
-        let Some(tasks) = arguments.get("tasks").and_then(|v| v.as_array()) else {
-            return Ok(ToolOutput::error("missing required `tasks` array"));
-        };
-        if tasks.is_empty() || tasks.len() > 6 {
-            return Ok(ToolOutput::error(
-                "tasks must contain between 1 and 6 items",
-            ));
-        }
-
-        let mut futs = Vec::with_capacity(tasks.len());
-        for (idx, item) in tasks.iter().enumerate() {
-            let goal = item
-                .get("goal")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .unwrap_or("")
-                .to_owned();
-            let extra_ctx = item
-                .get("context")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .unwrap_or("")
-                .to_owned();
-            let read_only = item
-                .get("read_only")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-
-            let provider = Arc::clone(&self.provider);
-            let mut child_reg = ToolRegistry::new();
-            for def in self.base_tools.definitions() {
-                if def.name == "subagent.delegate" || def.name == "clarify" {
-                    continue;
-                }
-                if read_only && def.requires_approval {
-                    continue;
-                }
-                if let Some(t) = self.base_tools.get(&def.name) {
-                    child_reg.register(t);
-                }
-            }
-            let child_tools = Arc::new(child_reg);
-            let mut child_cfg = self.base_cfg.clone();
-            child_cfg.guardrails.max_steps = child_cfg.guardrails.max_steps.min(12);
-            child_cfg.system = format!(
-                "You are an isolated PrimeCortex subagent (depth {}/{}).\n\
-                 Focus strictly on the assigned goal using the available tools, verify facts directly, \
-                 and return a concise, factual summary of findings and exact file paths.",
-                self.depth + 1,
-                self.max_depth
-            );
-            let next_depth = self.depth + 1;
-            let child_tools = if next_depth < self.max_depth && !read_only {
-                with_subagent_tool(
-                    &child_tools,
-                    Arc::clone(&provider),
-                    child_cfg.clone(),
-                    next_depth,
-                )
-            } else {
-                child_tools
-            };
-            let child_ctx = ToolContext {
-                cwd: ctx.cwd.clone(),
-                session_id: format!("{}-sub-{idx}", ctx.session_id),
-            };
-            let prompt = if extra_ctx.is_empty() {
-                goal.clone()
-            } else {
-                format!("Goal:\n{goal}\n\nContext:\n{extra_ctx}")
-            };
-
-            futs.push(async move {
-                if goal.is_empty() {
-                    return serde_json::json!({
-                        "index": idx,
-                        "goal": goal,
-                        "ok": false,
-                        "error": "empty goal"
-                    });
-                }
-                let agent = Agent::new(provider, child_tools, child_cfg);
-                let mut history = Vec::new();
-                match agent.run_turn(&mut history, prompt, &child_ctx).await {
-                    Ok(out) => serde_json::json!({
-                        "index": idx,
-                        "goal": goal,
-                        "ok": out.finished_cleanly,
-                        "steps": out.steps,
-                        "tools_run": out.tools_run,
-                        "summary": out.text,
-                    }),
-                    Err(e) => serde_json::json!({
-                        "index": idx,
-                        "goal": goal,
-                        "ok": false,
-                        "error": e.to_string(),
-                    }),
-                }
-            });
-        }
-
-        let results = futures::future::join_all(futs).await;
-        Ok(ToolOutput::ok(serde_json::json!({
-            "count": results.len(),
-            "results": results,
-        })))
-    }
-}
+pub use crate::subagent::{
+    DEFAULT_SUBAGENT_MAX_DEPTH, SubagentDelegateTool, SubagentManageTool, SubagentManager,
+    attach_subagent_tools, with_subagent_tool,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1200,6 +1004,8 @@ mod tests {
 
     #[tokio::test]
     async fn subagent_delegate_runs_parallel_children_and_enforces_depth() {
+        use crate::agent::AgentConfig;
+        use primecortex_provider::Provider;
         let provider: Arc<dyn Provider> = Arc::new(
             primecortex_provider::fake::FakeProvider::text_only("child finding ok"),
         );
@@ -1228,8 +1034,13 @@ mod tests {
         assert_eq!(results[0]["ok"], serde_json::json!(true));
         assert_eq!(results[1]["summary"], serde_json::json!("child finding ok"));
 
-        // Depth cap: at max depth (2), subagent.delegate is refused cleanly.
-        let deep = with_subagent_tool(&base, provider, AgentConfig::default(), 2);
+        // Depth cap: at DEFAULT_SUBAGENT_MAX_DEPTH, subagent.delegate is refused cleanly.
+        let deep = with_subagent_tool(
+            &base,
+            provider,
+            AgentConfig::default(),
+            DEFAULT_SUBAGENT_MAX_DEPTH,
+        );
         assert!(!deep.contains("subagent.delegate"));
     }
 }

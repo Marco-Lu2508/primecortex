@@ -425,6 +425,8 @@ pub struct AgentTurnRunner {
     pub remote: Option<Arc<RemoteHub>>,
     /// Optional data directory for live provider/plugin switching.
     pub data_dir: Option<std::path::PathBuf>,
+    /// Shared recursive subagent manager (exposed via `/api/subagents`).
+    pub subagents: Arc<primecortex_core::SubagentManager>,
     /// When true (`--fake` flag), never swap to a live provider from `providers.json`.
     pub fake_locked: bool,
 }
@@ -444,8 +446,19 @@ impl AgentTurnRunner {
             store: None,
             remote: None,
             data_dir: None,
+            subagents: primecortex_core::SubagentManager::new(),
             fake_locked: false,
         }
+    }
+
+    /// Share a [`primecortex_core::SubagentManager`] with the web server state.
+    #[must_use]
+    pub fn with_subagents_manager(
+        mut self,
+        subagents: Arc<primecortex_core::SubagentManager>,
+    ) -> Self {
+        self.subagents = subagents;
+        self
     }
 
     /// Lock this runner to its initial fake provider (`--fake` CLI flag).
@@ -662,7 +675,10 @@ impl TurnRunner for AgentTurnRunner {
                     .await;
                 hub.register_cancel(session_id, cancel_token.clone()).await;
             }
-            agent = agent.with_steer_queue(steer_queue).with_subagents();
+            agent = agent.with_steer_queue(steer_queue).with_subagent_manager(
+                Arc::clone(&self.subagents),
+                primecortex_core::DEFAULT_SUBAGENT_MAX_DEPTH,
+            );
             if persist && let Some(store) = &self.store {
                 let session = Session {
                     id: session_id,
@@ -795,6 +811,8 @@ pub struct WebState {
     pub skills_dir: Option<std::path::PathBuf>,
     /// Optional cron job registry (`schedule.json`) for `/api/schedules`.
     pub schedules: Option<Arc<primecortex_orchestrate::JobRegistry>>,
+    /// Live recursive subagent manager (`/api/subagents`).
+    pub subagents: Arc<primecortex_core::SubagentManager>,
 }
 
 impl WebState {
@@ -832,7 +850,18 @@ impl WebState {
             memory: None,
             skills_dir: None,
             schedules: None,
+            subagents: primecortex_core::SubagentManager::new(),
         }
+    }
+
+    /// Share the same [`primecortex_core::SubagentManager`] used by the turn runner.
+    #[must_use]
+    pub fn with_subagents_manager(
+        mut self,
+        subagents: Arc<primecortex_core::SubagentManager>,
+    ) -> Self {
+        self.subagents = subagents;
+        self
     }
 
     /// Attach a persistent bot-team store.
@@ -996,9 +1025,17 @@ pub fn router(state: Arc<WebState>) -> Router {
             get(get_session).delete(delete_session),
         )
         .route("/api/sessions/{id}/fork", post(fork_session))
+        .route("/api/sessions/{id}/compact", post(compact_session))
         .route("/api/sessions/{id}/chat", post(chat))
         .route("/api/sessions/{id}/cancel", post(cancel_session_turn))
         .route("/api/sessions/{id}/approve", post(approve))
+        .route("/api/subagents", get(list_subagents))
+        .route("/api/subagents/{id}/steer", post(steer_subagent))
+        .route(
+            "/api/subagents/{id}/continue",
+            post(continue_subagent_handler),
+        )
+        .route("/api/subagents/{id}/stop", post(stop_subagent_handler))
         .route("/api/agents", get(list_agents))
         .route("/api/mentions", get(list_mentions))
         .route(
@@ -1168,6 +1205,85 @@ async fn fork_session(
     let id = parse_id(&id)?;
     let (forked, _) = state.store.fork(id, None).map_err(|e| store_err(&e))?;
     Ok(Json(serde_json::json!({"session": session_json(&forked)})))
+}
+
+async fn compact_session(
+    State(state): State<Arc<WebState>>,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let id = parse_id(&id)?;
+    let (session, history) = state.store.load(id).map_err(|e| store_err(&e))?;
+    let before_messages = history.len();
+    let before_tokens: usize = history
+        .iter()
+        .map(primecortex_core::estimate_message_tokens)
+        .sum();
+    let compacted = primecortex_core::compact(history, 8);
+    let after_messages = compacted.len();
+    let after_tokens: usize = compacted
+        .iter()
+        .map(primecortex_core::estimate_message_tokens)
+        .sum();
+    state
+        .store
+        .save(&session, &compacted)
+        .map_err(|e| store_err(&e))?;
+    Ok(Json(serde_json::json!({
+        "session_id": id.to_string(),
+        "before_messages": before_messages,
+        "after_messages": after_messages,
+        "saved_tokens": before_tokens.saturating_sub(after_tokens),
+    })))
+}
+
+async fn list_subagents(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+    let items = state.subagents.list();
+    Json(serde_json::json!({
+        "count": items.len(),
+        "active": state.subagents.active_count(),
+        "max_depth": primecortex_core::DEFAULT_SUBAGENT_MAX_DEPTH,
+        "subagents": items,
+    }))
+}
+
+#[derive(Deserialize)]
+struct SubagentMsgBody {
+    message: String,
+}
+
+async fn steer_subagent(
+    State(state): State<Arc<WebState>>,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<SubagentMsgBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    match state.subagents.steer(&id, &body.message) {
+        Ok(snap) => Ok(Json(serde_json::json!({"steered": true, "subagent": snap}))),
+        Err(e) => Err(err_json(StatusCode::BAD_REQUEST, &e)),
+    }
+}
+
+async fn continue_subagent_handler(
+    State(state): State<Arc<WebState>>,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<SubagentMsgBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    match state.subagents.continue_subagent(&id, &body.message) {
+        Ok(sid) => Ok(Json(serde_json::json!({
+            "continued": true,
+            "subagent": state.subagents.get(&sid),
+        }))),
+        Err(e) => Err(err_json(StatusCode::BAD_REQUEST, &e)),
+    }
+}
+
+async fn stop_subagent_handler(
+    State(state): State<Arc<WebState>>,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    match state.subagents.stop(&id) {
+        Ok(snap) => Ok(Json(serde_json::json!({"stopped": true, "subagent": snap}))),
+        Err(e) => Err(err_json(StatusCode::NOT_FOUND, &e)),
+    }
 }
 
 async fn cancel_session_turn(

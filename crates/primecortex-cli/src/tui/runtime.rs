@@ -37,6 +37,9 @@ pub enum WorkerMsg {
         ok: bool,
         summary: String,
         session_id: SessionId,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        cached_tokens: u64,
     },
 }
 
@@ -180,6 +183,7 @@ pub struct TuiRuntime {
     pending_responder: Option<oneshot::Sender<bool>>,
     turn_cancel: Option<CancellationToken>,
     steer_queue: Option<Arc<Mutex<VecDeque<String>>>>,
+    subagents: Arc<primecortex_core::SubagentManager>,
     tx: mpsc::Sender<WorkerMsg>,
     rx: mpsc::Receiver<WorkerMsg>,
     quit_requested: bool,
@@ -217,6 +221,7 @@ impl TuiRuntime {
             pending_responder: None,
             turn_cancel: None,
             steer_queue: None,
+            subagents: primecortex_core::SubagentManager::new(),
             tx,
             rx,
             quit_requested: false,
@@ -342,10 +347,22 @@ impl TuiRuntime {
                 ok,
                 summary,
                 session_id,
+                prompt_tokens,
+                completion_tokens,
+                cached_tokens,
             } => {
                 self.history = history;
                 self.turn_cancel = None;
                 self.steer_queue = None;
+                if prompt_tokens > 0 || completion_tokens > 0 || cached_tokens > 0 {
+                    self.state.apply_event(TurnEvent::UsageUpdated {
+                        prompt_tokens,
+                        completion_tokens,
+                        cached_tokens,
+                    });
+                }
+                self.state
+                    .apply_event(TurnEvent::SubagentsLoaded(self.subagents.list()));
                 if ok {
                     self.state.apply_event(TurnEvent::TurnFinished { summary });
                 } else {
@@ -583,6 +600,11 @@ impl TuiRuntime {
                     prompt,
                 } => self.add_schedule_job(label, cron, prompt),
                 Effect::LoadFilePreview(path) => self.load_file_preview(&path),
+                Effect::LoadGitDiff => self.load_git_diff(),
+                Effect::CompactSession => self.compact_session(),
+                Effect::CopyLastReply => self.copy_last_reply(),
+                Effect::RefreshSubagents => self.refresh_subagents(),
+                Effect::StopSubagent(id) => self.stop_subagent(&id),
                 Effect::ExportTranscript => self.export_transcript(),
                 Effect::Quit => {
                     self.quit_requested = true;
@@ -1139,13 +1161,146 @@ impl TuiRuntime {
         }
     }
 
+    fn load_git_diff(&mut self) {
+        let diff = std::process::Command::new("git")
+            .args(["diff", "--no-color"])
+            .current_dir(&self.cwd)
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        let content = if diff.trim().is_empty() {
+            "(working tree clean — no unstaged git diff)".to_owned()
+        } else {
+            diff.chars().take(16_000).collect()
+        };
+        let git_status = std::process::Command::new("git")
+            .args(["status", "--short"])
+            .current_dir(&self.cwd)
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        self.state.apply_event(TurnEvent::FilePreviewLoaded {
+            path: "git diff".to_owned(),
+            content,
+            git_status,
+        });
+    }
+
+    fn compact_session(&mut self) {
+        let before_msgs = self.history.len();
+        if before_msgs <= 6 {
+            self.state.apply_event(TurnEvent::Notice(format!(
+                "Session already compact ({before_msgs} messages)."
+            )));
+            return;
+        }
+        let before_tokens: usize = self
+            .history
+            .iter()
+            .map(primecortex_core::estimate_message_tokens)
+            .sum();
+        let compacted = primecortex_core::compact(std::mem::take(&mut self.history), 8);
+        let after_msgs = compacted.len();
+        let after_tokens: usize = compacted
+            .iter()
+            .map(primecortex_core::estimate_message_tokens)
+            .sum();
+        self.history = compacted;
+        let _ = self.store.save(&self.current_session, &self.history);
+        let lines = messages_to_lines(&self.history);
+        self.state.load_transcript(self.current_session.id, lines);
+        let saved = before_tokens.saturating_sub(after_tokens);
+        self.state.apply_event(TurnEvent::Notice(format!(
+            "Compacted {before_msgs} -> {after_msgs} messages (saved ~{saved} tokens)."
+        )));
+    }
+
+    fn copy_last_reply(&mut self) {
+        let last = self.state.lines.iter().rev().find_map(|l| match l {
+            super::state::TranscriptLine::Assistant(t) if !t.trim().is_empty() => Some(t.as_str()),
+            _ => None,
+        });
+        let Some(text) = last else {
+            self.state.apply_event(TurnEvent::Notice(
+                "No assistant reply to copy yet.".to_owned(),
+            ));
+            return;
+        };
+        // Emit OSC-52 clipboard sequence (works locally and over SSH in modern terminals).
+        let encoded = encode_base64(text.as_bytes());
+        use std::io::Write;
+        let _ = write!(std::io::stdout(), "\x1b]52;c;{encoded}\x07");
+        let _ = std::io::stdout().flush();
+        self.state.apply_event(TurnEvent::Notice(format!(
+            "Copied last reply ({} chars) to clipboard via OSC-52.",
+            text.chars().count()
+        )));
+    }
+
+    fn refresh_subagents(&mut self) {
+        let items = self.subagents.list();
+        self.state
+            .apply_event(TurnEvent::SubagentsLoaded(items.clone()));
+        if items.is_empty() {
+            self.state.apply_event(TurnEvent::Notice(
+                "No subagents spawned in this session yet (agent has `subagent.delegate` + `subagent.manage` up to depth 3)."
+                    .to_owned(),
+            ));
+            return;
+        }
+        let mut lines = vec![format!(
+            "Recursive Subagent Tree ({} total, {} running):",
+            items.len(),
+            self.subagents.active_count()
+        )];
+        for s in &items {
+            let indent = "  ".repeat(usize::from(s.depth.saturating_sub(1)));
+            let branch = if s.depth > 1 { "└─ " } else { "├─ " };
+            let ro = if s.read_only { " [ro]" } else { "" };
+            lines.push(format!(
+                "{indent}{branch}{} (d{}/{}) {:?}{} · {} steps · {}ms — {}",
+                s.id,
+                s.depth,
+                s.max_depth,
+                s.status,
+                ro,
+                s.steps,
+                s.elapsed_ms,
+                s.goal.chars().take(60).collect::<String>()
+            ));
+        }
+        self.state.apply_event(TurnEvent::Notice(lines.join("\n")));
+    }
+
+    fn stop_subagent(&mut self, id: &str) {
+        match self.subagents.stop(id) {
+            Ok(snap) => {
+                self.state
+                    .apply_event(TurnEvent::SubagentsLoaded(self.subagents.list()));
+                self.state.apply_event(TurnEvent::Notice(format!(
+                    "Stopped subagent `{}` (and nested children): {:?}.",
+                    snap.id, snap.status
+                )));
+            }
+            Err(e) => {
+                self.state
+                    .apply_event(TurnEvent::Notice(format!("Stop subagent failed: {e}")));
+            }
+        }
+    }
+
     fn spawn_turn(&mut self, text: String) {
         let session = self.current_session.clone();
         let steer_queue = Arc::new(Mutex::new(VecDeque::new()));
         self.steer_queue = Some(Arc::clone(&steer_queue));
         let agent = (self.agent_factory)(session.clone(), self.tx.clone())
             .with_steer_queue(steer_queue)
-            .with_subagents();
+            .with_subagent_manager(
+                Arc::clone(&self.subagents),
+                primecortex_core::DEFAULT_SUBAGENT_MAX_DEPTH,
+            );
         let tx = self.tx.clone();
         let token = CancellationToken::new();
         self.turn_cancel = Some(token.clone());
@@ -1157,13 +1312,23 @@ impl TuiRuntime {
                 cwd,
                 session_id: session_id.to_string(),
             };
-            let (ok, summary) = match agent
+            let (ok, summary, prompt_tokens, completion_tokens, cached_tokens) = match agent
                 .run_turn_cancellable(&mut history, text, &ctx, token)
                 .await
             {
                 Ok(outcome) => {
+                    let cached = outcome.usage.cache_read_input_tokens;
                     let summary = if outcome.cancelled {
                         "[cancelled — partial text kept]".to_owned()
+                    } else if cached > 0 {
+                        format!(
+                            "[done: steps={} tools={} prompt={} cached={} completion={}]",
+                            outcome.steps,
+                            outcome.tools_run.len(),
+                            outcome.usage.prompt_tokens,
+                            cached,
+                            outcome.usage.completion_tokens
+                        )
                     } else {
                         format!(
                             "[done: steps={} tools={} prompt={} completion={}]",
@@ -1173,9 +1338,15 @@ impl TuiRuntime {
                             outcome.usage.completion_tokens
                         )
                     };
-                    (true, summary)
+                    (
+                        true,
+                        summary,
+                        outcome.usage.prompt_tokens,
+                        outcome.usage.completion_tokens,
+                        cached,
+                    )
                 }
-                Err(e) => (false, e.to_string()),
+                Err(e) => (false, e.to_string(), 0, 0, 0),
             };
             let _ = tx
                 .send(WorkerMsg::TurnDone {
@@ -1183,10 +1354,45 @@ impl TuiRuntime {
                     ok,
                     summary,
                     session_id,
+                    prompt_tokens,
+                    completion_tokens,
+                    cached_tokens,
                 })
                 .await;
         });
     }
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 fn collect_workspace_files(root: &std::path::Path, limit: usize) -> Vec<String> {

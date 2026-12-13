@@ -359,6 +359,7 @@
           <option value="gruvbox-dark">Gruvbox Dark</option>
           <option value="monochrome">Monochrome</option>
         </select>
+        <button id="compact-btn" class="btn secondary" type="button" title="Compact session context to save tokens">Compact</button>
         <button id="fork-btn" class="btn secondary" type="button" title="Fork active session">Fork</button>
         <button id="otel-btn" class="btn secondary" type="button" title="Inspect session OTel trace">
           <svg viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
@@ -475,6 +476,13 @@
 
     <section id="view-teams" class="view">
       <div class="panel-scroll">
+        <div class="card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+            <h3 style="margin:0;">Live Recursive Subagent Tree (depth up to 3)</h3>
+            <button id="subagents-refresh" class="btn secondary" type="button">Refresh Tree</button>
+          </div>
+          <div id="subagents-list" class="hint">No subagents spawned yet. Ask the agent to delegate parallel or nested subtasks.</div>
+        </div>
         <div class="grid-2">
           <div class="card">
             <h3>Create or update team</h3>
@@ -694,7 +702,7 @@ for (const btn of document.querySelectorAll(".rail-btn")) {
     $("drawer").classList.remove("open");
     if (target === "files") loadWorkspaceFiles();
     if (target === "providers") loadProviders();
-    if (target === "teams") loadTeams();
+    if (target === "teams") { loadTeams(); loadSubagentsTree(); }
     if (target === "routines") { loadRoutines(); loadSchedules(); }
     if (target === "memory") { loadMemory(); loadMemoryGraph(); }
     if (target === "skills") loadSkills();
@@ -1125,6 +1133,7 @@ function handleWebSlash(text) {
   if (cmd === "/new") { newSession(); return true; }
   if (cmd === "/clear") { transcript.innerHTML = ""; return true; }
   if (cmd === "/fork") { $("fork-btn")?.click(); return true; }
+  if (cmd === "/compact") { $("compact-btn")?.click(); return true; }
   const map = { "/providers": "providers", "/models": "providers", "/files": "files", "/memory": "memory", "/skills": "skills", "/plugins": "plugins", "/teams": "teams", "/audit": "audit" };
   if (map[cmd]) { document.querySelector(`.rail-btn[data-view="${map[cmd]}"]`)?.click(); return true; }
   return false;
@@ -1771,13 +1780,104 @@ function renderWorkspaceFiles() {
 }
 $("files-filter")?.addEventListener("input", renderWorkspaceFiles);
 $("files-refresh")?.addEventListener("click", loadWorkspaceFiles);
+function renderColoredDiff(diffText) {
+  if (!diffText || !diffText.trim()) return '<span class="hint">(working tree clean — no unstaged diff)</span>';
+  return diffText.split("\n").map((line) => {
+    const esc = escapeHtml(line);
+    if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git")) {
+      return `<div style="color:var(--muted);font-weight:600;">${esc}</div>`;
+    }
+    if (line.startsWith("@@")) {
+      return `<div style="color:var(--accent);font-weight:600;">${esc}</div>`;
+    }
+    if (line.startsWith("+")) {
+      return `<div style="color:#4ade80;background:rgba(34,197,94,0.12);">${esc}</div>`;
+    }
+    if (line.startsWith("-")) {
+      return `<div style="color:#f87171;background:rgba(248,113,113,0.12);">${esc}</div>`;
+    }
+    return `<div>${esc}</div>`;
+  }).join("");
+}
+
 $("files-diff-btn")?.addEventListener("click", async () => {
   const r = await fetch("/api/workspace/diff");
   if (r.ok) {
     const d = await r.json();
-    $("file-preview-box").textContent = d.diff || "(working tree clean — no diff)";
+    $("file-preview-box").innerHTML = renderColoredDiff(d.diff || "");
   }
 });
+$("compact-btn")?.addEventListener("click", async () => {
+  if (!currentId) return;
+  const r = await fetch("/api/sessions/" + encodeURIComponent(currentId) + "/compact", { method: "POST" });
+  if (r.ok) {
+    const d = await r.json();
+    await openSession(currentId);
+    addMsg("system", `Compacted ${d.before_messages} -> ${d.after_messages} messages (saved ~${d.saved_tokens} tokens).`);
+  }
+});
+async function loadSubagentsTree() {
+  const box = $("subagents-list"); if (!box) return;
+  const r = await fetch("/api/subagents"); if (!r.ok) return;
+  const d = await r.json();
+  const items = d.subagents || [];
+  if (!items.length) {
+    box.textContent = `No subagents spawned yet (max recursive depth: ${d.max_depth || 3}).`;
+    return;
+  }
+  box.innerHTML = "";
+  for (const s of items) {
+    const row = document.createElement("div");
+    row.style.cssText = `padding:8px 10px;margin:6px 0;margin-left:${Math.max(0, (s.depth || 1) - 1) * 18}px;border-left:2px solid var(--accent);background:var(--bg-soft,rgba(255,255,255,0.03));border-radius:6px;`;
+    const head = document.createElement("div");
+    head.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;";
+    const badge = document.createElement("span");
+    badge.className = "mono";
+    badge.innerHTML = `<strong>${escapeHtml(s.id)}</strong> <span class="hint">d${s.depth}/${s.max_depth} · ${escapeHtml(s.status)}${s.read_only ? " · ro" : ""} · ${s.steps} steps · ${s.elapsed_ms}ms</span>`;
+    const actions = document.createElement("div");
+    actions.style.cssText = "display:flex;gap:6px;";
+    if (s.status === "running") {
+      const steerBtn = document.createElement("button");
+      steerBtn.className = "btn secondary"; steerBtn.type = "button"; steerBtn.textContent = "Steer";
+      steerBtn.onclick = async () => {
+        const msg = prompt(`Live steer message for ${s.id}:`);
+        if (!msg) return;
+        await fetch("/api/subagents/" + encodeURIComponent(s.id) + "/steer", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message: msg }) });
+        loadSubagentsTree();
+      };
+      const stopBtn = document.createElement("button");
+      stopBtn.className = "btn secondary"; stopBtn.type = "button"; stopBtn.textContent = "Stop";
+      stopBtn.onclick = async () => {
+        await fetch("/api/subagents/" + encodeURIComponent(s.id) + "/stop", { method: "POST" });
+        loadSubagentsTree();
+      };
+      actions.append(steerBtn, stopBtn);
+    } else {
+      const contBtn = document.createElement("button");
+      contBtn.className = "btn secondary"; contBtn.type = "button"; contBtn.textContent = "Continue";
+      contBtn.onclick = async () => {
+        const msg = prompt(`Follow-up prompt for ${s.id}:`);
+        if (!msg) return;
+        await fetch("/api/subagents/" + encodeURIComponent(s.id) + "/continue", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message: msg }) });
+        loadSubagentsTree();
+      };
+      actions.append(contBtn);
+    }
+    head.append(badge, actions);
+    const goal = document.createElement("div");
+    goal.className = "hint"; goal.style.marginTop = "4px";
+    goal.textContent = s.goal || "";
+    row.append(head, goal);
+    if (s.summary) {
+      const sum = document.createElement("pre");
+      sum.className = "mono"; sum.style.cssText = "white-space:pre-wrap;margin:6px 0 0;font-size:12px;max-height:110px;overflow:auto;";
+      sum.textContent = s.summary;
+      row.append(sum);
+    }
+    box.appendChild(row);
+  }
+}
+$("subagents-refresh")?.addEventListener("click", loadSubagentsTree);
 $("fork-btn")?.addEventListener("click", async () => {
   if (!currentId) return;
   const r = await fetch("/api/sessions/" + encodeURIComponent(currentId) + "/fork", { method: "POST" });

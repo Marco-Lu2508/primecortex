@@ -903,11 +903,23 @@ fn draw_files_modal(
     } else if !state.file_git_status.is_empty() {
         format!("Git status:\n{}", state.file_git_status)
     } else {
-        "Select a file on the left (Enter/Click) to inspect or insert @file reference.".to_owned()
+        "Select a file on the left (Enter/Click) to inspect or insert @file, or run /diff for colored git diff.".to_owned()
+    };
+    let preview_lines: Vec<Line<'static>> = if state.file_preview_path == "git diff" {
+        body.lines()
+            .map(|l| Line::from(super::syntax::highlight_diff_line(l, pal)))
+            .collect()
+    } else {
+        let ext = state.file_preview_path.rsplit('.').next().unwrap_or("");
+        let lang = super::syntax::SyntaxLang::from_fence(ext);
+        body.lines()
+            .map(|l| Line::from(super::syntax::highlight_line(l, lang, pal)))
+            .collect()
     };
     frame.render_widget(
-        Paragraph::new(body)
+        Paragraph::new(preview_lines)
             .block(preview_block)
+            .style(Style::new().bg(pal.code_bg))
             .wrap(Wrap { trim: false }),
         cols[1],
     );

@@ -3,9 +3,10 @@
 //! Context Inspector, toggleable via `Ctrl-B`), clickable inline approvals,
 //! 5 themes, and full overlay modals via [`super::modals_render`].
 
-use super::markdown::parse_lines;
+use super::markdown::{MdLine, parse_blocks, parse_lines};
 use super::modals_render::draw_modal;
 use super::state::{Focus, TranscriptLine, TuiState};
+use super::syntax::{SyntaxLang, highlight_line};
 use super::theme::{LayoutHitboxes, ThemePalette, TopMenuAction};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -365,20 +366,38 @@ fn draw_context_sidebar(
     } else {
         state.model.as_str()
     };
-    let used_bars = (state.lines.len().min(48) * 12 / 48).max(usize::from(!state.lines.is_empty()));
+    let tok_total = state
+        .total_prompt_tokens
+        .saturating_add(state.total_completion_tokens);
+    let used_bars = if tok_total > 0 {
+        ((tok_total.min(128_000) * 12) / 128_000).clamp(1, 12) as usize
+    } else {
+        (state.lines.len().min(48) * 12 / 48).max(usize::from(!state.lines.is_empty()))
+    };
     let gauge = format!(
         "{}{}",
         "█".repeat(used_bars),
         "░".repeat(12usize.saturating_sub(used_bars))
     );
+    let gauge_label = if tok_total >= 1000 {
+        format!(" {:.1}k", (tok_total as f64) / 1000.0)
+    } else if tok_total > 0 {
+        format!(" {tok_total}t")
+    } else {
+        format!(" {}m", state.lines.len())
+    };
     lines.push(Line::from(vec![
         Span::styled(" Context ", Style::new().fg(pal.muted)),
         Span::styled(gauge, Style::new().fg(pal.accent)),
-        Span::styled(
-            format!(" {}m", state.lines.len()),
-            Style::new().fg(pal.muted),
-        ),
+        Span::styled(gauge_label, Style::new().fg(pal.muted)),
     ]));
+    if state.total_cached_tokens > 0 && state.total_prompt_tokens > 0 {
+        let pct = (state.total_cached_tokens * 100) / state.total_prompt_tokens.max(1);
+        lines.push(Line::from(vec![
+            Span::styled(" Cache    ", Style::new().fg(pal.muted)),
+            Span::styled(format!("{pct}% hit"), Style::new().fg(pal.ok)),
+        ]));
+    }
     lines.push(Line::from(Span::styled(
         " ──────────────────────────",
         Style::new().fg(pal.border),
@@ -405,9 +424,22 @@ fn draw_context_sidebar(
         Span::styled(" Model    ", Style::new().fg(pal.muted)),
         Span::styled(truncate(model, 16), Style::new().fg(pal.brand)),
     ]));
+    let active_subs = state
+        .subagents
+        .iter()
+        .filter(|s| s.status == primecortex_core::SubagentStatus::Running)
+        .count();
+    let agents_label = if state.subagents.is_empty() {
+        "tree (depth 3)".to_owned()
+    } else {
+        format!("{active_subs} run / {} total", state.subagents.len())
+    };
     lines.push(Line::from(vec![
         Span::styled(" Agents   ", Style::new().fg(pal.muted)),
-        Span::styled("parallel (depth 2)", Style::new().fg(pal.ok)),
+        Span::styled(
+            agents_label,
+            Style::new().fg(if active_subs > 0 { pal.warn } else { pal.ok }),
+        ),
     ]));
     if !state.cwd.is_empty() {
         lines.push(Line::from(vec![
@@ -533,90 +565,6 @@ fn md_spans(text: &str, base_style: Style, pal: ThemePalette) -> Vec<Line<'stati
             )
         })
         .collect()
-}
-
-fn highlight_code_line(code: &str, pal: ThemePalette) -> Vec<Span<'static>> {
-    let trimmed = code.trim_start();
-    if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("--") {
-        return vec![Span::styled(
-            code.to_owned(),
-            Style::new()
-                .fg(pal.muted)
-                .bg(pal.code_bg)
-                .add_modifier(Modifier::ITALIC),
-        )];
-    }
-    const KEYWORDS: &[&str] = &[
-        "fn", "pub", "let", "mut", "const", "struct", "enum", "impl", "trait", "async", "await",
-        "match", "if", "else", "for", "while", "loop", "return", "use", "mod", "def", "class",
-        "import", "from", "function", "export", "SELECT", "FROM", "WHERE", "true", "false",
-    ];
-    let mut out = Vec::new();
-    let mut buf = String::new();
-    let mut in_str = false;
-    let mut str_quote = '"';
-    for ch in code.chars() {
-        if in_str {
-            buf.push(ch);
-            if ch == str_quote {
-                out.push(Span::styled(
-                    std::mem::take(&mut buf),
-                    Style::new().fg(pal.string).bg(pal.code_bg),
-                ));
-                in_str = false;
-            }
-            continue;
-        }
-        if ch == '"' || ch == '\'' {
-            if !buf.is_empty() {
-                push_code_word(&mut out, &mut buf, KEYWORDS, pal);
-            }
-            in_str = true;
-            str_quote = ch;
-            buf.push(ch);
-        } else if ch.is_alphanumeric() || ch == '_' {
-            buf.push(ch);
-        } else {
-            if !buf.is_empty() {
-                push_code_word(&mut out, &mut buf, KEYWORDS, pal);
-            }
-            out.push(Span::styled(
-                ch.to_string(),
-                Style::new().fg(pal.brand).bg(pal.code_bg),
-            ));
-        }
-    }
-    if !buf.is_empty() {
-        if in_str {
-            out.push(Span::styled(
-                buf,
-                Style::new().fg(pal.string).bg(pal.code_bg),
-            ));
-        } else {
-            push_code_word(&mut out, &mut buf, KEYWORDS, pal);
-        }
-    }
-    out
-}
-
-fn push_code_word(
-    out: &mut Vec<Span<'static>>,
-    buf: &mut String,
-    keywords: &[&str],
-    pal: ThemePalette,
-) {
-    let word = std::mem::take(buf);
-    let style = if keywords.contains(&word.as_str()) {
-        Style::new()
-            .fg(pal.keyword)
-            .bg(pal.code_bg)
-            .add_modifier(Modifier::BOLD)
-    } else if word.chars().all(|c| c.is_ascii_digit() || c == '_') {
-        Style::new().fg(pal.number).bg(pal.code_bg)
-    } else {
-        Style::new().fg(pal.brand).bg(pal.code_bg)
-    };
-    out.push(Span::styled(word, style));
 }
 
 fn transcript_lines(
@@ -832,50 +780,90 @@ fn transcript_lines(
                     None,
                 );
                 let mut in_code_block = false;
-                for md in parse_lines(text) {
-                    let is_code_line = md.len() == 1 && md[0].style.is_code();
-                    if is_code_line && !in_code_block {
-                        in_code_block = true;
-                        push_line(
-                            Line::from(Span::styled(
-                                "    ╭─ code ──────────────────────────────────────────",
-                                Style::new().fg(pal.border),
-                            )),
-                            None,
-                        );
-                    } else if !is_code_line && in_code_block {
-                        in_code_block = false;
-                        push_line(
-                            Line::from(Span::styled(
-                                "    ╰─────────────────────────────────────────────────",
-                                Style::new().fg(pal.border),
-                            )),
-                            None,
-                        );
-                    }
-                    if is_code_line {
-                        let mut row = vec![Span::styled(
-                            "    │ ".to_owned(),
-                            Style::new().fg(pal.border).bg(pal.code_bg),
-                        )];
-                        row.extend(highlight_code_line(&md[0].text, pal));
-                        push_line(Line::from(row).style(Style::new().bg(pal.code_bg)), None);
-                    } else {
-                        let mut row: Vec<Span<'static>> = vec![Span::raw("    ".to_owned())];
-                        for s in md {
-                            let mut style = Style::new().fg(pal.brand);
-                            if s.style.is_bold() {
-                                style = style.add_modifier(Modifier::BOLD);
+                for block in parse_blocks(text) {
+                    match block {
+                        MdLine::Code { lang, line: code } => {
+                            if !in_code_block {
+                                in_code_block = true;
+                                let label = if lang.is_empty() {
+                                    "code"
+                                } else {
+                                    lang.as_str()
+                                };
+                                let bar_len = 48usize.saturating_sub(label.len());
+                                push_line(
+                                    Line::from(vec![
+                                        Span::styled("    ╭─ ", Style::new().fg(pal.border)),
+                                        Span::styled(
+                                            label.to_owned(),
+                                            Style::new()
+                                                .fg(pal.accent)
+                                                .add_modifier(Modifier::BOLD),
+                                        ),
+                                        Span::styled(
+                                            format!(" {}", "─".repeat(bar_len)),
+                                            Style::new().fg(pal.border),
+                                        ),
+                                    ]),
+                                    None,
+                                );
                             }
-                            if s.style.is_italic() {
-                                style = style.add_modifier(Modifier::ITALIC);
-                            }
-                            if s.style.is_code() {
-                                style = style.fg(pal.ok).bg(pal.code_bg);
-                            }
-                            row.push(Span::styled(s.text, style));
+                            let mut row = vec![Span::styled(
+                                "    │ ".to_owned(),
+                                Style::new().fg(pal.border).bg(pal.code_bg),
+                            )];
+                            row.extend(highlight_line(&code, SyntaxLang::from_fence(&lang), pal));
+                            push_line(Line::from(row).style(Style::new().bg(pal.code_bg)), None);
                         }
-                        push_line(Line::from(row), None);
+                        MdLine::Heading(heading) => {
+                            if in_code_block {
+                                in_code_block = false;
+                                push_line(
+                                    Line::from(Span::styled(
+                                        "    ╰─────────────────────────────────────────────────",
+                                        Style::new().fg(pal.border),
+                                    )),
+                                    None,
+                                );
+                            }
+                            push_line(
+                                Line::from(vec![
+                                    Span::raw("    "),
+                                    Span::styled(
+                                        heading,
+                                        Style::new().fg(pal.accent).add_modifier(Modifier::BOLD),
+                                    ),
+                                ]),
+                                None,
+                            );
+                        }
+                        MdLine::Text(md) => {
+                            if in_code_block {
+                                in_code_block = false;
+                                push_line(
+                                    Line::from(Span::styled(
+                                        "    ╰─────────────────────────────────────────────────",
+                                        Style::new().fg(pal.border),
+                                    )),
+                                    None,
+                                );
+                            }
+                            let mut row: Vec<Span<'static>> = vec![Span::raw("    ".to_owned())];
+                            for s in md {
+                                let mut style = Style::new().fg(pal.brand);
+                                if s.style.is_bold() {
+                                    style = style.add_modifier(Modifier::BOLD);
+                                }
+                                if s.style.is_italic() {
+                                    style = style.add_modifier(Modifier::ITALIC);
+                                }
+                                if s.style.is_code() {
+                                    style = style.fg(pal.ok).bg(pal.code_bg);
+                                }
+                                row.push(Span::styled(s.text, style));
+                            }
+                            push_line(Line::from(row), None);
+                        }
                     }
                 }
                 if in_code_block {

@@ -21,6 +21,7 @@ pub mod reflect;
 pub mod rules;
 pub mod session_store;
 pub mod sink;
+pub mod subagent;
 
 pub use agent::{
     Agent, AgentConfig, Approver, AsyncApprover, DEFAULT_HOLDOUT_PCT, DEFAULT_HOLDOUT_SALT,
@@ -85,3 +86,8 @@ pub use session_store::{
     holdout_report,
 };
 pub use sink::{SessionSink, StoreSink};
+pub use subagent::{
+    DEFAULT_SUBAGENT_MAX_DEPTH, HARD_SUBAGENT_MAX_DEPTH, MAX_SUBAGENT_TASKS_PER_CALL,
+    SubagentDelegateTool, SubagentManageTool, SubagentManager, SubagentSnapshot, SubagentStatus,
+    attach_subagent_tools, with_subagent_tool,
+};

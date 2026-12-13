@@ -2917,6 +2917,7 @@ async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("open routines store: {e}"))?,
     );
     let remote_hub = Arc::new(primecortex_cli::web::RemoteHub::new());
+    let subagents_mgr = primecortex_core::SubagentManager::new();
     let runner = Arc::new(
         primecortex_cli::web::AgentTurnRunner::new(
             Arc::clone(&provider),
@@ -2926,6 +2927,7 @@ async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
         .with_store(Arc::clone(&store))
         .with_remote(remote_hub.clone())
         .with_data_dir(dir.clone())
+        .with_subagents_manager(Arc::clone(&subagents_mgr))
         .with_fake_locked(flags.fake),
     );
     let assistants: Arc<primecortex_orchestrate::AssistantStore> = Arc::new(
@@ -2953,6 +2955,7 @@ async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
         .with_skills_dir(skills_dir(&dir))
         .with_schedules(Arc::new(open_job_registry(&dir)?))
         .with_delegation_depth(depth)
+        .with_subagents_manager(subagents_mgr)
         .with_remote_hub(remote_hub),
     );
     let port = flags.port.unwrap_or(8765);
@@ -7659,6 +7662,8 @@ fn cmd_providers(args: &[String], direct_connect: bool) -> anyhow::Result<()> {
                     c.base_url
                 );
             }
+            use std::io::Write;
+            let mut out = std::io::stdout().lock();
             for spec in PROVIDER_CATALOG {
                 let status = cfg.status_label(spec);
                 let active = if cfg.active_provider.as_deref() == Some(spec.id) {
@@ -7670,7 +7675,8 @@ fn cmd_providers(args: &[String], direct_connect: bool) -> anyhow::Result<()> {
                     .effective_key(spec)
                     .map(|k| format!(" key={}", mask_key(&k)))
                     .unwrap_or_default();
-                println!(
+                if let Err(e) = writeln!(
+                    out,
                     "{active} {:<16} {:<24} [{:<9}] wire={:<16} model={}{}",
                     spec.id,
                     spec.name,
@@ -7678,7 +7684,12 @@ fn cmd_providers(args: &[String], direct_connect: bool) -> anyhow::Result<()> {
                     spec.wire.as_str(),
                     cfg.effective_model(spec),
                     key_preview
-                );
+                ) {
+                    if e.kind() == std::io::ErrorKind::BrokenPipe {
+                        return Ok(());
+                    }
+                    return Err(e.into());
+                }
             }
             Ok(())
         }
