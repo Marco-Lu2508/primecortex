@@ -839,6 +839,17 @@ impl TurnRunner for AgentTurnRunner {
                 cwd: cwd.to_owned(),
                 session_id: session_id.to_string(),
             };
+            let was_untitled = persist
+                && self
+                    .store
+                    .as_ref()
+                    .and_then(|st| st.load(session_id).ok())
+                    .is_none_or(|(s, _)| s.title.is_none());
+            let title_user_text = if was_untitled {
+                text.clone()
+            } else {
+                String::new()
+            };
             let res = agent
                 .run_turn_cancellable(history, text, &ctx, cancel_token)
                 .await
@@ -846,9 +857,190 @@ impl TurnRunner for AgentTurnRunner {
             if let Some(hub) = &self.remote {
                 hub.unregister_live_queue(session_id).await;
             }
+            if was_untitled
+                && let Ok(ref turn_out) = res
+                && let Some(store) = &self.store
+            {
+                let assistant_snippet: String = turn_out.text.chars().take(240).collect();
+                spawn_ai_session_title(
+                    Arc::clone(&active_provider),
+                    Arc::clone(store),
+                    session_id,
+                    title_user_text,
+                    assistant_snippet,
+                );
+            }
             res
         })
     }
+}
+
+/// Derive an immediate, readable zero-cost chat title from the user's first message
+/// (cleans URLs like `https://www.schlaukopf.de/...` and filler verbs like `Öffne mal`).
+#[must_use]
+pub fn derive_smart_title(raw: &str) -> String {
+    let cleaned = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    // Extract domain + last meaningful path segment if the prompt contains an http(s) URL.
+    let mut url_domain: Option<String> = None;
+    let mut url_topic: Option<String> = None;
+    let mut non_url_words: Vec<&str> = Vec::new();
+    for tok in cleaned.split_whitespace() {
+        let stripped =
+            tok.trim_matches(|c: char| matches!(c, '(' | ')' | '<' | '>' | '"' | '\'' | ',' | ';'));
+        if stripped.starts_with("http://") || stripped.starts_with("https://") {
+            let after_scheme = stripped
+                .trim_start_matches("https://")
+                .trim_start_matches("http://");
+            let mut parts = after_scheme.splitn(2, '/');
+            let host = parts.next().unwrap_or_default().trim_start_matches("www.");
+            if let Some(dom) = host.split('.').next().filter(|s| !s.is_empty()) {
+                let mut chs = dom.chars();
+                if let Some(first) = chs.next() {
+                    url_domain = Some(format!("{}{}", first.to_uppercase(), chs.as_str()));
+                }
+            }
+            if let Some(path) = parts.next() {
+                let seg = path
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or_default()
+                    .split('/')
+                    .rev()
+                    .find(|s| s.len() >= 3 && !s.chars().all(|c| c.is_ascii_digit()));
+                if let Some(s) = seg {
+                    let pretty = s.replace(['-', '_'], " ");
+                    let mut chs = pretty.chars();
+                    if let Some(first) = chs.next() {
+                        url_topic = Some(format!("{}{}", first.to_uppercase(), chs.as_str()));
+                    }
+                }
+            }
+        } else {
+            non_url_words.push(tok);
+        }
+    }
+
+    // If there's a quoted phrase (e.g. `"Ableitung und Steigung"` or `"Rust lang"`), prefer it!
+    let quoted = cleaned
+        .split('"')
+        .nth(1)
+        .or_else(|| cleaned.split('„').nth(1).and_then(|s| s.split('“').next()))
+        .map(str::trim)
+        .filter(|s| s.len() >= 2 && s.len() <= 36);
+
+    if let Some(dom) = url_domain {
+        let title = if let Some(q) = quoted {
+            format!("{dom} · {q}")
+        } else if let Some(topic) = url_topic {
+            format!("{dom} · {topic}")
+        } else {
+            dom
+        };
+        return truncate_title(&title, 48);
+    }
+
+    // Strip casual leading filler words for concise readability.
+    let mut rest = non_url_words.join(" ");
+    for prefix in [
+        "kannst du bitte ",
+        "kannst du mal ",
+        "kannst du ",
+        "bitte ",
+        "please ",
+        "can you ",
+        "öffne mal ",
+        "mach mal ",
+    ] {
+        if rest.to_lowercase().starts_with(prefix) && rest.len() > prefix.len() + 3 {
+            rest = rest[prefix.len()..].trim().to_owned();
+            break;
+        }
+    }
+    let mut chs = rest.chars();
+    let capitalized = match chs.next() {
+        Some(f) => format!("{}{}", f.to_uppercase(), chs.as_str()),
+        None => rest,
+    };
+    truncate_title(&capitalized, 48)
+}
+
+fn truncate_title(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim().trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '„' | '“' | '*' | '`' | '.' | ':' | '!' | '?'
+        )
+    });
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let cut: String = trimmed.chars().take(max_chars).collect();
+    match cut.rfind(' ') {
+        Some(idx) if idx > max_chars / 2 => cut[..idx].trim_end().to_owned(),
+        _ => cut,
+    }
+}
+
+/// Non-blocking background AI chat-title generator (ChatGPT/Claude/Codex style):
+/// generates a crisp 2-5 word title after Turn 1 without slowing down the chat response.
+fn spawn_ai_session_title(
+    provider: Arc<dyn Provider>,
+    store: Arc<SessionStore>,
+    session_id: SessionId,
+    user_text: String,
+    assistant_text: String,
+) {
+    tokio::spawn(async move {
+        use futures::StreamExt;
+        use primecortex_provider::{CompletionRequest, ProviderEvent};
+
+        let user_short: String = user_text.chars().take(320).collect();
+        let prompt = format!(
+            "User: {user_short}\nAssistant: {assistant_text}\n\nTitle (2-5 words, same language, no quotes, no URL):"
+        );
+        let req = CompletionRequest {
+            system: "Write a concise 2 to 5 word chat sidebar title in the same language as the user. Output ONLY the title text — no quotes, no markdown, no URLs, no trailing period.".to_owned(),
+            messages: vec![Message::user(prompt)],
+            tools: Vec::new(),
+            reasoning_effort: "low".to_owned(),
+            max_tokens: Some(32),
+            response_format: None,
+        };
+        let Ok(Ok(mut stream)) =
+            tokio::time::timeout(Duration::from_secs(12), provider.stream(req)).await
+        else {
+            return;
+        };
+        let mut raw = String::new();
+        while let Ok(Some(item)) = tokio::time::timeout(Duration::from_secs(8), stream.next()).await
+        {
+            if let Ok(ProviderEvent::TextDelta(t)) = item {
+                raw.push_str(&t);
+                if raw.len() > 120 {
+                    break;
+                }
+            }
+        }
+        let first_line = raw
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or_default();
+        let clean = truncate_title(first_line, 52);
+        if clean.chars().count() < 3
+            || clean.to_lowercase().contains("http://")
+            || clean.to_lowercase().contains("https://")
+        {
+            return;
+        }
+        if let Ok((mut sess, msgs)) = store.load(session_id) {
+            sess.title = Some(clean);
+            let _ = store.save(&sess, &msgs);
+        }
+    });
 }
 
 struct WebPersistSink {
@@ -864,23 +1056,22 @@ impl SessionSink for WebPersistSink {
         _steps: usize,
     ) -> primecortex_types::Result<()> {
         let mut s = self.session.clone();
-        if s.title.is_none()
-            && let Some(first) = history.iter().find(|m| m.role == Role::User)
-        {
-            let title: String = first.plain_text().chars().take(80).collect();
-            if !title.is_empty() {
-                s.title = Some(title);
-            }
-        }
-        // Preserve the stored row's timestamps when they exist;
-        // new_draft-style zeroes are refreshed by the store's save.
+        // Always preserve an existing AI-generated or user-renamed title first!
         if let Ok((existing, _)) = self.store.load(s.id) {
             s.created_at = existing.created_at;
-            if s.title.is_none() {
+            if existing.title.is_some() {
                 s.title = existing.title;
             }
         } else {
             s.created_at = chrono::Utc::now().timestamp();
+        }
+        if s.title.is_none()
+            && let Some(first) = history.iter().find(|m| m.role == Role::User)
+        {
+            let title = derive_smart_title(&first.plain_text());
+            if !title.is_empty() {
+                s.title = Some(title);
+            }
         }
         s.updated_at = chrono::Utc::now().timestamp();
         s.state = SessionState::Idle;
@@ -1225,7 +1416,9 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route(
             "/api/sessions/{id}",
-            get(get_session).delete(delete_session),
+            get(get_session)
+                .patch(rename_session)
+                .delete(delete_session),
         )
         .route("/api/sessions/{id}/fork", post(fork_session))
         .route("/api/sessions/{id}/compact", post(compact_session))
@@ -1493,6 +1686,33 @@ async fn get_session(
         "session": session_json(&session),
         "messages": messages,
     })))
+}
+
+#[derive(Deserialize)]
+struct RenameSessionBody {
+    title: String,
+}
+
+async fn rename_session(
+    State(state): State<Arc<WebState>>,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<RenameSessionBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let id = parse_id(&id)?;
+    let trimmed = truncate_title(&body.title, 80);
+    if trimmed.is_empty() {
+        return Err(err_json(StatusCode::BAD_REQUEST, "title must not be empty"));
+    }
+    let (mut session, messages) = state.store.load(id).map_err(|e| store_err(&e))?;
+    session.title = Some(trimmed);
+    session.updated_at = chrono::Utc::now().timestamp();
+    state
+        .store
+        .save(&session, &messages)
+        .map_err(|e| store_err(&e))?;
+    Ok(Json(
+        serde_json::json!({ "session": session_json(&session) }),
+    ))
 }
 
 async fn delete_session(

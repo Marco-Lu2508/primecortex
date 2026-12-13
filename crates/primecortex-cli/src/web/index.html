@@ -2287,16 +2287,34 @@ function renderSessionsList() {
     li.className = "session-row" + (s.id === currentId ? " active" : "");
     const span = document.createElement("span");
     span.className = "stitle";
-    span.textContent = s.title || ("Thread · " + String(s.id || "").slice(0, 6));
+    const de = (typeof currentLang !== "undefined" && currentLang === "de");
+    span.textContent = s.title || (de ? "Neuer Chat" : "New chat");
+    span.title = s.title || (de ? "Doppelklick zum Umbenennen" : "Double-click to rename");
+    const doRename = async (ev) => {
+      ev.stopPropagation();
+      const cur = s.title || "";
+      const next = window.prompt(de ? "Chat umbenennen:" : "Rename chat:", cur);
+      if (!next || !next.trim() || next.trim() === cur) return;
+      await fetch("/api/sessions/" + encodeURIComponent(s.id), {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: next.trim() }),
+      });
+      await loadSessions();
+    };
+    span.ondblclick = doRename;
+    const ren = document.createElement("button");
+    ren.type = "button"; ren.className = "sdel"; ren.title = de ? "Umbenennen" : "Rename"; ren.textContent = "✎";
+    ren.onclick = doRename;
     const del = document.createElement("button");
-    del.type = "button"; del.className = "sdel"; del.title = "Delete thread"; del.textContent = "×";
+    del.type = "button"; del.className = "sdel"; del.title = de ? "Chat löschen" : "Delete thread"; del.textContent = "×";
     del.onclick = async (ev) => {
       ev.stopPropagation();
       await fetch("/api/sessions/" + encodeURIComponent(s.id), { method: "DELETE" });
       if (currentId === s.id) { currentId = null; $("session-pill").textContent = "draft"; transcript.innerHTML = ""; }
       await loadSessions();
     };
-    li.append(span, del);
+    li.append(span, ren, del);
     li.onclick = () => { openSession(s.id); $("drawer").classList.remove("open"); };
     ul.appendChild(li);
   }
@@ -2483,6 +2501,8 @@ $("chat-form").addEventListener("submit", async (ev) => {
             notifyBrowserAgentState("done");
           }
           await loadSessions();
+          // Refresh sidebar again shortly after so background AI-generated chat titles appear automatically!
+          setTimeout(() => { void loadSessions(); }, 2400);
         }
       }
     }
