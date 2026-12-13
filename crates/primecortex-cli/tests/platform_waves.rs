@@ -447,5 +447,74 @@ async fn websocket_pty_live_stream_resize_and_vault_graph_edges() {
     assert!(browser_status["available"].is_boolean());
     assert!(browser_status["sessions"].is_array());
 
+    // 4. 3-stage ApprovalMode API (ask -> workspace -> full_auto)
+    let am_init: serde_json::Value = client
+        .get(format!("http://{addr}/api/approval-mode"))
+        .send()
+        .await
+        .expect("get approval mode")
+        .json()
+        .await
+        .expect("approval json");
+    assert_eq!(am_init["mode"], "ask");
+    let am_set: serde_json::Value = client
+        .post(format!("http://{addr}/api/approval-mode"))
+        .json(&serde_json::json!({ "mode": "full_auto" }))
+        .send()
+        .await
+        .expect("set approval mode")
+        .json()
+        .await
+        .expect("set approval json");
+    assert_eq!(am_set["mode"], "full_auto");
+
+    // 5. Native Pure-Rust Plugins catalog (14 built-ins, GitHub defaults to Local Git fallback)
+    let plugs: serde_json::Value = client
+        .get(format!("http://{addr}/api/plugins/native"))
+        .send()
+        .await
+        .expect("native plugins")
+        .json()
+        .await
+        .expect("native plugins json");
+    let plist = plugs["plugins"].as_array().expect("plugins array");
+    assert!(plist.len() >= 14, "expected >= 14 native plugins");
+    let gh = plist
+        .iter()
+        .find(|p| p["id"] == "github")
+        .expect("github native plugin");
+    assert_eq!(gh["status_label"], "Local Git (offline)");
+
+    // 6. Canvas page/presentation artifact API for split-pane rendering
+    let c_set: serde_json::Value = client
+        .post(format!("http://{addr}/api/canvas"))
+        .json(&serde_json::json!({
+            "title": "Demo Slide",
+            "kind": "presentation",
+            "html": "<html><body><h1>Hello Split Pane</h1></body></html>"
+        }))
+        .send()
+        .await
+        .expect("canvas upsert")
+        .json()
+        .await
+        .expect("canvas json");
+    assert_eq!(c_set["ok"], true);
+    let c_list: serde_json::Value = client
+        .get(format!("http://{addr}/api/canvas"))
+        .send()
+        .await
+        .expect("canvas list")
+        .json()
+        .await
+        .expect("canvas list json");
+    assert!(
+        c_list["artifacts"]
+            .as_array()
+            .expect("artifacts")
+            .iter()
+            .any(|a| a["title"] == "Demo Slide")
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -22,9 +22,16 @@ pub mod mcp_bridge;
 pub mod registry;
 
 pub use builtins::browser_session::{
-    BrowserFrame, BrowserSessionInfo, web_browser_action, web_browser_available, web_browser_close,
-    web_browser_frame, web_browser_key, web_browser_list, web_browser_mouse, web_browser_navigate,
-    web_browser_open,
+    BrowserCursorEvent, BrowserFrame, BrowserSessionInfo, web_browser_action,
+    web_browser_available, web_browser_close, web_browser_frame, web_browser_key, web_browser_list,
+    web_browser_mouse, web_browser_navigate, web_browser_open, web_browser_resize,
+    web_browser_subscribe_cursor,
+};
+pub use builtins::native_plugins::{
+    CanvasArtifact, GithubDeviceStart, NativePluginEntry, NativePluginView, NativePluginsConfig,
+    builtin_plugin_catalog, list_canvas_artifacts, poll_github_device_flow,
+    register_native_plugin_tools, start_github_device_flow, upsert_canvas_artifact,
+    verify_github_token,
 };
 pub use builtins::pty_shell::{
     PtySessionInfo, web_kill_session, web_list_sessions, web_open_session, web_read_session,

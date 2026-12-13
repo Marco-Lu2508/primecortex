@@ -572,14 +572,81 @@ impl TurnObserver for SseObserver {
     }
 }
 
+/// 3-stage tool approval mode (matches Codex-style composer control).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalMode {
+    /// Ask before every gated (`requires_approval`) tool call.
+    Ask = 0,
+    /// Auto-approve local workspace edits/git/vault/canvas; still ask for shell, browser, network writes.
+    WorkspaceAuto = 1,
+    /// Auto-approve every tool call without pausing ("Uneingeschränkter Zugriff").
+    FullAuto = 2,
+}
+
+impl ApprovalMode {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::WorkspaceAuto => "workspace",
+            Self::FullAuto => "full_auto",
+        }
+    }
+
+    #[must_use]
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "workspace" | "workspace_auto" | "auto-edit" => Self::WorkspaceAuto,
+            "full_auto" | "full-auto" | "unrestricted" | "yolo" => Self::FullAuto,
+            _ => Self::Ask,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::WorkspaceAuto,
+            2 => Self::FullAuto,
+            _ => Self::Ask,
+        }
+    }
+
+    fn auto_approves(self, tool: &str) -> bool {
+        match self {
+            Self::Ask => false,
+            Self::FullAuto => true,
+            Self::WorkspaceAuto => {
+                tool.starts_with("fs.")
+                    || tool.starts_with("edit.")
+                    || tool.starts_with("git.")
+                    || tool.starts_with("vault.")
+                    || tool.starts_with("canvas.")
+                    || tool.starts_with("todo.")
+            }
+        }
+    }
+}
+
 /// Approval hub: gated-tool asks park here until the browser (or a
 /// test) answers via `POST /api/sessions/:id/approve`.
 #[derive(Default)]
 pub struct ApprovalHub {
     pending: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    mode: std::sync::atomic::AtomicU8,
 }
 
 impl ApprovalHub {
+    /// Return the active approval mode.
+    #[must_use]
+    pub fn mode(&self) -> ApprovalMode {
+        ApprovalMode::from_u8(self.mode.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Update the active approval mode live.
+    pub fn set_mode(&self, mode: ApprovalMode) {
+        self.mode
+            .store(mode as u8, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Register a pending approval and return its id + receiver.
     /// The responder is dropped (deny) when nobody answers.
     fn register(&self, tool: &str) -> (String, oneshot::Receiver<bool>) {
@@ -615,6 +682,9 @@ struct HubApprover {
 #[async_trait::async_trait]
 impl AsyncApprover for HubApprover {
     async fn approve(&self, _session_id: &str, tool: &str, arguments: &serde_json::Value) -> bool {
+        if self.hub.mode().auto_approves(tool) {
+            return true;
+        }
         let (id, rx) = self.hub.register(tool);
         let _ = self
             .events
@@ -644,6 +714,9 @@ impl TurnRunner for AgentTurnRunner {
             let mut active_provider = Arc::clone(&self.provider);
             let mut cfg = self.cfg.clone();
             let mut turn_tools = (*self.tools).clone();
+            if let Some(dir) = &self.data_dir {
+                primecortex_tools::register_native_plugin_tools(&mut turn_tools, dir);
+            }
             if !self.fake_locked
                 && let Some(dir) = &self.data_dir
             {
@@ -1166,6 +1239,27 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/browser/key", post(key_browser_handler))
         .route("/api/browser/ws/{id}", get(ws_browser_handler))
         .route("/api/browser/{id}", delete(close_browser_session_handler))
+        .route(
+            "/api/approval-mode",
+            get(get_approval_mode_handler).post(set_approval_mode_handler),
+        )
+        .route("/api/plugins/native", get(list_native_plugins_handler))
+        .route(
+            "/api/plugins/native/{id}",
+            post(update_native_plugin_handler),
+        )
+        .route(
+            "/api/plugins/native/github/device/start",
+            post(github_device_start_handler),
+        )
+        .route(
+            "/api/plugins/native/github/device/poll",
+            post(github_device_poll_handler),
+        )
+        .route(
+            "/api/canvas",
+            get(list_canvas_handler).post(upsert_canvas_handler),
+        )
         .route("/api/mcp", get(list_mcp_handler))
         .route("/api/mcp/install", post(install_mcp_preset_handler))
         .route("/api/mcp/add", post(add_custom_mcp_handler))
@@ -4022,23 +4116,47 @@ async fn ws_browser_handler(
         use futures::{SinkExt, StreamExt};
         let (mut sender, mut receiver) = socket.split();
         let (poke_tx, mut poke_rx) = tokio::sync::mpsc::channel::<()>(8);
+        let mut cursor_rx = primecortex_tools::web_browser_subscribe_cursor(&id)
+            .await
+            .ok();
         let id_send = id.clone();
         let send_task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_millis(280));
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(260));
             loop {
                 tokio::select! {
-                    _ = interval.tick() => {}
-                    Some(()) = poke_rx.recv() => {}
-                }
-                match primecortex_tools::web_browser_frame(&id_send).await {
-                    Ok(frame) => {
+                    _ = interval.tick() => {
+                        match primecortex_tools::web_browser_frame(&id_send).await {
+                            Ok(frame) => {
+                                let payload =
+                                    serde_json::json!({ "type": "frame", "frame": frame }).to_string();
+                                if sender.send(Message::Text(payload.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    Some(()) = poke_rx.recv() => {
+                        if let Ok(frame) = primecortex_tools::web_browser_frame(&id_send).await {
+                            let payload =
+                                serde_json::json!({ "type": "frame", "frame": frame }).to_string();
+                            if sender.send(Message::Text(payload.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(ev) = async {
+                        match &mut cursor_rx {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
                         let payload =
-                            serde_json::json!({ "type": "frame", "frame": frame }).to_string();
+                            serde_json::json!({ "type": "cursor", "cursor": ev }).to_string();
                         if sender.send(Message::Text(payload.into())).await.is_err() {
                             break;
                         }
                     }
-                    Err(_) => break,
                 }
             }
         });
@@ -4047,6 +4165,14 @@ async fn ws_browser_handler(
                 Message::Text(txt) => {
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
                         match val.get("type").and_then(|v| v.as_str()) {
+                            Some("resize") => {
+                                let w = u32::try_from(val["width"].as_u64().unwrap_or(1280))
+                                    .unwrap_or(1280);
+                                let h = u32::try_from(val["height"].as_u64().unwrap_or(800))
+                                    .unwrap_or(800);
+                                let _ = primecortex_tools::web_browser_resize(&id, w, h).await;
+                                let _ = poke_tx.try_send(());
+                            }
                             Some("mouse") => {
                                 let kind = val["kind"].as_str().unwrap_or("click");
                                 let x = val["x"].as_f64().unwrap_or(0.0);
@@ -4105,6 +4231,182 @@ async fn close_browser_session_handler(
     let closed = primecortex_tools::web_browser_close(&id)
         .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
     Ok(Json(serde_json::json!({ "ok": true, "closed": closed })))
+}
+
+async fn get_approval_mode_handler(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "mode": state.approvals.mode().as_str(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct SetApprovalModeRequest {
+    mode: String,
+}
+
+async fn set_approval_mode_handler(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<SetApprovalModeRequest>,
+) -> Json<serde_json::Value> {
+    let parsed = ApprovalMode::from_str_lossy(&body.mode);
+    state.approvals.set_mode(parsed);
+    Json(serde_json::json!({
+        "ok": true,
+        "mode": parsed.as_str(),
+    }))
+}
+
+async fn list_native_plugins_handler(
+    State(state): State<Arc<WebState>>,
+) -> Json<serde_json::Value> {
+    let dir = web_data_dir(&state);
+    let cfg = primecortex_tools::NativePluginsConfig::load(&dir);
+    let plugins = cfg.views();
+    let enabled_count = plugins.iter().filter(|p| p.enabled).count();
+    Json(serde_json::json!({
+        "plugins": plugins,
+        "enabled_count": enabled_count,
+    }))
+}
+
+#[derive(Deserialize)]
+struct UpdateNativePluginRequest {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    settings: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    disconnect: bool,
+}
+
+async fn update_native_plugin_handler(
+    State(state): State<Arc<WebState>>,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<UpdateNativePluginRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let dir = web_data_dir(&state);
+    let mut cfg = primecortex_tools::NativePluginsConfig::load(&dir);
+    let entry = cfg.plugins.entry(id.clone()).or_default();
+    if let Some(en) = body.enabled {
+        entry.enabled = en;
+    }
+    if body.disconnect {
+        entry.settings.clear();
+        entry.account = None;
+    } else {
+        for (k, v) in body.settings {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                entry.settings.remove(&k);
+            } else {
+                entry.settings.insert(k, trimmed.to_owned());
+            }
+        }
+        // When a GitHub token is saved, verify against api.github.com if non-test token
+        if id == "github"
+            && let Some(tok) = entry.settings.get("token").cloned()
+        {
+            match primecortex_tools::verify_github_token(&tok).await {
+                Ok(login) => {
+                    entry.account = Some(login);
+                }
+                Err(e) => {
+                    // Keep token saved if offline, report honest warning
+                    entry.account = Some(format!("unverified ({e})"));
+                }
+            }
+        }
+    }
+    cfg.save(&dir)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let views = cfg.views();
+    let view = views.into_iter().find(|v| v.id == id);
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "plugin": view,
+    })))
+}
+
+#[derive(Deserialize)]
+struct GithubDeviceStartReq {
+    #[serde(default)]
+    client_id: String,
+}
+
+async fn github_device_start_handler(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<GithubDeviceStartReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let dir = web_data_dir(&state);
+    let cfg = primecortex_tools::NativePluginsConfig::load(&dir);
+    let cid = if body.client_id.trim().is_empty() {
+        cfg.get_setting("github", "oauth_client_id")
+            .unwrap_or_default()
+    } else {
+        body.client_id.trim().to_owned()
+    };
+    let start = primecortex_tools::start_github_device_flow(&cid)
+        .await
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "device": start })))
+}
+
+#[derive(Deserialize)]
+struct GithubDevicePollReq {
+    client_id: String,
+    device_code: String,
+}
+
+async fn github_device_poll_handler(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<GithubDevicePollReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let token = primecortex_tools::poll_github_device_flow(&body.client_id, &body.device_code)
+        .await
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    let Some(tok) = token else {
+        return Ok(Json(serde_json::json!({ "ok": true, "pending": true })));
+    };
+    let login = primecortex_tools::verify_github_token(&tok)
+        .await
+        .unwrap_or_else(|_| "authenticated".into());
+    let dir = web_data_dir(&state);
+    let mut cfg = primecortex_tools::NativePluginsConfig::load(&dir);
+    let entry = cfg.plugins.entry("github".into()).or_default();
+    entry.enabled = true;
+    entry.settings.insert("token".into(), tok);
+    entry
+        .settings
+        .insert("oauth_client_id".into(), body.client_id.trim().to_owned());
+    entry.account = Some(login.clone());
+    cfg.save(&dir)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    Ok(Json(
+        serde_json::json!({ "ok": true, "pending": false, "account": login }),
+    ))
+}
+
+async fn list_canvas_handler() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "artifacts": primecortex_tools::list_canvas_artifacts(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct UpsertCanvasReq {
+    title: String,
+    #[serde(default = "default_canvas_kind")]
+    kind: String,
+    html: String,
+}
+
+fn default_canvas_kind() -> String {
+    "page".to_owned()
+}
+
+async fn upsert_canvas_handler(Json(body): Json<UpsertCanvasReq>) -> Json<serde_json::Value> {
+    let art = primecortex_tools::upsert_canvas_artifact(&body.title, &body.kind, &body.html);
+    Json(serde_json::json!({ "ok": true, "artifact": art }))
 }
 
 async fn fetch_provider_models(

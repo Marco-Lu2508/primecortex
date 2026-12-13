@@ -93,6 +93,16 @@ pub struct AxRef {
     pub backend_node_id: i64,
 }
 
+/// Live cursor event streamed to the Web UI so the user sees the agent's mouse move & click.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BrowserCursorEvent {
+    pub x: f64,
+    pub y: f64,
+    pub action: String,
+    pub label: String,
+    pub ts_ms: u64,
+}
+
 struct BrowserSession {
     owner: String,
     child: Child,
@@ -102,9 +112,23 @@ struct BrowserSession {
     width: u32,
     height: u32,
     refs: HashMap<String, AxRef>,
+    cursor_tx: tokio::sync::broadcast::Sender<BrowserCursorEvent>,
 }
 
 impl BrowserSession {
+    fn emit_cursor(&self, x: f64, y: f64, action: &str, label: &str) {
+        let ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(0))
+            .unwrap_or(0);
+        let _ = self.cursor_tx.send(BrowserCursorEvent {
+            x,
+            y,
+            action: action.to_owned(),
+            label: label.to_owned(),
+            ts_ms,
+        });
+    }
     async fn cdp(&mut self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
         self.next_id += 1;
         let id = self.next_id;
@@ -365,6 +389,7 @@ pub async fn web_browser_open(
         .await
         .map_err(|e| PrimeCortexError::Tool(format!("live browser ws connect: {e}")))?;
 
+    let (cursor_tx, _) = tokio::sync::broadcast::channel(64);
     let mut sess = BrowserSession {
         owner: "shared".to_owned(),
         child,
@@ -374,6 +399,7 @@ pub async fn web_browser_open(
         width: w,
         height: h,
         refs: HashMap::new(),
+        cursor_tx,
     };
     let _ = sess.cdp("Page.enable", serde_json::json!({})).await;
     let _ = sess.cdp("Runtime.enable", serde_json::json!({})).await;
@@ -607,6 +633,40 @@ pub async fn web_browser_key(
     Ok(())
 }
 
+/// Dynamically resize the Chromium viewport to fill the split-pane edge-to-edge (no black bars).
+pub async fn web_browser_resize(id: &str, width: u32, height: u32) -> Result<()> {
+    let w = width.clamp(360, 2560);
+    let h = height.clamp(300, 1600);
+    let arc = lookup_web_browser(id)?;
+    let mut s = arc.lock().await;
+    if s.width == w && s.height == h {
+        return Ok(());
+    }
+    s.width = w;
+    s.height = h;
+    let _ = s
+        .cdp(
+            "Emulation.setDeviceMetricsOverride",
+            serde_json::json!({
+                "width": w,
+                "height": h,
+                "deviceScaleFactor": 1,
+                "mobile": false
+            }),
+        )
+        .await;
+    Ok(())
+}
+
+/// Subscribe to live agent cursor movements & click events on a browser session.
+pub async fn web_browser_subscribe_cursor(
+    id: &str,
+) -> Result<tokio::sync::broadcast::Receiver<BrowserCursorEvent>> {
+    let arc = lookup_web_browser(id)?;
+    let s = arc.lock().await;
+    Ok(s.cursor_tx.subscribe())
+}
+
 /// Close and terminate a live shared browser session.
 pub fn web_browser_close(id: &str) -> Result<bool> {
     let mut table = sessions_table()
@@ -701,6 +761,7 @@ impl Tool for BrowserOpenTool {
             .await
             .map_err(|e| PrimeCortexError::Tool(format!("browser.open ws connect: {e}")))?;
 
+        let (cursor_tx, _) = tokio::sync::broadcast::channel(64);
         let mut sess = BrowserSession {
             owner: ctx.session_id.clone(),
             child,
@@ -710,6 +771,7 @@ impl Tool for BrowserOpenTool {
             width: 1280,
             height: 800,
             refs: HashMap::new(),
+            cursor_tx,
         };
         let _ = sess.cdp("Page.enable", serde_json::json!({})).await;
         let _ = sess.cdp("Runtime.enable", serde_json::json!({})).await;
@@ -967,6 +1029,12 @@ impl Tool for BrowserActTool {
                     .get("delta_y")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(600);
+                sess.emit_cursor(
+                    f64::from(sess.width) / 2.0,
+                    f64::from(sess.height) / 2.0,
+                    "scroll",
+                    &format!("scroll {dy}px"),
+                );
                 let _ = eval_string(
                     &mut sess,
                     &format!("window.scrollBy(0, {dy}); String(window.scrollY)"),
@@ -1137,6 +1205,18 @@ async fn click_target(sess: &mut BrowserSession, target: &str) -> Result<()> {
         }
         let x = (content[0].as_f64().unwrap_or(0.0) + content[4].as_f64().unwrap_or(0.0)) / 2.0;
         let y = (content[1].as_f64().unwrap_or(0.0) + content[5].as_f64().unwrap_or(0.0)) / 2.0;
+        let label = if ax.name.is_empty() {
+            ax.role.as_str()
+        } else {
+            ax.name.as_str()
+        };
+        sess.emit_cursor(x, y, "click", label);
+        let _ = sess
+            .cdp(
+                "Input.dispatchMouseEvent",
+                serde_json::json!({"type":"mouseMoved","x":x,"y":y,"button":"none","clickCount":0}),
+            )
+            .await;
         sess.cdp(
             "Input.dispatchMouseEvent",
             serde_json::json!({"type":"mousePressed","x":x,"y":y,"button":"left","clickCount":1}),
@@ -1151,13 +1231,18 @@ async fn click_target(sess: &mut BrowserSession, target: &str) -> Result<()> {
     }
     let selector_json = serde_json::to_string(target).unwrap_or_else(|_| "\"\"".into());
     let expr = format!(
-        "(() => {{ const el = document.querySelector({selector_json}); if (!el) return 'NOT_FOUND'; el.scrollIntoView({{block:'center'}}); el.focus?.(); el.click(); return 'OK'; }})()"
+        "(() => {{ const el = document.querySelector({selector_json}); if (!el) return 'NOT_FOUND'; el.scrollIntoView({{block:'center'}}); const r = el.getBoundingClientRect(); el.focus?.(); el.click(); return JSON.stringify({{ok:true,x:r.left+r.width/2,y:r.top+r.height/2}}); }})()"
     );
     let outcome = eval_string(sess, &expr).await.unwrap_or_default();
-    if outcome != "OK" {
+    if outcome == "NOT_FOUND" || outcome.is_empty() {
         return Err(PrimeCortexError::NotFound(format!(
             "selector {target:?} did not match any element"
         )));
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&outcome)
+        && let (Some(x), Some(y)) = (v["x"].as_f64(), v["y"].as_f64())
+    {
+        sess.emit_cursor(x, y, "click", target);
     }
     Ok(())
 }

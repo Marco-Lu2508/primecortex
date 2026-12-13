@@ -335,30 +335,140 @@
   .view { display: none; flex: 1; min-height: 0; overflow: hidden; flex-direction: column; }
   .view.active { display: flex; }
 
-  /* Full-Height Right CodeG Inspector Column — borderless 52px header matching Chat topbar */
+  /* Full-Height Right Codex-Style Tabbed Live Split-Pane (Browser + Terminal + Canvas + Files) */
+  .split-resizer {
+    display: none; width: 5px; cursor: col-resize; flex-shrink: 0; height: 100vh;
+    background: transparent; transition: background 0.15s; z-index: 20;
+  }
+  .split-resizer:hover, .split-resizer.dragging { background: color-mix(in oklab, var(--accent) 55%, transparent); }
+  .shell.inspector-open .split-resizer { display: block; }
   .inspector {
-    display: none; width: 296px; flex-shrink: 0; height: 100vh; background: var(--bg-panel);
+    display: none; width: var(--split-width, 46vw); min-width: 380px; max-width: 72vw;
+    flex-shrink: 0; height: 100vh; background: var(--bg-panel);
     border-left: 1px solid var(--border); flex-direction: column; min-height: 0; overflow: hidden;
   }
   .inspector.open { display: flex; }
-  .inspector-head {
-    height: 52px; padding: 0 12px 0 14px;
-    display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-shrink: 0;
+  .inspector.fullscreen {
+    position: fixed; inset: 0; width: 100vw !important; max-width: 100vw !important; z-index: 120; border-left: 0;
   }
-  .inspector-tabs { display: flex; align-items: center; gap: 4px; }
+  .inspector-head {
+    height: 46px; padding: 0 10px 0 8px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-shrink: 0;
+    background: var(--bg-rail);
+  }
+  .inspector-tabs { display: flex; align-items: center; gap: 3px; overflow-x: auto; min-width: 0; flex: 1; }
   .insp-tab {
-    height: 26px; padding: 0 9px; border-radius: 6px; border: 0; background: transparent;
-    color: var(--text-dim); font-family: inherit; font-size: 12.5px; font-weight: 500; cursor: pointer;
-    transition: background 0.1s, color 0.1s;
+    height: 30px; padding: 0 10px; border-radius: 7px; border: 0; background: transparent;
+    color: var(--text-dim); font-family: inherit; font-size: 12px; font-weight: 500; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; flex-shrink: 0;
+    transition: background 0.12s, color 0.12s;
   }
   .insp-tab:hover { color: var(--text); background: var(--bg-hover); }
-  .insp-tab.active { background: var(--bg-active); color: var(--text); }
-  .inspector-body { flex: 1; min-height: 0; overflow-y: auto; padding: 6px 14px 16px; font-size: 12.5px; color: var(--text-dim); display: flex; flex-direction: column; gap: 10px; }
+  .insp-tab.active { background: var(--bg-elev); color: var(--text); box-shadow: inset 0 0 0 1px var(--border); }
+  .insp-tab .tab-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+  .insp-tab .tab-dot.live { background: #3fb950; box-shadow: 0 0 6px rgba(63,185,80,0.6); }
+  .inspector-body { flex: 1; min-height: 0; overflow: hidden; padding: 0; font-size: 12.5px; color: var(--text-dim); display: flex; flex-direction: column; }
+  .split-pane-panel { display: none; flex: 1; min-height: 0; flex-direction: column; overflow: hidden; }
+  .split-pane-panel.active { display: flex; }
   .insp-info-panel {
     background: var(--bg-track); border-radius: 9px; padding: 11px 12px;
     display: flex; flex-direction: column; gap: 5px;
   }
   .shell.inspector-open #inspector-toggle { display: none; }
+  /* Codex-Style New Tab Launcher */
+  .newtab-wrap {
+    flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    padding: 28px 24px; gap: 26px; background: var(--bg-panel);
+  }
+  .newtab-search {
+    width: 100%; max-width: 460px; display: flex; align-items: center; gap: 10px;
+    background: var(--bg-elev); border: 1px solid var(--border); border-radius: 999px;
+    padding: 0 16px; height: 42px; box-shadow: 0 2px 10px rgba(0,0,0,0.16);
+  }
+  .newtab-search input {
+    flex: 1; border: 0; outline: none; background: transparent; color: var(--text);
+    font-size: 13px; font-family: inherit;
+  }
+  .newtab-grid {
+    width: 100%; max-width: 460px; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px;
+  }
+  .newtab-tile {
+    background: var(--bg-elev); border: 1px solid var(--border); border-radius: 11px;
+    padding: 14px 12px; display: flex; flex-direction: column; align-items: flex-start; gap: 10px;
+    color: var(--text); font-size: 12.5px; font-weight: 500; cursor: pointer; text-align: left;
+    transition: background 0.12s, border-color 0.12s, transform 0.08s;
+  }
+  .newtab-tile:hover { background: var(--bg-hover); border-color: color-mix(in oklab, var(--accent) 45%, var(--border)); transform: translateY(-1px); }
+  .newtab-tile svg { width: 17px; height: 17px; stroke: var(--text-dim); fill: none; stroke-width: 1.8; }
+
+  /* Animated Live Agent Mouse Cursor inside Shared Browser */
+  .agent-cursor-overlay {
+    position: absolute; top: 0; left: 0; pointer-events: none; z-index: 30;
+    opacity: 0; transform: translate3d(-40px, -40px, 0);
+    transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease;
+    will-change: transform, opacity;
+  }
+  .agent-cursor-overlay.visible { opacity: 1; }
+  .agent-cursor-badge {
+    position: absolute; left: 16px; top: 14px; white-space: nowrap;
+    background: var(--accent); color: #fff; font-size: 10.5px; font-weight: 600;
+    padding: 2px 7px; border-radius: 999px; box-shadow: 0 3px 10px rgba(0,0,0,0.35);
+    letter-spacing: 0.01em;
+  }
+  .agent-cursor-ripple {
+    position: absolute; left: -12px; top: -12px; width: 24px; height: 24px;
+    border-radius: 50%; border: 2px solid var(--accent); opacity: 0;
+  }
+  .agent-cursor-overlay.clicking .agent-cursor-ripple {
+    animation: pcCursorPulse 0.55s ease-out forwards;
+  }
+  @keyframes pcCursorPulse {
+    0% { transform: scale(0.35); opacity: 0.95; }
+    100% { transform: scale(2.1); opacity: 0; }
+  }
+
+  /* Approval Mode Chip in Composer (Codex-style orange for full_auto) */
+  .approval-chip {
+    display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px;
+    border-radius: 8px; border: 0; background: transparent; color: var(--text-dim);
+    font-family: inherit; font-size: 12px; font-weight: 500; cursor: pointer;
+    transition: background 0.12s, color 0.12s;
+  }
+  .approval-chip:hover { background: var(--bg-hover); color: var(--text); }
+  .approval-chip.mode-workspace { color: #e5c07b; background: rgba(229, 192, 123, 0.1); }
+  .approval-chip.mode-full_auto { color: #e87a4c; background: rgba(200, 100, 60, 0.14); }
+  .approval-chip svg { width: 13px; height: 13px; stroke: currentColor; fill: none; stroke-width: 1.9; }
+  .approval-popover {
+    display: none; position: absolute; bottom: 48px; left: 8px; width: 290px;
+    background: var(--bg-menu); border: 1px solid var(--border); border-radius: 11px;
+    padding: 6px; box-shadow: var(--shadow-menu); z-index: 40; flex-direction: column; gap: 3px;
+  }
+  .approval-popover.open { display: flex; }
+  .approval-opt {
+    display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border-radius: 8px;
+    border: 0; background: transparent; text-align: left; cursor: pointer; color: var(--text);
+  }
+  .approval-opt:hover, .approval-opt.active { background: var(--bg-hover); }
+  .approval-opt-title { font-size: 12.5px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
+  .approval-opt-desc { font-size: 11.5px; color: var(--muted); }
+
+  /* Native Plugins Grid */
+  .native-plugin-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 12px; }
+  .native-plugin-card {
+    background: var(--bg-elev); border: 1px solid var(--border); border-radius: 11px;
+    padding: 14px 16px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .native-plugin-card.enabled { border-color: color-mix(in oklab, var(--accent) 32%, var(--border)); }
+  .plugin-toggle {
+    position: relative; width: 34px; height: 19px; border-radius: 999px; border: 0;
+    background: var(--bg-track); cursor: pointer; transition: background 0.15s; flex-shrink: 0;
+  }
+  .plugin-toggle::after {
+    content: ""; position: absolute; top: 2.5px; left: 2.5px; width: 14px; height: 14px;
+    border-radius: 50%; background: var(--text-dim); transition: transform 0.15s, background 0.15s;
+  }
+  .plugin-toggle.on { background: var(--accent); }
+  .plugin-toggle.on::after { transform: translateX(15px); background: #fff; }
 
   /* Chat View — Centered Empty State (Claude Serif Greeting + Locked 688px Rail) */
   #view-chat { position: relative; }
@@ -695,7 +805,16 @@
     <nav class="nav-group" aria-label="Primary actions">
       <button id="new-session" class="rail-btn" type="button">
         <svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
-        <span>New thread</span>
+        <span>New chat</span>
+      </button>
+      <button id="open-split-browser-rail" class="rail-btn" type="button">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+        <span>Live Browser</span>
+      </button>
+      <button class="rail-btn" data-view="plugins" type="button">
+        <svg viewBox="0 0 24 24"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>
+        <span>Plugins</span>
+        <span id="sidebar-plugins-badge" class="meta-pill" style="margin-left:auto;font-size:10px;padding:1px 6px;">14</span>
       </button>
       <button id="focus-search" class="rail-btn" type="button">
         <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
@@ -804,8 +923,8 @@
         <button class="subnav-back" data-view="chat" type="button"><svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg>Back to Chat</button>
         <div class="subnav-head">Settings</div>
         <button class="subnav-btn active" data-view="providers" type="button">Models &amp; Providers</button>
-        <button class="subnav-btn" data-view="mcp" type="button">MCP &amp; GitHub</button>
-        <button class="subnav-btn" data-view="plugins" type="button">Plugins</button>
+        <button class="subnav-btn" data-view="plugins" type="button">Native Plugins</button>
+        <button class="subnav-btn" data-view="mcp" type="button">MCP Servers (Optional)</button>
         <button class="subnav-btn" data-view="audit" type="button">Audit &amp; Policy</button>
         <button class="subnav-btn" data-view="assistants" type="button">Remote &amp; Devices</button>
       </aside>
@@ -824,19 +943,37 @@
           <div id="mention-tabs"></div>
           <ul id="mention-items"></ul>
         </div>
-        <form id="chat-form" class="composer-box">
+        <form id="chat-form" class="composer-box" style="position:relative;">
           <textarea id="prompt" rows="1" placeholder="Describe a task, @ to reference files, or / for commands..."></textarea>
+          <div id="approval-popover" class="approval-popover" role="menu" aria-label="Approval mode">
+            <button class="approval-opt" data-approval-mode="ask" type="button">
+              <span class="approval-opt-title">Genehmigung fragen</span>
+              <span class="approval-opt-desc">Fragt vor Datei-Änderungen, Shell, Browser &amp; externen Aktionen.</span>
+            </button>
+            <button class="approval-opt" data-approval-mode="workspace" type="button">
+              <span class="approval-opt-title" style="color:#e5c07b;">Workspace Auto</span>
+              <span class="approval-opt-desc">Dateien, lokales Git, Vault &amp; Canvas automatisch — Shell/Browser fragen.</span>
+            </button>
+            <button class="approval-opt" data-approval-mode="full_auto" type="button">
+              <span class="approval-opt-title" style="color:#e87a4c;">Uneingeschränkter Zugriff</span>
+              <span class="approval-opt-desc">Alle Tools, Browser &amp; Shell laufen sofort ohne Pause durch.</span>
+            </button>
+          </div>
           <div class="composer-bar">
-            <div class="composer-bar-left">
+            <div class="composer-bar-left" style="gap:4px;">
               <button id="attach-mention" class="btn ghost icon-only" type="button" title="Mention @file, @skill or @session">
                 <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
               </button>
+              <button id="approval-mode-btn" class="approval-chip mode-ask" type="button" title="Genehmigungsmodus umschalten">
+                <svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                <span id="approval-mode-label">Genehmigung fragen</span>
+              </button>
+            </div>
+            <div class="composer-bar-right" style="gap:4px;">
               <button id="provider-pill" class="composer-chip" type="button" title="Configure providers &amp; models">
                 <span id="provider-pill-text" class="mtxt">fake-model</span>
                 <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
               </button>
-            </div>
-            <div class="composer-bar-right" style="gap:4px;">
               <button id="effort-cycle" class="composer-chip" type="button" title="Cycle reasoning depth">
                 <svg viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
                 <span id="effort-label">High</span>
@@ -1432,17 +1569,59 @@
 
     <section id="view-plugins" class="view">
       <div class="panel-scroll">
-        <div class="card">
-          <h3>Create custom plugin</h3>
-          <div class="row">
-            <input id="plug-name" class="input" placeholder="Plugin slug (e.g. my-workflow)">
-            <input id="plug-desc" class="input" placeholder="Short description">
-            <button id="plug-create" class="btn accent" type="button">Create</button>
+        <div class="panel-inner" style="max-width:980px;">
+          <div class="page-head">
+            <div>
+              <h1>Native Pure-Rust Plugins</h1>
+              <p>Zero MCP required — connect GitHub, Search, Calendar, Email, Slack, Discord, Telegram, Notion, Linear, and Canvas directly in Rust. Optional login: without GitHub, PrimeCortex uses local Git automatically.</p>
+            </div>
+            <button id="native-plugins-refresh" class="btn secondary" type="button">Refresh</button>
           </div>
-        </div>
-        <div class="card">
-          <h3>Installed, bundled &amp; catalog plugins</h3>
-          <div id="plugins-list" class="hint">Loading...</div>
+
+          <div class="card" id="github-native-hero" style="border-color:color-mix(in oklab, var(--accent) 35%, var(--border));">
+            <div class="card-head">
+              <div class="card-head-left">
+                <h3 style="margin:0;">GitHub &amp; Local Git (Native Rust Plugin)</h3>
+                <span id="gh-native-status-pill" class="meta-pill">Local Git (offline)</span>
+              </div>
+              <button id="gh-native-disconnect" class="btn secondary" style="height:28px;font-size:12px;display:none;" type="button">Disconnect (use Local Git)</button>
+            </div>
+            <div class="hint">Sign in once to give the agent native access to your GitHub repos, issues &amp; PRs — or skip login and keep everything 100% local in self-contained Git repositories.</div>
+            <div class="row" style="flex-wrap:wrap;">
+              <input id="gh-native-token" class="input mono" type="password" placeholder="GitHub Token (ghp_... / github_pat_...)" style="min-width:260px;">
+              <button id="gh-native-save-token" class="btn accent" type="button">Connect GitHub</button>
+              <input id="gh-device-client-id" class="input mono" placeholder="OAuth Client ID (optional)" style="max-width:220px;">
+              <button id="gh-device-start-btn" class="btn secondary" type="button">Browser OAuth Login</button>
+            </div>
+            <div id="gh-device-flow-box" class="hint mono" style="display:none;padding:10px 12px;border-radius:8px;background:var(--bg-rail);border:1px solid var(--border);"></div>
+          </div>
+
+          <div class="toolbar-row" style="flex-wrap:wrap;">
+            <div id="native-plugin-cats" class="mcp-filter-tabs">
+              <button class="mcp-filter-tab active" data-pcat="All" type="button">All</button>
+              <button class="mcp-filter-tab" data-pcat="Core" type="button">Core</button>
+              <button class="mcp-filter-tab" data-pcat="Developer" type="button">Developer</button>
+              <button class="mcp-filter-tab" data-pcat="Research" type="button">Research</button>
+              <button class="mcp-filter-tab" data-pcat="Productivity" type="button">Productivity</button>
+              <button class="mcp-filter-tab" data-pcat="Communication" type="button">Communication</button>
+              <button class="mcp-filter-tab" data-pcat="Knowledge" type="button">Knowledge</button>
+            </div>
+            <span id="native-plugins-count" class="hint mono">Loading plugins...</span>
+          </div>
+
+          <div id="native-plugins-grid" class="native-plugin-grid">Loading native plugins...</div>
+
+          <details class="card" style="padding:12px 16px;">
+            <summary style="cursor:pointer;font-size:13px;font-weight:500;color:var(--text);">Custom workspace plugins &amp; manifest bundles</summary>
+            <div style="display:flex;flex-direction:column;gap:10px;margin-top:12px;">
+              <div class="row">
+                <input id="plug-name" class="input" placeholder="Plugin slug (e.g. my-workflow)">
+                <input id="plug-desc" class="input" placeholder="Short description">
+                <button id="plug-create" class="btn accent" type="button">Create</button>
+              </div>
+              <div id="plugins-list" class="hint">Loading...</div>
+            </div>
+          </details>
         </div>
       </div>
     </section>
@@ -1510,23 +1689,132 @@
     </div><!-- /.workspace-body -->
   </main>
 
-  <aside id="codeg-inspector" class="inspector" aria-label="Workspace inspector">
+  <div id="split-resizer" class="split-resizer" title="Drag to resize split pane"></div>
+  <aside id="codeg-inspector" class="inspector" aria-label="Live Split Workspace">
     <div class="inspector-head">
-      <div class="inspector-tabs">
-        <button class="insp-tab active" data-insp="git" type="button">Git</button>
-        <button class="insp-tab" data-insp="files" type="button">Files</button>
-        <button class="insp-tab" data-insp="agents" type="button">Agents</button>
+      <div class="inspector-tabs" role="tablist">
+        <button class="insp-tab active" data-split-tab="browser" type="button" title="Shared Human + Agent Live Browser">
+          <span id="split-browser-dot" class="tab-dot"></span>
+          <span id="split-browser-tab-title">Live Browser</span>
+        </button>
+        <button class="insp-tab" data-split-tab="terminal" type="button" title="Persistent VT100 Terminal">
+          <span>Terminal</span>
+        </button>
+        <button class="insp-tab" data-split-tab="canvas" type="button" title="Pages &amp; Presentations">
+          <span>Seite</span>
+        </button>
+        <button class="insp-tab" data-split-tab="files" type="button" title="Files &amp; Git">
+          <span>Git &amp; Files</span>
+        </button>
+        <button class="insp-tab" data-split-tab="newtab" type="button" title="Neuer Tab">
+          <span>+ Neuer Tab</span>
+        </button>
       </div>
-      <div style="display:flex;align-items:center;gap:2px;">
-        <button id="insp-refresh" class="btn ghost icon-only" type="button" title="Refresh inspector" aria-label="Refresh">
+      <div style="display:flex;align-items:center;gap:2px;flex-shrink:0;">
+        <button id="split-fullscreen" class="btn ghost icon-only" type="button" title="Fullscreen" aria-label="Fullscreen">
+          <svg viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+        </button>
+        <button id="insp-refresh" class="btn ghost icon-only" type="button" title="Refresh" aria-label="Refresh" style="display:none;">
           <svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
         </button>
-        <button id="insp-close" class="btn ghost icon-only" type="button" title="Close inspector" aria-label="Close inspector">
-          <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        <button id="insp-close" class="btn ghost icon-only" type="button" title="Split-Pane schließen" aria-label="Close split pane">
+          <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
         </button>
       </div>
     </div>
-    <div id="inspector-body" class="inspector-body">Loading workspace...</div>
+
+    <div class="inspector-body">
+      <!-- Split Panel 1: Shared Human + Agent Live Browser (Edge-to-Edge + Live Agent Cursor!) -->
+      <div id="split-panel-browser" class="split-pane-panel active">
+        <form id="split-browser-form" style="display:flex;gap:5px;align-items:center;padding:6px 8px;border-bottom:1px solid var(--border);background:var(--bg-rail);flex-shrink:0;">
+          <button id="split-b-back" class="btn ghost icon-only" style="width:28px;height:28px;" type="button" title="Back" disabled>←</button>
+          <button id="split-b-fwd" class="btn ghost icon-only" style="width:28px;height:28px;" type="button" title="Forward" disabled>→</button>
+          <button id="split-b-reload" class="btn ghost icon-only" style="width:28px;height:28px;" type="button" title="Reload" disabled>↻</button>
+          <input id="split-b-url" class="input mono" style="flex:1;height:28px;font-size:12px;border-radius:999px;padding:0 12px;" placeholder="https://... — URL eingeben &amp; Enter">
+          <button id="split-b-launch" class="btn accent" style="height:28px;padding:0 10px;font-size:11.5px;" type="button">Start</button>
+          <button id="split-b-close" class="btn ghost" style="height:28px;padding:0 8px;font-size:11.5px;color:var(--red);display:none;" type="button" title="Browser beenden">Stop</button>
+        </form>
+        <div id="split-browser-stage" tabindex="0" style="flex:1;position:relative;overflow:hidden;background:#0a0908;outline:none;display:flex;align-items:center;justify-content:center;">
+          <img id="split-browser-img" alt="Shared Human + Agent Live Browser" style="display:none;width:100%;height:100%;object-fit:fill;user-select:none;cursor:pointer;" draggable="false">
+          <div id="split-agent-cursor" class="agent-cursor-overlay" aria-hidden="true">
+            <div class="agent-cursor-ripple"></div>
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="#c8643c" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"><path d="M4 3l7.2 17 2.5-6.2L20 11.2 4 3z"/></svg>
+            <span id="split-agent-cursor-label" class="agent-cursor-badge">Agent</span>
+          </div>
+          <div id="split-browser-empty" style="text-align:center;max-width:340px;padding:24px;color:var(--muted);">
+            <div style="font-size:14px;font-weight:600;color:var(--text);margin-bottom:6px;">In-App Live Browser</div>
+            <div id="split-browser-hint" style="font-size:12.5px;line-height:1.5;margin-bottom:14px;">Schreib links im Chat mit dem Agenten — und nutze rechts denselben echten Chrome-Browser für Logins, 2FA oder zum Live-Zuschauen, wie die Agent-Maus klickt.</div>
+            <button id="split-b-empty-launch" class="btn accent" type="button">Browser jetzt starten</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Split Panel 2: Live PTY Terminal beside Chat -->
+      <div id="split-panel-terminal" class="split-pane-panel" style="background:#0c0b0a;">
+        <div style="display:flex;align-items:center;justify-content:space-between;padding:6px 10px;border-bottom:1px solid var(--border);background:var(--bg-rail);font-size:11.5px;">
+          <span id="split-term-status" class="mono">Shell bereit</span>
+          <div style="display:flex;gap:4px;">
+            <button id="split-term-open" class="btn secondary" style="height:24px;font-size:11px;padding:0 8px;" type="button">+ Shell</button>
+            <button id="split-term-ctrlc" class="btn ghost" style="height:24px;font-size:11px;padding:0 6px;" type="button">Ctrl+C</button>
+          </div>
+        </div>
+        <pre id="split-term-out" tabindex="0" class="mono" style="flex:1;margin:0;padding:10px 12px;overflow:auto;color:#e6e2da;font-size:12px;line-height:1.38;white-space:pre-wrap;outline:none;">Klicke „+ Shell“ oder öffne eine Terminal-Session — live geteilt mit dem Agenten.</pre>
+        <form id="split-term-form" style="display:flex;gap:6px;padding:6px 8px;border-top:1px solid var(--border);background:var(--bg-rail);">
+          <span class="mono" style="color:var(--accent);padding:5px 2px 0;">$</span>
+          <input id="split-term-in" class="input mono" style="flex:1;height:28px;font-size:12px;" placeholder="Befehl ausführen...">
+          <button class="btn secondary" style="height:28px;font-size:11.5px;" type="submit">Run</button>
+        </form>
+      </div>
+
+      <!-- Split Panel 3: Pages & Presentations (Canvas Artifacts) -->
+      <div id="split-panel-canvas" class="split-pane-panel">
+        <div style="display:flex;align-items:center;justify-content:space-between;padding:6px 10px;border-bottom:1px solid var(--border);background:var(--bg-rail);gap:6px;">
+          <select id="split-canvas-select" class="input" style="height:28px;font-size:12px;flex:1;"></select>
+          <button id="split-canvas-refresh" class="btn ghost" style="height:28px;font-size:11.5px;" type="button">Reload</button>
+        </div>
+        <iframe id="split-canvas-frame" sandbox="allow-scripts" title="Canvas Artifact Preview" style="flex:1;border:0;width:100%;background:#ffffff;display:none;"></iframe>
+        <div id="split-canvas-empty" style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center;color:var(--muted);">
+          <div style="font-size:14px;font-weight:600;color:var(--text);margin-bottom:6px;">Seiten &amp; Präsentationen</div>
+          <div style="font-size:12.5px;max-width:300px;line-height:1.5;">Wenn der Agent mit <code>canvas.render</code> eine HTML-Seite, ein Dashboard oder eine Präsentation erstellt, erscheint sie hier live neben dem Chat.</div>
+        </div>
+      </div>
+
+      <!-- Split Panel 4: Git & Files Inspector -->
+      <div id="split-panel-files" class="split-pane-panel" style="padding:10px 12px;overflow-y:auto;gap:10px;">
+        <div id="inspector-body" style="display:flex;flex-direction:column;gap:10px;">Loading workspace...</div>
+      </div>
+
+      <!-- Split Panel 5: Codex-Style New Tab Launcher -->
+      <div id="split-panel-newtab" class="split-pane-panel">
+        <div class="newtab-wrap">
+          <form id="newtab-search-form" class="newtab-search">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--muted);flex-shrink:0;"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input id="newtab-search-input" placeholder="Dateien suchen oder URL eingeben...">
+          </form>
+          <div style="width:100%;max-width:460px;">
+            <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">Öffnen</div>
+            <div class="newtab-grid">
+              <button class="newtab-tile" data-newtab-open="browser" type="button">
+                <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+                <span>Live Browser</span>
+              </button>
+              <button class="newtab-tile" data-newtab-open="terminal" type="button">
+                <svg viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+                <span>Terminal</span>
+              </button>
+              <button class="newtab-tile" data-newtab-open="canvas" type="button">
+                <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="7" y1="9" x2="17" y2="9"/><line x1="7" y1="13" x2="13" y2="13"/></svg>
+                <span>Seite / Slides</span>
+              </button>
+              <button class="newtab-tile" data-newtab-open="files" type="button">
+                <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                <span>Git &amp; Files</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
   </aside>
 </div>
 
@@ -4228,7 +4516,638 @@ $("link-save")?.addEventListener("click", async () => {
   if (res.ok) { await loadMemoryGraph(); }
 });
 
+// ---- Codex-Style Approval Mode Selector (Composer Footer) ----
+const APPROVAL_LABELS = {
+  ask: "Genehmigung fragen",
+  workspace: "Workspace Auto",
+  full_auto: "Uneingeschränkter Zugriff",
+};
+let currentApprovalMode = "ask";
+function renderApprovalMode(mode) {
+  currentApprovalMode = APPROVAL_LABELS[mode] ? mode : "ask";
+  const btn = $("approval-mode-btn");
+  const lbl = $("approval-mode-label");
+  if (lbl) lbl.textContent = APPROVAL_LABELS[currentApprovalMode];
+  if (btn) {
+    btn.classList.remove("mode-ask", "mode-workspace", "mode-full_auto");
+    btn.classList.add("mode-" + currentApprovalMode);
+  }
+  document.querySelectorAll("[data-approval-mode]").forEach((el) => {
+    el.classList.toggle("active", el.dataset.approvalMode === currentApprovalMode);
+  });
+}
+async function loadApprovalMode() {
+  try {
+    const res = await fetch("/api/approval-mode");
+    if (res.ok) {
+      const d = await res.json();
+      renderApprovalMode(d.mode || "ask");
+    }
+  } catch (e) {}
+}
+$("approval-mode-btn")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  $("approval-popover")?.classList.toggle("open");
+});
+document.querySelectorAll("[data-approval-mode]").forEach((opt) => {
+  opt.addEventListener("click", async () => {
+    const mode = opt.dataset.approvalMode;
+    $("approval-popover")?.classList.remove("open");
+    renderApprovalMode(mode);
+    try {
+      const res = await fetch("/api/approval-mode", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode }),
+      });
+      if (res.ok) {
+        const d = await res.json();
+        renderApprovalMode(d.mode || mode);
+      }
+    } catch (e) {}
+  });
+});
+document.addEventListener("click", (e) => {
+  if (!$("approval-popover")?.contains(e.target) && e.target !== $("approval-mode-btn")) {
+    $("approval-popover")?.classList.remove("open");
+  }
+});
+
+// ---- Codex-Style Right Split-Pane (Live Browser + Agent Mouse + Terminal + Canvas + New Tab) ----
+let activeSplitTab = "newtab";
+let splitBrowserWs = null;
+let splitBrowserId = null;
+let splitNaturalW = 1280, splitNaturalH = 800;
+let splitCursorHideTimer = null;
+let splitResizeDebounce = null;
+
+function openSplitPane(tab) {
+  const insp = $("codeg-inspector");
+  const shell = $("app-shell");
+  if (!insp) return;
+  insp.classList.add("open");
+  shell?.classList.add("inspector-open");
+  if (tab) switchSplitTab(tab);
+}
+function closeSplitPane() {
+  const insp = $("codeg-inspector");
+  insp?.classList.remove("open", "fullscreen");
+  $("app-shell")?.classList.remove("inspector-open");
+}
+function switchSplitTab(tab) {
+  activeSplitTab = tab;
+  document.querySelectorAll("[data-split-tab]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.splitTab === tab);
+  });
+  document.querySelectorAll(".split-pane-panel").forEach((p) => {
+    p.classList.toggle("active", p.id === "split-panel-" + tab);
+  });
+  if (tab === "browser") {
+    syncSplitBrowserSessions();
+    scheduleSplitBrowserResize();
+  } else if (tab === "terminal") {
+    syncSplitTerminal();
+  } else if (tab === "canvas") {
+    loadSplitCanvas();
+  } else if (tab === "files" && typeof refreshInspector === "function") {
+    refreshInspector();
+  }
+}
+document.querySelectorAll("[data-split-tab]").forEach((btn) => {
+  btn.addEventListener("click", () => switchSplitTab(btn.dataset.splitTab));
+});
+document.querySelectorAll("[data-newtab-open]").forEach((tile) => {
+  tile.addEventListener("click", () => {
+    const t = tile.dataset.newtabOpen;
+    switchSplitTab(t);
+    if (t === "browser" && !splitBrowserId) launchSplitBrowser();
+    if (t === "terminal" && !activeTermId) openSplitTerminalSession();
+  });
+});
+$("newtab-search-form")?.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const q = ($("newtab-search-input")?.value || "").trim();
+  if (!q) return;
+  if (/^https?:\/\//i.test(q) || (/^[a-z0-9.-]+\.[a-z]{2,}/i.test(q) && !q.includes(" "))) {
+    const url = /^https?:\/\//i.test(q) ? q : "https://" + q;
+    if ($("split-b-url")) $("split-b-url").value = url;
+    switchSplitTab("browser");
+    if (splitBrowserId) {
+      navigateSplitBrowser(url);
+    } else {
+      launchSplitBrowser(url);
+    }
+  } else {
+    switchSplitTab("files");
+    if ($("files-filter")) { $("files-filter").value = q; }
+  }
+});
+$("open-split-browser-rail")?.addEventListener("click", () => {
+  activateView("chat");
+  openSplitPane("browser");
+});
+$("split-fullscreen")?.addEventListener("click", () => {
+  $("codeg-inspector")?.classList.toggle("fullscreen");
+  scheduleSplitBrowserResize();
+});
+$("insp-close")?.addEventListener("click", closeSplitPane);
+$("inspector-toggle")?.addEventListener("click", () => {
+  if ($("codeg-inspector")?.classList.contains("open")) {
+    closeSplitPane();
+  } else {
+    openSplitPane(splitBrowserId ? "browser" : activeSplitTab || "newtab");
+  }
+});
+
+// Drag-resize handle between Chat and Split-Pane
+(() => {
+  const handle = $("split-resizer");
+  const insp = $("codeg-inspector");
+  if (!handle || !insp) return;
+  let dragging = false;
+  handle.addEventListener("mousedown", (e) => {
+    e.preventDefault();
+    dragging = true;
+    handle.classList.add("dragging");
+    document.body.style.userSelect = "none";
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (!dragging) return;
+    const w = Math.max(380, Math.min(window.innerWidth * 0.72, window.innerWidth - e.clientX));
+    insp.style.setProperty("--split-width", Math.round(w) + "px");
+  });
+  window.addEventListener("mouseup", () => {
+    if (!dragging) return;
+    dragging = false;
+    handle.classList.remove("dragging");
+    document.body.style.userSelect = "";
+    scheduleSplitBrowserResize();
+  });
+})();
+
+// Animated Agent Mouse Cursor inside Shared Browser
+function showAgentCursor(ev) {
+  const cur = $("split-agent-cursor");
+  const img = $("split-browser-img");
+  if (!cur || !img || img.style.display === "none") return;
+  const r = img.getBoundingClientRect();
+  const stageR = $("split-browser-stage").getBoundingClientRect();
+  if (!r.width || !r.height) return;
+  const px = (r.left - stageR.left) + (ev.x / Math.max(1, splitNaturalW)) * r.width;
+  const py = (r.top - stageR.top) + (ev.y / Math.max(1, splitNaturalH)) * r.height;
+  cur.style.transform = `translate3d(${Math.round(px)}px, ${Math.round(py)}px, 0)`;
+  cur.classList.add("visible");
+  const lbl = $("split-agent-cursor-label");
+  if (lbl) {
+    const short = (ev.label || ev.action || "Agent").slice(0, 22);
+    lbl.textContent = `Agent · ${short}`;
+  }
+  cur.classList.remove("clicking");
+  void cur.offsetWidth;
+  if (ev.action === "click" || ev.action === "type") cur.classList.add("clicking");
+  clearTimeout(splitCursorHideTimer);
+  splitCursorHideTimer = setTimeout(() => cur.classList.remove("visible"), 4500);
+}
+
+function sendSplitBrowserWs(payload) {
+  if (splitBrowserWs && splitBrowserWs.readyState === 1) {
+    splitBrowserWs.send(JSON.stringify(payload));
+    return true;
+  }
+  return false;
+}
+function scheduleSplitBrowserResize() {
+  clearTimeout(splitResizeDebounce);
+  splitResizeDebounce = setTimeout(() => {
+    if (!splitBrowserId || activeSplitTab !== "browser") return;
+    const stage = $("split-browser-stage");
+    if (!stage) return;
+    const r = stage.getBoundingClientRect();
+    const w = Math.round(r.width), h = Math.round(r.height);
+    if (w >= 360 && h >= 260) {
+      sendSplitBrowserWs({ type: "resize", width: w, height: h });
+    }
+  }, 180);
+}
+if (typeof ResizeObserver !== "undefined" && $("split-browser-stage")) {
+  new ResizeObserver(scheduleSplitBrowserResize).observe($("split-browser-stage"));
+}
+
+function applySplitBrowserFrame(frame) {
+  if (!frame) return;
+  const img = $("split-browser-img");
+  const empty = $("split-browser-empty");
+  if (frame.width) splitNaturalW = frame.width;
+  if (frame.height) splitNaturalH = frame.height;
+  if (img && frame.jpeg_base64) {
+    img.src = "data:image/jpeg;base64," + frame.jpeg_base64;
+    img.style.display = "block";
+    if (empty) empty.style.display = "none";
+  }
+  const urlInp = $("split-b-url");
+  if (urlInp && frame.url && document.activeElement !== urlInp) {
+    urlInp.value = frame.url;
+  }
+  if ($("split-browser-tab-title") && frame.title) {
+    $("split-browser-tab-title").textContent = frame.title.slice(0, 26);
+  }
+  if ($("split-browser-dot")) $("split-browser-dot").classList.add("live");
+}
+
+function connectSplitBrowserWs(id) {
+  if (splitBrowserWs) { try { splitBrowserWs.close(); } catch (e) {} splitBrowserWs = null; }
+  if (!id) return;
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const ws = new WebSocket(`${proto}//${location.host}/api/browser/ws/${encodeURIComponent(id)}`);
+  splitBrowserWs = ws;
+  ws.onopen = () => scheduleSplitBrowserResize();
+  ws.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === "frame" && msg.frame) applySplitBrowserFrame(msg.frame);
+      else if (msg.type === "cursor" && msg.cursor) showAgentCursor(msg.cursor);
+    } catch (e) {}
+  };
+  ws.onclose = () => { if (splitBrowserWs === ws) splitBrowserWs = null; };
+}
+
+async function syncSplitBrowserSessions() {
+  try {
+    const res = await fetch("/api/browser/sessions");
+    if (!res.ok) return;
+    const d = await res.json();
+    const list = d.sessions || [];
+    splitBrowserId = list[0]?.id || null;
+    const running = Boolean(splitBrowserId);
+    for (const bid of ["split-b-back", "split-b-fwd", "split-b-reload"]) {
+      if ($(bid)) $(bid).disabled = !running;
+    }
+    if ($("split-b-launch")) {
+      $("split-b-launch").style.display = running ? "none" : "inline-flex";
+      $("split-b-launch").disabled = !d.available;
+    }
+    if ($("split-b-close")) $("split-b-close").style.display = running ? "inline-flex" : "none";
+    if ($("split-browser-dot")) $("split-browser-dot").classList.toggle("live", running);
+    if (!d.available && $("split-browser-hint")) {
+      $("split-browser-hint").textContent = "Kein Chromium gefunden — installiere chromium oder setze PRIMECORTEX_CHROMIUM.";
+    }
+    if (running) {
+      if (!splitBrowserWs || splitBrowserWs.readyState > 1) connectSplitBrowserWs(splitBrowserId);
+    } else {
+      if (splitBrowserWs) { try { splitBrowserWs.close(); } catch (e) {} splitBrowserWs = null; }
+      if ($("split-browser-img")) $("split-browser-img").style.display = "none";
+      if ($("split-browser-empty")) $("split-browser-empty").style.display = "block";
+      if ($("split-browser-tab-title")) $("split-browser-tab-title").textContent = "Live Browser";
+    }
+  } catch (e) {}
+}
+
+async function launchSplitBrowser(customUrl) {
+  const stage = $("split-browser-stage");
+  const r = stage ? stage.getBoundingClientRect() : { width: 960, height: 720 };
+  const w = Math.max(480, Math.round(r.width || 960));
+  const h = Math.max(400, Math.round(r.height || 720));
+  const url = (customUrl || $("split-b-url")?.value || "").trim() || "https://github.com";
+  if ($("split-b-launch")) $("split-b-launch").textContent = "...";
+  const res = await fetch("/api/browser/open", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: "shared", url, width: w, height: h }),
+  });
+  if ($("split-b-launch")) $("split-b-launch").textContent = "Start";
+  if (res.ok) {
+    const d = await res.json();
+    splitBrowserId = d.session?.id || "shared";
+    connectSplitBrowserWs(splitBrowserId);
+    await syncSplitBrowserSessions();
+  }
+}
+async function navigateSplitBrowser(url) {
+  if (!splitBrowserId) { await launchSplitBrowser(url); return; }
+  if (!sendSplitBrowserWs({ type: "navigate", url })) {
+    const res = await fetch("/api/browser/navigate", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: splitBrowserId, url }),
+    });
+    const d = await res.json().catch(() => ({}));
+    if (d.frame) applySplitBrowserFrame(d.frame);
+  }
+}
+$("split-b-launch")?.addEventListener("click", () => launchSplitBrowser());
+$("split-b-empty-launch")?.addEventListener("click", () => launchSplitBrowser());
+$("split-b-close")?.addEventListener("click", async () => {
+  if (!splitBrowserId) return;
+  if (splitBrowserWs) { try { splitBrowserWs.close(); } catch (e) {} splitBrowserWs = null; }
+  await fetch("/api/browser/" + encodeURIComponent(splitBrowserId), { method: "DELETE" });
+  splitBrowserId = null;
+  await syncSplitBrowserSessions();
+});
+$("split-browser-form")?.addEventListener("submit", (e) => {
+  e.preventDefault();
+  let u = ($("split-b-url")?.value || "").trim();
+  if (!u) return;
+  if (!/^https?:\/\//i.test(u)) u = "https://" + u;
+  navigateSplitBrowser(u);
+});
+for (const [bid, act] of [["split-b-back", "back"], ["split-b-fwd", "forward"], ["split-b-reload", "reload"]]) {
+  $(bid)?.addEventListener("click", () => {
+    if (splitBrowserId) sendSplitBrowserWs({ type: "action", action: act });
+  });
+}
+function splitBrowserCoords(ev) {
+  const img = $("split-browser-img");
+  if (!img) return null;
+  const r = img.getBoundingClientRect();
+  if (!r.width || !r.height) return null;
+  return {
+    x: Math.round(Math.max(0, Math.min(splitNaturalW, ((ev.clientX - r.left) / r.width) * splitNaturalW))),
+    y: Math.round(Math.max(0, Math.min(splitNaturalH, ((ev.clientY - r.top) / r.height) * splitNaturalH))),
+  };
+}
+$("split-browser-img")?.addEventListener("click", (e) => {
+  const c = splitBrowserCoords(e);
+  if (!c || !splitBrowserId) return;
+  $("split-browser-stage")?.focus();
+  sendSplitBrowserWs({ type: "mouse", kind: "click", x: c.x, y: c.y, button: "left", click_count: e.detail || 1 });
+});
+$("split-browser-img")?.addEventListener("wheel", (e) => {
+  const c = splitBrowserCoords(e);
+  if (!c || !splitBrowserId) return;
+  e.preventDefault();
+  sendSplitBrowserWs({ type: "mouse", kind: "mouseWheel", x: c.x, y: c.y, delta_x: e.deltaX, delta_y: e.deltaY });
+}, { passive: false });
+$("split-browser-stage")?.addEventListener("keydown", (e) => {
+  if (!splitBrowserId) return;
+  e.preventDefault();
+  const mods = (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+  if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    sendSplitBrowserWs({ type: "key", kind: "text", text: e.key, modifiers: mods });
+  } else {
+    sendSplitBrowserWs({ type: "key", kind: "keyDown", key: e.key, code: e.code, modifiers: mods });
+    sendSplitBrowserWs({ type: "key", kind: "keyUp", key: e.key, code: e.code, modifiers: mods });
+  }
+});
+
+// Split Terminal quick mirror
+async function openSplitTerminalSession() {
+  const res = await fetch("/api/terminal/open", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ rows: 28, cols: 90 }),
+  });
+  if (res.ok) {
+    const d = await res.json();
+    activeTermId = d.session?.id || activeTermId;
+    await syncSplitTerminal();
+  }
+}
+async function syncSplitTerminal() {
+  if (typeof loadTerminalSessions === "function") await loadTerminalSessions();
+  const out = $("split-term-out");
+  if (out && activeTermId) {
+    if ($("split-term-status")) $("split-term-status").textContent = `Shell: ${activeTermId}`;
+    out.innerHTML = ansiToHtml(termBuffers[activeTermId] || "");
+    out.scrollTop = out.scrollHeight;
+  }
+}
+const _origRenderTermOutput = typeof renderTermOutput === "function" ? renderTermOutput : null;
+if (_origRenderTermOutput) {
+  renderTermOutput = function () {
+    _origRenderTermOutput();
+    const out = $("split-term-out");
+    if (out && activeTermId && activeSplitTab === "terminal") {
+      const scr = getTermScreen(activeTermId);
+      out.style.whiteSpace = scr.altActive ? "pre" : "pre-wrap";
+      out.innerHTML = scr.altActive ? scr.toHtml() : ansiToHtml(termBuffers[activeTermId] || "");
+      if (!scr.altActive) out.scrollTop = out.scrollHeight;
+    }
+  };
+}
+$("split-term-open")?.addEventListener("click", openSplitTerminalSession);
+$("split-term-ctrlc")?.addEventListener("click", () => { if (activeTermId) sendTermInput("\x03"); });
+$("split-term-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const inp = $("split-term-in");
+  if (!inp) return;
+  if (!activeTermId) await openSplitTerminalSession();
+  const cmd = inp.value;
+  inp.value = "";
+  if (activeTermId) sendTermInput(cmd + "\n");
+});
+
+// Split Canvas (Pages & Presentations)
+let canvasArtifactsCache = [];
+async function loadSplitCanvas() {
+  try {
+    const res = await fetch("/api/canvas");
+    if (!res.ok) return;
+    const d = await res.json();
+    canvasArtifactsCache = d.artifacts || [];
+    const sel = $("split-canvas-select");
+    const frame = $("split-canvas-frame");
+    const empty = $("split-canvas-empty");
+    if (!sel) return;
+    sel.innerHTML = canvasArtifactsCache.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.title)} (${escapeHtml(a.kind)})</option>`).join("");
+    if (canvasArtifactsCache.length) {
+      const latest = canvasArtifactsCache[canvasArtifactsCache.length - 1];
+      sel.value = latest.id;
+      if (frame) { frame.srcdoc = latest.html; frame.style.display = "block"; }
+      if (empty) empty.style.display = "none";
+    } else {
+      if (frame) frame.style.display = "none";
+      if (empty) empty.style.display = "flex";
+    }
+  } catch (e) {}
+}
+$("split-canvas-select")?.addEventListener("change", () => {
+  const id = $("split-canvas-select")?.value;
+  const art = canvasArtifactsCache.find((a) => a.id === id);
+  if (art && $("split-canvas-frame")) $("split-canvas-frame").srcdoc = art.html;
+});
+$("split-canvas-refresh")?.addEventListener("click", loadSplitCanvas);
+
+// ---- Native Pure-Rust Plugins UI (GitHub + Local Git Fallback + 14 Plugins) ----
+let nativePluginsCache = [];
+let nativePluginFilterCat = "All";
+let ghDevicePollTimer = null;
+
+async function loadNativePlugins() {
+  try {
+    const res = await fetch("/api/plugins/native");
+    if (!res.ok) return;
+    const d = await res.json();
+    nativePluginsCache = d.plugins || [];
+    if ($("sidebar-plugins-badge")) $("sidebar-plugins-badge").textContent = String(d.enabled_count ?? nativePluginsCache.length);
+    if ($("native-plugins-count")) $("native-plugins-count").textContent = `${d.enabled_count || 0} / ${nativePluginsCache.length} active`;
+    const gh = nativePluginsCache.find((p) => p.id === "github");
+    if (gh) {
+      const pill = $("gh-native-status-pill");
+      if (pill) {
+        pill.textContent = gh.status_label;
+        pill.style.color = gh.connected ? "#3fb950" : "#e5c07b";
+      }
+      if ($("gh-native-disconnect")) $("gh-native-disconnect").style.display = gh.connected ? "inline-flex" : "none";
+      if ($("gh-device-client-id") && gh.public_settings?.oauth_client_id && !$("gh-device-client-id").value) {
+        $("gh-device-client-id").value = gh.public_settings.oauth_client_id;
+      }
+    }
+    renderNativePluginsGrid();
+  } catch (e) {}
+}
+
+function renderNativePluginsGrid() {
+  const grid = $("native-plugins-grid");
+  if (!grid) return;
+  const items = nativePluginsCache.filter((p) => nativePluginFilterCat === "All" || p.category === nativePluginFilterCat);
+  grid.innerHTML = items.map((p) => {
+    const fieldsHtml = (p.fields || []).map((f) => {
+      const hasVal = (p.configured_keys || []).includes(f.key);
+      const val = f.secret ? "" : (p.public_settings?.[f.key] || "");
+      const ph = f.secret && hasVal ? "•••••••• (saved — enter new value to replace)" : f.placeholder;
+      return `
+        <label style="display:flex;flex-direction:column;gap:3px;font-size:11.5px;color:var(--muted);">
+          <span>${escapeHtml(f.label)}</span>
+          <input class="input mono" data-pfield="${escapeHtml(p.id)}:${escapeHtml(f.key)}" type="${f.secret ? "password" : "text"}" value="${escapeHtml(val)}" placeholder="${escapeHtml(ph)}" style="height:28px;font-size:11.5px;">
+        </label>
+      `;
+    }).join("");
+    const toolsHtml = (p.tools || []).slice(0, 5).map((t) => `<span class="meta-pill" style="font-size:10px;padding:1px 6px;">${escapeHtml(t)}</span>`).join(" ");
+    return `
+      <div class="native-plugin-card ${p.enabled ? "enabled" : ""}" data-plugin-card="${escapeHtml(p.id)}">
+        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;">
+          <div>
+            <div style="font-size:13.5px;font-weight:600;color:var(--text);display:flex;align-items:center;gap:6px;">
+              ${escapeHtml(p.name)}
+              <span class="meta-pill" style="font-size:10px;padding:1px 6px;">${escapeHtml(p.category)}</span>
+            </div>
+            <div style="font-size:11.5px;color:${p.connected ? "#3fb950" : "var(--muted)"};margin-top:2px;">${escapeHtml(p.status_label)}</div>
+          </div>
+          <button class="plugin-toggle ${p.enabled ? "on" : ""}" data-ptoggle="${escapeHtml(p.id)}" type="button" title="Toggle plugin"></button>
+        </div>
+        <div style="font-size:12px;color:var(--muted);line-height:1.45;">${escapeHtml(p.description)}</div>
+        <div style="display:flex;flex-wrap:wrap;gap:4px;">${toolsHtml}</div>
+        ${fieldsHtml ? `
+          <details style="margin-top:2px;">
+            <summary style="cursor:pointer;font-size:12px;color:var(--accent);font-weight:500;">Configure</summary>
+            <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+              ${fieldsHtml}
+              <div style="display:flex;gap:6px;">
+                <button class="btn accent" style="height:28px;font-size:12px;" data-psave="${escapeHtml(p.id)}" type="button">Save</button>
+                ${p.connected ? `<button class="btn ghost" style="height:28px;font-size:12px;color:var(--red);" data-pdisc="${escapeHtml(p.id)}" type="button">Disconnect</button>` : ""}
+              </div>
+            </div>
+          </details>
+        ` : ""}
+      </div>
+    `;
+  }).join("");
+
+  grid.querySelectorAll("[data-ptoggle]").forEach((btn) => {
+    btn.onclick = async () => {
+      const id = btn.dataset.ptoggle;
+      const next = !btn.classList.contains("on");
+      await fetch("/api/plugins/native/" + encodeURIComponent(id), {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: next }),
+      });
+      await loadNativePlugins();
+    };
+  });
+  grid.querySelectorAll("[data-psave]").forEach((btn) => {
+    btn.onclick = async () => {
+      const id = btn.dataset.psave;
+      const settings = {};
+      grid.querySelectorAll(`[data-pfield^="${id}:"]`).forEach((inp) => {
+        const key = inp.dataset.pfield.split(":")[1];
+        if (inp.value.trim()) settings[key] = inp.value.trim();
+      });
+      await fetch("/api/plugins/native/" + encodeURIComponent(id), {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: true, settings }),
+      });
+      await loadNativePlugins();
+    };
+  });
+  grid.querySelectorAll("[data-pdisc]").forEach((btn) => {
+    btn.onclick = async () => {
+      const id = btn.dataset.pdisc;
+      await fetch("/api/plugins/native/" + encodeURIComponent(id), {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ disconnect: true }),
+      });
+      await loadNativePlugins();
+    };
+  });
+}
+
+document.querySelectorAll("#native-plugin-cats [data-pcat]").forEach((b) => {
+  b.addEventListener("click", () => {
+    nativePluginFilterCat = b.dataset.pcat;
+    document.querySelectorAll("#native-plugin-cats [data-pcat]").forEach((x) => x.classList.toggle("active", x === b));
+    renderNativePluginsGrid();
+  });
+});
+$("native-plugins-refresh")?.addEventListener("click", loadNativePlugins);
+$("gh-native-save-token")?.addEventListener("click", async () => {
+  const tok = ($("gh-native-token")?.value || "").trim();
+  if (!tok) return;
+  $("gh-native-save-token").textContent = "Verifying...";
+  await fetch("/api/plugins/native/github", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled: true, settings: { token: tok } }),
+  });
+  $("gh-native-token").value = "";
+  $("gh-native-save-token").textContent = "Connect GitHub";
+  await loadNativePlugins();
+});
+$("gh-native-disconnect")?.addEventListener("click", async () => {
+  await fetch("/api/plugins/native/github", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled: true, disconnect: true }),
+  });
+  await loadNativePlugins();
+});
+$("gh-device-start-btn")?.addEventListener("click", async () => {
+  const cid = ($("gh-device-client-id")?.value || "").trim();
+  const box = $("gh-device-flow-box");
+  if (box) { box.style.display = "block"; box.textContent = "Starting GitHub Device Flow..."; }
+  const res = await fetch("/api/plugins/native/github/device/start", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ client_id: cid }),
+  });
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok || !d.device) {
+    if (box) box.textContent = d.error || "Provide an OAuth App Client ID or paste a GitHub Personal Access Token above.";
+    return;
+  }
+  const dev = d.device;
+  if (box) {
+    box.innerHTML = `Open <a href="${escapeHtml(dev.verification_uri)}" target="_blank" rel="noopener" style="color:var(--accent);">${escapeHtml(dev.verification_uri)}</a> and enter code: <strong style="color:var(--text);font-size:14px;">${escapeHtml(dev.user_code)}</strong> (waiting for authorization...)`;
+  }
+  clearInterval(ghDevicePollTimer);
+  ghDevicePollTimer = setInterval(async () => {
+    const pr = await fetch("/api/plugins/native/github/device/poll", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client_id: cid, device_code: dev.device_code }),
+    });
+    const pd = await pr.json().catch(() => ({}));
+    if (pd.ok && pd.pending === false) {
+      clearInterval(ghDevicePollTimer);
+      if (box) box.textContent = `Connected to GitHub as @${pd.account}!`;
+      await loadNativePlugins();
+    }
+  }, Math.max(5, dev.interval || 5) * 1000);
+});
+
+// Hook into Plugins view activation + open Codex split-pane by default on wide desktop!
+document.querySelectorAll('[data-view="plugins"]').forEach((el) => {
+  el.addEventListener("click", () => loadNativePlugins());
+});
+if (window.innerWidth >= 1100) {
+  openSplitPane("newtab");
+}
+
 initDictation();
+loadApprovalMode();
+loadNativePlugins();
 loadModelsHeader();
 loadProviders();
 loadSessions();

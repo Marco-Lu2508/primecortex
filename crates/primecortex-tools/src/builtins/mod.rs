@@ -36,6 +36,7 @@ pub(crate) mod grep_match;
 pub mod image;
 pub mod lsp;
 pub(crate) mod media;
+pub mod native_plugins;
 pub(crate) mod path;
 pub mod programmatic;
 pub mod pty_shell;
