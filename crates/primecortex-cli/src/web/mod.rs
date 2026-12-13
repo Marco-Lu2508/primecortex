@@ -1126,7 +1126,7 @@ async fn token_gate(
     let Some(expected) = &state.token else {
         return next.run(req).await;
     };
-    if token_matches(req.headers(), expected) {
+    if token_matches(req.headers(), expected) || ws_query_token_matches(req.uri(), expected) {
         next.run(req).await
     } else {
         (
@@ -1137,19 +1137,86 @@ async fn token_gate(
     }
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn token_matches(headers: &HeaderMap, expected: &str) -> bool {
     let bearer_ok = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| {
             v.strip_prefix("Bearer ")
-                .is_some_and(|t| t.trim() == expected)
+                .is_some_and(|t| constant_time_eq(t.trim().as_bytes(), expected.as_bytes()))
         });
     let header_ok = headers
         .get("x-primecortex-token")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.trim() == expected);
+        .is_some_and(|v| constant_time_eq(v.trim().as_bytes(), expected.as_bytes()));
     bearer_ok || header_ok
+}
+
+/// Browser WebSocket APIs cannot send custom Authorization headers, so allow
+/// `?token=<token>` query param strictly on WebSocket upgrade routes.
+fn ws_query_token_matches(uri: &axum::http::Uri, expected: &str) -> bool {
+    (uri.path().starts_with("/api/terminal/ws/") || uri.path().starts_with("/api/browser/ws/"))
+        && uri.query().is_some_and(|q| {
+            q.split('&').any(|pair| {
+                pair.strip_prefix("token=")
+                    .is_some_and(|t| constant_time_eq(t.trim().as_bytes(), expected.as_bytes()))
+            })
+        })
+}
+
+/// Prevent Cross-Site WebSocket Hijacking (CSWSH): whenever a browser sends an
+/// `Origin` header on a WebSocket upgrade, its `host[:port]` authority MUST
+/// match the request's `Host` header (fail-closed -> 403 Forbidden).
+fn validate_ws_origin(headers: &HeaderMap) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let Some(origin_val) = headers.get(header::ORIGIN) else {
+        return Ok(());
+    };
+    let origin_str = origin_val.to_str().map_err(|_| {
+        err_json(
+            StatusCode::FORBIDDEN,
+            "forbidden: invalid WebSocket Origin header",
+        )
+    })?;
+    let host_str = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            err_json(
+                StatusCode::FORBIDDEN,
+                "forbidden: missing Host header for cross-origin check",
+            )
+        })?;
+    let origin_authority = origin_str
+        .strip_prefix("http://")
+        .or_else(|| origin_str.strip_prefix("https://"))
+        .and_then(|rest| rest.split('/').next())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            err_json(
+                StatusCode::FORBIDDEN,
+                "forbidden: untrusted WebSocket Origin",
+            )
+        })?;
+    if !origin_authority.eq_ignore_ascii_case(host_str) {
+        return Err(err_json(
+            StatusCode::FORBIDDEN,
+            "forbidden: WebSocket Origin does not match Host (CSWSH blocked)",
+        ));
+    }
+    Ok(())
 }
 
 /// Build the full router (UI + API + OpenAI-compat).
@@ -1300,12 +1367,12 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/rules", get(get_rules).post(save_rules))
         .route("/v1/models", get(openai_models))
         .route("/v1/chat/completions", post(openai_chat_completions))
+        .route("/a2a", post(a2a_rpc_handler))
         .layer(middleware::from_fn_with_state(state.clone(), token_gate));
     Router::new()
         .route("/health", get(health))
         .route("/", get(index))
         .route("/.well-known/agent.json", get(a2a_agent_card))
-        .route("/a2a", post(a2a_rpc_handler))
         .route("/api/webhooks/{id}", post(trigger_webhook))
         .merge(api)
         .with_state(state)
@@ -3895,8 +3962,10 @@ async fn resize_terminal_session_handler(
 
 async fn ws_terminal_handler(
     AxPath(id): AxPath<String>,
+    headers: HeaderMap,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    validate_ws_origin(&headers)?;
     let (initial, mut rx) = primecortex_tools::web_subscribe_session(&id)
         .map_err(|e| err_json(StatusCode::NOT_FOUND, &e.to_string()))?;
     Ok(ws.on_upgrade(move |socket| async move {
@@ -4117,8 +4186,10 @@ async fn key_browser_handler(
 
 async fn ws_browser_handler(
     AxPath(id): AxPath<String>,
+    headers: HeaderMap,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    validate_ws_origin(&headers)?;
     // Verify session exists before upgrading.
     let _ = primecortex_tools::web_browser_frame(&id)
         .await

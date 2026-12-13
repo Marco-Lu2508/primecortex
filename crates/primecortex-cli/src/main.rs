@@ -659,7 +659,7 @@ async fn registry_with_mcp_for(
 
 /// Resolve the harness profile from an explicit flag value and an
 /// env value (`--profile` wins over `$PRIMECORTEX_PROFILE`; neither
-/// set = `rich`, the historical default). An unknown name is an
+/// set = `smart`, the zero-leak default). An unknown name is an
 /// `Err` carrying the supported list — callers decide between a
 /// loud exit-2 ([`profile_or_exit2`], validated commands) and a
 /// documented fallback (unvalidated helper paths). Pure function.
@@ -8698,8 +8698,12 @@ mod learning_builder_tests {
 
     #[test]
     fn profile_resolution_precedence_and_unknown() {
-        // Pure resolution: flag > env > rich; unknown = Err with list.
-        assert_eq!(resolve_profile_from(None, None), Ok(HarnessProfile::Rich));
+        // Pure resolution: flag > env > smart; unknown = Err with list.
+        assert_eq!(resolve_profile_from(None, None), Ok(HarnessProfile::Smart));
+        assert_eq!(
+            resolve_profile_from(None, Some("rich")),
+            Ok(HarnessProfile::Rich)
+        );
         assert_eq!(
             resolve_profile_from(None, Some("minimal")),
             Ok(HarnessProfile::Minimal)

@@ -518,3 +518,123 @@ async fn websocket_pty_live_stream_resize_and_vault_graph_edges() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn a2a_and_websocket_security_auth_and_origin_enforcement() {
+    let dir = temp_dir("sec-a2a-ws");
+    let provider: Arc<dyn primecortex_provider::Provider> =
+        Arc::new(FakeProvider::text_only("a2a-sec-ok"));
+    let tools = Arc::new(builtin_registry());
+    let store = Arc::new(SessionStore::in_memory().expect("mem store"));
+    let runner = Arc::new(
+        AgentTurnRunner::new(provider, tools, AgentConfig::default()).with_store(store.clone()),
+    );
+    let state = Arc::new(
+        WebState::new(
+            store,
+            runner,
+            "fake",
+            "fake-model",
+            Some("super-secret-bench-token".to_owned()),
+            dir.to_string_lossy().into_owned(),
+        )
+        .with_data_dir(dir.clone()),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router(state)).await;
+    });
+    let client = reqwest::Client::new();
+
+    // 1. /.well-known/agent.json stays public discovery (read-only metadata)
+    let card_status = client
+        .get(format!("http://{addr}/.well-known/agent.json"))
+        .send()
+        .await
+        .expect("card")
+        .status();
+    assert_eq!(card_status, reqwest::StatusCode::OK);
+
+    // 2. POST /a2a MUST reject unauthenticated and wrong-token calls with 401
+    let a2a_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tasks/send",
+        "params": { "message": { "role": "user", "parts": [{ "type": "text", "text": "hi" }] } }
+    });
+    let unauth = client
+        .post(format!("http://{addr}/a2a"))
+        .json(&a2a_body)
+        .send()
+        .await
+        .expect("a2a unauth")
+        .status();
+    assert_eq!(unauth, reqwest::StatusCode::UNAUTHORIZED);
+
+    let wrong = client
+        .post(format!("http://{addr}/a2a"))
+        .header("Authorization", "Bearer wrong-token")
+        .json(&a2a_body)
+        .send()
+        .await
+        .expect("a2a wrong")
+        .status();
+    assert_eq!(wrong, reqwest::StatusCode::UNAUTHORIZED);
+
+    let ok_a2a = client
+        .post(format!("http://{addr}/a2a"))
+        .header("Authorization", "Bearer super-secret-bench-token")
+        .json(&a2a_body)
+        .send()
+        .await
+        .expect("a2a ok")
+        .status();
+    assert_eq!(ok_a2a, reqwest::StatusCode::OK);
+
+    // 3. WebSocket PTY & Browser endpoints reject missing token with 401
+    for ws_path in [
+        "/api/terminal/ws/nonexistent",
+        "/api/browser/ws/nonexistent",
+    ] {
+        let ws_no_tok = client
+            .get(format!("http://{addr}{ws_path}"))
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .send()
+            .await
+            .expect("ws unauth")
+            .status();
+        assert_eq!(
+            ws_no_tok,
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{ws_path} must require token"
+        );
+
+        // 4. Even WITH a valid token, cross-origin WebSocket upgrades MUST be blocked with 403 (CSWSH)
+        let ws_evil_origin = client
+            .get(format!(
+                "http://{addr}{ws_path}?token=super-secret-bench-token"
+            ))
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("Origin", "https://evil.example")
+            .send()
+            .await
+            .expect("ws evil origin")
+            .status();
+        assert_eq!(
+            ws_evil_origin,
+            reqwest::StatusCode::FORBIDDEN,
+            "{ws_path} must block cross-origin CSWSH"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
