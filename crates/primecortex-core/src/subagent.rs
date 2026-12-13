@@ -499,23 +499,41 @@ pub fn attach_subagent_tools(
 ) -> Arc<ToolRegistry> {
     let capped_max = max_depth.min(HARD_SUBAGENT_MAX_DEPTH);
     let mut next = (**registry).clone();
+    let defer_store = if next.has_deferred_proxies() {
+        next.get("tool_search").and_then(|t| t.deferred_store())
+    } else {
+        None
+    };
     if depth < capped_max {
-        next.register_replacing(
-            "subagent.delegate",
-            Arc::new(SubagentDelegateTool {
-                provider,
-                base_tools: Arc::clone(registry),
-                base_cfg: cfg,
-                manager: Arc::clone(&manager),
-                parent_id,
-                depth,
-                max_depth: capped_max,
-                force_read_only,
-                cancel,
-            }),
-        );
+        let delegate: Arc<dyn Tool> = Arc::new(SubagentDelegateTool {
+            provider,
+            base_tools: Arc::clone(registry),
+            base_cfg: cfg,
+            manager: Arc::clone(&manager),
+            parent_id,
+            depth,
+            max_depth: capped_max,
+            force_read_only,
+            cancel,
+        });
+        let wrapped = match &defer_store {
+            Some(store) => Arc::new(primecortex_tools::DeferredBuiltinTool::new(
+                delegate,
+                Arc::clone(store),
+            )) as Arc<dyn Tool>,
+            None => delegate,
+        };
+        next.register_replacing("subagent.delegate", wrapped);
     }
-    next.register_replacing("subagent.manage", Arc::new(SubagentManageTool { manager }));
+    let manage: Arc<dyn Tool> = Arc::new(SubagentManageTool { manager });
+    let wrapped_manage = match &defer_store {
+        Some(store) => Arc::new(primecortex_tools::DeferredBuiltinTool::new(
+            manage,
+            Arc::clone(store),
+        )) as Arc<dyn Tool>,
+        None => manage,
+    };
+    next.register_replacing("subagent.manage", wrapped_manage);
     Arc::new(next)
 }
 

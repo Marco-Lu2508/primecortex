@@ -327,6 +327,10 @@ impl Tool for DeferredBuiltinTool {
         true
     }
 
+    fn is_hidden_deferred(&self) -> bool {
+        !self.store.is_activated(&self.full_def.name)
+    }
+
     fn definition(&self) -> ToolDefinition {
         if self.store.is_activated(&self.full_def.name) {
             self.full_def.clone()

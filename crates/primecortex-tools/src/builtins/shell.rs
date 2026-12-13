@@ -66,25 +66,11 @@ impl Tool for ShellRunTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "shell.run".to_owned(),
-            description: "Run a shell command in the workspace (foreground, with timeout). \
-                 Requires approval. Secret-looking environment variables are scrubbed \
-                 and output is truncated with a marker. Cargo/Rust diagnostics in \
-                 --message-format=json output are shaped to compact structured lines \
-                 (presentation only; the exit code is reported unchanged). \
-                 Fast verify (opt-in, never silent): a command starting with the \
-                 `verify:` marker runs without that marker; ONLY when \
-                 PRIMECORTEX_VERIFY_FILTER=1 is set in the harness environment does \
-                 a marked simple `cargo test` command get rewritten to a filtered \
-                 run (`cargo nextest run --lib -p <first package>` when cargo-nextest \
-                 is on PATH, otherwise `cargo test --lib -p <first package>`; other \
-                 arguments preserved, only the first package mention kept). Unmarked \
-                 commands run byte-identical, and commands with shell metacharacters \
-                 are never rewritten. When PRIMECORTEX_SHARED_CARGO_TARGET is set, \
-                 shell.run children get CARGO_TARGET_DIR set to its value (explicit \
-                 opt-in; otherwise an inherited CARGO_TARGET_DIR passes through \
-                 unchanged). Filtered verify runs never replace a full test run — \
-                 always finish with the full unfiltered suite as the final gate, and \
-                 prefer `cargo check` before `cargo test` for a faster first signal."
+            description: "Run a foreground shell command in the workspace (secret env vars \
+                 scrubbed; output truncated). Unmarked commands run byte-identical; `verify:` \
+                 prefix enables filtered cargo runs only with PRIMECORTEX_VERIFY_FILTER=1 \
+                 (filtered runs never replace a full test run; prefer `cargo check` before \
+                 `cargo test`). Honors PRIMECORTEX_SHARED_CARGO_TARGET when set."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",

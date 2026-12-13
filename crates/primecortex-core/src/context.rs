@@ -119,11 +119,22 @@ pub fn collect_context_files(cwd: &str) -> SessionContext {
 }
 
 fn find_upward(start: &Path, name: &str) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
     let mut dir = Some(start);
     while let Some(current) = dir {
+        // Never walk into an unrelated `$HOME` directory when invoked inside a
+        // nested project/workspace (avoids leaking another agent's `$HOME/SOUL.md`).
+        if current != start && home.as_deref() == Some(current) {
+            break;
+        }
         let candidate = current.join(name);
         if candidate.is_file() {
             return Some(candidate);
+        }
+        // Stop at the enclosing Git repository root so unrelated parent folders
+        // cannot pollute project context.
+        if current.join(".git").exists() {
+            break;
         }
         dir = current.parent();
     }

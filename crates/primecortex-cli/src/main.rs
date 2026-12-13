@@ -592,20 +592,13 @@ fn vault_prompt_addendum(data: &Path) -> String {
     let vault_dir = std::env::var("PRIMECORTEX_VAULT_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| data.join("vault"));
-    let mut parts = Vec::new();
     if let Ok(vdb) = primecortex_vault::RustVaultDb::open(&vault_dir) {
         let digest = vdb.prompt_digest(12, 2400);
         if !digest.is_empty() {
-            parts.push(digest);
+            return digest;
         }
     }
-    parts.push(
-        "## Knowledge & Tool Efficiency\n\
-         - Proactively record newly discovered infrastructure, host details, service topology, user conventions, and reusable solutions in the shared vault via `vault.note` / `vault.link` (and `vault.sync` when a Git remote is linked).\n\
-         - When working with many MCP tools or multi-step tool pipelines, prefer `codemode.search` + `codemode.execute` to keep schemas out of context."
-            .to_owned(),
-    );
-    parts.join("\n\n")
+    String::new()
 }
 
 async fn registry_with_mcp_for(
@@ -673,7 +666,7 @@ async fn registry_with_mcp_for(
 fn resolve_profile_from(flag: Option<&str>, env: Option<&str>) -> Result<HarnessProfile, String> {
     let raw = flag.or(env);
     match raw {
-        None => Ok(HarnessProfile::Rich),
+        None => Ok(HarnessProfile::Smart),
         Some(v) => HarnessProfile::parse(v).ok_or_else(|| {
             format!(
                 "unsupported --profile {v:?} (supported: {}; \
@@ -1370,10 +1363,16 @@ fn build_agent(
             Arc::clone(&tools),
             agent_cfg.clone(),
         ));
-        cloned.register_replacing(
-            "programmatic",
-            Arc::new(primecortex_tools::ProgrammaticTool::with_bridge(bridge)),
-        );
+        let prog: Arc<dyn Tool> =
+            Arc::new(primecortex_tools::ProgrammaticTool::with_bridge(bridge));
+        let wrapped = if cloned.has_deferred_proxies()
+            && let Some(store) = cloned.get("tool_search").and_then(|t| t.deferred_store())
+        {
+            Arc::new(primecortex_tools::DeferredBuiltinTool::new(prog, store)) as Arc<dyn Tool>
+        } else {
+            prog
+        };
+        cloned.register_replacing("programmatic", wrapped);
         Arc::new(cloned)
     } else {
         tools

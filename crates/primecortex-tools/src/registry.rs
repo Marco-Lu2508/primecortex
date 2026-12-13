@@ -75,12 +75,14 @@ impl ToolRegistry {
     }
 
     /// Definitions currently advertised to the provider (active + activated deferred),
-    /// sorted by name (stable prompt prefix).
+    /// sorted by name (stable prompt prefix). Unactivated deferred proxies are
+    /// omitted completely (zero-leak: 0 prompt tokens until `tool_search` activates them).
     #[must_use]
     pub fn definitions(&self) -> Vec<ToolDefinition> {
         let mut by_name: HashMap<String, ToolDefinition> = self
             .tools
             .values()
+            .filter(|t| !t.is_hidden_deferred())
             .map(|t| {
                 let d = t.definition();
                 (d.name.clone(), d)
@@ -97,6 +99,12 @@ impl ToolRegistry {
         let mut defs: Vec<ToolDefinition> = by_name.into_values().collect();
         defs.sort_by(|a, b| a.name.cmp(&b.name));
         defs
+    }
+
+    /// True if any registered tool is already a deferred proxy.
+    #[must_use]
+    pub fn has_deferred_proxies(&self) -> bool {
+        self.tools.values().any(|t| t.is_deferred_proxy())
     }
 
     /// Full catalog definitions (active + ALL deferred tools, even unactivated ones).

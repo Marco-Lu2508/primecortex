@@ -104,14 +104,27 @@ impl HarnessConfig {
         Ok(())
     }
 
-    /// Format custom instructions for system-prompt injection (empty if unset).
+    /// Format custom instructions and UI language alignment for system-prompt injection.
     #[must_use]
     pub fn prompt_block(&self) -> Option<String> {
+        let mut lines = Vec::new();
+        let lang = self.language.trim();
+        if !lang.is_empty() && lang != "en" {
+            lines.push(format!(
+                "- Configured UI language: `{lang}` (default to this when the user's message is language-neutral; always follow the user's message language when explicit)."
+            ));
+        }
         let trimmed = self.custom_instructions.trim();
-        if trimmed.is_empty() {
+        if !trimmed.is_empty() {
+            lines.push(trimmed.to_owned());
+        }
+        if lines.is_empty() {
             None
         } else {
-            Some(format!("\n\n## Custom Harness Instructions\n{trimmed}\n"))
+            Some(format!(
+                "\n\n## Custom Harness Instructions\n{}\n",
+                lines.join("\n")
+            ))
         }
     }
 }

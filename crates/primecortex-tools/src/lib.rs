@@ -184,29 +184,46 @@ pub const SMART_DEFERRED_BUILTINS: &[&str] = &[
     "voice.transcribe",
 ];
 
-/// Build a smart-deferred registry from `base`: heavy/niche built-ins listed in
-/// [`SMART_DEFERRED_BUILTINS`] are wrapped in [`DeferredBuiltinTool`] sharing
-/// one [`DeferredStore`], and `tool_search` is wired to that store.
+/// Ultra-compact coding & navigation core kept eager in [`HarnessProfile::Smart`].
+/// Every other tool (browser, vault, memory, skills, subagents, native plugins,
+/// canvas, harness, PTY shells, media, code-mode, todo, web, MCP) is zero-leak
+/// deferred behind `tool_search` (0 prompt tokens until activated on demand).
+pub const SMART_EAGER_TOOLS: &[&str] = &[
+    "fs.read",
+    "fs.write",
+    "fs.edit",
+    "fs.ls",
+    "fs.grep",
+    "shell.run",
+    "git.status",
+    "git.diff",
+    "tool_search",
+];
+
+/// Build a zero-leak smart-deferred registry from `base`: only
+/// [`SMART_EAGER_TOOLS`] stay upfront; every other tool is wrapped in
+/// [`DeferredBuiltinTool`] sharing one [`DeferredStore`], and `tool_search`
+/// is wired to that store.
 #[must_use]
 pub fn apply_smart_deferral(
     base: &ToolRegistry,
     store: std::sync::Arc<DeferredStore>,
 ) -> ToolRegistry {
     let mut out = ToolRegistry::new();
-    for def in base.definitions() {
+    for def in base.all_catalog_definitions() {
         let Some(tool) = base.get(&def.name) else {
             continue;
         };
         if def.name == "tool_search" {
             continue;
         }
-        if SMART_DEFERRED_BUILTINS.contains(&def.name.as_str()) {
+        if SMART_EAGER_TOOLS.contains(&def.name.as_str()) {
+            out.register_replacing(&def.name, tool);
+        } else {
             out.register(std::sync::Arc::new(DeferredBuiltinTool::new(
                 tool,
                 std::sync::Arc::clone(&store),
             )));
-        } else {
-            out.register_replacing(&def.name, tool);
         }
     }
     out.register(std::sync::Arc::new(ToolSearchTool::new(store)));
@@ -308,7 +325,7 @@ impl HarnessProfile {
 #[must_use]
 pub fn profiled_registry(builtins: &ToolRegistry, profile: HarnessProfile) -> ToolRegistry {
     let mut out = ToolRegistry::new();
-    for def in builtins.definitions() {
+    for def in builtins.all_catalog_definitions() {
         if profile.allows(&def.name)
             && let Some(tool) = builtins.get(&def.name)
         {
@@ -316,11 +333,7 @@ pub fn profiled_registry(builtins: &ToolRegistry, profile: HarnessProfile) -> To
         }
     }
     if profile == HarnessProfile::Smart {
-        let already_deferred = out
-            .definitions()
-            .iter()
-            .any(|d| out.get(&d.name).is_some_and(|t| t.is_deferred_proxy()));
-        if already_deferred {
+        if out.has_deferred_proxies() {
             return out;
         }
         let store = out
@@ -356,6 +369,13 @@ pub trait Tool: Send + Sync {
     /// True when this tool is a [`DeferredBuiltinTool`] proxy (keeps
     /// [`profiled_registry`] idempotent across repeated calls).
     fn is_deferred_proxy(&self) -> bool {
+        false
+    }
+
+    /// True when this deferred proxy has NOT been activated yet and should be
+    /// omitted from `ToolRegistry::definitions()` (true zero-leak: 0 tokens
+    /// sent to the provider until `tool_search` activates it).
+    fn is_hidden_deferred(&self) -> bool {
         false
     }
 
@@ -408,7 +428,7 @@ mod tests {
         );
         assert_eq!(
             defs.len(),
-            45,
+            49,
             "audited built-in count changed; update docs/TOOL-AUDIT.md with the change"
         );
         // Audit snapshot for docs/TOOL-AUDIT.md (run with --nocapture):
@@ -563,7 +583,7 @@ mod tests {
                 &primecortex_types::ToolCall {
                     id: "2".into(),
                     name: "tool_search".into(),
-                    arguments: serde_json::json!({"query": "browser", "limit": 10}),
+                    arguments: serde_json::json!({"query": "browser", "limit": 20}),
                 },
             )
             .await
@@ -587,7 +607,7 @@ mod tests {
                 &primecortex_types::ToolCall {
                     id: "1".into(),
                     name: "tool_search".into(),
-                    arguments: serde_json::json!({"query": "browser", "limit": 10}),
+                    arguments: serde_json::json!({"query": "browser", "limit": 20}),
                 },
             )
             .await
