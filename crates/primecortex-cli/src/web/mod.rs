@@ -689,16 +689,34 @@ impl TurnRunner for AgentTurnRunner {
                     .unwrap_or_else(|_| dir.join("vault"));
                 let instance = std::env::var("PRIMECORTEX_INSTANCE_ID")
                     .unwrap_or_else(|_| "primecortex".to_owned());
-                if let Ok(vault) = primecortex_vault::SharedVault::open(vault_dir, instance) {
+                if let Ok(vault) = primecortex_vault::SharedVault::open(vault_dir.clone(), instance)
+                {
                     vault.register_tools(&mut turn_tools);
                 }
                 primecortex_a2a::register_a2a_tools(&mut turn_tools);
+                let mut extra_sections = Vec::new();
+                if let Ok(vdb) = primecortex_vault::RustVaultDb::open(&vault_dir) {
+                    let digest = vdb.prompt_digest(12, 2400);
+                    if !digest.is_empty() {
+                        extra_sections.push(digest);
+                    }
+                }
+                extra_sections.push(
+                    "## Knowledge & Tool Efficiency\n\
+                     - Proactively record newly discovered infrastructure, host details, service topology, user conventions, and reusable solutions in the shared vault via `vault.note` (and `vault.sync` when a Git remote is linked).\n\
+                     - When working with many MCP tools or multi-step tool pipelines, prefer `codemode.search` + `codemode.execute` to keep schemas out of context."
+                        .to_owned(),
+                );
                 let addendum = primecortex_orchestrate::PluginStore::active_prompt_addendum(dir);
                 if !addendum.is_empty() {
+                    extra_sections.push(addendum);
+                }
+                let combined_extra = extra_sections.join("\n\n");
+                if !combined_extra.is_empty() {
                     if cfg.system.is_empty() {
-                        cfg.system = addendum;
+                        cfg.system = combined_extra;
                     } else {
-                        cfg.system = format!("{}\n\n{addendum}", cfg.system);
+                        cfg.system = format!("{}\n\n{combined_extra}", cfg.system);
                     }
                 }
             }
@@ -1121,7 +1139,18 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/providers/use", post(use_provider))
         .route("/api/providers/{id}/models", get(fetch_provider_models))
         .route("/api/vault/notes", get(list_vault_notes_handler))
+        .route("/api/vault/note", post(save_vault_note_handler))
+        .route("/api/vault/search", get(search_vault_handler))
+        .route("/api/vault/remote", post(attach_vault_remote_handler))
         .route("/api/vault/sync", post(sync_vault_handler))
+        .route(
+            "/api/terminal/sessions",
+            get(list_terminal_sessions_handler),
+        )
+        .route("/api/terminal/open", post(open_terminal_session_handler))
+        .route("/api/terminal/write", post(write_terminal_session_handler))
+        .route("/api/terminal/read", post(read_terminal_session_handler))
+        .route("/api/terminal/{id}", delete(kill_terminal_session_handler))
         .route("/api/mcp", get(list_mcp_handler))
         .route("/api/mcp/install", post(install_mcp_preset_handler))
         .route("/api/mcp/add", post(add_custom_mcp_handler))
@@ -1163,6 +1192,31 @@ pub fn router(state: Arc<WebState>) -> Router {
 
 /// Bind + serve until the process is killed (production path).
 pub async fn serve(state: Arc<WebState>, addr: SocketAddr) -> Result<(), String> {
+    // Background auto-refresh of models.dev catalog if missing or older than 24h
+    // so new models appear automatically without blocking startup.
+    if std::env::var("PRIMECORTEX_OFFLINE").as_deref() != Ok("1")
+        && let Some(dir) = state.data_dir.clone()
+    {
+        let cached = primecortex_provider::models_dev::ModelsDevCatalog::load_cached(&dir);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let synced = u64::try_from(cached.synced_at_unix).unwrap_or(0);
+        if synced == 0 || now.saturating_sub(synced) > 86_400 {
+            tokio::spawn(async move {
+                let url = std::env::var("PRIMECORTEX_MODELS_DEV_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        primecortex_provider::models_dev::MODELS_DEV_API_URL.to_owned()
+                    });
+                let _ =
+                    primecortex_provider::models_dev::ModelsDevCatalog::sync_from_url(&url, &dir)
+                        .await;
+            });
+        }
+    }
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| format!("bind {addr}: {e}"))?;
@@ -3445,37 +3499,231 @@ async fn a2a_rpc_handler(
     Json(state.a2a.handle(req, &exec).await)
 }
 
+fn vault_dir_for(state: &WebState) -> std::path::PathBuf {
+    std::env::var("PRIMECORTEX_VAULT_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| web_data_dir(state).join("vault"))
+}
+
 async fn list_vault_notes_handler(
     State(state): State<Arc<WebState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let dir = web_data_dir(&state);
-    let vault_dir = std::env::var("PRIMECORTEX_VAULT_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| dir.join("vault"));
+    let vault_dir = vault_dir_for(&state);
     let db = primecortex_vault::RustVaultDb::open(&vault_dir).map_err(|e| store_err(&e))?;
     let vcs = primecortex_vault::VaultVcs::open(&vault_dir).map_err(|e| store_err(&e))?;
+    let mut notes: Vec<serde_json::Value> = db
+        .list_keys()
+        .iter()
+        .filter_map(|k| db.get(k))
+        .map(|d| {
+            serde_json::json!({
+                "key": d.key,
+                "title": d.title,
+                "category": d.category,
+                "tags": d.tags,
+                "body": d.body,
+                "updated_at": d.updated_at,
+            })
+        })
+        .collect();
+    notes.sort_by(|a, b| b["updated_at"].as_str().cmp(&a["updated_at"].as_str()));
     Ok(Json(serde_json::json!({
         "root": vault_dir.to_string_lossy(),
         "doc_count": db.doc_count(),
         "edge_count": db.edge_count(),
         "keys": db.list_keys(),
+        "notes": notes,
         "head": vcs.head(),
-        "recent_commits": vcs.log(10),
+        "git_remote": vcs.git_remote_url(),
+        "recent_commits": vcs.log(15),
     })))
+}
+
+#[derive(Deserialize)]
+struct SaveVaultNoteBody {
+    key: String,
+    title: String,
+    #[serde(default = "default_vault_cat")]
+    category: String,
+    body: String,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+fn default_vault_cat() -> String {
+    "infra".to_owned()
+}
+
+async fn save_vault_note_handler(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<SaveVaultNoteBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if body.key.trim().is_empty() || body.body.trim().is_empty() {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            "key and body are required",
+        ));
+    }
+    let vault_dir = vault_dir_for(&state);
+    let mut db = primecortex_vault::RustVaultDb::open(&vault_dir).map_err(|e| store_err(&e))?;
+    let instance =
+        std::env::var("PRIMECORTEX_INSTANCE_ID").unwrap_or_else(|_| "primecortex-web".to_owned());
+    let doc = db
+        .put_note(
+            body.key.trim(),
+            body.title.trim(),
+            body.category.trim(),
+            &body.body,
+            body.tags,
+            &instance,
+        )
+        .map_err(|e| store_err(&e))?;
+    let vcs = primecortex_vault::VaultVcs::open(&vault_dir).map_err(|e| store_err(&e))?;
+    let commit = vcs
+        .commit(&instance, &format!("vault.note {}", doc.key))
+        .map_err(|e| store_err(&e))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "key": doc.key,
+        "commit": commit.sha,
+    })))
+}
+
+#[derive(Deserialize)]
+struct VaultSearchQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    category: Option<String>,
+}
+
+async fn search_vault_handler(
+    State(state): State<Arc<WebState>>,
+    Query(query): Query<VaultSearchQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let vault_dir = vault_dir_for(&state);
+    let db = primecortex_vault::RustVaultDb::open(&vault_dir).map_err(|e| store_err(&e))?;
+    let hits = db.search(&query.q, query.category.as_deref(), 20);
+    let results: Vec<serde_json::Value> = hits
+        .into_iter()
+        .map(|h| {
+            serde_json::json!({
+                "key": h.doc.key,
+                "title": h.doc.title,
+                "category": h.doc.category,
+                "tags": h.doc.tags,
+                "body": h.doc.body,
+                "score": h.score,
+                "updated_at": h.doc.updated_at,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "hits": results })))
+}
+
+#[derive(Deserialize)]
+struct AttachVaultRemoteBody {
+    remote_url: String,
+    #[serde(default)]
+    branch: Option<String>,
+}
+
+async fn attach_vault_remote_handler(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<AttachVaultRemoteBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let vault_dir = vault_dir_for(&state);
+    let vcs = primecortex_vault::VaultVcs::open(&vault_dir).map_err(|e| store_err(&e))?;
+    let url = vcs
+        .attach_git_remote(&body.remote_url, body.branch.as_deref())
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "git_remote": url })))
 }
 
 async fn sync_vault_handler(
     State(state): State<Arc<WebState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let dir = web_data_dir(&state);
-    let vault_dir = std::env::var("PRIMECORTEX_VAULT_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| dir.join("vault"));
+    let vault_dir = vault_dir_for(&state);
     let vcs = primecortex_vault::VaultVcs::open(&vault_dir).map_err(|e| store_err(&e))?;
     let report = vcs
         .sync_with_git_remote("sync primecortex shared vault")
         .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
     Ok(Json(serde_json::to_value(report).unwrap_or_default()))
+}
+
+async fn list_terminal_sessions_handler()
+-> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let sessions = primecortex_tools::web_list_sessions().map_err(|e| store_err(&e))?;
+    Ok(Json(serde_json::json!({ "sessions": sessions })))
+}
+
+#[derive(Deserialize)]
+struct OpenTerminalBody {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+async fn open_terminal_session_handler(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<OpenTerminalBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let id = body
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("term-{}", &uuid::Uuid::new_v4().to_string()[..6]));
+    let info = primecortex_tools::web_open_session(
+        std::path::Path::new(&state.cwd),
+        &id,
+        body.cwd.as_deref(),
+    )
+    .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "session": info })))
+}
+
+#[derive(Deserialize)]
+struct WriteTerminalBody {
+    id: String,
+    input: String,
+}
+
+async fn write_terminal_session_handler(
+    Json(body): Json<WriteTerminalBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let bytes = primecortex_tools::web_write_session(&body.id, &body.input)
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "bytes": bytes })))
+}
+
+#[derive(Deserialize)]
+struct ReadTerminalBody {
+    id: String,
+    #[serde(default = "default_term_wait")]
+    wait_ms: u64,
+}
+const fn default_term_wait() -> u64 {
+    250
+}
+
+async fn read_terminal_session_handler(
+    Json(body): Json<ReadTerminalBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let (output, alive, exit_code) = primecortex_tools::web_read_session(&body.id, body.wait_ms)
+        .await
+        .map_err(|e| err_json(StatusCode::NOT_FOUND, &e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "output": output,
+        "alive": alive,
+        "exit_code": exit_code,
+    })))
+}
+
+async fn kill_terminal_session_handler(
+    AxPath(id): AxPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let killed = primecortex_tools::web_kill_session(&id)
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "killed": killed })))
 }
 
 async fn fetch_provider_models(

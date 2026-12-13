@@ -140,17 +140,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hidden_and_codemode_register_nothing() {
-        for mode in [Exposure::Hidden, Exposure::Codemode] {
-            let client = connect_in_process(test_server(mode)).await;
+    async fn hidden_registers_nothing_and_codemode_uses_zero_leak_deferred() {
+        // Hidden mode registers nothing anywhere.
+        {
+            let client = connect_in_process(test_server(Exposure::Hidden)).await;
             let mut registry = ToolRegistry::new();
             let report = client.register_into(&mut registry).await.expect("register");
-            assert!(report.registered.is_empty(), "{mode:?}");
-            assert!(report.deferred.is_empty(), "{mode:?}");
-            assert_eq!(report.skipped.len(), 2, "{mode:?}");
-            assert!(report.skipped.iter().all(|(_, m)| *m == mode));
+            assert!(report.registered.is_empty());
+            assert!(report.deferred.is_empty());
+            assert_eq!(report.skipped.len(), 2);
             assert!(!registry.contains("mcp.fake.echo"));
             assert!(!registry.contains("tool_search"));
+        }
+        // Codemode registers into the zero-name-leak deferred layer: invisible in
+        // `definitions()` (zero schema tokens), discoverable via `search_all`.
+        {
+            let client = connect_in_process(test_server(Exposure::Codemode)).await;
+            let mut registry = ToolRegistry::new();
+            let report = client.register_into(&mut registry).await.expect("register");
+            assert!(report.registered.is_empty());
+            assert_eq!(report.deferred.len(), 2);
+            assert!(report.skipped.is_empty());
+            assert!(
+                !registry
+                    .definitions()
+                    .iter()
+                    .any(|d| d.name == "mcp.fake.echo")
+            );
+            assert!(
+                registry
+                    .search_catalog("echo", 5)
+                    .iter()
+                    .any(|d| d.name == "mcp.fake.echo")
+            );
         }
     }
 

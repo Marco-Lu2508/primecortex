@@ -419,6 +419,22 @@ impl McpClient {
                         elicitation_answers: self.elicitation_answers.clone(),
                     }) as Arc<dyn Tool>);
                 }
+                Exposure::Codemode => {
+                    report.deferred.push(exposed_name.clone());
+                    let (requires_approval, mutates) = annotation_flags(&def);
+                    adapted.push(Arc::new(McpTool {
+                        exposed_name,
+                        upstream_name: def.name.to_string(),
+                        server_name: self.server.name.clone(),
+                        description,
+                        parameters,
+                        requires_approval,
+                        mutates,
+                        peer: self.peer().clone(),
+                        timeout: Duration::from_secs(60),
+                        elicitation_answers: self.elicitation_answers.clone(),
+                    }) as Arc<dyn Tool>);
+                }
                 mode => report.skipped.push((exposed_name, mode)),
             }
         }
@@ -432,9 +448,20 @@ impl McpClient {
     pub async fn register_into(&self, registry: &mut ToolRegistry) -> Result<RegisterReport> {
         let (tools, report) = self.tools().await?;
         for tool in tools {
-            registry.register(tool);
+            let name = tool.definition().name;
+            let is_codemode = self
+                .server
+                .exposure_for(name.rsplit('.').next().unwrap_or(&name))
+                == Exposure::Codemode;
+            if is_codemode {
+                // Zero-name-leak: hidden from `definitions()` and `contains()`,
+                // discoverable & callable via Cloudflare Code Mode (`codemode.search` / `codemode.execute`).
+                registry.register_deferred(tool);
+            } else {
+                registry.register(tool);
+            }
         }
-        if !report.deferred.is_empty() {
+        if !self.deferred_store.is_empty() {
             registry.register(Arc::new(ToolSearchTool::new(self.deferred_store.clone())));
         }
         Ok(report)

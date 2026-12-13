@@ -300,6 +300,121 @@ fn owned<'a>(
     Ok(session)
 }
 
+/// Summary of a live PTY session for UI/API inspection.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PtySessionInfo {
+    pub id: String,
+    pub owner: String,
+    pub cwd: String,
+    pub pid: Option<u32>,
+    pub buffered_chars: usize,
+    pub alive: bool,
+}
+
+/// List all active PTY sessions (shared across agent tools and web terminal).
+pub fn web_list_sessions() -> Result<Vec<PtySessionInfo>> {
+    with_sessions(|table| {
+        let mut out = Vec::new();
+        for (id, s) in table.iter_mut() {
+            let exit = s.poll_exit();
+            let buffered_chars = s.buffer.lock().map(|b| b.chars().count()).unwrap_or(0);
+            out.push(PtySessionInfo {
+                id: id.clone(),
+                owner: s.owner.clone(),
+                cwd: s.cwd_display.clone(),
+                pid: s.pid,
+                buffered_chars,
+                alive: exit.is_none(),
+            });
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(out)
+    })
+}
+
+/// Open (or reuse) a persistent interactive PTY session from the web terminal.
+pub fn web_open_session(
+    workspace_root: &std::path::Path,
+    session_id: &str,
+    sub_cwd: Option<&str>,
+) -> Result<PtySessionInfo> {
+    let root_str = workspace_root.to_string_lossy();
+    let target = match sub_cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sub) => resolve_confined(&root_str, sub)?,
+        None => workspace_root.to_path_buf(),
+    };
+    let cwd_display = relative_display(workspace_root, &target);
+    let mut sess = spawn_shell(&target)?;
+    sess.owner = "web".to_owned();
+    sess.cwd_display = cwd_display.clone();
+    let pid = sess.pid;
+    with_sessions(|table| {
+        table.insert(session_id.to_owned(), sess);
+        Ok(PtySessionInfo {
+            id: session_id.to_owned(),
+            owner: "web".to_owned(),
+            cwd: cwd_display,
+            pid,
+            buffered_chars: 0,
+            alive: true,
+        })
+    })
+}
+
+/// Write raw input bytes/text to a live PTY session.
+pub fn web_write_session(session_id: &str, input: &str) -> Result<usize> {
+    with_sessions(|table| {
+        let s = table.get_mut(session_id).ok_or_else(|| {
+            PrimeCortexError::NotFound(format!("terminal session {session_id:?} not found"))
+        })?;
+        s.writer
+            .write_all(input.as_bytes())
+            .map_err(|e| PrimeCortexError::Tool(format!("pty write: {e}")))?;
+        let _ = s.writer.flush();
+        Ok(input.len())
+    })
+}
+
+/// Drain pending output from a live PTY session (optionally waiting briefly for output).
+pub async fn web_read_session(
+    session_id: &str,
+    wait_ms: u64,
+) -> Result<(String, bool, Option<u32>)> {
+    let wait = wait_ms.min(5_000);
+    let deadline = std::time::Instant::now() + Duration::from_millis(wait);
+    loop {
+        let snap = with_sessions(|table| {
+            let s = table.get_mut(session_id).ok_or_else(|| {
+                PrimeCortexError::NotFound(format!("terminal session {session_id:?} not found"))
+            })?;
+            let exit = s.poll_exit();
+            let text = s
+                .buffer
+                .lock()
+                .map(|mut b| std::mem::take(&mut *b))
+                .unwrap_or_default();
+            let eof = s.eof.lock().map(|f| *f).unwrap_or(false);
+            Ok((text, exit.is_none() && !eof, exit.map(|(c, _)| c)))
+        })?;
+        if !snap.0.is_empty() || !snap.1 || std::time::Instant::now() >= deadline {
+            return Ok(snap);
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+/// Terminate and remove a live PTY session.
+pub fn web_kill_session(session_id: &str) -> Result<bool> {
+    with_sessions(|table| {
+        if let Some(mut s) = table.remove(session_id) {
+            s.terminate();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    })
+}
+
 /// `shell.open` — start an interactive PTY shell session.
 pub struct ShellOpenTool;
 

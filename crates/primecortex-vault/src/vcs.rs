@@ -215,6 +215,84 @@ impl VaultVcs {
         )
     }
 
+    /// Attach or update a real Git remote (`origin`) on this vault directory so
+    /// multiple PrimeCortex instances/containers can sync via standard Git.
+    pub fn attach_git_remote(&self, remote_url: &str, branch: Option<&str>) -> Result<String> {
+        let url = remote_url.trim();
+        if url.is_empty() {
+            return Err(PrimeCortexError::InvalidInput(
+                "remote_url cannot be empty".into(),
+            ));
+        }
+        let branch_name = branch
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("main");
+        if !self.root.join(".git").exists() {
+            let init = Command::new("git")
+                .args(["init", "-b", branch_name])
+                .current_dir(&self.root)
+                .output()
+                .map_err(|e| PrimeCortexError::Tool(format!("git init failed: {e}")))?;
+            if !init.status.success() {
+                let _ = Command::new("git")
+                    .arg("init")
+                    .current_dir(&self.root)
+                    .output();
+                let _ = Command::new("git")
+                    .args(["checkout", "-B", branch_name])
+                    .current_dir(&self.root)
+                    .output();
+            }
+            let _ = Command::new("git")
+                .args(["config", "user.name", "PrimeCortex Vault"])
+                .current_dir(&self.root)
+                .output();
+            let _ = Command::new("git")
+                .args(["config", "user.email", "vault@primecortex.local"])
+                .current_dir(&self.root)
+                .output();
+        }
+        let has_origin = Command::new("git")
+            .args(["remote", "get-url", "origin"])
+            .current_dir(&self.root)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        let args = if has_origin {
+            ["remote", "set-url", "origin", url]
+        } else {
+            ["remote", "add", "origin", url]
+        };
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&self.root)
+            .output()
+            .map_err(|e| PrimeCortexError::Tool(format!("git remote: {e}")))?;
+        if !out.status.success() {
+            return Err(PrimeCortexError::Tool(format!(
+                "git remote failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        Ok(url.to_owned())
+    }
+
+    /// Return the configured Git `origin` remote URL if this vault is linked to Git.
+    #[must_use]
+    pub fn git_remote_url(&self) -> Option<String> {
+        let out = Command::new("git")
+            .args(["remote", "get-url", "origin"])
+            .current_dir(&self.root)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if s.is_empty() { None } else { Some(s) }
+    }
+
     /// Sync the vault directory with an attached real Git remote (`origin`) so
     /// multiple PrimeCortex Docker containers share memory & skills seamlessly.
     /// Keeps `.primecortex-db/` and `.primecortex-vcs/` ignored via `.gitignore`.

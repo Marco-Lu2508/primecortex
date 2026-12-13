@@ -1,0 +1,50 @@
+# Multi-container PrimeCortex deployment with a shared Pure-Rust Knowledge Vault
+# + optional real Git remote sync + Agent-to-Agent (A2A) discovery.
+#
+# Usage:
+#   PRIMECORTEX_WEB_TOKEN=change-me docker compose -f docker-compose.multi-agent.yml up -d
+#
+# Each container keeps its own isolated sessions, workspace and credentials while
+# sharing durable infrastructure notes, learned conventions, and skills through
+# `/shared-vault` (pure-Rust DB + content-addressed VCS, optionally linked to a
+# corporate Git repository via `POST /api/vault/remote` or `primecortex vault sync`).
+
+services:
+  primecortex-ops:
+    image: ghcr.io/marco-lu2508/primecortex:latest
+    container_name: primecortex-ops
+    restart: unless-stopped
+    command: ["web", "--host", "0.0.0.0", "--port", "8765", "--cwd", "/workspace"]
+    ports:
+      - "8765:8765"
+    environment:
+      PRIMECORTEX_INSTANCE_ID: "ops-agent"
+      PRIMECORTEX_VAULT_DIR: "/shared-vault"
+      PRIMECORTEX_PUBLIC_URL: "http://primecortex-ops:8765"
+      PRIMECORTEX_WEB_TOKEN: "${PRIMECORTEX_WEB_TOKEN:-}"
+    volumes:
+      - ops_data:/data
+      - shared_vault:/shared-vault
+      - ./workspace-ops:/workspace
+
+  primecortex-dev:
+    image: ghcr.io/marco-lu2508/primecortex:latest
+    container_name: primecortex-dev
+    restart: unless-stopped
+    command: ["web", "--host", "0.0.0.0", "--port", "8765", "--cwd", "/workspace"]
+    ports:
+      - "8766:8765"
+    environment:
+      PRIMECORTEX_INSTANCE_ID: "dev-agent"
+      PRIMECORTEX_VAULT_DIR: "/shared-vault"
+      PRIMECORTEX_PUBLIC_URL: "http://primecortex-dev:8765"
+      PRIMECORTEX_WEB_TOKEN: "${PRIMECORTEX_WEB_TOKEN:-}"
+    volumes:
+      - dev_data:/data
+      - shared_vault:/shared-vault
+      - ./workspace-dev:/workspace
+
+volumes:
+  ops_data:
+  dev_data:
+  shared_vault:

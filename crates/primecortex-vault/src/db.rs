@@ -352,7 +352,36 @@ impl RustVaultDb {
         self.docs.keys().cloned().collect()
     }
 
-    /// Retrieve one document by key.
+    /// Compact prompt-ready digest of the most recent/important notes in the vault
+    /// so every PrimeCortex instance starts with shared infrastructure & learned knowledge.
+    #[must_use]
+    pub fn prompt_digest(&self, max_docs: usize, max_chars: usize) -> String {
+        if self.docs.is_empty() || max_docs == 0 || max_chars == 0 {
+            return String::new();
+        }
+        let mut docs: Vec<&VaultDoc> = self.docs.values().collect();
+        docs.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.key.cmp(&b.key)));
+        let mut out = String::from("## Shared Knowledge Vault (Auto-Injected)\n");
+        for d in docs.into_iter().take(max_docs) {
+            let preview: String = d
+                .body
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let clipped: String = preview.chars().take(220).collect();
+            let line = format!("- [{}] {} ({}): {}\n", d.category, d.title, d.key, clipped);
+            if out.len() + line.len() > max_chars {
+                break;
+            }
+            out.push_str(&line);
+        }
+        out
+    }
+
+    /// Return a document by key.
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&VaultDoc> {
         self.docs.get(key)
