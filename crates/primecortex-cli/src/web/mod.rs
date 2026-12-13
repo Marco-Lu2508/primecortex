@@ -1005,17 +1005,18 @@ fn spawn_ai_session_title(
             system: "Write a concise 2 to 5 word chat sidebar title in the same language as the user. Output ONLY the title text — no quotes, no markdown, no URLs, no trailing period.".to_owned(),
             messages: vec![Message::user(prompt)],
             tools: Vec::new(),
-            reasoning_effort: "none".to_owned(),
-            max_tokens: Some(256),
+            reasoning_effort: "low".to_owned(),
+            max_tokens: Some(1024),
             response_format: None,
         };
         let Ok(Ok(mut stream)) =
-            tokio::time::timeout(Duration::from_secs(12), provider.stream(req)).await
+            tokio::time::timeout(Duration::from_secs(20), provider.stream(req)).await
         else {
             return;
         };
         let mut raw = String::new();
-        while let Ok(Some(item)) = tokio::time::timeout(Duration::from_secs(8), stream.next()).await
+        while let Ok(Some(item)) =
+            tokio::time::timeout(Duration::from_secs(15), stream.next()).await
         {
             if let Ok(ProviderEvent::TextDelta(t)) = item {
                 raw.push_str(&t);
