@@ -2992,6 +2992,8 @@ async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
     let depth = flags
         .delegation_depth
         .unwrap_or_else(primecortex_cli::web::delegation_depth_from_env);
+    let skills_root = skills_dir(&dir);
+    let _ = primecortex_skills::SkillRegistry::seed_builtin_skills(&skills_root);
     let state = Arc::new(
         primecortex_cli::web::WebState::new(
             store,
@@ -3007,7 +3009,7 @@ async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
         .with_routines(routines)
         .with_data_dir(dir.clone())
         .with_memory(Arc::new(std::sync::Mutex::new(open_memory_store(&dir)?)))
-        .with_skills_dir(skills_dir(&dir))
+        .with_skills_dir(skills_root)
         .with_schedules(Arc::new(open_job_registry(&dir)?))
         .with_delegation_depth(depth)
         .with_subagents_manager(subagents_mgr)

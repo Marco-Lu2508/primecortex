@@ -908,12 +908,14 @@ impl Tool for BrowserCuaTool {
                     "move", "click", "drag", "type_text", "paste",
                     "press_key", "scroll", "select_text", "set_value",
                     "select_option", "set_checked", "upload_file",
-                    "set_viewport", "page_assets", "js_dialog",
+                    "set_viewport", "page_assets", "console_logs", "js_dialog",
                     "youtube_transcript", "dismiss_cookies", "mark_handoff",
+                    "mark_deliverable", "cleanup_temp_tabs",
                     "wait", "get_state", "screenshot"
                 ]
             },
             "url": {"type": "string", "description": "http(s) URL for open/goto/new_tab."},
+            "clear": {"type": "boolean", "description": "For console_logs: clear buffered diagnostics after reading."},
             "tab_id": {"type": "string", "description": "Target tab ID for switch_tab/close_tab."},
             "target": {
                 "description": "AX element index (integer e.g. 42), viewport [x, y] pair, CSS selector, or visible text."
@@ -1044,6 +1046,7 @@ impl Tool for BrowserCuaTool {
         let mut vision_data_url: Option<String> = None;
         let mut transcript_out: Option<String> = None;
         let mut page_assets_out: Option<serde_json::Value> = None;
+        let mut console_logs_out: Option<serde_json::Value> = None;
         let mut tabs_output: Option<serde_json::Value> = None;
 
         for (idx, act) in actions.iter().enumerate() {
@@ -1060,7 +1063,7 @@ impl Tool for BrowserCuaTool {
                     continue;
                 }
                 "new_tab" => {
-                    let url = act.get("url").and_then(|v| v.as_str());
+                    let url = action_field(act, "url").and_then(|v| v.as_str());
                     if let Some(u) = url {
                         let parsed = parse_http_url(u)?;
                         guard_url(&parsed, false)?;
@@ -1069,9 +1072,48 @@ impl Tool for BrowserCuaTool {
                     tokio::time::sleep(Duration::from_millis(1200)).await;
                     let arc = lookup_web_browser("shared")?;
                     let mut sess = arc.lock().await;
+                    if !sess.active_target_id.is_empty() {
+                        let active_id = sess.active_target_id.clone();
+                        sess.agent_created_tabs.insert(active_id);
+                    }
                     let dismissed = try_dismiss_consent_banner(&mut sess).await;
                     tabs_output = Some(serde_json::to_value(&tabs).unwrap_or_default());
                     action_log.push(serde_json::json!({"type": "new_tab", "url": url, "dismissed_consent": dismissed}));
+                    continue;
+                }
+                "cleanup_temp_tabs" => {
+                    let (to_close, kept_count) = if let Ok(arc_t) = lookup_web_browser("shared") {
+                        let s = arc_t.lock().await;
+                        let candidates: Vec<String> = s
+                            .agent_created_tabs
+                            .iter()
+                            .filter(|id| !s.kept_tabs.contains(*id))
+                            .cloned()
+                            .collect();
+                        (candidates, s.kept_tabs.len())
+                    } else {
+                        (Vec::new(), 0)
+                    };
+                    let mut closed = 0usize;
+                    let all_tabs = web_browser_tabs("shared").await.unwrap_or_default();
+                    let mut remaining = all_tabs.len();
+                    for tid in to_close {
+                        if remaining <= 1 {
+                            break;
+                        }
+                        if web_browser_close_tab("shared", &tid).await.is_ok() {
+                            closed += 1;
+                            remaining = remaining.saturating_sub(1);
+                            if let Ok(arc_t) = lookup_web_browser("shared") {
+                                arc_t.lock().await.agent_created_tabs.remove(&tid);
+                            }
+                        }
+                    }
+                    action_log.push(serde_json::json!({
+                        "type": "cleanup_temp_tabs",
+                        "closed": closed,
+                        "kept_marked": kept_count
+                    }));
                     continue;
                 }
                 "switch_tab" => {
@@ -1544,7 +1586,47 @@ impl Tool for BrowserCuaTool {
                     action_log
                         .push(serde_json::json!({"type": "dismiss_cookies", "clicked": clicked}));
                 }
+                "console_logs" => {
+                    let clear = action_field(act, "clear")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let entries: Vec<serde_json::Value> = if let Ok(mut q) = sess.diagnostics.lock()
+                    {
+                        let v: Vec<serde_json::Value> = q
+                            .iter()
+                            .map(|e| {
+                                serde_json::json!({
+                                    "kind": e.kind,
+                                    "level": e.level,
+                                    "text": e.text,
+                                })
+                            })
+                            .collect();
+                        if clear {
+                            q.clear();
+                        }
+                        v
+                    } else {
+                        Vec::new()
+                    };
+                    let cnt = entries.len();
+                    console_logs_out = Some(serde_json::Value::Array(entries));
+                    action_log.push(
+                        serde_json::json!({"type": "console_logs", "count": cnt, "cleared": clear}),
+                    );
+                }
+                "mark_deliverable" => {
+                    let cur = sess.active_target_id.clone();
+                    if !cur.is_empty() {
+                        sess.kept_tabs.insert(cur.clone());
+                    }
+                    action_log.push(serde_json::json!({"type": "mark_deliverable", "tab_id": cur}));
+                }
                 "mark_handoff" => {
+                    let cur = sess.active_target_id.clone();
+                    if !cur.is_empty() {
+                        sess.kept_tabs.insert(cur);
+                    }
                     let reason = act
                         .get("reason")
                         .and_then(|v| v.as_str())
@@ -1670,6 +1752,27 @@ impl Tool for BrowserCuaTool {
         let node_count = snapshot.nodes.len();
         sess.last_ax_snapshot = Some(snapshot);
 
+        // Surface up to 5 new severe console/JS-exception/HTTP-5xx errors since the last step.
+        let (recent_errors, next_seen_ts) = {
+            let mut max_ts = sess.diagnostics_seen_ts;
+            let mut errs = Vec::new();
+            if let Ok(q) = sess.diagnostics.lock() {
+                for e in q.iter() {
+                    if e.ts_ms > sess.diagnostics_seen_ts && e.level == "error" {
+                        errs.push(format!("[{}] {}", e.kind, e.text));
+                    }
+                    if e.ts_ms > max_ts {
+                        max_ts = e.ts_ms;
+                    }
+                }
+            }
+            if errs.len() > 5 {
+                errs.drain(0..(errs.len() - 5));
+            }
+            (errs, max_ts)
+        };
+        sess.diagnostics_seen_ts = next_seen_ts;
+
         let mut result = serde_json::json!({
             "session": "shared",
             "url": url,
@@ -1679,8 +1782,14 @@ impl Tool for BrowserCuaTool {
             "state": state_text,
             "captcha_detected": captcha,
         });
+        if !recent_errors.is_empty() {
+            result["recent_errors"] = serde_json::json!(recent_errors);
+        }
         if let Some(ref tabs) = tabs_output {
             result["tabs"] = tabs.clone();
+        }
+        if let Some(ref cl) = console_logs_out {
+            result["console_logs"] = cl.clone();
         }
         if let Some(ref hr) = handoff_reason {
             result["handoff_required"] = serde_json::json!(true);

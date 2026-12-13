@@ -184,6 +184,40 @@ pub struct BrowserPageMeta {
     pub height: u32,
 }
 
+/// Captured live browser console/exception/network diagnostic event.
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct BrowserDiagnosticEntry {
+    pub kind: String,  // "console" | "exception" | "network"
+    pub level: String, // "error" | "warning" | "log" | "http_error"
+    pub text: String,
+    pub ts_ms: u64,
+}
+
+const MAX_BROWSER_DIAGNOSTICS: usize = 60;
+
+fn push_diagnostic(
+    buf: &Arc<Mutex<std::collections::VecDeque<BrowserDiagnosticEntry>>>,
+    kind: &str,
+    level: &str,
+    text: String,
+) {
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(0))
+        .unwrap_or(0);
+    if let Ok(mut q) = buf.lock() {
+        while q.len() >= MAX_BROWSER_DIAGNOSTICS {
+            q.pop_front();
+        }
+        q.push_back(BrowserDiagnosticEntry {
+            kind: kind.to_owned(),
+            level: level.to_owned(),
+            text: text.chars().take(260).collect(),
+            ts_ms,
+        });
+    }
+}
+
 /// Non-blocking, split-socket CDP actor:
 /// - `fire()` dispatches input events (`Input.dispatchMouseEvent/KeyEvent/insertText`)
 ///   in <1 ms with zero mutex contention and strict FIFO ordering.
@@ -202,6 +236,7 @@ impl CdpConn {
         ws: CdpWs,
         frame_tx: watch::Sender<Option<Arc<BrowserScreencastPacket>>>,
         meta_tx: watch::Sender<BrowserPageMeta>,
+        diagnostics: Arc<Mutex<std::collections::VecDeque<BrowserDiagnosticEntry>>>,
     ) -> Arc<Self> {
         let (mut ws_sink, mut ws_stream) = ws.split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
@@ -305,6 +340,98 @@ impl CdpConn {
                             });
                         }
                     }
+                    Some("Runtime.consoleAPICalled") => {
+                        if let Some(params) = val.get("params") {
+                            let ctype =
+                                params.get("type").and_then(|v| v.as_str()).unwrap_or("log");
+                            if matches!(ctype, "error" | "warning" | "assert" | "log" | "info") {
+                                let parts: Vec<String> = params
+                                    .get("args")
+                                    .and_then(|v| v.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|a| {
+                                                a.get("value")
+                                                    .map(|v| {
+                                                        v.as_str()
+                                                            .map(ToOwned::to_owned)
+                                                            .unwrap_or_else(|| v.to_string())
+                                                    })
+                                                    .or_else(|| {
+                                                        a.get("description")
+                                                            .and_then(|v| v.as_str())
+                                                            .map(ToOwned::to_owned)
+                                                    })
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let msg = parts.join(" ");
+                                if !msg.trim().is_empty() {
+                                    let lvl = if ctype == "assert" { "error" } else { ctype };
+                                    push_diagnostic(&diagnostics, "console", lvl, msg);
+                                }
+                            }
+                        }
+                    }
+                    Some("Runtime.exceptionThrown") => {
+                        if let Some(details) = val.pointer("/params/exceptionDetails") {
+                            let text = details
+                                .pointer("/exception/description")
+                                .and_then(|v| v.as_str())
+                                .or_else(|| details.get("text").and_then(|v| v.as_str()))
+                                .unwrap_or("uncaught exception");
+                            let line = details
+                                .get("lineNumber")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            push_diagnostic(
+                                &diagnostics,
+                                "exception",
+                                "error",
+                                format!("line {line}: {text}"),
+                            );
+                        }
+                    }
+                    Some("Network.loadingFailed") => {
+                        if let Some(params) = val.get("params") {
+                            let cancelled = params
+                                .get("canceled")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            if !cancelled {
+                                let err = params
+                                    .get("errorText")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("load failed");
+                                let rtype = params
+                                    .get("type")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("Resource");
+                                push_diagnostic(
+                                    &diagnostics,
+                                    "network",
+                                    "error",
+                                    format!("{rtype} failed: {err}"),
+                                );
+                            }
+                        }
+                    }
+                    Some("Network.responseReceived") => {
+                        if let Some(resp) = val.pointer("/params/response")
+                            && let Some(status) = resp.get("status").and_then(|v| v.as_u64())
+                            && status >= 400
+                        {
+                            let url = resp.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                            let lvl = if status >= 500 { "error" } else { "http_error" };
+                            push_diagnostic(
+                                &diagnostics,
+                                "network",
+                                lvl,
+                                format!("HTTP {status} {url}"),
+                            );
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -392,6 +519,10 @@ pub(crate) struct BrowserSession {
     pub(crate) cursor_y: f64,
     refs: HashMap<String, AxRef>,
     pub(crate) last_ax_snapshot: Option<super::browser_cua::AxTreeSnapshot>,
+    pub(crate) diagnostics: Arc<Mutex<std::collections::VecDeque<BrowserDiagnosticEntry>>>,
+    pub(crate) diagnostics_seen_ts: u64,
+    pub(crate) agent_created_tabs: std::collections::HashSet<String>,
+    pub(crate) kept_tabs: std::collections::HashSet<String>,
     cursor_tx: tokio::sync::broadcast::Sender<BrowserCursorEvent>,
     frame_tx: watch::Sender<Option<Arc<BrowserScreencastPacket>>>,
     meta_tx: watch::Sender<BrowserPageMeta>,
@@ -716,7 +847,13 @@ pub async fn web_browser_open(
         width: w,
         height: h,
     });
-    let conn = CdpConn::spawn(ws, frame_tx.clone(), meta_tx.clone());
+    let diagnostics = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let conn = CdpConn::spawn(
+        ws,
+        frame_tx.clone(),
+        meta_tx.clone(),
+        Arc::clone(&diagnostics),
+    );
     let mut sess = BrowserSession {
         owner: "shared".to_owned(),
         child,
@@ -731,12 +868,17 @@ pub async fn web_browser_open(
         cursor_y: f64::from(h) / 2.0,
         refs: HashMap::new(),
         last_ax_snapshot: None,
+        diagnostics,
+        diagnostics_seen_ts: 0,
+        agent_created_tabs: std::collections::HashSet::new(),
+        kept_tabs: std::collections::HashSet::new(),
         cursor_tx,
         frame_tx,
         meta_tx,
     };
     let _ = sess.cdp("Page.enable", serde_json::json!({})).await;
     let _ = sess.cdp("Runtime.enable", serde_json::json!({})).await;
+    let _ = sess.cdp("Network.enable", serde_json::json!({})).await;
     let _ = sess.cdp("DOM.enable", serde_json::json!({})).await;
     let _ = sess
         .cdp("Accessibility.enable", serde_json::json!({}))
@@ -1177,11 +1319,17 @@ async fn attach_session_to_target(
     let (ws, _) = tokio_tungstenite::connect_async(ws_url)
         .await
         .map_err(|e| PrimeCortexError::Tool(format!("browser tab ws connect: {e}")))?;
-    s.conn = CdpConn::spawn(ws, s.frame_tx.clone(), s.meta_tx.clone());
+    s.conn = CdpConn::spawn(
+        ws,
+        s.frame_tx.clone(),
+        s.meta_tx.clone(),
+        Arc::clone(&s.diagnostics),
+    );
     s.active_target_id = target_id.to_owned();
     s.refs.clear();
     let _ = s.cdp("Page.enable", serde_json::json!({})).await;
     let _ = s.cdp("Runtime.enable", serde_json::json!({})).await;
+    let _ = s.cdp("Network.enable", serde_json::json!({})).await;
     let _ = s.cdp("DOM.enable", serde_json::json!({})).await;
     let _ = s.cdp("Accessibility.enable", serde_json::json!({})).await;
     let _ = s
@@ -1495,7 +1643,13 @@ impl Tool for BrowserOpenTool {
             width: 1280,
             height: 800,
         });
-        let conn = CdpConn::spawn(ws, frame_tx.clone(), meta_tx.clone());
+        let diagnostics = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        let conn = CdpConn::spawn(
+            ws,
+            frame_tx.clone(),
+            meta_tx.clone(),
+            Arc::clone(&diagnostics),
+        );
         let mut sess = BrowserSession {
             owner: ctx.session_id.clone(),
             child,
@@ -1510,6 +1664,10 @@ impl Tool for BrowserOpenTool {
             cursor_y: 400.0,
             refs: HashMap::new(),
             last_ax_snapshot: None,
+            diagnostics,
+            diagnostics_seen_ts: 0,
+            agent_created_tabs: std::collections::HashSet::new(),
+            kept_tabs: std::collections::HashSet::new(),
             cursor_tx,
             frame_tx,
             meta_tx,

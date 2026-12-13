@@ -793,6 +793,21 @@ impl TurnRunner for AgentTurnRunner {
                 if !addendum.is_empty() {
                     extra_sections.push(addendum);
                 }
+                // Progressive on-demand skill disclosure: inject up to 2 highest-scoring
+                // active skills matching this turn's prompt (zero token cost when irrelevant).
+                let skills_path = dir.join("skills");
+                if let Ok(skill_reg) = primecortex_skills::SkillRegistry::load_dir(&skills_path) {
+                    let scored: Vec<(primecortex_types::Skill, f32)> = skill_reg
+                        .select_for_project(&text, Some(cwd))
+                        .into_iter()
+                        .take(2)
+                        .filter_map(|(name, score)| skill_reg.skill(&name).map(|sk| (sk, score)))
+                        .collect();
+                    let skill_block = primecortex_skills::render_turn_skills(&scored);
+                    if !skill_block.is_empty() {
+                        extra_sections.push(skill_block);
+                    }
+                }
                 let combined_extra = extra_sections.join("\n\n");
                 if !combined_extra.is_empty() {
                     if cfg.system.is_empty() {
