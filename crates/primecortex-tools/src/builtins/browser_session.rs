@@ -527,6 +527,40 @@ pub fn web_browser_available() -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
+/// Ensure an X11 virtual display (`Xvfb`) is available so the shared live browser runs
+/// REAL non-headless desktop Chrome (identical to ChatGPT Operator: 100% crisp SVG icons,
+/// zero `--headless=new` Blink compositor regressions, and far fewer bot flags).
+/// Falls back cleanly to `None` (`--headless=new`) when neither `DISPLAY` nor `Xvfb` exists.
+async fn ensure_x11_display() -> Option<String> {
+    if let Ok(d) = std::env::var("DISPLAY")
+        && !d.trim().is_empty()
+    {
+        return Some(d);
+    }
+    #[cfg(unix)]
+    {
+        if std::path::Path::new("/tmp/.X11-unix/X99").exists() {
+            return Some(":99".to_owned());
+        }
+        if std::process::Command::new("Xvfb")
+            .args([":99", "-screen", "0", "1920x1080x24", "-nolisten", "tcp"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            for _ in 0..20 {
+                if std::path::Path::new("/tmp/.X11-unix/X99").exists() {
+                    return Some(":99".to_owned());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+    None
+}
+
 /// List all live browser sessions (both human web UI and agent-opened sessions).
 pub async fn web_browser_list() -> Vec<BrowserSessionInfo> {
     let entries: Vec<(String, Arc<tokio::sync::Mutex<BrowserSession>>)> = {
@@ -617,16 +651,17 @@ pub async fn web_browser_open(
         (dir.clone(), Some(dir))
     };
 
+    let x11_display = ensure_x11_display().await;
     let profile_path = std::fs::canonicalize(&profile_path).unwrap_or(profile_path);
     let chromium_str = chromium.to_string_lossy().into_owned();
     let mut argv = chromium_argv(&chromium_str, port, &profile_path);
     let tail_url = argv.pop();
-    // Enable full WebGL + GPU compositor (SwiftShader) so YouTube, SVG icons, Canvas & anti-bot checks work natively.
-    argv.retain(|a| a != "--disable-gpu");
-    argv.push("--use-gl=angle".to_owned());
-    argv.push("--use-angle=swiftshader-webgl".to_owned());
-    argv.push("--enable-webgl".to_owned());
-    argv.push("--enable-unsafe-swiftshader".to_owned());
+    if x11_display.is_some() {
+        // Real non-headless desktop Chrome on Xvfb/X11 — eliminates Chrome 159 headless SVG
+        // icon drops (YouTube icons, sidebar, avatars, 3-dot menus) & headless bot flags.
+        argv.retain(|a| a != "--headless=new" && a != "--headless");
+        argv.push("--window-position=0,0".to_owned());
+    }
     argv.push("--disable-blink-features=AutomationControlled".to_owned());
     argv.push("--no-first-run".to_owned());
     argv.push("--no-default-browser-check".to_owned());
@@ -648,6 +683,9 @@ pub async fn web_browser_open(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(ref disp) = x11_display {
+        cmd.env("DISPLAY", disp);
+    }
     let child = cmd.spawn().map_err(|e| {
         PrimeCortexError::Tool(format!(
             "live browser failed to spawn {}: {e}",
