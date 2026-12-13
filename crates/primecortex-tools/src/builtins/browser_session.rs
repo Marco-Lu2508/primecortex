@@ -663,6 +663,71 @@ pub fn web_browser_available() -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
+/// Reclaim any orphaned Chromium/Chrome processes still holding the same persistent
+/// `--user-data-dir` (e.g. left over from a prior server restart/crash) and remove stale
+/// `Singleton*` lock files. Without this, a second Chrome instance sharing the profile
+/// deadlocks `StorageService` / `CacheStorage` (`caches.open()` hangs forever, leaving
+/// PWAs like learning platforms or web apps stuck on a blank white screen).
+async fn reclaim_stale_profile_locks(profile_dir: &std::path::Path) {
+    #[cfg(target_os = "linux")]
+    {
+        let needle = format!("--user-data-dir={}", profile_dir.to_string_lossy());
+        let my_pid = std::process::id();
+        let mut stale_pids: Vec<u32> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                    continue;
+                };
+                if pid == my_pid {
+                    continue;
+                }
+                let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else {
+                    continue;
+                };
+                let args: Vec<String> = raw
+                    .split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| String::from_utf8_lossy(s).into_owned())
+                    .collect();
+                let is_chrome = args.first().is_some_and(|bin| {
+                    let lower = bin.to_ascii_lowercase();
+                    lower.contains("chrome") || lower.contains("chromium")
+                });
+                if is_chrome && args.iter().any(|a| a == &needle) {
+                    stale_pids.push(pid);
+                }
+            }
+        }
+        if !stale_pids.is_empty() {
+            for pid in &stale_pids {
+                let _ = Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            for pid in &stale_pids {
+                if std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    let _ = Command::new("kill")
+                        .args(["-KILL", &pid.to_string()])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+    for lock_name in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
+        let p = profile_dir.join(lock_name);
+        if p.exists() || p.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
 /// Ensure an X11 virtual display (`Xvfb`) is available so the shared live browser runs
 /// REAL non-headless desktop Chrome (native desktop rendering: 100% crisp SVG icons,
 /// zero `--headless=new` Blink compositor regressions, and far fewer bot flags).
@@ -793,6 +858,9 @@ pub async fn web_browser_open(
 
     let x11_display = ensure_x11_display().await;
     let profile_path = std::fs::canonicalize(&profile_path).unwrap_or(profile_path);
+    if ephemeral_dir.is_none() {
+        reclaim_stale_profile_locks(&profile_path).await;
+    }
     let chromium_str = chromium.to_string_lossy().into_owned();
     let mut argv = chromium_argv(&chromium_str, port, &profile_path);
     let tail_url = argv.pop();
