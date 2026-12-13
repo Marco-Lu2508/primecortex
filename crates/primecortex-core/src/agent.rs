@@ -5648,10 +5648,16 @@ impl Agent {
                 // the turn aborts honestly (`loop_guard_stopped`).
                 // Nudged/aborted calls are not added to `tools_run`
                 // (that list holds calls actually executed).
+                let sig = tool_call_signature(&call.name, &call.arguments);
+                // Interactive live-browser tools observe mutable web state: executing a
+                // *different* browser action (e.g. clicking the next quiz answer) changes the
+                // page, so reset prior browser loop counts for other signatures while still
+                // catching genuine back-to-back stuck repetitions.
+                if call.name.starts_with("browser.") {
+                    loop_counts.retain(|k, _| !k.0.starts_with("browser.") || *k == sig);
+                }
                 let loop_count = {
-                    let entry = loop_counts
-                        .entry(tool_call_signature(&call.name, &call.arguments))
-                        .or_insert(0);
+                    let entry = loop_counts.entry(sig).or_insert(0);
                     *entry += 1;
                     *entry
                 };

@@ -557,24 +557,28 @@ async fn resolve_cua_target(
                     serde_json::json!({ "backendNodeId": bid }),
                 )
                 .await;
-            let bm = sess
+            if let Ok(bm) = sess
                 .cdp(
                     "DOM.getBoxModel",
                     serde_json::json!({ "backendNodeId": bid }),
                 )
-                .await?;
-            let c = bm
-                .pointer("/model/content")
-                .and_then(|v| v.as_array())
-                .ok_or_else(|| {
-                    PrimeCortexError::Tool(format!("element {id} ({label}) has no visible box"))
-                })?;
-            if c.len() < 8 {
-                return Err(PrimeCortexError::Tool(format!("element {id} invalid box")));
+                .await
+                && let Some(c) = bm.pointer("/model/content").and_then(|v| v.as_array())
+                && c.len() >= 8
+            {
+                let x = (c[0].as_f64().unwrap_or(0.0) + c[4].as_f64().unwrap_or(0.0)) / 2.0;
+                let y = (c[1].as_f64().unwrap_or(0.0) + c[5].as_f64().unwrap_or(0.0)) / 2.0;
+                return Ok((x, y, label));
             }
-            let x = (c[0].as_f64().unwrap_or(0.0) + c[4].as_f64().unwrap_or(0.0)) / 2.0;
-            let y = (c[1].as_f64().unwrap_or(0.0) + c[5].as_f64().unwrap_or(0.0)) / 2.0;
-            return Ok((x, y, label));
+            // Stale backendNodeId (page re-rendered / auto-advanced): fall back to live DOM text lookup by AX name.
+            if !node.name.trim().is_empty()
+                && let Ok(found) = resolve_dom_string_target(sess, node.name.trim()).await
+            {
+                return Ok(found);
+            }
+            return Err(PrimeCortexError::NotFound(format!(
+                "element {id} ({label}) is no longer in the DOM (the page likely updated or auto-advanced); inspect the fresh AX state before clicking again"
+            )));
         }
         if let Some((cx, cy)) = node.cached_xy {
             // Re-scroll the OOPIF element into view if needed and return its viewport coords.
@@ -634,71 +638,106 @@ async fn resolve_cua_target(
         ));
     }
 
-    // 3. String: numeric string ("42"), CSS selector, or visible button/link text
+    // 3. String: numeric string ("42"), CSS selector, or visible clickable text (buttons, links, cards, labels, divs, spans)
     if let Some(s) = target.as_str() {
         if let Ok(num) = s.trim().parse::<u64>() {
             return Box::pin(resolve_cua_target(sess, &serde_json::json!(num))).await;
         }
-        let selector_json = serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
-        let expr = format!(
-            r#"(() => {{
-              const q = {selector_json};
-              const roots = [document];
-              const seen = new Set();
-              let el = null;
-              while (roots.length && !el) {{
-                const root = roots.shift();
-                if (!root || seen.has(root)) continue;
-                seen.add(root);
-                try {{ el = root.querySelector(q); }} catch (_) {{}}
-                if (el) break;
-                for (const n of (root.querySelectorAll ? root.querySelectorAll('*') : [])) {{
-                  if (n.shadowRoot) roots.push(n.shadowRoot);
-                }}
-              }}
-              if (!el) {{
-                const want = q.replace(/^text:/i, '').trim().toLowerCase();
-                const roots2 = [document];
-                const seen2 = new Set();
-                while (roots2.length && !el) {{
-                  const root = roots2.shift();
-                  if (!root || seen2.has(root)) continue;
-                  seen2.add(root);
-                  for (const n of (root.querySelectorAll ? root.querySelectorAll('*') : [])) {{
-                    if (n.shadowRoot) roots2.push(n.shadowRoot);
-                    const tag = (n.tagName || '').toUpperCase();
-                    if (tag !== 'BUTTON' && tag !== 'A' && n.getAttribute?.('role') !== 'button') continue;
-                    const t = ((n.innerText || n.textContent || n.getAttribute?.('aria-label') || '') + '').trim().toLowerCase();
-                    if (t === want) {{
-                      const rr = n.getBoundingClientRect();
-                      if (rr.width > 4 && rr.height > 4) {{ el = n; break; }}
-                    }}
-                  }}
-                }}
-              }}
-              if (!el) return '';
-              el.scrollIntoView({{block:'center',behavior:'instant'}});
-              const r = el.getBoundingClientRect();
-              return JSON.stringify({{x:r.left+r.width/2,y:r.top+r.height/2,label:(el.innerText||el.getAttribute('aria-label')||el.placeholder||q).trim().slice(0,24)}});
-            }})()"#
-        );
-        if let Some(raw) = eval_string(sess, &expr).await
-            && !raw.is_empty()
-            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
-            && let (Some(x), Some(y)) = (v["x"].as_f64(), v["y"].as_f64())
-        {
-            let lbl = v["label"].as_str().unwrap_or(s).to_owned();
-            return Ok((x, y, lbl));
-        }
-        return Err(PrimeCortexError::NotFound(format!(
-            "target {s:?} did not match any visible element"
-        )));
+        return resolve_dom_string_target(sess, s).await;
     }
 
     Err(PrimeCortexError::InvalidInput(
         "target must be an AX element index (integer), [x, y] coordinate pair, or CSS/text string"
             .into(),
     ))
+}
+
+/// Resolve a CSS selector or visible text string across Main DOM + Shadow DOMs
+/// (matching buttons, links, labels, radio/checkbox cards, and leaf divs/spans).
+async fn resolve_dom_string_target(
+    sess: &mut BrowserSession,
+    s: &str,
+) -> Result<(f64, f64, String)> {
+    let selector_json = serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
+    let expr = format!(
+        r#"(() => {{
+          const q = {selector_json};
+          const norm = (x) => ((x || '') + '').replace(/\s+/g, ' ').trim().toLowerCase();
+          const vis = (n) => {{
+            const r = n.getBoundingClientRect();
+            if (r.width < 4 || r.height < 4) return false;
+            const st = getComputedStyle(n);
+            return st.visibility !== 'hidden' && st.display !== 'none' && parseFloat(st.opacity || '1') > 0.05;
+          }};
+          const roots = [document];
+          const seen = new Set();
+          let el = null;
+          // 1. Try CSS selector only when q looks like a selector (contains #, ., [, >, :)
+          if (/[#.\[\]>:=]/.test(q) && !/^text:/i.test(q)) {{
+            while (roots.length && !el) {{
+              const root = roots.shift();
+              if (!root || seen.has(root)) continue;
+              seen.add(root);
+              try {{ const cand = root.querySelector(q); if (cand && vis(cand)) {{ el = cand; break; }} }} catch (_) {{}}
+              for (const n of (root.querySelectorAll ? root.querySelectorAll('*') : [])) {{
+                if (n.shadowRoot) roots.push(n.shadowRoot);
+              }}
+            }}
+          }}
+          // 2. Deep visible text match across all clickable & leaf elements (buttons, links, labels, answer cards, divs, spans)
+          if (!el) {{
+            const want = norm(q.replace(/^text:/i, ''));
+            const roots2 = [document];
+            const seen2 = new Set();
+            let best = null;
+            let bestScore = -1;
+            const interactiveTags = new Set(['BUTTON', 'A', 'LABEL', 'INPUT', 'SELECT', 'OPTION', 'SUMMARY']);
+            const interactiveRoles = new Set(['button', 'link', 'option', 'radio', 'checkbox', 'menuitem', 'tab', 'switch']);
+            while (roots2.length) {{
+              const root = roots2.shift();
+              if (!root || seen2.has(root)) continue;
+              seen2.add(root);
+              for (const n of (root.querySelectorAll ? root.querySelectorAll('*') : [])) {{
+                if (n.shadowRoot) roots2.push(n.shadowRoot);
+                const tag = (n.tagName || '').toUpperCase();
+                if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'HTML' || tag === 'BODY') continue;
+                if (!vis(n)) continue;
+                const txt = norm(n.innerText || n.textContent || n.getAttribute?.('aria-label') || n.getAttribute?.('title'));
+                if (!txt || txt.length > 260) continue;
+                const exact = txt === want;
+                const sub = !exact && want.length >= 3 && txt.includes(want);
+                if (!exact && !sub) continue;
+                const role = (n.getAttribute?.('role') || '').toLowerCase();
+                const isInteractive = interactiveTags.has(tag) || interactiveRoles.has(role) || getComputedStyle(n).cursor === 'pointer' || typeof n.onclick === 'function';
+                const r = n.getBoundingClientRect();
+                const area = Math.max(1, r.width * r.height);
+                // Prefer exact match, interactive elements, and smaller/tighter leaf containers
+                let score = (exact ? 1000 : 300) + (isInteractive ? 200 : 0) - Math.min(180, Math.log10(area) * 25) - Math.min(100, (txt.length - want.length));
+                if (score > bestScore) {{
+                  bestScore = score;
+                  best = n;
+                }}
+              }}
+            }}
+            el = best;
+          }}
+          if (!el) return '';
+          el.scrollIntoView({{block:'center',behavior:'instant'}});
+          const r = el.getBoundingClientRect();
+          return JSON.stringify({{x:r.left+r.width/2,y:r.top+r.height/2,label:(el.innerText||el.getAttribute('aria-label')||el.placeholder||q).replace(/\s+/g,' ').trim().slice(0,28)}});
+        }})()"#
+    );
+    if let Some(raw) = eval_string(sess, &expr).await
+        && !raw.is_empty()
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let (Some(x), Some(y)) = (v["x"].as_f64(), v["y"].as_f64())
+    {
+        let lbl = v["label"].as_str().unwrap_or(s).to_owned();
+        return Ok((x, y, lbl));
+    }
+    Err(PrimeCortexError::NotFound(format!(
+        "target {s:?} did not match any visible element"
+    )))
 }
 
 /// Parsed keyboard event descriptor supporting Codex / xdotool syntax (`"Return"`, `"ctrl+a"`, `"super+c"`, `"Up"`, `"Tab"`).
@@ -829,15 +868,18 @@ impl Tool for BrowserCuaTool {
             description: "Primary human-like Browser Use tool (Codex/Operator style). Always prefer \
                 `browser.cua` over `browser.eval` or `shell.run` for web browsing, clicking, typing, \
                 scrolling, reading pages, AND viewing images/graphs!\n\
+                - **EXAMPLE CALL:** `{\"actions\": [{\"type\": \"click\", \"target\": 22}, {\"type\": \"wait\", \"ms\": 800}]}` \
+                (always pass ONE `\"target\"` per click action — to click multiple items, add multiple click objects to `actions`).\n\
                 - Executes batched human UI actions (visible curved Bezier mouse motion) and \
                 automatically returns a compact Accessibility-Tree diff (`+`, `~`, `Removed element IDs`, \
                 `(checked)`/`(collapsed)`, focused element) covering Main DOM, Shadow DOMs, and Cross-Origin iframes.\n\
-                - **VISUAL INSPECTION (IMAGES / GRAPHS / DIAGRAMS / CHARTS):** Whenever a page contains \
-                a graph, function plot, diagram, image, or layout you need to SEE to answer accurately, \
-                use `{\"type\":\"screenshot\"}` (optional `clip:{x,y,width,height}` or `full_page:true`) \
-                or set `include_screenshot: true` — the live browser screenshot is attached DIRECTLY to \
-                your multimodal vision input! NEVER use `shell.run` to inspect browser screenshots.\n\
-                - **NAVIGATION:** If the tab is already on the target URL, do not re-call `goto` (use `reload` if needed).\n\
+                - **VISUAL INSPECTION (IMAGES / GRAPHS / DIAGRAMS):** Set `include_screenshot: true` or add \
+                `{\"type\":\"screenshot\"}` ONLY when the page has a graph, function plot, diagram, or image \
+                you actually need to SEE (do NOT enable screenshots on pure-text pages — the AX tree already has all text!). \
+                NEVER use `shell.run` to inspect browser screenshots.\n\
+                - **STAY IN THE UI:** Complete quizzes, forms, and multi-step web tasks directly via `browser.cua` \
+                without trying to reverse-engineer internal site APIs with `browser.eval`, and keep commentary brief \
+                (do not repeat the same status/excuse line every step).\n\
                 - **CONFIRMATION POLICY:** Cookie/GDPR consent popups require NO confirmation (auto-dismissed). \
                 For passwords/2FA/payments/security warnings/CAPTCHAs call `mark_handoff`."
                 .to_owned(),
@@ -1069,7 +1111,10 @@ impl Tool for BrowserCuaTool {
                 }
                 "click" => {
                     let tgt = act.get("target").ok_or_else(|| {
-                        PrimeCortexError::InvalidInput("click requires `target`".into())
+                        PrimeCortexError::InvalidInput(
+                            "click requires `target` — example: {\"type\":\"click\",\"target\":22} (for multiple clicks, use separate click items in `actions`)"
+                                .into(),
+                        )
                     })?;
                     let (x, y, lbl) = resolve_cua_target(&mut sess, tgt).await?;
                     let btn = match act.get("button").and_then(|v| v.as_str()).unwrap_or("left") {
