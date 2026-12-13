@@ -601,7 +601,7 @@ pub async fn web_browser_open(
     let (cursor_tx, _) = tokio::sync::broadcast::channel(64);
     let (frame_tx, _) = watch::channel(None);
     let (meta_tx, _) = watch::channel(BrowserPageMeta {
-        url: initial_url.unwrap_or("https://example.com").to_owned(),
+        url: initial_url.unwrap_or("https://www.google.com").to_owned(),
         title: String::new(),
         width: w,
         height: h,
@@ -659,7 +659,7 @@ pub async fn web_browser_open(
     let start_url = initial_url
         .map(str::trim)
         .filter(|u| !u.is_empty())
-        .unwrap_or("https://example.com");
+        .unwrap_or("https://www.google.com");
     let _ = sess
         .cdp("Page.navigate", serde_json::json!({ "url": start_url }))
         .await;
@@ -956,6 +956,47 @@ pub async fn web_browser_key_fast(
     conn.fire("Input.dispatchKeyEvent", params)
 }
 
+/// Query the CSS cursor (`pointer`, `text`, `grab`, `default`, …) at `(x, y)`
+/// on the remote Chromium page without blocking input dispatch.
+pub async fn web_browser_cursor_at(id: &str, x: f64, y: f64) -> Result<String> {
+    let conn = {
+        let arc = lookup_web_browser(id)?;
+        let s = arc.lock().await;
+        Arc::clone(&s.conn)
+    };
+    let expr = format!(
+        "(() => {{\
+            const el = document.elementFromPoint({x}, {y});\
+            if (!el) return 'default';\
+            const c = getComputedStyle(el).cursor;\
+            if (c && c !== 'auto') return c;\
+            if (el.closest('a,button,[role=button],summary,select,label')) return 'pointer';\
+            if (el.matches('input,textarea,[contenteditable]') || el.closest('[contenteditable]')) return 'text';\
+            return 'default';\
+        }})()"
+    );
+    let res = conn
+        .call(
+            "Runtime.evaluate",
+            serde_json::json!({ "expression": expr, "returnByValue": true }),
+        )
+        .await?;
+    let cur = res
+        .pointer("/result/value")
+        .and_then(|v| v.as_str())
+        .unwrap_or("default");
+    // Sanitize to safe CSS cursor keywords only.
+    let safe = match cur {
+        "pointer" | "text" | "grab" | "grabbing" | "move" | "not-allowed" | "wait" | "progress"
+        | "crosshair" | "help" | "zoom-in" | "zoom-out" | "col-resize" | "row-resize"
+        | "ew-resize" | "ns-resize" | "nesw-resize" | "nwse-resize" | "copy" | "cell" | "none" => {
+            cur
+        }
+        _ => "default",
+    };
+    Ok(safe.to_owned())
+}
+
 /// Dynamically resize the Chromium viewport with HiDPI DPR support & restart screencast.
 pub async fn web_browser_resize_dpr(id: &str, width: u32, height: u32, dpr: f64) -> Result<()> {
     let w = width.clamp(360, 2560);
@@ -1143,7 +1184,7 @@ pub async fn web_browser_new_tab(id: &str, url: Option<&str>) -> Result<Vec<Brow
     let target_url = url
         .map(str::trim)
         .filter(|u| !u.is_empty())
-        .unwrap_or("https://example.com");
+        .unwrap_or("https://www.google.com");
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
         .build()

@@ -1433,7 +1433,7 @@
             <button id="browser-back-btn" class="btn secondary" style="height:30px;padding:0 10px;" type="button" title="Back" disabled>←</button>
             <button id="browser-fwd-btn" class="btn secondary" style="height:30px;padding:0 10px;" type="button" title="Forward" disabled>→</button>
             <button id="browser-reload-btn" class="btn secondary" style="height:30px;padding:0 10px;" type="button" title="Reload" disabled>↻</button>
-            <input id="browser-url-input" class="input mono" style="flex:1;height:30px;" placeholder="https://example.com — Enter to navigate">
+            <input id="browser-url-input" class="input mono" style="flex:1;height:30px;" placeholder="https://www.google.com — URL or search">
             <button id="browser-go-btn" class="btn secondary" style="height:30px;" type="submit">Go</button>
             <span id="browser-status-badge" class="meta-pill">idle</span>
           </form>
@@ -3903,7 +3903,7 @@ function sendBrowserWs(payload) {
 }
 $("browser-launch-btn")?.addEventListener("click", async () => {
   if ($("browser-status-badge")) $("browser-status-badge").textContent = "launching...";
-  const url = ($("browser-url-input")?.value || "").trim() || "https://example.com";
+  const url = ($("browser-url-input")?.value || "").trim() || "https://www.google.com";
   const res = await fetch("/api/browser/open", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ id: "shared", url, width: 1280, height: 800 }),
@@ -4861,6 +4861,10 @@ function connectSplitBrowserWs(id) {
     try {
       const msg = JSON.parse(ev.data);
       if (msg.type === "meta" && msg.meta) applySplitBrowserMeta(msg.meta);
+      else if (msg.type === "ui_cursor" && msg.cursor) {
+        const cv = $("split-browser-canvas");
+        if (cv) cv.style.cursor = msg.cursor;
+      }
       else if (msg.type === "frame" && msg.frame) applySplitBrowserFrame(msg.frame);
       else if (msg.type === "cursor" && msg.cursor) showAgentCursor(msg.cursor);
     } catch (e) {}
@@ -4905,7 +4909,7 @@ async function launchSplitBrowser(customUrl) {
   const r = stage ? stage.getBoundingClientRect() : { width: 960, height: 720 };
   const w = Math.max(480, Math.round(r.width || 960));
   const h = Math.max(400, Math.round(r.height || 720));
-  const url = (customUrl || $("split-b-url")?.value || "").trim() || "https://github.com";
+  const url = (customUrl || $("split-b-url")?.value || "").trim() || "https://www.google.com";
   if ($("split-b-launch")) $("split-b-launch").textContent = "...";
   const res = await fetch("/api/browser/open", {
     method: "POST", headers: { "Content-Type": "application/json" },
@@ -4943,7 +4947,13 @@ $("split-browser-form")?.addEventListener("submit", (e) => {
   e.preventDefault();
   let u = ($("split-b-url")?.value || "").trim();
   if (!u) return;
-  if (!/^https?:\/\//i.test(u)) u = "https://" + u;
+  if (!/^https?:\/\//i.test(u)) {
+    if (/\s/.test(u) || !u.includes(".")) {
+      u = "https://www.google.com/search?q=" + encodeURIComponent(u);
+    } else {
+      u = "https://" + u;
+    }
+  }
   navigateSplitBrowser(u);
 });
 for (const [bid, act] of [["split-b-back", "back"], ["split-b-fwd", "forward"], ["split-b-reload", "reload"]]) {
@@ -5591,10 +5601,10 @@ async function refreshSplitBrowserTabs() {
   } catch (e) {}
 }
 async function openNewBrowserTab(url) {
-  if (!splitBrowserId) { await launchSplitBrowser(url || "https://example.com"); return; }
+  if (!splitBrowserId) { await launchSplitBrowser(url || "https://www.google.com"); return; }
   await fetch("/api/browser/tab/new", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ id: splitBrowserId, url: url || "https://example.com" }),
+    body: JSON.stringify({ id: splitBrowserId, url: url || "https://www.google.com" }),
   });
   await refreshSplitBrowserTabs();
   scheduleSplitBrowserResize();

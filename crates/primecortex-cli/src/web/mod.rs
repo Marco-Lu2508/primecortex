@@ -4199,6 +4199,7 @@ async fn ws_browser_handler(
         use axum::extract::ws::Message;
         use futures::{SinkExt, StreamExt};
         let (mut sender, mut receiver) = socket.split();
+        let (ui_cursor_tx, mut ui_cursor_rx) = tokio::sync::mpsc::channel::<String>(8);
         let send_task = tokio::spawn(async move {
             // Immediately push current metadata & latest cached frame (if any) on connect.
             let initial_meta = meta_rx.borrow().clone();
@@ -4227,6 +4228,12 @@ async fn ws_browser_handler(
                             break;
                         }
                     }
+                    Some(css_cursor) = ui_cursor_rx.recv() => {
+                        let payload = serde_json::json!({ "type": "ui_cursor", "cursor": css_cursor }).to_string();
+                        if sender.send(Message::Text(payload.into())).await.is_err() {
+                            break;
+                        }
+                    }
                     changed = meta_rx.changed() => {
                         if changed.is_err() { break; }
                         let meta = meta_rx.borrow_and_update().clone();
@@ -4250,6 +4257,10 @@ async fn ws_browser_handler(
                 }
             }
         });
+        let mut last_cursor_probe = tokio::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(tokio::time::Instant::now);
+        let last_css_cursor = Arc::new(tokio::sync::Mutex::new(String::from("default")));
         while let Some(Ok(msg)) = receiver.next().await {
             match msg {
                 Message::Text(txt) => {
@@ -4282,6 +4293,29 @@ async fn ws_browser_handler(
                                     &id, kind, x, y, btn, buttons, cnt, dx, dy, mods,
                                 )
                                 .await;
+                                // Non-blocking hover cursor detection (~16 Hz max) so links/inputs show native pointer/I-beam.
+                                if kind == "mouseMoved"
+                                    && buttons == 0
+                                    && last_cursor_probe.elapsed()
+                                        >= std::time::Duration::from_millis(60)
+                                {
+                                    last_cursor_probe = tokio::time::Instant::now();
+                                    let id_probe = id.clone();
+                                    let tx_probe = ui_cursor_tx.clone();
+                                    let prev_cur = Arc::clone(&last_css_cursor);
+                                    tokio::spawn(async move {
+                                        if let Ok(cur) =
+                                            primecortex_tools::web_browser_cursor_at(&id_probe, x, y)
+                                                .await
+                                        {
+                                            let mut guard = prev_cur.lock().await;
+                                            if *guard != cur {
+                                                *guard = cur.clone();
+                                                let _ = tx_probe.try_send(cur);
+                                            }
+                                        }
+                                    });
+                                }
                             }
                             Some("key") => {
                                 let kind = val["kind"].as_str().unwrap_or("keyDown");
