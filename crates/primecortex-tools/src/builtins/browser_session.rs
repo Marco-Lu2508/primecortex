@@ -1412,7 +1412,7 @@ impl Tool for BrowserOpenTool {
                 && let Ok(arc) = lookup_web_browser("shared")
             {
                 let mut sess = arc.lock().await;
-                tokio::time::sleep(Duration::from_millis(850)).await;
+                tokio::time::sleep(Duration::from_millis(1400)).await;
                 dismissed = try_dismiss_consent_banner(&mut sess).await;
             }
             return Ok(ToolOutput::ok(serde_json::json!({
@@ -2285,9 +2285,82 @@ fn collect_child_frames(node: &serde_json::Value, is_root: bool, out: &mut Vec<S
     }
 }
 
+/// Connect briefly to an Out-Of-Process Cross-Origin `<iframe>` (OOPIF) CDP target and run
+/// a `Runtime.evaluate` expression returning a string (used for Sourcepoint/Quantcast/CMP iframes).
+async fn eval_in_oopif_target(ws_url: &str, expression: &str) -> Option<String> {
+    let (mut ws, _) = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio_tungstenite::connect_async(ws_url),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let req = serde_json::json!({
+        "id": 1,
+        "method": "Runtime.evaluate",
+        "params": {
+            "expression": expression,
+            "returnByValue": true,
+        }
+    });
+    ws.send(Message::Text(req.to_string().into())).await.ok()?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_millis(500), ws.next()).await
+        else {
+            break;
+        };
+        if let Message::Text(txt) = msg
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt)
+            && v.get("id").and_then(|x| x.as_u64()) == Some(1)
+        {
+            return v
+                .pointer("/result/result/value")
+                .and_then(|x| x.as_str())
+                .map(ToOwned::to_owned);
+        }
+    }
+    None
+}
+
+/// Find the bounding rect `(left, top, width, height)` of an `<iframe>` in the main page
+/// matching the OOPIF target URL so we can convert iframe-local coords to page viewport coords.
+async fn find_iframe_viewport_offset(sess: &mut BrowserSession, iframe_url: &str) -> (f64, f64) {
+    let url_json = serde_json::to_string(iframe_url).unwrap_or_else(|_| "\"\"".into());
+    let expr = format!(
+        r#"(() => {{
+          const target = {url_json};
+          const frames = Array.from(document.querySelectorAll('iframe'));
+          for (const f of frames) {{
+            const src = f.src || f.getAttribute('src') || '';
+            if (src && (src === target || target.startsWith(src.slice(0, 40)) || src.startsWith(target.slice(0, 40)))) {{
+              const r = f.getBoundingClientRect();
+              if (r.width > 10 && r.height > 10) return JSON.stringify({{x: r.left, y: r.top}});
+            }}
+          }}
+          for (const f of frames) {{
+            const r = f.getBoundingClientRect();
+            const cs = getComputedStyle(f);
+            if (r.width > 200 && r.height > 150 && (cs.position === 'fixed' || parseInt(cs.zIndex || '0', 10) > 100)) {{
+              return JSON.stringify({{x: r.left, y: r.top}});
+            }}
+          }}
+          return '';
+        }})()"#
+    );
+    if let Some(raw) = eval_string(sess, &expr).await
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let (Some(x), Some(y)) = (v["x"].as_f64(), v["y"].as_f64())
+    {
+        return (x, y);
+    }
+    (0.0, 0.0)
+}
+
 /// Automatically detect and human-click Cookie/GDPR consent dialogs ("Zustimmen", "Alle akzeptieren",
 /// "Accept all", etc.) across Main DOM, nested Shadow DOMs (Consentmanager/Usercentrics/OneTrust/Cookiebot),
-/// and Cross-Origin `<iframe>`s (Sourcepoint/Funding Choices/Quantcast).
+/// Same-Origin `<iframe>`s, AND Out-Of-Process Cross-Origin `<iframe>` Targets (OOPIFs such as
+/// Sourcepoint `privacy-mgmt.com`, Google Funding Choices, Quantcast).
 async fn try_dismiss_consent_banner(sess: &mut BrowserSession) -> Option<String> {
     const SHADOW_CONSENT_JS: &str = r#"(() => {
       const LABELS = new Set([
@@ -2432,6 +2505,76 @@ async fn try_dismiss_consent_banner(sess: &mut BrowserSession) -> Option<String>
                     tokio::time::sleep(Duration::from_millis(450)).await;
                     return Some(label);
                 }
+            }
+        }
+    }
+
+    // Stage 3: Out-Of-Process Cross-Origin <iframe> CDP targets (OOPIFs — e.g. Sourcepoint
+    // `cdn.privacy-mgmt.com`, Quantcast, Google Funding Choices). Under Chrome Site Isolation
+    // these iframes have their own CDP target in `/json/list` with `type == "iframe"`.
+    if let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        && let Ok(resp) = client
+            .get(format!("http://127.0.0.1:{}/json/list", sess.debug_port))
+            .send()
+            .await
+        && let Ok(targets) = resp.json::<Vec<serde_json::Value>>().await
+    {
+        const OOPIF_CONSENT_JS: &str = r#"(() => {
+          const LABELS = new Set([
+            'zustimmen','alle akzeptieren','akzeptieren','alles akzeptieren','akzeptieren und weiter',
+            'akzeptieren & weiter','alle cookies akzeptieren','einverstanden','alle zulassen',
+            'accept all','accept','accept cookies','accept all cookies','agree','i agree',
+            'allow all','allow all cookies','ok, verstanden'
+          ]);
+          const roots = [document];
+          const seen = new Set();
+          while (roots.length) {
+            const root = roots.shift();
+            if (!root || seen.has(root)) continue;
+            seen.add(root);
+            for (const el of (root.querySelectorAll ? root.querySelectorAll('*') : [])) {
+              if (el.shadowRoot) roots.push(el.shadowRoot);
+              const tag = (el.tagName || '').toUpperCase();
+              const role = (el.getAttribute && el.getAttribute('role')) || '';
+              if (tag !== 'BUTTON' && tag !== 'A' && role !== 'button') continue;
+              const txt = ((el.innerText || el.textContent || el.getAttribute?.('aria-label') || '') + '').trim().toLowerCase().replace(/\s+/g, ' ');
+              if (!LABELS.has(txt)) continue;
+              const cs = getComputedStyle(el);
+              if (cs.visibility === 'hidden' || cs.display === 'none' || parseFloat(cs.opacity) < 0.1) continue;
+              el.scrollIntoView({ block: 'center', behavior: 'instant' });
+              const r = el.getBoundingClientRect();
+              if (r.width < 24 || r.height < 16) continue;
+              const label = ((el.innerText || el.textContent || 'Zustimmen') + '').trim().slice(0, 28);
+              return JSON.stringify({ x: r.left + r.width / 2, y: r.top + r.height / 2, label });
+            }
+          }
+          return '';
+        })()"#;
+
+        for t in targets
+            .into_iter()
+            .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("iframe"))
+            .take(6)
+        {
+            let Some(ws_url) = t.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let iframe_url = t.get("url").and_then(|v| v.as_str()).unwrap_or_default();
+            if let Some(hit) = eval_in_oopif_target(ws_url, OOPIF_CONSENT_JS).await
+                && !hit.is_empty()
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&hit)
+                && let (Some(lx), Some(ly)) = (v["x"].as_f64(), v["y"].as_f64())
+            {
+                let label = v["label"].as_str().unwrap_or("Zustimmen").to_owned();
+                let (ox, oy) = find_iframe_viewport_offset(sess, iframe_url).await;
+                let abs_x = (ox + lx).clamp(8.0, f64::from(sess.width) - 8.0);
+                let abs_y = (oy + ly).clamp(8.0, f64::from(sess.height) - 8.0);
+                // Glide the visible human Bezier mouse directly onto the consent button & click!
+                let _ = human_click(sess, abs_x, abs_y, &label).await;
+                tokio::time::sleep(Duration::from_millis(550)).await;
+                return Some(label);
             }
         }
     }
