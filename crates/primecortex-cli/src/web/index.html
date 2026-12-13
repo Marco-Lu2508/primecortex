@@ -2054,26 +2054,7 @@ async function loadInspector() {
     body.textContent = "Inspector unavailable.";
   }
 }
-$("inspector-toggle")?.addEventListener("click", () => {
-  const el = $("codeg-inspector");
-  const on = el?.classList.toggle("open");
-  $("app-shell")?.classList.toggle("inspector-open", Boolean(on));
-  $("inspector-toggle")?.classList.toggle("active", Boolean(on));
-  if (on) loadInspector();
-});
-$("insp-close")?.addEventListener("click", () => {
-  $("codeg-inspector")?.classList.remove("open");
-  $("app-shell")?.classList.remove("inspector-open");
-  $("inspector-toggle")?.classList.remove("active");
-});
-$("insp-refresh")?.addEventListener("click", loadInspector);
-for (const it of document.querySelectorAll(".insp-tab")) {
-  it.addEventListener("click", () => {
-    inspTab = it.dataset.insp;
-    document.querySelectorAll(".insp-tab").forEach((x) => x.classList.toggle("active", x === it));
-    loadInspector();
-  });
-}
+// Split-pane toggle/close/tab listeners live in the Codex Split-Pane controller below.
 
 document.querySelectorAll(".chip[data-prompt]").forEach((chip) => {
   chip.addEventListener("click", () => {
