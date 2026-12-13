@@ -4858,6 +4858,10 @@ function showAgentCursor(ev) {
     setSplitAgentBanner("captcha", "⚠ Abfrage / Captcha erkannt — bitte kurz im Browser lösen");
     return;
   }
+  if (ev.action === "handoff") {
+    setSplitAgentBanner("captcha", "🤝 Bitte übernehmen: " + (ev.label || "Im Live-Browser fortfahren"));
+    return;
+  }
   const r = surf.getBoundingClientRect();
   const stageR = $("split-browser-stage").getBoundingClientRect();
   if (!r.width || !r.height) return;

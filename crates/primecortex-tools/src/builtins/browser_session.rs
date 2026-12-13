@@ -378,26 +378,27 @@ impl Drop for CdpConn {
     }
 }
 
-struct BrowserSession {
+pub(crate) struct BrowserSession {
     owner: String,
     child: Child,
     conn: Arc<CdpConn>,
-    debug_port: u16,
-    active_target_id: String,
+    pub(crate) debug_port: u16,
+    pub(crate) active_target_id: String,
     ephemeral_dir: Option<PathBuf>,
-    width: u32,
-    height: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
     dpr: f64,
-    cursor_x: f64,
-    cursor_y: f64,
+    pub(crate) cursor_x: f64,
+    pub(crate) cursor_y: f64,
     refs: HashMap<String, AxRef>,
+    pub(crate) last_ax_snapshot: Option<super::browser_cua::AxTreeSnapshot>,
     cursor_tx: tokio::sync::broadcast::Sender<BrowserCursorEvent>,
     frame_tx: watch::Sender<Option<Arc<BrowserScreencastPacket>>>,
     meta_tx: watch::Sender<BrowserPageMeta>,
 }
 
 impl BrowserSession {
-    fn emit_cursor(&self, x: f64, y: f64, action: &str, label: &str) {
+    pub(crate) fn emit_cursor(&self, x: f64, y: f64, action: &str, label: &str) {
         let ts_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| u64::try_from(d.as_millis()).unwrap_or(0))
@@ -411,7 +412,11 @@ impl BrowserSession {
         });
     }
 
-    async fn cdp(&mut self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+    pub(crate) async fn cdp(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value> {
         self.conn.call(method, params).await
     }
 
@@ -725,6 +730,7 @@ pub async fn web_browser_open(
         cursor_x: f64::from(w) / 2.0,
         cursor_y: f64::from(h) / 2.0,
         refs: HashMap::new(),
+        last_ax_snapshot: None,
         cursor_tx,
         frame_tx,
         meta_tx,
@@ -791,7 +797,7 @@ pub async fn web_browser_open(
     Ok(info)
 }
 
-fn lookup_web_browser(id: &str) -> Result<Arc<tokio::sync::Mutex<BrowserSession>>> {
+pub(crate) fn lookup_web_browser(id: &str) -> Result<Arc<tokio::sync::Mutex<BrowserSession>>> {
     let table = sessions_table()
         .lock()
         .map_err(|_| PrimeCortexError::Tool("browser sessions lock poisoned".into()))?;
@@ -1408,12 +1414,16 @@ impl Tool for BrowserOpenTool {
         {
             let res = web_browser_open("shared", initial_url.as_deref(), None, 1280, 800).await?;
             let mut dismissed: Option<String> = None;
-            if initial_url.is_some()
-                && let Ok(arc) = lookup_web_browser("shared")
-            {
+            let mut ax_state = String::new();
+            if let Ok(arc) = lookup_web_browser("shared") {
                 let mut sess = arc.lock().await;
-                tokio::time::sleep(Duration::from_millis(1400)).await;
-                dismissed = try_dismiss_consent_banner(&mut sess).await;
+                if initial_url.is_some() {
+                    tokio::time::sleep(Duration::from_millis(1400)).await;
+                    dismissed = try_dismiss_consent_banner(&mut sess).await;
+                }
+                let snap = super::browser_cua::build_ax_snapshot(&mut sess, 150).await;
+                ax_state = snap.format_full();
+                sess.last_ax_snapshot = Some(snap);
             }
             return Ok(ToolOutput::ok(serde_json::json!({
                 "session": "shared",
@@ -1421,6 +1431,8 @@ impl Tool for BrowserOpenTool {
                 "title": res.title,
                 "reused_shared": true,
                 "dismissed_consent": dismissed,
+                "state": ax_state,
+                "hint": "Use `browser.cua` with numeric element indices from `state` to click, type, scroll, press keys, and navigate like a human."
             })));
         }
 
@@ -1497,6 +1509,7 @@ impl Tool for BrowserOpenTool {
             cursor_x: 640.0,
             cursor_y: 400.0,
             refs: HashMap::new(),
+            last_ax_snapshot: None,
             cursor_tx,
             frame_tx,
             meta_tx,
@@ -1832,8 +1845,10 @@ impl Tool for BrowserEvalTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "browser.eval".to_owned(),
-            description: "Evaluate a JavaScript expression inside an open persistent browser \
-                session and return its JSON value."
+            description: "Evaluate a JavaScript expression for low-level DOM/JS debugging only. \
+                DO NOT use `browser.eval` for clicking, typing, navigating, or reading pages — \
+                always use `browser.cua` so the user sees genuine human mouse/keyboard control \
+                and you receive compact Accessibility-Tree diffs."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -2059,7 +2074,7 @@ impl Tool for BrowserCloseTool {
     }
 }
 
-async fn eval_string(sess: &mut BrowserSession, expr: &str) -> Option<String> {
+pub(crate) async fn eval_string(sess: &mut BrowserSession, expr: &str) -> Option<String> {
     let res = sess
         .cdp(
             "Runtime.evaluate",
@@ -2073,7 +2088,7 @@ async fn eval_string(sess: &mut BrowserSession, expr: &str) -> Option<String> {
 }
 
 /// Detect Google reCAPTCHA / hCaptcha / Cloudflare Turnstile / traffic-light challenges.
-fn detect_captcha_challenge(url: &str, title: &str, text: &str) -> bool {
+pub(crate) fn detect_captcha_challenge(url: &str, title: &str, text: &str) -> bool {
     let url_l = url.to_ascii_lowercase();
     let title_l = title.to_ascii_lowercase();
     let text_l = text.to_ascii_lowercase();
@@ -2106,7 +2121,7 @@ fn human_jitter(seed: u64) -> f64 {
 /// Move the virtual agent mouse smoothly along a natural cubic Bezier arc with Fitts's-Law
 /// ease-in-out timing, dispatching real CDP `mouseMoved` events and live cursor broadcasts
 /// so the user watches a fluid human-like hand glide across the screen.
-async fn human_move_mouse(sess: &mut BrowserSession, to_x: f64, to_y: f64, label: &str) {
+pub(crate) async fn human_move_mouse(sess: &mut BrowserSession, to_x: f64, to_y: f64, label: &str) {
     let from_x = sess.cursor_x.clamp(0.0, f64::from(sess.width));
     let from_y = sess.cursor_y.clamp(0.0, f64::from(sess.height));
     let dx = to_x - from_x;
@@ -2169,27 +2184,102 @@ async fn human_move_mouse(sess: &mut BrowserSession, to_x: f64, to_y: f64, label
     }
 }
 
+/// Human-like click with configurable mouse button, click count, hold duration, and modifier mask.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn human_click_opts(
+    sess: &mut BrowserSession,
+    x: f64,
+    y: f64,
+    label: &str,
+    button: &str,
+    click_count: u32,
+    duration_ms: u64,
+    modifiers: i64,
+) -> Result<()> {
+    human_move_mouse(sess, x, y, label).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    sess.emit_cursor(x, y, "click", label);
+    for c in 1..=click_count.max(1) {
+        sess.cdp(
+            "Input.dispatchMouseEvent",
+            serde_json::json!({
+                "type": "mousePressed",
+                "x": x,
+                "y": y,
+                "button": button,
+                "clickCount": c,
+                "modifiers": modifiers
+            }),
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(duration_ms.clamp(25, 2000))).await;
+        sess.cdp(
+            "Input.dispatchMouseEvent",
+            serde_json::json!({
+                "type": "mouseReleased",
+                "x": x,
+                "y": y,
+                "button": button,
+                "clickCount": c,
+                "modifiers": modifiers
+            }),
+        )
+        .await?;
+        if c < click_count {
+            tokio::time::sleep(Duration::from_millis(55)).await;
+        }
+    }
+    Ok(())
+}
+
 /// Human-like click: curved mouse glide → brief focus hover → ripple + press → realistic hold → release.
 async fn human_click(sess: &mut BrowserSession, x: f64, y: f64, label: &str) -> Result<()> {
-    human_move_mouse(sess, x, y, label).await;
-    tokio::time::sleep(Duration::from_millis(65)).await;
-    sess.emit_cursor(x, y, "click", label);
+    human_click_opts(sess, x, y, label, "left", 1, 75, 0).await
+}
+
+/// Human-like drag & drop along a smooth cubic Bezier trajectory with held left mouse button.
+pub(crate) async fn human_drag(
+    sess: &mut BrowserSession,
+    from_x: f64,
+    from_y: f64,
+    to_x: f64,
+    to_y: f64,
+) -> Result<()> {
+    human_move_mouse(sess, from_x, from_y, "greift…").await;
+    tokio::time::sleep(Duration::from_millis(55)).await;
+    sess.emit_cursor(from_x, from_y, "drag", "zieht…");
     sess.cdp(
         "Input.dispatchMouseEvent",
-        serde_json::json!({"type":"mousePressed","x":x,"y":y,"button":"left","clickCount":1}),
+        serde_json::json!({"type":"mousePressed","x":from_x,"y":from_y,"button":"left","clickCount":1}),
     )
     .await?;
-    tokio::time::sleep(Duration::from_millis(75)).await;
+    let steps = 16usize;
+    for i in 1..=steps {
+        let raw_t = (i as f64) / (steps as f64);
+        let t = raw_t * raw_t * (3.0 - 2.0 * raw_t);
+        let px = from_x + (to_x - from_x) * t;
+        let py = from_y + (to_y - from_y) * t;
+        sess.cursor_x = px;
+        sess.cursor_y = py;
+        sess.emit_cursor(px, py, "move", "zieht…");
+        let _ = sess
+            .cdp(
+                "Input.dispatchMouseEvent",
+                serde_json::json!({"type":"mouseMoved","x":px,"y":py,"button":"left","buttons":1,"clickCount":0}),
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(16)).await;
+    }
     sess.cdp(
         "Input.dispatchMouseEvent",
-        serde_json::json!({"type":"mouseReleased","x":x,"y":y,"button":"left","clickCount":1}),
+        serde_json::json!({"type":"mouseReleased","x":to_x,"y":to_y,"button":"left","clickCount":1}),
     )
     .await?;
     Ok(())
 }
 
 /// Human-like character-by-character typing with realistic inter-key cadence.
-async fn human_type(sess: &mut BrowserSession, text: &str, label: &str) -> Result<()> {
+pub(crate) async fn human_type(sess: &mut BrowserSession, text: &str, label: &str) -> Result<()> {
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_nanos()).unwrap_or(29))
@@ -2211,13 +2301,18 @@ async fn human_type(sess: &mut BrowserSession, text: &str, label: &str) -> Resul
     Ok(())
 }
 
-/// Smooth multi-step mouseWheel scrolling instead of abrupt `window.scrollBy` jumps.
-async fn human_scroll(sess: &mut BrowserSession, total_dy: i64) {
-    let cx = f64::from(sess.width) / 2.0;
-    let cy = f64::from(sess.height) / 2.0;
-    human_move_mouse(sess, cx, cy, &format!("scroll {total_dy}px")).await;
-    let steps: i64 = 10;
-    let step_dy = (total_dy as f64) / (steps as f64);
+/// Smooth multi-step mouseWheel scrolling at an arbitrary viewport coordinate in any direction.
+pub(crate) async fn human_scroll_at(
+    sess: &mut BrowserSession,
+    cx: f64,
+    cy: f64,
+    total_dx: f64,
+    total_dy: f64,
+) {
+    human_move_mouse(sess, cx, cy, "scrollt…").await;
+    let steps = 10usize;
+    let step_dx = total_dx / (steps as f64);
+    let step_dy = total_dy / (steps as f64);
     for _ in 0..steps {
         sess.emit_cursor(cx, cy, "scroll", "scrollt…");
         let _ = sess
@@ -2227,13 +2322,20 @@ async fn human_scroll(sess: &mut BrowserSession, total_dy: i64) {
                     "type": "mouseWheel",
                     "x": cx,
                     "y": cy,
-                    "deltaX": 0.0,
+                    "deltaX": step_dx,
                     "deltaY": step_dy,
                 }),
             )
             .await;
-        tokio::time::sleep(Duration::from_millis(26)).await;
+        tokio::time::sleep(Duration::from_millis(24)).await;
     }
+}
+
+/// Smooth multi-step mouseWheel scrolling instead of abrupt `window.scrollBy` jumps.
+async fn human_scroll(sess: &mut BrowserSession, total_dy: i64) {
+    let cx = f64::from(sess.width) / 2.0;
+    let cy = f64::from(sess.height) / 2.0;
+    human_scroll_at(sess, cx, cy, 0.0, total_dy as f64).await;
 }
 
 /// Normalize a button label for cookie/GDPR consent matching.
@@ -2287,7 +2389,7 @@ fn collect_child_frames(node: &serde_json::Value, is_root: bool, out: &mut Vec<S
 
 /// Connect briefly to an Out-Of-Process Cross-Origin `<iframe>` (OOPIF) CDP target and run
 /// a `Runtime.evaluate` expression returning a string (used for Sourcepoint/Quantcast/CMP iframes).
-async fn eval_in_oopif_target(ws_url: &str, expression: &str) -> Option<String> {
+pub(crate) async fn eval_in_oopif_target(ws_url: &str, expression: &str) -> Option<String> {
     let (mut ws, _) = tokio::time::timeout(
         Duration::from_secs(3),
         tokio_tungstenite::connect_async(ws_url),
@@ -2325,7 +2427,10 @@ async fn eval_in_oopif_target(ws_url: &str, expression: &str) -> Option<String> 
 
 /// Find the bounding rect `(left, top, width, height)` of an `<iframe>` in the main page
 /// matching the OOPIF target URL so we can convert iframe-local coords to page viewport coords.
-async fn find_iframe_viewport_offset(sess: &mut BrowserSession, iframe_url: &str) -> (f64, f64) {
+pub(crate) async fn find_iframe_viewport_offset(
+    sess: &mut BrowserSession,
+    iframe_url: &str,
+) -> (f64, f64) {
     let url_json = serde_json::to_string(iframe_url).unwrap_or_else(|_| "\"\"".into());
     let expr = format!(
         r#"(() => {{
@@ -2361,7 +2466,7 @@ async fn find_iframe_viewport_offset(sess: &mut BrowserSession, iframe_url: &str
 /// "Accept all", etc.) across Main DOM, nested Shadow DOMs (Consentmanager/Usercentrics/OneTrust/Cookiebot),
 /// Same-Origin `<iframe>`s, AND Out-Of-Process Cross-Origin `<iframe>` Targets (OOPIFs such as
 /// Sourcepoint `privacy-mgmt.com`, Google Funding Choices, Quantcast).
-async fn try_dismiss_consent_banner(sess: &mut BrowserSession) -> Option<String> {
+pub(crate) async fn try_dismiss_consent_banner(sess: &mut BrowserSession) -> Option<String> {
     const SHADOW_CONSENT_JS: &str = r#"(() => {
       const LABELS = new Set([
         'zustimmen','alle akzeptieren','akzeptieren','alles akzeptieren','akzeptieren und weiter',
@@ -2729,6 +2834,10 @@ pub fn extract_interactive_ax_refs(nodes: &[serde_json::Value], max_refs: usize)
         });
     }
     out
+}
+
+pub(crate) fn decode_base64_std_pub(input: &str) -> Result<Vec<u8>> {
+    decode_base64_std(input)
 }
 
 fn decode_base64_std(input: &str) -> Result<Vec<u8>> {

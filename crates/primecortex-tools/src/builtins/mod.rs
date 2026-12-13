@@ -22,6 +22,7 @@
 //! `DISPLAY` + `xdotool` exist, honest `Unsupported` otherwise).
 
 pub(crate) mod browser_cdp;
+pub(crate) mod browser_cua;
 pub mod browser_dom;
 pub mod browser_session;
 pub mod code_exec;
@@ -744,6 +745,7 @@ pub(crate) fn shape_stream_output(text: &str) -> (String, bool) {
 pub use shell::{is_secret_key, scrubbed_env};
 
 pub use browser_cdp::BrowserFetchTool;
+pub use browser_cua::BrowserCuaTool;
 pub use browser_dom::{BrowserClickTool, BrowserScreenshotTool, BrowserTypeTool};
 pub use browser_session::{
     BrowserActTool, BrowserCloseTabTool, BrowserCloseTool, BrowserEvalTool, BrowserGotoTool,

@@ -1,0 +1,1444 @@
+//! Codex-style Computer/Browser Use Agent (`browser.cua`) — pure Rust over CDP.
+//!
+//! Features:
+//! - Compact indented Accessibility Tree with stable numeric element IDs (`1`, `2`, `42`, ...)
+//!   covering Main DOM, Shadow DOMs, and Out-Of-Process Cross-Origin `<iframe>` targets (OOPIFs).
+//! - Token-efficient Accessibility Tree **diffing** (`+`, `~`, `Removed element IDs: ...`)
+//!   plus focused element tracking (`The focused UI element is ...`), auto-resetting on URL changes.
+//! - Batched human-like UI actions in a single tool call (`move`, `click`, `drag`, `type_text`,
+//!   `paste`, `press_key`, `scroll`, `select_text`, `set_value`, `goto`, `back`, `forward`,
+//!   `reload`, `new_tab`, `switch_tab`, `close_tab`, `list_tabs`, `dismiss_cookies`,
+//!   `mark_handoff`, `wait`, `get_state`, `screenshot`), always gliding the visible Bezier mouse.
+
+use super::path::resolve_confined;
+use super::web_http::{guard_url, parse_http_url};
+use crate::{Tool, ToolContext};
+use async_trait::async_trait;
+use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
+use std::collections::HashMap;
+use std::time::Duration;
+
+use super::browser_session::{
+    BrowserSession, detect_captcha_challenge, eval_in_oopif_target, eval_string,
+    find_iframe_viewport_offset, human_click_opts, human_drag, human_move_mouse, human_scroll_at,
+    human_type, lookup_web_browser, try_dismiss_consent_banner, web_browser_close_tab,
+    web_browser_new_tab, web_browser_open, web_browser_switch_tab, web_browser_tabs,
+};
+
+/// One interactive or semantic node in the compact Accessibility Tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AxTreeNode {
+    pub id: u32,
+    pub depth: u8,
+    pub role: String,
+    pub name: String,
+    pub value: String,
+    pub focused: bool,
+    pub settable: bool,
+    /// Stable structural key used to preserve numeric IDs across diffs on the same page.
+    pub stable_key: String,
+    /// Backend DOM node ID (for main-frame / same-origin-frame nodes).
+    pub backend_node_id: Option<i64>,
+    /// For OOPIF cross-origin iframe nodes: CDP WS URL + iframe URL + cached viewport coords.
+    pub oopif_ws_url: Option<String>,
+    pub oopif_url: Option<String>,
+    pub cached_xy: Option<(i32, i32)>,
+}
+
+/// Snapshot of a page's Accessibility Tree for diffing and numeric-ID targeting.
+#[derive(Debug, Clone)]
+pub struct AxTreeSnapshot {
+    pub url: String,
+    pub title: String,
+    pub tab_label: String,
+    pub next_id: u32,
+    pub nodes: Vec<AxTreeNode>,
+    pub by_id: HashMap<u32, AxTreeNode>,
+    pub key_to_id: HashMap<String, u32>,
+    pub focused_id: Option<u32>,
+}
+
+impl AxTreeSnapshot {
+    /// Format one node as a compact Codex-style indented line: `<tabs><id> <role> [(settable)] <name> [= value]`.
+    #[must_use]
+    pub fn format_node(n: &AxTreeNode) -> String {
+        let indent = "\t".repeat(usize::from(n.depth.min(6)));
+        let settable = if n.settable { " (settable)" } else { "" };
+        let val = if n.value.is_empty() || n.value == n.name {
+            String::new()
+        } else {
+            let trimmed: String = n.value.chars().take(80).collect();
+            format!(" [value={trimmed:?}]")
+        };
+        if n.name.is_empty() {
+            format!("{indent}{} {}{}{}", n.id, n.role, settable, val)
+        } else {
+            format!("{indent}{} {}{} {}{}", n.id, n.role, settable, n.name, val)
+        }
+    }
+
+    /// Format the full Accessibility Tree (used on first observation, URL change, or `disable_diffing: true`).
+    #[must_use]
+    pub fn format_full(&self) -> String {
+        let mut lines = Vec::with_capacity(self.nodes.len() + 3);
+        lines.push(format!(
+            "Browser tab: {}, Title: {:?}, URL: {:?}.",
+            self.tab_label, self.title, self.url
+        ));
+        for n in &self.nodes {
+            lines.push(Self::format_node(n));
+        }
+        if let Some(fid) = self.focused_id
+            && let Some(fnod) = self.by_id.get(&fid)
+        {
+            lines.push(format!(
+                "The focused UI element is {}",
+                Self::format_node(fnod).trim_start_matches('\t')
+            ));
+        }
+        lines.join("\n")
+    }
+}
+
+/// Summarize sorted removed element IDs into compact ranges (e.g. `12-15, 22, 30-31`).
+#[must_use]
+pub fn format_removed_ranges(mut ids: Vec<u32>) -> String {
+    if ids.is_empty() {
+        return String::new();
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    let mut parts = Vec::new();
+    let mut start = ids[0];
+    let mut prev = ids[0];
+    for &id in &ids[1..] {
+        if id == prev + 1 {
+            prev = id;
+        } else {
+            if start == prev {
+                parts.push(start.to_string());
+            } else {
+                parts.push(format!("{start}-{prev}"));
+            }
+            start = id;
+            prev = id;
+        }
+    }
+    if start == prev {
+        parts.push(start.to_string());
+    } else {
+        parts.push(format!("{start}-{prev}"));
+    }
+    parts.join(", ")
+}
+
+/// Produce a Codex-style diff between `prev` and `curr` AX snapshots.
+/// Falls back to full tree when the URL changed or when `disable_diffing` is true.
+#[must_use]
+pub fn diff_ax_snapshots(
+    prev: Option<&AxTreeSnapshot>,
+    curr: &AxTreeSnapshot,
+    disable_diffing: bool,
+) -> String {
+    let Some(prev) = prev else {
+        return curr.format_full();
+    };
+    if disable_diffing || prev.url != curr.url {
+        return curr.format_full();
+    }
+
+    let mut removed = Vec::new();
+    for &old_id in prev.by_id.keys() {
+        if !curr.by_id.contains_key(&old_id) {
+            removed.push(old_id);
+        }
+    }
+
+    let mut changed_lines = Vec::new();
+    for n in &curr.nodes {
+        match prev.by_id.get(&n.id) {
+            None => changed_lines.push(format!("+\t{}", AxTreeSnapshot::format_node(n))),
+            Some(old) => {
+                if old.role != n.role || old.name != n.name || old.value != n.value {
+                    changed_lines.push(format!("~\t{}", AxTreeSnapshot::format_node(n)));
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    out.push(format!(
+        "Browser tab: {}, Title: {:?}, URL: {:?}.",
+        curr.tab_label, curr.title, curr.url
+    ));
+    if removed.is_empty() && changed_lines.is_empty() {
+        out.push("No accessibility tree changes.".to_owned());
+    } else {
+        out.push(
+            "The following is a diff from the previous accessibility tree with ~ and + representing changed and added elements, respectively. Removed elements are summarized by ID range."
+                .to_owned(),
+        );
+        if !removed.is_empty() {
+            out.push(format!(
+                "Removed element IDs: {}",
+                format_removed_ranges(removed)
+            ));
+        }
+        out.extend(changed_lines);
+    }
+    if let Some(fid) = curr.focused_id
+        && let Some(fnod) = curr.by_id.get(&fid)
+    {
+        out.push(format!(
+            "The focused UI element is {}",
+            AxTreeSnapshot::format_node(fnod).trim_start_matches('\t')
+        ));
+    }
+    out.join("\n")
+}
+
+/// Map Chromium Accessibility role names to concise, model-friendly roles.
+fn normalize_ax_role(raw: &str) -> Option<(&'static str, bool)> {
+    match raw.to_ascii_lowercase().as_str() {
+        "button" => Some(("button", false)),
+        "link" => Some(("link", false)),
+        "textbox" | "textarea" => Some(("text entry area", true)),
+        "searchbox" => Some(("search box", true)),
+        "combobox" => Some(("combobox", true)),
+        "checkbox" => Some(("checkbox", false)),
+        "radio" => Some(("radio", false)),
+        "switch" => Some(("switch", false)),
+        "tab" => Some(("tab", false)),
+        "menuitem" | "menuitemcheckbox" | "menuitemradio" => Some(("menuitem", false)),
+        "option" => Some(("option", false)),
+        "slider" => Some(("slider", true)),
+        "spinbutton" => Some(("spinbutton", true)),
+        "heading" => Some(("heading", false)),
+        "dialog" | "alertdialog" => Some(("dialog", false)),
+        "statictext" => Some(("text", false)),
+        "img" | "image" => Some(("image", false)),
+        _ => None,
+    }
+}
+
+/// Build a fresh compact AX-Tree snapshot covering Main DOM, Shadow DOMs, Same-Origin frames,
+/// AND Out-Of-Process Cross-Origin `<iframe>` targets (OOPIFs like Sourcepoint consent overlays).
+pub async fn build_ax_snapshot(sess: &mut BrowserSession, max_nodes: usize) -> AxTreeSnapshot {
+    let url = eval_string(sess, "location.href").await.unwrap_or_default();
+    let title = eval_string(sess, "document.title")
+        .await
+        .unwrap_or_default();
+
+    let prev = sess.last_ax_snapshot.as_ref().filter(|p| p.url == url);
+    let mut next_id: u32 = prev.map_or(1, |p| p.next_id);
+    let prev_keys: HashMap<String, u32> = prev.map(|p| p.key_to_id.clone()).unwrap_or_default();
+
+    let mut nodes: Vec<AxTreeNode> = Vec::new();
+    let mut by_id: HashMap<u32, AxTreeNode> = HashMap::new();
+    let mut key_to_id: HashMap<String, u32> = HashMap::new();
+    let mut used_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut focused_id: Option<u32> = None;
+    let mut key_counts: HashMap<String, u32> = HashMap::new();
+
+    let mut alloc_id = |base_key: String| -> (u32, String) {
+        let occ = key_counts.entry(base_key.clone()).or_insert(0);
+        *occ += 1;
+        let full_key = format!("{base_key}#{occ}");
+        let id = if let Some(&old) = prev_keys.get(&full_key)
+            && !used_ids.contains(&old)
+        {
+            old
+        } else {
+            let id = next_id;
+            next_id += 1;
+            id
+        };
+        used_ids.insert(id);
+        (id, full_key)
+    };
+
+    // 1. Main frame Accessibility Tree (includes Shadow DOMs automatically in Chromium!).
+    if let Ok(ax) = sess
+        .cdp("Accessibility.getFullAXTree", serde_json::json!({}))
+        .await
+        && let Some(raw_nodes) = ax.get("nodes").and_then(|v| v.as_array())
+    {
+        // Build parent->depth map for clean visual indentation.
+        let mut parent_map: HashMap<String, String> = HashMap::new();
+        for rn in raw_nodes {
+            if let (Some(nid), Some(pid)) = (
+                rn.get("nodeId").and_then(|v| v.as_str()),
+                rn.get("parentId").and_then(|v| v.as_str()),
+            ) {
+                parent_map.insert(nid.to_owned(), pid.to_owned());
+            }
+        }
+        let mut text_budget: usize = 60;
+        for rn in raw_nodes {
+            if nodes.len() >= max_nodes {
+                break;
+            }
+            if rn.get("ignored").and_then(|v| v.as_bool()) == Some(true) {
+                continue;
+            }
+            let raw_role = rn
+                .pointer("/role/value")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let Some((role, settable)) = normalize_ax_role(raw_role) else {
+                continue;
+            };
+            let name = rn
+                .pointer("/name/value")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let value = rn
+                .pointer("/value/value")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            let backend_node_id = rn.get("backendDOMNodeId").and_then(|v| v.as_i64());
+
+            // Keep all interactive controls; keep headings/dialogs and concise text lines within budget.
+            if role == "text" {
+                if name.len() < 2 || text_budget == 0 {
+                    continue;
+                }
+                text_budget -= 1;
+            } else if (role == "image" || backend_node_id.is_none()) && name.is_empty() {
+                continue;
+            }
+
+            let focused = rn
+                .get("properties")
+                .and_then(|v| v.as_array())
+                .is_some_and(|props| {
+                    props.iter().any(|p| {
+                        p.get("name").and_then(|v| v.as_str()) == Some("focused")
+                            && p.pointer("/value/value").and_then(|v| v.as_bool()) == Some(true)
+                    })
+                });
+
+            // Compute compact depth (0..=4) by walking ancestor chain.
+            let mut raw_depth = 0u8;
+            if let Some(mut cur) = rn.get("nodeId").and_then(|v| v.as_str()).map(str::to_owned) {
+                while let Some(p) = parent_map.get(&cur) {
+                    raw_depth = raw_depth.saturating_add(1);
+                    if raw_depth >= 12 {
+                        break;
+                    }
+                    cur = p.clone();
+                }
+            }
+            let depth = (raw_depth / 3).min(4);
+
+            let name_short: String = name.chars().take(120).collect();
+            let base_key = if let Some(bid) = backend_node_id {
+                format!("m:{bid}:{role}")
+            } else {
+                format!("m:{role}:{name_short}")
+            };
+            let (id, stable_key) = alloc_id(base_key);
+            if focused {
+                focused_id = Some(id);
+            }
+            let node = AxTreeNode {
+                id,
+                depth,
+                role: role.to_owned(),
+                name: name_short,
+                value,
+                focused,
+                settable,
+                stable_key: stable_key.clone(),
+                backend_node_id,
+                oopif_ws_url: None,
+                oopif_url: None,
+                cached_xy: None,
+            };
+            key_to_id.insert(stable_key, id);
+            by_id.insert(id, node.clone());
+            nodes.push(node);
+        }
+    }
+
+    // 2. Out-Of-Process Cross-Origin <iframe> targets (OOPIFs — e.g. Sourcepoint/Quantcast CMPs,
+    // embedded login/support/checkout widgets) so the agent sees AND can click their controls by ID!
+    if nodes.len() < max_nodes
+        && let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+        && let Ok(resp) = client
+            .get(format!("http://127.0.0.1:{}/json/list", sess.debug_port))
+            .send()
+            .await
+        && let Ok(targets) = resp.json::<Vec<serde_json::Value>>().await
+    {
+        const OOPIF_CONTROLS_JS: &str = r#"(() => {
+          const out = [];
+          const roots = [document];
+          const seen = new Set();
+          while (roots.length && out.length < 30) {
+            const root = roots.shift();
+            if (!root || seen.has(root)) continue;
+            seen.add(root);
+            for (const el of (root.querySelectorAll ? root.querySelectorAll('*') : [])) {
+              if (el.shadowRoot) roots.push(el.shadowRoot);
+              const tag = (el.tagName || '').toUpperCase();
+              const roleAttr = (el.getAttribute && el.getAttribute('role')) || '';
+              let role = null;
+              let settable = false;
+              if (tag === 'BUTTON' || roleAttr === 'button') role = 'button';
+              else if (tag === 'A' && el.href) role = 'link';
+              else if (tag === 'TEXTAREA' || (tag === 'INPUT' && !['hidden','button','submit','checkbox','radio'].includes(el.type))) { role = 'text entry area'; settable = true; }
+              else if (tag === 'H1' || tag === 'H2' || tag === 'H3') role = 'heading';
+              if (!role) continue;
+              const cs = getComputedStyle(el);
+              if (cs.visibility === 'hidden' || cs.display === 'none' || parseFloat(cs.opacity) < 0.1) continue;
+              const r = el.getBoundingClientRect();
+              if (r.width < 12 || r.height < 12) continue;
+              const txt = ((el.innerText || el.textContent || el.getAttribute?.('aria-label') || el.placeholder || '') + '').trim().replace(/\s+/g, ' ').slice(0, 100);
+              if (!txt && !settable) continue;
+              out.push({
+                role,
+                name: txt,
+                value: (el.value || '').toString().slice(0, 80),
+                settable,
+                x: Math.round(r.left + r.width / 2),
+                y: Math.round(r.top + r.height / 2)
+              });
+              if (out.length >= 30) break;
+            }
+          }
+          return JSON.stringify(out);
+        })()"#;
+
+        for t in targets
+            .into_iter()
+            .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("iframe"))
+            .take(4)
+        {
+            let Some(ws_url) = t.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let iframe_url = t.get("url").and_then(|v| v.as_str()).unwrap_or_default();
+            if iframe_url.is_empty() || iframe_url == "about:blank" {
+                continue;
+            }
+            let Some(raw) = eval_in_oopif_target(ws_url, OOPIF_CONTROLS_JS).await else {
+                continue;
+            };
+            let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) else {
+                continue;
+            };
+            if items.is_empty() {
+                continue;
+            }
+            let (ox, oy) = find_iframe_viewport_offset(sess, iframe_url).await;
+            for item in items {
+                if nodes.len() >= max_nodes {
+                    break;
+                }
+                let role = item["role"].as_str().unwrap_or("button").to_owned();
+                let name = item["name"].as_str().unwrap_or_default().to_owned();
+                let value = item["value"].as_str().unwrap_or_default().to_owned();
+                let settable = item["settable"].as_bool().unwrap_or(false);
+                let lx = item["x"].as_f64().unwrap_or(0.0);
+                let ly = item["y"].as_f64().unwrap_or(0.0);
+                let abs_x = (ox + lx).clamp(4.0, f64::from(sess.width) - 4.0) as i32;
+                let abs_y = (oy + ly).clamp(4.0, f64::from(sess.height) - 4.0) as i32;
+                let base_key = format!(
+                    "if:{}:{role}:{name}",
+                    &iframe_url[..iframe_url.len().min(48)]
+                );
+                let (id, stable_key) = alloc_id(base_key);
+                let node = AxTreeNode {
+                    id,
+                    depth: 1,
+                    role,
+                    name,
+                    value,
+                    focused: false,
+                    settable,
+                    stable_key: stable_key.clone(),
+                    backend_node_id: None,
+                    oopif_ws_url: Some(ws_url.to_owned()),
+                    oopif_url: Some(iframe_url.to_owned()),
+                    cached_xy: Some((abs_x, abs_y)),
+                };
+                key_to_id.insert(stable_key, id);
+                by_id.insert(id, node.clone());
+                nodes.push(node);
+            }
+        }
+    }
+
+    let tab_label = if sess.active_target_id.is_empty() {
+        "1".to_owned()
+    } else {
+        sess.active_target_id.chars().take(8).collect::<String>()
+    };
+
+    AxTreeSnapshot {
+        url,
+        title,
+        tab_label,
+        next_id,
+        nodes,
+        by_id,
+        key_to_id,
+        focused_id,
+    }
+}
+
+/// Resolve a Codex-style target (`42` element ID, `[x, y]` viewport coords, `"@e1"`, CSS selector,
+/// or visible button text) into `(x, y, label)`.
+async fn resolve_cua_target(
+    sess: &mut BrowserSession,
+    target: &serde_json::Value,
+) -> Result<(f64, f64, String)> {
+    // 1. Numeric element index from AX tree (e.g. `42`)
+    if let Some(id_u64) = target.as_u64() {
+        let id = u32::try_from(id_u64).unwrap_or(0);
+        let node = sess
+            .last_ax_snapshot
+            .as_ref()
+            .and_then(|s| s.by_id.get(&id))
+            .cloned()
+            .ok_or_else(|| {
+                PrimeCortexError::NotFound(format!(
+                    "unknown AX element index {id}; call get_state first"
+                ))
+            })?;
+        let label = if node.name.is_empty() {
+            node.role.clone()
+        } else {
+            node.name.clone()
+        };
+        if let Some(bid) = node.backend_node_id {
+            let _ = sess
+                .cdp(
+                    "DOM.scrollIntoViewIfNeeded",
+                    serde_json::json!({ "backendNodeId": bid }),
+                )
+                .await;
+            let bm = sess
+                .cdp(
+                    "DOM.getBoxModel",
+                    serde_json::json!({ "backendNodeId": bid }),
+                )
+                .await?;
+            let c = bm
+                .pointer("/model/content")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    PrimeCortexError::Tool(format!("element {id} ({label}) has no visible box"))
+                })?;
+            if c.len() < 8 {
+                return Err(PrimeCortexError::Tool(format!("element {id} invalid box")));
+            }
+            let x = (c[0].as_f64().unwrap_or(0.0) + c[4].as_f64().unwrap_or(0.0)) / 2.0;
+            let y = (c[1].as_f64().unwrap_or(0.0) + c[5].as_f64().unwrap_or(0.0)) / 2.0;
+            return Ok((x, y, label));
+        }
+        if let Some((cx, cy)) = node.cached_xy {
+            // Re-scroll the OOPIF element into view if needed and return its viewport coords.
+            if let Some(ref ws_url) = node.oopif_ws_url {
+                let want = serde_json::to_string(&node.name).unwrap_or_else(|_| "\"\"".into());
+                let recheck = format!(
+                    r#"(() => {{
+                      const want = {want}.trim().toLowerCase();
+                      const roots = [document];
+                      while (roots.length) {{
+                        const r = roots.shift();
+                        for (const el of (r.querySelectorAll ? r.querySelectorAll('*') : [])) {{
+                          if (el.shadowRoot) roots.push(el.shadowRoot);
+                          const t = ((el.innerText||el.textContent||el.getAttribute?.('aria-label')||'')+'').trim().replace(/\s+/g,' ').toLowerCase();
+                          if (t === want) {{
+                            el.scrollIntoView({{block:'center',behavior:'instant'}});
+                            const b = el.getBoundingClientRect();
+                            if (b.width > 8 && b.height > 8) return JSON.stringify({{x:b.left+b.width/2,y:b.top+b.height/2}});
+                          }}
+                        }}
+                      }}
+                      return '';
+                    }})()"#
+                );
+                if let Some(raw) = eval_in_oopif_target(ws_url, &recheck).await
+                    && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+                    && let (Some(lx), Some(ly)) = (v["x"].as_f64(), v["y"].as_f64())
+                {
+                    let (ox, oy) = find_iframe_viewport_offset(
+                        sess,
+                        node.oopif_url.as_deref().unwrap_or_default(),
+                    )
+                    .await;
+                    return Ok((
+                        (ox + lx).clamp(4.0, f64::from(sess.width) - 4.0),
+                        (oy + ly).clamp(4.0, f64::from(sess.height) - 4.0),
+                        label,
+                    ));
+                }
+            }
+            return Ok((f64::from(cx), f64::from(cy), label));
+        }
+        return Err(PrimeCortexError::Tool(format!(
+            "element {id} ({label}) has no clickable coordinates"
+        )));
+    }
+
+    // 2. Coordinate tuple `[x, y]`
+    if let Some(arr) = target.as_array()
+        && arr.len() == 2
+        && let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64())
+    {
+        return Ok((
+            x.clamp(0.0, f64::from(sess.width)),
+            y.clamp(0.0, f64::from(sess.height)),
+            format!("[{}, {}]", x.round() as i64, y.round() as i64),
+        ));
+    }
+
+    // 3. String: numeric string ("42"), CSS selector, or visible button/link text
+    if let Some(s) = target.as_str() {
+        if let Ok(num) = s.trim().parse::<u64>() {
+            return Box::pin(resolve_cua_target(sess, &serde_json::json!(num))).await;
+        }
+        let selector_json = serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
+        let expr = format!(
+            r#"(() => {{
+              const q = {selector_json};
+              const roots = [document];
+              const seen = new Set();
+              let el = null;
+              while (roots.length && !el) {{
+                const root = roots.shift();
+                if (!root || seen.has(root)) continue;
+                seen.add(root);
+                try {{ el = root.querySelector(q); }} catch (_) {{}}
+                if (el) break;
+                for (const n of (root.querySelectorAll ? root.querySelectorAll('*') : [])) {{
+                  if (n.shadowRoot) roots.push(n.shadowRoot);
+                }}
+              }}
+              if (!el) {{
+                const want = q.replace(/^text:/i, '').trim().toLowerCase();
+                const roots2 = [document];
+                const seen2 = new Set();
+                while (roots2.length && !el) {{
+                  const root = roots2.shift();
+                  if (!root || seen2.has(root)) continue;
+                  seen2.add(root);
+                  for (const n of (root.querySelectorAll ? root.querySelectorAll('*') : [])) {{
+                    if (n.shadowRoot) roots2.push(n.shadowRoot);
+                    const tag = (n.tagName || '').toUpperCase();
+                    if (tag !== 'BUTTON' && tag !== 'A' && n.getAttribute?.('role') !== 'button') continue;
+                    const t = ((n.innerText || n.textContent || n.getAttribute?.('aria-label') || '') + '').trim().toLowerCase();
+                    if (t === want) {{
+                      const rr = n.getBoundingClientRect();
+                      if (rr.width > 4 && rr.height > 4) {{ el = n; break; }}
+                    }}
+                  }}
+                }}
+              }}
+              if (!el) return '';
+              el.scrollIntoView({{block:'center',behavior:'instant'}});
+              const r = el.getBoundingClientRect();
+              return JSON.stringify({{x:r.left+r.width/2,y:r.top+r.height/2,label:(el.innerText||el.getAttribute('aria-label')||el.placeholder||q).trim().slice(0,24)}});
+            }})()"#
+        );
+        if let Some(raw) = eval_string(sess, &expr).await
+            && !raw.is_empty()
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let (Some(x), Some(y)) = (v["x"].as_f64(), v["y"].as_f64())
+        {
+            let lbl = v["label"].as_str().unwrap_or(s).to_owned();
+            return Ok((x, y, lbl));
+        }
+        return Err(PrimeCortexError::NotFound(format!(
+            "target {s:?} did not match any visible element"
+        )));
+    }
+
+    Err(PrimeCortexError::InvalidInput(
+        "target must be an AX element index (integer), [x, y] coordinate pair, or CSS/text string"
+            .into(),
+    ))
+}
+
+/// Parsed keyboard event descriptor supporting Codex / xdotool syntax (`"Return"`, `"ctrl+a"`, `"super+c"`, `"Up"`, `"Tab"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedKeyCombo {
+    pub key: String,
+    pub code: String,
+    pub vk: i64,
+    pub modifiers: i64, // CDP bitmask: Alt=1, Ctrl=2, Meta=4, Shift=8
+    pub text: Option<String>,
+}
+
+/// Parse an xdotool/Codex-style key or modifier combo into CDP `Input.dispatchKeyEvent` parameters.
+#[must_use]
+pub fn parse_key_combo(spec: &str) -> ParsedKeyCombo {
+    let mut modifiers = 0i64;
+    let mut main_key = spec.trim();
+    if spec.contains('+') && spec.len() > 1 {
+        let parts: Vec<&str> = spec.split('+').map(str::trim).collect();
+        for &m in &parts[..parts.len() - 1] {
+            match m.to_ascii_lowercase().as_str() {
+                "alt" | "option" => modifiers |= 1,
+                "ctrl" | "control" => modifiers |= 2,
+                "meta" | "super" | "cmd" | "command" => modifiers |= 4,
+                "shift" => modifiers |= 8,
+                _ => {}
+            }
+        }
+        main_key = parts[parts.len() - 1];
+    }
+
+    let (key, code, vk, text) = match main_key.to_ascii_lowercase().as_str() {
+        "return" | "enter" => (
+            "Enter".to_owned(),
+            "Enter".to_owned(),
+            13,
+            Some("\r".to_owned()),
+        ),
+        "tab" => ("Tab".to_owned(), "Tab".to_owned(), 9, None),
+        "escape" | "esc" => ("Escape".to_owned(), "Escape".to_owned(), 27, None),
+        "backspace" => ("Backspace".to_owned(), "Backspace".to_owned(), 8, None),
+        "delete" | "del" => ("Delete".to_owned(), "Delete".to_owned(), 46, None),
+        "space" | " " => (" ".to_owned(), "Space".to_owned(), 32, Some(" ".to_owned())),
+        "up" | "arrowup" => ("ArrowUp".to_owned(), "ArrowUp".to_owned(), 38, None),
+        "down" | "arrowdown" => ("ArrowDown".to_owned(), "ArrowDown".to_owned(), 40, None),
+        "left" | "arrowleft" => ("ArrowLeft".to_owned(), "ArrowLeft".to_owned(), 37, None),
+        "right" | "arrowright" => ("ArrowRight".to_owned(), "ArrowRight".to_owned(), 39, None),
+        "home" => ("Home".to_owned(), "Home".to_owned(), 36, None),
+        "end" => ("End".to_owned(), "End".to_owned(), 35, None),
+        "pageup" | "prior" => ("PageUp".to_owned(), "PageUp".to_owned(), 33, None),
+        "pagedown" | "next" => ("PageDown".to_owned(), "PageDown".to_owned(), 34, None),
+        other => {
+            if other.len() == 1 {
+                let ch = main_key.chars().next().unwrap_or('a');
+                let upper = ch.to_ascii_uppercase();
+                let code = if ch.is_ascii_alphabetic() {
+                    format!("Key{upper}")
+                } else if ch.is_ascii_digit() {
+                    format!("Digit{ch}")
+                } else {
+                    String::new()
+                };
+                let vk = i64::from(upper as u32);
+                let txt = if modifiers == 0 || modifiers == 8 {
+                    Some(ch.to_string())
+                } else {
+                    None
+                };
+                (ch.to_string(), code, vk, txt)
+            } else {
+                (main_key.to_owned(), main_key.to_owned(), 0, None)
+            }
+        }
+    };
+
+    ParsedKeyCombo {
+        key,
+        code,
+        vk,
+        modifiers,
+        text,
+    }
+}
+
+/// Dispatch a human-like key press (with optional modifier bitmask & hold duration).
+async fn human_press_key(sess: &mut BrowserSession, key_spec: &str, duration_ms: u64) {
+    let combo = parse_key_combo(key_spec);
+    sess.emit_cursor(
+        sess.cursor_x,
+        sess.cursor_y,
+        "type",
+        &format!("Taste {key_spec}"),
+    );
+    let mut down = serde_json::json!({
+        "type": "keyDown",
+        "key": combo.key,
+        "code": combo.code,
+        "windowsVirtualKeyCode": combo.vk,
+        "modifiers": combo.modifiers,
+    });
+    if let Some(ref t) = combo.text {
+        down["text"] = serde_json::json!(t);
+    }
+    let _ = sess.cdp("Input.dispatchKeyEvent", down).await;
+    tokio::time::sleep(Duration::from_millis(duration_ms.clamp(25, 1000))).await;
+    let _ = sess
+        .cdp(
+            "Input.dispatchKeyEvent",
+            serde_json::json!({
+                "type": "keyUp",
+                "key": combo.key,
+                "code": combo.code,
+                "windowsVirtualKeyCode": combo.vk,
+                "modifiers": combo.modifiers,
+            }),
+        )
+        .await;
+}
+
+/// `browser.cua` — Codex/Operator-style unified human Browser Use tool.
+pub struct BrowserCuaTool;
+
+#[async_trait]
+impl Tool for BrowserCuaTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "browser.cua".to_owned(),
+            description: "Primary human-like Browser Use tool (Codex/Operator style). Always prefer \
+                `browser.cua` over `browser.eval` for web browsing, clicking, typing, scrolling, and \
+                reading pages! Executes one or more batched human UI actions (with visible curved \
+                Bezier mouse motion) on the shared live browser and automatically returns a compact \
+                Accessibility-Tree diff (`+` added, `~` changed, `Removed element IDs`, plus focused \
+                element) with numeric element indices (`1`, `2`, `42`, ...) covering Main DOM, Shadow \
+                DOMs, and Cross-Origin iframes.\n\
+                Workflow: batch deterministic actions into one `actions` array (e.g. click + type_text + \
+                press_key Return), then inspect the returned AX diff to verify the result end-to-end. \
+                Cookie/GDPR consent popups require NO confirmation — auto-dismissed on navigation or \
+                via `dismiss_cookies`. For passwords/2FA/payments/security warnings/CAPTCHAs call \
+                `mark_handoff` so the user takes over in the live browser."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "actions": {
+                        "type": "array",
+                        "description": "Ordered list of human UI actions to execute sequentially.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": {
+                                    "type": "string",
+                                    "enum": [
+                                        "open", "goto", "back", "forward", "reload",
+                                        "new_tab", "switch_tab", "close_tab", "list_tabs",
+                                        "move", "click", "drag", "type_text", "paste",
+                                        "press_key", "scroll", "select_text", "set_value",
+                                        "dismiss_cookies", "mark_handoff", "wait",
+                                        "get_state", "screenshot"
+                                    ]
+                                },
+                                "url": {"type": "string", "description": "http(s) URL for open/goto/new_tab."},
+                                "tab_id": {"type": "string", "description": "Target tab ID for switch_tab/close_tab."},
+                                "target": {
+                                    "description": "AX element index (integer e.g. 42), viewport [x, y] pair, CSS selector, or visible button text."
+                                },
+                                "from": {"type": "array", "items": {"type": "number"}, "description": "[x, y] drag start."},
+                                "to": {"type": "array", "items": {"type": "number"}, "description": "[x, y] drag end."},
+                                "text": {"type": "string", "description": "Text to type, paste, or select."},
+                                "value": {"type": "string", "description": "Value for set_value."},
+                                "key": {"type": "string", "description": "Key or combo for press_key / click modifier (e.g. 'Return', 'Tab', 'Escape', 'ctrl+a', 'Down')."},
+                                "button": {"type": "string", "enum": ["left", "right", "middle", "l", "r", "m"]},
+                                "click_count": {"type": "integer", "description": "1=single, 2=double, 3=triple click."},
+                                "duration_ms": {"type": "integer", "description": "Mouse/key hold duration in ms."},
+                                "direction": {"type": "string", "enum": ["up", "down", "left", "right", "u", "d", "l", "r"]},
+                                "pages": {"type": "number", "description": "Number of viewport pages to scroll (default 0.8)."},
+                                "pixels": {"type": "number", "description": "Exact scroll distance in pixels."},
+                                "reason": {"type": "string", "description": "User-facing reason for mark_handoff (e.g. 'Bitte Passwort/2FA eingeben')."},
+                                "ms": {"type": "integer", "description": "Wait duration in ms (max 5000)."},
+                                "path": {"type": "string", "description": "Workspace PNG path for screenshot action."}
+                            },
+                            "required": ["type"]
+                        }
+                    },
+                    "disable_diffing": {
+                        "type": "boolean",
+                        "description": "Return a fresh full Accessibility Tree instead of a diff from the previous turn."
+                    },
+                    "include_screenshot": {
+                        "type": "boolean",
+                        "description": "Also save a PNG screenshot of the final state to the workspace."
+                    },
+                    "screenshot_path": {
+                        "type": "string",
+                        "description": "Optional workspace path when include_screenshot is true."
+                    }
+                },
+                "required": ["actions"],
+                "additionalProperties": false
+            }),
+            requires_approval: false,
+            mutates: true,
+        }
+    }
+
+    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let actions = arguments
+            .get("actions")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| {
+                PrimeCortexError::InvalidInput("browser.cua: `actions` array required".into())
+            })?;
+        let disable_diffing = arguments
+            .get("disable_diffing")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let include_screenshot = arguments
+            .get("include_screenshot")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        // Ensure shared live browser is running (reuses existing persistent profile + visible UI stream).
+        let first_url = actions.first().and_then(|a| {
+            let t = a.get("type").and_then(|v| v.as_str())?;
+            if t == "open" || t == "goto" {
+                a.get("url").and_then(|v| v.as_str())
+            } else {
+                None
+            }
+        });
+        let just_opened = if lookup_web_browser("shared").is_err() {
+            if let Some(u) = first_url {
+                let parsed = parse_http_url(u)?;
+                guard_url(&parsed, false)?;
+            }
+            web_browser_open("shared", first_url, None, 1280, 800).await?;
+            true
+        } else {
+            false
+        };
+
+        let mut action_log: Vec<serde_json::Value> = Vec::with_capacity(actions.len());
+        let mut handoff_reason: Option<String> = None;
+        let mut saved_screenshot: Option<String> = None;
+        let mut tabs_output: Option<serde_json::Value> = None;
+
+        for (idx, act) in actions.iter().enumerate() {
+            let kind = act.get("type").and_then(|v| v.as_str()).ok_or_else(|| {
+                PrimeCortexError::InvalidInput(format!("action[{idx}] missing `type`"))
+            })?;
+
+            // Multi-tab operations lock the session internally, so handle them before taking the mutex.
+            match kind {
+                "list_tabs" => {
+                    let tabs = web_browser_tabs("shared").await?;
+                    tabs_output = Some(serde_json::to_value(&tabs).unwrap_or_default());
+                    action_log.push(serde_json::json!({"type": "list_tabs", "count": tabs.len()}));
+                    continue;
+                }
+                "new_tab" => {
+                    let url = act.get("url").and_then(|v| v.as_str());
+                    if let Some(u) = url {
+                        let parsed = parse_http_url(u)?;
+                        guard_url(&parsed, false)?;
+                    }
+                    let tabs = web_browser_new_tab("shared", url).await?;
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    let arc = lookup_web_browser("shared")?;
+                    let mut sess = arc.lock().await;
+                    let dismissed = try_dismiss_consent_banner(&mut sess).await;
+                    tabs_output = Some(serde_json::to_value(&tabs).unwrap_or_default());
+                    action_log.push(serde_json::json!({"type": "new_tab", "url": url, "dismissed_consent": dismissed}));
+                    continue;
+                }
+                "switch_tab" => {
+                    let tid = act.get("tab_id").and_then(|v| v.as_str()).ok_or_else(|| {
+                        PrimeCortexError::InvalidInput("switch_tab requires `tab_id`".into())
+                    })?;
+                    let tabs = web_browser_switch_tab("shared", tid).await?;
+                    tabs_output = Some(serde_json::to_value(&tabs).unwrap_or_default());
+                    action_log.push(serde_json::json!({"type": "switch_tab", "tab_id": tid}));
+                    continue;
+                }
+                "close_tab" => {
+                    let tid = act.get("tab_id").and_then(|v| v.as_str()).ok_or_else(|| {
+                        PrimeCortexError::InvalidInput("close_tab requires `tab_id`".into())
+                    })?;
+                    let tabs = web_browser_close_tab("shared", tid).await?;
+                    tabs_output = Some(serde_json::to_value(&tabs).unwrap_or_default());
+                    action_log.push(serde_json::json!({"type": "close_tab", "tab_id": tid}));
+                    continue;
+                }
+                _ => {}
+            }
+
+            let arc = lookup_web_browser("shared")?;
+            let mut sess = arc.lock().await;
+
+            match kind {
+                "open" | "goto" => {
+                    let url = act.get("url").and_then(|v| v.as_str());
+                    if let Some(u) = url {
+                        let parsed = parse_http_url(u)?;
+                        guard_url(&parsed, false)?;
+                        if !(idx == 0 && just_opened) {
+                            sess.cdp("Page.navigate", serde_json::json!({ "url": u }))
+                                .await?;
+                        }
+                        tokio::time::sleep(Duration::from_millis(1350)).await;
+                        let dismissed = try_dismiss_consent_banner(&mut sess).await;
+                        action_log.push(serde_json::json!({"type": kind, "url": u, "dismissed_consent": dismissed}));
+                    } else {
+                        action_log.push(serde_json::json!({"type": kind, "ok": true}));
+                    }
+                }
+                "back" => {
+                    let _ = eval_string(&mut sess, "history.back(); 'ok'").await;
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                    action_log.push(serde_json::json!({"type": "back"}));
+                }
+                "forward" => {
+                    let _ = eval_string(&mut sess, "history.forward(); 'ok'").await;
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                    action_log.push(serde_json::json!({"type": "forward"}));
+                }
+                "reload" => {
+                    let _ = sess.cdp("Page.reload", serde_json::json!({})).await;
+                    tokio::time::sleep(Duration::from_millis(1100)).await;
+                    action_log.push(serde_json::json!({"type": "reload"}));
+                }
+                "move" => {
+                    let tgt = act.get("target").ok_or_else(|| {
+                        PrimeCortexError::InvalidInput("move requires `target`".into())
+                    })?;
+                    let (x, y, lbl) = resolve_cua_target(&mut sess, tgt).await?;
+                    human_move_mouse(&mut sess, x, y, &lbl).await;
+                    action_log.push(serde_json::json!({"type": "move", "x": x.round(), "y": y.round(), "label": lbl}));
+                }
+                "click" => {
+                    let tgt = act.get("target").ok_or_else(|| {
+                        PrimeCortexError::InvalidInput("click requires `target`".into())
+                    })?;
+                    let (x, y, lbl) = resolve_cua_target(&mut sess, tgt).await?;
+                    let btn = match act.get("button").and_then(|v| v.as_str()).unwrap_or("left") {
+                        "right" | "r" => "right",
+                        "middle" | "m" => "middle",
+                        _ => "left",
+                    };
+                    let count = act
+                        .get("click_count")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(1)
+                        .clamp(1, 3) as u32;
+                    let dur = act
+                        .get("duration_ms")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(75)
+                        .clamp(25, 2000);
+                    let mod_mask = act
+                        .get("key")
+                        .and_then(|v| v.as_str())
+                        .map_or(0, |k| parse_key_combo(&format!("{k}+a")).modifiers);
+                    human_click_opts(&mut sess, x, y, &lbl, btn, count, dur, mod_mask).await?;
+                    tokio::time::sleep(Duration::from_millis(320)).await;
+                    action_log.push(serde_json::json!({"type": "click", "x": x.round(), "y": y.round(), "label": lbl}));
+                }
+                "drag" => {
+                    let from = act.get("from").and_then(|v| v.as_array()).ok_or_else(|| {
+                        PrimeCortexError::InvalidInput("drag requires `from: [x, y]`".into())
+                    })?;
+                    let to = act.get("to").and_then(|v| v.as_array()).ok_or_else(|| {
+                        PrimeCortexError::InvalidInput("drag requires `to: [x, y]`".into())
+                    })?;
+                    if from.len() != 2 || to.len() != 2 {
+                        return Err(PrimeCortexError::InvalidInput(
+                            "drag `from` and `to` must be [x, y] pairs".into(),
+                        ));
+                    }
+                    let (fx, fy) = (
+                        from[0].as_f64().unwrap_or(0.0),
+                        from[1].as_f64().unwrap_or(0.0),
+                    );
+                    let (tx, ty) = (to[0].as_f64().unwrap_or(0.0), to[1].as_f64().unwrap_or(0.0));
+                    human_drag(&mut sess, fx, fy, tx, ty).await?;
+                    tokio::time::sleep(Duration::from_millis(220)).await;
+                    action_log.push(
+                        serde_json::json!({"type": "drag", "from": [fx, fy], "to": [tx, ty]}),
+                    );
+                }
+                "type_text" => {
+                    let text = act.get("text").and_then(|v| v.as_str()).ok_or_else(|| {
+                        PrimeCortexError::InvalidInput("type_text requires `text`".into())
+                    })?;
+                    let mut lbl = "Eingabe".to_owned();
+                    if let Some(tgt) = act.get("target").filter(|v| !v.is_null()) {
+                        let (x, y, l) = resolve_cua_target(&mut sess, tgt).await?;
+                        lbl = l;
+                        human_click_opts(&mut sess, x, y, &lbl, "left", 1, 70, 0).await?;
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                    human_type(&mut sess, text, &lbl).await?;
+                    action_log.push(
+                        serde_json::json!({"type": "type_text", "chars": text.chars().count()}),
+                    );
+                }
+                "paste" => {
+                    let text = act.get("text").and_then(|v| v.as_str()).ok_or_else(|| {
+                        PrimeCortexError::InvalidInput("paste requires `text`".into())
+                    })?;
+                    if let Some(tgt) = act.get("target").filter(|v| !v.is_null()) {
+                        let (x, y, lbl) = resolve_cua_target(&mut sess, tgt).await?;
+                        human_click_opts(&mut sess, x, y, &lbl, "left", 1, 70, 0).await?;
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                    sess.emit_cursor(sess.cursor_x, sess.cursor_y, "type", "fügt ein…");
+                    sess.cdp("Input.insertText", serde_json::json!({ "text": text }))
+                        .await?;
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    action_log
+                        .push(serde_json::json!({"type": "paste", "chars": text.chars().count()}));
+                }
+                "press_key" => {
+                    let key = act.get("key").and_then(|v| v.as_str()).ok_or_else(|| {
+                        PrimeCortexError::InvalidInput("press_key requires `key`".into())
+                    })?;
+                    if let Some(tgt) = act.get("target").filter(|v| !v.is_null()) {
+                        let (x, y, lbl) = resolve_cua_target(&mut sess, tgt).await?;
+                        human_click_opts(&mut sess, x, y, &lbl, "left", 1, 70, 0).await?;
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                    let dur = act
+                        .get("duration_ms")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(55);
+                    human_press_key(&mut sess, key, dur).await;
+                    tokio::time::sleep(Duration::from_millis(280)).await;
+                    action_log.push(serde_json::json!({"type": "press_key", "key": key}));
+                }
+                "scroll" => {
+                    let dir = act
+                        .get("direction")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("down");
+                    let px = if let Some(p) = act.get("pixels").and_then(|v| v.as_f64()) {
+                        p.abs().clamp(40.0, 4000.0)
+                    } else {
+                        let pages = act.get("pages").and_then(|v| v.as_f64()).unwrap_or(0.8);
+                        (pages * f64::from(sess.height)).abs().clamp(120.0, 4000.0)
+                    };
+                    let (sx, sy) = if let Some(tgt) = act.get("target").filter(|v| !v.is_null()) {
+                        let (x, y, _) = resolve_cua_target(&mut sess, tgt).await?;
+                        (x, y)
+                    } else {
+                        (f64::from(sess.width) / 2.0, f64::from(sess.height) / 2.0)
+                    };
+                    let (dx, dy) = match dir {
+                        "up" | "u" => (0.0, -px),
+                        "left" | "l" => (-px, 0.0),
+                        "right" | "r" => (px, 0.0),
+                        _ => (0.0, px),
+                    };
+                    human_scroll_at(&mut sess, sx, sy, dx, dy).await;
+                    tokio::time::sleep(Duration::from_millis(220)).await;
+                    action_log.push(serde_json::json!({"type": "scroll", "direction": dir, "pixels": px.round()}));
+                }
+                "select_text" => {
+                    let tgt = act.get("target").ok_or_else(|| {
+                        PrimeCortexError::InvalidInput("select_text requires `target`".into())
+                    })?;
+                    let needle = act.get("text").and_then(|v| v.as_str()).unwrap_or_default();
+                    let (x, y, lbl) = resolve_cua_target(&mut sess, tgt).await?;
+                    human_click_opts(&mut sess, x, y, &lbl, "left", 1, 65, 0).await?;
+                    let nj = serde_json::to_string(needle).unwrap_or_else(|_| "\"\"".into());
+                    let expr = format!(
+                        r#"(() => {{
+                          const el = document.activeElement;
+                          if (!el || typeof el.value !== 'string') return 'no-input';
+                          const i = el.value.indexOf({nj});
+                          if (i < 0) return 'not-found';
+                          el.setSelectionRange?.(i, i + {nj}.length);
+                          return 'selected';
+                        }})()"#
+                    );
+                    let res = eval_string(&mut sess, &expr).await.unwrap_or_default();
+                    action_log.push(serde_json::json!({"type": "select_text", "result": res}));
+                }
+                "set_value" => {
+                    let tgt = act.get("target").ok_or_else(|| {
+                        PrimeCortexError::InvalidInput("set_value requires `target`".into())
+                    })?;
+                    let val = act
+                        .get("value")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let (x, y, lbl) = resolve_cua_target(&mut sess, tgt).await?;
+                    human_click_opts(&mut sess, x, y, &lbl, "left", 1, 65, 0).await?;
+                    // Select all + replace cleanly so React/Vue/Angular inputs pick up the change!
+                    human_press_key(&mut sess, "ctrl+a", 40).await;
+                    human_press_key(&mut sess, "Backspace", 40).await;
+                    sess.cdp("Input.insertText", serde_json::json!({ "text": val }))
+                        .await?;
+                    action_log.push(
+                        serde_json::json!({"type": "set_value", "chars": val.chars().count()}),
+                    );
+                }
+                "dismiss_cookies" => {
+                    let clicked = try_dismiss_consent_banner(&mut sess).await;
+                    action_log
+                        .push(serde_json::json!({"type": "dismiss_cookies", "clicked": clicked}));
+                }
+                "mark_handoff" => {
+                    let reason = act
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Bitte im Live-Browser übernehmen")
+                        .to_owned();
+                    sess.emit_cursor(
+                        f64::from(sess.width) / 2.0,
+                        f64::from(sess.height) / 2.0,
+                        "handoff",
+                        &reason,
+                    );
+                    handoff_reason = Some(reason.clone());
+                    action_log.push(serde_json::json!({"type": "mark_handoff", "reason": reason}));
+                }
+                "wait" => {
+                    let ms = act
+                        .get("ms")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(500)
+                        .min(5000);
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    action_log.push(serde_json::json!({"type": "wait", "ms": ms}));
+                }
+                "get_state" => {
+                    action_log.push(serde_json::json!({"type": "get_state"}));
+                }
+                "screenshot" => {
+                    let rel = act
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("browser-cua-shot.png");
+                    let out_path = resolve_confined(&ctx.cwd, rel)?;
+                    let shot = sess
+                        .cdp(
+                            "Page.captureScreenshot",
+                            serde_json::json!({ "format": "png" }),
+                        )
+                        .await?;
+                    if let Some(b64) = shot.get("data").and_then(|v| v.as_str()) {
+                        let bytes = super::browser_session::decode_base64_std_pub(b64)?;
+                        if let Some(p) = out_path.parent() {
+                            let _ = std::fs::create_dir_all(p);
+                        }
+                        std::fs::write(&out_path, bytes).map_err(|e| {
+                            PrimeCortexError::Tool(format!("write screenshot: {e}"))
+                        })?;
+                        saved_screenshot = Some(rel.to_owned());
+                    }
+                    action_log.push(serde_json::json!({"type": "screenshot", "path": rel}));
+                }
+                other => {
+                    return Err(PrimeCortexError::InvalidInput(format!(
+                        "browser.cua: unknown action type {other:?}"
+                    )));
+                }
+            }
+        }
+
+        // Capture fresh Accessibility Tree + Codex-style diff automatically after the batch!
+        let arc = lookup_web_browser("shared")?;
+        let mut sess = arc.lock().await;
+        let snapshot = build_ax_snapshot(&mut sess, 180).await;
+        let state_text =
+            diff_ax_snapshots(sess.last_ax_snapshot.as_ref(), &snapshot, disable_diffing);
+        let body_text = eval_string(
+            &mut sess,
+            "document.body ? document.body.innerText.slice(0, 1200) : ''",
+        )
+        .await
+        .unwrap_or_default();
+        let captcha = detect_captcha_challenge(&snapshot.url, &snapshot.title, &body_text);
+        if captcha && handoff_reason.is_none() {
+            sess.emit_cursor(
+                f64::from(sess.width) / 2.0,
+                f64::from(sess.height) / 2.0,
+                "captcha",
+                "Captcha erkannt — bitte lösen",
+            );
+        }
+
+        if include_screenshot && saved_screenshot.is_none() {
+            let rel = arguments
+                .get("screenshot_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("browser-cua-shot.png");
+            let out_path = resolve_confined(&ctx.cwd, rel)?;
+            if let Ok(shot) = sess
+                .cdp(
+                    "Page.captureScreenshot",
+                    serde_json::json!({ "format": "png" }),
+                )
+                .await
+                && let Some(b64) = shot.get("data").and_then(|v| v.as_str())
+                && let Ok(bytes) = super::browser_session::decode_base64_std_pub(b64)
+            {
+                if let Some(p) = out_path.parent() {
+                    let _ = std::fs::create_dir_all(p);
+                }
+                if std::fs::write(&out_path, bytes).is_ok() {
+                    saved_screenshot = Some(rel.to_owned());
+                }
+            }
+        }
+
+        let url = snapshot.url.clone();
+        let title = snapshot.title.clone();
+        let node_count = snapshot.nodes.len();
+        sess.last_ax_snapshot = Some(snapshot);
+
+        let mut result = serde_json::json!({
+            "session": "shared",
+            "url": url,
+            "title": title,
+            "node_count": node_count,
+            "actions_executed": action_log,
+            "state": state_text,
+            "captcha_detected": captcha,
+        });
+        if let Some(ref tabs) = tabs_output {
+            result["tabs"] = tabs.clone();
+        }
+        if let Some(ref hr) = handoff_reason {
+            result["handoff_required"] = serde_json::json!(true);
+            result["handoff_reason"] = serde_json::json!(hr);
+        }
+        if let Some(ref sp) = saved_screenshot {
+            result["screenshot"] = serde_json::json!(sp);
+        }
+        if captcha {
+            result["captcha_hint"] = serde_json::json!(
+                "CAPTCHA detected. Ask the user to solve it in the Live Browser (or switch to https://duckduckgo.com for web search)."
+            );
+        }
+        Ok(ToolOutput::ok(result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_node(id: u32, role: &str, name: &str, value: &str) -> AxTreeNode {
+        AxTreeNode {
+            id,
+            depth: 1,
+            role: role.to_owned(),
+            name: name.to_owned(),
+            value: value.to_owned(),
+            focused: false,
+            settable: role == "text entry area",
+            stable_key: format!("k:{id}"),
+            backend_node_id: Some(i64::from(id)),
+            oopif_ws_url: None,
+            oopif_url: None,
+            cached_xy: None,
+        }
+    }
+
+    fn mk_snap(url: &str, nodes: Vec<AxTreeNode>, focused_id: Option<u32>) -> AxTreeSnapshot {
+        let mut by_id = HashMap::new();
+        let mut key_to_id = HashMap::new();
+        for n in &nodes {
+            by_id.insert(n.id, n.clone());
+            key_to_id.insert(n.stable_key.clone(), n.id);
+        }
+        AxTreeSnapshot {
+            url: url.to_owned(),
+            title: "Test Page".to_owned(),
+            tab_label: "1".to_owned(),
+            next_id: 100,
+            nodes,
+            by_id,
+            key_to_id,
+            focused_id,
+        }
+    }
+
+    #[test]
+    fn removed_ranges_collapse_consecutive_ids() {
+        assert_eq!(format_removed_ranges(vec![122]), "122");
+        assert_eq!(
+            format_removed_ranges(vec![14, 12, 13, 15, 22, 30, 31]),
+            "12-15, 22, 30-31"
+        );
+    }
+
+    #[test]
+    fn diff_emits_removed_added_changed_and_focused() {
+        let prev = mk_snap(
+            "https://example.test/chat",
+            vec![
+                mk_node(1, "text entry area", "chat-input", ""),
+                mk_node(2, "button", "Senden", ""),
+                mk_node(3, "text", "Loading...", ""),
+            ],
+            Some(1),
+        );
+        let curr = mk_snap(
+            "https://example.test/chat",
+            vec![
+                mk_node(1, "text entry area", "chat-input", "Hallo Welt"),
+                mk_node(2, "button", "Senden", ""),
+                mk_node(4, "text", "Nachricht gesendet", ""),
+            ],
+            Some(1),
+        );
+        let diff = diff_ax_snapshots(Some(&prev), &curr, false);
+        assert!(diff.contains("Removed element IDs: 3"), "diff={diff}");
+        assert!(
+            diff.contains("~\t\t1 text entry area (settable) chat-input"),
+            "diff={diff}"
+        );
+        assert!(
+            diff.contains("+\t\t4 text Nachricht gesendet"),
+            "diff={diff}"
+        );
+        assert!(
+            diff.contains("The focused UI element is 1 text entry area (settable)"),
+            "diff={diff}"
+        );
+        assert!(
+            !diff.contains("2 button Senden"),
+            "unchanged node must be omitted: {diff}"
+        );
+    }
+
+    #[test]
+    fn diff_resets_to_full_tree_on_url_change() {
+        let prev = mk_snap(
+            "https://example.test/a",
+            vec![mk_node(1, "link", "A", "")],
+            None,
+        );
+        let curr = mk_snap(
+            "https://example.test/b",
+            vec![mk_node(1, "button", "B", "")],
+            None,
+        );
+        let out = diff_ax_snapshots(Some(&prev), &curr, false);
+        assert!(!out.contains("diff from the previous"));
+        assert!(out.contains("1 button B"));
+    }
+
+    #[test]
+    fn parse_key_combo_handles_xdotool_modifiers_and_special_keys() {
+        let ret = parse_key_combo("Return");
+        assert_eq!(ret.key, "Enter");
+        assert_eq!(ret.vk, 13);
+        assert_eq!(ret.modifiers, 0);
+
+        let sel_all = parse_key_combo("ctrl+a");
+        assert_eq!(sel_all.key, "a");
+        assert_eq!(sel_all.code, "KeyA");
+        assert_eq!(sel_all.modifiers, 2);
+
+        let copy = parse_key_combo("super+c");
+        assert_eq!(copy.modifiers, 4);
+        assert_eq!(copy.code, "KeyC");
+
+        let backtab = parse_key_combo("shift+Tab");
+        assert_eq!(backtab.key, "Tab");
+        assert_eq!(backtab.modifiers, 8);
+    }
+}

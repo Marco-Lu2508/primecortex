@@ -45,16 +45,17 @@ pub use builtins::pty_shell::{
 };
 pub use builtins::{
     BridgedProgrammaticTool, BrowserActTool, BrowserClickTool, BrowserCloseTabTool,
-    BrowserCloseTool, BrowserEvalTool, BrowserFetchTool, BrowserGotoTool, BrowserNewTabTool,
-    BrowserOpenTool, BrowserScreenshotTool, BrowserSnapshotTool, BrowserSwitchTabTool,
-    BrowserTabsTool, BrowserTypeTool, CodeExecTool, CodeModeExecuteTool, CodeModeSearchTool,
-    ComputerClickTool, ComputerScreenshotTool, ComputerTypeTool, DiffViewTool, EditFileTool,
-    GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool, GrepTool, ImageGenerateTool,
-    ImageReadTool, ListDirTool, LspDiagnosticsTool, ProgrammaticTool, ReadFileTool, RepoMapTool,
-    RlmSpawnBridge, SandboxBackend, SandboxOutput, ScreenshotBackend, ShellKillTool, ShellListTool,
-    ShellOpenTool, ShellReadTool, ShellRunTool, ShellWaitTool, ShellWriteTool, TodoListTool,
-    VisionAnalyzeTool, VoiceSpeakTool, VoiceStatus, VoiceTranscribeTool, WebFetchTool,
-    WebSearchTool, WriteFileTool, register_codemode_tools, voice_status,
+    BrowserCloseTool, BrowserCuaTool, BrowserEvalTool, BrowserFetchTool, BrowserGotoTool,
+    BrowserNewTabTool, BrowserOpenTool, BrowserScreenshotTool, BrowserSnapshotTool,
+    BrowserSwitchTabTool, BrowserTabsTool, BrowserTypeTool, CodeExecTool, CodeModeExecuteTool,
+    CodeModeSearchTool, ComputerClickTool, ComputerScreenshotTool, ComputerTypeTool, DiffViewTool,
+    EditFileTool, GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool, GrepTool,
+    ImageGenerateTool, ImageReadTool, ListDirTool, LspDiagnosticsTool, ProgrammaticTool,
+    ReadFileTool, RepoMapTool, RlmSpawnBridge, SandboxBackend, SandboxOutput, ScreenshotBackend,
+    ShellKillTool, ShellListTool, ShellOpenTool, ShellReadTool, ShellRunTool, ShellWaitTool,
+    ShellWriteTool, TodoListTool, VisionAnalyzeTool, VoiceSpeakTool, VoiceStatus,
+    VoiceTranscribeTool, WebFetchTool, WebSearchTool, WriteFileTool, register_codemode_tools,
+    voice_status,
 };
 pub use mcp_bridge::{
     DeferredBuiltinTool, DeferredStore, LoadedMcp, McpConfig, McpServerConfig, ToolSearchTool,
@@ -133,6 +134,7 @@ pub fn builtin_registry() -> ToolRegistry {
     registry.register(std::sync::Arc::new(BrowserTypeTool));
     registry.register(std::sync::Arc::new(BrowserScreenshotTool));
     // Persistent stealth Rust-CDP browser sessions (zero Playwright / zero Node).
+    registry.register(std::sync::Arc::new(BrowserCuaTool));
     registry.register(std::sync::Arc::new(BrowserOpenTool));
     registry.register(std::sync::Arc::new(BrowserGotoTool));
     registry.register(std::sync::Arc::new(BrowserSnapshotTool));
@@ -158,6 +160,7 @@ pub fn builtin_registry() -> ToolRegistry {
 /// until `tool_search` activates them (shrinks prefix tokens by >50% while
 /// keeping 100% capability on demand).
 pub const SMART_DEFERRED_BUILTINS: &[&str] = &[
+    "browser.cua",
     "browser.act",
     "browser.click",
     "browser.close",
@@ -430,7 +433,7 @@ mod tests {
         );
         assert_eq!(
             defs.len(),
-            49,
+            50,
             "audited built-in count changed; update docs/TOOL-AUDIT.md with the change"
         );
         // Audit snapshot for docs/TOOL-AUDIT.md (run with --nocapture):
