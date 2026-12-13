@@ -56,8 +56,9 @@ pub const WEB_TOKEN_ENV: &str = "PRIMECORTEX_WEB_TOKEN";
 /// Embedded single-file frontend (no build toolchain).
 const INDEX_HTML: &str = include_str!("index.html");
 
-/// Hard cap on one chat turn inside the web server (seconds).
-const TURN_TIMEOUT_SECS: u64 = 600;
+/// Hard cap on one chat turn inside the web server (seconds — 1 hour so long multi-step
+/// browser/coding tasks never cut off mid-run; users can stop any turn live).
+const TURN_TIMEOUT_SECS: u64 = 3600;
 
 /// Env var for the delegation depth cap (`1..=8`, default 1).
 pub const WEB_DELEGATION_DEPTH_ENV: &str = "PRIMECORTEX_WEB_DELEGATION_DEPTH";
@@ -715,9 +716,9 @@ impl TurnRunner for AgentTurnRunner {
         Box::pin(async move {
             let mut active_provider = Arc::clone(&self.provider);
             let mut cfg = self.cfg.clone();
-            // Long interactive browser/quiz/coding workflows need generous step headroom
-            // (never stop silently mid-task after 25 steps).
-            cfg.guardrails.max_steps = cfg.guardrails.max_steps.max(80);
+            // No artificial short turn cap: let long interactive browser/coding workflows run
+            // to completion (loop-guard + stall-detector + live Stop button handle stuck states).
+            cfg.guardrails.max_steps = cfg.guardrails.max_steps.max(1000);
             let mut turn_tools = (*self.tools).clone();
             if let Some(dir) = &self.data_dir {
                 primecortex_tools::register_native_plugin_tools(&mut turn_tools, dir);

@@ -16,40 +16,40 @@
    */
   :root {
     color-scheme: dark;
-    --bg-rail: #171614;
-    --bg-drawer: #171614;
-    --bg: #1e1d1a;
-    --bg-panel: #191815;
-    --bg-elev: #2a2824;
-    --bg-menu: #2e2c28;
-    --bg-seg-active: #35332e;
-    --seg-active-shadow: 0 1px 2px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 250, 240, 0.08);
-    --bg-track: rgba(255, 250, 240, 0.055);
-    --bg-hover: rgba(255, 250, 240, 0.065);
-    --bg-active: rgba(255, 250, 240, 0.11);
-    --border: rgba(255, 250, 240, 0.085);
-    --border-strong: rgba(255, 250, 240, 0.16);
-    --text: #f0eee6;
-    --text-dim: #bab6ac;
-    --muted: #928e84;
-    --accent: #c25a34;
-    --accent-hover: #d1653d;
-    --accent-soft: rgba(194, 90, 52, 0.22);
-    --on-accent: #ffffff;
-    --green: #52b774;
-    --green-soft: rgba(82, 183, 116, 0.14);
-    --red: #e5645c;
-    --btn-neutral-bg: #2f2d29;
-    --btn-neutral-shadow: 0 1px 1px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 250, 240, 0.07), inset 0 0 0 1px rgba(255, 250, 240, 0.09);
-    --btn-neutral-hover: linear-gradient(180deg, rgba(255, 250, 240, 0.07) 0%, rgba(255, 250, 240, 0.02) 100%);
-    --btn-accent-shadow: 0 1px 2px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.22), inset 0 0 0 1px rgba(0, 0, 0, 0.18);
-    --input-bg: #191815;
-    --input-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.24), inset 0 0 0 1px rgba(255, 250, 240, 0.11);
-    --shadow-composer: inset 0 1px 0 rgba(255, 250, 240, 0.08), inset 0 0 0 1px rgba(255, 250, 240, 0.085), 0 12px 32px -12px rgba(0, 0, 0, 0.56);
-    --shadow-menu: inset 0 1px 0 rgba(255, 250, 240, 0.09), 0 0 0 1px rgba(255, 250, 240, 0.11), 0 18px 44px -12px rgba(0, 0, 0, 0.68);
-    --focus-ring: 0 0 0 1px var(--accent), 0 0 0 3.5px var(--accent-soft);
+    --bg-rail: #131316;
+    --bg-drawer: #131316;
+    --bg: #0f0f11;
+    --bg-panel: #121215;
+    --bg-elev: #18181c;
+    --bg-menu: #1e1e23;
+    --bg-seg-active: #25252b;
+    --seg-active-shadow: 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    --bg-track: rgba(255, 255, 255, 0.05);
+    --bg-hover: rgba(255, 255, 255, 0.055);
+    --bg-active: rgba(255, 255, 255, 0.09);
+    --border: rgba(255, 255, 255, 0.075);
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --text: #f2f2f5;
+    --text-dim: #a8a8b3;
+    --muted: #6f6f7a;
+    --accent: #f2f2f5;
+    --accent-hover: #ffffff;
+    --accent-soft: rgba(255, 255, 255, 0.14);
+    --on-accent: #0f0f11;
+    --green: #4ade80;
+    --green-soft: rgba(74, 222, 128, 0.14);
+    --red: #f87171;
+    --btn-neutral-bg: #1c1c21;
+    --btn-neutral-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+    --btn-neutral-hover: linear-gradient(180deg, rgba(255, 255, 255, 0.06) 0%, rgba(255, 255, 255, 0.02) 100%);
+    --btn-accent-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+    --input-bg: #141418;
+    --input-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.09);
+    --shadow-composer: inset 0 0 0 1px rgba(255, 255, 255, 0.09), 0 14px 40px -16px rgba(0, 0, 0, 0.72);
+    --shadow-menu: 0 0 0 1px rgba(255, 255, 255, 0.1), 0 18px 48px -12px rgba(0, 0, 0, 0.8);
+    --focus-ring: 0 0 0 1px rgba(255, 255, 255, 0.24), 0 0 0 3px rgba(255, 255, 255, 0.07);
     --font: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
-    --serif: "Newsreader", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
+    --serif: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", system-ui, sans-serif;
     --mono: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
   .theme-switching *, .theme-switching *::before, .theme-switching *::after { transition: none !important; }
@@ -61,7 +61,7 @@
   *::-webkit-scrollbar-thumb { background: transparent; border-radius: 99px; }
   *:hover::-webkit-scrollbar-thumb, .panel-scroll::-webkit-scrollbar-thumb { background: var(--border-strong); }
   @supports (corner-shape: superellipse(1.5)) {
-    .btn, .input, select, .card, .modal-card, .composer-box, .theme-popover, .mode-segment, .mode-tab, .prov-list, .rail-btn, .subnav-btn, .quick-row-icon, .prov-mono-badge, .send-circle {
+    .btn, .input, select, .card, .modal-card, .composer-box, .theme-popover, .mode-segment, .mode-tab, .prov-list, .rail-btn, .subnav-btn, .quick-row-icon, .prov-mono-badge {
       corner-shape: superellipse(1.5);
     }
   }
@@ -155,8 +155,10 @@
   .session-row.active { background: var(--bg-active); color: var(--text); }
   .session-row .stitle { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--text-dim); }
   .session-row.active .stitle { color: var(--text); font-weight: 500; }
-  .session-row .sdel { opacity: 0; border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 14px; padding: 0 3px; line-height: 1; border-radius: 4px; }
-  .session-row:hover .sdel { opacity: 1; }
+  .session-row .sdel { opacity: 0; border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 13px; padding: 0 3px; line-height: 1; border-radius: 4px; display: none; }
+  .session-row .sage { font-size: 11px; color: var(--muted); flex-shrink: 0; font-variant-numeric: tabular-nums; }
+  .session-row:hover .sage { display: none; }
+  .session-row:hover .sdel { opacity: 1; display: inline-flex; }
   .session-row .sdel:hover { color: var(--red); background: var(--bg-hover); }
 
   .drawer-foot {
@@ -522,9 +524,13 @@
     margin: 0 auto; max-width: 688px; width: 100%;
     display: flex; flex-direction: column; align-items: center; text-align: center; gap: 6px;
   }
+  .hero-emblem {
+    width: 40px; height: 40px; margin-bottom: 10px; opacity: 0.34; color: var(--text);
+    display: inline-flex; align-items: center; justify-content: center;
+  }
   .hero h2 {
-    margin: 0; font-family: var(--serif); font-size: 36px; font-weight: 400;
-    letter-spacing: -0.02em; color: var(--text); line-height: 1.16;
+    margin: 0; font-family: var(--font); font-size: 27px; font-weight: 500;
+    letter-spacing: -0.028em; color: var(--text); line-height: 1.2;
   }
   .hero-meta { display: none; }
 
@@ -533,8 +539,9 @@
   .shell.sidebar-collapsed:not(.subnav-mode) #drawer-toggle { display: inline-flex; }
   @media (max-width: 900px) { .shell:not(.subnav-mode) #drawer-toggle { display: inline-flex; } }
 
-  /* Quick Action Rows — zero boxitis (soft tonal icon fills + uniform 82px CTA width) */
-  .quick-rows { max-width: 688px; width: 100%; margin: 20px auto 0; display: flex; flex-direction: column; }
+  /* Quiet empty state — hide noisy quick-rows and anchor footer for pure desktop focus */
+  .quick-rows, .composer-anchor { display: none !important; }
+  .composer-box { border-radius: 18px !important; padding: 13px 14px 10px !important; }
   .quick-row {
     width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 14px;
     padding: 11px 0; border: 0; border-bottom: 1px solid var(--border); background: transparent;
@@ -649,22 +656,31 @@
   .composer-chip .mtxt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .composer-chip svg { width: 12.5px; height: 12.5px; stroke: currentColor; fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; opacity: 0.78; flex-shrink: 0; }
 
-  /* Clearly idle neutral send -> vivid warm terracotta active send when text is entered */
+  /* Crisp circular arrow send button + circular stop button */
   .send-circle {
-    width: 30px; height: 30px; min-width: 30px; border-radius: 8px; border: 0; padding: 0;
+    width: 32px; height: 32px; min-width: 32px; border-radius: 999px !important; border: 0; padding: 0;
     background: var(--bg-track); color: var(--muted); cursor: pointer;
     display: inline-flex; align-items: center; justify-content: center;
-    transition: background-color 0.12s, color 0.12s, box-shadow 0.12s, transform 0.06s;
+    transition: background-color 0.14s, color 0.14s, box-shadow 0.14s, transform 0.08s;
   }
   .send-circle:hover { background: var(--bg-active); color: var(--text); }
   .send-circle.ready {
     background-color: var(--accent);
-    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.16) 0%, rgba(255, 255, 255, 0) 100%);
     color: var(--on-accent); box-shadow: var(--btn-accent-shadow);
   }
-  .send-circle.ready:hover { background-color: var(--accent-hover); }
-  .send-circle:active { transform: translateY(0.5px); }
-  .send-circle svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+  .send-circle.ready:hover { background-color: var(--accent-hover); transform: translateY(-0.5px); }
+  .send-circle:active { transform: scale(0.95); }
+  .send-circle svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 2.3; stroke-linecap: round; stroke-linejoin: round; }
+  .stop-circle {
+    width: 32px; height: 32px; min-width: 32px; border-radius: 999px !important; border: 0; padding: 0;
+    background: rgba(248, 113, 113, 0.16); color: var(--red); cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+    transition: background-color 0.14s, transform 0.08s;
+  }
+  .stop-circle:hover { background: rgba(248, 113, 113, 0.28); }
+  .stop-circle svg { width: 13px; height: 13px; fill: currentColor; stroke: none; }
+  #split-b-url { text-align: center; max-width: 480px; margin: 0 auto; background: var(--bg-elev); }
+  #split-b-url:focus { text-align: left; }
   #mic, #inspector-toggle, #sidebar-collapse { color: var(--text-dim); }
   #mic:hover, #inspector-toggle:hover, #sidebar-collapse:hover { color: var(--text); }
   #mic.recording { background: rgba(229, 100, 92, 0.16); color: var(--red); }
@@ -979,7 +995,13 @@
     <section id="view-chat" class="view active is-empty">
       <div id="transcript">
         <div class="hero" id="empty-hero">
-          <h2>What would you like to work on?</h2>
+          <div class="hero-emblem" aria-hidden="true">
+            <svg width="36" height="36" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M18 4L30 11v14l-12 7L6 25V11l12-7z"/>
+              <path d="M13 15l4 3-4 3M19 21h4"/>
+            </svg>
+          </div>
+          <h2>Woran arbeiten wir?</h2>
           <div class="hero-meta" id="hero-meta"></div>
         </div>
       </div>
@@ -1028,8 +1050,10 @@
               <button id="mic" class="btn ghost icon-only" type="button" title="Dictate">
                 <svg viewBox="0 0 24 24"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
               </button>
-              <button id="stop-turn" class="btn ghost" type="button" style="display:none;color:var(--red);" title="Stop running turn">Stop</button>
-              <button id="send" class="send-circle" type="submit" aria-label="Send message">
+              <button id="stop-turn" class="stop-circle" type="button" style="display:none;" title="Stop" aria-label="Stop running turn">
+                <svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+              </button>
+              <button id="send" class="send-circle" type="submit" title="Senden" aria-label="Send message">
                 <svg viewBox="0 0 24 24"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
               </button>
             </div>
@@ -2310,7 +2334,17 @@ function renderSessionsList() {
       if (currentId === s.id) { currentId = null; $("session-pill").textContent = "draft"; transcript.innerHTML = ""; }
       await loadSessions();
     };
-    li.append(span, ren, del);
+    const age = document.createElement("span");
+    age.className = "sage";
+    if (s.updated_at) {
+      const diff = Math.max(0, Math.floor(Date.now() / 1000) - Number(s.updated_at));
+      age.textContent = diff < 60 ? "now"
+        : diff < 3600 ? Math.floor(diff / 60) + "m"
+        : diff < 86400 ? Math.floor(diff / 3600) + "h"
+        : diff < 2592000 ? Math.floor(diff / 86400) + "d"
+        : Math.floor(diff / 2592000) + "mo";
+    }
+    li.append(span, age, ren, del);
     li.onclick = () => { openSession(s.id); $("drawer").classList.remove("open"); };
     ul.appendChild(li);
   }
@@ -2399,9 +2433,10 @@ $("chat-form").addEventListener("submit", async (ev) => {
   autoSizePrompt();
   addMsg("user", text);
   busy = true;
-  $("send").textContent = "Steer";
+  $("send").title = "Live steuern";
+  $("send").setAttribute("aria-label", "Steer running agent");
   $("stop-turn").style.display = "inline-flex";
-  $("prompt").placeholder = "Type to steer the running agent live...";
+  $("prompt").placeholder = "Nachricht senden, um den laufenden Agenten zu steuern...";
 
   let assistantNode = null;
   let assistantText = "";
@@ -2525,9 +2560,11 @@ $("chat-form").addEventListener("submit", async (ev) => {
     addMsg("system", "Connection error: " + e);
   } finally {
     busy = false;
-    $("send").textContent = "Send";
+    $("send").title = "Senden";
+    $("send").setAttribute("aria-label", "Send message");
+    $("send").classList.toggle("ready", ($("prompt")?.value || "").trim().length > 0);
     $("stop-turn").style.display = "none";
-    $("prompt").placeholder = "Message PrimeCortex...";
+    $("prompt").placeholder = "Frag etwas, @ für Dateien, / für Aktionen...";
     openToolCards.clear();
   }
 });
@@ -3136,18 +3173,18 @@ $("rules-save").addEventListener("click", async () => {
 // --- Themes, Providers, Workspace Files & Knowledge Graph ---
 const WEB_THEMES = {
   "copper-graphite": {
-    scheme: "dark", bg: "#1e1d1a", rail: "#171614", drawer: "#171614", panel: "#191815", elev: "#2a2824", menu: "#2e2c28",
-    segActive: "#35332e", segShadow: "0 1px 2px rgba(0,0,0,0.28), inset 0 1px 0 rgba(255,250,240,0.08)",
-    track: "rgba(255,250,240,0.055)", hover: "rgba(255,250,240,0.065)", active: "rgba(255,250,240,0.11)",
-    border: "rgba(255,250,240,0.085)", borderStrong: "rgba(255,250,240,0.16)",
-    text: "#f0eee6", textDim: "#bab6ac", muted: "#928e84", accent: "#c25a34", accentHover: "#d1653d",
-    btnBg: "#2f2d29", inputBg: "#191815",
-    btnShadow: "0 1px 1px rgba(0,0,0,0.36), inset 0 1px 0 rgba(255,250,240,0.07), inset 0 0 0 1px rgba(255,250,240,0.09)",
-    btnHover: "linear-gradient(180deg, rgba(255,250,240,0.07) 0%, rgba(255,250,240,0.02) 100%)",
-    inputShadow: "inset 0 1px 2px rgba(0,0,0,0.24), inset 0 0 0 1px rgba(255,250,240,0.11)",
-    shadow: "inset 0 1px 0 rgba(255,250,240,0.08), inset 0 0 0 1px rgba(255,250,240,0.085), 0 12px 32px -12px rgba(0,0,0,0.56)",
-    menuShadow: "inset 0 1px 0 rgba(255,250,240,0.09), 0 0 0 1px rgba(255,250,240,0.11), 0 18px 44px -12px rgba(0,0,0,0.68)",
-    label: "Dark",
+    scheme: "dark", bg: "#0f0f11", rail: "#131316", drawer: "#131316", panel: "#121215", elev: "#18181c", menu: "#1e1e23",
+    segActive: "#25252b", segShadow: "0 1px 2px rgba(0,0,0,0.35), inset 0 1px 0 rgba(255,255,255,0.06)",
+    track: "rgba(255,255,255,0.05)", hover: "rgba(255,255,255,0.055)", active: "rgba(255,255,255,0.09)",
+    border: "rgba(255,255,255,0.075)", borderStrong: "rgba(255,255,255,0.14)",
+    text: "#f2f2f5", textDim: "#a8a8b3", muted: "#6f6f7a", accent: "#f2f2f5", accentHover: "#ffffff", onAccent: "#0f0f11",
+    btnBg: "#1c1c21", inputBg: "#141418",
+    btnShadow: "inset 0 0 0 1px rgba(255,255,255,0.08)",
+    btnHover: "linear-gradient(180deg, rgba(255,255,255,0.06) 0%, rgba(255,255,255,0.02) 100%)",
+    inputShadow: "inset 0 0 0 1px rgba(255,255,255,0.09)",
+    shadow: "inset 0 0 0 1px rgba(255,255,255,0.09), 0 14px 40px -16px rgba(0,0,0,0.72)",
+    menuShadow: "0 0 0 1px rgba(255,255,255,0.10), 0 18px 48px -12px rgba(0,0,0,0.80)",
+    label: "Obsidian",
   },
   "paper-light": {
     scheme: "light", bg: "#faf9f5", rail: "#f0eee6", drawer: "#f0eee6", panel: "#f4f2eb", elev: "#ffffff", menu: "#ffffff",
