@@ -30,6 +30,7 @@ pub mod codemode;
 pub(crate) mod computer;
 pub mod diff_view;
 pub mod edit;
+pub mod enterprise_plugins;
 pub mod fs;
 pub mod git;
 pub(crate) mod glob;

@@ -41,6 +41,32 @@ impl SharedVault {
         &self.root
     }
 
+    /// Write a note into the embedded Pure-Rust BM25/Graph DB and record a VCS commit.
+    pub fn put_and_commit(
+        &self,
+        path: &str,
+        title: &str,
+        topic: &str,
+        body: &str,
+        tags: Vec<String>,
+        commit_msg: &str,
+    ) -> Result<()> {
+        if let Ok(mut db) = self.db.lock() {
+            db.put_note(path, title, topic, body, tags, &self.author)?;
+        }
+        let _ = self.vcs.commit(&self.author, commit_msg);
+        Ok(())
+    }
+
+    /// Search the embedded Pure-Rust BM25 + 1-hop Knowledge Graph DB.
+    #[must_use]
+    pub fn search(&self, query: &str, topic: Option<&str>, limit: usize) -> Vec<crate::SearchHit> {
+        self.db
+            .lock()
+            .map(|db| db.search(query, topic, limit))
+            .unwrap_or_default()
+    }
+
     /// Register `vault.note`, `vault.search`, `vault.link`, `vault.graph`, `vault.history`, and `vault.sync` into `registry`.
     pub fn register_tools(&self, registry: &mut ToolRegistry) {
         registry.register(Arc::new(VaultNoteTool {

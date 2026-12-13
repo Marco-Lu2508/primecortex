@@ -5,10 +5,15 @@
 //! Docker containers.
 
 pub mod db;
+pub mod team_sync;
 pub mod tools;
 pub mod vcs;
 
 pub use db::{GraphEdge, RustVaultDb, SearchHit, VaultDoc};
+pub use team_sync::{
+    TeamKnowledgeEntry, TeamRecallTool, TeamShareTool, TeamSyncConfig, TeamSyncReport,
+    TeamSyncStatus, TeamSyncStore,
+};
 pub use tools::{SharedVault, VaultHistoryTool, VaultNoteTool, VaultSearchTool, VaultSyncTool};
 pub use vcs::{GitSyncReport, VaultCommit, VaultDiff, VaultVcs};
 

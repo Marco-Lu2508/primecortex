@@ -56,6 +56,50 @@ pub const WEB_TOKEN_ENV: &str = "PRIMECORTEX_WEB_TOKEN";
 /// Embedded single-file frontend (no build toolchain).
 const INDEX_HTML: &str = include_str!("index.html");
 
+/// Crisp SVG browser favicon served at `/favicon.svg` and `/favicon.ico`.
+const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="16" fill="#0f0f11"/><rect x="3" y="3" width="58" height="58" rx="13" fill="none" stroke="#2a2a32" stroke-width="2"/><path d="M32 13L49 23v18L32 51 15 41V23l17-10z" fill="none" stroke="#f2f2f5" stroke-width="3.6" stroke-linejoin="round"/><path d="M25 27l6 5-6 5M34 37h7" fill="none" stroke="#f2f2f5" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+
+/// Replayable broadcast handle for a detached background agent turn so closing the browser
+/// never interrupts execution and reopening re-attaches to the live SSE stream seamlessly.
+pub struct LiveTurnStream {
+    replay: std::sync::Mutex<Vec<String>>,
+    tx: tokio::sync::broadcast::Sender<String>,
+    finished: std::sync::atomic::AtomicBool,
+}
+
+impl LiveTurnStream {
+    fn new() -> Arc<Self> {
+        let (tx, _) = tokio::sync::broadcast::channel(512);
+        Arc::new(Self {
+            replay: std::sync::Mutex::new(Vec::new()),
+            tx,
+            finished: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn push_frame(&self, frame: String) {
+        if let Ok(mut buf) = self.replay.lock()
+            && buf.len() < 4000
+        {
+            buf.push(frame.clone());
+        }
+        let _ = self.tx.send(frame);
+    }
+
+    fn finish(&self) {
+        self.finished
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn is_finished(&self) -> bool {
+        self.finished.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn receiver_count(&self) -> usize {
+        self.tx.receiver_count()
+    }
+}
+
 /// Hard cap on one chat turn inside the web server (seconds — 1 hour so long multi-step
 /// browser/coding tasks never cut off mid-run; users can stop any turn live).
 const TURN_TIMEOUT_SECS: u64 = 3600;
@@ -430,6 +474,10 @@ pub struct AgentTurnRunner {
     pub data_dir: Option<std::path::PathBuf>,
     /// Shared recursive subagent manager (exposed via `/api/subagents`).
     pub subagents: Arc<primecortex_core::SubagentManager>,
+    /// Shared proactive inbox store (optional).
+    pub inbox: Option<Arc<primecortex_orchestrate::InboxStore>>,
+    /// Shared team knowledge sync store (optional).
+    pub team_sync: Option<Arc<primecortex_vault::TeamSyncStore>>,
     /// When true (`--fake` flag), never swap to a live provider from `providers.json`.
     pub fake_locked: bool,
 }
@@ -450,8 +498,24 @@ impl AgentTurnRunner {
             remote: None,
             data_dir: None,
             subagents: primecortex_core::SubagentManager::new(),
+            inbox: None,
+            team_sync: None,
             fake_locked: false,
         }
+    }
+
+    /// Attach a shared proactive inbox store so `notify.user` is registered on every turn.
+    #[must_use]
+    pub fn with_inbox(mut self, inbox: Arc<primecortex_orchestrate::InboxStore>) -> Self {
+        self.inbox = Some(inbox);
+        self
+    }
+
+    /// Attach a shared team knowledge sync store so `team.share` / `team.recall` are registered.
+    #[must_use]
+    pub fn with_team_sync(mut self, team_sync: Arc<primecortex_vault::TeamSyncStore>) -> Self {
+        self.team_sync = Some(team_sync);
+        self
     }
 
     /// Share a [`primecortex_core::SubagentManager`] with the web server state.
@@ -723,6 +787,12 @@ impl TurnRunner for AgentTurnRunner {
             if let Some(dir) = &self.data_dir {
                 primecortex_tools::register_native_plugin_tools(&mut turn_tools, dir);
                 primecortex_tools::register_harness_tools(&mut turn_tools, dir);
+                if let Some(ref inbox) = self.inbox {
+                    inbox.register_tools(&mut turn_tools);
+                }
+                if let Some(ref team) = self.team_sync {
+                    team.register_tools(&mut turn_tools);
+                }
                 if let Some(extra) = primecortex_tools::HarnessConfig::load(dir).prompt_block() {
                     cfg.system.push_str(&extra);
                 }
@@ -1156,6 +1226,12 @@ pub struct WebState {
     pub agent_cfg: primecortex_core::AgentConfig,
     /// Sessions with a turn currently running (background counter).
     pub running_turns: Arc<Mutex<std::collections::HashSet<SessionId>>>,
+    /// Detached live turn streams keyed by session id (close-window persistence & live re-attach).
+    pub live_turns: Arc<Mutex<HashMap<SessionId, Arc<LiveTurnStream>>>>,
+    /// Proactive agent inbox ("Dot"-style autonomous notifications).
+    pub inbox: Arc<primecortex_orchestrate::InboxStore>,
+    /// Multi-container Team Knowledge Base & Peer/Hub sync store.
+    pub team_sync: Option<Arc<primecortex_vault::TeamSyncStore>>,
     /// Remote-control hub (paired devices, SSE subscribers, steer).
     pub remote: Arc<RemoteHub>,
     /// Pending one-time pairing code shown in the primary browser
@@ -1208,6 +1284,9 @@ impl WebState {
             tools: None,
             agent_cfg: primecortex_core::AgentConfig::default(),
             running_turns: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            live_turns: Arc::new(Mutex::new(HashMap::new())),
+            inbox: Arc::new(primecortex_orchestrate::InboxStore::in_memory()),
+            team_sync: None,
             remote: Arc::new(RemoteHub::new()),
             pending_pairing_code: Arc::new(Mutex::new(None)),
             teams: Arc::new(TeamStore::in_memory()),
@@ -1267,6 +1346,20 @@ impl WebState {
     #[must_use]
     pub fn with_skills_dir(mut self, skills_dir: std::path::PathBuf) -> Self {
         self.skills_dir = Some(skills_dir);
+        self
+    }
+
+    /// Attach a persistent proactive inbox store for `/api/inbox`.
+    #[must_use]
+    pub fn with_inbox(mut self, inbox: Arc<primecortex_orchestrate::InboxStore>) -> Self {
+        self.inbox = inbox;
+        self
+    }
+
+    /// Attach a shared team knowledge sync store for `/api/team/*`.
+    #[must_use]
+    pub fn with_team_sync(mut self, team_sync: Arc<primecortex_vault::TeamSyncStore>) -> Self {
+        self.team_sync = Some(team_sync);
         self
     }
 
@@ -1464,6 +1557,7 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/sessions/{id}/fork", post(fork_session))
         .route("/api/sessions/{id}/compact", post(compact_session))
         .route("/api/sessions/{id}/chat", post(chat))
+        .route("/api/sessions/{id}/stream", get(attach_session_stream))
         .route("/api/sessions/{id}/cancel", post(cancel_session_turn))
         .route("/api/sessions/{id}/approve", post(approve))
         .route("/api/subagents", get(list_subagents))
@@ -1562,6 +1656,26 @@ pub fn router(state: Arc<WebState>) -> Router {
             post(update_native_plugin_handler),
         )
         .route(
+            "/api/plugins/native/{id}/test",
+            post(test_native_plugin_handler),
+        )
+        .route(
+            "/api/inbox",
+            get(list_inbox_handler).post(push_inbox_handler),
+        )
+        .route("/api/inbox/stream", get(inbox_stream_handler))
+        .route("/api/inbox/read-all", post(read_all_inbox_handler))
+        .route("/api/inbox/{id}/read", post(read_inbox_item_handler))
+        .route("/api/inbox/{id}", delete(delete_inbox_item_handler))
+        .route("/api/team/status", get(team_status_handler))
+        .route("/api/team/config", post(team_config_handler))
+        .route(
+            "/api/team/knowledge",
+            get(team_knowledge_get_handler).post(team_knowledge_post_handler),
+        )
+        .route("/api/team/sync", post(team_sync_now_handler))
+        .route("/api/team/search", get(team_search_handler))
+        .route(
             "/api/plugins/native/github/device/start",
             post(github_device_start_handler),
         )
@@ -1606,6 +1720,8 @@ pub fn router(state: Arc<WebState>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/", get(index))
+        .route("/favicon.svg", get(favicon_handler))
+        .route("/favicon.ico", get(favicon_handler))
         .route("/.well-known/agent.json", get(a2a_agent_card))
         .route("/api/webhooks/{id}", post(trigger_webhook))
         .merge(api)
@@ -1614,6 +1730,40 @@ pub fn router(state: Arc<WebState>) -> Router {
 
 /// Bind + serve until the process is killed (production path).
 pub async fn serve(state: Arc<WebState>, addr: SocketAddr) -> Result<(), String> {
+    // Background auto-sync loop for multi-container Team Knowledge Base (pulls teammate
+    // changes every 30s and pushes proactive Inbox notifications on new remote updates).
+    if let Some(ts) = state.team_sync.clone() {
+        let inbox_bg = Arc::clone(&state.inbox);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let st = ts.status();
+                if !st.auto_sync || (st.hub_url.is_none() && st.peers.is_empty()) {
+                    continue;
+                }
+                let before_ts = st.last_sync_unix;
+                let report = ts.sync_with_peers().await;
+                if report.pulled > 0 {
+                    let fresh = ts.list_since(before_ts, 5);
+                    for item in fresh {
+                        if item.node_id != st.node_id {
+                            let _ = inbox_bg.push(
+                                format!("[Team · {}] {}", item.author, item.title),
+                                item.body.chars().take(240).collect::<String>(),
+                                "info",
+                                "team",
+                                Some(format!("Zeige Team-Update '{}'", item.title)),
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     // Background auto-refresh of models.dev catalog if missing or older than 24h
     // so new models appear automatically without blocking startup.
     if std::env::var("PRIMECORTEX_OFFLINE").as_deref() != Ok("1")
@@ -1692,8 +1842,17 @@ async fn list_sessions(
         .store
         .list()
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let running = state.running_turns.lock().await;
+    let items: Vec<serde_json::Value> = sessions
+        .iter()
+        .map(|s| {
+            let mut v = session_json(s);
+            v["running"] = serde_json::json!(running.contains(&s.id));
+            v
+        })
+        .collect();
     Ok(Json(serde_json::json!({
-        "sessions": sessions.iter().map(session_json).collect::<Vec<_>>(),
+        "sessions": items,
     })))
 }
 
@@ -2801,9 +2960,31 @@ async fn chat(
     }
 
     let running = state.running_turns.clone();
+    let live_turns = state.live_turns.clone();
+    let inbox = state.inbox.clone();
+    let live = LiveTurnStream::new();
+    let live_rx = live.tx.subscribe();
+    {
+        live_turns.lock().await.insert(id, Arc::clone(&live));
+    }
+
+    // Pump mpsc events into the detached replay+broadcast handle so closing the browser
+    // window NEVER stalls or drops events from the running agent turn!
+    let live_pump = Arc::clone(&live);
+    tokio::spawn(async move {
+        let mut rx = rx;
+        while let Some(event) = rx.recv().await {
+            live_pump.push_frame(sse_frame(&event));
+        }
+        live_pump.finish();
+    });
+
+    let live_done = Arc::clone(&live);
+    let live_turns_cleanup = Arc::clone(&live_turns);
     tokio::spawn(async move {
         let _guard = lock.lock().await;
         running.lock().await.insert(id);
+        let started = tokio::time::Instant::now();
         let result = runner
             .run_turn(id, &mut history, text, tx.clone(), approvals, &cwd, true)
             .await;
@@ -2811,6 +2992,9 @@ async fn chat(
         match result {
             Ok(outcome) => {
                 let stop_reason = outcome.stop_reason().to_owned();
+                let summary: String = outcome.text.chars().take(240).collect();
+                let detached = live_done.receiver_count() == 0;
+                let long_run = started.elapsed() >= Duration::from_secs(20);
                 let _ = tx
                     .send(TurnUiEvent::Done {
                         text: outcome.text,
@@ -2823,16 +3007,64 @@ async fn chat(
                         completion_tokens: outcome.usage.completion_tokens,
                     })
                     .await;
+                // Proactive "Dot"-style completion notification when a turn finishes while
+                // the user closed the window or after a long autonomous run!
+                if (detached || long_run) && !outcome.cancelled && !summary.trim().is_empty() {
+                    let _ = inbox.push(
+                        "Hintergrund-Aufgabe fertig",
+                        summary,
+                        "info",
+                        "agent",
+                        None,
+                        Some(id.to_string()),
+                    );
+                }
             }
             Err(e) => {
-                let _ = tx.send(TurnUiEvent::Error { message: e }).await;
+                let _ = tx.send(TurnUiEvent::Error { message: e.clone() }).await;
+                if live_done.receiver_count() == 0 {
+                    let _ = inbox.push(
+                        "Hintergrund-Aufgabe fehlgeschlagen",
+                        e,
+                        "warn",
+                        "agent",
+                        None,
+                        Some(id.to_string()),
+                    );
+                }
             }
         }
+        drop(tx);
+        // Keep replay handle briefly for late re-attaches, then prune.
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        let mut map = live_turns_cleanup.lock().await;
+        if map.get(&id).is_some_and(|h| Arc::ptr_eq(h, &live_done)) {
+            map.remove(&id);
+        }
     });
-    let stream = futures::stream::unfold(rx, |mut rx| async move {
-        let event = rx.recv().await?;
-        Some((Ok::<_, std::convert::Infallible>(sse_frame(&event)), rx))
-    });
+
+    let stream = futures::stream::unfold(
+        (live_rx, live, false),
+        |(mut brx, handle, done)| async move {
+            if done {
+                return None;
+            }
+            loop {
+                match brx.recv().await {
+                    Ok(frame) => {
+                        let is_terminal = frame.starts_with("event: done\n")
+                            || frame.starts_with("event: error\n");
+                        return Some((
+                            Ok::<_, std::convert::Infallible>(frame),
+                            (brx, handle, is_terminal),
+                        ));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        },
+    );
     let body = Body::from_stream(stream);
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -2841,6 +3073,330 @@ async fn chat(
         .header("X-Accel-Buffering", "no")
         .body(body)
         .unwrap_or_else(|_| Response::new(Body::empty())))
+}
+
+/// Live-reattach SSE endpoint (`GET /api/sessions/{id}/stream`) for detached background turns.
+async fn attach_session_stream(
+    State(state): State<Arc<WebState>>,
+    AxPath(id_text): AxPath<String>,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    let id = parse_id(&id_text)?;
+    let handle = state.live_turns.lock().await.get(&id).cloned();
+    let Some(handle) = handle else {
+        return Err(err_json(StatusCode::NOT_FOUND, "no active background turn"));
+    };
+    let rx = handle.tx.subscribe();
+    let replay: Vec<String> = handle.replay.lock().map(|g| g.clone()).unwrap_or_default();
+    let replay_done = replay
+        .last()
+        .is_some_and(|f| f.starts_with("event: done\n") || f.starts_with("event: error\n"))
+        || handle.is_finished();
+    let replay_stream =
+        futures::stream::iter(replay.into_iter().map(Ok::<_, std::convert::Infallible>));
+    let tail_stream =
+        futures::stream::unfold((rx, handle, replay_done), |(mut brx, h, done)| async move {
+            if done {
+                return None;
+            }
+            loop {
+                match brx.recv().await {
+                    Ok(frame) => {
+                        let stop = frame.starts_with("event: done\n")
+                            || frame.starts_with("event: error\n");
+                        return Some((Ok::<_, std::convert::Infallible>(frame), (brx, h, stop)));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        });
+    let combined = futures::StreamExt::chain(replay_stream, tail_stream);
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("X-Accel-Buffering", "no")
+        .body(Body::from_stream(combined))
+        .unwrap_or_else(|_| Response::new(Body::empty())))
+}
+
+/// Serve crisp PrimeCortex SVG favicon (`/favicon.svg` and `/favicon.ico`).
+async fn favicon_handler() -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/svg+xml")
+        .header(header::CACHE_CONTROL, "public, max-age=86400")
+        .body(Body::from(FAVICON_SVG))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// Test connectivity for a configured enterprise native plugin (`POST /api/plugins/native/{id}/test`).
+async fn test_native_plugin_handler(
+    State(state): State<Arc<WebState>>,
+    AxPath(plugin_id): AxPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let dir = state
+        .data_dir
+        .clone()
+        .ok_or_else(|| err_json(StatusCode::BAD_REQUEST, "data_dir not configured"))?;
+    match primecortex_tools::test_enterprise_plugin(&dir, &plugin_id).await {
+        Ok(res) => Ok(Json(res)),
+        Err(e) => Err(err_json(StatusCode::BAD_GATEWAY, &e.to_string())),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Proactive Inbox API ("Dot"-style autonomous agent notifications)
+// ---------------------------------------------------------------------------
+
+async fn list_inbox_handler(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+    let messages = state.inbox.list(false);
+    let unread = state.inbox.unread_count();
+    Json(serde_json::json!({
+        "unread": unread,
+        "messages": messages,
+    }))
+}
+
+#[derive(Deserialize)]
+struct PushInboxBody {
+    title: String,
+    body: String,
+    #[serde(default)]
+    priority: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    action_prompt: Option<String>,
+}
+
+async fn push_inbox_handler(
+    State(state): State<Arc<WebState>>,
+    Json(req): Json<PushInboxBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let msg = state
+        .inbox
+        .push(
+            req.title,
+            req.body,
+            req.priority.as_deref().unwrap_or("info"),
+            req.source.as_deref().unwrap_or("watcher"),
+            req.action_prompt,
+            None,
+        )
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "message": msg })))
+}
+
+async fn read_inbox_item_handler(
+    State(state): State<Arc<WebState>>,
+    AxPath(id): AxPath<String>,
+) -> Json<serde_json::Value> {
+    let ok = state.inbox.mark_read(&id).unwrap_or(false);
+    Json(serde_json::json!({ "ok": ok, "unread": state.inbox.unread_count() }))
+}
+
+async fn read_all_inbox_handler(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+    let marked = state.inbox.mark_all_read().unwrap_or(0);
+    Json(serde_json::json!({ "ok": true, "marked": marked, "unread": 0 }))
+}
+
+async fn delete_inbox_item_handler(
+    State(state): State<Arc<WebState>>,
+    AxPath(id): AxPath<String>,
+) -> Json<serde_json::Value> {
+    let removed = state.inbox.delete(&id).unwrap_or(false);
+    Json(serde_json::json!({ "ok": removed, "unread": state.inbox.unread_count() }))
+}
+
+async fn inbox_stream_handler(State(state): State<Arc<WebState>>) -> Response {
+    let rx = state.inbox.subscribe();
+    let stream = futures::stream::unfold(rx, |mut brx| async move {
+        loop {
+            match brx.recv().await {
+                Ok(msg) => {
+                    let data = serde_json::to_string(&msg).unwrap_or_else(|_| "{}".into());
+                    let frame = format!("event: inbox\ndata: {data}\n\n");
+                    return Some((Ok::<_, std::convert::Infallible>(frame), brx));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("X-Accel-Buffering", "no")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Container Team Collaboration & Shared Knowledge Sync API
+// ---------------------------------------------------------------------------
+
+fn get_team_store(
+    state: &WebState,
+) -> Result<Arc<primecortex_vault::TeamSyncStore>, (StatusCode, Json<serde_json::Value>)> {
+    if let Some(ref ts) = state.team_sync {
+        return Ok(Arc::clone(ts));
+    }
+    let dir = state
+        .data_dir
+        .clone()
+        .ok_or_else(|| err_json(StatusCode::BAD_REQUEST, "team sync requires data_dir"))?;
+    let vault = primecortex_vault::SharedVault::open(dir.join("vault"), "local").ok();
+    primecortex_vault::TeamSyncStore::open(&dir, vault)
+        .map(Arc::new)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
+}
+
+async fn team_status_handler(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let ts = get_team_store(&state)?;
+    let status = ts.status();
+    let recent = ts.list_since(0, 30);
+    Ok(Json(serde_json::json!({
+        "status": status,
+        "entries": recent,
+    })))
+}
+
+#[derive(Deserialize)]
+struct TeamConfigBody {
+    author: Option<String>,
+    node_id: Option<String>,
+    hub_url: Option<String>,
+    peers: Option<Vec<String>>,
+    token: Option<String>,
+    auto_sync: Option<bool>,
+}
+
+async fn team_config_handler(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<TeamConfigBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let ts = get_team_store(&state)?;
+    let status = ts
+        .update_config(
+            body.author,
+            body.node_id,
+            body.hub_url,
+            body.peers,
+            body.token,
+            body.auto_sync,
+        )
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "status": status })))
+}
+
+#[derive(Deserialize)]
+struct TeamSinceQuery {
+    #[serde(default)]
+    since: i64,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn team_knowledge_get_handler(
+    State(state): State<Arc<WebState>>,
+    Query(q): Query<TeamSinceQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let ts = get_team_store(&state)?;
+    let entries = ts.list_since(q.since, q.limit.unwrap_or(100));
+    Ok(Json(serde_json::json!({ "entries": entries })))
+}
+
+#[derive(Deserialize)]
+struct TeamKnowledgePostBody {
+    #[serde(default)]
+    entries: Option<Vec<primecortex_vault::TeamKnowledgeEntry>>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    topic: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    author: Option<String>,
+}
+
+async fn team_knowledge_post_handler(
+    State(state): State<Arc<WebState>>,
+    Json(req): Json<TeamKnowledgePostBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let ts = get_team_store(&state)?;
+    let my_node = ts.status().node_id;
+    let accepted = if let Some(batch) = req.entries {
+        ts.ingest_entries(&batch)
+            .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?
+    } else if let (Some(title), Some(body)) = (req.title, req.body) {
+        let entry = ts
+            .publish_local(
+                &title,
+                req.topic.as_deref().unwrap_or("infra"),
+                &body,
+                req.tags.unwrap_or_default(),
+                req.author.as_deref(),
+            )
+            .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+        vec![entry]
+    } else {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            "provide either `entries` array or `title` + `body`",
+        ));
+    };
+    // Proactively notify local user in Inbox when a teammate on another node shared something new!
+    for item in &accepted {
+        if item.node_id != my_node {
+            let _ = state.inbox.push(
+                format!("[Team · {}] {}", item.author, item.title),
+                item.body.chars().take(240).collect::<String>(),
+                "info",
+                "team",
+                Some(format!("Zeige Details zur Team-Notiz '{}'", item.title)),
+                None,
+            );
+        }
+    }
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "accepted": accepted.len(),
+        "entries": accepted,
+    })))
+}
+
+async fn team_sync_now_handler(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let ts = get_team_store(&state)?;
+    let report = ts.sync_with_peers().await;
+    Ok(Json(serde_json::json!({ "ok": true, "report": report })))
+}
+
+#[derive(Deserialize)]
+struct TeamSearchQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    topic: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn team_search_handler(
+    State(state): State<Arc<WebState>>,
+    Query(q): Query<TeamSearchQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let ts = get_team_store(&state)?;
+    let entries = ts.search(&q.q, q.topic.as_deref(), q.limit.unwrap_or(20));
+    Ok(Json(serde_json::json!({ "entries": entries })))
 }
 
 // ---------------------------------------------------------------------------

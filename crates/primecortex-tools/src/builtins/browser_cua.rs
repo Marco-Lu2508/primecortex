@@ -907,8 +907,8 @@ impl Tool for BrowserCuaTool {
                     "new_tab", "switch_tab", "close_tab", "list_tabs",
                     "move", "click", "drag", "type_text", "paste",
                     "press_key", "scroll", "select_text", "set_value",
-                    "select_option", "set_checked", "upload_file",
-                    "set_viewport", "page_assets", "console_logs", "js_dialog",
+                    "select_option", "set_checked", "fill_form", "extract_table",
+                    "upload_file", "set_viewport", "page_assets", "console_logs", "js_dialog",
                     "youtube_transcript", "dismiss_cookies", "mark_handoff",
                     "mark_deliverable", "cleanup_temp_tabs",
                     "wait", "get_state", "screenshot"
@@ -916,6 +916,19 @@ impl Tool for BrowserCuaTool {
             },
             "url": {"type": "string", "description": "http(s) URL for open/goto/new_tab."},
             "clear": {"type": "boolean", "description": "For console_logs: clear buffered diagnostics after reading."},
+            "fields": {
+                "type": "array",
+                "description": "For fill_form: ordered [{target, value}] items to fill in one batch.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "target": {},
+                        "value": {}
+                    },
+                    "required": ["target", "value"]
+                }
+            },
+            "submit": {"description": "For fill_form: optional target button to click after filling all fields."},
             "tab_id": {"type": "string", "description": "Target tab ID for switch_tab/close_tab."},
             "target": {
                 "description": "AX element index (integer e.g. 42), viewport [x, y] pair, CSS selector, or visible text."
@@ -1047,6 +1060,7 @@ impl Tool for BrowserCuaTool {
         let mut transcript_out: Option<String> = None;
         let mut page_assets_out: Option<serde_json::Value> = None;
         let mut console_logs_out: Option<serde_json::Value> = None;
+        let mut table_out: Option<serde_json::Value> = None;
         let mut tabs_output: Option<serde_json::Value> = None;
 
         for (idx, act) in actions.iter().enumerate() {
@@ -1409,6 +1423,99 @@ impl Tool for BrowserCuaTool {
                         tokio::time::sleep(Duration::from_millis(200)).await;
                     }
                     action_log.push(serde_json::json!({"type": "set_checked", "checked": desired, "toggled": currently != desired}));
+                }
+                "fill_form" => {
+                    let fields = action_field(act, "fields")
+                        .and_then(|v| v.as_array())
+                        .ok_or_else(|| {
+                            PrimeCortexError::InvalidInput(
+                                "fill_form requires `fields` array of {target, value}".into(),
+                            )
+                        })?;
+                    let mut filled = 0usize;
+                    for item in fields {
+                        let Some(tgt) = item.get("target") else {
+                            continue;
+                        };
+                        let Some(val) = item.get("value") else {
+                            continue;
+                        };
+                        let (x, y, lbl) = resolve_cua_target(&mut sess, tgt).await?;
+                        if let Some(b) = val.as_bool() {
+                            let check_expr = format!(
+                                "(() => {{ const el = document.elementFromPoint({x}, {y}); const cb = el?.closest('input[type=checkbox],input[type=radio],[role=checkbox],[role=switch]') || el; return cb && (cb.checked === true || cb.getAttribute?.('aria-checked') === 'true') ? 'true' : 'false'; }})()"
+                            );
+                            let cur = eval_string(&mut sess, &check_expr).await.as_deref()
+                                == Some("true");
+                            if cur != b {
+                                human_click_opts(&mut sess, x, y, &lbl, "left", 1, 65, 0).await?;
+                            }
+                        } else {
+                            let val_str = val
+                                .as_str()
+                                .map(ToOwned::to_owned)
+                                .unwrap_or_else(|| val.to_string());
+                            let tag_expr = format!(
+                                "(() => (document.elementFromPoint({x}, {y})?.closest('select') ? 'SELECT' : 'INPUT'))()"
+                            );
+                            if eval_string(&mut sess, &tag_expr).await.as_deref() == Some("SELECT")
+                            {
+                                human_move_mouse(&mut sess, x, y, &lbl).await;
+                                let wj = serde_json::to_string(&val_str)
+                                    .unwrap_or_else(|_| "\"\"".into());
+                                let sel_js = format!(
+                                    "(() => {{ const el = document.elementFromPoint({x},{y})?.closest('select'); if (!el) return ''; const w = {wj}.trim().toLowerCase(); const o = Array.from(el.options).find(x => x.value.toLowerCase()===w || x.text.trim().toLowerCase()===w); if (o) {{ el.value = o.value; el.dispatchEvent(new Event('input',{{bubbles:true}})); el.dispatchEvent(new Event('change',{{bubbles:true}})); }} return ''; }})()"
+                                );
+                                let _ = eval_string(&mut sess, &sel_js).await;
+                            } else {
+                                human_click_opts(&mut sess, x, y, &lbl, "left", 1, 65, 0).await?;
+                                human_press_key(&mut sess, "ctrl+a", 35).await;
+                                human_press_key(&mut sess, "BackSpace", 35).await;
+                                human_type(&mut sess, &val_str, &lbl).await?;
+                            }
+                        }
+                        filled += 1;
+                        tokio::time::sleep(Duration::from_millis(90)).await;
+                    }
+                    if let Some(sub) = action_field(act, "submit").filter(|v| !v.is_null()) {
+                        let (sx, sy, slbl) = resolve_cua_target(&mut sess, sub).await?;
+                        human_click_opts(&mut sess, sx, sy, &slbl, "left", 1, 75, 0).await?;
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                    }
+                    action_log.push(serde_json::json!({"type": "fill_form", "filled": filled}));
+                }
+                "extract_table" => {
+                    let selector_js = if let Some(tgt) = action_field(act, "target")
+                        && let Some(s) = tgt.as_str()
+                    {
+                        let qj = serde_json::to_string(s).unwrap_or_else(|_| "\"table\"".into());
+                        format!(
+                            "document.querySelector({qj})?.closest('table') || document.querySelector('table')"
+                        )
+                    } else {
+                        "Array.from(document.querySelectorAll('table')).sort((a,b) => b.rows.length - a.rows.length)[0]".to_owned()
+                    };
+                    let expr = format!(
+                        r#"(() => {{
+                          const tbl = {selector_js};
+                          if (!tbl) return JSON.stringify({{ headers: [], rows: [] }});
+                          const clean = (el) => (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+                          const headRow = tbl.tHead?.rows?.[0] || tbl.rows?.[0];
+                          const headers = headRow ? Array.from(headRow.cells).map(clean) : [];
+                          const bodyRows = Array.from(tbl.tBodies?.length ? tbl.tBodies[0].rows : tbl.rows).slice(tbl.tHead?.rows?.length ? 0 : 1, 80);
+                          const rows = bodyRows.map(r => Array.from(r.cells).map(clean)).filter(r => r.some(Boolean));
+                          return JSON.stringify({{ headers, rows }});
+                        }})()"#
+                    );
+                    if let Some(raw) = eval_string(&mut sess, &expr).await
+                        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+                    {
+                        let rcnt = v["rows"].as_array().map_or(0, Vec::len);
+                        table_out = Some(v);
+                        action_log.push(serde_json::json!({"type": "extract_table", "rows": rcnt}));
+                    } else {
+                        action_log.push(serde_json::json!({"type": "extract_table", "rows": 0}));
+                    }
                 }
                 "upload_file" => {
                     let raw_paths = action_field(act, "paths")
@@ -1803,6 +1910,9 @@ impl Tool for BrowserCuaTool {
         }
         if let Some(ref pa) = page_assets_out {
             result["page_assets"] = pa.clone();
+        }
+        if let Some(ref tbl) = table_out {
+            result["table"] = tbl.clone();
         }
         if let Some(ref vurl) = vision_data_url {
             result["_vision_image_data_url"] = serde_json::json!(vurl);

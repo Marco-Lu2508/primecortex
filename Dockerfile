@@ -11,7 +11,7 @@ RUN cargo build --release -p primecortex-cli
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates git curl ripgrep \
+    ca-certificates git curl ripgrep chromium xvfb fonts-dejavu-core fonts-liberation \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /src/target/release/primecortex /usr/local/bin/primecortex
@@ -21,6 +21,7 @@ WORKDIR /workspace
 
 ENV PRIMECORTEX_DATA_DIR=/data
 ENV PRIMECORTEX_PROFILE=smart
+ENV PRIMECORTEX_CHROMIUM=/usr/bin/chromium
 
 EXPOSE 8765
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \

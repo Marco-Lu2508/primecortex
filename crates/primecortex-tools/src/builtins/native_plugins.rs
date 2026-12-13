@@ -160,7 +160,7 @@ fn field(key: &str, label: &str, placeholder: &str, secret: bool) -> PluginField
 /// Complete catalog of built-in Pure-Rust plugins.
 #[must_use]
 pub fn builtin_plugin_catalog() -> Vec<NativePluginSpec> {
-    vec![
+    let mut list = vec![
         NativePluginSpec {
             id: "github".into(),
             name: "GitHub & Local Git".into(),
@@ -360,7 +360,9 @@ pub fn builtin_plugin_catalog() -> Vec<NativePluginSpec> {
             ],
             tools: vec!["linear.issues".into(), "linear.create_issue".into()],
         },
-    ]
+    ];
+    list.extend(super::enterprise_plugins::enterprise_plugin_specs());
+    list
 }
 
 impl NativePluginsConfig {
@@ -744,6 +746,9 @@ pub fn register_native_plugin_tools(registry: &mut ToolRegistry, data_dir: &Path
             create: true,
         }));
     }
+
+    // Register all enabled Top-50 Enterprise Pure-Rust plugins.
+    super::enterprise_plugins::register_enterprise_plugin_tools(registry, &cfg, &dir);
 }
 
 // ---------------------------------------------------------------------------

@@ -21,6 +21,7 @@ pub mod catalog;
 pub mod daemon;
 pub mod delegation;
 pub mod handoff;
+pub mod inbox;
 pub mod messaging;
 pub mod rlm_bridge;
 pub mod routines;
@@ -51,6 +52,7 @@ pub use delegation::{
 pub use handoff::{
     DAEMON_STATUS_FILE_NAME, HandoffRecord, HandoffStore, daemon_binary, spawn_daemon_detached,
 };
+pub use inbox::{InboxMessage, InboxStore, NotifyUserTool};
 pub use messaging::{BusMessage, BusSend, INBOX_CAPACITY, MessageBus};
 pub use rlm_bridge::OrchestratedRlmBridge;
 pub use routines::{

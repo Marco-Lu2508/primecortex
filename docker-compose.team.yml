@@ -1,0 +1,67 @@
+# PrimeCortex Team Collaboration Stack
+# Each teammate gets their own isolated container, workspace, and persistent browser profile,
+# while all agents automatically share infrastructure changes, runbooks, and learned knowledge
+# through the central PrimeCortex Team Hub.
+#
+# Quick start:
+#   export TEAM_SYNC_TOKEN="change-me-to-a-strong-random-token"
+#   export OPENAI_API_KEY="sk-..."
+#   docker compose -f docker-compose.team.yml up -d --build
+
+services:
+  primecortex-hub:
+    build: .
+    container_name: primecortex-hub
+    restart: unless-stopped
+    environment:
+      PRIMECORTEX_TEAM_NODE_ID: team-hub
+      PRIMECORTEX_TEAM_AUTHOR: hub
+      PRIMECORTEX_TEAM_TOKEN: ${TEAM_SYNC_TOKEN:-dev-team-token}
+      PRIMECORTEX_WEB_TOKEN: ${HUB_WEB_TOKEN:-}
+    volumes:
+      - hub_data:/data
+    ports:
+      - "8760:8765"
+
+  primecortex-alice:
+    build: .
+    container_name: primecortex-alice
+    restart: unless-stopped
+    depends_on:
+      - primecortex-hub
+    environment:
+      PRIMECORTEX_TEAM_NODE_ID: container-alice
+      PRIMECORTEX_TEAM_AUTHOR: alice
+      PRIMECORTEX_TEAM_HUB_URL: http://primecortex-hub:8765
+      PRIMECORTEX_TEAM_TOKEN: ${TEAM_SYNC_TOKEN:-dev-team-token}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    volumes:
+      - alice_data:/data
+      - ./workspaces/alice:/workspace
+    ports:
+      - "8765:8765"
+
+  primecortex-bob:
+    build: .
+    container_name: primecortex-bob
+    restart: unless-stopped
+    depends_on:
+      - primecortex-hub
+    environment:
+      PRIMECORTEX_TEAM_NODE_ID: container-bob
+      PRIMECORTEX_TEAM_AUTHOR: bob
+      PRIMECORTEX_TEAM_HUB_URL: http://primecortex-hub:8765
+      PRIMECORTEX_TEAM_TOKEN: ${TEAM_SYNC_TOKEN:-dev-team-token}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    volumes:
+      - bob_data:/data
+      - ./workspaces/bob:/workspace
+    ports:
+      - "8766:8765"
+
+volumes:
+  hub_data:
+  alice_data:
+  bob_data:

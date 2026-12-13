@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>PrimeCortex</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="alternate icon" href="/favicon.ico">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;450;500;600&family=JetBrains+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500&display=swap" rel="stylesheet">
@@ -961,6 +963,10 @@
           <button id="otel-btn" class="btn ghost" type="button" title="OpenTelemetry trace">Trace</button>
           <span class="topbar-div"></span>
         </div>
+        <button id="inbox-toggle" class="btn ghost icon-only" type="button" title="Proaktive Inbox (Agent-Benachrichtigungen)" aria-label="Proactive Inbox" style="position:relative;">
+          <svg viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+          <span id="inbox-badge" style="display:none;position:absolute;top:2px;right:2px;min-width:15px;height:15px;padding:0 4px;border-radius:999px;background:#ef4444;color:#fff;font-size:10px;font-weight:600;line-height:15px;text-align:center;">0</span>
+        </button>
         <button id="inspector-toggle" class="btn ghost icon-only" type="button" title="Toggle workspace inspector" aria-label="Toggle inspector">
           <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
         </button>
@@ -1044,11 +1050,14 @@
                 <span id="provider-pill-text" class="mtxt">fake-model</span>
                 <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
               </button>
-              <button id="effort-cycle" class="composer-chip" type="button" title="Cycle reasoning depth">
-                <svg viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-                <span id="effort-label">High</span>
-                <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
-              </button>
+              <div id="effort-wrap" style="position:relative;display:inline-flex;">
+                <button id="effort-cycle" class="composer-chip" type="button" title="Reasoning-Stufe wählen" aria-haspopup="listbox" aria-expanded="false">
+                  <svg viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                  <span id="effort-label">High</span>
+                  <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+                </button>
+                <div id="effort-popover" role="listbox" style="display:none;position:absolute;bottom:calc(100% + 6px);right:0;min-width:156px;background:var(--surface-2, #18181b);border:1px solid var(--border);border-radius:10px;padding:4px;box-shadow:0 12px 32px rgba(0,0,0,0.45);z-index:120;"></div>
+              </div>
               <button id="mic" class="btn ghost icon-only" type="button" title="Dictate">
                 <svg viewBox="0 0 24 24"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
               </button>
@@ -1373,6 +1382,46 @@
 
     <section id="view-teams" class="view">
       <div class="panel-scroll">
+        <div class="card" style="margin-bottom:12px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+            <div>
+              <h3 style="margin:0;">Shared Team Knowledge Base (Multi-Container Sync)</h3>
+              <div id="team-sync-meta" class="hint mono" style="margin-top:2px;">Loading team sync status...</div>
+            </div>
+            <div style="display:flex;gap:6px;">
+              <button id="team-sync-now" class="btn accent" type="button">Sync Now</button>
+              <button id="team-sync-refresh" class="btn secondary" type="button">Refresh</button>
+            </div>
+          </div>
+          <div class="grid-2" style="margin-bottom:10px;">
+            <div style="display:flex;flex-direction:column;gap:6px;">
+              <strong style="font-size:12.5px;color:var(--text);">Teilen mit dem ganzen Team</strong>
+              <input id="tk-title" class="input" placeholder="Titel (z. B. Core-Switch SW-01 Port 24 -> VLAN 40)">
+              <div class="row">
+                <input id="tk-topic" class="input" value="infra" placeholder="Topic (infra, network, deploy, runbook)">
+                <input id="tk-tags" class="input" placeholder="Tags (kommagetrennt, z. B. switch,vlan)">
+              </div>
+              <textarea id="tk-body" class="input" rows="2" placeholder="Was wurde geändert / gelernt? Alle Container-Agenten im Team wissen es sofort..."></textarea>
+              <button id="tk-share-btn" class="btn accent" type="button">Mit Team teilen</button>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:6px;">
+              <strong style="font-size:12.5px;color:var(--text);">Container- &amp; Hub-Anbindung</strong>
+              <div class="row">
+                <input id="ts-author" class="input" placeholder="Dein Name (z. B. Alice)">
+                <input id="ts-hub" class="input mono" placeholder="Hub URL (z. B. http://primecortex-hub:8765)">
+              </div>
+              <div class="row">
+                <input id="ts-peers" class="input mono" placeholder="Peers kommagetrennt (optional)">
+                <input id="ts-token" class="input mono" type="password" placeholder="Team-Token (optional)">
+              </div>
+              <button id="ts-save-cfg" class="btn secondary" type="button">Sync-Konfiguration speichern</button>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+            <input id="tk-search" class="input" placeholder="Team-Wissen durchsuchen (z. B. switch, vlan, deploy, dns)...">
+          </div>
+          <div id="tk-entries" class="hint">Noch keine Team-Einträge. Teile eine Änderung oder verbinde einen Hub/Peer.</div>
+        </div>
         <div class="card">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
             <h3 style="margin:0;">Live Recursive Subagent Tree (depth up to 3)</h3>
@@ -1666,17 +1715,25 @@
             <div id="gh-device-flow-box" class="hint mono" style="display:none;padding:10px 12px;border-radius:8px;background:var(--bg-rail);border:1px solid var(--border);"></div>
           </div>
 
-          <div class="toolbar-row" style="flex-wrap:wrap;">
-            <div id="native-plugin-cats" class="mcp-filter-tabs">
+          <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+              <input id="native-plugin-search" class="input" style="max-width:340px;height:32px;font-size:12.5px;" placeholder="Alle 68+ Plugins durchsuchen (z. B. Gmail, Jira, Stripe, AWS, SAP)...">
+              <span id="native-plugins-count" class="hint mono">Loading plugins...</span>
+            </div>
+            <div id="native-plugin-cats" class="mcp-filter-tabs" style="flex-wrap:wrap;">
               <button class="mcp-filter-tab active" data-pcat="All" type="button">All</button>
               <button class="mcp-filter-tab" data-pcat="Core" type="button">Core</button>
               <button class="mcp-filter-tab" data-pcat="Developer" type="button">Developer</button>
-              <button class="mcp-filter-tab" data-pcat="Research" type="button">Research</button>
+              <button class="mcp-filter-tab" data-pcat="Cloud &amp; DevOps" type="button">Cloud &amp; DevOps</button>
               <button class="mcp-filter-tab" data-pcat="Productivity" type="button">Productivity</button>
               <button class="mcp-filter-tab" data-pcat="Communication" type="button">Communication</button>
+              <button class="mcp-filter-tab" data-pcat="CRM &amp; Sales" type="button">CRM &amp; Sales</button>
+              <button class="mcp-filter-tab" data-pcat="Finance &amp; Ops" type="button">Finance &amp; Ops</button>
+              <button class="mcp-filter-tab" data-pcat="Design &amp; Media" type="button">Design &amp; Media</button>
+              <button class="mcp-filter-tab" data-pcat="Data &amp; AI" type="button">Data &amp; AI</button>
               <button class="mcp-filter-tab" data-pcat="Knowledge" type="button">Knowledge</button>
+              <button class="mcp-filter-tab" data-pcat="Research" type="button">Research</button>
             </div>
-            <span id="native-plugins-count" class="hint mono">Loading plugins...</span>
           </div>
 
           <div id="native-plugins-grid" class="native-plugin-grid">Loading native plugins...</div>
@@ -1758,6 +1815,22 @@
       </div><!-- /.views-stage -->
     </div><!-- /.workspace-body -->
   </main>
+
+  <aside id="inbox-drawer" style="display:none;position:fixed;top:52px;right:16px;width:380px;max-width:calc(100vw - 32px);max-height:74vh;background:var(--surface-2, #151518);border:1px solid var(--border);border-radius:14px;box-shadow:0 18px 48px rgba(0,0,0,0.5);z-index:200;flex-direction:column;overflow:hidden;">
+    <div style="display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-bottom:1px solid var(--border);">
+      <div>
+        <div style="font-size:13.5px;font-weight:600;color:var(--text);">Proaktive Agent-Inbox</div>
+        <div style="font-size:11px;color:var(--muted);">Autonome Updates, Team-Änderungen &amp; Hintergrund-Tasks</div>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center;">
+        <button id="inbox-read-all" class="btn ghost" style="height:26px;font-size:11.5px;padding:0 8px;" type="button">Alle gelesen</button>
+        <button id="inbox-close" class="btn ghost icon-only" style="width:26px;height:26px;" type="button" aria-label="Close">×</button>
+      </div>
+    </div>
+    <div id="inbox-list" style="overflow-y:auto;padding:10px;display:flex;flex-direction:column;gap:8px;max-height:calc(74vh - 58px);">
+      <div class="hint" style="padding:16px;text-align:center;">Noch keine proaktiven Nachrichten.</div>
+    </div>
+  </aside>
 
   <div id="split-resizer" class="split-resizer" title="Drag to resize split pane"></div>
   <aside id="codeg-inspector" class="inspector" aria-label="Live Split Workspace">
@@ -2018,29 +2091,65 @@ function formatEffortLabel(lvl) {
   const m = { off: "Off", none: "Off", on: "On", low: "Low", medium: "Medium", high: "High", xhigh: "xHigh", max: "Max" };
   return m[(lvl || "").toLowerCase()] || lvl;
 }
+function renderEffortPopover() {
+  const pop = $("effort-popover");
+  if (!pop) return;
+  pop.innerHTML = activeReasoningLevels.map((lvl) => {
+    const active = lvl === currentReasoningLevel;
+    return `<button type="button" data-effort="${escapeHtml(lvl)}" role="option" aria-selected="${active}" style="display:flex;align-items:center;justify-content:space-between;width:100%;padding:7px 10px;border:none;border-radius:7px;background:${active ? "var(--surface-3, rgba(255,255,255,0.08))" : "transparent"};color:var(--text);font-size:12.5px;cursor:pointer;text-align:left;">` +
+      `<span>${escapeHtml(formatEffortLabel(lvl))}</span>` +
+      `<span style="opacity:${active ? "1" : "0"};font-size:12px;">✓</span>` +
+      `</button>`;
+  }).join("");
+  pop.querySelectorAll("[data-effort]").forEach((opt) => {
+    opt.onclick = async (ev) => {
+      ev.stopPropagation();
+      currentReasoningLevel = opt.dataset.effort;
+      pop.style.display = "none";
+      $("effort-cycle")?.setAttribute("aria-expanded", "false");
+      syncEffortUi();
+      await fetch("/api/providers/use", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reasoning_effort: currentReasoningLevel }),
+      }).catch(() => {});
+    };
+  });
+}
 function syncEffortUi() {
+  const wrap = $("effort-wrap");
   const btn = $("effort-cycle");
   if (!btn) return;
   if (!activeReasoningLevels || activeReasoningLevels.length === 0) {
+    if (wrap) wrap.style.display = "none";
     btn.style.display = "none";
     return;
   }
+  if (wrap) wrap.style.display = "inline-flex";
   btn.style.display = "inline-flex";
   if (!activeReasoningLevels.includes(currentReasoningLevel)) {
     currentReasoningLevel = activeReasoningLevels[Math.min(activeReasoningLevels.length - 1, Math.floor(activeReasoningLevels.length / 2))];
   }
   if ($("effort-label")) $("effort-label").textContent = formatEffortLabel(currentReasoningLevel);
+  renderEffortPopover();
 }
-$("effort-cycle")?.addEventListener("click", async () => {
+$("effort-cycle")?.addEventListener("click", (ev) => {
+  ev.stopPropagation();
   if (!activeReasoningLevels.length) return;
-  const idx = activeReasoningLevels.indexOf(currentReasoningLevel);
-  currentReasoningLevel = activeReasoningLevels[(idx + 1) % activeReasoningLevels.length];
-  syncEffortUi();
-  await fetch("/api/providers/use", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ reasoning_effort: currentReasoningLevel }),
-  }).catch(() => {});
+  const pop = $("effort-popover");
+  if (!pop) return;
+  renderEffortPopover();
+  const open = pop.style.display !== "block";
+  pop.style.display = open ? "block" : "none";
+  $("effort-cycle")?.setAttribute("aria-expanded", open ? "true" : "false");
+});
+document.addEventListener("click", (ev) => {
+  const wrap = $("effort-wrap");
+  const pop = $("effort-popover");
+  if (pop && pop.style.display === "block" && wrap && !wrap.contains(ev.target)) {
+    pop.style.display = "none";
+    $("effort-cycle")?.setAttribute("aria-expanded", "false");
+  }
 });
 $("gh-eye-btn")?.addEventListener("click", () => {
   const inp = $("gh-token-input");
@@ -2346,7 +2455,14 @@ function renderSessionsList() {
         : diff < 2592000 ? Math.floor(diff / 86400) + "d"
         : Math.floor(diff / 2592000) + "mo";
     }
-    li.append(span, age, ren, del);
+    if (s.running) {
+      const dot = document.createElement("span");
+      dot.title = "Agent arbeitet im Hintergrund";
+      dot.style.cssText = "width:7px;height:7px;border-radius:999px;background:#3fb950;flex:0 0 auto;box-shadow:0 0 0 3px rgba(63,185,80,0.22);";
+      li.append(dot, span, age, ren, del);
+    } else {
+      li.append(span, age, ren, del);
+    }
     li.onclick = () => { openSession(s.id); $("drawer").classList.remove("open"); };
     ul.appendChild(li);
   }
@@ -2386,6 +2502,62 @@ async function openSession(id) {
     }
   }
   renderSessionsList();
+  // Auto-reattach live SSE if a detached background turn is currently running for this session
+  const matched = sessionsCache.find((s) => s.id === id);
+  if (matched && matched.running && !busy) {
+    attachLiveSessionStream(id);
+  }
+}
+
+async function attachLiveSessionStream(id) {
+  if (busy) return;
+  busy = true;
+  $("stop-turn").style.display = "inline-flex";
+  $("prompt").placeholder = "Hintergrund-Agent läuft weiter — tippe zum live Steuern...";
+  let assistantNode = null;
+  let assistantText = "";
+  try {
+    const res = await fetch("/api/sessions/" + encodeURIComponent(id) + "/stream");
+    if (!res.ok || !res.body) return;
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n\n")) !== -1) {
+        const raw = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        let evName = "message";
+        let dataLine = "";
+        for (const line of raw.split("\n")) {
+          if (line.startsWith("event:")) evName = line.slice(6).trim();
+          else if (line.startsWith("data:")) dataLine += line.slice(5).trim();
+        }
+        if (!dataLine) continue;
+        let payload = {};
+        try { payload = JSON.parse(dataLine); } catch {}
+        if (evName === "delta" && payload.text) {
+          if (!assistantNode) assistantNode = addMsg("assistant", "");
+          assistantText += payload.text;
+          assistantNode.innerHTML = renderMarkdown(assistantText);
+          transcript.scrollTop = transcript.scrollHeight;
+        } else if (evName === "tool_result") {
+          addToolCard(payload.tool || "tool", payload.output || "", true, Boolean(payload.is_error));
+        } else if (evName === "done") {
+          if (payload.text && !assistantText) addMsg("assistant", payload.text);
+        }
+      }
+    }
+  } catch (e) {}
+  finally {
+    busy = false;
+    $("stop-turn").style.display = "none";
+    $("prompt").placeholder = "Frag PrimeCortex etwas...";
+    loadSessions().catch(() => {});
+  }
 }
 
 async function newSession() {
@@ -5427,6 +5599,26 @@ async function loadNativePlugins() {
         $("gh-device-client-id").value = gh.public_settings.oauth_client_id;
       }
     }
+    const catsBox = $("native-plugin-cats");
+    if (catsBox && nativePluginsCache.length) {
+      const counts = new Map();
+      for (const p of nativePluginsCache) {
+        counts.set(p.category, (counts.get(p.category) || 0) + 1);
+      }
+      const cats = ["All", ...Array.from(counts.keys()).sort()];
+      if (!cats.includes(nativePluginFilterCat)) nativePluginFilterCat = "All";
+      catsBox.innerHTML = cats.map((c) => {
+        const n = c === "All" ? nativePluginsCache.length : counts.get(c);
+        return `<button class="mcp-filter-tab ${nativePluginFilterCat === c ? "active" : ""}" data-pcat="${escapeHtml(c)}" type="button">${escapeHtml(c)} <span style="opacity:0.65;font-size:10.5px;">${n}</span></button>`;
+      }).join("");
+      catsBox.querySelectorAll("[data-pcat]").forEach((b) => {
+        b.onclick = () => {
+          nativePluginFilterCat = b.dataset.pcat;
+          catsBox.querySelectorAll("[data-pcat]").forEach((x) => x.classList.toggle("active", x === b));
+          renderNativePluginsGrid();
+        };
+      });
+    }
     renderNativePluginsGrid();
   } catch (e) {}
 }
@@ -5434,7 +5626,15 @@ async function loadNativePlugins() {
 function renderNativePluginsGrid() {
   const grid = $("native-plugins-grid");
   if (!grid) return;
-  const items = nativePluginsCache.filter((p) => nativePluginFilterCat === "All" || p.category === nativePluginFilterCat);
+  const q = ($("native-plugin-search")?.value || "").trim().toLowerCase();
+  const items = nativePluginsCache.filter((p) => {
+    const catOk = nativePluginFilterCat === "All" || p.category === nativePluginFilterCat;
+    const qOk = !q || (p.name || "").toLowerCase().includes(q)
+      || (p.id || "").toLowerCase().includes(q)
+      || (p.description || "").toLowerCase().includes(q)
+      || (p.category || "").toLowerCase().includes(q);
+    return catOk && qOk;
+  });
   grid.innerHTML = items.map((p) => {
     const fieldsHtml = (p.fields || []).map((f) => {
       const hasVal = (p.configured_keys || []).includes(f.key);
@@ -5467,9 +5667,11 @@ function renderNativePluginsGrid() {
             <summary style="cursor:pointer;font-size:12px;color:var(--accent);font-weight:500;">Configure</summary>
             <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
               ${fieldsHtml}
-              <div style="display:flex;gap:6px;">
+              <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
                 <button class="btn accent" style="height:28px;font-size:12px;" data-psave="${escapeHtml(p.id)}" type="button">Save</button>
+                ${p.connected ? `<button class="btn secondary" style="height:28px;font-size:12px;" data-ptest="${escapeHtml(p.id)}" type="button">Test</button>` : ""}
                 ${p.connected ? `<button class="btn ghost" style="height:28px;font-size:12px;color:var(--red);" data-pdisc="${escapeHtml(p.id)}" type="button">Disconnect</button>` : ""}
+                <span class="hint mono" data-ptest-out="${escapeHtml(p.id)}" style="font-size:11px;"></span>
               </div>
             </div>
           </details>
@@ -5502,6 +5704,28 @@ function renderNativePluginsGrid() {
         body: JSON.stringify({ enabled: true, settings }),
       });
       await loadNativePlugins();
+    };
+  });
+  grid.querySelectorAll("[data-ptest]").forEach((btn) => {
+    btn.onclick = async () => {
+      const id = btn.dataset.ptest;
+      const out = grid.querySelector(`[data-ptest-out="${id}"]`);
+      if (out) { out.textContent = "Testing..."; out.style.color = "var(--muted)"; }
+      try {
+        const r = await fetch("/api/plugins/native/" + encodeURIComponent(id) + "/test", { method: "POST" });
+        const d = await r.json().catch(() => ({}));
+        if (out) {
+          if (r.ok && d.ok) {
+            out.textContent = `OK (${d.status || 200})`;
+            out.style.color = "#3fb950";
+          } else {
+            out.textContent = d.error || `HTTP ${d.status || r.status}`;
+            out.style.color = "#f87171";
+          }
+        }
+      } catch (e) {
+        if (out) { out.textContent = "Network error"; out.style.color = "#f87171"; }
+      }
     };
   });
   grid.querySelectorAll("[data-pdisc]").forEach((btn) => {
@@ -5846,6 +6070,217 @@ initDictation();
 syncHarnessConfig(true);
 loadApprovalMode();
 loadNativePlugins();
+
+// Live search input for all 68+ native plugins
+$("native-plugin-search")?.addEventListener("input", () => renderNativePluginsGrid());
+
+// ---------------------------------------------------------------------------
+// Proactive "Dot"-Style Inbox (Live SSE + Desktop Notifications + 1-Click Run)
+// ---------------------------------------------------------------------------
+let inboxItemsCache = [];
+function renderInbox() {
+  const list = $("inbox-list");
+  const badge = $("inbox-badge");
+  const unread = inboxItemsCache.filter((m) => !m.read).length;
+  if (badge) {
+    badge.style.display = unread > 0 ? "inline-block" : "none";
+    badge.textContent = unread > 99 ? "99+" : String(unread);
+  }
+  if (!list) return;
+  if (!inboxItemsCache.length) {
+    list.innerHTML = `<div class="hint" style="padding:18px;text-align:center;">Noch keine proaktiven Nachrichten.</div>`;
+    return;
+  }
+  list.innerHTML = inboxItemsCache.map((m) => {
+    const color = m.priority === "urgent" ? "#ef4444" : m.priority === "warn" ? "#f59e0b" : "#3fb950";
+    const ts = m.created_at_unix ? new Date(m.created_at_unix * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+    return `
+      <div style="padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:${m.read ? "transparent" : "rgba(255,255,255,0.04)"};display:flex;flex-direction:column;gap:5px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <div style="display:flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600;color:var(--text);">
+            <span style="width:7px;height:7px;border-radius:999px;background:${color};flex:0 0 auto;"></span>
+            <span>${escapeHtml(m.title)}</span>
+          </div>
+          <span class="hint mono" style="font-size:10.5px;">${escapeHtml(m.source || "agent")} · ${escapeHtml(ts)}</span>
+        </div>
+        <div style="font-size:12px;color:var(--muted);line-height:1.45;white-space:pre-wrap;">${escapeHtml(m.body)}</div>
+        <div style="display:flex;gap:6px;margin-top:2px;flex-wrap:wrap;">
+          ${m.session_id ? `<button class="btn secondary" style="height:24px;font-size:11px;padding:0 8px;" data-inbox-open="${escapeHtml(m.session_id)}" data-inbox-id="${escapeHtml(m.id)}" type="button">Chat öffnen</button>` : ""}
+          ${m.action_prompt ? `<button class="btn accent" style="height:24px;font-size:11px;padding:0 8px;" data-inbox-run="${escapeHtml(m.action_prompt)}" data-inbox-id="${escapeHtml(m.id)}" type="button">Ausführen</button>` : ""}
+          ${!m.read ? `<button class="btn ghost" style="height:24px;font-size:11px;padding:0 8px;" data-inbox-read="${escapeHtml(m.id)}" type="button">Gelesen</button>` : ""}
+          <button class="btn ghost" style="height:24px;font-size:11px;padding:0 8px;margin-left:auto;color:var(--muted);" data-inbox-del="${escapeHtml(m.id)}" type="button">×</button>
+        </div>
+      </div>`;
+  }).join("");
+  list.querySelectorAll("[data-inbox-read]").forEach((b) => {
+    b.onclick = async () => {
+      await fetch("/api/inbox/" + encodeURIComponent(b.dataset.inboxRead) + "/read", { method: "POST" });
+      await loadInbox();
+    };
+  });
+  list.querySelectorAll("[data-inbox-del]").forEach((b) => {
+    b.onclick = async () => {
+      await fetch("/api/inbox/" + encodeURIComponent(b.dataset.inboxDel), { method: "DELETE" });
+      await loadInbox();
+    };
+  });
+  list.querySelectorAll("[data-inbox-open]").forEach((b) => {
+    b.onclick = async () => {
+      await fetch("/api/inbox/" + encodeURIComponent(b.dataset.inboxId) + "/read", { method: "POST" }).catch(() => {});
+      $("inbox-drawer").style.display = "none";
+      if (typeof setView === "function") setView("chat");
+      await openSession(b.dataset.inboxOpen);
+      await loadInbox();
+    };
+  });
+  list.querySelectorAll("[data-inbox-run]").forEach((b) => {
+    b.onclick = async () => {
+      await fetch("/api/inbox/" + encodeURIComponent(b.dataset.inboxId) + "/read", { method: "POST" }).catch(() => {});
+      $("inbox-drawer").style.display = "none";
+      if (typeof setView === "function") setView("chat");
+      $("prompt").value = b.dataset.inboxRun;
+      $("chat-form").dispatchEvent(new Event("submit", { cancelable: true }));
+      await loadInbox();
+    };
+  });
+}
+async function loadInbox() {
+  try {
+    const r = await fetch("/api/inbox");
+    if (!r.ok) return;
+    const d = await r.json();
+    inboxItemsCache = d.messages || [];
+    renderInbox();
+  } catch (e) {}
+}
+$("inbox-toggle")?.addEventListener("click", (ev) => {
+  ev.stopPropagation();
+  const dr = $("inbox-drawer");
+  if (!dr) return;
+  const open = dr.style.display !== "flex";
+  dr.style.display = open ? "flex" : "none";
+  if (open) loadInbox();
+});
+$("inbox-close")?.addEventListener("click", () => { if ($("inbox-drawer")) $("inbox-drawer").style.display = "none"; });
+$("inbox-read-all")?.addEventListener("click", async () => {
+  await fetch("/api/inbox/read-all", { method: "POST" });
+  await loadInbox();
+});
+function startInboxStream() {
+  try {
+    const es = new EventSource("/api/inbox/stream");
+    es.addEventListener("inbox", (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        inboxItemsCache = [msg, ...inboxItemsCache.filter((x) => x.id !== msg.id)].slice(0, 200);
+        renderInbox();
+        if (typeof Notification !== "undefined" && Notification.permission === "granted" && document.hidden) {
+          new Notification("PrimeCortex · " + msg.title, { body: msg.body });
+        }
+      } catch {}
+    });
+  } catch (e) {}
+}
+loadInbox();
+startInboxStream();
+
+// ---------------------------------------------------------------------------
+// Shared Team Knowledge Base (Multi-Container Sync UI)
+// ---------------------------------------------------------------------------
+async function loadTeamKnowledge(query) {
+  try {
+    const [sr, kr] = await Promise.all([
+      fetch("/api/team/status"),
+      query ? fetch("/api/team/search?q=" + encodeURIComponent(query)) : Promise.resolve(null),
+    ]);
+    if (!sr.ok) return;
+    const sd = await sr.json();
+    const st = sd.status || {};
+    const meta = $("team-sync-meta");
+    if (meta) {
+      const peersInfo = st.hub_url ? `Hub: ${st.hub_url}` : (st.peers?.length ? `${st.peers.length} peers` : "Standalone (bereit für Hub/Peers)");
+      meta.textContent = `Node: ${st.node_id || "-"} · Autor: ${st.author || "-"} · ${peersInfo} · ${st.entry_count || 0} Einträge`;
+    }
+    if ($("ts-author") && !$("ts-author").value) $("ts-author").value = st.author || "";
+    if ($("ts-hub") && !$("ts-hub").value && st.hub_url) $("ts-hub").value = st.hub_url;
+    if ($("ts-peers") && !$("ts-peers").value && st.peers?.length) $("ts-peers").value = st.peers.join(", ");
+    const entries = kr && kr.ok ? ((await kr.json()).entries || []) : (sd.entries || []);
+    const box = $("tk-entries");
+    if (!box) return;
+    if (!entries.length) {
+      box.innerHTML = `<div class="hint">Keine Team-Einträge gefunden.</div>`;
+      return;
+    }
+    box.innerHTML = entries.map((e) => {
+      const tags = (e.tags || []).map((t) => `<span class="meta-pill" style="font-size:10px;padding:1px 6px;">${escapeHtml(t)}</span>`).join(" ");
+      const dt = e.updated_at_unix ? new Date(e.updated_at_unix * 1000).toLocaleString() : "";
+      return `
+        <div style="padding:10px 12px;border:1px solid var(--border);border-radius:10px;margin-bottom:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <strong style="font-size:13px;color:var(--text);">${escapeHtml(e.title)}</strong>
+            <span class="hint mono" style="font-size:11px;">${escapeHtml(e.author)} (${escapeHtml(e.node_id)}) · ${escapeHtml(e.topic)} · ${escapeHtml(dt)}</span>
+          </div>
+          <div style="font-size:12.5px;color:var(--muted);margin-top:4px;white-space:pre-wrap;">${escapeHtml(e.body)}</div>
+          ${tags ? `<div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap;">${tags}</div>` : ""}
+        </div>`;
+    }).join("");
+  } catch (e) {}
+}
+$("tk-share-btn")?.addEventListener("click", async () => {
+  const title = ($("tk-title")?.value || "").trim();
+  const body = ($("tk-body")?.value || "").trim();
+  if (!title || !body) return;
+  const topic = ($("tk-topic")?.value || "infra").trim();
+  const tags = ($("tk-tags")?.value || "").split(",").map((s) => s.trim()).filter(Boolean);
+  const r = await fetch("/api/team/knowledge", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ title, topic, body, tags }),
+  });
+  if (r.ok) {
+    $("tk-title").value = "";
+    $("tk-body").value = "";
+    $("tk-tags").value = "";
+    await fetch("/api/team/sync", { method: "POST" }).catch(() => {});
+    await loadTeamKnowledge();
+  }
+});
+$("ts-save-cfg")?.addEventListener("click", async () => {
+  const author = ($("ts-author")?.value || "").trim() || undefined;
+  const hub_url = ($("ts-hub")?.value || "").trim();
+  const peers = ($("ts-peers")?.value || "").split(",").map((s) => s.trim()).filter(Boolean);
+  const token = ($("ts-token")?.value || "").trim() || undefined;
+  await fetch("/api/team/config", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ author, hub_url, peers, token, auto_sync: true }),
+  });
+  await loadTeamKnowledge();
+});
+$("team-sync-now")?.addEventListener("click", async () => {
+  const btn = $("team-sync-now");
+  if (btn) btn.textContent = "Syncing...";
+  await fetch("/api/team/sync", { method: "POST" }).catch(() => {});
+  await loadTeamKnowledge();
+  if (btn) btn.textContent = "Sync Now";
+});
+$("team-sync-refresh")?.addEventListener("click", () => loadTeamKnowledge($("tk-search")?.value || ""));
+$("tk-search")?.addEventListener("input", (ev) => loadTeamKnowledge(ev.target.value));
+loadTeamKnowledge();
+
+// Split-Browser Desktop Keyboard Shortcuts (Ctrl+L = URL bar, Alt+Left/Right = Back/Forward)
+document.addEventListener("keydown", (ev) => {
+  if (activeSplitTab !== "browser" || !$("codeg-inspector")?.classList.contains("open")) return;
+  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "l") {
+    ev.preventDefault();
+    $("split-b-url")?.focus();
+    $("split-b-url")?.select();
+  } else if (ev.altKey && ev.key === "ArrowLeft") {
+    ev.preventDefault();
+    $("split-b-back")?.click();
+  } else if (ev.altKey && ev.key === "ArrowRight") {
+    ev.preventDefault();
+    $("split-b-fwd")?.click();
+  }
+});
 loadModelsHeader();
 loadProviders();
 loadSessions();
