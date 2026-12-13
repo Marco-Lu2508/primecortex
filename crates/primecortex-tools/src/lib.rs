@@ -22,10 +22,14 @@ pub mod mcp_bridge;
 pub mod registry;
 
 pub use builtins::browser_session::{
-    BrowserCursorEvent, BrowserFrame, BrowserSessionInfo, web_browser_action,
-    web_browser_available, web_browser_close, web_browser_frame, web_browser_key, web_browser_list,
-    web_browser_mouse, web_browser_navigate, web_browser_open, web_browser_resize,
-    web_browser_subscribe_cursor,
+    BrowserCursorEvent, BrowserFrame, BrowserSessionInfo, BrowserTabInfo, web_browser_action,
+    web_browser_available, web_browser_close, web_browser_close_tab, web_browser_frame,
+    web_browser_key, web_browser_list, web_browser_mouse, web_browser_navigate,
+    web_browser_new_tab, web_browser_open, web_browser_resize, web_browser_subscribe_cursor,
+    web_browser_switch_tab, web_browser_tabs,
+};
+pub use builtins::harness_config::{
+    HarnessConfig, SUPPORTED_LANGUAGES, SUPPORTED_THEMES, register_harness_tools,
 };
 pub use builtins::native_plugins::{
     CanvasArtifact, GithubDeviceStart, NativePluginEntry, NativePluginView, NativePluginsConfig,
@@ -38,16 +42,17 @@ pub use builtins::pty_shell::{
     web_resize_session, web_subscribe_session, web_write_session,
 };
 pub use builtins::{
-    BridgedProgrammaticTool, BrowserActTool, BrowserClickTool, BrowserCloseTool, BrowserEvalTool,
-    BrowserFetchTool, BrowserGotoTool, BrowserOpenTool, BrowserScreenshotTool, BrowserSnapshotTool,
-    BrowserTypeTool, CodeExecTool, CodeModeExecuteTool, CodeModeSearchTool, ComputerClickTool,
-    ComputerScreenshotTool, ComputerTypeTool, DiffViewTool, EditFileTool, GitCommitTool,
-    GitDiffTool, GitLogTool, GitStatusTool, GrepTool, ImageGenerateTool, ImageReadTool,
-    ListDirTool, LspDiagnosticsTool, ProgrammaticTool, ReadFileTool, RepoMapTool, RlmSpawnBridge,
-    SandboxBackend, SandboxOutput, ScreenshotBackend, ShellKillTool, ShellListTool, ShellOpenTool,
-    ShellReadTool, ShellRunTool, ShellWaitTool, ShellWriteTool, TodoListTool, VisionAnalyzeTool,
-    VoiceSpeakTool, VoiceStatus, VoiceTranscribeTool, WebFetchTool, WebSearchTool, WriteFileTool,
-    register_codemode_tools, voice_status,
+    BridgedProgrammaticTool, BrowserActTool, BrowserClickTool, BrowserCloseTabTool,
+    BrowserCloseTool, BrowserEvalTool, BrowserFetchTool, BrowserGotoTool, BrowserNewTabTool,
+    BrowserOpenTool, BrowserScreenshotTool, BrowserSnapshotTool, BrowserSwitchTabTool,
+    BrowserTabsTool, BrowserTypeTool, CodeExecTool, CodeModeExecuteTool, CodeModeSearchTool,
+    ComputerClickTool, ComputerScreenshotTool, ComputerTypeTool, DiffViewTool, EditFileTool,
+    GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool, GrepTool, ImageGenerateTool,
+    ImageReadTool, ListDirTool, LspDiagnosticsTool, ProgrammaticTool, ReadFileTool, RepoMapTool,
+    RlmSpawnBridge, SandboxBackend, SandboxOutput, ScreenshotBackend, ShellKillTool, ShellListTool,
+    ShellOpenTool, ShellReadTool, ShellRunTool, ShellWaitTool, ShellWriteTool, TodoListTool,
+    VisionAnalyzeTool, VoiceSpeakTool, VoiceStatus, VoiceTranscribeTool, WebFetchTool,
+    WebSearchTool, WriteFileTool, register_codemode_tools, voice_status,
 };
 pub use mcp_bridge::{
     DeferredBuiltinTool, DeferredStore, LoadedMcp, McpConfig, McpServerConfig, ToolSearchTool,
@@ -131,6 +136,10 @@ pub fn builtin_registry() -> ToolRegistry {
     registry.register(std::sync::Arc::new(BrowserSnapshotTool));
     registry.register(std::sync::Arc::new(BrowserActTool));
     registry.register(std::sync::Arc::new(BrowserEvalTool));
+    registry.register(std::sync::Arc::new(BrowserTabsTool));
+    registry.register(std::sync::Arc::new(BrowserNewTabTool));
+    registry.register(std::sync::Arc::new(BrowserSwitchTabTool));
+    registry.register(std::sync::Arc::new(BrowserCloseTabTool));
     registry.register(std::sync::Arc::new(BrowserCloseTool));
     registry.register(std::sync::Arc::new(TodoListTool));
     registry.register(std::sync::Arc::new(LspDiagnosticsTool));

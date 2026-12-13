@@ -716,6 +716,10 @@ impl TurnRunner for AgentTurnRunner {
             let mut turn_tools = (*self.tools).clone();
             if let Some(dir) = &self.data_dir {
                 primecortex_tools::register_native_plugin_tools(&mut turn_tools, dir);
+                primecortex_tools::register_harness_tools(&mut turn_tools, dir);
+                if let Some(extra) = primecortex_tools::HarnessConfig::load(dir).prompt_block() {
+                    cfg.system.push_str(&extra);
+                }
             }
             if !self.fake_locked
                 && let Some(dir) = &self.data_dir
@@ -1238,7 +1242,15 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/browser/mouse", post(mouse_browser_handler))
         .route("/api/browser/key", post(key_browser_handler))
         .route("/api/browser/ws/{id}", get(ws_browser_handler))
+        .route("/api/browser/tabs/{id}", get(list_browser_tabs_handler))
+        .route("/api/browser/tab/new", post(new_browser_tab_handler))
+        .route("/api/browser/tab/switch", post(switch_browser_tab_handler))
+        .route("/api/browser/tab/close", post(close_browser_tab_handler))
         .route("/api/browser/{id}", delete(close_browser_session_handler))
+        .route(
+            "/api/harness",
+            get(get_harness_config_handler).post(set_harness_config_handler),
+        )
         .route(
             "/api/approval-mode",
             get(get_approval_mode_handler).post(set_approval_mode_handler),
@@ -4231,6 +4243,112 @@ async fn close_browser_session_handler(
     let closed = primecortex_tools::web_browser_close(&id)
         .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
     Ok(Json(serde_json::json!({ "ok": true, "closed": closed })))
+}
+
+async fn list_browser_tabs_handler(
+    AxPath(id): AxPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let tabs = primecortex_tools::web_browser_tabs(&id)
+        .await
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "tabs": tabs })))
+}
+
+fn default_browser_id() -> String {
+    "shared".to_owned()
+}
+
+#[derive(Deserialize)]
+struct NewBrowserTabReq {
+    #[serde(default = "default_browser_id")]
+    id: String,
+    #[serde(default)]
+    url: Option<String>,
+}
+
+async fn new_browser_tab_handler(
+    Json(body): Json<NewBrowserTabReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let tabs = primecortex_tools::web_browser_new_tab(&body.id, body.url.as_deref())
+        .await
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "tabs": tabs })))
+}
+
+#[derive(Deserialize)]
+struct BrowserTabIdReq {
+    #[serde(default = "default_browser_id")]
+    id: String,
+    target_id: String,
+}
+
+async fn switch_browser_tab_handler(
+    Json(body): Json<BrowserTabIdReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let tabs = primecortex_tools::web_browser_switch_tab(&body.id, &body.target_id)
+        .await
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "tabs": tabs })))
+}
+
+async fn close_browser_tab_handler(
+    Json(body): Json<BrowserTabIdReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let tabs = primecortex_tools::web_browser_close_tab(&body.id, &body.target_id)
+        .await
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "tabs": tabs })))
+}
+
+async fn get_harness_config_handler(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+    let dir = web_data_dir(&state);
+    let cfg = primecortex_tools::HarnessConfig::load(&dir);
+    Json(serde_json::json!({
+        "config": cfg,
+        "supported_languages": primecortex_tools::SUPPORTED_LANGUAGES,
+        "supported_themes": primecortex_tools::SUPPORTED_THEMES,
+    }))
+}
+
+#[derive(Deserialize)]
+struct SetHarnessConfigReq {
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    theme: Option<String>,
+    #[serde(default)]
+    custom_instructions: Option<String>,
+    #[serde(default)]
+    default_split_tab: Option<String>,
+}
+
+async fn set_harness_config_handler(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<SetHarnessConfigReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let dir = web_data_dir(&state);
+    let mut cfg = primecortex_tools::HarnessConfig::load(&dir);
+    if let Some(l) = body.language {
+        let low = l.trim().to_ascii_lowercase();
+        if primecortex_tools::SUPPORTED_LANGUAGES.contains(&low.as_str()) {
+            cfg.language = low;
+        }
+    }
+    if let Some(t) = body.theme {
+        let low = t.trim().to_ascii_lowercase();
+        if primecortex_tools::SUPPORTED_THEMES.contains(&low.as_str()) {
+            cfg.theme = low;
+        }
+    }
+    if let Some(inst) = body.custom_instructions {
+        cfg.custom_instructions = inst;
+    }
+    if let Some(tab) = body.default_split_tab {
+        cfg.default_split_tab = tab.trim().to_ascii_lowercase();
+    }
+    cfg.save(&dir)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "config": cfg })))
 }
 
 async fn get_approval_mode_handler(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {

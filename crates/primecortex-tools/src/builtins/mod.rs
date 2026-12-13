@@ -33,6 +33,7 @@ pub mod fs;
 pub mod git;
 pub(crate) mod glob;
 pub(crate) mod grep_match;
+pub mod harness_config;
 pub mod image;
 pub mod lsp;
 pub(crate) mod media;
@@ -745,8 +746,8 @@ pub use shell::{is_secret_key, scrubbed_env};
 pub use browser_cdp::BrowserFetchTool;
 pub use browser_dom::{BrowserClickTool, BrowserScreenshotTool, BrowserTypeTool};
 pub use browser_session::{
-    BrowserActTool, BrowserCloseTool, BrowserEvalTool, BrowserGotoTool, BrowserOpenTool,
-    BrowserSnapshotTool,
+    BrowserActTool, BrowserCloseTabTool, BrowserCloseTool, BrowserEvalTool, BrowserGotoTool,
+    BrowserNewTabTool, BrowserOpenTool, BrowserSnapshotTool, BrowserSwitchTabTool, BrowserTabsTool,
 };
 pub use code_exec::CodeExecTool;
 pub use codemode::{CodeModeExecuteTool, CodeModeSearchTool, register_codemode_tools};

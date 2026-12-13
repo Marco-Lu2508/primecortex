@@ -84,6 +84,15 @@ pub struct BrowserFrame {
     pub height: u32,
 }
 
+/// Summary of one open Chromium tab inside a shared browser session.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BrowserTabInfo {
+    pub target_id: String,
+    pub title: String,
+    pub url: String,
+    pub active: bool,
+}
+
 /// Interactive Accessibility-Tree element reference returned by `browser.snapshot`.
 #[derive(Debug, Clone)]
 pub struct AxRef {
@@ -107,6 +116,8 @@ struct BrowserSession {
     owner: String,
     child: Child,
     ws: CdpWs,
+    debug_port: u16,
+    active_target_id: String,
     next_id: u64,
     ephemeral_dir: Option<PathBuf>,
     width: u32,
@@ -389,11 +400,14 @@ pub async fn web_browser_open(
         .await
         .map_err(|e| PrimeCortexError::Tool(format!("live browser ws connect: {e}")))?;
 
+    let initial_target_id = ws_url.rsplit('/').next().unwrap_or_default().to_owned();
     let (cursor_tx, _) = tokio::sync::broadcast::channel(64);
     let mut sess = BrowserSession {
         owner: "shared".to_owned(),
         child,
         ws,
+        debug_port: port,
+        active_target_id: initial_target_id,
         next_id: 0,
         ephemeral_dir,
         width: w,
@@ -667,6 +681,199 @@ pub async fn web_browser_subscribe_cursor(
     Ok(s.cursor_tx.subscribe())
 }
 
+async fn attach_session_to_target(
+    s: &mut BrowserSession,
+    target_id: &str,
+    ws_url: &str,
+) -> Result<()> {
+    let (ws, _) = tokio_tungstenite::connect_async(ws_url)
+        .await
+        .map_err(|e| PrimeCortexError::Tool(format!("browser tab ws connect: {e}")))?;
+    s.ws = ws;
+    s.active_target_id = target_id.to_owned();
+    s.refs.clear();
+    let _ = s.cdp("Page.enable", serde_json::json!({})).await;
+    let _ = s.cdp("Runtime.enable", serde_json::json!({})).await;
+    let _ = s.cdp("DOM.enable", serde_json::json!({})).await;
+    let _ = s.cdp("Accessibility.enable", serde_json::json!({})).await;
+    let _ = s
+        .cdp(
+            "Emulation.setDeviceMetricsOverride",
+            serde_json::json!({
+                "width": s.width,
+                "height": s.height,
+                "deviceScaleFactor": 1,
+                "mobile": false
+            }),
+        )
+        .await;
+    let _ = s
+        .cdp(
+            "Emulation.setUserAgentOverride",
+            serde_json::json!({
+                "userAgent": HUMAN_USER_AGENT,
+                "acceptLanguage": "en-US,en;q=0.9,de;q=0.8",
+                "platform": "Linux x86_64"
+            }),
+        )
+        .await;
+    let _ = s
+        .cdp(
+            "Page.addScriptToEvaluateOnNewDocument",
+            serde_json::json!({ "source": STEALTH_INIT_SCRIPT }),
+        )
+        .await;
+    Ok(())
+}
+
+async fn fetch_page_targets(port: u16) -> Result<Vec<(String, String, String, String)>> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| PrimeCortexError::Tool(format!("browser targets client: {e}")))?;
+    let list: serde_json::Value = client
+        .get(format!("http://127.0.0.1:{port}/json/list"))
+        .send()
+        .await
+        .map_err(|e| PrimeCortexError::Tool(format!("browser targets list: {e}")))?
+        .json()
+        .await
+        .map_err(|e| PrimeCortexError::Tool(format!("browser targets json: {e}")))?;
+    let mut out = Vec::new();
+    for item in list.as_array().into_iter().flatten() {
+        if item.get("type").and_then(|v| v.as_str()) != Some("page") {
+            continue;
+        }
+        let Some(tid) = item.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(ws) = item.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("New Tab")
+            .to_owned();
+        let url = item
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        out.push((tid.to_owned(), title, url, ws.to_owned()));
+    }
+    Ok(out)
+}
+
+/// List all open Chromium tabs inside a live shared browser session.
+pub async fn web_browser_tabs(id: &str) -> Result<Vec<BrowserTabInfo>> {
+    let arc = lookup_web_browser(id)?;
+    let (port, active) = {
+        let s = arc.lock().await;
+        (s.debug_port, s.active_target_id.clone())
+    };
+    let targets = fetch_page_targets(port).await?;
+    Ok(targets
+        .into_iter()
+        .map(|(tid, title, url, _)| BrowserTabInfo {
+            active: tid == active,
+            target_id: tid,
+            title,
+            url,
+        })
+        .collect())
+}
+
+/// Open a new tab inside the same persistent Chromium session and switch to it.
+pub async fn web_browser_new_tab(id: &str, url: Option<&str>) -> Result<Vec<BrowserTabInfo>> {
+    let arc = lookup_web_browser(id)?;
+    let port = { arc.lock().await.debug_port };
+    let target_url = url
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .unwrap_or("https://example.com");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|e| PrimeCortexError::Tool(format!("browser new_tab client: {e}")))?;
+    let endpoint = format!("http://127.0.0.1:{port}/json/new?{target_url}");
+    let created: serde_json::Value = client
+        .put(&endpoint)
+        .send()
+        .await
+        .map_err(|e| PrimeCortexError::Tool(format!("browser new_tab request: {e}")))?
+        .json()
+        .await
+        .map_err(|e| PrimeCortexError::Tool(format!("browser new_tab json: {e}")))?;
+    let tid = created
+        .get("id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| PrimeCortexError::Tool("browser new_tab missing target id".into()))?
+        .to_owned();
+    let ws_url = created
+        .get("webSocketDebuggerUrl")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| PrimeCortexError::Tool("browser new_tab missing ws url".into()))?
+        .to_owned();
+    {
+        let mut s = arc.lock().await;
+        attach_session_to_target(&mut s, &tid, &ws_url).await?;
+    }
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    web_browser_tabs(id).await
+}
+
+/// Switch the active tab of a shared Chromium session (both UI stream and agent tools switch).
+pub async fn web_browser_switch_tab(id: &str, target_id: &str) -> Result<Vec<BrowserTabInfo>> {
+    let arc = lookup_web_browser(id)?;
+    let port = { arc.lock().await.debug_port };
+    let targets = fetch_page_targets(port).await?;
+    let (_, _, _, ws_url) = targets
+        .into_iter()
+        .find(|(tid, _, _, _)| tid == target_id)
+        .ok_or_else(|| {
+            PrimeCortexError::NotFound(format!("browser tab {target_id:?} not found"))
+        })?;
+    let client = reqwest::Client::new();
+    let _ = client
+        .get(format!("http://127.0.0.1:{port}/json/activate/{target_id}"))
+        .send()
+        .await;
+    {
+        let mut s = arc.lock().await;
+        attach_session_to_target(&mut s, target_id, &ws_url).await?;
+    }
+    web_browser_tabs(id).await
+}
+
+/// Close one tab inside a shared Chromium session; closes the browser if it was the last tab.
+pub async fn web_browser_close_tab(id: &str, target_id: &str) -> Result<Vec<BrowserTabInfo>> {
+    let arc = lookup_web_browser(id)?;
+    let (port, was_active) = {
+        let s = arc.lock().await;
+        (s.debug_port, s.active_target_id == target_id)
+    };
+    let targets = fetch_page_targets(port).await?;
+    if targets.len() <= 1 {
+        let _ = web_browser_close(id);
+        return Ok(Vec::new());
+    }
+    let next = targets
+        .iter()
+        .find(|(tid, _, _, _)| tid != target_id)
+        .cloned();
+    if was_active && let Some((ntid, _, _, nws)) = next {
+        let mut s = arc.lock().await;
+        let _ = attach_session_to_target(&mut s, &ntid, &nws).await;
+    }
+    let _ = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{port}/json/close/{target_id}"))
+        .send()
+        .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    web_browser_tabs(id).await
+}
+
 /// Close and terminate a live shared browser session.
 pub fn web_browser_close(id: &str) -> Result<bool> {
     let mut table = sessions_table()
@@ -761,11 +968,14 @@ impl Tool for BrowserOpenTool {
             .await
             .map_err(|e| PrimeCortexError::Tool(format!("browser.open ws connect: {e}")))?;
 
+        let initial_target_id = ws_url.rsplit('/').next().unwrap_or_default().to_owned();
         let (cursor_tx, _) = tokio::sync::broadcast::channel(64);
         let mut sess = BrowserSession {
             owner: ctx.session_id.clone(),
             child,
             ws,
+            debug_port: port,
+            active_target_id: initial_target_id,
             next_id: 0,
             ephemeral_dir,
             width: 1280,
@@ -1126,7 +1336,147 @@ impl Tool for BrowserEvalTool {
     }
 }
 
-/// `browser.close` — cleanly terminate a persistent browser session.
+/// `browser.tabs` — list all open tabs in the shared Chromium session.
+pub struct BrowserTabsTool;
+
+#[async_trait]
+impl Tool for BrowserTabsTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "browser.tabs".into(),
+            description: "List all open Chromium tabs (target_id, title, url, active) in the shared browser session.".into(),
+            parameters: serde_json::json!({"type":"object","properties":{"session":{"type":"string"}},"additionalProperties":false}),
+            requires_approval: false,
+            mutates: false,
+        }
+    }
+
+    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let key = session_key(ctx, &arguments);
+        let id = resolve_active_session_id(&key)?;
+        let tabs = web_browser_tabs(&id).await?;
+        Ok(ToolOutput::ok(
+            serde_json::json!({ "session": id, "tabs": tabs }),
+        ))
+    }
+}
+
+/// `browser.new_tab` — open an additional tab inside the same shared Chromium session.
+pub struct BrowserNewTabTool;
+
+#[async_trait]
+impl Tool for BrowserNewTabTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "browser.new_tab".into(),
+            description: "Open a new browser tab inside the shared persistent Chromium session (keeps cookies/logins) and make it active.".into(),
+            parameters: serde_json::json!({
+                "type":"object",
+                "properties":{"session":{"type":"string"},"url":{"type":"string"}},
+                "additionalProperties":false
+            }),
+            requires_approval: true,
+            mutates: true,
+        }
+    }
+
+    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let key = session_key(ctx, &arguments);
+        let url = optional_string(&arguments, "url")?;
+        if let Some(ref u) = url {
+            let parsed = parse_http_url(u)?;
+            guard_url(&parsed, false)?;
+        }
+        let id = resolve_active_session_id(&key)?;
+        let tabs = web_browser_new_tab(&id, url.as_deref()).await?;
+        Ok(ToolOutput::ok(
+            serde_json::json!({ "session": id, "tabs": tabs }),
+        ))
+    }
+}
+
+/// `browser.switch_tab` — switch the active tab in the shared Chromium session.
+pub struct BrowserSwitchTabTool;
+
+#[async_trait]
+impl Tool for BrowserSwitchTabTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "browser.switch_tab".into(),
+            description: "Switch the active Chromium tab by `target_id` (from browser.tabs)."
+                .into(),
+            parameters: serde_json::json!({
+                "type":"object",
+                "properties":{"session":{"type":"string"},"target_id":{"type":"string"}},
+                "required":["target_id"],
+                "additionalProperties":false
+            }),
+            requires_approval: false,
+            mutates: false,
+        }
+    }
+
+    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let key = session_key(ctx, &arguments);
+        let tid = required_string(&arguments, "target_id")?;
+        let id = resolve_active_session_id(&key)?;
+        let tabs = web_browser_switch_tab(&id, &tid).await?;
+        Ok(ToolOutput::ok(
+            serde_json::json!({ "session": id, "tabs": tabs }),
+        ))
+    }
+}
+
+/// `browser.close_tab` — close one tab inside the shared Chromium session.
+pub struct BrowserCloseTabTool;
+
+#[async_trait]
+impl Tool for BrowserCloseTabTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "browser.close_tab".into(),
+            description: "Close one tab by `target_id` inside the shared Chromium session.".into(),
+            parameters: serde_json::json!({
+                "type":"object",
+                "properties":{"session":{"type":"string"},"target_id":{"type":"string"}},
+                "required":["target_id"],
+                "additionalProperties":false
+            }),
+            requires_approval: true,
+            mutates: true,
+        }
+    }
+
+    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let key = session_key(ctx, &arguments);
+        let tid = required_string(&arguments, "target_id")?;
+        let id = resolve_active_session_id(&key)?;
+        let tabs = web_browser_close_tab(&id, &tid).await?;
+        Ok(ToolOutput::ok(
+            serde_json::json!({ "session": id, "tabs": tabs }),
+        ))
+    }
+}
+
+fn resolve_active_session_id(key: &str) -> Result<String> {
+    let table = sessions_table()
+        .lock()
+        .map_err(|_| PrimeCortexError::Tool("browser sessions lock poisoned".into()))?;
+    if table.contains_key(key) {
+        return Ok(key.to_owned());
+    }
+    if table.contains_key("shared") {
+        return Ok("shared".to_owned());
+    }
+    if let Some(only) = table.keys().next() {
+        return Ok(only.clone());
+    }
+    Err(PrimeCortexError::NotFound(
+        "No live browser session open. Call browser.open or click Start in Live Browser.".into(),
+    ))
+}
+
+/// `browser.close` — terminate a persistent browser session.
 pub struct BrowserCloseTool;
 
 #[async_trait]

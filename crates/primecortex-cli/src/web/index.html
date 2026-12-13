@@ -846,10 +846,20 @@
 
     <div class="drawer-foot">
       <span class="status-dot" id="health-pill">Ready</span>
-      <button id="theme-trigger" class="btn ghost" type="button" style="height:26px;font-size:12px;">
-        <span id="theme-icon" style="display:inline-flex;align-items:center;"><svg viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg></span>
-        <span id="theme-label">Dark</span>
-      </button>
+      <div style="display:inline-flex;align-items:center;gap:4px;">
+        <select id="lang-select" class="btn ghost" title="Language" aria-label="Language" style="height:26px;font-size:11.5px;padding:0 6px;border-radius:6px;background:transparent;color:var(--text-dim);border:1px solid var(--border);cursor:pointer;">
+          <option value="en">EN</option>
+          <option value="de">DE</option>
+          <option value="fr">FR</option>
+          <option value="es">ES</option>
+          <option value="ja">JA</option>
+          <option value="zh">ZH</option>
+        </select>
+        <button id="theme-trigger" class="btn ghost" type="button" style="height:26px;font-size:12px;">
+          <span id="theme-icon" style="display:inline-flex;align-items:center;"><svg viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg></span>
+          <span id="theme-label">Dark</span>
+        </button>
+      </div>
     </div>
   </aside>
 
@@ -1724,15 +1734,17 @@
     </div>
 
     <div class="inspector-body">
-      <!-- Split Panel 1: Shared Human + Agent Live Browser (Edge-to-Edge + Live Agent Cursor!) -->
+      <!-- Split Panel 1: Shared Human + Agent Live Browser (Multi-Tab + Edge-to-Edge + Live Agent Cursor!) -->
       <div id="split-panel-browser" class="split-pane-panel active">
+        <div id="split-browser-tabs-strip" style="display:none;align-items:center;gap:4px;padding:5px 8px;border-bottom:1px solid var(--border);background:var(--bg-panel);overflow-x:auto;flex-shrink:0;"></div>
         <form id="split-browser-form" style="display:flex;gap:5px;align-items:center;padding:6px 8px;border-bottom:1px solid var(--border);background:var(--bg-rail);flex-shrink:0;">
           <button id="split-b-back" class="btn ghost icon-only" style="width:28px;height:28px;" type="button" title="Back" disabled>←</button>
           <button id="split-b-fwd" class="btn ghost icon-only" style="width:28px;height:28px;" type="button" title="Forward" disabled>→</button>
           <button id="split-b-reload" class="btn ghost icon-only" style="width:28px;height:28px;" type="button" title="Reload" disabled>↻</button>
-          <input id="split-b-url" class="input mono" style="flex:1;height:28px;font-size:12px;border-radius:999px;padding:0 12px;" placeholder="https://... — URL eingeben &amp; Enter">
+          <input id="split-b-url" class="input mono" style="flex:1;height:28px;font-size:12px;border-radius:999px;padding:0 12px;" placeholder="https://... — Enter URL">
+          <button id="split-b-newtab" class="btn ghost icon-only" style="width:28px;height:28px;display:none;font-size:16px;" type="button" title="New browser tab">+</button>
           <button id="split-b-launch" class="btn accent" style="height:28px;padding:0 10px;font-size:11.5px;" type="button">Start</button>
-          <button id="split-b-close" class="btn ghost" style="height:28px;padding:0 8px;font-size:11.5px;color:var(--red);display:none;" type="button" title="Browser beenden">Stop</button>
+          <button id="split-b-close" class="btn ghost" style="height:28px;padding:0 8px;font-size:11.5px;color:var(--red);display:none;" type="button" title="Stop browser">Stop</button>
         </form>
         <div id="split-browser-stage" tabindex="0" style="flex:1;position:relative;overflow:hidden;background:#0a0908;outline:none;display:flex;align-items:center;justify-content:center;">
           <img id="split-browser-img" alt="Shared Human + Agent Live Browser" style="display:none;width:100%;height:100%;object-fit:fill;user-select:none;cursor:pointer;" draggable="false">
@@ -5145,7 +5157,254 @@ if (window.innerWidth >= 1100) {
   openSplitPane("newtab");
 }
 
+// ---- International Multi-Language i18n (EN / DE / FR / ES / JA / ZH) + Live Harness Sync ----
+const I18N = {
+  en: {
+    new_chat: "New chat", live_browser: "Live Browser", plugins: "Plugins", search: "Search",
+    routines: "Routines", subagents: "Subagents", hero: "What would you like to work on?",
+    prompt_ph: "Describe a task, @ to reference files, or / for commands...",
+    ask: "Ask approval", ask_desc: "Ask before file edits, shell, browser & external actions.",
+    workspace: "Workspace Auto", workspace_desc: "Auto-approve local files, Git, Vault & Canvas; ask for shell/browser.",
+    full_auto: "Unrestricted access", full_auto_desc: "All tools, browser & shell run immediately without pausing.",
+    tab_browser: "Live Browser", tab_terminal: "Terminal", tab_canvas: "Page", tab_files: "Git & Files", tab_new: "+ New Tab",
+    newtab_ph: "Search files or enter a URL...", open_label: "Open",
+    tile_browser: "Live Browser", tile_terminal: "Terminal", tile_canvas: "Page / Slides", tile_files: "Git & Files",
+    browser_empty_title: "Shared Human + Agent Live Browser",
+    browser_empty_hint: "Chat with the agent on the left while sharing this real Chromium browser on the right — sign in, solve 2FA, open multiple tabs, and watch the agent cursor act live.",
+    browser_launch_btn: "Launch Browser",
+    url_ph: "https://... — Enter URL",
+    mode_chat: "Chat", mode_workspace: "Workspace", mode_settings: "Settings",
+  },
+  de: {
+    new_chat: "Neuer Chat", live_browser: "Live Browser", plugins: "Plugins", search: "Suche",
+    routines: "Routinen", subagents: "Subagenten", hero: "Woran möchtest du arbeiten?",
+    prompt_ph: "Beschreibe eine Aufgabe, @ für Dateien oder / für Befehle...",
+    ask: "Genehmigung fragen", ask_desc: "Fragt vor Datei-Änderungen, Shell, Browser & externen Aktionen.",
+    workspace: "Workspace Auto", workspace_desc: "Dateien, lokales Git, Vault & Canvas automatisch — Shell/Browser fragen.",
+    full_auto: "Uneingeschränkter Zugriff", full_auto_desc: "Alle Tools, Browser & Shell laufen sofort ohne Pause durch.",
+    tab_browser: "Live Browser", tab_terminal: "Terminal", tab_canvas: "Seite", tab_files: "Git & Dateien", tab_new: "+ Neuer Tab",
+    newtab_ph: "Dateien suchen oder URL eingeben...", open_label: "Öffnen",
+    tile_browser: "Live Browser", tile_terminal: "Terminal", tile_canvas: "Seite / Slides", tile_files: "Git & Dateien",
+    browser_empty_title: "Gemeinsamer Mensch + Agent Live Browser",
+    browser_empty_hint: "Schreib links im Chat mit dem Agenten und nutze rechts denselben echten Chrome-Browser mit mehreren Tabs — melde dich an, löse 2FA und sieh der Agent-Maus live zu.",
+    browser_launch_btn: "Browser starten",
+    url_ph: "https://... — URL eingeben",
+    mode_chat: "Chat", mode_workspace: "Workspace", mode_settings: "Einstellungen",
+  },
+  fr: {
+    new_chat: "Nouveau chat", live_browser: "Navigateur", plugins: "Plugins", search: "Rechercher",
+    routines: "Routines", subagents: "Sous-agents", hero: "Sur quoi souhaitez-vous travailler ?",
+    prompt_ph: "Décrivez une tâche, @ pour des fichiers ou / pour des commandes...",
+    ask: "Demander approbation", ask_desc: "Demande avant les modifications, shell, navigateur et actions externes.",
+    workspace: "Workspace Auto", workspace_desc: "Approuve fichiers, Git local, Vault & Canvas ; demande pour shell/navigateur.",
+    full_auto: "Accès illimité", full_auto_desc: "Tous les outils, navigateur et shell s'exécutent immédiatement.",
+    tab_browser: "Navigateur", tab_terminal: "Terminal", tab_canvas: "Page", tab_files: "Git & Fichiers", tab_new: "+ Onglet",
+    newtab_ph: "Rechercher des fichiers ou saisir une URL...", open_label: "Ouvrir",
+    tile_browser: "Navigateur", tile_terminal: "Terminal", tile_canvas: "Page / Slides", tile_files: "Git & Fichiers",
+    browser_empty_title: "Navigateur Partagé Humain + Agent",
+    browser_empty_hint: "Discutez à gauche et partagez ce vrai navigateur Chromium multi-onglets à droite.",
+    browser_launch_btn: "Lancer le navigateur",
+    url_ph: "https://... — Entrer une URL",
+    mode_chat: "Chat", mode_workspace: "Espace", mode_settings: "Paramètres",
+  },
+  es: {
+    new_chat: "Nuevo chat", live_browser: "Navegador", plugins: "Plugins", search: "Buscar",
+    routines: "Rutinas", subagents: "Subagentes", hero: "¿En qué te gustaría trabajar?",
+    prompt_ph: "Describe una tarea, @ para archivos o / para comandos...",
+    ask: "Pedir aprobación", ask_desc: "Pregunta antes de editar archivos, shell, navegador y acciones externas.",
+    workspace: "Workspace Auto", workspace_desc: "Aprueba archivos, Git local, Vault y Canvas; pregunta en shell/navegador.",
+    full_auto: "Acceso sin restricciones", full_auto_desc: "Todas las herramientas, navegador y shell se ejecutan al instante.",
+    tab_browser: "Navegador", tab_terminal: "Terminal", tab_canvas: "Página", tab_files: "Git y Archivos", tab_new: "+ Pestaña",
+    newtab_ph: "Buscar archivos o introducir una URL...", open_label: "Abrir",
+    tile_browser: "Navegador", tile_terminal: "Terminal", tile_canvas: "Página / Slides", tile_files: "Git y Archivos",
+    browser_empty_title: "Navegador Compartido Humano + Agente",
+    browser_empty_hint: "Chatea a la izquierda y comparte este navegador Chromium multipestaña a la derecha.",
+    browser_launch_btn: "Iniciar navegador",
+    url_ph: "https://... — Introducir URL",
+    mode_chat: "Chat", mode_workspace: "Workspace", mode_settings: "Ajustes",
+  },
+  ja: {
+    new_chat: "新しいチャット", live_browser: "ライブブラウザ", plugins: "プラグイン", search: "検索",
+    routines: "ルーチン", subagents: "サブエージェント", hero: "何に取り組みますか？",
+    prompt_ph: "タスクを入力、@でファイル参照、/でコマンド...",
+    ask: "承認を確認", ask_desc: "ファイル編集・シェル・ブラウザ実行前に確認します。",
+    workspace: "ワークスペース自動", workspace_desc: "ローカルファイル・Git・Vaultは自動承認、シェル/ブラウザは確認。",
+    full_auto: "無制限アクセス", full_auto_desc: "すべてのツール・ブラウザ・シェルを即座に実行します。",
+    tab_browser: "ブラウザ", tab_terminal: "ターミナル", tab_canvas: "ページ", tab_files: "Git & ファイル", tab_new: "+ 新規タブ",
+    newtab_ph: "ファイル検索またはURLを入力...", open_label: "開く",
+    tile_browser: "ブラウザ", tile_terminal: "ターミナル", tile_canvas: "ページ / スライド", tile_files: "Git & ファイル",
+    browser_empty_title: "共有ライブブラウザ",
+    browser_empty_hint: "左でチャットしながら右で同じマルチタブChromeを共有します。",
+    browser_launch_btn: "ブラウザを起動",
+    url_ph: "https://... — URLを入力",
+    mode_chat: "チャット", mode_workspace: "ワークスペース", mode_settings: "設定",
+  },
+  zh: {
+    new_chat: "新对话", live_browser: "实时浏览器", plugins: "插件", search: "搜索",
+    routines: "定时任务", subagents: "子代理", hero: "今天想做点什么？",
+    prompt_ph: "描述任务，@ 引用文件，或 / 输入命令...",
+    ask: "询问批准", ask_desc: "文件编辑、终端、浏览器及外部操作前询问。",
+    workspace: "工作区自动", workspace_desc: "本地文件、Git、Vault 和画布自动执行；终端/浏览器询问。",
+    full_auto: "无限制访问", full_auto_desc: "所有工具、浏览器与终端立即执行不暂停。",
+    tab_browser: "实时浏览器", tab_terminal: "终端", tab_canvas: "页面", tab_files: "Git 与文件", tab_new: "+ 新标签页",
+    newtab_ph: "搜索文件或输入网址...", open_label: "打开",
+    tile_browser: "实时浏览器", tile_terminal: "终端", tile_canvas: "页面 / 演示", tile_files: "Git 与文件",
+    browser_empty_title: "人机共享实时浏览器",
+    browser_empty_hint: "左侧对话，右侧共享多标签真实 Chromium 浏览器并实时查看代理鼠标操作。",
+    browser_launch_btn: "启动浏览器",
+    url_ph: "https://... — 输入网址",
+    mode_chat: "对话", mode_workspace: "工作区", mode_settings: "设置",
+  },
+};
+let currentLang = "en";
+let lastHarnessRev = -1;
+
+function applyLanguage(lang) {
+  const code = I18N[lang] ? lang : "en";
+  currentLang = code;
+  const t = I18N[code];
+  if ($("lang-select")) $("lang-select").value = code;
+  document.documentElement.lang = code;
+  const setText = (sel, txt) => { const el = document.querySelector(sel); if (el) el.textContent = txt; };
+  setText("#new-session span", t.new_chat);
+  setText("#open-split-browser-rail span", t.live_browser);
+  setText('.drawer [data-view="plugins"] span:first-of-type', t.plugins);
+  setText("#focus-search span", t.search);
+  setText('.drawer [data-view="routines"] span', t.routines);
+  setText('.drawer [data-view="teams"] span', t.subagents);
+  setText("#empty-hero h2", t.hero);
+  if ($("prompt")) $("prompt").placeholder = t.prompt_ph;
+  setText('.mode-tab[data-mode="chat"]', t.mode_chat);
+  setText('.mode-tab[data-mode="workspace"]', t.mode_workspace);
+  setText('.mode-tab[data-mode="settings"]', t.mode_settings);
+  setText('[data-approval-mode="ask"] .approval-opt-title', t.ask);
+  setText('[data-approval-mode="ask"] .approval-opt-desc', t.ask_desc);
+  setText('[data-approval-mode="workspace"] .approval-opt-title', t.workspace);
+  setText('[data-approval-mode="workspace"] .approval-opt-desc', t.workspace_desc);
+  setText('[data-approval-mode="full_auto"] .approval-opt-title', t.full_auto);
+  setText('[data-approval-mode="full_auto"] .approval-opt-desc', t.full_auto_desc);
+  APPROVAL_LABELS.ask = t.ask;
+  APPROVAL_LABELS.workspace = t.workspace;
+  APPROVAL_LABELS.full_auto = t.full_auto;
+  renderApprovalMode(currentApprovalMode);
+  if (!splitBrowserId) setText("#split-browser-tab-title", t.tab_browser);
+  setText('[data-split-tab="terminal"] span', t.tab_terminal);
+  setText('[data-split-tab="canvas"] span', t.tab_canvas);
+  setText('[data-split-tab="files"] span', t.tab_files);
+  setText('[data-split-tab="newtab"] span', t.tab_new);
+  if ($("newtab-search-input")) $("newtab-search-input").placeholder = t.newtab_ph;
+  setText('[data-newtab-open="browser"] span', t.tile_browser);
+  setText('[data-newtab-open="terminal"] span', t.tile_terminal);
+  setText('[data-newtab-open="canvas"] span', t.tile_canvas);
+  setText('[data-newtab-open="files"] span', t.tile_files);
+  setText("#split-browser-empty > div:first-child", t.browser_empty_title);
+  if ($("split-browser-hint") && splitBrowserId === null) $("split-browser-hint").textContent = t.browser_empty_hint;
+  setText("#split-b-empty-launch", t.browser_launch_btn);
+  if ($("split-b-url")) $("split-b-url").placeholder = t.url_ph;
+}
+
+async function syncHarnessConfig(initial = false) {
+  try {
+    const res = await fetch("/api/harness");
+    if (!res.ok) return;
+    const d = await res.json();
+    const cfg = d.config;
+    if (!cfg) return;
+    if (!initial && cfg.revision === lastHarnessRev) return;
+    lastHarnessRev = cfg.revision;
+    if (cfg.language && cfg.language !== currentLang) applyLanguage(cfg.language);
+    else if (initial) applyLanguage(cfg.language || "en");
+    if (cfg.theme && typeof applyTheme === "function") {
+      try { applyTheme(cfg.theme); } catch (e) {}
+    }
+  } catch (e) {
+    if (initial) applyLanguage("en");
+  }
+}
+$("lang-select")?.addEventListener("change", async () => {
+  const lang = $("lang-select").value;
+  applyLanguage(lang);
+  try {
+    await fetch("/api/harness", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ language: lang }),
+    });
+  } catch (e) {}
+});
+// Poll harness config so agent self-customization (`harness.set_ui`) updates UI live!
+setInterval(() => syncHarnessConfig(false), 3500);
+
+// ---- Multi-Tab Chromium Strip inside Split-Pane Browser ----
+async function refreshSplitBrowserTabs() {
+  const strip = $("split-browser-tabs-strip");
+  const addBtn = $("split-b-newtab");
+  if (!strip) return;
+  if (!splitBrowserId) {
+    strip.style.display = "none";
+    if (addBtn) addBtn.style.display = "none";
+    return;
+  }
+  if (addBtn) addBtn.style.display = "inline-flex";
+  try {
+    const res = await fetch("/api/browser/tabs/" + encodeURIComponent(splitBrowserId));
+    if (!res.ok) return;
+    const d = await res.json();
+    const tabs = d.tabs || [];
+    strip.style.display = tabs.length ? "flex" : "none";
+    strip.innerHTML = tabs.map((tb, idx) => {
+      const title = (tb.title || tb.url || `Tab ${idx + 1}`).slice(0, 22);
+      return `
+        <div class="insp-tab ${tb.active ? "active" : ""}" style="height:26px;padding:0 6px 0 9px;gap:6px;font-size:11.5px;border:1px solid ${tb.active ? "var(--border)" : "transparent"};" data-btab-switch="${escapeHtml(tb.target_id)}" title="${escapeHtml(tb.url || title)}">
+          <span class="tab-dot ${tb.active ? "live" : ""}"></span>
+          <span>${escapeHtml(title)}</span>
+          <button type="button" data-btab-close="${escapeHtml(tb.target_id)}" style="border:0;background:transparent;color:var(--muted);cursor:pointer;font-size:13px;line-height:1;padding:0 2px;" title="Close tab">×</button>
+        </div>
+      `;
+    }).join("") + `<button id="split-btab-plus" type="button" class="btn ghost icon-only" style="width:24px;height:24px;font-size:15px;flex-shrink:0;" title="New tab">+</button>`;
+    strip.querySelectorAll("[data-btab-switch]").forEach((el) => {
+      el.onclick = async (e) => {
+        if (e.target.closest("[data-btab-close]")) return;
+        await fetch("/api/browser/tab/switch", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: splitBrowserId, target_id: el.dataset.btabSwitch }),
+        });
+        await refreshSplitBrowserTabs();
+        scheduleSplitBrowserResize();
+      };
+    });
+    strip.querySelectorAll("[data-btab-close]").forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        await fetch("/api/browser/tab/close", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: splitBrowserId, target_id: btn.dataset.btabClose }),
+        });
+        await syncSplitBrowserSessions();
+        await refreshSplitBrowserTabs();
+      };
+    });
+    $("split-btab-plus")?.addEventListener("click", () => openNewBrowserTab());
+  } catch (e) {}
+}
+async function openNewBrowserTab(url) {
+  if (!splitBrowserId) { await launchSplitBrowser(url || "https://example.com"); return; }
+  await fetch("/api/browser/tab/new", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: splitBrowserId, url: url || "https://example.com" }),
+  });
+  await refreshSplitBrowserTabs();
+  scheduleSplitBrowserResize();
+}
+$("split-b-newtab")?.addEventListener("click", () => openNewBrowserTab());
+const _origSyncSplitBrowser = syncSplitBrowserSessions;
+syncSplitBrowserSessions = async function () {
+  await _origSyncSplitBrowser();
+  await refreshSplitBrowserTabs();
+};
+setInterval(() => { if (splitBrowserId && activeSplitTab === "browser") refreshSplitBrowserTabs(); }, 4000);
+
 initDictation();
+syncHarnessConfig(true);
 loadApprovalMode();
 loadNativePlugins();
 loadModelsHeader();
