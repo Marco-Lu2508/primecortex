@@ -857,6 +857,30 @@ async fn human_press_key(sess: &mut BrowserSession, key_spec: &str, duration_ms:
         .await;
 }
 
+/// Look up an action property by exact key first, then tolerate a single stray-suffix key
+/// (e.g. `"target spect"` or `"ms relating"`) emitted by models under nested schemas.
+fn action_field<'a>(act: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    if let Some(v) = act.get(key) {
+        return Some(v);
+    }
+    let obj = act.as_object()?;
+    let mut matched: Option<&serde_json::Value> = None;
+    for (k, v) in obj {
+        if let Some(rest) = k.strip_prefix(key)
+            && (rest.starts_with(' ')
+                || rest.starts_with('_')
+                || rest.starts_with('-')
+                || rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        {
+            if matched.is_some() {
+                return None; // ambiguous (e.g. target21 + target22)
+            }
+            matched = Some(v);
+        }
+    }
+    matched
+}
+
 /// `browser.cua` — Codex/Operator-style unified human Browser Use tool.
 pub struct BrowserCuaTool;
 
@@ -1058,7 +1082,7 @@ impl Tool for BrowserCuaTool {
 
             match kind {
                 "open" | "goto" => {
-                    let url = act.get("url").and_then(|v| v.as_str());
+                    let url = action_field(act, "url").and_then(|v| v.as_str());
                     if let Some(u) = url {
                         let parsed = parse_http_url(u)?;
                         guard_url(&parsed, false)?;
@@ -1102,15 +1126,15 @@ impl Tool for BrowserCuaTool {
                     action_log.push(serde_json::json!({"type": "reload"}));
                 }
                 "move" => {
-                    let tgt = act.get("target").ok_or_else(|| {
+                    let tgt = action_field(act, "target").ok_or_else(|| {
                         PrimeCortexError::InvalidInput("move requires `target`".into())
                     })?;
                     let (x, y, lbl) = resolve_cua_target(&mut sess, tgt).await?;
                     human_move_mouse(&mut sess, x, y, &lbl).await;
-                    action_log.push(serde_json::json!({"type": "move", "x": x.round(), "y": y.round(), "label": lbl}));
+                    action_log.push(serde_json::json!({"type": "move", "x": x, "y": y}));
                 }
                 "click" => {
-                    let tgt = act.get("target").ok_or_else(|| {
+                    let tgt = action_field(act, "target").ok_or_else(|| {
                         PrimeCortexError::InvalidInput(
                             "click requires `target` — example: {\"type\":\"click\",\"target\":22} (for multiple clicks, use separate click items in `actions`)"
                                 .into(),
@@ -1164,11 +1188,13 @@ impl Tool for BrowserCuaTool {
                     );
                 }
                 "type_text" => {
-                    let text = act.get("text").and_then(|v| v.as_str()).ok_or_else(|| {
-                        PrimeCortexError::InvalidInput("type_text requires `text`".into())
-                    })?;
+                    let text = action_field(act, "text")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| {
+                            PrimeCortexError::InvalidInput("type_text requires `text`".into())
+                        })?;
                     let mut lbl = "Eingabe".to_owned();
-                    if let Some(tgt) = act.get("target").filter(|v| !v.is_null()) {
+                    if let Some(tgt) = action_field(act, "target").filter(|v| !v.is_null()) {
                         let (x, y, l) = resolve_cua_target(&mut sess, tgt).await?;
                         lbl = l;
                         human_click_opts(&mut sess, x, y, &lbl, "left", 1, 70, 0).await?;
@@ -1280,11 +1306,10 @@ impl Tool for BrowserCuaTool {
                     );
                 }
                 "select_option" => {
-                    let tgt = act.get("target").ok_or_else(|| {
+                    let tgt = action_field(act, "target").ok_or_else(|| {
                         PrimeCortexError::InvalidInput("select_option requires `target`".into())
                     })?;
-                    let want = act
-                        .get("value")
+                    let want = action_field(act, "value")
                         .and_then(|v| v.as_str())
                         .unwrap_or_default();
                     let (x, y, lbl) = resolve_cua_target(&mut sess, tgt).await?;
@@ -1307,10 +1332,12 @@ impl Tool for BrowserCuaTool {
                     action_log.push(serde_json::json!({"type": "select_option", "result": res}));
                 }
                 "set_checked" => {
-                    let tgt = act.get("target").ok_or_else(|| {
+                    let tgt = action_field(act, "target").ok_or_else(|| {
                         PrimeCortexError::InvalidInput("set_checked requires `target`".into())
                     })?;
-                    let desired = act.get("checked").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let desired = action_field(act, "checked")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
                     let (x, y, lbl) = resolve_cua_target(&mut sess, tgt).await?;
                     let check_expr = format!(
                         "(() => {{ const el = document.elementFromPoint({x}, {y}); const cb = el?.closest('input[type=checkbox],input[type=radio],[role=checkbox],[role=switch],[role=radio]') || el; return cb && (cb.checked === true || cb.getAttribute?.('aria-checked') === 'true') ? 'true' : 'false'; }})()"
@@ -1389,8 +1416,7 @@ impl Tool for BrowserCuaTool {
                     action_log.push(serde_json::json!({"type": "mark_handoff", "reason": reason}));
                 }
                 "wait" => {
-                    let ms = act
-                        .get("ms")
+                    let ms = action_field(act, "ms")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(500)
                         .min(5000);
