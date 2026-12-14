@@ -2374,8 +2374,8 @@ pub(crate) async fn human_move_mouse(sess: &mut BrowserSession, to_x: f64, to_y:
     let c2x = from_x + dx * 0.75 + nx * arc * 0.45 * human_jitter(seed ^ 37);
     let c2y = from_y + dy * 0.75 + ny * arc * 0.45 * human_jitter(seed ^ 53);
 
-    // Fitts's Law: ~12 steps for short moves (~200ms), up to 24 steps for long moves (~420ms).
-    let steps = ((dist / 28.0).round() as usize).clamp(12, 24);
+    // Fitts's Law: ~6 steps for short moves (~65ms), up to 12 steps for long moves (~130ms).
+    let steps = ((dist / 55.0).round() as usize).clamp(6, 12);
     for i in 1..=steps {
         let raw_t = (i as f64) / (steps as f64);
         // Smoothstep S-curve: accelerates gently, slows down naturally as it approaches the target.
@@ -2390,7 +2390,7 @@ pub(crate) async fn human_move_mouse(sess: &mut BrowserSession, to_x: f64, to_y:
             + 3.0 * mt * t * t * c2y
             + t * t * t * to_y;
         // Subtle 1px micro-hand tremor mid-flight, zero on final landing pixel.
-        let tremor = if i < steps { 1.2 } else { 0.0 };
+        let tremor = if i < steps { 1.0 } else { 0.0 };
         let px =
             (x + tremor * human_jitter(seed ^ (i as u64 * 97))).clamp(0.0, f64::from(sess.width));
         let py =
@@ -2405,7 +2405,7 @@ pub(crate) async fn human_move_mouse(sess: &mut BrowserSession, to_x: f64, to_y:
                 serde_json::json!({"type":"mouseMoved","x":px,"y":py,"button":"none","clickCount":0}),
             )
             .await;
-        let delay_ms = 14 + (((human_jitter(seed ^ (i as u64 * 17)) + 1.0) * 5.0) as u64);
+        let delay_ms = 8 + (((human_jitter(seed ^ (i as u64 * 17)) + 1.0) * 3.0) as u64);
         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
     }
 }
@@ -2423,7 +2423,7 @@ pub(crate) async fn human_click_opts(
     modifiers: i64,
 ) -> Result<()> {
     human_move_mouse(sess, x, y, label).await;
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
     sess.emit_cursor(x, y, "click", label);
     for c in 1..=click_count.max(1) {
         sess.cdp(
@@ -2438,7 +2438,7 @@ pub(crate) async fn human_click_opts(
             }),
         )
         .await?;
-        tokio::time::sleep(Duration::from_millis(duration_ms.clamp(25, 2000))).await;
+        tokio::time::sleep(Duration::from_millis(duration_ms.clamp(20, 2000))).await;
         sess.cdp(
             "Input.dispatchMouseEvent",
             serde_json::json!({
@@ -2452,7 +2452,7 @@ pub(crate) async fn human_click_opts(
         )
         .await?;
         if c < click_count {
-            tokio::time::sleep(Duration::from_millis(55)).await;
+            tokio::time::sleep(Duration::from_millis(35)).await;
         }
     }
     Ok(())
@@ -2460,7 +2460,7 @@ pub(crate) async fn human_click_opts(
 
 /// Human-like click: curved mouse glide → brief focus hover → ripple + press → realistic hold → release.
 async fn human_click(sess: &mut BrowserSession, x: f64, y: f64, label: &str) -> Result<()> {
-    human_click_opts(sess, x, y, label, "left", 1, 75, 0).await
+    human_click_opts(sess, x, y, label, "left", 1, 40, 0).await
 }
 
 /// Human-like drag & drop along a smooth cubic Bezier trajectory with held left mouse button.
@@ -2472,14 +2472,14 @@ pub(crate) async fn human_drag(
     to_y: f64,
 ) -> Result<()> {
     human_move_mouse(sess, from_x, from_y, "greift…").await;
-    tokio::time::sleep(Duration::from_millis(55)).await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
     sess.emit_cursor(from_x, from_y, "drag", "zieht…");
     sess.cdp(
         "Input.dispatchMouseEvent",
         serde_json::json!({"type":"mousePressed","x":from_x,"y":from_y,"button":"left","clickCount":1}),
     )
     .await?;
-    let steps = 16usize;
+    let steps = 10usize;
     for i in 1..=steps {
         let raw_t = (i as f64) / (steps as f64);
         let t = raw_t * raw_t * (3.0 - 2.0 * raw_t);
@@ -2494,7 +2494,7 @@ pub(crate) async fn human_drag(
                 serde_json::json!({"type":"mouseMoved","x":px,"y":py,"button":"left","buttons":1,"clickCount":0}),
             )
             .await;
-        tokio::time::sleep(Duration::from_millis(16)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     sess.cdp(
         "Input.dispatchMouseEvent",
@@ -2514,8 +2514,8 @@ pub(crate) async fn human_type(sess: &mut BrowserSession, text: &str, label: &st
     let short_lbl = format!("tippt ({label})");
     sess.emit_cursor(sess.cursor_x, sess.cursor_y, "type", &short_lbl);
 
-    // Keep very long strings reasonably snappy (~2s max) while short queries feel naturally typed.
-    let base_ms: u64 = if total > 60 { 16 } else { 32 };
+    // Snappy human typing cadence (~1s max for long strings).
+    let base_ms: u64 = if total > 40 { 8 } else { 14 };
     for (idx, ch) in text.chars().enumerate() {
         let s = ch.to_string();
         sess.cdp("Input.insertText", serde_json::json!({ "text": s }))

@@ -5864,7 +5864,8 @@ impl Agent {
                 // *different* browser action (e.g. clicking the next quiz answer) changes the
                 // page, so reset prior browser loop counts for other signatures while still
                 // catching genuine back-to-back stuck repetitions.
-                if call.name.starts_with("browser.") {
+                let is_browser = call.name.starts_with("browser.");
+                if is_browser {
                     loop_counts.retain(|k, _| !k.0.starts_with("browser.") || *k == sig);
                 }
                 let loop_count = {
@@ -5872,14 +5873,27 @@ impl Agent {
                     *entry += 1;
                     *entry
                 };
-                if loop_count >= LOOP_GUARD_ABORT_AT {
+                // Interactive browser flows legitimately repeat identical clicks across consecutive
+                // pages (e.g. clicking "Next" / flipping cards 4-5 times in a row), so allow a higher
+                // consecutive threshold before nudging/aborting while still catching real infinite loops.
+                let nudge_at = if is_browser {
+                    LOOP_GUARD_NUDGE_AT + 3
+                } else {
+                    LOOP_GUARD_NUDGE_AT
+                };
+                let abort_at = if is_browser {
+                    LOOP_GUARD_ABORT_AT + 5
+                } else {
+                    LOOP_GUARD_ABORT_AT
+                };
+                if loop_count >= abort_at {
                     prepared.push(Prepared::Abort {
                         call_idx,
                         count: loop_count,
                     });
                     break;
                 }
-                if loop_count >= LOOP_GUARD_NUDGE_AT {
+                if loop_count >= nudge_at {
                     prepared.push(Prepared::Immediate {
                         call_idx,
                         content: serde_json::json!({
@@ -7556,7 +7570,13 @@ impl Agent {
         turn_index: i64,
         call_index: &mut i64,
     ) -> (primecortex_types::ToolOutput, bool, std::time::Duration) {
-        let Some(store) = (mutates).then(|| self.effect_ledger_store()).flatten() else {
+        // Interactive live-browser tools (`browser.open`, `browser.cua`, `browser.goto`, ...)
+        // operate on live observable UI state and must remain re-executable after server restarts
+        // or session compaction without being permanently refused by a prior completed ledger key.
+        let Some(store) = (mutates && !call.name.starts_with("browser."))
+            .then(|| self.effect_ledger_store())
+            .flatten()
+        else {
             let (output, latency) = self.dispatch_observed(ctx, call, cancel).await;
             return (output, true, latency);
         };

@@ -547,16 +547,22 @@ async fn resolve_cua_target(
     // 1. Numeric element index from AX tree (e.g. `42`)
     if let Some(id_u64) = target.as_u64() {
         let id = u32::try_from(id_u64).unwrap_or(0);
-        let node = sess
+        let Some(node) = sess
             .last_ax_snapshot
             .as_ref()
             .and_then(|s| s.by_id.get(&id))
             .cloned()
-            .ok_or_else(|| {
-                PrimeCortexError::NotFound(format!(
-                    "unknown AX element index {id}; call get_state first"
-                ))
-            })?;
+        else {
+            // AX element IDs are 1-based; if the caller passed a numeric keycap label like `0`
+            // (e.g. an on-screen keypad button "0"), fall back to visible text resolution before failing.
+            let text_fallback = id.to_string();
+            if let Ok(found) = resolve_dom_string_target(sess, &text_fallback).await {
+                return Ok(found);
+            }
+            return Err(PrimeCortexError::NotFound(format!(
+                "unknown AX element index {id}; call get_state first"
+            )));
+        };
         let label = if node.name.is_empty() {
             node.role.clone()
         } else {
@@ -933,8 +939,8 @@ impl Tool for BrowserCuaTool {
             "target": {
                 "description": "AX element index (integer e.g. 42), viewport [x, y] pair, CSS selector, or visible text."
             },
-            "from": {"type": "array", "items": {"type": "number"}, "description": "[x, y] drag start."},
-            "to": {"type": "array", "items": {"type": "number"}, "description": "[x, y] drag end."},
+            "from": {"description": "Drag start: AX element index (integer), visible text label, CSS selector, or [x, y] pair."},
+            "to": {"description": "Drag end: AX element index (integer), visible text label, CSS selector, or [x, y] pair."},
             "text": {"type": "string", "description": "Text to type, paste, select, or prompt_text for js_dialog."},
             "value": {"type": "string", "description": "Value for set_value or select_option."},
             "paths": {"type": "array", "items": {"type": "string"}, "description": "Workspace file paths for upload_file (<input type=file>)."},
@@ -950,7 +956,8 @@ impl Tool for BrowserCuaTool {
             "pages": {"type": "number", "description": "Viewport pages to scroll (default 0.8)."},
             "pixels": {"type": "number", "description": "Exact scroll distance in pixels."},
             "reason": {"type": "string", "description": "User-facing reason for mark_handoff."},
-            "ms": {"type": "integer", "description": "Wait duration in ms (max 5000)."},
+            "ms": {"type": "integer", "description": "Wait cap in ms (max 5000); resolves early when DOM settles unless exact=true."},
+            "exact": {"type": "boolean", "description": "For wait: sleep the full ms instead of early DOM-settle return."},
             "full_page": {"type": "boolean", "description": "For screenshot: capture full scrollable page."},
             "clip": {
                 "type": "object",
@@ -968,19 +975,24 @@ impl Tool for BrowserCuaTool {
             name: "browser.cua".to_owned(),
             description: "Primary human-like Browser Use tool. Always prefer \
                 `browser.cua` over `browser.eval` or `shell.run` for web browsing, clicking, typing, \
-                scrolling, uploading files, inspecting page assets, reading pages, AND viewing images/graphs!\n\
-                - **EXAMPLE CALL:** `{\"actions\": [{\"type\": \"click\", \"target\": 22}, {\"type\": \"wait\", \"ms\": 800}]}` \
-                (always pass ONE `\"target\"` per click action — to click multiple items, add multiple click objects to `actions`).\n\
-                - Executes batched human UI actions (visible curved Bezier mouse motion) and \
-                automatically returns a compact Accessibility-Tree diff (`+`, `~`, `Removed element IDs`, \
-                `(checked)`/`(collapsed)`/`(disabled)`/`(required)`, focused element) covering Main DOM, Shadow DOMs, and Cross-Origin iframes.\n\
+                dragging, scrolling, uploading files, inspecting page assets, reading pages, AND viewing images/graphs!\n\
+                - **EXAMPLE CALL:** `{\"actions\": [{\"type\": \"click\", \"target\": 22}, {\"type\": \"wait\", \"ms\": 500}]}` \
+                (always pass ONE `\"target\"` per click action — batch multiple independent clicks/drags into ONE `actions` array!).\n\
+                - **AUTOMATIC STATE & FAST DIFFS:** Every `browser.cua` call automatically returns the updated \
+                Accessibility-Tree diff (`+`, `~`, `Removed element IDs`, focused element) covering Main DOM, Shadow DOMs, \
+                and Cross-Origin iframes. Do NOT append redundant `{\"type\":\"get_state\"}` actions and do NOT set \
+                `disable_diffing: true` unless you actually lost track of element IDs.\n\
+                - **SMART DRAG & DROP:** `drag` accepts AX element indices, visible text labels, OR `[x, y]` coordinates \
+                for both `from` and `to` (e.g. `{\"type\":\"drag\",\"from\":\"Label A\",\"to\":\"Slot B\"}` or `{\"from\":42,\"to\":18}`) — \
+                no need for `browser.eval` to compute bounding boxes!\n\
+                - **FAST SMART WAIT:** `wait` automatically resolves early as soon as the DOM settles after a click/navigation \
+                (set `exact: true` only when you literally need an exact timer sleep). Keep `ms` concise (300–800ms).\n\
                 - **VISUAL INSPECTION (IMAGES / GRAPHS / DIAGRAMS):** Set `include_screenshot: true` or add \
                 `{\"type\":\"screenshot\"}` ONLY when the page has a graph, function plot, diagram, or image \
-                you actually need to SEE (do NOT enable screenshots on pure-text pages — the AX tree already has all text!). \
+                you actually need to SEE (do NOT enable screenshots on pure-text/button pages — the AX tree already has all text and is 5x faster!). \
                 NEVER use `shell.run` to inspect browser screenshots.\n\
                 - **STAY IN THE UI:** Complete interactive tasks, forms, and workflows directly via `browser.cua` \
-                without trying to reverse-engineer internal site APIs with `browser.eval`, and keep commentary brief \
-                (do not repeat the same status line every step).\n\
+                without trying to reverse-engineer internal site APIs with `browser.eval`, and keep commentary minimal.\n\
                 - **CONFIRMATION POLICY:** Cookie/GDPR consent popups require NO confirmation (auto-dismissed). \
                 For passwords/2FA/payments/security warnings/CAPTCHAs call `mark_handoff`."
                 .to_owned(),
@@ -1083,7 +1095,7 @@ impl Tool for BrowserCuaTool {
                         guard_url(&parsed, false)?;
                     }
                     let tabs = web_browser_new_tab("shared", url).await?;
-                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    tokio::time::sleep(Duration::from_millis(600)).await;
                     let arc = lookup_web_browser("shared")?;
                     let mut sess = arc.lock().await;
                     if !sess.active_target_id.is_empty() {
@@ -1186,17 +1198,17 @@ impl Tool for BrowserCuaTool {
                 }
                 "back" => {
                     let _ = eval_string(&mut sess, "history.back(); 'ok'").await;
-                    tokio::time::sleep(Duration::from_millis(700)).await;
+                    tokio::time::sleep(Duration::from_millis(350)).await;
                     action_log.push(serde_json::json!({"type": "back"}));
                 }
                 "forward" => {
                     let _ = eval_string(&mut sess, "history.forward(); 'ok'").await;
-                    tokio::time::sleep(Duration::from_millis(700)).await;
+                    tokio::time::sleep(Duration::from_millis(350)).await;
                     action_log.push(serde_json::json!({"type": "forward"}));
                 }
                 "reload" => {
                     let _ = sess.cdp("Page.reload", serde_json::json!({})).await;
-                    tokio::time::sleep(Duration::from_millis(1100)).await;
+                    tokio::time::sleep(Duration::from_millis(600)).await;
                     action_log.push(serde_json::json!({"type": "reload"}));
                 }
                 "move" => {
@@ -1228,38 +1240,38 @@ impl Tool for BrowserCuaTool {
                     let dur = act
                         .get("duration_ms")
                         .and_then(|v| v.as_u64())
-                        .unwrap_or(75)
-                        .clamp(25, 2000);
+                        .unwrap_or(40)
+                        .clamp(20, 2000);
                     let mod_mask = act
                         .get("key")
                         .and_then(|v| v.as_str())
                         .map_or(0, |k| parse_key_combo(&format!("{k}+a")).modifiers);
                     human_click_opts(&mut sess, x, y, &lbl, btn, count, dur, mod_mask).await?;
-                    tokio::time::sleep(Duration::from_millis(320)).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                     action_log.push(serde_json::json!({"type": "click", "x": x.round(), "y": y.round(), "label": lbl}));
                 }
                 "drag" => {
-                    let from = act.get("from").and_then(|v| v.as_array()).ok_or_else(|| {
-                        PrimeCortexError::InvalidInput("drag requires `from: [x, y]`".into())
+                    let from_val = action_field(act, "from").ok_or_else(|| {
+                        PrimeCortexError::InvalidInput(
+                            "drag requires `from` (AX index, visible text label, or [x, y])".into(),
+                        )
                     })?;
-                    let to = act.get("to").and_then(|v| v.as_array()).ok_or_else(|| {
-                        PrimeCortexError::InvalidInput("drag requires `to: [x, y]`".into())
+                    let to_val = action_field(act, "to").ok_or_else(|| {
+                        PrimeCortexError::InvalidInput(
+                            "drag requires `to` (AX index, visible text label, or [x, y])".into(),
+                        )
                     })?;
-                    if from.len() != 2 || to.len() != 2 {
-                        return Err(PrimeCortexError::InvalidInput(
-                            "drag `from` and `to` must be [x, y] pairs".into(),
-                        ));
-                    }
-                    let (fx, fy) = (
-                        from[0].as_f64().unwrap_or(0.0),
-                        from[1].as_f64().unwrap_or(0.0),
-                    );
-                    let (tx, ty) = (to[0].as_f64().unwrap_or(0.0), to[1].as_f64().unwrap_or(0.0));
+                    let (fx, fy, from_lbl) = resolve_cua_target(&mut sess, from_val).await?;
+                    let (tx, ty, to_lbl) = resolve_cua_target(&mut sess, to_val).await?;
                     human_drag(&mut sess, fx, fy, tx, ty).await?;
-                    tokio::time::sleep(Duration::from_millis(220)).await;
-                    action_log.push(
-                        serde_json::json!({"type": "drag", "from": [fx, fy], "to": [tx, ty]}),
-                    );
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    action_log.push(serde_json::json!({
+                        "type": "drag",
+                        "from": [fx.round(), fy.round()],
+                        "to": [tx.round(), ty.round()],
+                        "from_label": from_lbl,
+                        "to_label": to_lbl,
+                    }));
                 }
                 "type_text" => {
                     let text = action_field(act, "text")
@@ -1309,7 +1321,7 @@ impl Tool for BrowserCuaTool {
                         .and_then(|v| v.as_u64())
                         .unwrap_or(55);
                     human_press_key(&mut sess, key, dur).await;
-                    tokio::time::sleep(Duration::from_millis(280)).await;
+                    tokio::time::sleep(Duration::from_millis(80)).await;
                     action_log.push(serde_json::json!({"type": "press_key", "key": key}));
                 }
                 "scroll" => {
@@ -1336,7 +1348,7 @@ impl Tool for BrowserCuaTool {
                         _ => (0.0, px),
                     };
                     human_scroll_at(&mut sess, sx, sy, dx, dy).await;
-                    tokio::time::sleep(Duration::from_millis(220)).await;
+                    tokio::time::sleep(Duration::from_millis(90)).await;
                     action_log.push(serde_json::json!({"type": "scroll", "direction": dir, "pixels": px.round()}));
                 }
                 "select_text" => {
@@ -1753,8 +1765,73 @@ impl Tool for BrowserCuaTool {
                         .and_then(|v| v.as_u64())
                         .unwrap_or(500)
                         .min(5000);
-                    tokio::time::sleep(Duration::from_millis(ms)).await;
-                    action_log.push(serde_json::json!({"type": "wait", "ms": ms}));
+                    let exact = act.get("exact").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let waited_ms = if exact || ms <= 450 {
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                        ms
+                    } else {
+                        // Smart DOM-settle wait: returns as soon as mutations settle (220ms quiet)
+                        // instead of blindly sleeping 2-3 seconds after every UI click.
+                        let settle_cap = ms.min(2500);
+                        let no_mut_cap = ms.min(850);
+                        let settle_js = format!(
+                            r#"new Promise((resolve) => {{
+                              const start = Date.now();
+                              let mutated = false;
+                              let done = false;
+                              let quietTimer = null;
+                              const finish = () => {{
+                                if (done) return;
+                                done = true;
+                                try {{ obs.disconnect(); }} catch (_) {{}}
+                                clearTimeout(maxTimer);
+                                clearTimeout(noMutTimer);
+                                clearTimeout(quietTimer);
+                                resolve(Date.now() - start);
+                              }};
+                              const obs = new MutationObserver(() => {{
+                                mutated = true;
+                                clearTimeout(noMutTimer);
+                                clearTimeout(quietTimer);
+                                quietTimer = setTimeout(finish, 220);
+                              }});
+                              try {{
+                                if (document.body) obs.observe(document.body, {{ childList: true, subtree: true, attributes: true, characterData: true }});
+                              }} catch (_) {{}}
+                              const noMutTimer = setTimeout(() => {{ if (!mutated) finish(); }}, {no_mut_cap});
+                              const maxTimer = setTimeout(finish, {settle_cap});
+                            }})"#
+                        );
+                        let started = std::time::Instant::now();
+                        let res = tokio::time::timeout(
+                            Duration::from_millis(settle_cap + 300),
+                            sess.cdp(
+                                "Runtime.evaluate",
+                                serde_json::json!({
+                                    "expression": settle_js,
+                                    "returnByValue": true,
+                                    "awaitPromise": true,
+                                }),
+                            ),
+                        )
+                        .await;
+                        match res {
+                            Ok(Ok(v)) => v
+                                .pointer("/result/value")
+                                .and_then(|n| n.as_u64())
+                                .unwrap_or_else(|| started.elapsed().as_millis() as u64),
+                            _ => {
+                                let elapsed = started.elapsed().as_millis() as u64;
+                                if elapsed < 250 {
+                                    tokio::time::sleep(Duration::from_millis(250 - elapsed)).await;
+                                    250
+                                } else {
+                                    elapsed
+                                }
+                            }
+                        }
+                    };
+                    action_log.push(serde_json::json!({"type": "wait", "ms": waited_ms}));
                 }
                 "get_state" => {
                     action_log.push(serde_json::json!({"type": "get_state"}));
@@ -1766,7 +1843,7 @@ impl Tool for BrowserCuaTool {
                         .unwrap_or(false);
                     let mut params = serde_json::json!({
                         "format": "jpeg",
-                        "quality": 78,
+                        "quality": 65,
                     });
                     if full_page {
                         params["captureBeyondViewport"] = serde_json::json!(true);
@@ -1835,7 +1912,7 @@ impl Tool for BrowserCuaTool {
             && let Ok(shot) = sess
                 .cdp(
                     "Page.captureScreenshot",
-                    serde_json::json!({ "format": "jpeg", "quality": 78 }),
+                    serde_json::json!({ "format": "jpeg", "quality": 65 }),
                 )
                 .await
             && let Some(b64) = shot.get("data").and_then(|v| v.as_str())
