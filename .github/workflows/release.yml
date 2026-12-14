@@ -1,21 +1,15 @@
 name: Release
 
-# Tag-triggered release: Linux (x86_64/aarch64) and Windows
-# (x86_64 MSVC) binaries, checksums for every asset and a GitHub
-# release. No container image job: the primecortex binary is the
-# product (Dirigent carries the image side).
-#
-# HONEST STATE (2026-12-10): Linux is the proven shape from v0.1.0.
-# Windows is new in v0.3.0 (package step handles the `.exe` suffix
-# and PowerShell tar). macOS was tried in v0.3.0 and DROPPED: macOS
-# runners were never assigned in this environment (jobs queued then
-# cancelled) — re-add only when a macOS runner actually picks up.
+# Tag-triggered release: Linux (x86_64/aarch64) and Windows (x86_64 MSVC)
+# binaries, multi-arch Docker image published to GitHub Container Registry
+# (ghcr.io/marco-lu2508/primecortex), licence report, checksums and GitHub release.
 on:
   push:
     tags: ["v*"]
 
 permissions:
   contents: write
+  packages: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -78,9 +72,59 @@ jobs:
           path: primecortex-*.tar.gz
           if-no-files-found: error
 
+  docker:
+    name: Docker package (GHCR multi-arch)
+    needs: binaries
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: primecortex-*-unknown-linux-gnu
+          merge-multiple: true
+          path: dist
+      - name: Unpack Linux binaries for multi-arch Docker context
+        run: |
+          set -euo pipefail
+          mkdir -p dist-bin/amd64 dist-bin/arm64
+          tar -xzf "dist/primecortex-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz" -C /tmp
+          cp "/tmp/primecortex-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu/primecortex" dist-bin/amd64/primecortex
+          tar -xzf "dist/primecortex-${GITHUB_REF_NAME}-aarch64-unknown-linux-gnu.tar.gz" -C /tmp
+          cp "/tmp/primecortex-${GITHUB_REF_NAME}-aarch64-unknown-linux-gnu/primecortex" dist-bin/arm64/primecortex
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compute Docker tags
+        id: tags
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          {
+            echo "tags<<EOF"
+            echo "ghcr.io/marco-lu2508/primecortex:${TAG}"
+            echo "ghcr.io/marco-lu2508/primecortex:${VER}"
+            echo "ghcr.io/marco-lu2508/primecortex:latest"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+      - name: Build and push multi-arch Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.release
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            VERSION=${{ github.ref_name }}
+          tags: ${{ steps.tags.outputs.tags }}
+
   release:
     name: GitHub release
-    needs: binaries
+    needs: [binaries, docker]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -99,6 +143,13 @@ jobs:
         run: sha256sum -- *.tar.gz THIRD_PARTY_LICENSES.html > SHA256SUMS.txt
       - uses: softprops/action-gh-release@v3
         with:
+          generate_release_notes: true
+          body: |
+            ## Docker Package (GHCR — `linux/amd64` + `linux/arm64`)
+            ```bash
+            docker pull ghcr.io/marco-lu2508/primecortex:${{ github.ref_name }}
+            docker run -d --name primecortex -p 8765:8765 -v primecortex_data:/data ghcr.io/marco-lu2508/primecortex:${{ github.ref_name }}
+            ```
           files: |
             dist/*.tar.gz
             dist/THIRD_PARTY_LICENSES.html

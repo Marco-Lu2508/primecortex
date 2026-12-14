@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: primecortex:latest
+    image: ghcr.io/marco-lu2508/primecortex:latest
     container_name: primecortex-web
     restart: unless-stopped
     ports:

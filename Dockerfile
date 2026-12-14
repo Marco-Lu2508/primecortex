@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM rust:1.89-slim-bookworm AS builder
+FROM rust:1-slim-bookworm AS builder
 WORKDIR /src
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -7,11 +7,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY . .
-RUN cargo build --release -p primecortex-cli
+RUN cargo build --release --locked -p primecortex-cli --bin primecortex
 
 FROM debian:bookworm-slim AS runtime
+LABEL org.opencontainers.image.title="PrimeCortex" \
+      org.opencontainers.image.description="100% Pure-Rust multimodal AI agent harness with Web UI, Live Voice/Video, Media Suite, Browser CUA & Gateways" \
+      org.opencontainers.image.source="https://github.com/Marco-Lu2508/primecortex" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates git curl ripgrep chromium xvfb fonts-dejavu-core fonts-liberation \
+    bash ca-certificates git curl ripgrep chromium xvfb fonts-dejavu-core fonts-liberation \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /src/target/release/primecortex /usr/local/bin/primecortex
@@ -22,6 +27,7 @@ WORKDIR /workspace
 ENV PRIMECORTEX_DATA_DIR=/data
 ENV PRIMECORTEX_PROFILE=smart
 ENV PRIMECORTEX_CHROMIUM=/usr/bin/chromium
+ENV SHELL=/bin/bash
 
 EXPOSE 8765
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \

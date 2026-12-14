@@ -1868,7 +1868,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-a2a"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1883,7 +1883,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-acp"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1901,7 +1901,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-cli"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1937,7 +1937,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-core"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1960,7 +1960,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-eval"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -1977,7 +1977,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-memory"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1992,7 +1992,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-orchestrate"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2016,7 +2016,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-provider"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2035,7 +2035,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-skills"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "futures",
  "primecortex-provider",
@@ -2047,7 +2047,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-tools"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2073,7 +2073,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-types"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "chrono",
  "serde",
@@ -2084,7 +2084,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-vault"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "chrono",
