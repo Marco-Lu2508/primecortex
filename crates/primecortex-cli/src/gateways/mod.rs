@@ -5,6 +5,7 @@
 //! [`GatewayDriver`] so tests can drive everything with fake loopback servers.
 
 pub mod discord;
+pub mod nextcloud_talk;
 pub mod slack;
 pub mod whatsapp;
 

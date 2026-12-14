@@ -3205,6 +3205,53 @@ async fn cmd_slack(args: &[String]) -> anyhow::Result<()> {
     primecortex_cli::gateways::slack::run_slack_gateway(&bind, state).await
 }
 
+async fn cmd_nextcloud_talk(args: &[String]) -> anyhow::Result<()> {
+    let flags = parse_flags(args)?;
+    let base_url = env_nonempty("PRIMECORTEX_NEXTCLOUD_URL")
+        .ok_or_else(|| anyhow::anyhow!("PRIMECORTEX_NEXTCLOUD_URL is required"))?;
+    let allowed_rooms: Vec<String> = env_nonempty("PRIMECORTEX_NEXTCLOUD_ALLOWED_ROOMS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    let allowed_users: Vec<String> = env_nonempty("PRIMECORTEX_NEXTCLOUD_ALLOWED_USERS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    let cfg = primecortex_cli::gateways::nextcloud_talk::NextcloudTalkConfig {
+        base_url,
+        ocs_api_version: env_nonempty("PRIMECORTEX_NEXTCLOUD_OCS_VERSION")
+            .unwrap_or_else(|| "v1".to_owned()),
+        username: env_nonempty("PRIMECORTEX_NEXTCLOUD_USER").unwrap_or_default(),
+        app_password: env_nonempty("PRIMECORTEX_NEXTCLOUD_APP_PASSWORD").unwrap_or_default(),
+        bot_secret: env_nonempty("PRIMECORTEX_NEXTCLOUD_BOT_SECRET").unwrap_or_default(),
+        bot_user_id: env_nonempty("PRIMECORTEX_NEXTCLOUD_BOT_USER").unwrap_or_default(),
+        allowed_rooms,
+        allowed_users,
+        routing_table_path: env_nonempty("PRIMECORTEX_NEXTCLOUD_ROUTING_TABLE")
+            .map(std::path::PathBuf::from),
+        enable_tts_replies: env_nonempty("PRIMECORTEX_NEXTCLOUD_TTS_REPLIES")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+        auto_reset_call_status: true,
+    };
+    let dir = data_dir(&flags);
+    let store = open_session_store(&dir)?;
+    let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
+    let (tools, _mcp) = registry_with_mcp(&dir).await?;
+    let host = flags.host.clone().unwrap_or_else(|| "127.0.0.1".to_owned());
+    let port = flags.port.unwrap_or(8768);
+    let bind = format!("{host}:{port}");
+    let driver = build_gateway_driver(flags, &dir, tools, provider, store);
+    let state =
+        primecortex_cli::gateways::nextcloud_talk::NextcloudTalkState::new(cfg, driver, None);
+    primecortex_cli::gateways::nextcloud_talk::run_nextcloud_talk_gateway(&bind, state).await
+}
+
 async fn cmd_whatsapp(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
     let allowlist = primecortex_cli::gateways::parse_allowlist(
@@ -8679,6 +8726,7 @@ async fn main() -> anyhow::Result<()> {
         "telegram" => cmd_telegram(args).await?,
         "discord" => cmd_discord(args).await?,
         "slack" => cmd_slack(args).await?,
+        "nextcloud-talk" | "talk" => cmd_nextcloud_talk(args).await?,
         "whatsapp" => cmd_whatsapp(args).await?,
         "handoff" => cmd_handoff(args).await?,
         "mcp" => cmd_mcp(args).await?,
