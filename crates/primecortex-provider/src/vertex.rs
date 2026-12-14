@@ -34,6 +34,9 @@ use tokio::sync::Mutex;
 const GOOGLE_OAUTH_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 const DEFAULT_GOOGLE_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
 const VERTEX_ANTHROPIC_VERSION: &str = "vertex-2023-10-16";
+/// Default Vertex AI API version (`v1beta1` supports GA + preview Gemini, Anthropic Claude,
+/// and `/endpoints/openapi/chat/completions` OpenAI/MaaS partner models).
+pub const DEFAULT_VERTEX_API_VERSION: &str = "v1beta1";
 
 /// Which Vertex AI wire format a model uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -50,16 +53,48 @@ pub enum VertexWire {
 
 impl VertexWire {
     /// Infer the right Vertex wire from a model identifier when not explicitly overridden.
+    ///
+    /// - `gemini*` / `google/gemini*` / `publishers/google/models/*` → `Gemini`
+    /// - `claude*` / `anthropic/*` / `publishers/anthropic/models/*` → `AnthropicClaude`
+    /// - OpenAI/ChatGPT (`openai/*`, `gpt-*`, `chatgpt-*`, `o1..o9`) & MaaS (`meta/*`, `deepseek-ai/*`,
+    ///   `mistralai/*`, `qwen/*`, `kimi*`, `*-maas`, etc.) → `OpenAiPartner`
     #[must_use]
     pub fn infer_for_model(model: &str) -> Self {
         let lower = model.trim().to_ascii_lowercase();
-        if lower.contains("claude") {
+        if lower.contains("claude")
+            || lower.starts_with("anthropic/")
+            || lower.starts_with("publishers/anthropic/")
+        {
             Self::AnthropicClaude
-        } else if lower.starts_with("gemini") || lower.starts_with("google/gemini") {
+        } else if lower.starts_with("gemini")
+            || lower.starts_with("google/gemini")
+            || lower.starts_with("publishers/google/models/gemini")
+        {
             Self::Gemini
         } else {
             Self::OpenAiPartner
         }
+    }
+}
+
+/// Normalize the `model` field sent to Vertex `/endpoints/openapi/chat/completions`.
+/// Preserves explicit `publisher/model` IDs (e.g. `openai/gpt-oss-120b-maas`, `meta/...`,
+/// `deepseek-ai/...`) and prefixes bare OpenAI/ChatGPT IDs (`gpt-*`, `chatgpt-*`, `o1..o9`)
+/// with `openai/`.
+#[must_use]
+pub fn normalize_vertex_partner_model(model: &str) -> String {
+    let trimmed = model.trim();
+    if trimmed.contains('/') {
+        return trimmed.to_owned();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let is_openai = lower.starts_with("gpt-")
+        || lower.starts_with("chatgpt")
+        || (lower.starts_with('o') && lower.as_bytes().get(1).is_some_and(u8::is_ascii_digit));
+    if is_openai {
+        format!("openai/{trimmed}")
+    } else {
+        trimmed.to_owned()
     }
 }
 
@@ -169,12 +204,14 @@ pub struct VertexConfig {
     pub project_id: String,
     /// Vertex region (`"global"` or regional e.g. `"europe-west4"`, `"us-central1"`).
     pub location: String,
-    /// Model ID (e.g. `"gemini-2.5-pro"`, `"claude-sonnet-4@20250514"`, `"meta/llama-3.3-70b-instruct-maas"`).
+    /// Model ID (e.g. `"gemini-2.5-pro"`, `"claude-sonnet-4@20250514"`, `"openai/gpt-oss-120b-maas"`, `"meta/llama-3.3-70b-instruct-maas"`).
     pub model: String,
-    /// Wire format (Gemini / OpenAI Partner / Anthropic Claude).
+    /// Wire format (Gemini / OpenAI Partner & MaaS / Anthropic Claude).
     pub wire: VertexWire,
     /// Authentication strategy.
     pub auth: VertexAuth,
+    /// Vertex REST API version (`"v1beta1"` default for GA+preview+MaaS, or `"v1"`).
+    pub api_version: String,
     /// Optional custom endpoint base URL override (used in tests or private VPC endpoints).
     pub endpoint_override: Option<String>,
     /// Optional Vertex request labels (e.g. `env=prod`, `team=infra`).
@@ -184,7 +221,7 @@ pub struct VertexConfig {
 }
 
 impl VertexConfig {
-    /// Build endpoint URL for the configured region, project, model, and wire.
+    /// Build endpoint URL for the configured region, project, API version, model, and wire.
     #[must_use]
     pub fn endpoint_url(&self) -> String {
         let base = match &self.endpoint_override {
@@ -197,25 +234,36 @@ impl VertexConfig {
                 }
             }
         };
+        let ver = if self.api_version.trim().is_empty() {
+            DEFAULT_VERTEX_API_VERSION
+        } else {
+            self.api_version.trim()
+        };
         let proj = self.project_id.trim();
         let loc = self.location.trim();
         let model = self.model.trim();
         match self.wire {
             VertexWire::Gemini => {
-                let short = model.strip_prefix("google/").unwrap_or(model);
+                let short = model
+                    .strip_prefix("publishers/google/models/")
+                    .or_else(|| model.strip_prefix("google/"))
+                    .unwrap_or(model);
                 format!(
-                    "{base}/v1/projects/{proj}/locations/{loc}/publishers/google/models/{short}:streamGenerateContent?alt=sse"
+                    "{base}/{ver}/projects/{proj}/locations/{loc}/publishers/google/models/{short}:streamGenerateContent?alt=sse"
                 )
             }
             VertexWire::OpenAiPartner => {
                 format!(
-                    "{base}/v1/projects/{proj}/locations/{loc}/endpoints/openapi/chat/completions"
+                    "{base}/{ver}/projects/{proj}/locations/{loc}/endpoints/openapi/chat/completions"
                 )
             }
             VertexWire::AnthropicClaude => {
-                let short = model.strip_prefix("anthropic/").unwrap_or(model);
+                let short = model
+                    .strip_prefix("publishers/anthropic/models/")
+                    .or_else(|| model.strip_prefix("anthropic/"))
+                    .unwrap_or(model);
                 format!(
-                    "{base}/v1/projects/{proj}/locations/{loc}/publishers/anthropic/models/{short}:streamRawPredict"
+                    "{base}/{ver}/projects/{proj}/locations/{loc}/publishers/anthropic/models/{short}:streamRawPredict"
                 )
             }
         }
@@ -406,7 +454,7 @@ impl VertexProvider {
             messages.extend(message_to_openai_wire(m));
         }
         let mut body = serde_json::json!({
-            "model": self.cfg.model,
+            "model": normalize_vertex_partner_model(&self.cfg.model),
             "messages": messages,
             "stream": true,
             "stream_options": { "include_usage": true },
@@ -1163,38 +1211,77 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
-    fn vertex_endpoint_urls_handle_global_regional_and_all_three_wires() {
-        let mk = |loc: &str, model: &str, wire: VertexWire| VertexConfig {
+    fn vertex_endpoint_urls_handle_global_regional_v1beta1_v1_and_openai_partner_models() {
+        let mk = |loc: &str, model: &str, wire: VertexWire, ver: &str| VertexConfig {
             project_id: "proj-1".into(),
             location: loc.into(),
             model: model.into(),
             wire,
             auth: VertexAuth::StaticBearer("tok".into()),
+            api_version: ver.into(),
             endpoint_override: None,
             labels: BTreeMap::new(),
             retry: RetryConfig::default(),
         };
+        // Default api_version is v1beta1 (covers GA + preview Gemini, Anthropic, and OpenAI/MaaS)
         assert_eq!(
-            mk("global", "gemini-2.5-pro", VertexWire::Gemini).endpoint_url(),
+            mk("global", "gemini-2.5-pro", VertexWire::Gemini, "").endpoint_url(),
+            "https://aiplatform.googleapis.com/v1beta1/projects/proj-1/locations/global/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        );
+        // Explicit v1 override also works cleanly
+        assert_eq!(
+            mk("global", "gemini-2.5-pro", VertexWire::Gemini, "v1").endpoint_url(),
             "https://aiplatform.googleapis.com/v1/projects/proj-1/locations/global/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
         );
         assert_eq!(
             mk(
                 "europe-west4",
                 "meta/llama-3.3-70b-instruct-maas",
-                VertexWire::OpenAiPartner
+                VertexWire::OpenAiPartner,
+                ""
             )
             .endpoint_url(),
-            "https://europe-west4-aiplatform.googleapis.com/v1/projects/proj-1/locations/europe-west4/endpoints/openapi/chat/completions"
+            "https://europe-west4-aiplatform.googleapis.com/v1beta1/projects/proj-1/locations/europe-west4/endpoints/openapi/chat/completions"
         );
         assert_eq!(
             mk(
                 "europe-west4",
                 "claude-sonnet-4@20250514",
-                VertexWire::AnthropicClaude
+                VertexWire::AnthropicClaude,
+                ""
             )
             .endpoint_url(),
-            "https://europe-west4-aiplatform.googleapis.com/v1/projects/proj-1/locations/europe-west4/publishers/anthropic/models/claude-sonnet-4@20250514:streamRawPredict"
+            "https://europe-west4-aiplatform.googleapis.com/v1beta1/projects/proj-1/locations/europe-west4/publishers/anthropic/models/claude-sonnet-4@20250514:streamRawPredict"
+        );
+
+        // OpenAI / ChatGPT / MaaS wire inference & publisher normalization on Vertex
+        assert_eq!(
+            VertexWire::infer_for_model("openai/gpt-oss-120b-maas"),
+            VertexWire::OpenAiPartner
+        );
+        assert_eq!(
+            VertexWire::infer_for_model("gpt-oss-120b-maas"),
+            VertexWire::OpenAiPartner
+        );
+        assert_eq!(
+            VertexWire::infer_for_model("chatgpt-4o-latest"),
+            VertexWire::OpenAiPartner
+        );
+        assert_eq!(
+            normalize_vertex_partner_model("gpt-oss-120b-maas"),
+            "openai/gpt-oss-120b-maas"
+        );
+        assert_eq!(
+            normalize_vertex_partner_model("chatgpt-4o-latest"),
+            "openai/chatgpt-4o-latest"
+        );
+        assert_eq!(
+            normalize_vertex_partner_model("openai/gpt-oss-120b-maas"),
+            "openai/gpt-oss-120b-maas"
+        );
+        assert_eq!(
+            normalize_vertex_partner_model("meta/llama-4-maverick-17b-128e-instruct-maas"),
+            "meta/llama-4-maverick-17b-128e-instruct-maas"
         );
     }
 
@@ -1226,6 +1313,7 @@ mod tests {
             model: "gemini-2.5-pro".into(),
             wire: VertexWire::Gemini,
             auth: VertexAuth::StaticBearer("t".into()),
+            api_version: String::new(),
             endpoint_override: None,
             labels: labels.clone(),
             retry: RetryConfig::default(),
@@ -1243,6 +1331,7 @@ mod tests {
             model: "claude-sonnet-4@20250514".into(),
             wire: VertexWire::AnthropicClaude,
             auth: VertexAuth::StaticBearer("t".into()),
+            api_version: String::new(),
             endpoint_override: None,
             labels,
             retry: RetryConfig::default(),
@@ -1356,6 +1445,7 @@ mod tests {
             model: "gemini-2.5-pro".into(),
             wire: VertexWire::Gemini,
             auth,
+            api_version: String::new(),
             endpoint_override: Some(base.clone()),
             labels: BTreeMap::new(),
             retry: RetryConfig::default(),
@@ -1387,6 +1477,7 @@ mod tests {
             model: "meta/llama-3.3-70b-instruct-maas".into(),
             wire: VertexWire::OpenAiPartner,
             auth: VertexAuth::StaticBearer(tok.clone()),
+            api_version: String::new(),
             endpoint_override: Some(base.clone()),
             labels: BTreeMap::new(),
             retry: RetryConfig::default(),
@@ -1406,6 +1497,7 @@ mod tests {
             model: "claude-sonnet-4@20250514".into(),
             wire: VertexWire::AnthropicClaude,
             auth: VertexAuth::StaticBearer(tok),
+            api_version: String::new(),
             endpoint_override: Some(base),
             labels: BTreeMap::new(),
             retry: RetryConfig::default(),

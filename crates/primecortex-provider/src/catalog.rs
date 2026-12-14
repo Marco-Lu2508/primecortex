@@ -1544,6 +1544,8 @@ pub fn build_provider_for_wire(
                 } else {
                     Some(base_url)
                 };
+            let api_version = env_var_nonempty("VERTEX_API_VERSION")
+                .unwrap_or_else(|| crate::vertex::DEFAULT_VERTEX_API_VERSION.to_owned());
             Arc::new(crate::vertex::VertexProvider::new(
                 crate::vertex::VertexConfig {
                     project_id,
@@ -1551,6 +1553,7 @@ pub fn build_provider_for_wire(
                     model,
                     wire: wire_v,
                     auth,
+                    api_version,
                     endpoint_override,
                     labels: std::collections::BTreeMap::new(),
                     retry: RetryConfig::default(),

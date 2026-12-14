@@ -75,20 +75,35 @@ pub enum AzureFoundryWire {
 
 impl AzureFoundryWire {
     /// Infer the optimal Azure AI Foundry wire for any model or deployment ID.
+    ///
+    /// Supports optional explicit prefixes (`responses:`, `chat:`, `anthropic:`, `maas:`)
+    /// for arbitrary custom deployment names.
     #[must_use]
     pub fn infer_for_model(model: &str) -> Self {
         let lower = model.trim().to_ascii_lowercase();
+        if let Some((prefix, _)) = lower.split_once(':') {
+            match prefix {
+                "responses" => return Self::Responses,
+                "chat" | "chat_completions" => return Self::ChatCompletions,
+                "anthropic" | "messages" => return Self::AnthropicMessages,
+                "maas" | "inference" | "models" => return Self::ModelInference,
+                _ => {}
+            }
+        }
         if lower.contains("claude") || lower.starts_with("anthropic/") {
-            Self::AnthropicMessages
-        } else if lower.starts_with("o1")
-            || lower.starts_with("o3")
-            || lower.starts_with("o4")
-            || lower.starts_with("gpt-5")
-            || lower.contains("codex")
-        {
-            Self::Responses
-        } else if lower.contains("deepseek")
+            return Self::AnthropicMessages;
+        }
+        // All modern OpenAI reasoning & next-gen GPT-5+ generations (gpt-5*, gpt-6*, ..., o1..o9, codex*)
+        // route to Azure OpenAI Responses API; legacy gpt-3.5 / gpt-4* stay on Chat Completions.
+        let bare = lower.strip_prefix("openai/").unwrap_or(&lower);
+        if is_nextgen_openai_model(bare) {
+            return Self::Responses;
+        }
+        if lower.contains("kimi")
+            || lower.contains("moonshot")
+            || lower.contains("deepseek")
             || lower.contains("llama")
+            || lower.starts_with("meta/")
             || lower.contains("mistral")
             || lower.contains("mixtral")
             || lower.contains("ministral")
@@ -98,14 +113,38 @@ impl AzureFoundryWire {
             || lower.contains("command-")
             || lower.contains("grok")
             || lower.contains("qwen")
+            || lower.contains("glm-")
+            || lower.contains("zhipu")
+            || lower.contains("minimax")
             || lower.contains("jais")
             || lower.contains("maas")
         {
-            Self::ModelInference
-        } else {
-            Self::ChatCompletions
+            return Self::ModelInference;
+        }
+        Self::ChatCompletions
+    }
+}
+
+fn is_nextgen_openai_model(bare: &str) -> bool {
+    if bare.contains("codex") {
+        return true;
+    }
+    // o1, o2, ..., o9 reasoning series (e.g. o3, o4-mini, o5)
+    if let Some(rest) = bare.strip_prefix('o')
+        && rest.bytes().next().is_some_and(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    // gpt-5*, gpt-6*, gpt-7*, gpt-8*, gpt-9* (and multi-digit gpt-10+); gpt-3*/gpt-4* use ChatCompletions
+    if let Some(rest) = bare.strip_prefix("gpt-") {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(major) = digits.parse::<u32>()
+            && major >= 5
+        {
+            return true;
         }
     }
+    false
 }
 
 /// Configuration for [`AzureFoundryProvider`].
@@ -136,7 +175,24 @@ impl AzureFoundryConfig {
             .or_else(|| base.strip_suffix("/anthropic/v1"))
             .unwrap_or(base)
             .trim_end_matches('/');
-        let dep = self.deployment.trim();
+        let dep_raw = self.deployment.trim();
+        let dep = dep_raw
+            .split_once(':')
+            .and_then(|(p, r)| {
+                matches!(
+                    p.to_ascii_lowercase().as_str(),
+                    "responses"
+                        | "chat"
+                        | "chat_completions"
+                        | "anthropic"
+                        | "messages"
+                        | "maas"
+                        | "inference"
+                        | "models"
+                )
+                .then_some(r.trim())
+            })
+            .unwrap_or(dep_raw);
         let ver = if self.api_version.trim().is_empty() {
             match self.wire {
                 AzureFoundryWire::ModelInference => DEFAULT_AZURE_INFERENCE_API_VERSION,
@@ -952,7 +1008,27 @@ mod tests {
             AzureFoundryWire::Responses
         );
         assert_eq!(
+            AzureFoundryWire::infer_for_model("gpt-6"),
+            AzureFoundryWire::Responses
+        );
+        assert_eq!(
+            AzureFoundryWire::infer_for_model("gpt-6.2-pro"),
+            AzureFoundryWire::Responses
+        );
+        assert_eq!(
             AzureFoundryWire::infer_for_model("o4-mini"),
+            AzureFoundryWire::Responses
+        );
+        assert_eq!(
+            AzureFoundryWire::infer_for_model("Kimi-K2-Thinking"),
+            AzureFoundryWire::ModelInference
+        );
+        assert_eq!(
+            AzureFoundryWire::infer_for_model("Kimi-K3.1-Pro"),
+            AzureFoundryWire::ModelInference
+        );
+        assert_eq!(
+            AzureFoundryWire::infer_for_model("responses:my-custom-deploy"),
             AzureFoundryWire::Responses
         );
         assert_eq!(
