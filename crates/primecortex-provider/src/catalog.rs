@@ -426,29 +426,48 @@ pub const PROVIDER_CATALOG: &[ProviderSpec] = &[
     },
     ProviderSpec {
         id: "azure",
-        name: "Azure OpenAI",
-        wire: WireKind::ChatCompletions,
-        base_url: "https://YOUR_RESOURCE.openai.azure.com/openai/v1",
-        env_var: "AZURE_OPENAI_API_KEY",
-        alt_env_vars: &[],
-        default_model: "gpt-4.1",
-        models: &["gpt-4.1", "gpt-4o", "o3-mini"],
+        name: "Azure AI Foundry",
+        wire: WireKind::AzureFoundry,
+        base_url: "https://YOUR_RESOURCE.services.ai.azure.com",
+        env_var: "AZURE_AI_FOUNDRY_API_KEY",
+        alt_env_vars: &["AZURE_OPENAI_API_KEY", "AZURE_FOUNDRY_ENTRA_TOKEN"],
+        default_model: "gpt-5",
+        models: &[
+            "gpt-5",
+            "gpt-4.1",
+            "o4-mini",
+            "claude-sonnet-4-5",
+            "claude-opus-4-1",
+            "DeepSeek-R1",
+            "Llama-4-Maverick-17B-128E-Instruct-FP8",
+            "Mistral-Large-2411",
+            "grok-3",
+        ],
         key_optional: false,
         category: ProviderCategory::Cloud,
-        note: "Set resource base URL + AZURE_OPENAI_API_KEY",
+        note: "Full Azure AI Foundry (OpenAI Chat/Responses, Anthropic Claude & MaaS Llama/DeepSeek/Mistral/Grok via api-key or Entra Bearer)",
     },
     ProviderSpec {
         id: "google-vertex",
         name: "Google Vertex AI",
-        wire: WireKind::Gemini,
-        base_url: "https://us-central1-aiplatform.googleapis.com/v1beta1",
-        env_var: "GOOGLE_VERTEX_API_KEY",
-        alt_env_vars: &["GOOGLE_CLOUD_PROJECT"],
+        wire: WireKind::Vertex,
+        base_url: "",
+        env_var: "GOOGLE_APPLICATION_CREDENTIALS",
+        alt_env_vars: &["GOOGLE_VERTEX_API_KEY", "GOOGLE_CLOUD_PROJECT"],
         default_model: "gemini-2.5-pro",
-        models: &["gemini-2.5-pro", "gemini-2.5-flash"],
-        key_optional: false,
+        models: &[
+            "gemini-2.5-pro",
+            "gemini-2.5-flash",
+            "claude-sonnet-4-5@20250929",
+            "claude-opus-4-1@20250805",
+            "openai/gpt-oss-120b-maas",
+            "deepseek-ai/deepseek-r1-0528-maas",
+            "meta/llama-4-maverick-17b-128e-instruct-maas",
+            "qwen/qwen3-coder-480b-a35b-instruct-maas",
+        ],
+        key_optional: true,
         category: ProviderCategory::Cloud,
-        note: "Vertex AI endpoint (set region base URL + token)",
+        note: "Native RS256 SA-JSON / ADC across Gemini, Anthropic Claude & OpenAI/MaaS Partner models (global or regional)",
     },
     ProviderSpec {
         id: "ollama",
@@ -1480,6 +1499,78 @@ pub fn build_provider_for_wire(
             }
             Arc::new(BedrockProvider::new(bcfg))
         }
+        WireKind::Vertex => {
+            let wire_v = crate::vertex::VertexWire::infer_for_model(&model);
+            let trimmed_key = api_key.trim();
+            let (auth, sa_project) = if trimmed_key.starts_with('{') {
+                crate::vertex::VertexAuth::from_json_str(trimmed_key).unwrap_or_else(|_| {
+                    (
+                        crate::vertex::VertexAuth::StaticBearer(trimmed_key.to_owned()),
+                        None,
+                    )
+                })
+            } else if trimmed_key.ends_with(".json") && std::path::Path::new(trimmed_key).is_file()
+            {
+                crate::vertex::VertexAuth::from_file(trimmed_key).unwrap_or_else(|_| {
+                    (
+                        crate::vertex::VertexAuth::StaticBearer(trimmed_key.to_owned()),
+                        None,
+                    )
+                })
+            } else if trimmed_key.is_empty() {
+                crate::vertex::VertexAuth::from_adc().unwrap_or_else(|_| {
+                    (crate::vertex::VertexAuth::StaticBearer(String::new()), None)
+                })
+            } else {
+                (
+                    crate::vertex::VertexAuth::StaticBearer(trimmed_key.to_owned()),
+                    None,
+                )
+            };
+            let project_id = sa_project
+                .or_else(|| env_var_nonempty("GOOGLE_CLOUD_PROJECT"))
+                .or_else(|| env_var_nonempty("VERTEX_PROJECT_ID"))
+                .unwrap_or_default();
+            let location = region
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| env_var_nonempty("GOOGLE_CLOUD_LOCATION"))
+                .or_else(|| env_var_nonempty("VERTEX_LOCATION"))
+                .unwrap_or_else(|| "global".to_owned());
+            let endpoint_override =
+                if base_url.trim().is_empty() || base_url.contains("aiplatform.googleapis.com") {
+                    None
+                } else {
+                    Some(base_url)
+                };
+            Arc::new(crate::vertex::VertexProvider::new(
+                crate::vertex::VertexConfig {
+                    project_id,
+                    location,
+                    model,
+                    wire: wire_v,
+                    auth,
+                    endpoint_override,
+                    labels: std::collections::BTreeMap::new(),
+                    retry: RetryConfig::default(),
+                },
+            ))
+        }
+        WireKind::AzureFoundry => {
+            let wire_az = crate::azure_foundry::AzureFoundryWire::infer_for_model(&model);
+            let api_version = env_var_nonempty("AZURE_OPENAI_API_VERSION").unwrap_or_default();
+            Arc::new(crate::azure_foundry::AzureFoundryProvider::new(
+                crate::azure_foundry::AzureFoundryConfig {
+                    endpoint: base_url,
+                    deployment: model,
+                    api_version,
+                    auth: crate::azure_foundry::AzureAuth::from_secret(api_key),
+                    wire: wire_az,
+                    retry: RetryConfig::default(),
+                },
+            ))
+        }
         WireKind::ChatCompletions | WireKind::Fake => {
             Arc::new(OpenAiCompatibleProvider::new(OpenAiCompatibleConfig {
                 base_url,
@@ -1518,49 +1609,7 @@ pub fn build_catalog_provider(
     } else {
         model
     };
-    match spec.wire {
-        WireKind::Messages => Arc::new(AnthropicProvider::new(AnthropicConfig {
-            base_url: base,
-            api_key,
-            model: mdl,
-            slug: spec.id.to_owned(),
-            retry: RetryConfig::default(),
-        })),
-        WireKind::Responses => Arc::new(ResponsesProvider::new(ResponsesConfig {
-            base_url: base,
-            api_key,
-            model: mdl,
-            slug: spec.id.to_owned(),
-            retry: RetryConfig::default(),
-        })),
-        WireKind::Gemini => Arc::new(GeminiProvider::new(GeminiConfig {
-            base_url: base,
-            api_key,
-            model: mdl,
-            slug: spec.id.to_owned(),
-            retry: RetryConfig::default(),
-        })),
-        WireKind::Bedrock => {
-            let mut bcfg = BedrockConfig::from_env(mdl);
-            bcfg.slug = spec.id.to_owned();
-            if let Some(r) = region.filter(|r| !r.trim().is_empty()) {
-                bcfg.region = r.to_owned();
-            }
-            if !base.trim().is_empty() {
-                bcfg.base_url = Some(base);
-            }
-            Arc::new(BedrockProvider::new(bcfg))
-        }
-        WireKind::ChatCompletions | WireKind::Fake => {
-            Arc::new(OpenAiCompatibleProvider::new(OpenAiCompatibleConfig {
-                base_url: base,
-                api_key,
-                model: mdl,
-                slug: spec.id.to_owned(),
-                retry: RetryConfig::default(),
-            }))
-        }
-    }
+    build_provider_for_wire(spec.id, spec.wire, api_key, base, mdl, region)
 }
 
 /// Fetch live model IDs from a provider when supported (`GET /models` or Ollama `/api/tags`).
@@ -1583,9 +1632,12 @@ pub async fn fetch_catalog_models(
     }
     match spec.wire {
         WireKind::ChatCompletions | WireKind::Responses => probe_openai_models(base, api_key).await,
-        WireKind::Messages | WireKind::Gemini | WireKind::Bedrock | WireKind::Fake => {
-            Ok(spec.models.iter().map(|m| (*m).to_owned()).collect())
-        }
+        WireKind::Messages
+        | WireKind::Gemini
+        | WireKind::Bedrock
+        | WireKind::Vertex
+        | WireKind::AzureFoundry
+        | WireKind::Fake => Ok(spec.models.iter().map(|m| (*m).to_owned()).collect()),
     }
 }
 

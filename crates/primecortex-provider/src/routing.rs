@@ -49,6 +49,10 @@ pub enum WireKind {
     /// naming a *set* variable overrides those defaults, and a route
     /// `base_url` overrides the default v1beta base.
     Gemini,
+    /// Google Vertex AI (native RS256 Service-Account JWT / ADC across Gemini, Anthropic Claude, and OpenAI/MaaS Partner models).
+    Vertex,
+    /// Azure AI Foundry (api-key or Entra Bearer across OpenAI Chat/Responses, Anthropic Claude, and MaaS Model Inference).
+    AzureFoundry,
     /// Deterministic offline fake (tests/evals only).
     Fake,
 }
@@ -63,6 +67,8 @@ impl WireKind {
             WireKind::Messages => "messages",
             WireKind::Bedrock => "bedrock",
             WireKind::Gemini => "gemini",
+            WireKind::Vertex => "vertex",
+            WireKind::AzureFoundry => "azure_foundry",
             WireKind::Fake => "fake",
         }
     }
@@ -492,6 +498,22 @@ impl ProviderRegistry {
                 cfg.retry = RetryConfig::default();
                 Arc::new(GeminiProvider::new(cfg))
             }
+            WireKind::Vertex => crate::catalog::build_provider_for_wire(
+                &route.slug,
+                WireKind::Vertex,
+                api_key,
+                route.base_url.clone(),
+                route.model.clone(),
+                (!route.region.is_empty()).then_some(route.region.as_str()),
+            ),
+            WireKind::AzureFoundry => crate::catalog::build_provider_for_wire(
+                &route.slug,
+                WireKind::AzureFoundry,
+                api_key,
+                route.base_url.clone(),
+                route.model.clone(),
+                (!route.region.is_empty()).then_some(route.region.as_str()),
+            ),
             WireKind::Fake => Arc::new(FakeProvider::text_only("ready")),
         };
         Ok(provider)

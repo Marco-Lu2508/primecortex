@@ -409,6 +409,7 @@ impl VertexProvider {
             "model": self.cfg.model,
             "messages": messages,
             "stream": true,
+            "stream_options": { "include_usage": true },
         });
         if !req.tools.is_empty() {
             let tools: Vec<serde_json::Value> = req
@@ -427,7 +428,10 @@ impl VertexProvider {
                 .collect();
             body["tools"] = serde_json::json!(tools);
         }
-        if !req.reasoning_effort.is_empty() && req.reasoning_effort != "none" {
+        if !req.reasoning_effort.is_empty()
+            && req.reasoning_effort != "none"
+            && req.reasoning_effort != "off"
+        {
             body["reasoning_effort"] = serde_json::json!(req.reasoning_effort);
         }
         if let Some(max) = req.max_tokens {
@@ -443,10 +447,11 @@ impl VertexProvider {
                 messages.push(w);
             }
         }
+        let max_tokens = req.max_tokens.unwrap_or(8192);
         let mut body = serde_json::json!({
             "anthropic_version": VERTEX_ANTHROPIC_VERSION,
             "messages": messages,
-            "max_tokens": req.max_tokens.unwrap_or(8192),
+            "max_tokens": max_tokens,
             "stream": true,
         });
         if !req.system.is_empty() {
@@ -465,6 +470,15 @@ impl VertexProvider {
                 })
                 .collect();
             body["tools"] = serde_json::json!(tools);
+        }
+        if let Some(budget) = effort_to_budget(&req.reasoning_effort)
+            && budget > 0
+            && max_tokens > budget
+        {
+            body["thinking"] = serde_json::json!({
+                "type": "enabled",
+                "budget_tokens": budget,
+            });
         }
         body
     }
@@ -525,41 +539,39 @@ impl Provider for VertexProvider {
             .bytes_stream()
             .map_err(|e| format!("Vertex stream: {e}"));
         let frames = sse_frames(byte_stream);
+        let state = VertexStreamState::new(wire);
 
         let stream = futures::stream::unfold(
             (
                 frames,
-                wire,
+                state,
                 std::collections::VecDeque::<ProviderEvent>::new(),
                 false,
             ),
-            |(mut frames, wire, mut buf, done)| async move {
+            |(mut frames, mut st, mut buf, done)| async move {
                 loop {
                     if let Some(ev) = buf.pop_front() {
-                        return Some((Ok(ev), (frames, wire, buf, done)));
+                        return Some((Ok(ev), (frames, st, buf, done)));
                     }
                     if done {
                         return None;
                     }
                     match frames.next().await {
                         Some(Ok(frame)) => {
-                            parse_vertex_sse_frame(wire, &frame, &mut buf);
+                            st.ingest(&frame, &mut buf);
                         }
                         Some(Err(e)) => {
                             return Some((
                                 Err(PrimeCortexError::Provider(e)),
-                                (frames, wire, buf, true),
+                                (frames, st, buf, true),
                             ));
                         }
                         None => {
-                            return Some((
-                                Ok(ProviderEvent::Done {
-                                    finish_reason: "stop".to_owned(),
-                                    prompt_tokens: None,
-                                    completion_tokens: None,
-                                }),
-                                (frames, wire, buf, true),
-                            ));
+                            st.flush(&mut buf);
+                            if let Some(ev) = buf.pop_front() {
+                                return Some((Ok(ev), (frames, st, buf, true)));
+                            }
+                            return None;
                         }
                     }
                 }
@@ -569,80 +581,259 @@ impl Provider for VertexProvider {
     }
 }
 
-fn parse_vertex_sse_frame(
+#[derive(Default)]
+struct VertexPartialTool {
+    id: String,
+    name: String,
+    args: String,
+}
+
+struct VertexStreamState {
     wire: VertexWire,
-    frame: &SseFrame,
-    out: &mut std::collections::VecDeque<ProviderEvent>,
-) {
-    let data = frame.data.trim();
-    if data.is_empty() || data == "[DONE]" {
-        return;
+    partner_tools: BTreeMap<usize, VertexPartialTool>,
+    anthropic_tools: BTreeMap<usize, VertexPartialTool>,
+    prompt_tokens: Option<u32>,
+    completion_tokens: Option<u32>,
+    finish_reason: String,
+    done_emitted: bool,
+}
+
+impl VertexStreamState {
+    fn new(wire: VertexWire) -> Self {
+        Self {
+            wire,
+            partner_tools: BTreeMap::new(),
+            anthropic_tools: BTreeMap::new(),
+            prompt_tokens: None,
+            completion_tokens: None,
+            finish_reason: "stop".to_owned(),
+            done_emitted: false,
+        }
     }
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
-        return;
-    };
-    match wire {
-        VertexWire::Gemini => {
-            if let Some(parts) = v
-                .pointer("/candidates/0/content/parts")
-                .and_then(|x| x.as_array())
-            {
-                for p in parts {
-                    if let Some(text) = p.get("text").and_then(|x| x.as_str()) {
-                        if p.get("thought").and_then(|x| x.as_bool()) == Some(true) {
-                            out.push_back(ProviderEvent::ThinkingDelta(text.to_owned()));
-                        } else if !text.is_empty() {
-                            out.push_back(ProviderEvent::TextDelta(text.to_owned()));
+
+    fn ingest(&mut self, frame: &SseFrame, out: &mut std::collections::VecDeque<ProviderEvent>) {
+        let data = frame.data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
+            return;
+        };
+        match self.wire {
+            VertexWire::Gemini => {
+                if let Some(u) = v.get("usageMetadata") {
+                    if let Some(p) = u.get("promptTokenCount").and_then(|x| x.as_u64()) {
+                        self.prompt_tokens = u32::try_from(p).ok();
+                    }
+                    if let Some(c) = u.get("candidatesTokenCount").and_then(|x| x.as_u64()) {
+                        self.completion_tokens = u32::try_from(c).ok();
+                    }
+                }
+                if let Some(parts) = v
+                    .pointer("/candidates/0/content/parts")
+                    .and_then(|x| x.as_array())
+                {
+                    for p in parts {
+                        if let Some(text) = p.get("text").and_then(|x| x.as_str()) {
+                            if p.get("thought").and_then(|x| x.as_bool()) == Some(true) {
+                                out.push_back(ProviderEvent::ThinkingDelta(text.to_owned()));
+                            } else if !text.is_empty() {
+                                out.push_back(ProviderEvent::TextDelta(text.to_owned()));
+                            }
+                        } else if let Some(fc) = p.get("functionCall")
+                            && let Some(name) = fc.get("name").and_then(|x| x.as_str())
+                        {
+                            let args = fc
+                                .get("args")
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!({}));
+                            out.push_back(ProviderEvent::ToolCall(ToolCallRequest {
+                                id: format!("vc_{name}"),
+                                name: name.to_owned(),
+                                arguments: args,
+                            }));
                         }
-                    } else if let Some(fc) = p.get("functionCall")
-                        && let Some(name) = fc.get("name").and_then(|x| x.as_str())
+                    }
+                }
+            }
+            VertexWire::OpenAiPartner => {
+                if let Some(u) = v.get("usage") {
+                    if let Some(p) = u.get("prompt_tokens").and_then(|x| x.as_u64()) {
+                        self.prompt_tokens = u32::try_from(p).ok();
+                    }
+                    if let Some(c) = u.get("completion_tokens").and_then(|x| x.as_u64()) {
+                        self.completion_tokens = u32::try_from(c).ok();
+                    }
+                }
+                if let Some(fr) = v
+                    .pointer("/choices/0/finish_reason")
+                    .and_then(|x| x.as_str())
+                {
+                    self.finish_reason = fr.to_owned();
+                }
+                if let Some(delta) = v.pointer("/choices/0/delta") {
+                    if let Some(r) = delta
+                        .get("reasoning_content")
+                        .or_else(|| delta.get("reasoning"))
+                        .and_then(|x| x.as_str())
+                        && !r.is_empty()
                     {
-                        let args = fc
-                            .get("args")
-                            .cloned()
-                            .unwrap_or_else(|| serde_json::json!({}));
+                        out.push_back(ProviderEvent::ThinkingDelta(r.to_owned()));
+                    }
+                    if let Some(txt) = delta.get("content").and_then(|x| x.as_str())
+                        && !txt.is_empty()
+                    {
+                        out.push_back(ProviderEvent::TextDelta(txt.to_owned()));
+                    }
+                    if let Some(tcs) = delta.get("tool_calls").and_then(|x| x.as_array()) {
+                        for tc in tcs {
+                            let idx =
+                                tc.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                            let entry = self.partner_tools.entry(idx).or_default();
+                            if let Some(id) = tc.get("id").and_then(|x| x.as_str())
+                                && !id.is_empty()
+                            {
+                                entry.id = id.to_owned();
+                            }
+                            if let Some(name) =
+                                tc.pointer("/function/name").and_then(|x| x.as_str())
+                                && !name.is_empty()
+                            {
+                                entry.name = name.to_owned();
+                            }
+                            if let Some(frag) =
+                                tc.pointer("/function/arguments").and_then(|x| x.as_str())
+                            {
+                                entry.args.push_str(frag);
+                            }
+                        }
+                    }
+                }
+            }
+            VertexWire::AnthropicClaude => match v.get("type").and_then(|x| x.as_str()) {
+                Some("message_start") => {
+                    if let Some(p) = v
+                        .pointer("/message/usage/input_tokens")
+                        .and_then(|x| x.as_u64())
+                    {
+                        self.prompt_tokens = u32::try_from(p).ok();
+                    }
+                }
+                Some("content_block_start") => {
+                    let idx = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                    if let Some(cb) = v.get("content_block")
+                        && cb.get("type").and_then(|x| x.as_str()) == Some("tool_use")
+                    {
+                        let id = cb
+                            .get("id")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("vc_tu")
+                            .to_owned();
+                        let name = cb
+                            .get("name")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_owned();
+                        self.anthropic_tools.insert(
+                            idx,
+                            VertexPartialTool {
+                                id,
+                                name,
+                                args: String::new(),
+                            },
+                        );
+                    }
+                }
+                Some("content_block_delta") => {
+                    let idx = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                    if let Some(delta) = v.get("delta") {
+                        match delta.get("type").and_then(|x| x.as_str()) {
+                            Some("text_delta") => {
+                                if let Some(t) = delta.get("text").and_then(|x| x.as_str()) {
+                                    out.push_back(ProviderEvent::TextDelta(t.to_owned()));
+                                }
+                            }
+                            Some("thinking_delta") => {
+                                if let Some(t) = delta.get("thinking").and_then(|x| x.as_str()) {
+                                    out.push_back(ProviderEvent::ThinkingDelta(t.to_owned()));
+                                }
+                            }
+                            Some("input_json_delta") => {
+                                if let Some(frag) =
+                                    delta.get("partial_json").and_then(|x| x.as_str())
+                                    && let Some(entry) = self.anthropic_tools.get_mut(&idx)
+                                {
+                                    entry.args.push_str(frag);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Some("content_block_stop") => {
+                    let idx = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                    if let Some(tc) = self.anthropic_tools.remove(&idx)
+                        && !tc.name.is_empty()
+                    {
+                        let arguments = serde_json::from_str(&tc.args)
+                            .unwrap_or_else(|_| serde_json::json!({}));
                         out.push_back(ProviderEvent::ToolCall(ToolCallRequest {
-                            id: format!("vc_{name}"),
-                            name: name.to_owned(),
-                            arguments: args,
+                            id: tc.id,
+                            name: tc.name,
+                            arguments,
                         }));
                     }
                 }
-            }
-        }
-        VertexWire::OpenAiPartner => {
-            if let Some(delta) = v.pointer("/choices/0/delta") {
-                if let Some(txt) = delta.get("content").and_then(|x| x.as_str())
-                    && !txt.is_empty()
-                {
-                    out.push_back(ProviderEvent::TextDelta(txt.to_owned()));
-                }
-                if let Some(r) = delta.get("reasoning_content").and_then(|x| x.as_str())
-                    && !r.is_empty()
-                {
-                    out.push_back(ProviderEvent::ThinkingDelta(r.to_owned()));
-                }
-            }
-        }
-        VertexWire::AnthropicClaude => {
-            if v.get("type").and_then(|x| x.as_str()) == Some("content_block_delta")
-                && let Some(delta) = v.get("delta")
-            {
-                match delta.get("type").and_then(|x| x.as_str()) {
-                    Some("text_delta") => {
-                        if let Some(t) = delta.get("text").and_then(|x| x.as_str()) {
-                            out.push_back(ProviderEvent::TextDelta(t.to_owned()));
-                        }
+                Some("message_delta") => {
+                    if let Some(fr) = v.pointer("/delta/stop_reason").and_then(|x| x.as_str()) {
+                        self.finish_reason = fr.to_owned();
                     }
-                    Some("thinking_delta") => {
-                        if let Some(t) = delta.get("thinking").and_then(|x| x.as_str()) {
-                            out.push_back(ProviderEvent::ThinkingDelta(t.to_owned()));
-                        }
+                    if let Some(c) = v.pointer("/usage/output_tokens").and_then(|x| x.as_u64()) {
+                        self.completion_tokens = u32::try_from(c).ok();
                     }
-                    _ => {}
                 }
+                _ => {}
+            },
+        }
+    }
+
+    fn flush(&mut self, out: &mut std::collections::VecDeque<ProviderEvent>) {
+        if self.done_emitted {
+            return;
+        }
+        self.done_emitted = true;
+        for (_, tc) in std::mem::take(&mut self.partner_tools) {
+            if !tc.name.is_empty() {
+                let id = if tc.id.is_empty() {
+                    format!("vc_tc_{}", tc.name)
+                } else {
+                    tc.id
+                };
+                let arguments =
+                    serde_json::from_str(&tc.args).unwrap_or_else(|_| serde_json::json!({}));
+                out.push_back(ProviderEvent::ToolCall(ToolCallRequest {
+                    id,
+                    name: tc.name,
+                    arguments,
+                }));
             }
         }
+        for (_, tc) in std::mem::take(&mut self.anthropic_tools) {
+            if !tc.name.is_empty() {
+                let arguments =
+                    serde_json::from_str(&tc.args).unwrap_or_else(|_| serde_json::json!({}));
+                out.push_back(ProviderEvent::ToolCall(ToolCallRequest {
+                    id: tc.id,
+                    name: tc.name,
+                    arguments,
+                }));
+            }
+        }
+        out.push_back(ProviderEvent::Done {
+            finish_reason: self.finish_reason.clone(),
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+        });
     }
 }
 

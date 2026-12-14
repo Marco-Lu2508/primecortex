@@ -596,30 +596,55 @@
   .tok-str { color: #67c587; }
   .tok-cm { color: var(--muted); font-style: italic; }
 
-  .tool-card, .task-card, .refine, .steer-card, .thinking-card {
+  .tool-card, .task-card, .refine, .steer-card {
     background: var(--bg-elev); border: 1px solid var(--border); border-left: 2px solid var(--accent);
     border-radius: 9px; padding: 8px 12px; font-family: var(--mono); font-size: 12px;
   }
-  .thinking-card {
-    background: var(--bg-track); border: 0; border-left: 2px solid var(--accent);
-    border-radius: 10px; padding: 8px 12px; font-family: var(--font); font-size: 12.5px; color: var(--text-dim);
+  .thinking-card, .work-group {
+    background: transparent; border: 0; border-radius: 8px;
+    padding: 3px 2px; font-family: var(--font); font-size: 12.5px; color: var(--muted);
+    margin: 2px 0;
   }
-  .thinking-card summary {
-    cursor: pointer; font-weight: 500; color: var(--text-dim); outline: none;
-    list-style: none; display: inline-flex; align-items: center; gap: 7px; user-select: none;
+  .thinking-card[open], .work-group[open] {
+    background: color-mix(in srgb, var(--text) 3%, transparent);
+    border: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+    padding: 7px 11px;
   }
-  .thinking-card summary::-webkit-details-marker { display: none; }
-  .thinking-card summary:hover { color: var(--text); }
+  .thinking-card > summary, .work-group > summary {
+    cursor: pointer; font-weight: 500; color: var(--muted); outline: none;
+    list-style: none; display: inline-flex; align-items: center; gap: 6px; user-select: none;
+    padding: 2px 6px; border-radius: 6px; transition: color 120ms ease, background 120ms ease;
+  }
+  .thinking-card > summary::-webkit-details-marker,
+  .work-group > summary::-webkit-details-marker { display: none; }
+  .thinking-card > summary:hover, .work-group > summary:hover {
+    color: var(--text);
+    background: color-mix(in srgb, var(--text) 5%, transparent);
+  }
+  .thinking-card > summary svg, .work-group > summary svg {
+    transition: transform 140ms ease; opacity: 0.7;
+  }
+  .thinking-card[open] > summary svg, .work-group[open] > summary svg {
+    transform: rotate(90deg);
+  }
   .thinking-pulse {
-    width: 7px; height: 7px; border-radius: 50%; background: var(--accent);
+    width: 6px; height: 6px; border-radius: 50%; background: var(--accent);
     animation: pc-pulse 1.3s ease-in-out infinite;
   }
-  .thinking-card.done .thinking-pulse { animation: none; background: var(--muted); opacity: 0.7; }
+  .thinking-card.done .thinking-pulse { animation: none; background: var(--muted); opacity: 0.55; }
+  .work-group.done .thinking-pulse { animation: none; background: #3fb950; opacity: 0.85; }
   @keyframes pc-pulse { 0%, 100% { opacity: 0.35; transform: scale(0.9); } 50% { opacity: 1; transform: scale(1.15); } }
   .thinking-body {
-    margin: 8px 0 2px; padding-top: 8px; border-top: 1px solid var(--border);
+    margin: 7px 0 2px; padding-top: 7px; border-top: 1px solid var(--border);
     white-space: pre-wrap; font-family: var(--font); font-size: 12.5px; line-height: 1.55;
     color: var(--muted); max-height: 320px; overflow-y: auto;
+  }
+  .work-group-body {
+    margin: 7px 0 2px; padding-top: 7px; border-top: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .work-group-body .tool-card {
+    padding: 6px 10px; font-size: 11.5px; border-radius: 7px;
   }
   .tool-card.ok { border-left-color: var(--green); }
   .tool-card.err { border-left-color: var(--red); }
@@ -2849,6 +2874,53 @@ function addMsg(role, text, extraClass) {
 }
 
 let openToolCards = new Map();
+let activeWorkGroup = null;
+const CHEVRON_SVG = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="9 6 15 12 9 18"/></svg>`;
+
+function resetWorkGroup() {
+  activeWorkGroup = null;
+  openToolCards.clear();
+}
+
+function updateWorkGroupSummary(group, finished) {
+  if (!group) return;
+  const count = Number(group.dataset.toolCount || 0);
+  const sum = group.querySelector(":scope > summary");
+  if (!sum) return;
+  if (finished) {
+    group.classList.add("done");
+    const lbl = count > 1 ? `Gearbeitet (${count})` : "Gearbeitet";
+    sum.innerHTML = `<span class="thinking-pulse"></span><span>${lbl}</span>${CHEVRON_SVG}`;
+  } else {
+    group.classList.remove("done");
+    const lbl = count > 1 ? `Arbeite… (${count})` : "Arbeite…";
+    sum.innerHTML = `<span class="thinking-pulse"></span><span>${lbl}</span>${CHEVRON_SVG}`;
+  }
+}
+
+function ensureWorkGroup(initialDone) {
+  if (!activeWorkGroup || !activeWorkGroup.isConnected) {
+    const g = document.createElement("details");
+    g.className = "work-group" + (initialDone ? " done" : "");
+    g.dataset.toolCount = "0";
+    g.innerHTML = `<summary><span class="thinking-pulse"></span><span>${initialDone ? "Gearbeitet" : "Arbeite…"}</span>${CHEVRON_SVG}</summary><div class="work-group-body"></div>`;
+    transcript.appendChild(g);
+    activeWorkGroup = g;
+  }
+  return activeWorkGroup;
+}
+
+function addThinkingBlock(text, done) {
+  if (!text || !text.trim()) return null;
+  hideHero();
+  const node = document.createElement("details");
+  node.className = "thinking-card" + (done ? " done" : "");
+  node.innerHTML = `<summary><span class="thinking-pulse"></span><span>Thinking</span>${CHEVRON_SVG}</summary><div class="thinking-body"></div>`;
+  node.querySelector(".thinking-body").textContent = text;
+  transcript.appendChild(node);
+  return node;
+}
+
 function toolStatusPrefix(done, isErr) {
   const de = (typeof currentLang !== "undefined" && currentLang === "de");
   if (!done) return de ? "⟳ Läuft · " : "⟳ Running · ";
@@ -2872,11 +2944,13 @@ function addToolCard(name, args, done, isErr, preview) {
       out.textContent = preview;
     }
     if (preview !== undefined) openToolCards.delete(name);
+    if (activeWorkGroup && openToolCards.size === 0) {
+      updateWorkGroupSummary(activeWorkGroup, true);
+    }
     transcript.scrollTop = transcript.scrollHeight;
     return;
   }
   if (!done && openToolCards.has(name)) {
-    // Previous call with same tool name never received a preview — close it cleanly before starting a new one.
     const prev = openToolCards.get(name);
     if (!prev.classList.contains("err")) {
       prev.className = "tool-card ok";
@@ -2885,6 +2959,8 @@ function addToolCard(name, args, done, isErr, preview) {
     }
     openToolCards.delete(name);
   }
+  const group = ensureWorkGroup(done);
+  const bodyWrap = group.querySelector(".work-group-body");
   const d = document.createElement("details");
   d.className = "tool-card " + (done ? (isErr ? "err" : "ok") : "");
   const head = document.createElement("summary");
@@ -2898,7 +2974,9 @@ function addToolCard(name, args, done, isErr, preview) {
     d.appendChild(body);
   }
   if (!done) openToolCards.set(name, d);
-  transcript.appendChild(d);
+  if (bodyWrap) bodyWrap.appendChild(d);
+  group.dataset.toolCount = String(Number(group.dataset.toolCount || 0) + 1);
+  updateWorkGroupSummary(group, done && openToolCards.size === 0);
   transcript.scrollTop = transcript.scrollHeight;
 }
 function finalizeOpenToolCards() {
@@ -2910,6 +2988,10 @@ function finalizeOpenToolCards() {
     }
   }
   openToolCards.clear();
+  if (activeWorkGroup) {
+    updateWorkGroupSummary(activeWorkGroup, true);
+    activeWorkGroup = null;
+  }
 }
 
 async function loadModelsHeader() {
@@ -3010,18 +3092,27 @@ async function openSession(id) {
   if (!res.ok) return;
   const data = await res.json();
   transcript.innerHTML = "";
+  resetWorkGroup();
   if (!(data.messages || []).length) addMsg("system", "Empty session (" + id.slice(0, 8) + ")", "empty-session-note");
   for (const m of data.messages || []) {
+    if (m.role === "user") {
+      finalizeOpenToolCards();
+    }
     if (typeof m.content === "string") {
       if (m.role === "tool") addToolCard(m.tool_name || "tool", m.content, true, false);
-      else if (m.content.trim()) addMsg(m.role, m.content);
+      else if (m.content.trim()) {
+        if (m.role === "assistant") finalizeOpenToolCards();
+        addMsg(m.role, m.content);
+      }
       continue;
     }
     const parts = Array.isArray(m.content) ? m.content : [];
     const textChunks = [];
     for (const p of parts) {
       if (!p || typeof p !== "object") continue;
-      if (p.type === "text" && typeof p.text === "string" && p.text.trim()) {
+      if (p.type === "thinking" && typeof p.text === "string" && p.text.trim()) {
+        addThinkingBlock(p.text, true);
+      } else if (p.type === "text" && typeof p.text === "string" && p.text.trim()) {
         textChunks.push(p.text);
       } else if (p.type === "tool_result") {
         const preview = typeof p.content === "string"
@@ -3031,9 +3122,11 @@ async function openSession(id) {
       }
     }
     if (textChunks.length) {
+      if (m.role === "assistant") finalizeOpenToolCards();
       addMsg(m.role, textChunks.join("\n\n"));
     }
   }
+  finalizeOpenToolCards();
   renderSessionsList();
   // Auto-reattach live SSE if a detached background turn is currently running for this session
   const matched = sessionsCache.find((s) => s.id === id);
@@ -3049,6 +3142,9 @@ async function attachLiveSessionStream(id) {
   $("prompt").placeholder = "Hintergrund-Agent läuft weiter — tippe zum live Steuern...";
   let assistantNode = null;
   let assistantText = "";
+  let reattachThinkingNode = null;
+  let reattachThinkingText = "";
+  resetWorkGroup();
   try {
     const res = await fetch("/api/sessions/" + encodeURIComponent(id) + "/stream");
     if (!res.ok || !res.body) return;
@@ -3072,14 +3168,30 @@ async function attachLiveSessionStream(id) {
         if (!dataLine) continue;
         let payload = {};
         try { payload = JSON.parse(dataLine); } catch {}
-        if (evName === "delta" && payload.text) {
+        if ((evName === "text_delta" || evName === "delta") && payload.text) {
+          if (reattachThinkingNode) reattachThinkingNode.classList.add("done");
           if (!assistantNode) assistantNode = addMsg("assistant", "");
           assistantText += payload.text;
           assistantNode.innerHTML = renderMarkdown(assistantText);
           transcript.scrollTop = transcript.scrollHeight;
+        } else if (evName === "thinking_delta" && payload.text) {
+          reattachThinkingText += payload.text;
+          if (!reattachThinkingNode) {
+            reattachThinkingNode = addThinkingBlock(reattachThinkingText, false);
+          } else {
+            reattachThinkingNode.querySelector(".thinking-body").textContent = reattachThinkingText;
+          }
+        } else if (evName === "tool_started") {
+          assistantNode = null;
+          assistantText = "";
+          addToolCard(payload.tool || "tool", payload.arguments, false);
+        } else if (evName === "tool_finished") {
+          addToolCard(payload.tool || "tool", null, true, Boolean(payload.is_error));
         } else if (evName === "tool_result") {
-          addToolCard(payload.tool || "tool", payload.output || "", true, Boolean(payload.is_error));
+          addToolCard(payload.tool || "tool", null, true, Boolean(payload.is_error), payload.preview || payload.output || "");
         } else if (evName === "done") {
+          if (reattachThinkingNode) reattachThinkingNode.classList.add("done");
+          finalizeOpenToolCards();
           if (payload.text && !assistantText) addMsg("assistant", payload.text);
         }
       }
@@ -3161,10 +3273,9 @@ $("chat-form").addEventListener("submit", async (ev) => {
   const finishThinking = () => {
     if (!thinkingNode || thinkingFinalized) return;
     thinkingFinalized = true;
-    const secs = thinkingStartMs ? Math.max(0.1, (Date.now() - thinkingStartMs) / 1000).toFixed(1) : "0.1";
     thinkingNode.classList.add("done");
-    const sum = thinkingNode.querySelector("summary");
-    if (sum) sum.innerHTML = `<span class="thinking-pulse"></span><span>Thought for ${secs}s</span><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>`;
+    const sum = thinkingNode.querySelector(":scope > summary");
+    if (sum) sum.innerHTML = `<span class="thinking-pulse"></span><span>Thinking</span>${CHEVRON_SVG}`;
   };
   const ensureAssistant = () => {
     finishThinking();
@@ -3176,11 +3287,12 @@ $("chat-form").addEventListener("submit", async (ev) => {
       thinkingStartMs = Date.now();
       thinkingNode = document.createElement("details");
       thinkingNode.className = "thinking-card";
-      thinkingNode.innerHTML = `<summary><span class="thinking-pulse"></span><span>Thinking…</span><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg></summary><div class="thinking-body"></div>`;
+      thinkingNode.innerHTML = `<summary><span class="thinking-pulse"></span><span>Thinking</span>${CHEVRON_SVG}</summary><div class="thinking-body"></div>`;
       transcript.appendChild(thinkingNode);
     }
     return thinkingNode.querySelector(".thinking-body");
   };
+  resetWorkGroup();
 
   try {
     const res = await fetch("/api/sessions/" + encodeURIComponent(currentId) + "/chat", {

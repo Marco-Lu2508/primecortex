@@ -676,6 +676,8 @@ impl TuiRuntime {
             "responses" => WireKind::Responses,
             "messages" => WireKind::Messages,
             "gemini" => WireKind::Gemini,
+            "vertex" => WireKind::Vertex,
+            "azure_foundry" | "foundry" | "azure" => WireKind::AzureFoundry,
             _ => WireKind::ChatCompletions,
         };
         let mut cfg = ProvidersConfig::load(dir).unwrap_or_default();

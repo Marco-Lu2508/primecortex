@@ -878,6 +878,8 @@ impl TurnRunner for AgentTurnRunner {
                     );
                     active_wire_slug = match r.wire {
                         primecortex_provider::catalog::WireKind::Gemini => "gemini",
+                        primecortex_provider::catalog::WireKind::Vertex => "vertex",
+                        primecortex_provider::catalog::WireKind::AzureFoundry => "azure_foundry",
                         primecortex_provider::catalog::WireKind::Messages => "messages",
                         primecortex_provider::catalog::WireKind::Responses => "responses",
                         primecortex_provider::catalog::WireKind::Bedrock => "bedrock",
@@ -4618,6 +4620,8 @@ async fn save_custom_provider(
         "responses" => WireKind::Responses,
         "messages" => WireKind::Messages,
         "gemini" => WireKind::Gemini,
+        "vertex" => WireKind::Vertex,
+        "azure_foundry" | "foundry" | "azure" => WireKind::AzureFoundry,
         _ => WireKind::ChatCompletions,
     };
     let mut cfg = ProvidersConfig::load(dir).unwrap_or_default();

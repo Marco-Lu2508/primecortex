@@ -8252,6 +8252,10 @@ fn cmd_providers(args: &[String], direct_connect: bool) -> anyhow::Result<()> {
                 "responses" => primecortex_provider::catalog::WireKind::Responses,
                 "messages" => primecortex_provider::catalog::WireKind::Messages,
                 "gemini" => primecortex_provider::catalog::WireKind::Gemini,
+                "vertex" => primecortex_provider::catalog::WireKind::Vertex,
+                "azure_foundry" | "foundry" | "azure" => {
+                    primecortex_provider::catalog::WireKind::AzureFoundry
+                }
                 _ => primecortex_provider::catalog::WireKind::ChatCompletions,
             };
             cfg.save_custom_provider(
