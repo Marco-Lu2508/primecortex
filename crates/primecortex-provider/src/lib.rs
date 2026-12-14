@@ -47,6 +47,15 @@ pub enum ProviderEvent {
     TextDelta(String),
     /// Incremental reasoning text (when the provider exposes it).
     ThinkingDelta(String),
+    /// Opaque provider thought signature (Gemini 3/4 `thoughtSignature`),
+    /// optionally bound to a specific tool call ID so multi-step tool calls
+    /// round-trip cleanly on Vertex AI and Gemini API.
+    ThoughtSignature {
+        /// Opaque signature string.
+        signature: String,
+        /// Bound `ToolCallRequest::id` when emitted on a `functionCall` part.
+        tool_call_id: Option<String>,
+    },
     /// A complete tool call was assembled.
     ToolCall(crate::ToolCallRequest),
     /// The turn finished; `finish_reason` is canonical provider wording
@@ -347,6 +356,7 @@ impl UsageAccounting {
             }
             ProviderEvent::TextDelta(_)
             | ProviderEvent::ThinkingDelta(_)
+            | ProviderEvent::ThoughtSignature { .. }
             | ProviderEvent::ToolCall(_) => {}
         }
     }

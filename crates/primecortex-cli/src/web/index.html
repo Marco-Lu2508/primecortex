@@ -1653,11 +1653,13 @@
             </div>
           </div>
           <div class="toolbar-row">
-            <div class="search-wrap" style="max-width:420px;flex:1;">
+            <div class="search-wrap" style="max-width:340px;flex:1;">
               <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
               <input id="prov-filter" class="input" style="height:32px;" placeholder="Filter providers...">
             </div>
-            <div style="display:flex;align-items:center;gap:8px;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <button id="prov-only-configured-btn" class="btn secondary" style="height:32px;font-size:12px;" type="button" title="Nur konfigurierte Provider anzeigen">Nur konfigurierte</button>
+              <button id="model-tier-toggle-btn" class="btn secondary" style="height:32px;font-size:12px;" type="button" title="Zwischen neuesten Flaggschiff-Modellen und allen Modellen umschalten">Modelle: Neueste</button>
               <button id="sync-models-dev-btn" class="btn secondary" style="height:32px;" type="button" title="Fetch latest 330+ OpenCode providers &amp; models from models.dev">
                 <svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
                 Sync models.dev
@@ -4266,14 +4268,58 @@ const PROV_CODES = {
   github: "GH", huggingface: "HF", sambanova: "SN", hyperbolic: "HY",
   nebius: "NB", novita: "NV", venice: "VN", moonshot: "MS"
 };
+let provOnlyConfigured = localStorage.getItem("pc_prov_only_configured") === "1";
+let modelTierMode = localStorage.getItem("pc_model_tier") || "latest"; // "latest" | "all"
+function isLegacyCatalogModel(id) {
+  const s = String(id || "").toLowerCase();
+  return (
+    /gemini-2\./.test(s) ||
+    /gpt-4(?!\.5)/.test(s) ||
+    /gpt-3\./.test(s) ||
+    /claude-(3-|4-0|4-1|4-5)/.test(s) ||
+    /grok-3\b/.test(s) ||
+    /2411\b|2503\b/.test(s) ||
+    /embedding-001$/.test(s)
+  );
+}
+function filterModelsForTier(list) {
+  if (modelTierMode === "all" || !Array.isArray(list)) return list || [];
+  const kept = list.filter((item) => !isLegacyCatalogModel(typeof item === "string" ? item : item.id));
+  return kept.length ? kept : list;
+}
+function syncProviderFilterButtons() {
+  const cfgBtn = $("prov-only-configured-btn");
+  if (cfgBtn) {
+    cfgBtn.classList.toggle("accent", provOnlyConfigured);
+    cfgBtn.classList.toggle("secondary", !provOnlyConfigured);
+  }
+  const tierBtn = $("model-tier-toggle-btn");
+  if (tierBtn) {
+    tierBtn.textContent = modelTierMode === "all" ? "Modelle: Alle" : "Modelle: Neueste";
+  }
+}
+$("prov-only-configured-btn")?.addEventListener("click", () => {
+  provOnlyConfigured = !provOnlyConfigured;
+  localStorage.setItem("pc_prov_only_configured", provOnlyConfigured ? "1" : "0");
+  syncProviderFilterButtons();
+  renderProvidersGrid();
+});
+$("model-tier-toggle-btn")?.addEventListener("click", () => {
+  modelTierMode = modelTierMode === "all" ? "latest" : "all";
+  localStorage.setItem("pc_model_tier", modelTierMode);
+  syncProviderFilterButtons();
+  void loadProviders();
+});
 function renderProvidersGrid() {
+  syncProviderFilterButtons();
   const grid = $("providers-grid"); if (!grid) return;
   const q = ($("prov-filter")?.value || "").trim().toLowerCase();
   grid.innerHTML = "";
   for (const p of providersCache) {
+    const isConnected = p.active || p.status === "saved" || p.status === "env" || p.status === "local" || p.status === "oauth";
+    if (provOnlyConfigured && !isConnected) continue;
     if (q && !p.id.toLowerCase().includes(q) && !p.name.toLowerCase().includes(q)) continue;
     const row = document.createElement("div");
-    const isConnected = p.active || p.status === "saved" || p.status === "env" || p.status === "local" || p.status === "oauth";
     const statusHtml = isConnected
       ? `<span class="meta-pill ok" style="justify-self:end;"><span class="status-pill-dot on"></span>${escapeHtml(p.status)}</span>`
       : `<span style="justify-self:end;"></span>`;
@@ -4294,10 +4340,10 @@ function renderProvidersGrid() {
       if ($("prov-region")) $("prov-region").value = p.region || "";
       $("prov-status").textContent = p.note || "";
 
-      // Populate curated model picker with pretty names + reasoning indicators
+      // Populate curated model picker with pretty names + reasoning indicators (respects Neueste/Alle toggle)
       const mp = $("prov-model-picker");
       if (mp) {
-        const infos = p.models_info || [];
+        const infos = filterModelsForTier(p.models_info || []);
         if (infos.length > 0) {
           mp.style.display = "block";
           mp.innerHTML = infos.map((m) => {

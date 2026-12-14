@@ -2481,6 +2481,7 @@ async fn remote_stream(
                     "[attachment: {} ({mime_type})]",
                     filename.as_deref().unwrap_or("file")
                 ))),
+                ContentPart::ThoughtSignature { .. } => None,
             };
             if let Some(ev) = ev {
                 let _ = tx.try_send(ev);

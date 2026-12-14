@@ -50,6 +50,16 @@ pub enum ContentPart {
         /// Reasoning text (may be empty for signed blocks).
         text: String,
     },
+    /// Opaque provider thought signature (e.g. Gemini 3/4 `thoughtSignature`),
+    /// preserved across turns and re-attached to its exact `functionCall` or text/thought part.
+    ThoughtSignature {
+        /// Base64/opaque signature string returned by the provider.
+        signature: String,
+        /// When `Some(id)`, binds this signature to the matching `ContentPart::ToolCall { id }`.
+        /// When `None`, binds to the preceding text/thought part in the same assistant turn.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+    },
     /// Native multimodal binary attachment (image, PDF, audio, or video) passed directly
     /// to capable providers (`inlineData`, `image`/`document`, `image_url`, `input_image`/`input_file`).
     Media {

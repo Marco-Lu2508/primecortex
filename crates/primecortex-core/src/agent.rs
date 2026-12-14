@@ -5419,6 +5419,7 @@ impl Agent {
             };
             let mut turn_text = String::new();
             let mut calls: Vec<ToolCall> = Vec::new();
+            let mut thought_signatures: Vec<(String, Option<String>)> = Vec::new();
             let mut finish_reason = String::new();
             let mut saw_done = false;
             // Per-step token counts from this step's `Done` event
@@ -5476,6 +5477,12 @@ impl Agent {
                         if let Some(observer) = &self.observer {
                             observer.on_thinking_delta(&t);
                         }
+                    }
+                    ProviderEvent::ThoughtSignature {
+                        signature,
+                        tool_call_id,
+                    } => {
+                        thought_signatures.push((signature, tool_call_id));
                     }
                     ProviderEvent::ToolCall(c) => {
                         let call = ToolCall {
@@ -5635,6 +5642,12 @@ impl Agent {
                     id: c.id.clone(),
                     name: c.name.clone(),
                     arguments: c.arguments.clone(),
+                });
+            }
+            for (signature, tool_call_id) in thought_signatures {
+                assistant_parts.push(ContentPart::ThoughtSignature {
+                    signature,
+                    tool_call_id,
                 });
             }
             if !assistant_parts.is_empty() {
@@ -7379,6 +7392,7 @@ impl Agent {
                     }
                 }
                 ProviderEvent::ToolCall(_)
+                | ProviderEvent::ThoughtSignature { .. }
                 | ProviderEvent::Done { .. }
                 | ProviderEvent::CacheUsage { .. } => {}
             }

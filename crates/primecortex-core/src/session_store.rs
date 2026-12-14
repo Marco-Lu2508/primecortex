@@ -2178,6 +2178,7 @@ fn message_search_text(message: &Message) -> String {
                 out.push_str(mime_type);
                 out.push('\n');
             }
+            ContentPart::ThoughtSignature { .. } => {}
         }
     }
     out

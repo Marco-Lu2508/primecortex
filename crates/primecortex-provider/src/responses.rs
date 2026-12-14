@@ -247,7 +247,7 @@ fn message_to_input(m: &Message) -> Vec<serde_json::Value> {
                     "output": content.to_string(),
                 }));
             }
-            ContentPart::Thinking { .. } => {}
+            ContentPart::Thinking { .. } | ContentPart::ThoughtSignature { .. } => {}
         }
     }
     if !media_blocks.is_empty() {

@@ -365,7 +365,9 @@ fn message_to_wire(m: &Message) -> Option<serde_json::Value> {
                                 .push(serde_json::json!({ "type": "thinking", "thinking": text }));
                         }
                     }
-                    ContentPart::ToolResult { .. } | ContentPart::Media { .. } => {}
+                    ContentPart::ToolResult { .. }
+                    | ContentPart::Media { .. }
+                    | ContentPart::ThoughtSignature { .. } => {}
                 }
             }
             if blocks.is_empty() {

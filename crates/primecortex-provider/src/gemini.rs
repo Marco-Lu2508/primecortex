@@ -196,11 +196,7 @@ impl GeminiProvider {
         if let Some(max) = req.max_tokens {
             gen_cfg.insert("maxOutputTokens".to_owned(), serde_json::json!(max));
         }
-        if let Some(budget) = gemini_thinking_budget(&req.reasoning_effort) {
-            let mut tc = serde_json::json!({ "thinkingBudget": budget });
-            if budget > 0 {
-                tc["includeThoughts"] = serde_json::json!(true);
-            }
+        if let Some(tc) = gemini_thinking_config(&self.cfg.model, &req.reasoning_effort) {
             gen_cfg.insert("thinkingConfig".to_owned(), tc);
         }
         if !gen_cfg.is_empty() {
@@ -239,7 +235,61 @@ impl GeminiProvider {
     }
 }
 
-/// Map a normalized `reasoning_effort` label into Gemini `thinkingBudget` tokens.
+/// Returns `true` when `model` is a Gemini 3.x/4.x+ generation model that expects
+/// `thinkingConfig.thinkingLevel` (`minimal` | `low` | `medium` | `high`) instead of `thinkingBudget`.
+#[must_use]
+pub(crate) fn is_gemini_3_or_newer(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let bare = lower
+        .strip_prefix("publishers/google/models/")
+        .or_else(|| lower.strip_prefix("google/"))
+        .unwrap_or(&lower);
+    if bare.starts_with("gemini-omni") || bare.starts_with("gemini-nano-banana") {
+        return true;
+    }
+    if let Some(rest) = bare.strip_prefix("gemini-") {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(major) = digits.parse::<u32>() {
+            return major >= 3;
+        }
+    }
+    false
+}
+
+/// Build the Gemini `generationConfig.thinkingConfig` object for `model` and `reasoning_effort`.
+///
+/// - Gemini 3/4+: uses `thinkingLevel` (`minimal` | `low` | `medium` | `high`) + `includeThoughts`.
+/// - Gemini 2.5 (fallback): uses `thinkingBudget` tokens.
+#[must_use]
+pub(crate) fn gemini_thinking_config(model: &str, effort: &str) -> Option<serde_json::Value> {
+    let e = effort.trim().to_ascii_lowercase();
+    if e.is_empty() {
+        return None;
+    }
+    if is_gemini_3_or_newer(model) {
+        let (level, include_thoughts) = match e.as_str() {
+            "none" | "off" => ("minimal", false),
+            "minimal" => ("minimal", true),
+            "low" => ("low", true),
+            "medium" | "standard" => ("medium", true),
+            "high" | "xhigh" | "max" | "on" => ("high", true),
+            _ => ("medium", true),
+        };
+        let mut tc = serde_json::json!({ "thinkingLevel": level });
+        if include_thoughts {
+            tc["includeThoughts"] = serde_json::json!(true);
+        }
+        return Some(tc);
+    }
+    let budget = gemini_thinking_budget(&e)?;
+    let mut tc = serde_json::json!({ "thinkingBudget": budget });
+    if budget > 0 {
+        tc["includeThoughts"] = serde_json::json!(true);
+    }
+    Some(tc)
+}
+
+/// Map a normalized `reasoning_effort` label into Gemini 2.5 `thinkingBudget` tokens.
 /// Returns `None` when empty (provider default); `Some(0)` when explicitly `off`/`none`.
 fn gemini_thinking_budget(effort: &str) -> Option<u32> {
     let e = effort.trim().to_ascii_lowercase();
@@ -281,15 +331,24 @@ fn object_or_wrapped(value: &serde_json::Value) -> serde_json::Value {
 
 /// Map one internal message to a Gemini `contents` entry. Assistant
 /// turns are role `model`; tool results become `user` turns carrying
-/// `functionResponse` parts. Thinking parts are dropped (Gemini
-/// thought signatures do not round-trip through this internal model,
-/// same choice as the Responses wire).
-fn message_to_wire(m: &Message) -> Option<serde_json::Value> {
+/// `functionResponse` parts. Gemini 3/4 `thoughtSignature` entries are
+/// re-attached to their exact `functionCall` or text/thought part.
+pub(crate) fn message_to_wire(m: &Message) -> Option<serde_json::Value> {
     let role = match m.role {
         Role::User | Role::Tool => "user",
         Role::Assistant => "model",
         Role::System => return None,
     };
+    let mut sig_by_call: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for part in &m.content {
+        if let ContentPart::ThoughtSignature {
+            signature,
+            tool_call_id: Some(cid),
+        } = part
+        {
+            sig_by_call.insert(cid.as_str(), signature.as_str());
+        }
+    }
     let mut parts: Vec<serde_json::Value> = Vec::new();
     for part in &m.content {
         match part {
@@ -297,14 +356,20 @@ fn message_to_wire(m: &Message) -> Option<serde_json::Value> {
                 parts.push(serde_json::json!({ "text": text }));
             }
             ContentPart::ToolCall {
-                name, arguments, ..
+                id,
+                name,
+                arguments,
             } => {
-                parts.push(serde_json::json!({
+                let mut fc_part = serde_json::json!({
                     "functionCall": {
                         "name": name,
                         "args": object_or_wrapped(arguments),
                     },
-                }));
+                });
+                if let Some(sig) = sig_by_call.get(id.as_str()) {
+                    fc_part["thoughtSignature"] = serde_json::json!(sig);
+                }
+                parts.push(fc_part);
             }
             ContentPart::ToolResult {
                 tool_call_id,
@@ -333,6 +398,27 @@ fn message_to_wire(m: &Message) -> Option<serde_json::Value> {
                 }));
             }
             ContentPart::Thinking { .. } => {}
+            ContentPart::ThoughtSignature {
+                signature,
+                tool_call_id: None,
+            } => {
+                if let Some(last) = parts.last_mut()
+                    && last.get("text").is_some()
+                    && last.get("thoughtSignature").is_none()
+                {
+                    last["thoughtSignature"] = serde_json::json!(signature);
+                } else {
+                    parts.push(serde_json::json!({
+                        "thought": true,
+                        "text": "",
+                        "thoughtSignature": signature,
+                    }));
+                }
+            }
+            ContentPart::ThoughtSignature {
+                tool_call_id: Some(_),
+                ..
+            } => {}
         }
     }
     if parts.is_empty() {
@@ -376,6 +462,12 @@ fn parse_chunk(payload: &serde_json::Value, state: &mut GeminiState) -> Vec<Resu
         .and_then(|p| p.as_array())
     {
         for part in parts {
+            let part_sig = part
+                .get("thoughtSignature")
+                .or_else(|| part.get("thought_signature"))
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
             if let Some(call) = part.get("functionCall") {
                 let id = match call.get("id").and_then(|i| i.as_str()) {
                     Some(id) if !id.is_empty() => id.to_owned(),
@@ -389,32 +481,39 @@ fn parse_chunk(payload: &serde_json::Value, state: &mut GeminiState) -> Vec<Resu
                     .and_then(|n| n.as_str())
                     .unwrap_or_default()
                     .to_owned();
-                // `args` arrives already parsed (or absent for a
-                // no-argument call): absent/null is a legitimate empty
-                // call, never a fabricated null or a malformed marker.
                 let arguments = match call.get("args") {
                     Some(v) if !v.is_null() => v.clone(),
                     _ => serde_json::json!({}),
                 };
                 if !name.is_empty() {
                     events.push(Ok(ProviderEvent::ToolCall(ToolCallRequest {
-                        id,
+                        id: id.clone(),
                         name,
                         arguments,
                     })));
+                    if let Some(signature) = part_sig {
+                        events.push(Ok(ProviderEvent::ThoughtSignature {
+                            signature,
+                            tool_call_id: Some(id),
+                        }));
+                    }
                 }
                 continue;
             }
-            let Some(text) = part.get("text").and_then(|t| t.as_str()) else {
-                continue;
-            };
-            if text.is_empty() {
-                continue;
+            if let Some(text) = part.get("text").and_then(|t| t.as_str())
+                && !text.is_empty()
+            {
+                if part.get("thought").and_then(|t| t.as_bool()) == Some(true) {
+                    events.push(Ok(ProviderEvent::ThinkingDelta(text.to_owned())));
+                } else {
+                    events.push(Ok(ProviderEvent::TextDelta(text.to_owned())));
+                }
             }
-            if part.get("thought").and_then(|t| t.as_bool()) == Some(true) {
-                events.push(Ok(ProviderEvent::ThinkingDelta(text.to_owned())));
-            } else {
-                events.push(Ok(ProviderEvent::TextDelta(text.to_owned())));
+            if let Some(signature) = part_sig {
+                events.push(Ok(ProviderEvent::ThoughtSignature {
+                    signature,
+                    tool_call_id: None,
+                }));
             }
         }
     }
@@ -425,6 +524,12 @@ fn parse_chunk(payload: &serde_json::Value, state: &mut GeminiState) -> Vec<Resu
     {
         state.done_sent = true;
         let usage = payload.get("usageMetadata");
+        if let Some(cached) = usage_u32(usage, "cachedContentTokenCount") {
+            events.push(Ok(ProviderEvent::CacheUsage {
+                cache_read_input_tokens: Some(cached),
+                cache_creation_input_tokens: None,
+            }));
+        }
         events.push(Ok(ProviderEvent::Done {
             finish_reason: canonical_finish_reason(finish),
             prompt_tokens: usage_u32(usage, "promptTokenCount"),

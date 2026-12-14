@@ -45,19 +45,44 @@ pub enum VertexWire {
     /// Google Gemini models (`publishers/google/models/{model}:streamGenerateContent?alt=sse`).
     #[default]
     Gemini,
-    /// OpenAI-compatible partner models (`/endpoints/openapi/chat/completions`).
+    /// OpenAI-compatible partner & MaaS models (`/endpoints/openapi/chat/completions`).
     OpenAiPartner,
     /// Anthropic Claude models on Vertex (`publishers/anthropic/models/{model}:streamRawPredict`).
     AnthropicClaude,
+    /// Mistral models on Vertex (`publishers/mistralai/models/{bare}:streamRawPredict` with OpenAI body & bare model ID).
+    MistralRawPredict,
+    /// Meta Muse Responses models on Vertex (`/publishers/meta/v1/responses`).
+    MetaMuseResponses,
+}
+
+/// Resolve the Vertex AI API hostname for a region or multi-region endpoint.
+///
+/// - `"global"` → `aiplatform.googleapis.com`
+/// - `"eu"` → `aiplatform.eu.rep.googleapis.com`
+/// - `"us"` → `aiplatform.us.rep.googleapis.com`
+/// - regional (e.g. `"europe-west4"`, `"us-central1"`) → `{region}-aiplatform.googleapis.com`
+#[must_use]
+pub fn vertex_host_for_location(location: &str) -> String {
+    let loc = location.trim();
+    if loc.eq_ignore_ascii_case("global") || loc.is_empty() {
+        "aiplatform.googleapis.com".to_owned()
+    } else if loc.eq_ignore_ascii_case("eu") {
+        "aiplatform.eu.rep.googleapis.com".to_owned()
+    } else if loc.eq_ignore_ascii_case("us") {
+        "aiplatform.us.rep.googleapis.com".to_owned()
+    } else {
+        format!("{loc}-aiplatform.googleapis.com")
+    }
 }
 
 impl VertexWire {
     /// Infer the right Vertex wire from a model identifier when not explicitly overridden.
     ///
+    /// - `claude*` / `anthropic/*` / `publishers/anthropic/*` → `AnthropicClaude`
+    /// - `mistral*` / `codestral*` / `ministral*` / `mixtral*` / `publishers/mistralai/*` → `MistralRawPredict`
+    /// - `meta/muse-*` / `muse-*` → `MetaMuseResponses` (unless `VERTEX_MUSE_WIRE=openapi`)
     /// - `gemini*` / `google/gemini*` / `publishers/google/models/*` → `Gemini`
-    /// - `claude*` / `anthropic/*` / `publishers/anthropic/models/*` → `AnthropicClaude`
-    /// - OpenAI/ChatGPT (`openai/*`, `gpt-*`, `chatgpt-*`, `o1..o9`) & MaaS (`meta/*`, `deepseek-ai/*`,
-    ///   `mistralai/*`, `qwen/*`, `kimi*`, `*-maas`, etc.) → `OpenAiPartner`
+    /// - xAI Grok, DeepSeek, GLM, Gemma-MaaS, Llama, OpenAI-on-Vertex (`gpt-*`, `openai/*`) → `OpenAiPartner`
     #[must_use]
     pub fn infer_for_model(model: &str) -> Self {
         let lower = model.trim().to_ascii_lowercase();
@@ -66,6 +91,23 @@ impl VertexWire {
             || lower.starts_with("publishers/anthropic/")
         {
             Self::AnthropicClaude
+        } else if lower.starts_with("mistralai/")
+            || lower.starts_with("publishers/mistralai/")
+            || lower.starts_with("mistral-")
+            || lower.starts_with("codestral")
+            || lower.starts_with("ministral")
+            || lower.starts_with("mixtral")
+        {
+            Self::MistralRawPredict
+        } else if lower.starts_with("meta/muse-") || lower.starts_with("muse-") {
+            if std::env::var("VERTEX_MUSE_WIRE")
+                .map(|v| v.trim().eq_ignore_ascii_case("openapi"))
+                .unwrap_or(false)
+            {
+                Self::OpenAiPartner
+            } else {
+                Self::MetaMuseResponses
+            }
         } else if lower.starts_with("gemini")
             || lower.starts_with("google/gemini")
             || lower.starts_with("publishers/google/models/gemini")
@@ -226,13 +268,7 @@ impl VertexConfig {
     pub fn endpoint_url(&self) -> String {
         let base = match &self.endpoint_override {
             Some(ov) if !ov.trim().is_empty() => ov.trim().trim_end_matches('/').to_owned(),
-            _ => {
-                if self.location.eq_ignore_ascii_case("global") {
-                    "https://aiplatform.googleapis.com".to_owned()
-                } else {
-                    format!("https://{}-aiplatform.googleapis.com", self.location.trim())
-                }
-            }
+            _ => format!("https://{}", vertex_host_for_location(&self.location)),
         };
         let ver = if self.api_version.trim().is_empty() {
             DEFAULT_VERTEX_API_VERSION
@@ -266,8 +302,25 @@ impl VertexConfig {
                     "{base}/{ver}/projects/{proj}/locations/{loc}/publishers/anthropic/models/{short}:streamRawPredict"
                 )
             }
+            VertexWire::MistralRawPredict => {
+                let bare = strip_mistral_prefix(model);
+                format!(
+                    "{base}/{ver}/projects/{proj}/locations/{loc}/publishers/mistralai/models/{bare}:streamRawPredict"
+                )
+            }
+            VertexWire::MetaMuseResponses => {
+                format!("{base}/{ver}/projects/{proj}/locations/{loc}/publishers/meta/v1/responses")
+            }
         }
     }
+}
+
+fn strip_mistral_prefix(model: &str) -> &str {
+    model
+        .trim()
+        .strip_prefix("publishers/mistralai/models/")
+        .or_else(|| model.trim().strip_prefix("mistralai/"))
+        .unwrap_or_else(|| model.trim())
 }
 
 #[derive(Debug, Clone)]
@@ -383,6 +436,8 @@ impl VertexProvider {
             VertexWire::Gemini => self.build_gemini_body(req),
             VertexWire::OpenAiPartner => self.build_openai_partner_body(req),
             VertexWire::AnthropicClaude => self.build_anthropic_vertex_body(req),
+            VertexWire::MistralRawPredict => self.build_mistral_raw_predict_body(req),
+            VertexWire::MetaMuseResponses => self.build_meta_muse_responses_body(req),
         }
     }
 
@@ -401,7 +456,7 @@ impl VertexProvider {
                 }
                 continue;
             }
-            if let Some(w) = message_to_gemini_wire(m) {
+            if let Some(w) = crate::gemini::message_to_wire(m) {
                 contents.push(w);
             }
         }
@@ -429,11 +484,9 @@ impl VertexProvider {
         if let Some(max) = req.max_tokens {
             gen_cfg.insert("maxOutputTokens".into(), serde_json::json!(max));
         }
-        if let Some(budget) = effort_to_budget(&req.reasoning_effort) {
-            let mut tc = serde_json::json!({ "thinkingBudget": budget });
-            if budget > 0 {
-                tc["includeThoughts"] = serde_json::json!(true);
-            }
+        if let Some(tc) =
+            crate::gemini::gemini_thinking_config(&self.cfg.model, &req.reasoning_effort)
+        {
             gen_cfg.insert("thinkingConfig".into(), tc);
         }
         if !gen_cfg.is_empty() {
@@ -441,6 +494,90 @@ impl VertexProvider {
         }
         if !self.cfg.labels.is_empty() {
             body["labels"] = serde_json::json!(self.cfg.labels);
+        }
+        body
+    }
+
+    fn build_mistral_raw_predict_body(&self, req: &CompletionRequest) -> serde_json::Value {
+        let mut messages = Vec::new();
+        if !req.system.is_empty() {
+            messages.push(serde_json::json!({ "role": "system", "content": req.system }));
+        }
+        for m in &req.messages {
+            messages.extend(message_to_openai_wire(m));
+        }
+        let mut body = serde_json::json!({
+            "model": strip_mistral_prefix(&self.cfg.model),
+            "messages": messages,
+            "stream": true,
+        });
+        if !req.tools.is_empty() {
+            let tools: Vec<serde_json::Value> = req
+                .tools
+                .iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "type": "function",
+                        "function": {
+                            "name": t.name,
+                            "description": t.description,
+                            "parameters": t.parameters,
+                        }
+                    })
+                })
+                .collect();
+            body["tools"] = serde_json::json!(tools);
+        }
+        if let Some(max) = req.max_tokens {
+            body["max_tokens"] = serde_json::json!(max);
+        }
+        body
+    }
+
+    fn build_meta_muse_responses_body(&self, req: &CompletionRequest) -> serde_json::Value {
+        let mut input_items = Vec::new();
+        for m in &req.messages {
+            input_items.extend(message_to_responses_wire(m));
+        }
+        let model_id = if self.cfg.model.trim().contains('/') {
+            self.cfg.model.trim().to_owned()
+        } else {
+            format!("meta/{}", self.cfg.model.trim())
+        };
+        let mut body = serde_json::json!({
+            "model": model_id,
+            "input": input_items,
+            "stream": true,
+        });
+        if !req.system.is_empty() {
+            body["instructions"] = serde_json::json!(req.system);
+        }
+        if !req.tools.is_empty() {
+            let tools: Vec<serde_json::Value> = req
+                .tools
+                .iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "type": "function",
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters,
+                    })
+                })
+                .collect();
+            body["tools"] = serde_json::json!(tools);
+        }
+        if !req.reasoning_effort.is_empty()
+            && req.reasoning_effort != "none"
+            && req.reasoning_effort != "off"
+        {
+            body["reasoning"] = serde_json::json!({
+                "effort": req.reasoning_effort,
+                "summary": "auto",
+            });
+        }
+        if let Some(max) = req.max_tokens {
+            body["max_output_tokens"] = serde_json::json!(max);
         }
         body
     }
@@ -638,10 +775,14 @@ struct VertexPartialTool {
 
 struct VertexStreamState {
     wire: VertexWire,
+    next_call_id: u64,
     partner_tools: BTreeMap<usize, VertexPartialTool>,
     anthropic_tools: BTreeMap<usize, VertexPartialTool>,
+    responses_tools: BTreeMap<String, VertexPartialTool>,
     prompt_tokens: Option<u32>,
     completion_tokens: Option<u32>,
+    cache_read_tokens: Option<u32>,
+    cache_creation_tokens: Option<u32>,
     finish_reason: String,
     done_emitted: bool,
 }
@@ -650,10 +791,14 @@ impl VertexStreamState {
     fn new(wire: VertexWire) -> Self {
         Self {
             wire,
+            next_call_id: 0,
             partner_tools: BTreeMap::new(),
             anthropic_tools: BTreeMap::new(),
+            responses_tools: BTreeMap::new(),
             prompt_tokens: None,
             completion_tokens: None,
+            cache_read_tokens: None,
+            cache_creation_tokens: None,
             finish_reason: "stop".to_owned(),
             done_emitted: false,
         }
@@ -676,35 +821,77 @@ impl VertexStreamState {
                     if let Some(c) = u.get("candidatesTokenCount").and_then(|x| x.as_u64()) {
                         self.completion_tokens = u32::try_from(c).ok();
                     }
+                    if let Some(cr) = u.get("cachedContentTokenCount").and_then(|x| x.as_u64()) {
+                        self.cache_read_tokens = u32::try_from(cr).ok();
+                    }
+                }
+                if let Some(fr) = v
+                    .pointer("/candidates/0/finishReason")
+                    .and_then(|x| x.as_str())
+                {
+                    self.finish_reason = crate::canonical_finish_reason(fr);
                 }
                 if let Some(parts) = v
                     .pointer("/candidates/0/content/parts")
                     .and_then(|x| x.as_array())
                 {
                     for p in parts {
-                        if let Some(text) = p.get("text").and_then(|x| x.as_str()) {
-                            if p.get("thought").and_then(|x| x.as_bool()) == Some(true) {
-                                out.push_back(ProviderEvent::ThinkingDelta(text.to_owned()));
-                            } else if !text.is_empty() {
-                                out.push_back(ProviderEvent::TextDelta(text.to_owned()));
-                            }
-                        } else if let Some(fc) = p.get("functionCall")
+                        let sig = p
+                            .get("thoughtSignature")
+                            .or_else(|| p.get("thought_signature"))
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        if let Some(fc) = p.get("functionCall")
                             && let Some(name) = fc.get("name").and_then(|x| x.as_str())
                         {
+                            let id = fc
+                                .get("id")
+                                .and_then(|x| x.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                                .unwrap_or_else(|| {
+                                    self.next_call_id += 1;
+                                    format!("vc_{name}_{}", self.next_call_id)
+                                });
                             let args = fc
                                 .get("args")
                                 .cloned()
                                 .unwrap_or_else(|| serde_json::json!({}));
                             out.push_back(ProviderEvent::ToolCall(ToolCallRequest {
-                                id: format!("vc_{name}"),
+                                id: id.clone(),
                                 name: name.to_owned(),
                                 arguments: args,
                             }));
+                            if let Some(signature) = sig {
+                                out.push_back(ProviderEvent::ThoughtSignature {
+                                    signature,
+                                    tool_call_id: Some(id),
+                                });
+                            }
+                        } else {
+                            if let Some(text) = p.get("text").and_then(|x| x.as_str()) {
+                                if p.get("thought").and_then(|x| x.as_bool()) == Some(true) {
+                                    if !text.is_empty() {
+                                        out.push_back(ProviderEvent::ThinkingDelta(
+                                            text.to_owned(),
+                                        ));
+                                    }
+                                } else if !text.is_empty() {
+                                    out.push_back(ProviderEvent::TextDelta(text.to_owned()));
+                                }
+                            }
+                            if let Some(signature) = sig {
+                                out.push_back(ProviderEvent::ThoughtSignature {
+                                    signature,
+                                    tool_call_id: None,
+                                });
+                            }
                         }
                     }
                 }
             }
-            VertexWire::OpenAiPartner => {
+            VertexWire::OpenAiPartner | VertexWire::MistralRawPredict => {
                 if let Some(u) = v.get("usage") {
                     if let Some(p) = u.get("prompt_tokens").and_then(|x| x.as_u64()) {
                         self.prompt_tokens = u32::try_from(p).ok();
@@ -712,12 +899,18 @@ impl VertexStreamState {
                     if let Some(c) = u.get("completion_tokens").and_then(|x| x.as_u64()) {
                         self.completion_tokens = u32::try_from(c).ok();
                     }
+                    if let Some(cr) = u
+                        .pointer("/prompt_tokens_details/cached_tokens")
+                        .and_then(|x| x.as_u64())
+                    {
+                        self.cache_read_tokens = u32::try_from(cr).ok();
+                    }
                 }
                 if let Some(fr) = v
                     .pointer("/choices/0/finish_reason")
                     .and_then(|x| x.as_str())
                 {
-                    self.finish_reason = fr.to_owned();
+                    self.finish_reason = crate::canonical_finish_reason(fr);
                 }
                 if let Some(delta) = v.pointer("/choices/0/delta") {
                     if let Some(r) = delta
@@ -758,6 +951,108 @@ impl VertexStreamState {
                     }
                 }
             }
+            VertexWire::MetaMuseResponses => match v.get("type").and_then(|x| x.as_str()) {
+                Some("response.output_text.delta") => {
+                    if let Some(d) = v.get("delta").and_then(|x| x.as_str())
+                        && !d.is_empty()
+                    {
+                        out.push_back(ProviderEvent::TextDelta(d.to_owned()));
+                    }
+                }
+                Some("response.reasoning_summary_text.delta" | "response.reasoning_text.delta") => {
+                    if let Some(d) = v.get("delta").and_then(|x| x.as_str())
+                        && !d.is_empty()
+                    {
+                        out.push_back(ProviderEvent::ThinkingDelta(d.to_owned()));
+                    }
+                }
+                Some("response.output_item.added") => {
+                    if let Some(item) = v.get("item")
+                        && item.get("type").and_then(|x| x.as_str()) == Some("function_call")
+                    {
+                        let item_id = item
+                            .get("id")
+                            .or_else(|| item.get("call_id"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("muse_fc")
+                            .to_owned();
+                        let call_id = item
+                            .get("call_id")
+                            .or_else(|| item.get("id"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or(&item_id)
+                            .to_owned();
+                        let name = item
+                            .get("name")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_owned();
+                        self.responses_tools.insert(
+                            item_id,
+                            VertexPartialTool {
+                                id: call_id,
+                                name,
+                                args: String::new(),
+                            },
+                        );
+                    }
+                }
+                Some("response.function_call_arguments.delta") => {
+                    let key = v
+                        .get("item_id")
+                        .or_else(|| v.get("call_id"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("muse_fc")
+                        .to_owned();
+                    if let Some(frag) = v.get("delta").and_then(|x| x.as_str()) {
+                        self.responses_tools
+                            .entry(key)
+                            .or_default()
+                            .args
+                            .push_str(frag);
+                    }
+                }
+                Some("response.function_call_arguments.done") => {
+                    let key = v
+                        .get("item_id")
+                        .or_else(|| v.get("call_id"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("muse_fc")
+                        .to_owned();
+                    if let Some(mut tc) = self.responses_tools.remove(&key) {
+                        if let Some(full) = v.get("arguments").and_then(|x| x.as_str())
+                            && !full.is_empty()
+                        {
+                            tc.args = full.to_owned();
+                        }
+                        if !tc.name.is_empty() {
+                            let arguments = crate::parse_tool_arguments(&tc.args);
+                            out.push_back(ProviderEvent::ToolCall(ToolCallRequest {
+                                id: tc.id,
+                                name: tc.name,
+                                arguments,
+                            }));
+                        }
+                    }
+                }
+                Some("response.completed") => {
+                    if let Some(u) = v.pointer("/response/usage") {
+                        if let Some(p) = u.get("input_tokens").and_then(|x| x.as_u64()) {
+                            self.prompt_tokens = u32::try_from(p).ok();
+                        }
+                        if let Some(c) = u.get("output_tokens").and_then(|x| x.as_u64()) {
+                            self.completion_tokens = u32::try_from(c).ok();
+                        }
+                        if let Some(cr) = u
+                            .pointer("/input_tokens_details/cached_tokens")
+                            .and_then(|x| x.as_u64())
+                        {
+                            self.cache_read_tokens = u32::try_from(cr).ok();
+                        }
+                    }
+                }
+                _ => {}
+            },
             VertexWire::AnthropicClaude => match v.get("type").and_then(|x| x.as_str()) {
                 Some("message_start") => {
                     if let Some(p) = v
@@ -765,6 +1060,18 @@ impl VertexStreamState {
                         .and_then(|x| x.as_u64())
                     {
                         self.prompt_tokens = u32::try_from(p).ok();
+                    }
+                    if let Some(cr) = v
+                        .pointer("/message/usage/cache_read_input_tokens")
+                        .and_then(|x| x.as_u64())
+                    {
+                        self.cache_read_tokens = u32::try_from(cr).ok();
+                    }
+                    if let Some(cc) = v
+                        .pointer("/message/usage/cache_creation_input_tokens")
+                        .and_then(|x| x.as_u64())
+                    {
+                        self.cache_creation_tokens = u32::try_from(cc).ok();
                     }
                 }
                 Some("content_block_start") => {
@@ -877,6 +1184,22 @@ impl VertexStreamState {
                 }));
             }
         }
+        for (_, tc) in std::mem::take(&mut self.responses_tools) {
+            if !tc.name.is_empty() {
+                let arguments = crate::parse_tool_arguments(&tc.args);
+                out.push_back(ProviderEvent::ToolCall(ToolCallRequest {
+                    id: tc.id,
+                    name: tc.name,
+                    arguments,
+                }));
+            }
+        }
+        if self.cache_read_tokens.is_some() || self.cache_creation_tokens.is_some() {
+            out.push_back(ProviderEvent::CacheUsage {
+                cache_read_input_tokens: self.cache_read_tokens,
+                cache_creation_input_tokens: self.cache_creation_tokens,
+            });
+        }
         out.push_back(ProviderEvent::Done {
             finish_reason: self.finish_reason.clone(),
             prompt_tokens: self.prompt_tokens,
@@ -970,75 +1293,127 @@ async fn parse_google_token_response(resp: reqwest::Response) -> Result<(String,
     Ok((tok, ttl))
 }
 
-fn message_to_gemini_wire(m: &Message) -> Option<serde_json::Value> {
+fn message_to_responses_wire(m: &Message) -> Vec<serde_json::Value> {
     let role = match m.role {
-        Role::Assistant => "model",
         Role::User | Role::Tool => "user",
-        Role::System => return None,
+        Role::Assistant => "assistant",
+        Role::System => return Vec::new(),
     };
+    let mut items = Vec::new();
     let mut parts = Vec::new();
     for p in &m.content {
         match p {
             ContentPart::Text { text } if !text.is_empty() => {
-                parts.push(serde_json::json!({ "text": text }));
+                let kind = if role == "assistant" {
+                    "output_text"
+                } else {
+                    "input_text"
+                };
+                parts.push(serde_json::json!({ "type": kind, "text": text }));
             }
             ContentPart::Media {
                 mime_type,
                 data_base64,
-                ..
+                filename,
             } => {
-                parts.push(serde_json::json!({
-                    "inlineData": {
-                        "mimeType": mime_type,
-                        "data": data_base64,
-                    }
-                }));
+                if mime_type.starts_with("image/") {
+                    parts.push(serde_json::json!({
+                        "type": "input_image",
+                        "image_url": format!("data:{mime_type};base64,{data_base64}"),
+                    }));
+                } else if mime_type == "application/pdf" {
+                    parts.push(serde_json::json!({
+                        "type": "input_file",
+                        "filename": filename.as_deref().unwrap_or("document.pdf"),
+                        "file_data": format!("data:{mime_type};base64,{data_base64}"),
+                    }));
+                }
             }
             ContentPart::ToolCall {
-                name, arguments, ..
+                id,
+                name,
+                arguments,
             } => {
-                parts.push(serde_json::json!({
-                    "functionCall": { "name": name, "args": arguments }
+                items.push(serde_json::json!({
+                    "type": "function_call",
+                    "call_id": id,
+                    "name": name,
+                    "arguments": arguments.to_string(),
                 }));
             }
-            ContentPart::ToolResult { name, content, .. } => {
-                parts.push(serde_json::json!({
-                    "functionResponse": { "name": name, "response": { "result": content } }
+            ContentPart::ToolResult {
+                tool_call_id,
+                content,
+                ..
+            } => {
+                items.push(serde_json::json!({
+                    "type": "function_call_output",
+                    "call_id": tool_call_id,
+                    "output": content.to_string(),
                 }));
             }
             _ => {}
         }
     }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(serde_json::json!({ "role": role, "parts": parts }))
+    if !parts.is_empty() {
+        items.insert(
+            0,
+            serde_json::json!({ "type": "message", "role": role, "content": parts }),
+        );
     }
+    items
 }
 
 fn message_to_openai_wire(m: &Message) -> Vec<serde_json::Value> {
+    if m.role == Role::Tool {
+        return m
+            .content
+            .iter()
+            .filter_map(|p| match p {
+                ContentPart::ToolResult {
+                    tool_call_id,
+                    content,
+                    ..
+                } => Some(serde_json::json!({
+                    "role": "tool",
+                    "tool_call_id": tool_call_id,
+                    "content": content.to_string(),
+                })),
+                _ => None,
+            })
+            .collect();
+    }
     let role = match m.role {
         Role::System => "system",
         Role::User => "user",
         Role::Assistant => "assistant",
         Role::Tool => "tool",
     };
+    let mut tool_calls = Vec::new();
+    let mut text = String::new();
+    let mut arr = Vec::new();
     let has_media = m
         .content
         .iter()
         .any(|p| matches!(p, ContentPart::Media { .. }));
-    if !has_media {
-        let text = m.plain_text();
-        if text.is_empty() {
-            return Vec::new();
-        }
-        return vec![serde_json::json!({ "role": role, "content": text })];
-    }
-    let mut arr = Vec::new();
     for p in &m.content {
         match p {
-            ContentPart::Text { text } if !text.is_empty() => {
-                arr.push(serde_json::json!({ "type": "text", "text": text }));
+            ContentPart::Text { text: t } if !t.is_empty() => {
+                text.push_str(t);
+                if has_media {
+                    arr.push(serde_json::json!({ "type": "text", "text": t }));
+                }
+            }
+            ContentPart::ToolCall {
+                id,
+                name,
+                arguments,
+            } => {
+                tool_calls.push(serde_json::json!({
+                    "id": id,
+                    "type": "function",
+                    "function": { "name": name, "arguments": arguments.to_string() },
+                }));
             }
             ContentPart::Media {
                 mime_type,
@@ -1053,11 +1428,19 @@ fn message_to_openai_wire(m: &Message) -> Vec<serde_json::Value> {
             _ => {}
         }
     }
-    if arr.is_empty() {
-        Vec::new()
+    let mut msg = if has_media && !arr.is_empty() {
+        serde_json::json!({ "role": role, "content": arr })
+    } else if !text.is_empty() {
+        serde_json::json!({ "role": role, "content": text })
+    } else if !tool_calls.is_empty() {
+        serde_json::json!({ "role": role, "content": serde_json::Value::Null })
     } else {
-        vec![serde_json::json!({ "role": role, "content": arr })]
+        return Vec::new();
+    };
+    if !tool_calls.is_empty() {
+        msg["tool_calls"] = serde_json::json!(tool_calls);
     }
+    vec![msg]
 }
 
 fn message_to_anthropic_wire(m: &Message) -> Option<serde_json::Value> {
@@ -1282,6 +1665,206 @@ mod tests {
         assert_eq!(
             normalize_vertex_partner_model("meta/llama-4-maverick-17b-128e-instruct-maas"),
             "meta/llama-4-maverick-17b-128e-instruct-maas"
+        );
+
+        // Multi-region eu / us host routing + all 5 Vertex wires
+        assert_eq!(
+            vertex_host_for_location("eu"),
+            "aiplatform.eu.rep.googleapis.com"
+        );
+        assert_eq!(
+            vertex_host_for_location("us"),
+            "aiplatform.us.rep.googleapis.com"
+        );
+        assert_eq!(
+            mk("eu", "gemini-4-neon", VertexWire::Gemini, "").endpoint_url(),
+            "https://aiplatform.eu.rep.googleapis.com/v1beta1/projects/proj-1/locations/eu/publishers/google/models/gemini-4-neon:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(
+            VertexWire::infer_for_model("mistralai/mistral-medium-3"),
+            VertexWire::MistralRawPredict
+        );
+        assert_eq!(
+            VertexWire::infer_for_model("mistralai/codestral-2"),
+            VertexWire::MistralRawPredict
+        );
+        assert_eq!(
+            mk(
+                "europe-west4",
+                "mistralai/mistral-medium-3",
+                VertexWire::MistralRawPredict,
+                ""
+            )
+            .endpoint_url(),
+            "https://europe-west4-aiplatform.googleapis.com/v1beta1/projects/proj-1/locations/europe-west4/publishers/mistralai/models/mistral-medium-3:streamRawPredict"
+        );
+        assert_eq!(
+            VertexWire::infer_for_model("meta/muse-ember-1.1"),
+            VertexWire::MetaMuseResponses
+        );
+        assert_eq!(
+            mk(
+                "us-central1",
+                "meta/muse-wonder-1.0",
+                VertexWire::MetaMuseResponses,
+                ""
+            )
+            .endpoint_url(),
+            "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/proj-1/locations/us-central1/publishers/meta/v1/responses"
+        );
+    }
+
+    #[test]
+    fn gemini_3_and_4_thinking_level_thought_signature_and_cache_usage_roundtrip() {
+        // Gemini 4 uses thinkingLevel, Gemini 2.5 falls back to thinkingBudget
+        let gem4 = VertexProvider::new(VertexConfig {
+            project_id: "p".into(),
+            location: "eu".into(),
+            model: "gemini-4-neon".into(),
+            wire: VertexWire::Gemini,
+            auth: VertexAuth::StaticBearer("t".into()),
+            api_version: String::new(),
+            endpoint_override: None,
+            labels: BTreeMap::new(),
+            retry: RetryConfig::default(),
+        });
+        let req = CompletionRequest {
+            system: String::new(),
+            messages: vec![
+                Message::user("check status"),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![
+                        ContentPart::ToolCall {
+                            id: "call_1".into(),
+                            name: "fs.read".into(),
+                            arguments: serde_json::json!({"path": "Cargo.toml"}),
+                        },
+                        ContentPart::ThoughtSignature {
+                            signature: "SIG_ABC_123".into(),
+                            tool_call_id: Some("call_1".into()),
+                        },
+                    ],
+                },
+            ],
+            tools: vec![],
+            reasoning_effort: "high".into(),
+            max_tokens: Some(1024),
+            response_format: None,
+        };
+        let b4 = gem4.build_body(&req);
+        assert_eq!(
+            b4["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "high"
+        );
+        assert!(
+            b4["generationConfig"]["thinkingConfig"]
+                .get("thinkingBudget")
+                .is_none()
+        );
+        assert_eq!(
+            b4["contents"][1]["parts"][0]["thoughtSignature"],
+            "SIG_ABC_123"
+        );
+        assert_eq!(
+            b4["contents"][1]["parts"][0]["functionCall"]["name"],
+            "fs.read"
+        );
+
+        let gem25 = VertexProvider::new(VertexConfig {
+            project_id: "p".into(),
+            location: "global".into(),
+            model: "gemini-2.5-pro".into(),
+            wire: VertexWire::Gemini,
+            auth: VertexAuth::StaticBearer("t".into()),
+            api_version: String::new(),
+            endpoint_override: None,
+            labels: BTreeMap::new(),
+            retry: RetryConfig::default(),
+        });
+        let b25 = gem25.build_body(&req);
+        assert_eq!(
+            b25["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            16_384
+        );
+        assert!(
+            b25["generationConfig"]["thinkingConfig"]
+                .get("thinkingLevel")
+                .is_none()
+        );
+
+        // Stream parser extracts thoughtSignature + cachedContentTokenCount -> CacheUsage
+        let mut st = VertexStreamState::new(VertexWire::Gemini);
+        let mut out = std::collections::VecDeque::new();
+        let frame = SseFrame {
+            event: None,
+            data: serde_json::json!({
+                "candidates": [{
+                    "content": {
+                        "parts": [
+                            { "thought": true, "text": "plan", "thoughtSignature": "SIG_TXT" },
+                            { "functionCall": { "id": "fc_9", "name": "shell.run", "args": {"cmd": "ls"} }, "thoughtSignature": "SIG_FC_9" }
+                        ]
+                    },
+                    "finishReason": "STOP"
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 500,
+                    "candidatesTokenCount": 40,
+                    "cachedContentTokenCount": 320
+                }
+            })
+            .to_string(),
+        };
+        st.ingest(&frame, &mut out);
+        st.flush(&mut out);
+        assert!(out.iter().any(|e| matches!(
+            e,
+            ProviderEvent::ThoughtSignature { signature, tool_call_id: Some(cid) }
+                if signature == "SIG_FC_9" && cid == "fc_9"
+        )));
+        assert!(out.iter().any(|e| matches!(
+            e,
+            ProviderEvent::ThoughtSignature { signature, tool_call_id: None }
+                if signature == "SIG_TXT"
+        )));
+        assert!(out.iter().any(|e| matches!(
+            e,
+            ProviderEvent::CacheUsage {
+                cache_read_input_tokens: Some(320),
+                ..
+            }
+        )));
+
+        // Mistral rawPredict uses bare model name + Meta Muse Responses parses output_text.delta
+        let mistral = VertexProvider::new(VertexConfig {
+            project_id: "p".into(),
+            location: "europe-west4".into(),
+            model: "mistralai/mistral-medium-3".into(),
+            wire: VertexWire::MistralRawPredict,
+            auth: VertexAuth::StaticBearer("t".into()),
+            api_version: String::new(),
+            endpoint_override: None,
+            labels: BTreeMap::new(),
+            retry: RetryConfig::default(),
+        });
+        assert_eq!(mistral.build_body(&req)["model"], "mistral-medium-3");
+
+        let mut mst = VertexStreamState::new(VertexWire::MetaMuseResponses);
+        let mut mout = std::collections::VecDeque::new();
+        mst.ingest(
+            &SseFrame {
+                event: None,
+                data:
+                    serde_json::json!({ "type": "response.output_text.delta", "delta": "muse-ok" })
+                        .to_string(),
+            },
+            &mut mout,
+        );
+        mst.flush(&mut mout);
+        assert!(
+            mout.iter()
+                .any(|e| matches!(e, ProviderEvent::TextDelta(t) if t == "muse-ok"))
         );
     }
 

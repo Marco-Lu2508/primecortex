@@ -142,6 +142,7 @@ pub fn message_markdown(message: &Message) -> String {
                     filename.as_deref().unwrap_or("media")
                 ));
             }
+            ContentPart::ThoughtSignature { .. } => {}
         }
     }
     lines.join("\n")
@@ -235,6 +236,7 @@ pub fn message_search_text(message: &Message) -> String {
                 out.push_str(mime_type);
                 out.push('\n');
             }
+            ContentPart::ThoughtSignature { .. } => {}
         }
     }
     out

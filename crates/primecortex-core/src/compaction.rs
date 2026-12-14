@@ -86,6 +86,7 @@ pub fn estimate_message_tokens(message: &Message) -> usize {
                 // Multimodal parts use fixed visual/media tokens, not raw base64 chars.
                 chars += 4_096;
             }
+            ContentPart::ThoughtSignature { .. } => {}
         }
     }
     chars.div_ceil(4)
@@ -765,6 +766,7 @@ async fn summarize_with(
             ProviderEvent::Done { .. } => break,
             ProviderEvent::ThinkingDelta(_)
             | ProviderEvent::ToolCall(_)
+            | ProviderEvent::ThoughtSignature { .. }
             | ProviderEvent::CacheUsage { .. } => {}
         }
     }

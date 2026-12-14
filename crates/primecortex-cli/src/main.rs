@@ -5480,6 +5480,7 @@ fn batch_messages(history: &[Message]) -> Vec<BatchMessage> {
                     text.push_str(&format!("{name}({arguments})"));
                 }
                 primecortex_types::ContentPart::Thinking { text: t } => text.push_str(t),
+                primecortex_types::ContentPart::ThoughtSignature { .. } => {}
                 primecortex_types::ContentPart::Media {
                     mime_type,
                     filename,

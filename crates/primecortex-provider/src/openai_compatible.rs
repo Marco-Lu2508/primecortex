@@ -361,7 +361,7 @@ fn message_to_wire(m: &Message) -> serde_json::Value {
                 tool_call_id = Some(tid.clone());
                 text = content.to_string();
             }
-            ContentPart::Thinking { .. } => {}
+            ContentPart::Thinking { .. } | ContentPart::ThoughtSignature { .. } => {}
         }
     }
     if role == "tool" {

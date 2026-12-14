@@ -413,6 +413,69 @@ impl Provider for AzureFoundryProvider {
         &self.cfg.deployment
     }
 
+    async fn list_models(&self) -> Result<Vec<crate::ModelInfo>> {
+        let base = self.cfg.endpoint.trim().trim_end_matches('/');
+        if base.is_empty() {
+            return Err(PrimeCortexError::Unsupported(
+                "azure-foundry list_models requires an endpoint".into(),
+            ));
+        }
+        let ver = if self.cfg.api_version.trim().is_empty() {
+            DEFAULT_AZURE_API_VERSION
+        } else {
+            self.cfg.api_version.trim()
+        };
+        let urls = [
+            format!("{base}/openai/deployments?api-version={ver}"),
+            format!("{base}/models?api-version={ver}"),
+        ];
+        let mut found: Vec<crate::ModelInfo> = Vec::new();
+        for url in &urls {
+            let mut req = self.client.get(url);
+            match &self.cfg.auth {
+                AzureAuth::ApiKey(k) => req = req.header("api-key", k),
+                AzureAuth::EntraBearer(t) => req = req.bearer_auth(t),
+            }
+            if let Ok(resp) = req.send().await
+                && resp.status().is_success()
+                && let Ok(v) = resp.json::<serde_json::Value>().await
+            {
+                let items = v
+                    .get("data")
+                    .or_else(|| v.get("value"))
+                    .and_then(|x| x.as_array());
+                if let Some(arr) = items {
+                    for entry in arr {
+                        let id = entry
+                            .get("id")
+                            .or_else(|| entry.get("name"))
+                            .or_else(|| entry.get("model"))
+                            .and_then(|x| x.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if let Some(id) = id
+                            && !found.iter().any(|existing| existing.id == id)
+                        {
+                            found.push(crate::ModelInfo {
+                                id: id.to_owned(),
+                                owned_by: entry
+                                    .get("owned_by")
+                                    .and_then(|x| x.as_str())
+                                    .map(ToOwned::to_owned),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if found.is_empty() {
+            return Err(PrimeCortexError::Unsupported(
+                "no live deployments returned by Azure Foundry endpoint".into(),
+            ));
+        }
+        Ok(found)
+    }
+
     async fn stream(
         &self,
         req: CompletionRequest,
