@@ -59,6 +59,7 @@ use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
 };
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -267,18 +268,39 @@ impl McpClient {
     /// The endpoint URL is taken from the config as-is (trusted local
     /// config); `auth_header` becomes `Authorization: Bearer *** when set.
     pub async fn connect_http(server: McpServerConfig) -> Result<Self> {
-        let McpTransport::Http { url, auth_header } = &server.transport else {
+        let McpTransport::Http {
+            url,
+            auth_header,
+            headers,
+        } = &server.transport
+        else {
             return Self::connect_stdio(server).await;
         };
         let url = url.clone();
-        let auth_header = auth_header.clone();
+        let auth_header = auth_header
+            .as_deref()
+            .map(super::config::expand_dollar_refs)
+            .filter(|t| !t.is_empty());
+        let expanded_headers: HashMap<String, String> = headers
+            .iter()
+            .map(|(k, v)| (k.clone(), super::config::expand_dollar_refs(v)))
+            .filter(|(k, v)| !k.trim().is_empty() && !v.is_empty())
+            .collect();
+
         let lifecycle = match server.mode {
             ProtocolMode::Session => ClientLifecycleMode::Initialize,
             ProtocolMode::Stateless => ClientLifecycleMode::Discover {
                 preferred_versions: vec![ProtocolVersion::V_2026_07_28],
             },
             ProtocolMode::Auto => {
-                match probe_discover_http(&server.name, &url, auth_header.as_deref()).await? {
+                match probe_discover_http(
+                    &server.name,
+                    &url,
+                    auth_header.as_deref(),
+                    &expanded_headers,
+                )
+                .await?
+                {
                     DiscoverProbe::Stateless { .. } => ClientLifecycleMode::Discover {
                         preferred_versions: vec![ProtocolVersion::V_2026_07_28],
                     },
@@ -292,30 +314,91 @@ impl McpClient {
                 }
             }
         };
-        let mut config = StreamableHttpClientTransportConfig::with_uri(url.clone());
-        if let Some(token) = auth_header.as_deref()
-            && !token.is_empty()
-        {
-            config = config.auth_header(token.to_owned());
+
+        let mut default_headers = reqwest_013::header::HeaderMap::new();
+        for (k, v) in &expanded_headers {
+            if let (Ok(hn), Ok(hv)) = (
+                reqwest_013::header::HeaderName::from_bytes(k.trim().as_bytes()),
+                reqwest_013::header::HeaderValue::from_str(v),
+            ) {
+                default_headers.insert(hn, hv);
+            }
         }
-        let transport = StreamableHttpClientTransport::<reqwest_013::Client>::with_client(
-            reqwest_013::Client::new(),
-            config,
-        );
-        let client_info = InitializeRequestParams::new(
-            ClientCapabilities::default(),
-            Implementation::new("primecortex", env!("CARGO_PKG_VERSION")),
-        );
-        let service = rmcp::serve_client_with_lifecycle(client_info, transport, lifecycle)
-            .await
-            .map_err(|e| {
-                PrimeCortexError::Tool(format!(
-                    "mcp {}: http connect failed for {url} (mode={}): {e}",
-                    server.name,
-                    server.mode.as_str()
-                ))
-            })?;
-        Ok(Self::finish(service, server))
+        let build_transport = || -> Result<StreamableHttpClientTransport<reqwest_013::Client>> {
+            let mut config = StreamableHttpClientTransportConfig::with_uri(url.clone());
+            // Only attach Bearer `auth_header` if no explicit `Authorization` custom header was set.
+            let has_explicit_auth = expanded_headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("authorization"));
+            if !has_explicit_auth
+                && let Some(token) = auth_header.as_deref()
+                && !token.is_empty()
+            {
+                config = config.auth_header(token.to_owned());
+            }
+            let client = reqwest_013::Client::builder()
+                .default_headers(default_headers.clone())
+                .build()
+                .map_err(|e| {
+                    PrimeCortexError::Tool(format!(
+                        "mcp {}: http client build failed for {url}: {e}",
+                        server.name
+                    ))
+                })?;
+            Ok(StreamableHttpClientTransport::<reqwest_013::Client>::with_client(client, config))
+        };
+
+        // For Initialize lifecycle, fall back automatically from 2026-07-28 -> 2025-11-25 -> 2025-06-18
+        // when remote servers (e.g. Microsoft Learn MCP) reject the newest protocolVersion.
+        let version_candidates: Vec<Option<ProtocolVersion>> =
+            if matches!(lifecycle, ClientLifecycleMode::Initialize) {
+                let v2025_11: Option<ProtocolVersion> = serde_json::from_str("\"2025-11-25\"").ok();
+                let v2025_06: Option<ProtocolVersion> = serde_json::from_str("\"2025-06-18\"").ok();
+                let mut v = vec![None];
+                if v2025_11.is_some() {
+                    v.push(v2025_11);
+                }
+                if v2025_06.is_some() {
+                    v.push(v2025_06);
+                }
+                v
+            } else {
+                vec![None]
+            };
+
+        let mut last_err: Option<String> = None;
+        for (idx, pv_override) in version_candidates.iter().enumerate() {
+            let transport = build_transport()?;
+            let mut client_info = InitializeRequestParams::new(
+                ClientCapabilities::default(),
+                Implementation::new("primecortex", env!("CARGO_PKG_VERSION")),
+            );
+            if let Some(pv) = pv_override {
+                client_info = client_info.with_protocol_version(pv.clone());
+            }
+            match rmcp::serve_client_with_lifecycle(client_info, transport, lifecycle.clone()).await
+            {
+                Ok(service) => return Ok(Self::finish(service, server)),
+                Err(e) => {
+                    let msg = e.to_string();
+                    let low = msg.to_ascii_lowercase();
+                    let is_proto_rejection = low.contains("-32022")
+                        || low.contains("protocol")
+                        || low.contains("unsupported")
+                        || low.contains("version");
+                    last_err = Some(msg);
+                    if !is_proto_rejection || idx + 1 >= version_candidates.len() {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(PrimeCortexError::Tool(format!(
+            "mcp {}: http connect failed for {url} (mode={}): {}",
+            server.name,
+            server.mode.as_str(),
+            last_err.unwrap_or_else(|| "unknown error".to_owned())
+        )))
     }
 
     /// The peer used for `tools/list` / `tools/call`.
@@ -519,6 +602,7 @@ async fn probe_discover_http(
     server_name: &str,
     url: &str,
     auth_header: Option<&str>,
+    custom_headers: &HashMap<String, String>,
 ) -> Result<DiscoverProbe> {
     let client = reqwest_013::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -549,7 +633,14 @@ async fn probe_discover_http(
         .header("MCP-Protocol-Version", "2026-07-28")
         .header("Mcp-Method", "server/discover")
         .json(&body);
-    if let Some(token) = auth_header.filter(|t| !t.is_empty()) {
+    let mut has_explicit_auth = false;
+    for (k, v) in custom_headers {
+        if k.eq_ignore_ascii_case("authorization") {
+            has_explicit_auth = true;
+        }
+        request = request.header(k.as_str(), v.as_str());
+    }
+    if !has_explicit_auth && let Some(token) = auth_header.filter(|t| !t.is_empty()) {
         request = request.header("Authorization", format!("Bearer {token}"));
     }
     let response = request.send().await.map_err(|e| {

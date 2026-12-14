@@ -206,10 +206,13 @@ impl AzureFoundryConfig {
                 format!("{root}/openai/deployments/{dep}/chat/completions?api-version={ver}")
             }
             AzureFoundryWire::Responses => {
+                // Azure Foundry v1 Responses (`/openai/v1/responses`) rejects any `?api-version=...`
+                // query parameter with HTTP 400 (`API version not supported`), whether base_url
+                // ends in `/openai/v1` or is the resource root.
                 if base.ends_with("/openai/v1") {
                     format!("{base}/responses")
                 } else {
-                    format!("{root}/openai/v1/responses?api-version={ver}")
+                    format!("{root}/openai/v1/responses")
                 }
             }
             AzureFoundryWire::AnthropicMessages => format!("{root}/anthropic/v1/messages"),
@@ -1132,7 +1135,12 @@ mod tests {
                     }
                     1 => {
                         assert!(
-                            req.contains("/openai/v1/responses?api-version=2025-03-01-preview")
+                            req.contains("POST /openai/v1/responses HTTP"),
+                            "expected /openai/v1/responses without api-version, got: {req}"
+                        );
+                        assert!(
+                            !req.contains("api-version"),
+                            "Azure v1 responses must not include api-version, got: {req}"
                         );
                         assert!(low.contains("authorization: bearer entra-tok-999"));
                         assert!(req.contains("input_file"));

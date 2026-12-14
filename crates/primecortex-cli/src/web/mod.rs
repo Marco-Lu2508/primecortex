@@ -22,6 +22,7 @@
 //! `approval_requested` and are answered via
 //! `POST /api/sessions/:id/approve` (the browser buttons).
 
+pub mod auth;
 pub mod live;
 pub mod media_api;
 pub mod proactive_api;
@@ -1427,6 +1428,8 @@ pub struct WebState {
     pub live_tickets: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     /// Opt-in proactive always-on agent store (default disabled = 0 solo cost).
     pub proactive: Arc<primecortex_orchestrate::ProactiveStore>,
+    /// Opt-in Web Auth manager (HttpOnly session cookies, PBKDF2 password, OIDC/SSO, trusted proxy).
+    pub auth: Arc<auth::AuthManager>,
 }
 
 impl WebState {
@@ -1473,7 +1476,15 @@ impl WebState {
             pending_oauth: Arc::new(Mutex::new(HashMap::new())),
             live_tickets: Arc::new(Mutex::new(HashMap::new())),
             proactive: Arc::new(primecortex_orchestrate::ProactiveStore::in_memory()),
+            auth: Arc::new(auth::AuthManager::disabled()),
         }
+    }
+
+    /// Attach an [`auth::AuthManager`] (e.g. `AuthManager::from_env()` in production).
+    #[must_use]
+    pub fn with_auth(mut self, auth: Arc<auth::AuthManager>) -> Self {
+        self.auth = auth;
+        self
     }
 
     /// Share the same [`primecortex_core::SubagentManager`] used by the turn runner.
@@ -1630,21 +1641,48 @@ async fn token_gate(
     {
         return next.run(req).await;
     }
-    let Some(expected) = &state.token else {
+    // Solo-First: when no auth method is configured, allow all requests.
+    if !state.auth.is_auth_required(state.token.as_deref()) {
         return next.run(req).await;
-    };
-    if token_matches(req.headers(), expected)
-        || ws_query_token_matches(req.uri(), expected)
-        || live::consume_live_ticket(&state, req.uri())
-    {
-        next.run(req).await
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "unauthorized: set PRIMECORTEX_WEB_TOKEN or send it as Bearer/X-PrimeCortex-Token"})),
-        )
-            .into_response()
     }
+    // 1. Live WebSocket one-time ticket (minted from an already authenticated session)
+    if live::consume_live_ticket(&state, req.uri()) {
+        return next.run(req).await;
+    }
+    // 2. Bearer / X-PrimeCortex-Token / ?token= (if PRIMECORTEX_WEB_TOKEN is configured)
+    if let Some(expected) = state.token.as_deref()
+        && (token_matches(req.headers(), expected) || ws_query_token_matches(req.uri(), expected))
+    {
+        return next.run(req).await;
+    }
+    // 3. HttpOnly Session Cookie (`pc_session`) — critical for <img>/<video>/<audio>/SSE/WS
+    if state
+        .auth
+        .user_from_cookie_header(req.headers())
+        .await
+        .is_some()
+    {
+        return next.run(req).await;
+    }
+    // 4. Optional Trusted-Reverse-Proxy SSO Header (only if explicitly configured + peer IP in CIDR)
+    let peer_ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    if state
+        .auth
+        .user_from_trusted_proxy(req.headers(), peer_ip)
+        .is_some()
+    {
+        return next.run(req).await;
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(serde_json::json!({
+            "error": "unauthorized: please sign in via /api/auth/login, OIDC SSO, or Bearer/X-PrimeCortex-Token"
+        })),
+    )
+        .into_response()
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1975,6 +2013,14 @@ pub fn router(state: Arc<WebState>) -> Router {
         )
         .route("/.well-known/agent.json", get(a2a_agent_card))
         .route("/api/webhooks/{id}", post(trigger_webhook))
+        .route("/api/auth/me", get(auth::auth_me_handler))
+        .route("/api/auth/login", post(auth::auth_login_handler))
+        .route("/api/auth/logout", post(auth::auth_logout_handler))
+        .route("/api/auth/oidc/start", get(auth::auth_oidc_start_handler))
+        .route(
+            "/api/auth/oidc/callback",
+            get(auth::auth_oidc_callback_handler),
+        )
         .merge(api)
         .with_state(state)
 }
@@ -2043,12 +2089,15 @@ pub async fn serve(state: Arc<WebState>, addr: SocketAddr) -> Result<(), String>
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| format!("bind {addr}: {e}"))?;
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
-        .map_err(|e| format!("serve: {e}"))
+    axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+    .map_err(|e| format!("serve: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -7352,6 +7401,120 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rules_get["rules"].as_array().unwrap().len(), 1);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn cookie_auth_login_protected_route_and_logout_flow() {
+        let tmp = std::env::temp_dir().join(format!("pc-web-auth-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let store = Arc::new(SessionStore::in_memory().expect("store"));
+        let provider = Arc::new(primecortex_provider::fake::FakeProvider::text_only("ok"));
+        let tools = Arc::new(ToolRegistry::new());
+        let runner: Arc<dyn TurnRunner> =
+            Arc::new(AgentTurnRunner::new(provider, tools, Default::default()));
+        let pw_hash = auth::hash_password("super-secret-42").expect("hash");
+        let mut mgr = auth::AuthManager::disabled();
+        mgr.password = Some(auth::PasswordAuthConfig {
+            username: "admin".to_owned(),
+            password_hash: pw_hash,
+        });
+        let state = Arc::new(
+            WebState::new(
+                store,
+                runner,
+                "fake",
+                "m1",
+                Some("tok-999".to_owned()),
+                tmp.to_string_lossy().into_owned(),
+            )
+            .with_auth(Arc::new(mgr)),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let base = format!("http://{addr}");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+        // 1. Unauthenticated access to gated endpoint -> 401
+        let unauth = client
+            .get(format!("{base}/api/sessions"))
+            .send()
+            .await
+            .expect("unauth");
+        assert_eq!(unauth.status(), 401);
+
+        // 2. Public /api/auth/me reports auth_required=true, authenticated=false, methods
+        let me0: serde_json::Value = client
+            .get(format!("{base}/api/auth/me"))
+            .send()
+            .await
+            .expect("me0")
+            .json()
+            .await
+            .expect("me0 json");
+        assert_eq!(me0["auth_required"], true);
+        assert_eq!(me0["authenticated"], false);
+        assert_eq!(me0["methods"]["token"], true);
+        assert_eq!(me0["methods"]["password"], true);
+
+        // 3. Login with password -> Set-Cookie: pc_session=...; HttpOnly
+        let login_resp = client
+            .post(format!("{base}/api/auth/login"))
+            .json(&serde_json::json!({"username": "admin", "password": "super-secret-42"}))
+            .send()
+            .await
+            .expect("login");
+        assert_eq!(login_resp.status(), 200);
+        let set_cookie = login_resp
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("Set-Cookie header")
+            .to_owned();
+        assert!(set_cookie.contains("pc_session="));
+        assert!(set_cookie.contains("HttpOnly"));
+        let cookie_pair = set_cookie
+            .split(';')
+            .next()
+            .expect("cookie pair")
+            .to_owned();
+
+        // 4. Protected route succeeds with HttpOnly session cookie
+        let authed = client
+            .get(format!("{base}/api/sessions"))
+            .header(reqwest::header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .expect("authed");
+        assert_eq!(authed.status(), 200);
+
+        // 5. Logout revokes session -> subsequent request returns 401
+        let logout = client
+            .post(format!("{base}/api/auth/logout"))
+            .header(reqwest::header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .expect("logout");
+        assert_eq!(logout.status(), 200);
+
+        let after_logout = client
+            .get(format!("{base}/api/sessions"))
+            .header(reqwest::header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .expect("after logout");
+        assert_eq!(after_logout.status(), 401);
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);

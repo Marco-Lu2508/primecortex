@@ -394,6 +394,7 @@ mod tests {
             transport: McpTransport::Http {
                 url: format!("http://{addr}/mcp"),
                 auth_header: None,
+                headers: HashMap::new(),
             },
             args: Vec::new(),
             env: HashMap::new(),

@@ -419,6 +419,139 @@ pub async fn build_ax_snapshot(sess: &mut BrowserSession, max_nodes: usize) -> A
         }
     }
 
+    // 1b. DOM visible-input sanity pass (generic across ALL websites — fixes formula/rich-text
+    // pages that hide a 1x1px proxy <input> inside the AX tree while the real visible <input>
+    // sits at a different coordinate or lacks an accessible name):
+    // - Detect real visible inputs (`width >= 10 && height >= 10`) and ensure every one is present
+    //   with its direct viewport `(x, y)` so the agent hits the real field on the first try.
+    // - Prune tiny (`<= 3px`) hidden proxy `text entry area` AX nodes when real visible inputs exist.
+    const DOM_INPUT_AUDIT_JS: &str = r#"(() => {
+      const visible = [];
+      let tinyProxyCount = 0;
+      const sels = 'input:not([type=hidden]):not([type=button]):not([type=submit]):not([type=checkbox]):not([type=radio]), textarea, [contenteditable="true"]';
+      for (const el of document.querySelectorAll(sels)) {
+        const cs = getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.05) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 3 || r.height <= 3) {
+          tinyProxyCount++;
+          continue;
+        }
+        if (r.width < 10 || r.height < 10) continue;
+        if (r.bottom < 0 || r.top > window.innerHeight || r.right < 0 || r.left > window.innerWidth) continue;
+        const label = (el.getAttribute('aria-label') || el.placeholder || el.id || el.name || '').trim().slice(0, 80);
+        visible.push({
+          id: el.id || '',
+          label,
+          val: ((el.value !== undefined ? el.value : el.innerText) || '').toString().trim().slice(0, 80),
+          focused: document.activeElement === el,
+          x: Math.round(r.left + r.width / 2),
+          y: Math.round(r.top + r.height / 2),
+        });
+      }
+      return JSON.stringify({ visible: visible.slice(0, 20), tinyProxyCount });
+    })()"#;
+    if let Ok(eval_res) = sess
+        .cdp(
+            "Runtime.evaluate",
+            serde_json::json!({ "expression": DOM_INPUT_AUDIT_JS, "returnByValue": true }),
+        )
+        .await
+        && let Some(raw) = eval_res.pointer("/result/value").and_then(|v| v.as_str())
+        && let Ok(audit) = serde_json::from_str::<serde_json::Value>(raw)
+    {
+        let visible_inputs = audit["visible"].as_array().cloned().unwrap_or_default();
+        let tiny_proxies = audit["tinyProxyCount"].as_u64().unwrap_or(0);
+        if tiny_proxies > 0 && !visible_inputs.is_empty() {
+            // Check backendDOMNodeId box sizes of nameless text entry areas and drop <=3px proxies.
+            let mut drop_ids = std::collections::HashSet::new();
+            for n in &nodes {
+                if n.role == "text entry area"
+                    && n.name.is_empty()
+                    && let Some(bid) = n.backend_node_id
+                    && let Ok(bm) = sess
+                        .cdp(
+                            "DOM.getBoxModel",
+                            serde_json::json!({ "backendNodeId": bid }),
+                        )
+                        .await
+                    && let Some(content) = bm.pointer("/model/content").and_then(|v| v.as_array())
+                    && content.len() >= 6
+                {
+                    let w = (content[2].as_f64().unwrap_or(0.0)
+                        - content[0].as_f64().unwrap_or(0.0))
+                    .abs();
+                    let h = (content[5].as_f64().unwrap_or(0.0)
+                        - content[1].as_f64().unwrap_or(0.0))
+                    .abs();
+                    if w <= 3.0 || h <= 3.0 {
+                        drop_ids.insert(n.id);
+                    }
+                }
+            }
+            if !drop_ids.is_empty() {
+                nodes.retain(|n| !drop_ids.contains(&n.id));
+                for id in &drop_ids {
+                    by_id.remove(id);
+                }
+            }
+        }
+        // Ensure every real visible input is represented in the AX tree (with direct cached_xy).
+        for inp in visible_inputs {
+            if nodes.len() >= max_nodes {
+                break;
+            }
+            let x = inp["x"].as_i64().unwrap_or(0) as i32;
+            let y = inp["y"].as_i64().unwrap_or(0) as i32;
+            let dom_id = inp["id"].as_str().unwrap_or("");
+            let label = inp["label"].as_str().unwrap_or("");
+            let val = inp["val"].as_str().unwrap_or("").to_owned();
+            let is_focused = inp["focused"].as_bool().unwrap_or(false);
+            let already_present = nodes.iter().any(|n| {
+                n.role == "text entry area"
+                    && ((!label.is_empty() && n.name.contains(label))
+                        || (!dom_id.is_empty() && n.name.contains(dom_id))
+                        || n.cached_xy
+                            .is_some_and(|(cx, cy)| (cx - x).abs() <= 14 && (cy - y).abs() <= 14))
+            });
+            if !already_present {
+                let display_name = if !dom_id.is_empty() && dom_id != label {
+                    if label.is_empty() {
+                        format!("#{dom_id}")
+                    } else {
+                        format!("{label} (#{dom_id})")
+                    }
+                } else if !label.is_empty() {
+                    label.to_owned()
+                } else {
+                    format!("input@{x},{y}")
+                };
+                let base_key = format!("dom-input:{dom_id}:{x}:{y}");
+                let (id, stable_key) = alloc_id(base_key);
+                if is_focused {
+                    focused_id = Some(id);
+                }
+                let node = AxTreeNode {
+                    id,
+                    depth: 1,
+                    role: "text entry area".to_owned(),
+                    name: display_name,
+                    value: val,
+                    focused: is_focused,
+                    settable: true,
+                    stable_key: stable_key.clone(),
+                    backend_node_id: None,
+                    oopif_ws_url: None,
+                    oopif_url: None,
+                    cached_xy: Some((x, y)),
+                };
+                key_to_id.insert(stable_key, id);
+                by_id.insert(id, node.clone());
+                nodes.push(node);
+            }
+        }
+    }
+
     // 2. Out-Of-Process Cross-Origin <iframe> targets (OOPIFs — e.g. Sourcepoint/Quantcast CMPs,
     // embedded login/support/checkout widgets) so the agent sees AND can click their controls by ID!
     if nodes.len() < max_nodes

@@ -5389,223 +5389,284 @@ impl Agent {
                 self.send_cache_keepalive(&req, &cancel).await;
             }
             let model_call_started = std::time::Instant::now();
-            let mut stream = match tokio::select! {
-                biased;
-                _ = cancel.cancelled() => None,
-                opened = self.provider.stream(req) => Some(opened),
-            } {
-                Some(Ok(stream)) => stream,
-                Some(Err(e)) => {
-                    self.hooks.on_error(&e);
-                    return Err(e);
-                }
-                None => {
-                    self.notify_sink(history, ctx, step)?;
-                    return Ok(TurnOutcome {
-                        text: all_text,
-                        tools_run,
-                        steps: step,
-                        finished_cleanly: false,
-                        usage: usage.usage(),
-                        cancelled: true,
-                        self_refine_rounds: 0,
-                        quiet_stop: false,
-                        loop_guard_stopped: false,
-                        stall_aborted: false,
-                        stall_would_nudge,
-                        stall_would_abort,
-                    });
-                }
-            };
-            let mut turn_text = String::new();
-            let mut calls: Vec<ToolCall> = Vec::new();
-            let mut thought_signatures: Vec<(String, Option<String>)> = Vec::new();
-            let mut finish_reason = String::new();
-            let mut saw_done = false;
-            // Per-step token counts from this step's `Done` event
-            // (additive trace emission; `None` until a `Done` reports
-            // them — never estimated).
-            let mut step_input_tokens: Option<u32> = None;
-            let mut step_output_tokens: Option<u32> = None;
-            // Per-step cache-read count from this step's `CacheUsage`
-            // event (Masterplan 1.3; `None` until a wire reports it).
-            let mut step_cache_read_tokens: Option<u32> = None;
-            // Per-step cache-creation count from the same event
-            // (additive pc28; completes the cache-share denominator).
-            let mut step_cache_creation_tokens: Option<u32> = None;
-            let mut cancelled_mid_stream = false;
-            // Streaming read-only tool pre-dispatch: as soon as a pure
-            // read-only ToolCall streams in (and all earlier calls in
-            // this step were also safe read-only parallel calls), launch
-            // it immediately in the background while the LLM continues
-            // streaming remaining text/calls. Hook verdicts are cached
-            // per call index so Phase 1 never double-invokes `pre_tool_use`.
             type SpeculativeHandle =
                 tokio::task::JoinHandle<(primecortex_types::ToolOutput, std::time::Duration)>;
-            let mut speculative_open = true;
-            let mut speculative_in_flight = 0usize;
-            let mut speculative_handles: Vec<Option<SpeculativeHandle>> = Vec::new();
-            let mut pre_hook_verdicts: Vec<Option<HookVerdict>> = Vec::new();
-            let mut stream_loop_counts = loop_counts.clone();
-            let mut stream_provenance = provenance;
-            let mut stream_last_sig = last_call_sig.clone();
-            let mut stream_repeats = repeats;
-            while let Some(event) = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => None,
-                next = stream.next() => next,
-            } {
-                let event = match event {
-                    Ok(e) => e,
-                    Err(e) => {
-                        for h in speculative_handles.into_iter().flatten() {
-                            h.abort();
+            const MAX_MID_STREAM_RETRIES: u32 = 2;
+            let mut stream_attempt: u32 = 0;
+            let (
+                turn_text,
+                calls,
+                thought_signatures,
+                finish_reason,
+                saw_done,
+                step_input_tokens,
+                step_output_tokens,
+                step_cache_read_tokens,
+                step_cache_creation_tokens,
+                cancelled_mid_stream,
+                speculative_handles,
+                pre_hook_verdicts,
+            ) = loop {
+                let mut stream = match tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    opened = self.provider.stream(req.clone()) => Some(opened),
+                } {
+                    Some(Ok(stream)) => stream,
+                    Some(Err(e)) => {
+                        if stream_attempt < MAX_MID_STREAM_RETRIES
+                            && primecortex_provider::retry::is_retryable(&e)
+                            && !cancel.is_cancelled()
+                        {
+                            let backoff_ms = 800u64 * (1u64 << stream_attempt);
+                            stream_attempt += 1;
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => {}
+                                _ = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)) => {}
+                            }
+                            if !cancel.is_cancelled() {
+                                continue;
+                            }
                         }
+                        // Persist all prior completed steps before returning the error so
+                        // long multi-step turns (e.g. 70+ steps) are never lost on a provider outage.
+                        let _ = self.notify_sink(history, ctx, step);
                         self.hooks.on_error(&e);
                         return Err(e);
                     }
+                    None => {
+                        self.notify_sink(history, ctx, step)?;
+                        return Ok(TurnOutcome {
+                            text: all_text,
+                            tools_run,
+                            steps: step,
+                            finished_cleanly: false,
+                            usage: usage.usage(),
+                            cancelled: true,
+                            self_refine_rounds: 0,
+                            quiet_stop: false,
+                            loop_guard_stopped: false,
+                            stall_aborted: false,
+                            stall_would_nudge,
+                            stall_would_abort,
+                        });
+                    }
                 };
-                usage.observe(&event);
-                match event {
-                    ProviderEvent::TextDelta(t) => {
-                        if let Some(observer) = &self.observer {
-                            observer.on_text_delta(&t);
-                        }
-                        turn_text.push_str(&t);
-                    }
-                    ProviderEvent::ThinkingDelta(t) => {
-                        if let Some(observer) = &self.observer {
-                            observer.on_thinking_delta(&t);
-                        }
-                    }
-                    ProviderEvent::ThoughtSignature {
-                        signature,
-                        tool_call_id,
-                    } => {
-                        thought_signatures.push((signature, tool_call_id));
-                    }
-                    ProviderEvent::ToolCall(c) => {
-                        let call = ToolCall {
-                            id: c.id,
-                            name: c.name,
-                            arguments: c.arguments,
-                        };
-                        let mut spawned = None;
-                        let mut cached_hook = None;
-                        if speculative_open
-                            && speculative_in_flight < MAX_PARALLEL_TOOL_CONCURRENCY
-                            && !cancel.is_cancelled()
-                            && malformed_arguments_detail(&call.arguments).is_none()
-                        {
-                            let sig = (call.name.clone(), call.arguments.to_string());
-                            if stream_last_sig.as_ref() == Some(&sig) {
-                                stream_repeats += 1;
-                            } else {
-                                stream_repeats = 0;
-                                stream_last_sig = Some(sig);
+                let mut turn_text = String::new();
+                let mut calls: Vec<ToolCall> = Vec::new();
+                let mut thought_signatures: Vec<(String, Option<String>)> = Vec::new();
+                let mut finish_reason = String::new();
+                let mut saw_done = false;
+                let mut step_input_tokens: Option<u32> = None;
+                let mut step_output_tokens: Option<u32> = None;
+                let mut step_cache_read_tokens: Option<u32> = None;
+                let mut step_cache_creation_tokens: Option<u32> = None;
+                let mut cancelled_mid_stream = false;
+                let mut speculative_open = true;
+                let mut speculative_in_flight = 0usize;
+                let mut speculative_handles: Vec<Option<SpeculativeHandle>> = Vec::new();
+                let mut pre_hook_verdicts: Vec<Option<HookVerdict>> = Vec::new();
+                let mut stream_loop_counts = loop_counts.clone();
+                let mut stream_provenance = provenance;
+                let mut stream_last_sig = last_call_sig.clone();
+                let mut stream_repeats = repeats;
+                let mut retry_this_stream = false;
+                while let Some(event) = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    next = stream.next() => next,
+                } {
+                    let event = match event {
+                        Ok(e) => e,
+                        Err(e) => {
+                            for h in speculative_handles.drain(..).flatten() {
+                                h.abort();
                             }
-                            let lc = {
-                                let entry = stream_loop_counts
-                                    .entry(tool_call_signature(&call.name, &call.arguments))
-                                    .or_insert(0);
-                                *entry += 1;
-                                *entry
-                            };
-                            let def = defs.iter().find(|d| d.name == call.name);
-                            if lc < LOOP_GUARD_NUDGE_AT
-                                && let Some(d) = def
-                                && !d.mutates
-                                && !d.requires_approval
-                                && !matches!(
-                                    call.name.as_str(),
-                                    "memory.page_in" | "memory.page_out"
-                                )
+                            if stream_attempt < MAX_MID_STREAM_RETRIES
+                                && primecortex_provider::retry::is_retryable(&e)
+                                && !cancel.is_cancelled()
                             {
-                                let hv =
-                                    self.hooks
-                                        .pre_tool_use(&call, Some(&d.name), &ctx.session_id);
-                                let gd = self.cfg.guardrails.decide_with_args(
-                                    d,
-                                    Some(&call.arguments),
-                                    step,
-                                    stream_repeats,
-                                );
-                                let ta = self
-                                    .cfg
-                                    .guardrails
-                                    .trifecta_action(&stream_provenance, &call.name);
-                                if hv == HookVerdict::Allow
-                                    && gd == GuardrailDecision::Allow
-                                    && matches!(ta, crate::guardrails::TrifectaAction::Allow)
+                                let backoff_ms = 800u64 * (1u64 << stream_attempt);
+                                stream_attempt += 1;
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => {}
+                                    _ = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)) => {}
+                                }
+                                if !cancel.is_cancelled() {
+                                    retry_this_stream = true;
+                                    break;
+                                }
+                            }
+                            let _ = self.notify_sink(history, ctx, step);
+                            self.hooks.on_error(&e);
+                            return Err(e);
+                        }
+                    };
+                    usage.observe(&event);
+                    match event {
+                        ProviderEvent::TextDelta(t) => {
+                            if let Some(observer) = &self.observer {
+                                observer.on_text_delta(&t);
+                            }
+                            turn_text.push_str(&t);
+                        }
+                        ProviderEvent::ThinkingDelta(t) => {
+                            if let Some(observer) = &self.observer {
+                                observer.on_thinking_delta(&t);
+                            }
+                        }
+                        ProviderEvent::ThoughtSignature {
+                            signature,
+                            tool_call_id,
+                        } => {
+                            thought_signatures.push((signature, tool_call_id));
+                        }
+                        ProviderEvent::ToolCall(c) => {
+                            let call = ToolCall {
+                                id: c.id,
+                                name: c.name,
+                                arguments: c.arguments,
+                            };
+                            let mut spawned = None;
+                            let mut cached_hook = None;
+                            if speculative_open
+                                && speculative_in_flight < MAX_PARALLEL_TOOL_CONCURRENCY
+                                && !cancel.is_cancelled()
+                                && malformed_arguments_detail(&call.arguments).is_none()
+                            {
+                                let sig = (call.name.clone(), call.arguments.to_string());
+                                if stream_last_sig.as_ref() == Some(&sig) {
+                                    stream_repeats += 1;
+                                } else {
+                                    stream_repeats = 0;
+                                    stream_last_sig = Some(sig);
+                                }
+                                let lc = {
+                                    let entry = stream_loop_counts
+                                        .entry(tool_call_signature(&call.name, &call.arguments))
+                                        .or_insert(0);
+                                    *entry += 1;
+                                    *entry
+                                };
+                                let def = defs.iter().find(|d| d.name == call.name);
+                                if lc < LOOP_GUARD_NUDGE_AT
+                                    && let Some(d) = def
+                                    && !d.mutates
+                                    && !d.requires_approval
+                                    && !matches!(
+                                        call.name.as_str(),
+                                        "memory.page_in" | "memory.page_out"
+                                    )
                                 {
-                                    stream_provenance.note_tool_result(
-                                        &call.name,
-                                        Some(&call.arguments),
-                                        &ctx.cwd,
+                                    let hv = self.hooks.pre_tool_use(
+                                        &call,
+                                        Some(&d.name),
+                                        &ctx.session_id,
                                     );
-                                    let tools_arc = Arc::clone(&self.tools);
-                                    let obs = self.observer.clone();
-                                    let ctx_owned = ctx.clone();
-                                    let call_owned = call.clone();
-                                    let cancel_owned = cancel.clone();
-                                    spawned = Some(tokio::spawn(async move {
-                                        dispatch_tool_speculative(
-                                            tools_arc,
-                                            obs,
-                                            ctx_owned,
-                                            call_owned,
-                                            cancel_owned,
-                                        )
-                                        .await
-                                    }));
-                                    speculative_in_flight += 1;
+                                    let gd = self.cfg.guardrails.decide_with_args(
+                                        d,
+                                        Some(&call.arguments),
+                                        step,
+                                        stream_repeats,
+                                    );
+                                    let ta = self
+                                        .cfg
+                                        .guardrails
+                                        .trifecta_action(&stream_provenance, &call.name);
+                                    if hv == HookVerdict::Allow
+                                        && gd == GuardrailDecision::Allow
+                                        && matches!(ta, crate::guardrails::TrifectaAction::Allow)
+                                    {
+                                        stream_provenance.note_tool_result(
+                                            &call.name,
+                                            Some(&call.arguments),
+                                            &ctx.cwd,
+                                        );
+                                        let tools_arc = Arc::clone(&self.tools);
+                                        let obs = self.observer.clone();
+                                        let ctx_owned = ctx.clone();
+                                        let call_owned = call.clone();
+                                        let cancel_owned = cancel.clone();
+                                        spawned = Some(tokio::spawn(async move {
+                                            dispatch_tool_speculative(
+                                                tools_arc,
+                                                obs,
+                                                ctx_owned,
+                                                call_owned,
+                                                cancel_owned,
+                                            )
+                                            .await
+                                        }));
+                                        speculative_in_flight += 1;
+                                    } else {
+                                        speculative_open = false;
+                                    }
+                                    cached_hook = Some(hv);
                                 } else {
                                     speculative_open = false;
                                 }
-                                cached_hook = Some(hv);
                             } else {
                                 speculative_open = false;
                             }
-                        } else {
-                            speculative_open = false;
+                            speculative_handles.push(spawned);
+                            pre_hook_verdicts.push(cached_hook);
+                            calls.push(call);
                         }
-                        speculative_handles.push(spawned);
-                        pre_hook_verdicts.push(cached_hook);
-                        calls.push(call);
-                    }
-                    ProviderEvent::CacheUsage {
-                        cache_read_input_tokens,
-                        cache_creation_input_tokens,
-                    } => {
-                        // Creation count already folded into `usage` by
-                        // `usage.observe` above; read + creation also
-                        // ride the step facts for the trace recorder.
-                        step_cache_read_tokens = cache_read_input_tokens;
-                        step_cache_creation_tokens = cache_creation_input_tokens;
-                    }
-                    ProviderEvent::Done {
-                        finish_reason: fr,
-                        prompt_tokens,
-                        completion_tokens,
-                    } => {
-                        // First Done terminates the step: canonicalise
-                        // the wire wording here too (defense in depth
-                        // for providers that bypass the wire mapping)
-                        // and stop consuming — anything after Done is
-                        // not part of this model step. A stream that
-                        // ends WITHOUT Done leaves `saw_done` false
-                        // and is never a clean finish (see below).
-                        saw_done = true;
-                        finish_reason = canonical_finish_reason(&fr);
-                        step_input_tokens = prompt_tokens;
-                        step_output_tokens = completion_tokens;
-                        break;
+                        ProviderEvent::CacheUsage {
+                            cache_read_input_tokens,
+                            cache_creation_input_tokens,
+                        } => {
+                            // Creation count already folded into `usage` by
+                            // `usage.observe` above; read + creation also
+                            // ride the step facts for the trace recorder.
+                            step_cache_read_tokens = cache_read_input_tokens;
+                            step_cache_creation_tokens = cache_creation_input_tokens;
+                        }
+                        ProviderEvent::Done {
+                            finish_reason: fr,
+                            prompt_tokens,
+                            completion_tokens,
+                        } => {
+                            // First Done terminates the step: canonicalise
+                            // the wire wording here too (defense in depth
+                            // for providers that bypass the wire mapping)
+                            // and stop consuming — anything after Done is
+                            // not part of this model step. A stream that
+                            // ends WITHOUT Done leaves `saw_done` false
+                            // and is never a clean finish (see below).
+                            saw_done = true;
+                            finish_reason = canonical_finish_reason(&fr);
+                            step_input_tokens = prompt_tokens;
+                            step_output_tokens = completion_tokens;
+                            break;
+                        }
                     }
                 }
-            }
-            if cancel.is_cancelled() {
-                cancelled_mid_stream = true;
-            }
+                if retry_this_stream {
+                    continue;
+                }
+                if cancel.is_cancelled() {
+                    cancelled_mid_stream = true;
+                }
+                break (
+                    turn_text,
+                    calls,
+                    thought_signatures,
+                    finish_reason,
+                    saw_done,
+                    step_input_tokens,
+                    step_output_tokens,
+                    step_cache_read_tokens,
+                    step_cache_creation_tokens,
+                    cancelled_mid_stream,
+                    speculative_handles,
+                    pre_hook_verdicts,
+                );
+            };
+            let mut speculative_handles = speculative_handles;
+            let mut pre_hook_verdicts = pre_hook_verdicts;
             // The model stream touched the provider just now: the
             // keepalive clock restarts here, so only the following
             // tool execution (plus overhead) counts toward the TTL.

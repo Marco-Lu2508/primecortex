@@ -91,15 +91,18 @@ pub enum McpTransport {
     Stdio,
     /// Streamable-HTTP endpoint (real `rmcp` transport, see
     /// `McpClient::connect_http`). `auth_header` is a bearer token
-    /// value (without the `Bearer ` prefix); prefer `$VAR` expansion
-    /// via config conventions for secrets — values here are sent
-    /// verbatim, so keep them out of committed configs.
+    /// value (without the `Bearer ` prefix); `headers` carries arbitrary
+    /// custom HTTP headers (e.g. `Authorization = "Basic ${NEXTCLOUD_MCP_BASIC}"`
+    /// or `X-Goog-Api-Key = "${KEY}"`) with `$VAR` / `${VAR}` env expansion.
     Http {
         /// Full endpoint URL, e.g. `http://127.0.0.1:8000/mcp`.
         url: String,
-        /// Optional bearer token sent as `Authorization: Bearer …`.
+        /// Optional bearer token sent as `Authorization: Bearer ***` (supports `$VAR` expansion).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auth_header: Option<String>,
+        /// Optional custom HTTP headers (supports `$VAR` / `${VAR}` / `${VAR:-default}` expansion).
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        headers: HashMap<String, String>,
     },
 }
 
@@ -235,7 +238,7 @@ impl McpConfig {
     }
 }
 
-fn expand_dollar_refs(value: &str) -> String {
+pub(crate) fn expand_dollar_refs(value: &str) -> String {
     let mut out = String::new();
     let mut rest = value;
     while let Some(pos) = rest.find('$') {
@@ -293,6 +296,37 @@ exposure = "direct"
 [servers.echo.tools]
 secret_tool = "hidden"
 "#;
+
+    #[test]
+    fn parses_http_transport_custom_headers_with_env_expansion() {
+        let toml_text = r#"
+[servers.nextcloud]
+name = "nextcloud"
+[servers.nextcloud.transport]
+kind = "http"
+url = "https://cloud.example.com/mcp"
+[servers.nextcloud.transport.headers]
+Authorization = "Basic ${PC_TEST_UNSET_BASIC:-ZGVtbzpwYXNz}"
+X-Custom-Key = "static-val"
+"#;
+        let cfg = McpConfig::from_toml(toml_text).expect("parse");
+        let srv = cfg.servers.get("nextcloud").expect("nextcloud");
+        match &srv.transport {
+            McpTransport::Http { url, headers, .. } => {
+                assert_eq!(url, "https://cloud.example.com/mcp");
+                let expanded = cfg.expand_http_headers(headers);
+                assert_eq!(
+                    expanded.get("Authorization").map(String::as_str),
+                    Some("Basic ZGVtbzpwYXNz")
+                );
+                assert_eq!(
+                    expanded.get("X-Custom-Key").map(String::as_str),
+                    Some("static-val")
+                );
+            }
+            other => panic!("expected Http transport, got {other:?}"),
+        }
+    }
 
     #[test]
     fn parses_toml_with_exposure_overrides() {

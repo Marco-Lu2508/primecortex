@@ -246,6 +246,51 @@ pub fn render(doc: &SkillDocument) -> String {
     out
 }
 
+/// Parse either a plain integer (`"3"`) or a SemVer string (`"0.4.0"`, `"\"1.2.3\""`,
+/// `"v2.1.0"`) from `SKILL.md` front-matter into a monotonic `u32` version number.
+fn parse_skill_version(raw: &str) -> Result<u32> {
+    let trimmed = raw
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim()
+        .trim_start_matches(['v', 'V']);
+    if let Ok(n) = trimmed.parse::<u32>() {
+        return Ok(n);
+    }
+    // Strip pre-release / build metadata (e.g. `1.2.3-beta.1+build`)
+    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
+    let parts: Vec<&str> = core.split('.').collect();
+    if (2..=3).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+    {
+        let major: u32 = parts[0].parse().map_err(|_| {
+            PrimeCortexError::InvalidInput(format!("SKILL.md: bad version {raw:?}"))
+        })?;
+        let minor: u32 = parts[1].parse().map_err(|_| {
+            PrimeCortexError::InvalidInput(format!("SKILL.md: bad version {raw:?}"))
+        })?;
+        let patch: u32 = if parts.len() == 3 {
+            parts[2].parse().map_err(|_| {
+                PrimeCortexError::InvalidInput(format!("SKILL.md: bad version {raw:?}"))
+            })?
+        } else {
+            0
+        };
+        // Pack cleanly (e.g. 0.4.0 -> 400, 1.2.3 -> 10203) without overflowing u32; minimum 1.
+        let packed = major
+            .saturating_mul(10_000)
+            .saturating_add(minor.saturating_mul(100))
+            .saturating_add(patch);
+        return Ok(packed.max(1));
+    }
+    Err(PrimeCortexError::InvalidInput(format!(
+        "SKILL.md: bad version {raw:?}"
+    )))
+}
+
 /// Parse SKILL.md text. Errors are [`PrimeCortexError::InvalidInput`] with a
 /// `SKILL.md:` prefix so callers can surface the offending file.
 pub fn parse(text: &str) -> Result<SkillDocument> {
@@ -315,10 +360,7 @@ pub fn parse(text: &str) -> Result<SkillDocument> {
         })
         .unwrap_or_default();
     let version = take(&mut meta, "version")
-        .map(|v| {
-            v.parse::<u32>()
-                .map_err(|_| PrimeCortexError::InvalidInput(format!("SKILL.md: bad version {v:?}")))
-        })
+        .map(|v| parse_skill_version(&v))
         .transpose()?
         .unwrap_or(1);
     let status = take(&mut meta, "status")

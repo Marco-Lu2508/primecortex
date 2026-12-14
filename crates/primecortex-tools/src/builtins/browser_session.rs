@@ -2518,11 +2518,86 @@ pub(crate) async fn human_type(sess: &mut BrowserSession, text: &str, label: &st
     sess.emit_cursor(sess.cursor_x, sess.cursor_y, "type", &short_lbl);
 
     // Snappy human typing cadence (~1s max for long strings).
+    // Prefer real keyDown+keyUp events for printable ASCII so controlled inputs,
+    // formula editors (MathQuill/Mathegym) and keydown-driven widgets advance the
+    // caret properly instead of reversing characters under `Input.insertText`.
     let base_ms: u64 = if total > 40 { 8 } else { 14 };
     for (idx, ch) in text.chars().enumerate() {
-        let s = ch.to_string();
-        sess.cdp("Input.insertText", serde_json::json!({ "text": s }))
-            .await?;
+        if ch.is_ascii() && !ch.is_ascii_control() {
+            let s = ch.to_string();
+            let upper = ch.to_ascii_uppercase();
+            let code = if ch.is_ascii_alphabetic() {
+                format!("Key{upper}")
+            } else if ch.is_ascii_digit() {
+                format!("Digit{ch}")
+            } else if ch == ' ' {
+                "Space".to_owned()
+            } else {
+                String::new()
+            };
+            let vk = if ch.is_ascii_alphanumeric() || ch == ' ' {
+                i64::from(upper as u32)
+            } else {
+                0
+            };
+            let modifiers = if ch.is_ascii_uppercase() { 8 } else { 0 };
+            let _ = sess
+                .cdp(
+                    "Input.dispatchKeyEvent",
+                    serde_json::json!({
+                        "type": "keyDown",
+                        "key": s,
+                        "code": code,
+                        "text": s,
+                        "unmodifiedText": s,
+                        "windowsVirtualKeyCode": vk,
+                        "nativeVirtualKeyCode": vk,
+                        "modifiers": modifiers,
+                    }),
+                )
+                .await;
+            let _ = sess
+                .cdp(
+                    "Input.dispatchKeyEvent",
+                    serde_json::json!({
+                        "type": "keyUp",
+                        "key": s,
+                        "code": code,
+                        "windowsVirtualKeyCode": vk,
+                        "nativeVirtualKeyCode": vk,
+                        "modifiers": modifiers,
+                    }),
+                )
+                .await;
+        } else if ch == '\n' {
+            let _ = sess
+                .cdp(
+                    "Input.dispatchKeyEvent",
+                    serde_json::json!({
+                        "type": "keyDown",
+                        "key": "Enter",
+                        "code": "Enter",
+                        "text": "\r",
+                        "windowsVirtualKeyCode": 13,
+                    }),
+                )
+                .await;
+            let _ = sess
+                .cdp(
+                    "Input.dispatchKeyEvent",
+                    serde_json::json!({
+                        "type": "keyUp",
+                        "key": "Enter",
+                        "code": "Enter",
+                        "windowsVirtualKeyCode": 13,
+                    }),
+                )
+                .await;
+        } else {
+            let s = ch.to_string();
+            sess.cdp("Input.insertText", serde_json::json!({ "text": s }))
+                .await?;
+        }
         let jitter = ((human_jitter(seed ^ (idx as u64 * 41)) + 1.0) * 16.0) as u64;
         let pause = if ch == ' ' { jitter + 14 } else { jitter };
         tokio::time::sleep(Duration::from_millis(base_ms + pause)).await;

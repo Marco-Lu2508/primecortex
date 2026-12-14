@@ -269,6 +269,7 @@ pub fn install_mcp_preset(
             McpTransport::Http {
                 url: preset.target.to_owned(),
                 auth_header: token_clean.map(ToOwned::to_owned),
+                headers: HashMap::new(),
             },
             Vec::new(),
         )
@@ -337,6 +338,7 @@ pub fn add_custom_mcp(
             McpTransport::Http {
                 url: target.to_owned(),
                 auth_header: auth,
+                headers: HashMap::new(),
             },
             Vec::new(),
         )
@@ -396,18 +398,29 @@ pub fn list_mcp_summaries(data_dir: &Path) -> anyhow::Result<Vec<McpServerSummar
         .servers
         .values()
         .map(|s| match &s.transport {
-            McpTransport::Http { url, auth_header } => McpServerSummary {
+            McpTransport::Http {
+                url,
+                auth_header,
+                headers,
+            } => McpServerSummary {
                 name: s.name.clone(),
                 transport: "http".to_owned(),
                 target: url.clone(),
                 args: Vec::new(),
                 exposure: s.exposure.as_str().to_owned(),
-                has_auth: auth_header.as_ref().is_some_and(|a| !a.is_empty()),
+                has_auth: auth_header.as_ref().is_some_and(|a| !a.is_empty())
+                    || !headers.is_empty(),
                 auth_preview: auth_header
                     .as_deref()
                     .filter(|a| !a.is_empty())
                     .map(mask_key)
-                    .unwrap_or_default(),
+                    .unwrap_or_else(|| {
+                        if headers.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{} header(s)", headers.len())
+                        }
+                    }),
             },
             McpTransport::Stdio => McpServerSummary {
                 name: s.name.clone(),

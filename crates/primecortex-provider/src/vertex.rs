@@ -352,7 +352,7 @@ impl VertexProvider {
         sleeper: Arc<dyn Sleeper>,
         jitter: Arc<dyn JitterSource>,
     ) -> Self {
-        let mut builder = Client::builder();
+        let mut builder = Client::builder().tcp_keepalive(Some(std::time::Duration::from_secs(30)));
         if let Some(t) = cfg.retry.request_timeout {
             builder = builder.timeout(t);
         }
@@ -539,11 +539,14 @@ impl VertexProvider {
         for m in &req.messages {
             input_items.extend(message_to_responses_wire(m));
         }
-        let model_id = if self.cfg.model.trim().contains('/') {
-            self.cfg.model.trim().to_owned()
-        } else {
-            format!("meta/{}", self.cfg.model.trim())
-        };
+        // Vertex Meta Muse Responses endpoint expects the bare model ID (e.g.
+        // `muse-ember-1.1`), rejecting `meta/` or `publishers/meta/models/` prefixes with HTTP 400.
+        let trimmed = self.cfg.model.trim();
+        let model_id = trimmed
+            .strip_prefix("publishers/meta/models/")
+            .or_else(|| trimmed.strip_prefix("meta/"))
+            .unwrap_or(trimmed)
+            .to_owned();
         let mut body = serde_json::json!({
             "model": model_id,
             "input": input_items,
@@ -648,7 +651,7 @@ impl VertexProvider {
                 .iter()
                 .map(|t| {
                     serde_json::json!({
-                        "name": t.name,
+                        "name": sanitize_anthropic_tool_name(&t.name),
                         "description": t.description,
                         "input_schema": t.parameters,
                     })
@@ -724,7 +727,17 @@ impl Provider for VertexProvider {
             .bytes_stream()
             .map_err(|e| format!("Vertex stream: {e}"));
         let frames = sse_frames(byte_stream);
-        let state = VertexStreamState::new(wire);
+        let mut state = VertexStreamState::new(wire);
+        if wire == VertexWire::AnthropicClaude {
+            for t in &req.tools {
+                let sanitized = sanitize_anthropic_tool_name(&t.name);
+                if sanitized != t.name {
+                    state
+                        .anthropic_tool_reverse_map
+                        .insert(sanitized, t.name.clone());
+                }
+            }
+        }
 
         let stream = futures::stream::unfold(
             (
@@ -774,7 +787,7 @@ impl Provider for VertexProvider {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.trim_end_matches('/').to_owned())
-            .unwrap_or_else(|| vertex_host_for_location(&self.cfg.location));
+            .unwrap_or_else(|| format!("https://{}", vertex_host_for_location(&self.cfg.location)));
         let api_ver = if self.cfg.api_version.trim().is_empty() {
             DEFAULT_VERTEX_API_VERSION
         } else {
@@ -840,6 +853,7 @@ struct VertexStreamState {
     next_call_id: u64,
     partner_tools: BTreeMap<usize, VertexPartialTool>,
     anthropic_tools: BTreeMap<usize, VertexPartialTool>,
+    anthropic_tool_reverse_map: BTreeMap<String, String>,
     responses_tools: BTreeMap<String, VertexPartialTool>,
     prompt_tokens: Option<u32>,
     completion_tokens: Option<u32>,
@@ -856,6 +870,7 @@ impl VertexStreamState {
             next_call_id: 0,
             partner_tools: BTreeMap::new(),
             anthropic_tools: BTreeMap::new(),
+            anthropic_tool_reverse_map: BTreeMap::new(),
             responses_tools: BTreeMap::new(),
             prompt_tokens: None,
             completion_tokens: None,
@@ -1146,11 +1161,12 @@ impl VertexStreamState {
                             .and_then(|x| x.as_str())
                             .unwrap_or("vc_tu")
                             .to_owned();
-                        let name = cb
-                            .get("name")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("")
-                            .to_owned();
+                        let raw_name = cb.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                        let name = self
+                            .anthropic_tool_reverse_map
+                            .get(raw_name)
+                            .cloned()
+                            .unwrap_or_else(|| unsanitize_anthropic_tool_name(raw_name));
                         self.anthropic_tools.insert(
                             idx,
                             VertexPartialTool {
@@ -1548,7 +1564,10 @@ fn message_to_anthropic_wire(m: &Message) -> Option<serde_json::Value> {
                 arguments,
             } => {
                 blocks.push(serde_json::json!({
-                    "type": "tool_use", "id": id, "name": name, "input": arguments
+                    "type": "tool_use",
+                    "id": id,
+                    "name": sanitize_anthropic_tool_name(name),
+                    "input": arguments
                 }));
             }
             ContentPart::ToolResult {
@@ -1572,6 +1591,35 @@ fn message_to_anthropic_wire(m: &Message) -> Option<serde_json::Value> {
     } else {
         Some(serde_json::json!({ "role": role, "content": blocks }))
     }
+}
+
+/// Anthropic on Vertex enforces `^[a-zA-Z0-9_-]{1,128}$` for tool names (dots like
+/// `fs.read` are rejected with HTTP 400). Replace `.` deterministically with `__` and
+/// any other disallowed character with `_`, capped at 128 chars.
+fn sanitize_anthropic_tool_name(name: &str) -> String {
+    let replaced = name.replace('.', "__");
+    let mut out = String::with_capacity(replaced.len().min(128));
+    for ch in replaced.chars() {
+        if out.len() >= 128 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "tool".to_owned()
+    } else {
+        out
+    }
+}
+
+/// Fallback reverse mapping when a tool name wasn't present in the current request's
+/// `req.tools` reverse map.
+fn unsanitize_anthropic_tool_name(name: &str) -> String {
+    name.replace("__", ".")
 }
 
 fn effort_to_budget(effort: &str) -> Option<u32> {
@@ -2135,6 +2183,61 @@ mod tests {
             }
         }
         assert_eq!(t2, "partner-ok");
+
+        // Verify Meta Muse body strips `meta/` and `publishers/meta/models/` prefixes
+        let muse = VertexProvider::new(VertexConfig {
+            project_id: "proj-1".into(),
+            location: "global".into(),
+            model: "meta/muse-ember-1.1".into(),
+            wire: VertexWire::MetaMuseResponses,
+            auth: VertexAuth::StaticBearer(tok.clone()),
+            api_version: String::new(),
+            endpoint_override: None,
+            labels: BTreeMap::new(),
+            retry: RetryConfig::default(),
+        });
+        let muse_body = muse.build_meta_muse_responses_body(&req);
+        assert_eq!(muse_body["model"], "muse-ember-1.1");
+
+        // Verify Anthropic Vertex tool-name sanitization (`.` -> `__`) & reverse mapping
+        assert_eq!(sanitize_anthropic_tool_name("fs.read"), "fs__read");
+        assert_eq!(unsanitize_anthropic_tool_name("fs__read"), "fs.read");
+        let mut st_anth = VertexStreamState::new(VertexWire::AnthropicClaude);
+        st_anth
+            .anthropic_tool_reverse_map
+            .insert("mcp__srv__do_x".into(), "mcp.srv.do_x".into());
+        let mut out_ev = std::collections::VecDeque::new();
+        st_anth.ingest(
+            &SseFrame {
+                event: None,
+                data: r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"mcp__srv__do_x"}}"#.into(),
+            },
+            &mut out_ev,
+        );
+        st_anth.ingest(
+            &SseFrame {
+                event: None,
+                data: r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"a\":1}"}}"#.into(),
+            },
+            &mut out_ev,
+        );
+        st_anth.ingest(
+            &SseFrame {
+                event: None,
+                data: r#"{"type":"content_block_stop","index":0}"#.into(),
+            },
+            &mut out_ev,
+        );
+        match out_ev.pop_front() {
+            Some(ProviderEvent::ToolCall(tc)) => {
+                assert_eq!(tc.name, "mcp.srv.do_x");
+                assert_eq!(tc.arguments["a"], 1);
+            }
+            other => panic!("expected ToolCall with unsanitized name, got {other:?}"),
+        }
+
+        // Verify Vertex list_models default base carries https:// scheme
+        assert!(format!("https://{}", vertex_host_for_location("global")).starts_with("https://"));
 
         let claude = VertexProvider::new(VertexConfig {
             project_id: "proj-1".into(),

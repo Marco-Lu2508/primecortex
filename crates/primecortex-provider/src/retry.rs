@@ -64,15 +64,39 @@ pub fn is_retryable_status(status: u16) -> bool {
     status == 429 || (500..=599).contains(&status)
 }
 
+/// Whether a transport/stream error message indicates a transient disconnect
+/// or truncated chunked/HTTP2 body (e.g. `error decoding response body`) that
+/// is safe to retry.
+#[must_use]
+pub fn is_transient_stream_error_message(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    m.contains("stream error")
+        || m.contains("error decoding response body")
+        || m.contains("connection reset")
+        || m.contains("connection closed")
+        || m.contains("unexpected eof")
+        || m.contains("broken pipe")
+        || m.contains("timed out")
+        || m.contains("timeout")
+        || m.contains("http2 error")
+        || m.contains("incomplete message")
+}
+
 /// Whether a [`PrimeCortexError`] is transient enough to retry.
 #[must_use]
 pub fn is_retryable(err: &PrimeCortexError) -> bool {
     match err {
-        PrimeCortexError::ProviderDetailed { status, .. } => {
-            *status == Some(429) || status.is_some_and(|s| (500..=599).contains(&s))
+        PrimeCortexError::ProviderDetailed { status, message } => {
+            *status == Some(429)
+                || status.is_some_and(|s| (500..=599).contains(&s))
+                || (status.is_none() && is_transient_stream_error_message(message))
         }
         PrimeCortexError::Provider(msg) => {
-            msg.contains("503") || msg.contains("502") || msg.contains("500")
+            msg.contains("503")
+                || msg.contains("502")
+                || msg.contains("500")
+                || msg.contains("429")
+                || is_transient_stream_error_message(msg)
         }
         _ => false,
     }
@@ -229,6 +253,13 @@ mod tests {
             message: "unauthorized".into(),
         }));
         assert!(!is_retryable(&PrimeCortexError::InvalidInput("x".into())));
+        assert!(is_retryable(&PrimeCortexError::ProviderDetailed {
+            status: None,
+            message: "stream error: error decoding response body".into(),
+        }));
+        assert!(is_retryable(&PrimeCortexError::Provider(
+            "stream error: connection reset by peer".into()
+        )));
     }
 
     #[test]

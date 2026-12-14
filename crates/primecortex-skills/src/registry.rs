@@ -164,6 +164,39 @@ pub struct SkillRegistry {
     load_warnings: Vec<String>,
 }
 
+/// Recursively discover `SKILL.md` files (supports `<dir>/<skill>/SKILL.md` as
+/// well as nested category folders `<dir>/<category>/<skill>/SKILL.md` up to
+/// depth 3) plus top-level `*.md` skill files.
+fn collect_skill_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<()> {
+    const MAX_CATEGORY_DEPTH: usize = 3;
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| PrimeCortexError::Storage(format!("skills dir {}: {e}", dir.display())))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| PrimeCortexError::Storage(format!("skills dir: {e}")))?;
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            let candidate = path.join("SKILL.md");
+            if candidate.is_file() {
+                out.push(candidate);
+            } else if depth < MAX_CATEGORY_DEPTH
+                && !matches!(
+                    name,
+                    "references" | "scripts" | "templates" | "assets" | "node_modules" | "target"
+                )
+            {
+                let _ = collect_skill_files(&path, depth + 1, out);
+            }
+        } else if depth == 0 && path.extension().is_some_and(|x| x == "md") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
 /// Optional embedding inputs for hybrid top-N retrieval: a query
 /// vector plus per-skill vectors keyed by skill name.
 impl SkillRegistry {
@@ -190,20 +223,7 @@ impl SkillRegistry {
         let dir = dir.as_ref();
         let mut reg = Self::new();
         let mut files: Vec<PathBuf> = Vec::new();
-        let entries = std::fs::read_dir(dir)
-            .map_err(|e| PrimeCortexError::Storage(format!("skills dir {}: {e}", dir.display())))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| PrimeCortexError::Storage(format!("skills dir: {e}")))?;
-            let path = entry.path();
-            if path.is_dir() {
-                let candidate = path.join("SKILL.md");
-                if candidate.is_file() {
-                    files.push(candidate);
-                }
-            } else if path.extension().is_some_and(|x| x == "md") {
-                files.push(path);
-            }
-        }
+        collect_skill_files(dir, 0, &mut files)?;
         files.sort();
         for file in files {
             let text = match std::fs::read_to_string(&file) {
@@ -1982,5 +2002,44 @@ mod render_turn_tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_semver_versions_and_nested_category_subdirs() {
+        let semver_skill = "---\nname: semver-demo\ndescription: SemVer frontmatter\nversion: \"0.4.0\"\n---\nBody text.\n";
+        let doc = parse(semver_skill).expect("semver parse");
+        assert_eq!(doc.name, "semver-demo");
+        assert!(doc.version >= 1);
+
+        let semver_unquoted =
+            "---\nname: semver-two\ndescription: Unquoted SemVer\nversion: 1.2.3\n---\nBody.\n";
+        let doc2 = parse(semver_unquoted).expect("unquoted semver parse");
+        assert!(doc2.version > doc.version);
+
+        let dir = std::env::temp_dir().join(format!(
+            "pc-skill-cat-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let nested = dir.join("devops").join("homelab-check");
+        std::fs::create_dir_all(&nested).expect("mkdir");
+        std::fs::write(
+            nested.join("SKILL.md"),
+            "---\nname: homelab-check\ndescription: Nested category skill\nversion: 0.4.0\n---\nCheck hosts.\n",
+        )
+        .expect("write");
+        let reg = SkillRegistry::load_dir(&dir).expect("load_dir");
+        assert!(
+            reg.get("homelab-check").is_some(),
+            "nested category skill must load"
+        );
+        assert!(
+            reg.load_warnings().is_empty(),
+            "warnings: {:?}",
+            reg.load_warnings()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

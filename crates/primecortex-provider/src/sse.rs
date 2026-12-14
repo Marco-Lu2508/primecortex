@@ -66,19 +66,30 @@ where
                 if let Some(frame) = pending.pop_front() {
                     return Some((frame, (inner, buffer, pending)));
                 }
-                if let Some(pos) = buffer.find("\n\n") {
+                let next_sep = match (buffer.find("\r\n\r\n"), buffer.find("\n\n")) {
+                    (Some(a), Some(b)) => {
+                        if a <= b {
+                            Some((a, 4))
+                        } else {
+                            Some((b, 2))
+                        }
+                    }
+                    (Some(a), None) => Some((a, 4)),
+                    (None, Some(b)) => Some((b, 2)),
+                    (None, None) => None,
+                };
+                if let Some((pos, sep_len)) = next_sep {
                     let raw = buffer[..pos].to_owned();
-                    buffer.drain(..pos + 2);
+                    buffer.drain(..pos + sep_len);
                     let frame = parse_frame(&raw);
                     if !frame.data.is_empty() || frame.event.is_some() {
                         pending.push_back(Ok(frame));
                     }
                     continue;
                 }
-                // Some gateways separate frames with \r\n\r\n only; the
-                // \n\n search above also matches inside \r\n\r\n after the
-                // first \r\n, so both layouts split. At EOF a trailing
-                // partial frame is flushed as-is.
+                // Both CRLF (\r\n\r\n, used by Google Vertex AI Gemini) and LF (\n\n)
+                // frame separators are handled above by splitting at whichever comes
+                // earliest. At EOF a trailing partial frame is flushed as-is.
                 match inner.next().await {
                     Some(Ok(bytes)) => buffer.push_str(&String::from_utf8_lossy(&bytes)),
                     Some(Err(e)) => {
@@ -147,5 +158,20 @@ mod tests {
         let f = parse_frame("event: ping\ndata: line1\ndata: line2\n: comment");
         assert_eq!(f.event.as_deref(), Some("ping"));
         assert_eq!(f.data, "line1\nline2");
+    }
+
+    #[tokio::test]
+    async fn crlf_crlf_multi_frame_stream_splits_every_frame_cleanly() {
+        // Google Vertex AI Gemini separates SSE frames with \r\n\r\n.
+        let s = sse_frames(bytes_stream(vec![
+            "data: {\"c\":1}\r\n\r\ndata: {\"c\":2}\r\n",
+            "\r\nevent: done\r\ndata: {\"c\":3}\r\n\r\n",
+        ]));
+        let frames: Vec<SseFrame> = s.map(|r| r.expect("frame")).collect().await;
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0].data, "{\"c\":1}");
+        assert_eq!(frames[1].data, "{\"c\":2}");
+        assert_eq!(frames[2].event.as_deref(), Some("done"));
+        assert_eq!(frames[2].data, "{\"c\":3}");
     }
 }

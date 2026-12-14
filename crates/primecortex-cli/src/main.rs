@@ -3026,7 +3026,8 @@ async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
         .with_subagents_manager(subagents_mgr)
         .with_inbox(inbox_store)
         .with_team_sync(team_sync_store)
-        .with_remote_hub(remote_hub),
+        .with_remote_hub(remote_hub)
+        .with_auth(Arc::new(primecortex_cli::web::auth::AuthManager::from_env())),
     );
     let port = flags.port.unwrap_or(8765);
     let host = flags.host.clone().unwrap_or_else(|| "127.0.0.1".to_owned());
@@ -3058,6 +3059,33 @@ async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(())
+}
+
+/// `primecortex auth hash-password [PASSWORD]` — generate a PBKDF2-HMAC-SHA256
+/// hash (`$pbkdf2-sha256$i=600000$...`) for `PRIMECORTEX_ADMIN_PASSWORD_HASH`.
+fn cmd_auth(args: &[String]) -> anyhow::Result<()> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    match sub {
+        "hash-password" | "hash" => {
+            let pw = if let Some(p) = args.get(1) {
+                p.clone()
+            } else {
+                use std::io::Read;
+                eprintln!("Enter password to hash (Ctrl-D to finish):");
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                buf.trim_end_matches(&['\r', '\n'][..]).to_owned()
+            };
+            let hash = primecortex_cli::web::auth::hash_password(&pw)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{hash}");
+            Ok(())
+        }
+        _ => {
+            eprintln!("Usage: primecortex auth hash-password [PASSWORD]");
+            Ok(())
+        }
+    }
 }
 
 /// `primecortex telegram [--fake] [--data-dir DIR] [--cwd DIR] [--model M] [--approve-all|--deny-gated]`.
@@ -8723,6 +8751,7 @@ async fn main() -> anyhow::Result<()> {
         }
         "voice" => cmd_voice(args).await?,
         "web" => cmd_web(args).await?,
+        "auth" => cmd_auth(args)?,
         "telegram" => cmd_telegram(args).await?,
         "discord" => cmd_discord(args).await?,
         "slack" => cmd_slack(args).await?,

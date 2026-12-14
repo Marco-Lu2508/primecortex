@@ -338,6 +338,7 @@ fn http_config(name: &str, url: String, mode: ProtocolMode) -> McpServerConfig {
         transport: McpTransport::Http {
             url,
             auth_header: None,
+            headers: HashMap::new(),
         },
         args: Vec::new(),
         env: HashMap::new(),
