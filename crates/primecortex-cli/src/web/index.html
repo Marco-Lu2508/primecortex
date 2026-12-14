@@ -1944,12 +1944,11 @@
               </div>
               <button id="gh-native-disconnect" class="btn secondary" style="height:28px;font-size:12px;display:none;" type="button">Disconnect (use Local Git)</button>
             </div>
-            <div class="hint">Sign in once to give the agent native access to your GitHub repos, issues &amp; PRs — or skip login and keep everything 100% local in self-contained Git repositories.</div>
-            <div class="row" style="flex-wrap:wrap;">
-              <input id="gh-native-token" class="input mono" type="password" placeholder="GitHub Token (ghp_... / github_pat_...)" style="min-width:260px;">
-              <button id="gh-native-save-token" class="btn accent" type="button">Connect GitHub</button>
-              <input id="gh-device-client-id" class="input mono" placeholder="OAuth Client ID (optional)" style="max-width:220px;">
-              <button id="gh-device-start-btn" class="btn secondary" type="button">Browser OAuth Login</button>
+            <div class="hint">Sign in once via OAuth in your browser to give the agent native access to your GitHub repos, issues &amp; PRs — or skip login and keep everything 100% local in self-contained Git repositories.</div>
+            <div class="row" style="flex-wrap:wrap;gap:8px;">
+              <button id="gh-device-start-btn" class="btn accent" type="button">Mit GitHub anmelden (OAuth)</button>
+              <input id="gh-native-token" class="input mono" type="password" placeholder="Oder GitHub Token (ghp_... / github_pat_...)" style="min-width:260px;">
+              <button id="gh-native-save-token" class="btn secondary" type="button">Mit Token verbinden</button>
             </div>
             <div id="gh-device-flow-box" class="hint mono" style="display:none;padding:10px 12px;border-radius:8px;background:var(--bg-rail);border:1px solid var(--border);"></div>
           </div>
@@ -6006,7 +6005,7 @@ window.addEventListener("message", async (ev) => {
 function renderOAuthQuickGrid() {
   const box = $("oauth-quick-grid");
   if (!box) return;
-  const featured = ["google", "microsoft", "atlassian", "slack", "notion", "linear", "figma", "dropbox", "gitlab", "hubspot", "salesforce", "zoom"];
+  const featured = ["github", "google", "microsoft", "atlassian", "slack", "notion", "linear", "figma", "dropbox", "gitlab", "hubspot", "salesforce", "zoom"];
   const list = featured
     .map((f) => oauthFamiliesCache.find((x) => x.family === f))
     .filter(Boolean);
@@ -6250,35 +6249,7 @@ $("gh-native-disconnect")?.addEventListener("click", async () => {
   await loadNativePlugins();
 });
 $("gh-device-start-btn")?.addEventListener("click", async () => {
-  const cid = ($("gh-device-client-id")?.value || "").trim();
-  const box = $("gh-device-flow-box");
-  if (box) { box.style.display = "block"; box.textContent = "Starting GitHub Device Flow..."; }
-  const res = await fetch("/api/plugins/native/github/device/start", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ client_id: cid }),
-  });
-  const d = await res.json().catch(() => ({}));
-  if (!res.ok || !d.device) {
-    if (box) box.textContent = d.error || "Provide an OAuth App Client ID or paste a GitHub Personal Access Token above.";
-    return;
-  }
-  const dev = d.device;
-  if (box) {
-    box.innerHTML = `Open <a href="${escapeHtml(dev.verification_uri)}" target="_blank" rel="noopener" style="color:var(--accent);">${escapeHtml(dev.verification_uri)}</a> and enter code: <strong style="color:var(--text);font-size:14px;">${escapeHtml(dev.user_code)}</strong> (waiting for authorization...)`;
-  }
-  clearInterval(ghDevicePollTimer);
-  ghDevicePollTimer = setInterval(async () => {
-    const pr = await fetch("/api/plugins/native/github/device/poll", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ client_id: cid, device_code: dev.device_code }),
-    });
-    const pd = await pr.json().catch(() => ({}));
-    if (pd.ok && pd.pending === false) {
-      clearInterval(ghDevicePollTimer);
-      if (box) box.textContent = `Connected to GitHub as @${pd.account}!`;
-      await loadNativePlugins();
-    }
-  }, Math.max(5, dev.interval || 5) * 1000);
+  await startPluginOAuth("github", true);
 });
 
 // Hook into Plugins view activation + open split-pane by default on wide desktop!
