@@ -10,8 +10,8 @@ use axum::extract::{Path as AxPath, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use primecortex_tools::builtins::media_suite::{
-    media_artifacts_root, media_b64_decode, media_b64_encode, resolve_media_artifact,
-    synthesize_cloud_tts, transcribe_cloud_stt,
+    MediaModelsConfig, media_artifacts_root, media_b64_decode, media_b64_encode,
+    resolve_media_artifact, synthesize_cloud_tts, transcribe_cloud_stt,
 };
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -145,6 +145,38 @@ pub(super) async fn post_media_stt_handler(
         "text": transcript,
         "model": model_used,
         "backend": backend_used,
+    })))
+}
+
+/// `GET /api/media/config` — return user-configured dynamic media & live model overrides.
+pub(super) async fn get_media_config_handler(
+    State(state): State<Arc<WebState>>,
+) -> Json<serde_json::Value> {
+    let cfg = state
+        .data_dir
+        .as_deref()
+        .map(MediaModelsConfig::load)
+        .unwrap_or_default();
+    Json(serde_json::json!({
+        "ok": true,
+        "config": cfg,
+    }))
+}
+
+/// `POST /api/media/config` — persist dynamic media & live model overrides (`0o600`).
+pub(super) async fn set_media_config_handler(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<MediaModelsConfig>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let dir = state
+        .data_dir
+        .as_deref()
+        .ok_or_else(|| err_json(StatusCode::BAD_REQUEST, "data_dir not configured"))?;
+    body.save(dir)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "config": body,
     })))
 }
 

@@ -1759,6 +1759,10 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/plugins", get(list_plugins).post(manage_plugins))
         .route("/api/providers", get(list_providers))
         .route("/api/providers/sync", post(sync_models_dev_handler))
+        .route(
+            "/api/providers/{id}/discover",
+            post(discover_provider_models_handler),
+        )
         .route("/api/providers/oauth/start", post(oauth_start_handler))
         .route(
             "/api/providers/oauth/exchange",
@@ -1813,6 +1817,10 @@ pub fn router(state: Arc<WebState>) -> Router {
         )
         .route("/api/media/tts", post(media_api::post_media_tts_handler))
         .route("/api/media/stt", post(media_api::post_media_stt_handler))
+        .route(
+            "/api/media/config",
+            get(media_api::get_media_config_handler).post(media_api::set_media_config_handler),
+        )
         .route("/api/proactive", get(proactive_api::get_proactive_handler))
         .route(
             "/api/proactive/config",
@@ -4412,6 +4420,199 @@ async fn manage_plugins(
     }
 }
 
+const DISCOVERED_MODELS_FILE: &str = "discovered-models.json";
+
+/// Load cached per-provider live-discovered model IDs from `<data_dir>/discovered-models.json`.
+pub(super) fn load_discovered_models(
+    data_dir: &std::path::Path,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    std::fs::read_to_string(data_dir.join(DISCOVERED_MODELS_FILE))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Persist live-discovered model IDs atomically (`0o600` on Unix) under `<data_dir>/discovered-models.json`.
+fn save_discovered_models(
+    data_dir: &std::path::Path,
+    map: &std::collections::BTreeMap<String, Vec<String>>,
+) -> std::result::Result<(), String> {
+    std::fs::create_dir_all(data_dir).map_err(|e| format!("mkdir {}: {e}", data_dir.display()))?;
+    let path = data_dir.join(DISCOVERED_MODELS_FILE);
+    let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
+    let json = serde_json::to_string_pretty(map).map_err(|e| format!("serialize: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("open tmp: {e}"))?;
+        f.write_all(json.as_bytes())
+            .map_err(|e| format!("write tmp: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, &json).map_err(|e| format!("write tmp: {e}"))?;
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| format!("rename: {e}"))?;
+    Ok(())
+}
+
+/// `POST /api/providers/{id}/discover` — live-discover available models/deployments directly
+/// from the configured provider account (Azure AI Foundry, Google Vertex, Gemini API, or OpenAI-compatible).
+async fn discover_provider_models_handler(
+    State(state): State<Arc<WebState>>,
+    axum::extract::Path(provider_id): axum::extract::Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    use primecortex_provider::Provider as _;
+    use primecortex_provider::catalog::{ProvidersConfig, find_provider};
+    use primecortex_provider::models_dev::{ModelsDevCatalog, resolve_model_info};
+    use primecortex_provider::routing::WireKind;
+
+    let dir = state
+        .data_dir
+        .as_deref()
+        .ok_or_else(|| err_json(StatusCode::BAD_REQUEST, "data_dir not configured"))?;
+    let cfg = ProvidersConfig::load(dir).unwrap_or_default();
+    let mcat = ModelsDevCatalog::load_cached(dir);
+    let pid = provider_id.trim().to_owned();
+
+    let (wire, api_key, base_url, model_name, region) =
+        if let Some(custom) = cfg.custom_providers.get(&pid) {
+            (
+                custom.wire,
+                custom.api_key.clone(),
+                custom.base_url.clone(),
+                custom.default_model.clone(),
+                None,
+            )
+        } else if let Some(spec) = find_provider(&pid) {
+            (
+                spec.wire,
+                cfg.effective_key(spec).unwrap_or_default(),
+                cfg.effective_base_url(spec),
+                cfg.effective_model(spec),
+                cfg.providers.get(spec.id).and_then(|e| e.region.clone()),
+            )
+        } else {
+            return Err(err_json(
+                StatusCode::BAD_REQUEST,
+                &format!("provider `{pid}` not found"),
+            ));
+        };
+
+    let discovered_infos = match wire {
+        WireKind::AzureFoundry => {
+            let prov = primecortex_provider::azure_foundry::AzureFoundryProvider::new(
+                primecortex_provider::azure_foundry::AzureFoundryConfig {
+                    endpoint: base_url,
+                    auth: primecortex_provider::azure_foundry::AzureAuth::ApiKey(api_key),
+                    deployment: model_name.clone(),
+                    wire: primecortex_provider::azure_foundry::AzureFoundryWire::infer_for_model(
+                        &model_name,
+                    ),
+                    api_version: primecortex_provider::azure_foundry::DEFAULT_AZURE_API_VERSION
+                        .to_owned(),
+                    retry: primecortex_provider::retry::RetryConfig::default(),
+                },
+            );
+            prov.list_models().await
+        }
+        WireKind::Gemini => {
+            let prov = primecortex_provider::gemini::GeminiProvider::new(
+                primecortex_provider::gemini::GeminiConfig {
+                    base_url,
+                    api_key,
+                    model: model_name.clone(),
+                    slug: pid.clone(),
+                    retry: primecortex_provider::retry::RetryConfig::default(),
+                },
+            );
+            prov.list_models().await
+        }
+        WireKind::Vertex => {
+            let loc = region.unwrap_or_else(|| "global".to_owned());
+            let host = primecortex_provider::vertex::vertex_host_for_location(&loc);
+            let (auth, sa_project) =
+                if !api_key.trim().is_empty() && api_key.trim().starts_with('{') {
+                    primecortex_provider::vertex::VertexAuth::from_json_str(&api_key)
+                        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?
+                } else if !api_key.trim().is_empty() {
+                    (
+                        primecortex_provider::vertex::VertexAuth::StaticBearer(api_key),
+                        None,
+                    )
+                } else {
+                    primecortex_provider::vertex::VertexAuth::from_adc()
+                        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?
+                };
+            let project_id = sa_project
+                .or_else(|| std::env::var("GOOGLE_CLOUD_PROJECT").ok())
+                .or_else(|| std::env::var("VERTEX_PROJECT_ID").ok())
+                .unwrap_or_default();
+            let prov = primecortex_provider::vertex::VertexProvider::new(
+                primecortex_provider::vertex::VertexConfig {
+                    project_id,
+                    location: loc,
+                    model: model_name.clone(),
+                    wire: primecortex_provider::vertex::VertexWire::Gemini,
+                    auth,
+                    api_version: primecortex_provider::vertex::DEFAULT_VERTEX_API_VERSION
+                        .to_owned(),
+                    endpoint_override: if base_url.trim().is_empty() {
+                        Some(host)
+                    } else {
+                        Some(base_url)
+                    },
+                    labels: std::collections::BTreeMap::new(),
+                    retry: primecortex_provider::retry::RetryConfig::default(),
+                },
+            );
+            prov.list_models().await
+        }
+        _ => {
+            let prov = primecortex_provider::openai_compatible::OpenAiCompatibleProvider::new(
+                primecortex_provider::openai_compatible::OpenAiCompatibleConfig {
+                    base_url,
+                    api_key,
+                    model: model_name.clone(),
+                    slug: pid.clone(),
+                    retry: primecortex_provider::retry::RetryConfig::default(),
+                },
+            );
+            prov.list_models().await
+        }
+    }
+    .map_err(|e| {
+        err_json(
+            StatusCode::BAD_GATEWAY,
+            &format!("live discovery failed: {e}"),
+        )
+    })?;
+
+    let ids: Vec<String> = discovered_infos.into_iter().map(|m| m.id).collect();
+    let mut cache = load_discovered_models(dir);
+    cache.insert(pid.clone(), ids.clone());
+    let _ = save_discovered_models(dir, &cache);
+
+    let infos: Vec<_> = ids
+        .iter()
+        .map(|id| resolve_model_info(Some(&mcat), &pid, id))
+        .collect();
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "provider_id": pid,
+        "count": ids.len(),
+        "models": ids,
+        "models_info": infos,
+    })))
+}
+
 async fn list_providers(
     State(state): State<Arc<WebState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -4435,6 +4636,11 @@ async fn list_providers(
         .data_dir
         .as_deref()
         .and_then(|d| OAuthTokenStore::load(d).ok())
+        .unwrap_or_default();
+    let discovered_map = state
+        .data_dir
+        .as_deref()
+        .map(load_discovered_models)
         .unwrap_or_default();
 
     let active_resolved = cfg.resolve_active_any(None);
@@ -4483,17 +4689,38 @@ async fn list_providers(
         let dyn_entry = mcat.providers.get(spec.id);
         let mut model_ids: Vec<String> = Vec::new();
         let mut models_info = Vec::new();
-        if let Some(de) = dyn_entry {
-            for m in de.models.iter().take(40) {
-                model_ids.push(m.id.clone());
-                models_info.push(m.clone());
+        // 1. Live-discovered account models / active Azure deployments come first
+        if let Some(disc_ids) = discovered_map.get(spec.id) {
+            for id in disc_ids {
+                if !model_ids.iter().any(|x| x == id) {
+                    model_ids.push(id.clone());
+                    models_info.push(resolve_model_info(Some(&mcat), spec.id, id));
+                }
             }
         }
-        for &m in spec.models {
-            if !model_ids.iter().any(|x| x == m) {
-                model_ids.push(m.to_owned());
-                models_info.push(resolve_model_info(Some(&mcat), spec.id, m));
+        // 2. Full dynamic models.dev catalog (24h auto-refresh — no static truncation!)
+        if let Some(de) = dyn_entry {
+            for m in &de.models {
+                if !model_ids.iter().any(|x| x == &m.id) {
+                    model_ids.push(m.id.clone());
+                    models_info.push(m.clone());
+                }
             }
+        }
+        // 3. Minimal offline fallback ONLY if neither live discovery nor models.dev yielded any model
+        if model_ids.is_empty() {
+            for &m in spec.models {
+                if !model_ids.iter().any(|x| x == m) {
+                    model_ids.push(m.to_owned());
+                    models_info.push(resolve_model_info(Some(&mcat), spec.id, m));
+                }
+            }
+        }
+        // Always include the user's saved default_model if custom/free-form
+        let eff_model = cfg.effective_model(spec);
+        if !eff_model.trim().is_empty() && !model_ids.iter().any(|x| x == &eff_model) {
+            model_ids.insert(0, eff_model.clone());
+            models_info.insert(0, resolve_model_info(Some(&mcat), spec.id, &eff_model));
         }
         let oauth_info = find_oauth_profile(spec.id).map(|prof| {
             let stored = oauth_store.get(spec.id);
@@ -4552,8 +4779,8 @@ async fn list_providers(
             .and_then(|e| e.default_model.clone())
             .or_else(|| de.models.first().map(|m| m.id.clone()))
             .unwrap_or_default();
-        let model_ids: Vec<String> = de.models.iter().take(10).map(|m| m.id.clone()).collect();
-        let models_info: Vec<_> = de.models.iter().take(10).cloned().collect();
+        let model_ids: Vec<String> = de.models.iter().map(|m| m.id.clone()).collect();
+        let models_info: Vec<_> = de.models.clone();
         list.push(serde_json::json!({
             "id": de.id,
             "name": de.name,

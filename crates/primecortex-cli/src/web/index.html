@@ -1765,9 +1765,12 @@
             <span class="helper">Stored locally with 0600 permissions. Leave blank to keep existing key or use OAuth.</span>
           </div>
           <div class="field">
-            <label for="prov-model">Default Model</label>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <label for="prov-model">Default Model (dynamisch oder freie Modell-ID)</label>
+              <button id="prov-discover-live-btn" class="btn ghost" style="height:24px;font-size:11px;padding:0 8px;" type="button" title="Aktive Modelle / Deployments live vom Account abrufen">Live vom Account abrufen</button>
+            </div>
             <select id="prov-model-picker" class="input" style="display:none;margin-bottom:4px;"></select>
-            <input id="prov-model" class="input mono" placeholder="anthropic/claude-sonnet-4">
+            <input id="prov-model" class="input mono" placeholder="Beliebige Modell-ID oder Azure-Deployment eingeben...">
           </div>
           <div class="row">
             <div class="field" style="flex:2;">
@@ -4336,14 +4339,11 @@ let provOnlyConfigured = localStorage.getItem("pc_prov_only_configured") === "1"
 let modelTierMode = localStorage.getItem("pc_model_tier") || "latest"; // "latest" | "all"
 function isLegacyCatalogModel(id) {
   const s = String(id || "").toLowerCase();
+  // Generic version / snapshot heuristics over dynamic models.dev + live-discovered catalogs
   return (
-    /gemini-2\./.test(s) ||
-    /gpt-4(?!\.5)/.test(s) ||
-    /gpt-3\./.test(s) ||
-    /claude-(3-|4-0|4-1|4-5)/.test(s) ||
-    /grok-3\b/.test(s) ||
-    /2411\b|2503\b/.test(s) ||
-    /embedding-001$/.test(s)
+    /(?:^|[\/-])(?:gpt-3\.5|gpt-4o-2024|gpt-4-0|gpt-4-turbo|gemini-1\.|gemini-2\.0|claude-2|claude-3-(?:opus|sonnet|haiku)|grok-2|llama-3\.0|llama-3\.1|mistral-7b|embedding-001)/.test(s) ||
+    /-2023\d{4}|-2024\d{4}|@2024\d{4}/.test(s) ||
+    /\bpreview-0[0-9]-\d{2}\b|\blegacy\b|\bdeprecated\b/.test(s)
   );
 }
 function filterModelsForTier(list) {
@@ -4351,6 +4351,30 @@ function filterModelsForTier(list) {
   const kept = list.filter((item) => !isLegacyCatalogModel(typeof item === "string" ? item : item.id));
   return kept.length ? kept : list;
 }
+$("prov-discover-live-btn")?.addEventListener("click", async () => {
+  const pid = ($("prov-id")?.value || "").trim();
+  if (!pid) return;
+  const btn = $("prov-discover-live-btn");
+  if (btn) btn.disabled = true;
+  if ($("prov-status")) $("prov-status").textContent = "Rufe aktive Modelle live vom Account ab…";
+  try {
+    const res = await apiFetch(`/api/providers/${encodeURIComponent(pid)}/discover`, { method: "POST" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if ($("prov-status")) $("prov-status").textContent = `${data.count || 0} Modelle live vom Account geladen.`;
+    const mp = $("prov-model-picker");
+    const infos = filterModelsForTier(data.models_info || []);
+    if (mp && infos.length > 0) {
+      mp.style.display = "block";
+      mp.innerHTML = infos.map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name || m.id)}</option>`).join("");
+    }
+    void loadProviders();
+  } catch (e) {
+    if ($("prov-status")) $("prov-status").textContent = `Live-Discovery: ${e.message}`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
 function syncProviderFilterButtons() {
   const cfgBtn = $("prov-only-configured-btn");
   if (cfgBtn) {

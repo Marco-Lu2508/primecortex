@@ -36,40 +36,138 @@ pub fn media_b64_decode(raw: &str) -> Result<Vec<u8>> {
     decode_base64_std_pub(raw)
 }
 
+/// Persisted file name under `<data_dir>` for user-configured media & live model overrides (`0o600`).
+pub const MEDIA_MODELS_CONFIG_FILE: &str = "media-models.json";
+
+/// Dynamic, freely overridable model IDs for all media & live capabilities.
+///
+/// Resolution priority for every capability:
+/// 1. Explicit tool / API argument (`model`)
+/// 2. Environment variable (`PRIMECORTEX_<KIND>_MODEL`)
+/// 3. Persisted user override in `<data_dir>/media-models.json`
+/// 4. Minimal offline fallback default (only when no dynamic override is set)
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct MediaModelsConfig {
+    #[serde(default)]
+    pub video_model: Option<String>,
+    #[serde(default)]
+    pub veo_model: Option<String>,
+    #[serde(default)]
+    pub image_model: Option<String>,
+    #[serde(default)]
+    pub azure_image_model: Option<String>,
+    #[serde(default)]
+    pub music_model: Option<String>,
+    #[serde(default)]
+    pub tts_model: Option<String>,
+    #[serde(default)]
+    pub azure_tts_model: Option<String>,
+    #[serde(default)]
+    pub stt_model: Option<String>,
+    #[serde(default)]
+    pub azure_stt_model: Option<String>,
+    #[serde(default)]
+    pub live_vertex_model: Option<String>,
+    #[serde(default)]
+    pub live_gemini_model: Option<String>,
+}
+
+impl MediaModelsConfig {
+    /// Load `<data_dir>/media-models.json` if present (falls back to empty overrides).
+    #[must_use]
+    pub fn load(data_dir: &Path) -> Self {
+        let p = data_dir.join(MEDIA_MODELS_CONFIG_FILE);
+        std::fs::read_to_string(p)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    /// Save `<data_dir>/media-models.json` atomically with `0o600` permissions on Unix.
+    pub fn save(&self, data_dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(data_dir).map_err(|e| {
+            PrimeCortexError::Storage(format!("media config mkdir {}: {e}", data_dir.display()))
+        })?;
+        let path = data_dir.join(MEDIA_MODELS_CONFIG_FILE);
+        let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| PrimeCortexError::Storage(format!("media config serialize: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|e| PrimeCortexError::Storage(format!("media config write tmp: {e}")))?;
+            f.write_all(json.as_bytes())
+                .map_err(|e| PrimeCortexError::Storage(format!("media config write: {e}")))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&tmp, &json)
+                .map_err(|e| PrimeCortexError::Storage(format!("media config write: {e}")))?;
+        }
+        std::fs::rename(&tmp, &path)
+            .map_err(|e| PrimeCortexError::Storage(format!("media config rename: {e}")))?;
+        Ok(())
+    }
+}
+
+fn load_runtime_media_config() -> MediaModelsConfig {
+    if let Ok(dir) = std::env::var("PRIMECORTEX_DATA_DIR") {
+        let t = dir.trim();
+        if !t.is_empty() {
+            return MediaModelsConfig::load(Path::new(t));
+        }
+    }
+    MediaModelsConfig::default()
+}
+
+/// Resolve a media model ID dynamically:
+/// explicit arg -> env var -> persisted `media-models.json` override -> minimal offline fallback.
+#[must_use]
+pub fn resolve_media_model(
+    explicit: Option<&str>,
+    env_var: &str,
+    config_override: Option<&str>,
+    offline_fallback: &str,
+) -> String {
+    if let Some(m) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return m.to_owned();
+    }
+    if let Ok(m) = std::env::var(env_var) {
+        let t = m.trim();
+        if !t.is_empty() {
+            return t.to_owned();
+        }
+    }
+    if let Some(m) = config_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return m.to_owned();
+    }
+    offline_fallback.to_owned()
+}
+
 /// Default session-artifact root directory (relative to cwd when `PRIMECORTEX_MEDIA_DIR` is unset).
 pub const MEDIA_DIR_ENV: &str = "PRIMECORTEX_MEDIA_DIR";
 
-/// Supported Gemini Omni & Veo video models.
-pub const VIDEO_MODELS: &[&str] = &[
-    "gemini-omni-1.2-flash",
-    "veo-3.1-lite-generate-001",
-    "veo-3.1-fast-generate-001",
-    "veo-3.1-generate-001",
-];
+/// Minimal offline fallback video model (override via `PRIMECORTEX_VIDEO_MODEL` / `media-models.json`).
+pub const VIDEO_MODELS: &[&str] = &["gemini-omni-1.2-flash"];
 
-/// Supported Nano Banana & Gemini image models.
-pub const GOOGLE_IMAGE_MODELS: &[&str] = &[
-    "gemini-nano-banana-3",
-    "gemini-nano-banana-2.1",
-    "gemini-3-pro-image",
-    "gemini-3.1-flash-image",
-    "gemini-3.1-flash-lite-image",
-    "gemini-2.5-flash-image",
-];
+/// Minimal offline fallback Google image model (override via `PRIMECORTEX_IMAGE_MODEL` / `media-models.json`).
+pub const GOOGLE_IMAGE_MODELS: &[&str] = &["gemini-nano-banana-3"];
 
-/// Supported Vertex AI Lyria music models.
-pub const MUSIC_MODELS: &[&str] = &["lyria-3-pro-preview", "lyria-3-clip-preview", "lyria-002"];
+/// Minimal offline fallback Lyria music model (override via `PRIMECORTEX_MUSIC_MODEL` / `media-models.json`).
+pub const MUSIC_MODELS: &[&str] = &["lyria-3-pro-preview"];
 
-/// Supported Google TTS models.
-pub const GOOGLE_TTS_MODELS: &[&str] = &[
-    "gemini-3.8-flash-tts",
-    "gemini-3.8-flash-lite-tts",
-    "gemini-2.5-pro-preview-tts",
-    "gemini-2.5-flash-preview-tts",
-];
+/// Minimal offline fallback Google TTS model (override via `PRIMECORTEX_TTS_MODEL` / `media-models.json`).
+pub const GOOGLE_TTS_MODELS: &[&str] = &["gemini-3.8-flash-tts"];
 
-/// Supported Google STT models.
-pub const GOOGLE_STT_MODELS: &[&str] = &["gemini-3.5-transcribe", "gemini-3.5-flash-lite"];
+/// Minimal offline fallback Google STT model (override via `PRIMECORTEX_STT_MODEL` / `media-models.json`).
+pub const GOOGLE_STT_MODELS: &[&str] = &["gemini-3.5-transcribe"];
 
 /// Validate a single URL/filesystem path segment for session media artifacts (strict path-traversal guard).
 pub fn validate_artifact_segment(seg: &str) -> Result<&str> {
@@ -718,8 +816,13 @@ impl Tool for VideoGenerateTool {
 
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
         let prompt = required_string(&arguments, "prompt")?;
-        let model = optional_string(&arguments, "model")?
-            .unwrap_or_else(|| "gemini-omni-1.2-flash".to_owned());
+        let mcfg = load_runtime_media_config();
+        let model = resolve_media_model(
+            optional_string(&arguments, "model")?.as_deref(),
+            "PRIMECORTEX_VIDEO_MODEL",
+            mcfg.video_model.as_deref(),
+            "gemini-omni-1.2-flash",
+        );
         let resolution =
             optional_string(&arguments, "resolution")?.unwrap_or_else(|| "720p".to_owned());
         let aspect_ratio = optional_string(&arguments, "aspect_ratio")?;
@@ -821,8 +924,13 @@ impl Tool for VideoEditTool {
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
         let video_path = required_string(&arguments, "video_path")?;
         let prompt = required_string(&arguments, "prompt")?;
-        let model = optional_string(&arguments, "model")?
-            .unwrap_or_else(|| "gemini-omni-1.2-flash".to_owned());
+        let mcfg = load_runtime_media_config();
+        let model = resolve_media_model(
+            optional_string(&arguments, "model")?.as_deref(),
+            "PRIMECORTEX_VIDEO_MODEL",
+            mcfg.video_model.as_deref(),
+            "gemini-omni-1.2-flash",
+        );
         let resolution =
             optional_string(&arguments, "resolution")?.unwrap_or_else(|| "720p".to_owned());
         let backend = optional_string(&arguments, "backend")?;
@@ -897,8 +1005,13 @@ impl Tool for VideoExtendTool {
 
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
         let prompt = required_string(&arguments, "prompt")?;
-        let model = optional_string(&arguments, "model")?
-            .unwrap_or_else(|| "gemini-omni-1.2-flash".to_owned());
+        let mcfg = load_runtime_media_config();
+        let model = resolve_media_model(
+            optional_string(&arguments, "model")?.as_deref(),
+            "PRIMECORTEX_VIDEO_MODEL",
+            mcfg.video_model.as_deref(),
+            "gemini-omni-1.2-flash",
+        );
         let extend_secs = arguments
             .get("extend_secs")
             .and_then(|v| v.as_u64())
@@ -986,8 +1099,13 @@ impl Tool for VideoUpscaleTool {
         let video_path = required_string(&arguments, "video_path")?;
         let target =
             optional_string(&arguments, "target_resolution")?.unwrap_or_else(|| "4K".to_owned());
-        let model = optional_string(&arguments, "model")?
-            .unwrap_or_else(|| "gemini-omni-1.2-flash".to_owned());
+        let mcfg = load_runtime_media_config();
+        let model = resolve_media_model(
+            optional_string(&arguments, "model")?.as_deref(),
+            "PRIMECORTEX_VIDEO_MODEL",
+            mcfg.video_model.as_deref(),
+            "gemini-omni-1.2-flash",
+        );
         let backend = optional_string(&arguments, "backend")?;
         let out_copy = optional_string(&arguments, "output_path")?;
 
@@ -1040,13 +1158,23 @@ pub async fn run_cloud_image(
     let is_az_pref = backend_pref
         .as_deref()
         .is_some_and(|b| b.eq_ignore_ascii_case("azure") || b.eq_ignore_ascii_case("openai"));
-    let model = optional_string(arguments, "model")?.unwrap_or_else(|| {
-        if is_az_pref {
-            "gpt-image-1".to_owned()
-        } else {
-            "gemini-nano-banana-3".to_owned()
-        }
-    });
+    let mcfg = load_runtime_media_config();
+    let explicit_model = optional_string(arguments, "model")?;
+    let model = if is_az_pref {
+        resolve_media_model(
+            explicit_model.as_deref(),
+            "PRIMECORTEX_AZURE_IMAGE_MODEL",
+            mcfg.azure_image_model.as_deref(),
+            "gpt-image-1",
+        )
+    } else {
+        resolve_media_model(
+            explicit_model.as_deref(),
+            "PRIMECORTEX_IMAGE_MODEL",
+            mcfg.image_model.as_deref(),
+            "gemini-nano-banana-3",
+        )
+    };
     let resolution = optional_string(arguments, "resolution")?.unwrap_or_else(|| "2K".to_owned());
     let aspect_ratio = optional_string(arguments, "aspect_ratio")?;
     let transparent = arguments
@@ -1269,8 +1397,13 @@ impl Tool for MusicGenerateTool {
 
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
         let prompt = required_string(&arguments, "prompt")?;
-        let model = optional_string(&arguments, "model")?
-            .unwrap_or_else(|| "lyria-3-pro-preview".to_owned());
+        let mcfg = load_runtime_media_config();
+        let model = resolve_media_model(
+            optional_string(&arguments, "model")?.as_deref(),
+            "PRIMECORTEX_MUSIC_MODEL",
+            mcfg.music_model.as_deref(),
+            "lyria-3-pro-preview",
+        );
         let lyrics = optional_string(&arguments, "lyrics")?;
         let negative = optional_string(&arguments, "negative_prompt")?;
         let seed = arguments.get("seed").and_then(|v| v.as_u64());
@@ -1355,8 +1488,14 @@ pub async fn synthesize_cloud_tts(
     let client = http_client(120);
 
     // Try Google Vertex / Gemini TTS first unless Azure/OpenAI explicitly selected
+    let mcfg = load_runtime_media_config();
     if !want_azure && let Ok(ep) = resolve_google_media(preferred_backend, None).await {
-        let chosen_model = model.unwrap_or("gemini-3.8-flash-tts").to_owned();
+        let chosen_model = resolve_media_model(
+            model,
+            "PRIMECORTEX_TTS_MODEL",
+            mcfg.tts_model.as_deref(),
+            "gemini-3.8-flash-tts",
+        );
         let chosen_voice = voice.unwrap_or("Puck");
         let body = serde_json::json!({
             "contents": [{ "role": "user", "parts": [{ "text": text }] }],
@@ -1395,7 +1534,12 @@ pub async fn synthesize_cloud_tts(
 
     // Azure AI Foundry / OpenAI TTS
     let az = resolve_azure_or_openai_media()?;
-    let chosen_model = model.unwrap_or("gpt-4o-mini-tts").to_owned();
+    let chosen_model = resolve_media_model(
+        model,
+        "PRIMECORTEX_AZURE_TTS_MODEL",
+        mcfg.azure_tts_model.as_deref(),
+        "gpt-4o-mini-tts",
+    );
     let chosen_voice = voice.unwrap_or("alloy");
     let url = if az.is_azure {
         format!(
@@ -1457,8 +1601,14 @@ pub async fn transcribe_cloud_stt(
         .is_some_and(|b| b.eq_ignore_ascii_case("azure") || b.eq_ignore_ascii_case("openai"));
     let client = http_client(120);
 
+    let mcfg = load_runtime_media_config();
     if !want_azure && let Ok(ep) = resolve_google_media(preferred_backend, None).await {
-        let chosen_model = model.unwrap_or("gemini-3.5-transcribe").to_owned();
+        let chosen_model = resolve_media_model(
+            model,
+            "PRIMECORTEX_STT_MODEL",
+            mcfg.stt_model.as_deref(),
+            "gemini-3.5-transcribe",
+        );
         let body = serde_json::json!({
             "contents": [{
                 "role": "user",
@@ -1496,7 +1646,12 @@ pub async fn transcribe_cloud_stt(
 
     // Azure AI Foundry / OpenAI Transcribe (JSON/multipart fallback via base64 JSON for pure-Rust without multipart feature)
     let az = resolve_azure_or_openai_media()?;
-    let chosen_model = model.unwrap_or("whisper-1").to_owned();
+    let chosen_model = resolve_media_model(
+        model,
+        "PRIMECORTEX_AZURE_STT_MODEL",
+        mcfg.azure_stt_model.as_deref(),
+        "whisper-1",
+    );
     let url = if az.is_azure {
         format!(
             "{}/openai/deployments/{chosen_model}/audio/transcriptions?api-version={}",
@@ -1834,5 +1989,38 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&tmp);
         srv.abort();
+    }
+
+    #[test]
+    fn media_models_config_roundtrip_and_dynamic_override_resolution() {
+        let tmp = std::env::temp_dir().join(format!("pc-media-cfg-{}", uuid::Uuid::new_v4()));
+        let cfg = MediaModelsConfig {
+            video_model: Some("future-omni-2.0".into()),
+            image_model: Some("future-banana-4".into()),
+            tts_model: Some("future-tts-5".into()),
+            ..MediaModelsConfig::default()
+        };
+        cfg.save(&tmp).expect("save media config");
+        let loaded = MediaModelsConfig::load(&tmp);
+        assert_eq!(loaded, cfg);
+        assert_eq!(
+            resolve_media_model(
+                None,
+                "PRIMECORTEX_TEST_UNSET_MEDIA_MODEL_XYZ",
+                loaded.video_model.as_deref(),
+                "fallback-model"
+            ),
+            "future-omni-2.0"
+        );
+        assert_eq!(
+            resolve_media_model(
+                Some("explicit-override"),
+                "PRIMECORTEX_TEST_UNSET_MEDIA_MODEL_XYZ",
+                loaded.video_model.as_deref(),
+                "fallback-model"
+            ),
+            "explicit-override"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

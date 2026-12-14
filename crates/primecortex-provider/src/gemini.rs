@@ -621,6 +621,54 @@ impl Provider for GeminiProvider {
         .await?;
         Ok(events_stream(sse_frames(resp.bytes_stream())))
     }
+
+    /// Live discovery of all models available to the configured Gemini API key (`GET /models`).
+    async fn list_models(&self) -> Result<Vec<crate::ModelInfo>> {
+        if self.cfg.api_key.is_empty() {
+            return Err(PrimeCortexError::Provider(
+                "gemini api key missing for live discovery".to_owned(),
+            ));
+        }
+        let url = format!(
+            "{}/models?pageSize=200",
+            self.cfg.base_url.trim_end_matches('/')
+        );
+        let resp = self
+            .client
+            .get(&url)
+            .header("x-goog-api-key", &self.cfg.api_key)
+            .send()
+            .await
+            .map_err(|e| PrimeCortexError::Provider(format!("gemini list_models: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(PrimeCortexError::Provider(format!(
+                "gemini list_models HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| PrimeCortexError::Provider(format!("gemini list_models json: {e}")))?;
+        let mut out = Vec::new();
+        for item in body
+            .get("models")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let raw = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let id = raw.strip_prefix("models/").unwrap_or(raw).trim().to_owned();
+            if id.is_empty() {
+                continue;
+            }
+            out.push(crate::ModelInfo {
+                id,
+                owned_by: Some("google".to_owned()),
+            });
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]

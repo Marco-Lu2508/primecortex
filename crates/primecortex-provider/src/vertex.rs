@@ -764,6 +764,68 @@ impl Provider for VertexProvider {
         );
         Ok(Box::pin(stream))
     }
+
+    /// Live discovery of available publisher models on the configured Vertex AI project/location.
+    async fn list_models(&self) -> Result<Vec<crate::ModelInfo>> {
+        let token = self.bearer_token().await?;
+        let base = self
+            .cfg
+            .endpoint_override
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim_end_matches('/').to_owned())
+            .unwrap_or_else(|| vertex_host_for_location(&self.cfg.location));
+        let api_ver = if self.cfg.api_version.trim().is_empty() {
+            DEFAULT_VERTEX_API_VERSION
+        } else {
+            self.cfg.api_version.trim()
+        };
+        let url = format!(
+            "{base}/{api_ver}/projects/{}/locations/{}/publishers/google/models?pageSize=200",
+            self.cfg.project_id, self.cfg.location
+        );
+        let resp = self
+            .client
+            .get(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| PrimeCortexError::Provider(format!("vertex list_models: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(PrimeCortexError::Provider(format!(
+                "vertex list_models HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| PrimeCortexError::Provider(format!("vertex list_models json: {e}")))?;
+        let mut out = Vec::new();
+        let arr = body
+            .get("publisherModels")
+            .or_else(|| body.get("models"))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        for item in arr {
+            let raw_name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let id = raw_name
+                .rsplit("/models/")
+                .next()
+                .unwrap_or(raw_name)
+                .trim()
+                .to_owned();
+            if id.is_empty() {
+                continue;
+            }
+            out.push(crate::ModelInfo {
+                id,
+                owned_by: Some("google-vertex".to_owned()),
+            });
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Default)]

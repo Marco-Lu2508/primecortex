@@ -10,9 +10,9 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
 use futures::{SinkExt, StreamExt};
 use primecortex_provider::gemini_live::{
-    GEMINI_API_LIVE_MODELS, GEMINI_LIVE_VOICES, GeminiLiveBackend, GeminiLiveConfig,
-    GeminiLiveSession, LiveServerEvent, LiveTaskRegistry, LiveTaskStatus, LiveToolResponseItem,
-    VERTEX_LIVE_MODELS, VadSensitivity, live_bridge_tool_definitions,
+    DEFAULT_GEMINI_API_LIVE_MODEL, DEFAULT_VERTEX_LIVE_MODEL, GEMINI_LIVE_VOICES,
+    GeminiLiveBackend, GeminiLiveConfig, GeminiLiveSession, LiveServerEvent, LiveTaskRegistry,
+    LiveTaskStatus, LiveToolResponseItem, VadSensitivity, live_bridge_tool_definitions,
 };
 use primecortex_provider::vertex::VertexAuth;
 use primecortex_types::{Message, SessionId};
@@ -64,19 +64,89 @@ pub(super) async fn issue_live_ticket_handler(
     }))
 }
 
-/// `GET /api/live/config` — report available Gemini Live backends, models, voices, and readiness.
+/// `GET /api/live/config` — dynamically collect available Gemini Live models from `models.dev`,
+/// live account discovery, and user `media-models.json` / env overrides (minimal fallback only when offline).
 pub(super) async fn get_live_config_handler(
     State(state): State<Arc<WebState>>,
 ) -> Json<serde_json::Value> {
     let vertex_ready = resolve_vertex_live_backend(&state, None, None).is_ok();
     let gemini_ready = resolve_gemini_api_live_backend(&state).is_ok();
+    let mcfg = state
+        .data_dir
+        .as_deref()
+        .map(primecortex_tools::builtins::media_suite::MediaModelsConfig::load)
+        .unwrap_or_default();
+    let mcat = state
+        .data_dir
+        .as_deref()
+        .map(primecortex_provider::models_dev::ModelsDevCatalog::load_cached)
+        .unwrap_or_default();
+    let disc = state
+        .data_dir
+        .as_deref()
+        .map(super::load_discovered_models)
+        .unwrap_or_default();
+
+    let collect_live =
+        |prov_ids: &[&str], override_id: Option<&str>, env_key: &str, fallback: &str| {
+            let mut out: Vec<String> = Vec::new();
+            if let Ok(env_v) = std::env::var(env_key)
+                && !env_v.trim().is_empty()
+            {
+                out.push(env_v.trim().to_owned());
+            }
+            if let Some(ov) = override_id.map(str::trim).filter(|s| !s.is_empty())
+                && !out.iter().any(|x| x == ov)
+            {
+                out.push(ov.to_owned());
+            }
+            for pid in prov_ids {
+                if let Some(ids) = disc.get(*pid) {
+                    for id in ids {
+                        if primecortex_provider::gemini_live::is_live_capable_model(id)
+                            && !out.iter().any(|x| x == id)
+                        {
+                            out.push(id.clone());
+                        }
+                    }
+                }
+                if let Some(pe) = mcat.providers.get(*pid) {
+                    for m in &pe.models {
+                        if primecortex_provider::gemini_live::is_live_capable_model(&m.id)
+                            && !out.iter().any(|x| x == &m.id)
+                        {
+                            out.push(m.id.clone());
+                        }
+                    }
+                }
+            }
+            if out.is_empty() {
+                out.push(fallback.to_owned());
+            }
+            out
+        };
+
+    let vertex_models = collect_live(
+        &["google-vertex", "vertex"],
+        mcfg.live_vertex_model.as_deref(),
+        "PRIMECORTEX_LIVE_VERTEX_MODEL",
+        primecortex_provider::gemini_live::DEFAULT_VERTEX_LIVE_MODEL,
+    );
+    let gemini_api_models = collect_live(
+        &["google"],
+        mcfg.live_gemini_model.as_deref(),
+        "PRIMECORTEX_LIVE_GEMINI_MODEL",
+        primecortex_provider::gemini_live::DEFAULT_GEMINI_API_LIVE_MODEL,
+    );
+
     Json(serde_json::json!({
         "vertex_ready": vertex_ready,
         "gemini_api_ready": gemini_ready,
         "default_backend": if vertex_ready { "vertex" } else { "gemini_api" },
-        "vertex_models": VERTEX_LIVE_MODELS,
-        "gemini_api_models": GEMINI_API_LIVE_MODELS,
+        "vertex_models": vertex_models,
+        "gemini_api_models": gemini_api_models,
         "voices": GEMINI_LIVE_VOICES,
+        "allow_custom_model_id": true,
     }))
 }
 
@@ -221,8 +291,8 @@ async fn handle_live_ws(
     };
 
     let default_model = match &live_backend {
-        GeminiLiveBackend::VertexAi { .. } => VERTEX_LIVE_MODELS[0],
-        GeminiLiveBackend::GeminiApi { .. } => GEMINI_API_LIVE_MODELS[0],
+        GeminiLiveBackend::VertexAi { .. } => DEFAULT_VERTEX_LIVE_MODEL,
+        GeminiLiveBackend::GeminiApi { .. } => DEFAULT_GEMINI_API_LIVE_MODEL,
     };
     let chosen_model = model
         .as_deref()

@@ -35,15 +35,63 @@ pub const GEMINI_LIVE_VOICES: &[&str] = &[
     "Puck", "Charon", "Kore", "Fenrir", "Aoede", "Zephyr", "Leda", "Orus",
 ];
 
-/// Supported Gemini Live models for Vertex AI.
-pub const VERTEX_LIVE_MODELS: &[&str] = &["gemini-3.8-live", "gemini-live-2.5-flash-native-audio"];
+/// Minimal offline fallback model for Vertex AI Live (override via `PRIMECORTEX_LIVE_VERTEX_MODEL`,
+/// `media-models.json` settings, or dynamic `models.dev` / live discovery).
+pub const DEFAULT_VERTEX_LIVE_MODEL: &str = "gemini-live-2.5-flash-native-audio";
 
-/// Supported Gemini Live models for Gemini API (AI Studio).
-pub const GEMINI_API_LIVE_MODELS: &[&str] = &[
-    "gemini-4-live",
-    "gemini-3.8-live",
-    "gemini-live-2.5-flash-native-audio",
-];
+/// Minimal offline fallback model for Gemini API Live (override via `PRIMECORTEX_LIVE_GEMINI_MODEL`,
+/// `media-models.json` settings, or dynamic `models.dev` / live discovery).
+pub const DEFAULT_GEMINI_API_LIVE_MODEL: &str = "gemini-live-2.5-flash-native-audio";
+
+/// Minimal offline fallback slice for Vertex AI Live (dynamic discovery populates the full list).
+pub const VERTEX_LIVE_MODELS: &[&str] = &[DEFAULT_VERTEX_LIVE_MODEL];
+
+/// Minimal offline fallback slice for Gemini API Live (dynamic discovery populates the full list).
+pub const GEMINI_API_LIVE_MODELS: &[&str] = &[DEFAULT_GEMINI_API_LIVE_MODEL];
+
+/// True when a dynamically discovered model ID looks like a Gemini Live / native-audio model.
+#[must_use]
+pub fn is_live_capable_model(id: &str) -> bool {
+    let low = id.trim().to_ascii_lowercase();
+    low.contains("gemini")
+        && (low.contains("-live") || low.contains("live-") || low.contains("native-audio"))
+}
+
+/// Resolve the active Live model ID dynamically:
+/// explicit arg -> env var -> settings override -> first dynamically discovered live model -> offline fallback.
+#[must_use]
+pub fn resolve_live_model(
+    is_vertex: bool,
+    explicit: Option<&str>,
+    settings_override: Option<&str>,
+    dynamic_models: &[String],
+) -> String {
+    if let Some(m) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return m.to_owned();
+    }
+    let env_key = if is_vertex {
+        "PRIMECORTEX_LIVE_VERTEX_MODEL"
+    } else {
+        "PRIMECORTEX_LIVE_GEMINI_MODEL"
+    };
+    if let Ok(m) = std::env::var(env_key) {
+        let t = m.trim();
+        if !t.is_empty() {
+            return t.to_owned();
+        }
+    }
+    if let Some(m) = settings_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return m.to_owned();
+    }
+    if let Some(found) = dynamic_models.iter().find(|id| is_live_capable_model(id)) {
+        return found.clone();
+    }
+    if is_vertex {
+        DEFAULT_VERTEX_LIVE_MODEL.to_owned()
+    } else {
+        DEFAULT_GEMINI_API_LIVE_MODEL.to_owned()
+    }
+}
 
 /// Target backend for a Gemini Live session.
 #[derive(Debug, Clone)]
@@ -998,5 +1046,29 @@ mod tests {
             .expect("rec");
         assert_eq!(done_rec.status, LiveTaskStatus::Completed);
         server.await.expect("server");
+    }
+
+    #[test]
+    fn resolve_live_model_prefers_explicit_then_override_then_dynamic_then_fallback() {
+        let dyn_models = vec![
+            "gemini-4-neon".to_owned(),
+            "gemini-5-live-preview".to_owned(),
+        ];
+        assert_eq!(
+            resolve_live_model(true, Some("custom-live-9"), Some("cfg-live"), &dyn_models),
+            "custom-live-9"
+        );
+        assert_eq!(
+            resolve_live_model(true, None, Some("cfg-live"), &dyn_models),
+            "cfg-live"
+        );
+        assert_eq!(
+            resolve_live_model(false, None, None, &dyn_models),
+            "gemini-5-live-preview"
+        );
+        assert_eq!(
+            resolve_live_model(true, None, None, &["gemini-4-neon".to_owned()]),
+            DEFAULT_VERTEX_LIVE_MODEL
+        );
     }
 }
