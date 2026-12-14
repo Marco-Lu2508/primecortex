@@ -40,6 +40,11 @@ pub use builtins::native_plugins::{
     register_native_plugin_tools, start_github_device_flow, upsert_canvas_artifact,
     verify_github_token,
 };
+pub use builtins::plugin_oauth::{
+    OAUTH_FAMILIES, OAuthAppCreds, OAuthAppsConfig, OAuthCompleteResult, OAuthFamilySpec,
+    OAuthFamilyView, OAuthFlowStore, OAuthStartResult, ensure_fresh_oauth_token,
+    list_oauth_family_views, oauth_family_for,
+};
 pub use builtins::pty_shell::{
     PtySessionInfo, web_kill_session, web_list_sessions, web_open_session, web_read_session,
     web_resize_session, web_subscribe_session, web_write_session,

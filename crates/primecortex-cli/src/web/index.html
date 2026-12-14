@@ -841,6 +841,128 @@
     .prov-row { grid-template-columns: minmax(120px, 1fr) minmax(0, 1fr) 82px 14px; }
     .quick-row-desc, .mcp-row-desc { display: none; }
   }
+  /* Crisp interactive dropdowns (hover, focus, active press + smooth pop-in) */
+  @keyframes pcPopIn {
+    from { opacity: 0; transform: translateY(4px) scale(0.98); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  .effort-popover {
+    display: none;
+    position: absolute;
+    bottom: calc(100% + 6px);
+    right: 0;
+    min-width: 172px;
+    background: var(--bg-surface, #18181b);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 4px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.48);
+    z-index: 160;
+    animation: pcPopIn 110ms ease-out;
+  }
+  .effort-popover.open { display: block; }
+  .effort-opt {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    width: 100%;
+    padding: 7px 10px;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    text-align: left;
+    transition: background-color 110ms ease, color 110ms ease, transform 70ms ease;
+  }
+  .effort-opt:hover,
+  .effort-opt:focus-visible {
+    background: color-mix(in srgb, var(--text) 11%, transparent);
+    color: var(--text);
+    outline: none;
+  }
+  .effort-opt:active {
+    transform: scale(0.98);
+    background: color-mix(in srgb, var(--text) 16%, transparent);
+  }
+  .effort-opt.active {
+    background: color-mix(in srgb, var(--text) 14%, transparent);
+    color: var(--text);
+    font-weight: 600;
+  }
+  .effort-opt.active:hover {
+    background: color-mix(in srgb, var(--text) 20%, transparent);
+  }
+  .effort-opt .chk {
+    opacity: 0;
+    font-size: 12px;
+    color: var(--accent, var(--text));
+    transition: opacity 110ms ease;
+  }
+  .effort-opt.active .chk { opacity: 1; }
+  .theme-opt {
+    transition: background-color 110ms ease, color 110ms ease, transform 70ms ease;
+  }
+  .theme-opt:hover,
+  .theme-opt:focus-visible {
+    background: color-mix(in srgb, var(--text) 11%, transparent) !important;
+    color: var(--text) !important;
+    outline: none;
+  }
+  .theme-opt:active { transform: scale(0.98); }
+  /* Native OAuth Quick-Connect & Plugin Sign-In Buttons */
+  .oauth-quick-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(225px, 1fr));
+    gap: 10px;
+  }
+  .oauth-quick-card {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 12px 14px;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    background: var(--bg-surface, rgba(255,255,255,0.02));
+    transition: border-color 140ms ease, background-color 140ms ease;
+  }
+  .oauth-quick-card:hover {
+    border-color: color-mix(in srgb, var(--text) 28%, var(--border));
+    background: color-mix(in srgb, var(--text) 4%, var(--bg-surface, transparent));
+  }
+  .oauth-quick-card.connected {
+    border-color: rgba(63, 185, 80, 0.45);
+  }
+  .oauth-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--text) 18%, var(--border));
+    background: var(--text);
+    color: var(--bg);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: opacity 110ms ease, transform 80ms ease, background-color 110ms ease;
+  }
+  .oauth-btn:hover { opacity: 0.9; }
+  .oauth-btn:active { transform: scale(0.98); }
+  .oauth-btn.secondary {
+    background: transparent;
+    color: var(--text);
+  }
+  .oauth-btn.secondary:hover {
+    background: color-mix(in srgb, var(--text) 10%, transparent);
+    opacity: 1;
+  }
 </style>
 </head>
 <body>
@@ -1056,7 +1178,7 @@
                   <span id="effort-label">High</span>
                   <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
                 </button>
-                <div id="effort-popover" role="listbox" style="display:none;position:absolute;bottom:calc(100% + 6px);right:0;min-width:156px;background:var(--surface-2, #18181b);border:1px solid var(--border);border-radius:10px;padding:4px;box-shadow:0 12px 32px rgba(0,0,0,0.45);z-index:120;"></div>
+                <div id="effort-popover" class="effort-popover" role="listbox" aria-label="Reasoning-Stufe"></div>
               </div>
               <button id="mic" class="btn ghost icon-only" type="button" title="Dictate">
                 <svg viewBox="0 0 24 24"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
@@ -1721,6 +1843,17 @@
             <div id="gh-device-flow-box" class="hint mono" style="display:none;padding:10px 12px;border-radius:8px;background:var(--bg-rail);border:1px solid var(--border);"></div>
           </div>
 
+          <div id="oauth-quick-section" class="card" style="padding:14px 16px;margin-bottom:12px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+              <div>
+                <div style="font-size:14px;font-weight:600;color:var(--text);">1-Klick OAuth 2.0 Konten (wie Google, Microsoft, Atlassian, Slack)</div>
+                <div class="hint" style="font-size:12px;margin-top:2px;">Einmal im Browser anmelden — Tokens werden automatisch per Refresh-Token verlängert. Ein Google-Login verbindet z. B. Gmail, Drive, Calendar, Docs &amp; Sheets gleichzeitig.</div>
+              </div>
+              <span id="oauth-toast" class="hint mono" style="font-size:11.5px;"></span>
+            </div>
+            <div id="oauth-quick-grid" class="oauth-quick-grid">Lade OAuth-Anbieter...</div>
+          </div>
+
           <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px;">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
               <input id="native-plugin-search" class="input" style="max-width:340px;height:32px;font-size:12.5px;" placeholder="Alle 68+ Plugins durchsuchen (z. B. Gmail, Jira, Stripe, AWS, SAP)...">
@@ -1837,6 +1970,40 @@
       <div class="hint" style="padding:16px;text-align:center;">Noch keine proaktiven Nachrichten.</div>
     </div>
   </aside>
+
+  <div id="oauth-setup-modal" class="modal-backdrop" style="z-index:260;">
+    <div class="modal-card" style="max-width:480px;">
+      <div class="modal-head">
+        <h3 id="oauth-modal-title">OAuth-Anmeldung einrichten</h3>
+        <button id="oauth-modal-close" class="btn ghost icon-only" type="button" aria-label="Close">×</button>
+      </div>
+      <div id="oauth-modal-desc" class="hint" style="font-size:12.5px;line-height:1.5;margin-bottom:10px;"></div>
+      <div class="field" style="margin-bottom:10px;">
+        <label>1. Diese Redirect-URI in der Entwickler-Konsole eintragen</label>
+        <div class="row">
+          <input id="oauth-modal-redirect" class="input mono" readonly style="font-size:11.5px;">
+          <button id="oauth-copy-redirect" class="btn secondary" type="button" style="white-space:nowrap;">Kopieren</button>
+        </div>
+        <div style="margin-top:6px;">
+          <a id="oauth-modal-console" href="#" target="_blank" rel="noopener noreferrer" class="btn secondary" style="display:inline-flex;align-items:center;gap:6px;text-decoration:none;height:30px;font-size:12px;">Entwickler-Konsole öffnen ↗</a>
+        </div>
+      </div>
+      <div class="field" style="margin-bottom:8px;">
+        <label for="oauth-modal-cid">2. Client ID</label>
+        <input id="oauth-modal-cid" class="input mono" placeholder="Client ID aus der Konsole...">
+      </div>
+      <div class="field" style="margin-bottom:10px;">
+        <label for="oauth-modal-csec">Client Secret (falls vom Anbieter verlangt)</label>
+        <input id="oauth-modal-csec" class="input mono" type="password" placeholder="Optional bei Public PKCE Apps">
+        <span id="oauth-modal-env-hint" class="helper mono" style="font-size:11px;"></span>
+      </div>
+      <div id="oauth-modal-err" class="hint" style="color:#f87171;font-size:12px;min-height:16px;"></div>
+      <div class="modal-foot">
+        <button id="oauth-modal-cancel" class="btn ghost" type="button">Abbrechen</button>
+        <button id="oauth-modal-save-go" class="oauth-btn" type="button">Speichern &amp; jetzt anmelden →</button>
+      </div>
+    </div>
+  </div>
 
   <div id="split-resizer" class="split-resizer" title="Drag to resize split pane"></div>
   <aside id="codeg-inspector" class="inspector" aria-label="Live Split Workspace">
@@ -2097,22 +2264,27 @@ function formatEffortLabel(lvl) {
   const m = { off: "Off", none: "Off", on: "On", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "xHigh", max: "Max" };
   return m[(lvl || "").toLowerCase()] || lvl;
 }
+function closeEffortPopover() {
+  const pop = $("effort-popover");
+  if (!pop) return;
+  pop.classList.remove("open");
+  $("effort-cycle")?.setAttribute("aria-expanded", "false");
+}
 function renderEffortPopover() {
   const pop = $("effort-popover");
   if (!pop) return;
   pop.innerHTML = activeReasoningLevels.map((lvl) => {
     const active = lvl === currentReasoningLevel;
-    return `<button type="button" data-effort="${escapeHtml(lvl)}" role="option" aria-selected="${active}" style="display:flex;align-items:center;justify-content:space-between;width:100%;padding:7px 10px;border:none;border-radius:7px;background:${active ? "var(--surface-3, rgba(255,255,255,0.08))" : "transparent"};color:var(--text);font-size:12.5px;cursor:pointer;text-align:left;">` +
+    return `<button type="button" class="effort-opt ${active ? "active" : ""}" data-effort="${escapeHtml(lvl)}" role="option" aria-selected="${active}">` +
       `<span>${escapeHtml(formatEffortLabel(lvl))}</span>` +
-      `<span style="opacity:${active ? "1" : "0"};font-size:12px;">✓</span>` +
+      `<span class="chk">✓</span>` +
       `</button>`;
   }).join("");
   pop.querySelectorAll("[data-effort]").forEach((opt) => {
     opt.onclick = async (ev) => {
       ev.stopPropagation();
       currentReasoningLevel = opt.dataset.effort;
-      pop.style.display = "none";
-      $("effort-cycle")?.setAttribute("aria-expanded", "false");
+      closeEffortPopover();
       syncEffortUi();
       await fetch("/api/providers/use", {
         method: "POST",
@@ -2145,16 +2317,35 @@ $("effort-cycle")?.addEventListener("click", (ev) => {
   const pop = $("effort-popover");
   if (!pop) return;
   renderEffortPopover();
-  const open = pop.style.display !== "block";
-  pop.style.display = open ? "block" : "none";
+  const open = !pop.classList.contains("open");
+  pop.classList.toggle("open", open);
   $("effort-cycle")?.setAttribute("aria-expanded", open ? "true" : "false");
+  if (open) {
+    (pop.querySelector(".effort-opt.active") || pop.querySelector(".effort-opt"))?.focus();
+  }
+});
+$("effort-popover")?.addEventListener("keydown", (ev) => {
+  const pop = $("effort-popover");
+  if (!pop || !pop.classList.contains("open")) return;
+  const opts = Array.from(pop.querySelectorAll(".effort-opt"));
+  const idx = opts.indexOf(document.activeElement);
+  if (ev.key === "Escape") {
+    ev.preventDefault();
+    closeEffortPopover();
+    $("effort-cycle")?.focus();
+  } else if (ev.key === "ArrowDown") {
+    ev.preventDefault();
+    opts[(idx + 1 + opts.length) % opts.length]?.focus();
+  } else if (ev.key === "ArrowUp") {
+    ev.preventDefault();
+    opts[(idx - 1 + opts.length) % opts.length]?.focus();
+  }
 });
 document.addEventListener("click", (ev) => {
   const wrap = $("effort-wrap");
   const pop = $("effort-popover");
-  if (pop && pop.style.display === "block" && wrap && !wrap.contains(ev.target)) {
-    pop.style.display = "none";
-    $("effort-cycle")?.setAttribute("aria-expanded", "false");
+  if (pop && pop.classList.contains("open") && wrap && !wrap.contains(ev.target)) {
+    closeEffortPopover();
   }
 });
 $("gh-eye-btn")?.addEventListener("click", () => {
@@ -5580,10 +5771,154 @@ $("split-canvas-select")?.addEventListener("change", () => {
 });
 $("split-canvas-refresh")?.addEventListener("click", loadSplitCanvas);
 
-// ---- Native Pure-Rust Plugins UI (GitHub + Local Git Fallback + 14 Plugins) ----
+// ---- Native Pure-Rust Plugins UI (OAuth 2.0 + PKCE + 64 Native Plugins) ----
 let nativePluginsCache = [];
+let oauthFamiliesCache = [];
 let nativePluginFilterCat = "All";
 let ghDevicePollTimer = null;
+let pendingOAuthModalCtx = null;
+
+function openOAuthSetupModal(info, targetId, connectFamily) {
+  pendingOAuthModalCtx = { info, targetId, connectFamily };
+  if ($("oauth-modal-title")) $("oauth-modal-title").textContent = `${info.display_name} — OAuth einmalig verbinden`;
+  if ($("oauth-modal-desc")) {
+    const appsCnt = (info.plugin_ids || []).length;
+    $("oauth-modal-desc").textContent = appsCnt > 1
+      ? `Einmalige Einrichtung für ${info.display_name}: Deckt automatisch alle ${appsCnt} Apps dieser Familie ab (${info.plugin_ids.join(", ")}). Danach reicht immer 1 Klick auf „${info.button_label}“.`
+      : `Einmalige OAuth-App-Verbindung für ${info.display_name}. Danach meldest du dich direkt mit 1 Klick per Browser-Login an.`;
+  }
+  if ($("oauth-modal-redirect")) $("oauth-modal-redirect").value = info.redirect_uri || (window.location.origin + "/api/plugins/oauth/callback");
+  if ($("oauth-modal-console")) $("oauth-modal-console").href = info.console_url || "#";
+  if ($("oauth-modal-env-hint")) $("oauth-modal-env-hint").textContent = info.env_prefix ? `Oder als Docker-Env setzen: ${info.env_prefix}_CLIENT_ID & ${info.env_prefix}_CLIENT_SECRET` : "";
+  if ($("oauth-modal-cid")) $("oauth-modal-cid").value = "";
+  if ($("oauth-modal-csec")) $("oauth-modal-csec").value = "";
+  if ($("oauth-modal-err")) $("oauth-modal-err").textContent = "";
+  $("oauth-setup-modal")?.classList.add("open");
+}
+
+function closeOAuthSetupModal() {
+  $("oauth-setup-modal")?.classList.remove("open");
+  pendingOAuthModalCtx = null;
+}
+$("oauth-modal-close")?.addEventListener("click", closeOAuthSetupModal);
+$("oauth-modal-cancel")?.addEventListener("click", closeOAuthSetupModal);
+$("oauth-copy-redirect")?.addEventListener("click", async () => {
+  const val = $("oauth-modal-redirect")?.value || "";
+  try { await navigator.clipboard.writeText(val); $("oauth-copy-redirect").textContent = "Kopiert ✓"; setTimeout(() => { if ($("oauth-copy-redirect")) $("oauth-copy-redirect").textContent = "Kopieren"; }, 1400); } catch {}
+});
+$("oauth-modal-save-go")?.addEventListener("click", async () => {
+  if (!pendingOAuthModalCtx) return;
+  const { info, targetId, connectFamily } = pendingOAuthModalCtx;
+  const cid = ($("oauth-modal-cid")?.value || "").trim();
+  const csec = ($("oauth-modal-csec")?.value || "").trim();
+  if (!cid) {
+    if ($("oauth-modal-err")) $("oauth-modal-err").textContent = "Bitte Client ID eintragen.";
+    return;
+  }
+  const r = await fetch("/api/plugins/oauth/app/" + encodeURIComponent(info.family), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ client_id: cid, client_secret: csec }),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    if ($("oauth-modal-err")) $("oauth-modal-err").textContent = d.error || "Speichern fehlgeschlagen.";
+    return;
+  }
+  closeOAuthSetupModal();
+  await startPluginOAuth(targetId || info.family, connectFamily);
+});
+
+async function startPluginOAuth(idOrFamily, connectFamily = true) {
+  const toast = $("oauth-toast");
+  if (toast) { toast.textContent = "Starte OAuth-Login..."; toast.style.color = "var(--muted)"; }
+  try {
+    const r = await fetch("/api/plugins/oauth/" + encodeURIComponent(idOrFamily) + "/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ origin: window.location.origin, connect_family: connectFamily }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (r.status === 409 && d.needs_app_config) {
+      if (toast) toast.textContent = "";
+      openOAuthSetupModal(d, idOrFamily, connectFamily);
+      return;
+    }
+    if (!r.ok || !d.auth_url) {
+      if (toast) { toast.textContent = d.error || "OAuth Start fehlgeschlagen"; toast.style.color = "#f87171"; }
+      return;
+    }
+    const w = 560, h = 700;
+    const left = Math.max(0, Math.round((window.screen.width - w) / 2));
+    const top = Math.max(0, Math.round((window.screen.height - h) / 2));
+    const pop = window.open(d.auth_url, "primecortex_oauth", `width=${w},height=${h},left=${left},top=${top},popup=yes`);
+    if (!pop) {
+      window.open(d.auth_url, "_blank", "noopener");
+    }
+    if (toast) { toast.textContent = `Warte auf ${d.display_name} Login...`; toast.style.color = "var(--accent)"; }
+  } catch (e) {
+    if (toast) { toast.textContent = "Netzwerkfehler beim OAuth-Start"; toast.style.color = "#f87171"; }
+  }
+}
+
+window.addEventListener("message", async (ev) => {
+  const data = ev.data;
+  if (!data || data.type !== "primecortex-oauth-done") return;
+  const toast = $("oauth-toast");
+  if (data.ok) {
+    if (toast) {
+      toast.textContent = `✓ ${data.display_name} verbunden (${(data.connected_plugins || []).length} Apps)`;
+      toast.style.color = "#3fb950";
+    }
+    await loadNativePlugins();
+  } else if (toast) {
+    toast.textContent = `OAuth Fehler: ${data.error || "abgebrochen"}`;
+    toast.style.color = "#f87171";
+  }
+});
+
+function renderOAuthQuickGrid() {
+  const box = $("oauth-quick-grid");
+  if (!box) return;
+  const featured = ["google", "microsoft", "atlassian", "slack", "notion", "linear", "figma", "dropbox", "gitlab", "hubspot", "salesforce", "zoom"];
+  const list = featured
+    .map((f) => oauthFamiliesCache.find((x) => x.family === f))
+    .filter(Boolean);
+  box.innerHTML = list.map((f) => {
+    const connCount = (f.connected_plugins || []).length;
+    const total = (f.plugin_ids || []).length;
+    const isConn = connCount > 0;
+    const badge = isConn
+      ? `<span style="color:#3fb950;font-size:11px;font-weight:600;">● ${connCount}/${total} verbunden</span>`
+      : (f.app_configured
+        ? `<span style="color:var(--accent);font-size:11px;">Bereit für 1-Klick Login</span>`
+        : `<span style="color:var(--muted);font-size:11px;">${total > 1 ? total + " Apps · " : ""}OAuth 2.0</span>`);
+    return `
+      <div class="oauth-quick-card ${isConn ? "connected" : ""}">
+        <div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+            <strong style="font-size:13px;color:var(--text);">${escapeHtml(f.display_name)}</strong>
+          </div>
+          <div style="margin-top:3px;">${badge}</div>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <button class="oauth-btn ${isConn ? "secondary" : ""}" style="flex:1;" data-qoauth="${escapeHtml(f.family)}" type="button">
+            ${isConn ? "Neu anmelden" : escapeHtml(f.button_label)}
+          </button>
+          <button class="btn ghost icon-only" style="width:30px;height:30px;font-size:12px;" title="OAuth-App Client ID konfigurieren" data-qoauth-cfg="${escapeHtml(f.family)}" type="button">⚙</button>
+        </div>
+      </div>`;
+  }).join("");
+  box.querySelectorAll("[data-qoauth]").forEach((btn) => {
+    btn.onclick = () => startPluginOAuth(btn.dataset.qoauth, true);
+  });
+  box.querySelectorAll("[data-qoauth-cfg]").forEach((btn) => {
+    btn.onclick = () => {
+      const f = oauthFamiliesCache.find((x) => x.family === btn.dataset.qoauthCfg);
+      if (f) openOAuthSetupModal({ ...f, redirect_uri: window.location.origin + "/api/plugins/oauth/callback" }, f.family, true);
+    };
+  });
+}
 
 async function loadNativePlugins() {
   try {
@@ -5591,6 +5926,8 @@ async function loadNativePlugins() {
     if (!res.ok) return;
     const d = await res.json();
     nativePluginsCache = d.plugins || [];
+    oauthFamiliesCache = d.oauth_families || [];
+    renderOAuthQuickGrid();
     if ($("sidebar-plugins-badge")) $("sidebar-plugins-badge").textContent = String(d.enabled_count ?? nativePluginsCache.length);
     if ($("native-plugins-count")) $("native-plugins-count").textContent = `${d.enabled_count || 0} / ${nativePluginsCache.length} active`;
     const gh = nativePluginsCache.find((p) => p.id === "github");
@@ -5668,16 +6005,26 @@ function renderNativePluginsGrid() {
         </div>
         <div style="font-size:12px;color:var(--muted);line-height:1.45;">${escapeHtml(p.description)}</div>
         <div style="display:flex;flex-wrap:wrap;gap:4px;">${toolsHtml}</div>
+        ${p.oauth_family ? `
+          <div style="display:flex;gap:6px;align-items:center;margin-top:4px;flex-wrap:wrap;">
+            <button class="oauth-btn ${p.connected ? "secondary" : ""}" style="height:30px;font-size:12px;" data-poauth="${escapeHtml(p.id)}" type="button">
+              ${p.connected ? "OAuth erneuern" : escapeHtml(p.oauth_label || "Mit OAuth anmelden")}
+            </button>
+            ${p.connected ? `<button class="btn secondary" style="height:30px;font-size:12px;" data-ptest="${escapeHtml(p.id)}" type="button">Test</button>` : ""}
+            ${p.connected ? `<button class="btn ghost" style="height:30px;font-size:12px;color:var(--red);" data-pdisc="${escapeHtml(p.id)}" type="button">Trennen</button>` : ""}
+            <span class="hint mono" data-ptest-out="${escapeHtml(p.id)}" style="font-size:11px;"></span>
+          </div>
+        ` : ""}
         ${fieldsHtml ? `
           <details style="margin-top:2px;">
-            <summary style="cursor:pointer;font-size:12px;color:var(--accent);font-weight:500;">Configure</summary>
+            <summary style="cursor:pointer;font-size:11.5px;color:var(--muted);font-weight:500;">${p.oauth_family ? "Erweitert: Manueller API-Key / Token" : "Configure"}</summary>
             <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
               ${fieldsHtml}
               <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
                 <button class="btn accent" style="height:28px;font-size:12px;" data-psave="${escapeHtml(p.id)}" type="button">Save</button>
-                ${p.connected ? `<button class="btn secondary" style="height:28px;font-size:12px;" data-ptest="${escapeHtml(p.id)}" type="button">Test</button>` : ""}
-                ${p.connected ? `<button class="btn ghost" style="height:28px;font-size:12px;color:var(--red);" data-pdisc="${escapeHtml(p.id)}" type="button">Disconnect</button>` : ""}
-                <span class="hint mono" data-ptest-out="${escapeHtml(p.id)}" style="font-size:11px;"></span>
+                ${!p.oauth_family && p.connected ? `<button class="btn secondary" style="height:28px;font-size:12px;" data-ptest="${escapeHtml(p.id)}" type="button">Test</button>` : ""}
+                ${!p.oauth_family && p.connected ? `<button class="btn ghost" style="height:28px;font-size:12px;color:var(--red);" data-pdisc="${escapeHtml(p.id)}" type="button">Disconnect</button>` : ""}
+                ${!p.oauth_family ? `<span class="hint mono" data-ptest-out="${escapeHtml(p.id)}" style="font-size:11px;"></span>` : ""}
               </div>
             </div>
           </details>
@@ -5686,6 +6033,9 @@ function renderNativePluginsGrid() {
     `;
   }).join("");
 
+  grid.querySelectorAll("[data-poauth]").forEach((btn) => {
+    btn.onclick = () => startPluginOAuth(btn.dataset.poauth, true);
+  });
   grid.querySelectorAll("[data-ptoggle]").forEach((btn) => {
     btn.onclick = async () => {
       const id = btn.dataset.ptoggle;

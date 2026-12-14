@@ -1232,6 +1232,8 @@ pub struct WebState {
     pub inbox: Arc<primecortex_orchestrate::InboxStore>,
     /// Multi-container Team Knowledge Base & Peer/Hub sync store.
     pub team_sync: Option<Arc<primecortex_vault::TeamSyncStore>>,
+    /// Active OAuth 2.0 + PKCE login flows for native SaaS/Enterprise plugins.
+    pub plugin_oauth: Arc<primecortex_tools::OAuthFlowStore>,
     /// Remote-control hub (paired devices, SSE subscribers, steer).
     pub remote: Arc<RemoteHub>,
     /// Pending one-time pairing code shown in the primary browser
@@ -1287,6 +1289,7 @@ impl WebState {
             live_turns: Arc::new(Mutex::new(HashMap::new())),
             inbox: Arc::new(primecortex_orchestrate::InboxStore::in_memory()),
             team_sync: None,
+            plugin_oauth: Arc::new(primecortex_tools::OAuthFlowStore::new()),
             remote: Arc::new(RemoteHub::new()),
             pending_pairing_code: Arc::new(Mutex::new(None)),
             teams: Arc::new(TeamStore::in_memory()),
@@ -1660,6 +1663,18 @@ pub fn router(state: Arc<WebState>) -> Router {
             post(test_native_plugin_handler),
         )
         .route(
+            "/api/plugins/oauth/families",
+            get(list_plugin_oauth_families_handler),
+        )
+        .route(
+            "/api/plugins/oauth/app/{family}",
+            post(save_plugin_oauth_app_handler),
+        )
+        .route(
+            "/api/plugins/oauth/{id}/start",
+            post(start_plugin_oauth_handler),
+        )
+        .route(
             "/api/inbox",
             get(list_inbox_handler).post(push_inbox_handler),
         )
@@ -1722,6 +1737,10 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/", get(index))
         .route("/favicon.svg", get(favicon_handler))
         .route("/favicon.ico", get(favicon_handler))
+        .route(
+            "/api/plugins/oauth/callback",
+            get(plugin_oauth_callback_handler),
+        )
         .route("/.well-known/agent.json", get(a2a_agent_card))
         .route("/api/webhooks/{id}", post(trigger_webhook))
         .merge(api)
@@ -5333,12 +5352,255 @@ async fn list_native_plugins_handler(
 ) -> Json<serde_json::Value> {
     let dir = web_data_dir(&state);
     let cfg = primecortex_tools::NativePluginsConfig::load(&dir);
-    let plugins = cfg.views();
+    let plugins = cfg.views_with_oauth(Some(&dir));
+    let oauth_families = primecortex_tools::list_oauth_family_views(&dir);
     let enabled_count = plugins.iter().filter(|p| p.enabled).count();
     Json(serde_json::json!({
         "plugins": plugins,
+        "oauth_families": oauth_families,
         "enabled_count": enabled_count,
     }))
+}
+
+async fn list_plugin_oauth_families_handler(
+    State(state): State<Arc<WebState>>,
+) -> Json<serde_json::Value> {
+    let dir = web_data_dir(&state);
+    Json(serde_json::json!({
+        "families": primecortex_tools::list_oauth_family_views(&dir),
+    }))
+}
+
+#[derive(Deserialize)]
+struct SaveOAuthAppBody {
+    client_id: String,
+    #[serde(default)]
+    client_secret: String,
+    #[serde(default)]
+    scopes: Option<String>,
+}
+
+async fn save_plugin_oauth_app_handler(
+    State(state): State<Arc<WebState>>,
+    AxPath(family): AxPath<String>,
+    Json(body): Json<SaveOAuthAppBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(spec) = primecortex_tools::oauth_family_for(&family) else {
+        return Err(err_json(
+            StatusCode::NOT_FOUND,
+            &format!("unknown OAuth provider family '{family}'"),
+        ));
+    };
+    let cid = body.client_id.trim();
+    if cid.is_empty() {
+        return Err(err_json(StatusCode::BAD_REQUEST, "client_id is required"));
+    }
+    let dir = web_data_dir(&state);
+    let mut cfg = primecortex_tools::OAuthAppsConfig::load(&dir);
+    let existing = cfg.apps.get(spec.family).cloned().unwrap_or_default();
+    let secret = if body.client_secret.trim().is_empty() {
+        existing.client_secret
+    } else {
+        body.client_secret.trim().to_owned()
+    };
+    cfg.apps.insert(
+        spec.family.to_owned(),
+        primecortex_tools::OAuthAppCreds {
+            client_id: cid.to_owned(),
+            client_secret: secret,
+            scopes: body.scopes.filter(|s| !s.trim().is_empty()),
+            custom_authorize_url: existing.custom_authorize_url,
+            custom_token_url: existing.custom_token_url,
+        },
+    );
+    cfg.save(&dir)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "family": spec.family,
+        "display_name": spec.display_name,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct StartOAuthBody {
+    #[serde(default)]
+    origin: Option<String>,
+    #[serde(default = "default_true_oauth")]
+    connect_family: bool,
+}
+
+fn default_true_oauth() -> bool {
+    true
+}
+
+async fn start_plugin_oauth_handler(
+    State(state): State<Arc<WebState>>,
+    AxPath(id): AxPath<String>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<StartOAuthBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(spec) = primecortex_tools::oauth_family_for(&id) else {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            &format!("'{id}' does not support OAuth 2.0 login"),
+        ));
+    };
+    let origin = body
+        .origin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .map(|s| s.trim_end_matches('/').to_owned())
+        .unwrap_or_else(|| {
+            let host = headers
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("127.0.0.1:8765");
+            let proto = headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("http");
+            format!("{proto}://{host}")
+        });
+    let redirect_uri = format!("{origin}/api/plugins/oauth/callback");
+    let dir = web_data_dir(&state);
+
+    match state
+        .plugin_oauth
+        .start_flow(&dir, &id, &redirect_uri, body.connect_family)
+    {
+        Ok(res) => Ok(Json(serde_json::json!({
+            "ok": true,
+            "auth_url": res.auth_url,
+            "family": res.family,
+            "display_name": res.display_name,
+            "redirect_uri": res.redirect_uri,
+            "target_plugins": res.target_plugins,
+        }))),
+        Err(e) if e.to_string().contains("OAUTH_APP_NOT_CONFIGURED:") => Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "needs_app_config": true,
+                "family": spec.family,
+                "display_name": spec.display_name,
+                "button_label": spec.button_label,
+                "console_url": spec.console_url,
+                "env_prefix": spec.env_prefix,
+                "redirect_uri": redirect_uri,
+                "plugin_ids": spec.plugin_ids,
+                "error": format!("Einmalige OAuth-App-Konfiguration für {} erforderlich.", spec.display_name),
+            })),
+        )),
+        Err(e) => Err(err_json(StatusCode::BAD_REQUEST, &e.to_string())),
+    }
+}
+
+#[derive(Deserialize)]
+struct OAuthCallbackQuery {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_description: Option<String>,
+}
+
+async fn plugin_oauth_callback_handler(
+    State(state): State<Arc<WebState>>,
+    Query(q): Query<OAuthCallbackQuery>,
+) -> Response {
+    let dir = web_data_dir(&state);
+    let outcome: Result<primecortex_tools::OAuthCompleteResult, String> = if let Some(err) = q.error
+    {
+        Err(format!(
+            "{err}: {}",
+            q.error_description.unwrap_or_default()
+        ))
+    } else if let (Some(st), Some(code)) = (q.state.as_deref(), q.code.as_deref()) {
+        state
+            .plugin_oauth
+            .complete_callback(&dir, st, code)
+            .await
+            .map_err(|e| e.to_string())
+    } else {
+        Err("Missing `code` or `state` query parameter in OAuth callback.".into())
+    };
+
+    let (title, msg, payload_json, ok) = match outcome {
+        Ok(res) => {
+            let cnt = res.connected_plugins.len();
+            let payload = serde_json::json!({
+                "type": "primecortex-oauth-done",
+                "ok": true,
+                "family": res.family,
+                "display_name": res.display_name,
+                "connected_plugins": res.connected_plugins,
+                "has_refresh_token": res.has_refresh_token,
+            });
+            (
+                format!("{} verbunden!", res.display_name),
+                format!(
+                    "{cnt} Plugin(s) erfolgreich per OAuth 2.0 verbunden{}. Dieses Fenster schließt sich automatisch.",
+                    if res.has_refresh_token {
+                        " (Auto-Refresh aktiv)"
+                    } else {
+                        ""
+                    }
+                ),
+                payload.to_string(),
+                true,
+            )
+        }
+        Err(e) => {
+            let payload = serde_json::json!({
+                "type": "primecortex-oauth-done",
+                "ok": false,
+                "error": e,
+            });
+            (
+                "OAuth-Anmeldung fehlgeschlagen".to_owned(),
+                e,
+                payload.to_string(),
+                false,
+            )
+        }
+    };
+    let safe_title = title
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let safe_msg = msg
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let accent = if ok { "#3fb950" } else { "#f87171" };
+    let html = format!(
+        r#"<!doctype html><html lang="de"><head><meta charset="utf-8"><title>{safe_title}</title>
+<style>body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f0f11;color:#f2f2f5;font-family:Inter,system-ui,sans-serif;padding:24px;}}
+.card{{max-width:440px;width:100%;background:#17171b;border:1px solid #2b2b33;border-radius:14px;padding:24px;text-align:center;box-shadow:0 20px 50px rgba(0,0,0,0.45);}}
+.dot{{width:42px;height:42px;border-radius:999px;background:{accent}22;color:{accent};display:inline-flex;align-items:center;justify-content:center;font-size:20px;font-weight:700;margin-bottom:12px;}}
+h1{{margin:0 0 8px;font-size:18px;}}p{{margin:0;color:#a1a1aa;font-size:13.5px;line-height:1.5;}}</style></head>
+<body><div class="card"><div class="dot">{icon}</div><h1>{safe_title}</h1><p>{safe_msg}</p></div>
+<script>try{{if(window.opener){{window.opener.postMessage({payload_json},"*");}}}}catch(e){{}}{auto_close}</script></body></html>"#,
+        icon = if ok { "✓" } else { "!" },
+        auto_close = if ok {
+            "setTimeout(()=>window.close(),1200);"
+        } else {
+            ""
+        },
+    );
+    Response::builder()
+        .status(if ok {
+            StatusCode::OK
+        } else {
+            StatusCode::BAD_REQUEST
+        })
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .body(Body::from(html))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
 #[derive(Deserialize)]

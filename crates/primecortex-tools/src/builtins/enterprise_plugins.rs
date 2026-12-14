@@ -2016,6 +2016,9 @@ fn validate_auth_present(def: &EnterprisePluginDef, entry: &NativePluginEntry) -
             .map(str::trim)
             .filter(|s| !s.is_empty())
     };
+    if get("auth_method") == Some("oauth2") && get("token").is_some() {
+        return Ok(());
+    }
     match def.auth {
         AuthScheme::Bearer => {
             if get("token").is_none() {
@@ -2130,77 +2133,87 @@ pub(crate) async fn execute_enterprise_request(
     for (hk, hv) in def.extra_headers {
         req = req.header(*hk, *hv);
     }
-    match def.auth {
-        AuthScheme::Bearer => {
-            let tok = entry
-                .settings
-                .get("token")
-                .map(String::as_str)
-                .unwrap_or("");
-            req = req.bearer_auth(tok.trim());
-        }
-        AuthScheme::BasicPair { user_key, pass_key } => {
-            let u = entry
-                .settings
-                .get(user_key)
-                .map(String::as_str)
-                .unwrap_or("")
-                .trim();
-            let p = entry
-                .settings
-                .get(pass_key)
-                .map(String::as_str)
-                .unwrap_or("")
-                .trim();
-            let encoded = b64_std(format!("{u}:{p}").as_bytes());
-            req = req.header("Authorization", format!("Basic {encoded}"));
-        }
-        AuthScheme::BasicApiKey { key_field } => {
-            let k = entry
-                .settings
-                .get(key_field)
-                .map(String::as_str)
-                .unwrap_or("")
-                .trim();
-            let encoded = b64_std(format!("{k}:").as_bytes());
-            req = req.header("Authorization", format!("Basic {encoded}"));
-        }
-        AuthScheme::SingleHeader { header, key_field } => {
-            let v = entry
-                .settings
-                .get(key_field)
-                .map(String::as_str)
-                .unwrap_or("")
-                .trim();
-            req = req.header(header, v);
-        }
-        AuthScheme::DualHeader {
-            h1,
-            k1,
-            h2,
-            k2,
-            h2_bearer,
-        } => {
-            let v1 = entry
-                .settings
-                .get(k1)
-                .map(String::as_str)
-                .unwrap_or("")
-                .trim();
-            let v2 = entry
-                .settings
-                .get(k2)
-                .map(String::as_str)
-                .unwrap_or("")
-                .trim();
-            req = req.header(h1, v1);
-            if h2_bearer {
-                req = req.header(h2, format!("Bearer {v2}"));
-            } else {
-                req = req.header(h2, v2);
+    let is_oauth = entry.settings.get("auth_method").map(String::as_str) == Some("oauth2");
+    if is_oauth {
+        let tok = entry
+            .settings
+            .get("token")
+            .map(String::as_str)
+            .unwrap_or("");
+        req = req.bearer_auth(tok.trim());
+    } else {
+        match def.auth {
+            AuthScheme::Bearer => {
+                let tok = entry
+                    .settings
+                    .get("token")
+                    .map(String::as_str)
+                    .unwrap_or("");
+                req = req.bearer_auth(tok.trim());
             }
+            AuthScheme::BasicPair { user_key, pass_key } => {
+                let u = entry
+                    .settings
+                    .get(user_key)
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let p = entry
+                    .settings
+                    .get(pass_key)
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let encoded = b64_std(format!("{u}:{p}").as_bytes());
+                req = req.header("Authorization", format!("Basic {encoded}"));
+            }
+            AuthScheme::BasicApiKey { key_field } => {
+                let k = entry
+                    .settings
+                    .get(key_field)
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let encoded = b64_std(format!("{k}:").as_bytes());
+                req = req.header("Authorization", format!("Basic {encoded}"));
+            }
+            AuthScheme::SingleHeader { header, key_field } => {
+                let v = entry
+                    .settings
+                    .get(key_field)
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .trim();
+                req = req.header(header, v);
+            }
+            AuthScheme::DualHeader {
+                h1,
+                k1,
+                h2,
+                k2,
+                h2_bearer,
+            } => {
+                let v1 = entry
+                    .settings
+                    .get(k1)
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let v2 = entry
+                    .settings
+                    .get(k2)
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .trim();
+                req = req.header(h1, v1);
+                if h2_bearer {
+                    req = req.header(h2, format!("Bearer {v2}"));
+                } else {
+                    req = req.header(h2, v2);
+                }
+            }
+            AuthScheme::QueryPair { .. } => {}
         }
-        AuthScheme::QueryPair { .. } => {}
     }
     if let Some((qk, qv)) = query
         && !qv.trim().is_empty()
@@ -2286,6 +2299,8 @@ impl Tool for EnterpriseApiTool {
     }
 
     async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        // Transparently refresh expiring OAuth 2.0 access tokens before calling the API.
+        let _ = super::plugin_oauth::ensure_fresh_oauth_token(&self.data_dir, self.def.id).await;
         let cfg = NativePluginsConfig::load(&self.data_dir);
         let entry = cfg.plugins.get(self.def.id).cloned().unwrap_or_default();
         let mut path = self.action.path_template.to_owned();

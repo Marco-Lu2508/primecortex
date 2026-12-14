@@ -1,0 +1,1241 @@
+//! Native Pure-Rust OAuth 2.0 + PKCE (`S256`) + Auto-Refresh engine for Native Plugins.
+//!
+//! Covers 34+ SaaS & Enterprise connectors grouped into shared OAuth provider families
+//! (e.g. one Google login connects Gmail, Google Drive, Google Calendar, Docs, Sheets & Cloud;
+//! one Microsoft login connects Outlook, Teams, OneDrive, SharePoint & Azure DevOps;
+//! one Atlassian login connects Jira & Confluence with automatic Cloud-ID resolution).
+//!
+//! Zero external sidecars — speaks standard RFC 6749 + RFC 7636 directly via `reqwest`,
+//! persists OAuth app credentials and tokens with `0o600` permissions in `<data_dir>`,
+//! and refreshes expired access tokens transparently in the background.
+
+use super::native_plugins::{NativePluginEntry, NativePluginsConfig};
+use primecortex_types::{PrimeCortexError, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Static OAuth 2.0 provider specification for a plugin family.
+#[derive(Debug, Clone, Copy)]
+pub struct OAuthFamilySpec {
+    /// Family identifier (e.g. `"google"`, `"microsoft"`, `"atlassian"`, `"slack"`).
+    pub family: &'static str,
+    /// Human-friendly provider label (e.g. `"Google"`, `"Microsoft"`, `"Atlassian"`).
+    pub display_name: &'static str,
+    /// Login button caption (e.g. `"Mit Google anmelden"`).
+    pub button_label: &'static str,
+    /// OAuth 2.0 authorization endpoint.
+    pub authorize_url: &'static str,
+    /// OAuth 2.0 token endpoint.
+    pub token_url: &'static str,
+    /// Default scopes requested for the family bundle.
+    pub default_scopes: &'static str,
+    /// Extra query parameters appended to the authorize URL (e.g. `access_type=offline`).
+    pub extra_auth_params: &'static [(&'static str, &'static str)],
+    /// Whether the provider requires HTTP Basic auth (`client_id:client_secret`) on the token endpoint.
+    pub token_basic_auth: bool,
+    /// Whether PKCE (`S256`) should be sent.
+    pub use_pkce: bool,
+    /// Direct URL to the vendor's OAuth app console for quick one-time setup.
+    pub console_url: &'static str,
+    /// Environment variable prefix (e.g. `PRIMECORTEX_OAUTH_GOOGLE`).
+    pub env_prefix: &'static str,
+    /// Plugin IDs belonging to this OAuth family.
+    pub plugin_ids: &'static [&'static str],
+}
+
+/// All built-in OAuth 2.0 provider families (25 families covering 34+ native plugins).
+pub const OAUTH_FAMILIES: &[OAuthFamilySpec] = &[
+    OAuthFamilySpec {
+        family: "google",
+        display_name: "Google Workspace",
+        button_label: "Mit Google anmelden",
+        authorize_url: "https://accounts.google.com/o/oauth2/v2/auth",
+        token_url: "https://oauth2.googleapis.com/token",
+        default_scopes: "openid email profile https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/documents https://www.googleapis.com/auth/spreadsheets",
+        extra_auth_params: &[("access_type", "offline"), ("prompt", "consent")],
+        token_basic_auth: false,
+        use_pkce: true,
+        console_url: "https://console.cloud.google.com/apis/credentials",
+        env_prefix: "PRIMECORTEX_OAUTH_GOOGLE",
+        plugin_ids: &[
+            "google-gmail",
+            "google-drive",
+            "google-calendar",
+            "google-docs",
+            "google-sheets",
+            "google-cloud",
+        ],
+    },
+    OAuthFamilySpec {
+        family: "microsoft",
+        display_name: "Microsoft 365",
+        button_label: "Mit Microsoft anmelden",
+        authorize_url: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+        token_url: "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+        default_scopes: "offline_access openid profile email User.Read Mail.ReadWrite Calendars.ReadWrite Files.ReadWrite Chat.ReadWrite Sites.Read.All",
+        extra_auth_params: &[("response_mode", "query")],
+        token_basic_auth: false,
+        use_pkce: true,
+        console_url: "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade",
+        env_prefix: "PRIMECORTEX_OAUTH_MICROSOFT",
+        plugin_ids: &[
+            "microsoft-outlook",
+            "microsoft-teams",
+            "microsoft-onedrive",
+            "microsoft-sharepoint",
+            "microsoft-azure-devops",
+        ],
+    },
+    OAuthFamilySpec {
+        family: "atlassian",
+        display_name: "Atlassian (Jira & Confluence)",
+        button_label: "Mit Atlassian anmelden",
+        authorize_url: "https://auth.atlassian.com/authorize",
+        token_url: "https://auth.atlassian.com/oauth/token",
+        default_scopes: "offline_access read:me read:jira-work write:jira-work read:jira-user read:confluence-content.all write:confluence-content search:confluence",
+        extra_auth_params: &[("audience", "api.atlassian.com"), ("prompt", "consent")],
+        token_basic_auth: false,
+        use_pkce: true,
+        console_url: "https://developer.atlassian.com/console/myapps/",
+        env_prefix: "PRIMECORTEX_OAUTH_ATLASSIAN",
+        plugin_ids: &["atlassian-jira", "atlassian-confluence"],
+    },
+    OAuthFamilySpec {
+        family: "bitbucket",
+        display_name: "Bitbucket",
+        button_label: "Mit Bitbucket anmelden",
+        authorize_url: "https://bitbucket.org/site/oauth2/authorize",
+        token_url: "https://bitbucket.org/site/oauth2/access_token",
+        default_scopes: "account repository pullrequest:write issue:write",
+        extra_auth_params: &[],
+        token_basic_auth: true,
+        use_pkce: false,
+        console_url: "https://bitbucket.org/account/settings/app-passwords/",
+        env_prefix: "PRIMECORTEX_OAUTH_BITBUCKET",
+        plugin_ids: &["atlassian-bitbucket"],
+    },
+    OAuthFamilySpec {
+        family: "github",
+        display_name: "GitHub",
+        button_label: "Mit GitHub anmelden",
+        authorize_url: "https://github.com/login/oauth/authorize",
+        token_url: "https://github.com/login/oauth/access_token",
+        default_scopes: "repo read:user read:org",
+        extra_auth_params: &[],
+        token_basic_auth: false,
+        use_pkce: true,
+        console_url: "https://github.com/settings/developers",
+        env_prefix: "PRIMECORTEX_OAUTH_GITHUB",
+        plugin_ids: &["github"],
+    },
+    OAuthFamilySpec {
+        family: "gitlab",
+        display_name: "GitLab",
+        button_label: "Mit GitLab anmelden",
+        authorize_url: "https://gitlab.com/oauth/authorize",
+        token_url: "https://gitlab.com/oauth/token",
+        default_scopes: "api read_user",
+        extra_auth_params: &[],
+        token_basic_auth: false,
+        use_pkce: true,
+        console_url: "https://gitlab.com/-/user_settings/applications",
+        env_prefix: "PRIMECORTEX_OAUTH_GITLAB",
+        plugin_ids: &["gitlab"],
+    },
+    OAuthFamilySpec {
+        family: "slack",
+        display_name: "Slack",
+        button_label: "Mit Slack anmelden",
+        authorize_url: "https://slack.com/oauth/v2/authorize",
+        token_url: "https://slack.com/api/oauth.v2.access",
+        default_scopes: "channels:read channels:history chat:write users:read",
+        extra_auth_params: &[],
+        token_basic_auth: false,
+        use_pkce: false,
+        console_url: "https://api.slack.com/apps",
+        env_prefix: "PRIMECORTEX_OAUTH_SLACK",
+        plugin_ids: &["slack"],
+    },
+    OAuthFamilySpec {
+        family: "notion",
+        display_name: "Notion",
+        button_label: "Mit Notion anmelden",
+        authorize_url: "https://api.notion.com/v1/oauth/authorize",
+        token_url: "https://api.notion.com/v1/oauth/token",
+        default_scopes: "",
+        extra_auth_params: &[("owner", "user")],
+        token_basic_auth: true,
+        use_pkce: false,
+        console_url: "https://www.notion.so/profile/integrations",
+        env_prefix: "PRIMECORTEX_OAUTH_NOTION",
+        plugin_ids: &["notion"],
+    },
+    OAuthFamilySpec {
+        family: "linear",
+        display_name: "Linear",
+        button_label: "Mit Linear anmelden",
+        authorize_url: "https://linear.app/oauth/authorize",
+        token_url: "https://api.linear.app/oauth/token",
+        default_scopes: "read write issues:create",
+        extra_auth_params: &[("prompt", "consent")],
+        token_basic_auth: false,
+        use_pkce: true,
+        console_url: "https://linear.app/settings/api/applications",
+        env_prefix: "PRIMECORTEX_OAUTH_LINEAR",
+        plugin_ids: &["linear"],
+    },
+    OAuthFamilySpec {
+        family: "figma",
+        display_name: "Figma",
+        button_label: "Mit Figma anmelden",
+        authorize_url: "https://www.figma.com/oauth",
+        token_url: "https://api.figma.com/v1/oauth/token",
+        default_scopes: "files:read file_comments:write",
+        extra_auth_params: &[],
+        token_basic_auth: false,
+        use_pkce: true,
+        console_url: "https://www.figma.com/developers/apps",
+        env_prefix: "PRIMECORTEX_OAUTH_FIGMA",
+        plugin_ids: &["figma"],
+    },
+    OAuthFamilySpec {
+        family: "dropbox",
+        display_name: "Dropbox",
+        button_label: "Mit Dropbox anmelden",
+        authorize_url: "https://www.dropbox.com/oauth2/authorize",
+        token_url: "https://api.dropboxapi.com/oauth2/token",
+        default_scopes: "files.metadata.read files.content.read files.content.write",
+        extra_auth_params: &[("token_access_type", "offline")],
+        token_basic_auth: false,
+        use_pkce: true,
+        console_url: "https://www.dropbox.com/developers/apps",
+        env_prefix: "PRIMECORTEX_OAUTH_DROPBOX",
+        plugin_ids: &["dropbox"],
+    },
+    OAuthFamilySpec {
+        family: "box",
+        display_name: "Box",
+        button_label: "Mit Box anmelden",
+        authorize_url: "https://account.box.com/api/oauth2/authorize",
+        token_url: "https://api.box.com/oauth2/token",
+        default_scopes: "root_readwrite",
+        extra_auth_params: &[],
+        token_basic_auth: false,
+        use_pkce: true,
+        console_url: "https://app.box.com/developers/console",
+        env_prefix: "PRIMECORTEX_OAUTH_BOX",
+        plugin_ids: &["box"],
+    },
+    OAuthFamilySpec {
+        family: "hubspot",
+        display_name: "HubSpot",
+        button_label: "Mit HubSpot anmelden",
+        authorize_url: "https://app.hubspot.com/oauth/authorize",
+        token_url: "https://api.hubapi.com/oauth/v1/token",
+        default_scopes: "crm.objects.contacts.read crm.objects.deals.read crm.objects.companies.read",
+        extra_auth_params: &[],
+        token_basic_auth: false,
+        use_pkce: false,
+        console_url: "https://developers.hubspot.com/",
+        env_prefix: "PRIMECORTEX_OAUTH_HUBSPOT",
+        plugin_ids: &["hubspot"],
+    },
+    OAuthFamilySpec {
+        family: "salesforce",
+        display_name: "Salesforce",
+        button_label: "Mit Salesforce anmelden",
+        authorize_url: "https://login.salesforce.com/services/oauth2/authorize",
+        token_url: "https://login.salesforce.com/services/oauth2/token",
+        default_scopes: "api refresh_token offline_access",
+        extra_auth_params: &[],
+        token_basic_auth: false,
+        use_pkce: true,
+        console_url: "https://developer.salesforce.com/",
+        env_prefix: "PRIMECORTEX_OAUTH_SALESFORCE",
+        plugin_ids: &["salesforce"],
+    },
+    OAuthFamilySpec {
+        family: "zoom",
+        display_name: "Zoom",
+        button_label: "Mit Zoom anmelden",
+        authorize_url: "https://zoom.us/oauth/authorize",
+        token_url: "https://zoom.us/oauth/token",
+        default_scopes: "meeting:read meeting:write user:read",
+        extra_auth_params: &[],
+        token_basic_auth: true,
+        use_pkce: true,
+        console_url: "https://marketplace.zoom.us/develop/create",
+        env_prefix: "PRIMECORTEX_OAUTH_ZOOM",
+        plugin_ids: &["zoom"],
+    },
+    OAuthFamilySpec {
+        family: "asana",
+        display_name: "Asana",
+        button_label: "Mit Asana anmelden",
+        authorize_url: "https://app.asana.com/-/oauth_authorize",
+        token_url: "https://app.asana.com/-/oauth_token",
+        default_scopes: "default",
+        extra_auth_params: &[],
+        token_basic_auth: false,
+        use_pkce: true,
+        console_url: "https://app.asana.com/0/my-apps",
+        env_prefix: "PRIMECORTEX_OAUTH_ASANA",
+        plugin_ids: &["asana"],
+    },
+    OAuthFamilySpec {
+        family: "monday",
+        display_name: "Monday.com",
+        button_label: "Mit Monday anmelden",
+        authorize_url: "https://auth.monday.com/oauth2/authorize",
+        token_url: "https://auth.monday.com/oauth2/token",
+        default_scopes: "boards:read boards:write updates:write",
+        extra_auth_params: &[],
+        token_basic_auth: false,
+        use_pkce: false,
+        console_url: "https://monday.com/developers/apps",
+        env_prefix: "PRIMECORTEX_OAUTH_MONDAY",
+        plugin_ids: &["monday"],
+    },
+    OAuthFamilySpec {
+        family: "clickup",
+        display_name: "ClickUp",
+        button_label: "Mit ClickUp anmelden",
+        authorize_url: "https://app.clickup.com/api",
+        token_url: "https://api.clickup.com/api/v2/oauth/token",
+        default_scopes: "",
+        extra_auth_params: &[],
+        token_basic_auth: false,
+        use_pkce: false,
+        console_url: "https://app.clickup.com/settings/apps",
+        env_prefix: "PRIMECORTEX_OAUTH_CLICKUP",
+        plugin_ids: &["clickup"],
+    },
+    OAuthFamilySpec {
+        family: "airtable",
+        display_name: "Airtable",
+        button_label: "Mit Airtable anmelden",
+        authorize_url: "https://airtable.com/oauth2/v1/authorize",
+        token_url: "https://airtable.com/oauth2/v1/token",
+        default_scopes: "data.records:read data.records:write schema.bases:read",
+        extra_auth_params: &[],
+        token_basic_auth: true,
+        use_pkce: true,
+        console_url: "https://airtable.com/create/oauth",
+        env_prefix: "PRIMECORTEX_OAUTH_AIRTABLE",
+        plugin_ids: &["airtable"],
+    },
+    OAuthFamilySpec {
+        family: "discord",
+        display_name: "Discord",
+        button_label: "Mit Discord anmelden",
+        authorize_url: "https://discord.com/oauth2/authorize",
+        token_url: "https://discord.com/api/oauth2/token",
+        default_scopes: "identify guilds",
+        extra_auth_params: &[],
+        token_basic_auth: false,
+        use_pkce: true,
+        console_url: "https://discord.com/developers/applications",
+        env_prefix: "PRIMECORTEX_OAUTH_DISCORD",
+        plugin_ids: &["discord"],
+    },
+    OAuthFamilySpec {
+        family: "intercom",
+        display_name: "Intercom",
+        button_label: "Mit Intercom anmelden",
+        authorize_url: "https://app.intercom.com/oauth",
+        token_url: "https://api.intercom.io/auth/eagle/token",
+        default_scopes: "",
+        extra_auth_params: &[],
+        token_basic_auth: false,
+        use_pkce: false,
+        console_url: "https://app.intercom.com/a/apps/_/developer-hub",
+        env_prefix: "PRIMECORTEX_OAUTH_INTERCOM",
+        plugin_ids: &["intercom"],
+    },
+    OAuthFamilySpec {
+        family: "pagerduty",
+        display_name: "PagerDuty",
+        button_label: "Mit PagerDuty anmelden",
+        authorize_url: "https://identity.pagerduty.com/oauth/authorize",
+        token_url: "https://identity.pagerduty.com/oauth/token",
+        default_scopes: "read write",
+        extra_auth_params: &[],
+        token_basic_auth: false,
+        use_pkce: true,
+        console_url: "https://developer.pagerduty.com/",
+        env_prefix: "PRIMECORTEX_OAUTH_PAGERDUTY",
+        plugin_ids: &["pagerduty"],
+    },
+    OAuthFamilySpec {
+        family: "stripe",
+        display_name: "Stripe",
+        button_label: "Mit Stripe anmelden",
+        authorize_url: "https://connect.stripe.com/oauth/authorize",
+        token_url: "https://connect.stripe.com/oauth/token",
+        default_scopes: "read_write",
+        extra_auth_params: &[],
+        token_basic_auth: false,
+        use_pkce: false,
+        console_url: "https://dashboard.stripe.com/settings/applications",
+        env_prefix: "PRIMECORTEX_OAUTH_STRIPE",
+        plugin_ids: &["stripe"],
+    },
+    OAuthFamilySpec {
+        family: "vercel",
+        display_name: "Vercel",
+        button_label: "Mit Vercel anmelden",
+        authorize_url: "https://vercel.com/oauth/authorize",
+        token_url: "https://api.vercel.com/v2/oauth/access_token",
+        default_scopes: "",
+        extra_auth_params: &[],
+        token_basic_auth: false,
+        use_pkce: true,
+        console_url: "https://vercel.com/dashboard/integrations/console",
+        env_prefix: "PRIMECORTEX_OAUTH_VERCEL",
+        plugin_ids: &["vercel"],
+    },
+    OAuthFamilySpec {
+        family: "netlify",
+        display_name: "Netlify",
+        button_label: "Mit Netlify anmelden",
+        authorize_url: "https://app.netlify.com/authorize",
+        token_url: "https://api.netlify.com/oauth/token",
+        default_scopes: "",
+        extra_auth_params: &[],
+        token_basic_auth: false,
+        use_pkce: false,
+        console_url: "https://app.netlify.com/user/applications",
+        env_prefix: "PRIMECORTEX_OAUTH_NETLIFY",
+        plugin_ids: &["netlify"],
+    },
+    OAuthFamilySpec {
+        family: "sentry",
+        display_name: "Sentry",
+        button_label: "Mit Sentry anmelden",
+        authorize_url: "https://sentry.io/oauth/authorize/",
+        token_url: "https://sentry.io/oauth/token/",
+        default_scopes: "project:read event:read org:read",
+        extra_auth_params: &[],
+        token_basic_auth: false,
+        use_pkce: false,
+        console_url: "https://sentry.io/settings/account/api/applications/",
+        env_prefix: "PRIMECORTEX_OAUTH_SENTRY",
+        plugin_ids: &["sentry"],
+    },
+];
+
+/// Look up the OAuth provider family for either a plugin id (e.g. `"google-drive"`)
+/// or a family id (e.g. `"google"`).
+#[must_use]
+pub fn oauth_family_for(id_or_family: &str) -> Option<&'static OAuthFamilySpec> {
+    OAUTH_FAMILIES
+        .iter()
+        .find(|f| f.family == id_or_family || f.plugin_ids.contains(&id_or_family))
+}
+
+/// Persisted OAuth App credentials (per provider family) stored with `0o600` in `<data_dir>/oauth-apps.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OAuthAppCreds {
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: String,
+    #[serde(default)]
+    pub scopes: Option<String>,
+    #[serde(default)]
+    pub custom_authorize_url: Option<String>,
+    #[serde(default)]
+    pub custom_token_url: Option<String>,
+}
+
+/// File store `<data_dir>/oauth-apps.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OAuthAppsConfig {
+    #[serde(default)]
+    pub apps: BTreeMap<String, OAuthAppCreds>,
+}
+
+impl OAuthAppsConfig {
+    #[must_use]
+    pub fn path(data_dir: &Path) -> PathBuf {
+        data_dir.join("oauth-apps.json")
+    }
+
+    #[must_use]
+    pub fn load(data_dir: &Path) -> Self {
+        let p = Self::path(data_dir);
+        std::fs::read_to_string(&p)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, data_dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(data_dir)
+            .map_err(|e| PrimeCortexError::Tool(format!("create data_dir: {e}")))?;
+        let p = Self::path(data_dir);
+        let body = serde_json::to_string_pretty(self)
+            .map_err(|e| PrimeCortexError::Tool(format!("serialize oauth-apps: {e}")))?;
+        std::fs::write(&p, body)
+            .map_err(|e| PrimeCortexError::Tool(format!("write oauth-apps: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    /// Resolve effective OAuth App credentials for a family (env vars override saved config).
+    #[must_use]
+    pub fn resolve(&self, spec: &OAuthFamilySpec) -> Option<OAuthAppCreds> {
+        let env_id = std::env::var(format!("{}_CLIENT_ID", spec.env_prefix))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let env_secret = std::env::var(format!("{}_CLIENT_SECRET", spec.env_prefix))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let saved = self.apps.get(spec.family);
+        let client_id = env_id
+            .or_else(|| saved.map(|s| s.client_id.trim().to_owned()))
+            .filter(|s| !s.is_empty())?;
+        let client_secret = env_secret
+            .or_else(|| saved.map(|s| s.client_secret.trim().to_owned()))
+            .unwrap_or_default();
+        Some(OAuthAppCreds {
+            client_id,
+            client_secret,
+            scopes: saved.and_then(|s| s.scopes.clone()),
+            custom_authorize_url: saved.and_then(|s| s.custom_authorize_url.clone()),
+            custom_token_url: saved.and_then(|s| s.custom_token_url.clone()),
+        })
+    }
+}
+
+/// Public view of one OAuth family (never exposes `client_secret`).
+#[derive(Debug, Clone, Serialize)]
+pub struct OAuthFamilyView {
+    pub family: String,
+    pub display_name: String,
+    pub button_label: String,
+    pub console_url: String,
+    pub env_prefix: String,
+    pub app_configured: bool,
+    pub client_id_hint: Option<String>,
+    pub connected_plugins: Vec<String>,
+    pub plugin_ids: Vec<String>,
+    pub default_scopes: String,
+}
+
+/// Build UI overview of all OAuth provider families.
+#[must_use]
+pub fn list_oauth_family_views(data_dir: &Path) -> Vec<OAuthFamilyView> {
+    let apps = OAuthAppsConfig::load(data_dir);
+    let plugins = NativePluginsConfig::load(data_dir);
+    OAUTH_FAMILIES
+        .iter()
+        .map(|spec| {
+            let resolved = apps.resolve(spec);
+            let client_id_hint = resolved.as_ref().map(|c| {
+                if c.client_id.len() > 14 {
+                    format!("{}…", &c.client_id[..12])
+                } else {
+                    c.client_id.clone()
+                }
+            });
+            let connected_plugins: Vec<String> = spec
+                .plugin_ids
+                .iter()
+                .filter(|pid| {
+                    plugins
+                        .get_setting(pid, "token")
+                        .is_some_and(|t| !t.trim().is_empty())
+                })
+                .map(|s| (*s).to_owned())
+                .collect();
+            OAuthFamilyView {
+                family: spec.family.to_owned(),
+                display_name: spec.display_name.to_owned(),
+                button_label: spec.button_label.to_owned(),
+                console_url: spec.console_url.to_owned(),
+                env_prefix: spec.env_prefix.to_owned(),
+                app_configured: resolved.is_some(),
+                client_id_hint,
+                connected_plugins,
+                plugin_ids: spec.plugin_ids.iter().map(|s| (*s).to_owned()).collect(),
+                default_scopes: spec.default_scopes.to_owned(),
+            }
+        })
+        .collect()
+}
+
+/// Pending in-flight OAuth 2.0 authorization state (kept in memory with 15-minute TTL).
+#[derive(Debug, Clone)]
+pub struct PendingOAuthFlow {
+    pub state: String,
+    pub family: String,
+    pub target_plugins: Vec<String>,
+    pub redirect_uri: String,
+    pub code_verifier: String,
+    pub created_at_unix: i64,
+}
+
+/// Thread-safe store of active OAuth PKCE flows.
+#[derive(Default)]
+pub struct OAuthFlowStore {
+    flows: Mutex<BTreeMap<String, PendingOAuthFlow>>,
+}
+
+/// Result returned when starting an OAuth 2.0 flow.
+#[derive(Debug, Clone, Serialize)]
+pub struct OAuthStartResult {
+    pub family: String,
+    pub display_name: String,
+    pub auth_url: String,
+    pub state: String,
+    pub redirect_uri: String,
+    pub target_plugins: Vec<String>,
+}
+
+/// Result returned after completing an OAuth 2.0 callback exchange.
+#[derive(Debug, Clone, Serialize)]
+pub struct OAuthCompleteResult {
+    pub family: String,
+    pub display_name: String,
+    pub connected_plugins: Vec<String>,
+    pub has_refresh_token: bool,
+    pub expires_at_unix: Option<i64>,
+    pub account_hint: Option<String>,
+}
+
+impl OAuthFlowStore {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Start an OAuth 2.0 + PKCE (`S256`) flow for a plugin or provider family.
+    ///
+    /// When `connect_family` is `true`, a single sign-in connects every plugin in the
+    /// family (e.g. Gmail + Drive + Calendar + Docs + Sheets at once).
+    pub fn start_flow(
+        &self,
+        data_dir: &Path,
+        plugin_or_family: &str,
+        redirect_uri: &str,
+        connect_family: bool,
+    ) -> Result<OAuthStartResult> {
+        let spec = oauth_family_for(plugin_or_family).ok_or_else(|| {
+            PrimeCortexError::InvalidInput(format!(
+                "plugin '{plugin_or_family}' does not have an OAuth 2.0 provider configured"
+            ))
+        })?;
+        let apps = OAuthAppsConfig::load(data_dir);
+        let creds = apps.resolve(spec).ok_or_else(|| {
+            PrimeCortexError::InvalidInput(format!("OAUTH_APP_NOT_CONFIGURED:{}", spec.family))
+        })?;
+
+        let target_plugins: Vec<String> = if connect_family || spec.family == plugin_or_family {
+            spec.plugin_ids.iter().map(|s| (*s).to_owned()).collect()
+        } else {
+            vec![plugin_or_family.to_owned()]
+        };
+
+        let state = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let code_verifier = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let code_challenge = pkce_s256_challenge(&code_verifier);
+
+        let authorize_base = creds
+            .custom_authorize_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(spec.authorize_url);
+        let scopes = creds
+            .scopes
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(spec.default_scopes);
+
+        let mut params: Vec<(String, String)> = vec![
+            ("response_type".into(), "code".into()),
+            ("client_id".into(), creds.client_id),
+            ("redirect_uri".into(), redirect_uri.to_owned()),
+            ("state".into(), state.clone()),
+        ];
+        if !scopes.is_empty() {
+            params.push(("scope".into(), scopes.to_owned()));
+        }
+        if spec.use_pkce {
+            params.push(("code_challenge".into(), code_challenge));
+            params.push(("code_challenge_method".into(), "S256".into()));
+        }
+        for (k, v) in spec.extra_auth_params {
+            params.push(((*k).to_owned(), (*v).to_owned()));
+        }
+
+        let query = encode_query_params(&params);
+        let sep = if authorize_base.contains('?') {
+            "&"
+        } else {
+            "?"
+        };
+        let auth_url = format!("{authorize_base}{sep}{query}");
+
+        let now = unix_now();
+        if let Ok(mut guard) = self.flows.lock() {
+            // Prune expired flows (> 15 min)
+            guard.retain(|_, f| now - f.created_at_unix < 900);
+            guard.insert(
+                state.clone(),
+                PendingOAuthFlow {
+                    state: state.clone(),
+                    family: spec.family.to_owned(),
+                    target_plugins: target_plugins.clone(),
+                    redirect_uri: redirect_uri.to_owned(),
+                    code_verifier,
+                    created_at_unix: now,
+                },
+            );
+        }
+
+        Ok(OAuthStartResult {
+            family: spec.family.to_owned(),
+            display_name: spec.display_name.to_owned(),
+            auth_url,
+            state,
+            redirect_uri: redirect_uri.to_owned(),
+            target_plugins,
+        })
+    }
+
+    /// Complete the OAuth 2.0 callback: validate `state`, exchange `code` for tokens,
+    /// resolve tenant base URLs (Atlassian Cloud ID / Salesforce instance_url) when applicable,
+    /// and persist tokens into `native-plugins.json`.
+    pub async fn complete_callback(
+        &self,
+        data_dir: &Path,
+        state: &str,
+        code: &str,
+    ) -> Result<OAuthCompleteResult> {
+        let pending = {
+            let mut guard = self
+                .flows
+                .lock()
+                .map_err(|_| PrimeCortexError::Tool("oauth flow lock poisoned".into()))?;
+            guard.remove(state)
+        }
+        .ok_or_else(|| {
+            PrimeCortexError::InvalidInput("invalid or expired OAuth state parameter".into())
+        })?;
+
+        if unix_now() - pending.created_at_unix > 900 {
+            return Err(PrimeCortexError::InvalidInput(
+                "OAuth login expired (took longer than 15 minutes) — please try again".into(),
+            ));
+        }
+
+        let spec = oauth_family_for(&pending.family)
+            .ok_or_else(|| PrimeCortexError::Tool("unknown OAuth family".into()))?;
+        let apps = OAuthAppsConfig::load(data_dir);
+        let creds = apps.resolve(spec).ok_or_else(|| {
+            PrimeCortexError::InvalidInput("OAuth app credentials missing for family".into())
+        })?;
+
+        let token_url = creds
+            .custom_token_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(spec.token_url);
+
+        let token_json = exchange_token(
+            token_url,
+            spec,
+            &creds,
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("redirect_uri", pending.redirect_uri.as_str()),
+            ],
+            spec.use_pkce.then_some(pending.code_verifier.as_str()),
+        )
+        .await?;
+
+        let access_token = extract_access_token(&token_json).ok_or_else(|| {
+            PrimeCortexError::Tool(format!(
+                "OAuth provider did not return an access_token: {}",
+                truncate_json(&token_json, 300)
+            ))
+        })?;
+        let refresh_token = token_json
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+        let expires_at_unix = token_json
+            .get("expires_in")
+            .and_then(|v| v.as_i64())
+            .map(|secs| unix_now() + secs);
+        let salesforce_instance = token_json
+            .get("instance_url")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+        let account_hint = token_json
+            .get("authed_user")
+            .and_then(|u| u.get("id"))
+            .and_then(|v| v.as_str())
+            .or_else(|| token_json.get("workspace_name").and_then(|v| v.as_str()))
+            .or_else(|| {
+                token_json
+                    .get("team")
+                    .and_then(|t| t.get("name"))
+                    .and_then(|v| v.as_str())
+            })
+            .map(ToOwned::to_owned);
+
+        // Atlassian Cloud: automatically resolve the user's cloud_id for Jira & Confluence!
+        let atlassian_cloud_id = if spec.family == "atlassian" {
+            fetch_atlassian_cloud_id(&access_token).await
+        } else {
+            None
+        };
+
+        let mut cfg = NativePluginsConfig::load(data_dir);
+        for pid in &pending.target_plugins {
+            let entry: &mut NativePluginEntry = cfg.plugins.entry(pid.clone()).or_default();
+            entry.enabled = true;
+            entry.settings.insert("token".into(), access_token.clone());
+            entry.settings.insert("auth_method".into(), "oauth2".into());
+            entry
+                .settings
+                .insert("oauth_family".into(), spec.family.to_owned());
+            if let Some(ref rt) = refresh_token {
+                entry
+                    .settings
+                    .insert("oauth_refresh_token".into(), rt.clone());
+            }
+            if let Some(exp) = expires_at_unix {
+                entry
+                    .settings
+                    .insert("oauth_expires_at".into(), exp.to_string());
+            }
+            if let Some(ref inst) = salesforce_instance {
+                entry.settings.insert("base_url".into(), inst.clone());
+            }
+            if let Some(ref cid) = atlassian_cloud_id {
+                if pid == "atlassian-jira" {
+                    entry.settings.insert(
+                        "base_url".into(),
+                        format!("https://api.atlassian.com/ex/jira/{cid}"),
+                    );
+                } else if pid == "atlassian-confluence" {
+                    entry.settings.insert(
+                        "base_url".into(),
+                        format!("https://api.atlassian.com/ex/confluence/{cid}"),
+                    );
+                }
+            }
+        }
+        cfg.save(data_dir)?;
+
+        Ok(OAuthCompleteResult {
+            family: spec.family.to_owned(),
+            display_name: spec.display_name.to_owned(),
+            connected_plugins: pending.target_plugins,
+            has_refresh_token: refresh_token.is_some(),
+            expires_at_unix,
+            account_hint,
+        })
+    }
+}
+
+/// Ensure a plugin's OAuth access token is still fresh; if within 60 s of expiry and a
+/// `oauth_refresh_token` is present, transparently refresh and persist the new token.
+pub async fn ensure_fresh_oauth_token(data_dir: &Path, plugin_id: &str) -> Option<String> {
+    let cfg = NativePluginsConfig::load(data_dir);
+    let current = cfg.get_setting(plugin_id, "token")?;
+    let auth_method = cfg.get_setting(plugin_id, "auth_method");
+    if auth_method.as_deref() != Some("oauth2") {
+        return Some(current);
+    }
+    let exp = cfg
+        .get_setting(plugin_id, "oauth_expires_at")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(i64::MAX);
+    if unix_now() + 60 < exp {
+        return Some(current);
+    }
+    let refresh = cfg.get_setting(plugin_id, "oauth_refresh_token")?;
+    let spec = oauth_family_for(plugin_id)?;
+    let apps = OAuthAppsConfig::load(data_dir);
+    let creds = apps.resolve(spec)?;
+    let token_url = creds
+        .custom_token_url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(spec.token_url);
+
+    let refreshed = exchange_token(
+        token_url,
+        spec,
+        &creds,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh.as_str()),
+        ],
+        None,
+    )
+    .await
+    .ok()?;
+    let new_access = extract_access_token(&refreshed)?;
+    let new_refresh = refreshed
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    let new_exp = refreshed
+        .get("expires_in")
+        .and_then(|v| v.as_i64())
+        .map(|secs| unix_now() + secs);
+
+    // Update all plugins in this family that share OAuth2 auth so one refresh serves all of them.
+    let mut updated = NativePluginsConfig::load(data_dir);
+    for pid in spec.plugin_ids {
+        if let Some(entry) = updated.plugins.get_mut(*pid)
+            && entry.settings.get("auth_method").map(String::as_str) == Some("oauth2")
+        {
+            entry.settings.insert("token".into(), new_access.clone());
+            if let Some(ref rt) = new_refresh {
+                entry
+                    .settings
+                    .insert("oauth_refresh_token".into(), rt.clone());
+            }
+            if let Some(ne) = new_exp {
+                entry
+                    .settings
+                    .insert("oauth_expires_at".into(), ne.to_string());
+            }
+        }
+    }
+    let _ = updated.save(data_dir);
+    Some(new_access)
+}
+
+async fn exchange_token(
+    token_url: &str,
+    spec: &OAuthFamilySpec,
+    creds: &OAuthAppCreds,
+    base_params: &[(&str, &str)],
+    code_verifier: Option<&str>,
+) -> Result<serde_json::Value> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(25))
+        .user_agent("PrimeCortex-OAuth/0.1")
+        .build()
+        .map_err(|e| PrimeCortexError::Tool(format!("oauth http client: {e}")))?;
+
+    let mut form: Vec<(String, String)> = base_params
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    if let Some(cv) = code_verifier {
+        form.push(("code_verifier".into(), cv.to_owned()));
+    }
+    if !spec.token_basic_auth {
+        form.push(("client_id".into(), creds.client_id.clone()));
+        if !creds.client_secret.is_empty() {
+            form.push(("client_secret".into(), creds.client_secret.clone()));
+        }
+    }
+
+    let mut req = client
+        .post(token_url)
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(encode_query_params(&form));
+
+    if spec.token_basic_auth {
+        let pair = format!("{}:{}", creds.client_id, creds.client_secret);
+        req = req.header(
+            "Authorization",
+            format!("Basic {}", base64_std_encode(pair.as_bytes())),
+        );
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| PrimeCortexError::Tool(format!("OAuth token request failed: {e}")))?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(PrimeCortexError::Tool(format!(
+            "OAuth token exchange failed (HTTP {}): {}",
+            status.as_u16(),
+            body.chars().take(320).collect::<String>()
+        )));
+    }
+    serde_json::from_str::<serde_json::Value>(&body).map_err(|e| {
+        PrimeCortexError::Tool(format!(
+            "invalid JSON from OAuth token endpoint: {e} ({})",
+            body.chars().take(200).collect::<String>()
+        ))
+    })
+}
+
+fn extract_access_token(v: &serde_json::Value) -> Option<String> {
+    v.get("access_token")
+        .and_then(|x| x.as_str())
+        .or_else(|| {
+            v.get("authed_user")
+                .and_then(|u| u.get("access_token"))
+                .and_then(|x| x.as_str())
+        })
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned)
+}
+
+async fn fetch_atlassian_cloud_id(access_token: &str) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .ok()?;
+    let resp = client
+        .get("https://api.atlassian.com/oauth/token/accessible-resources")
+        .header("Authorization", format!("Bearer {access_token}"))
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .ok()?;
+    let arr: serde_json::Value = resp.json().await.ok()?;
+    arr.as_array()?
+        .first()?
+        .get("id")?
+        .as_str()
+        .map(ToOwned::to_owned)
+}
+
+/// Compute RFC 7636 PKCE `S256` challenge (`BASE64URL-ENCODE(SHA256(verifier))`).
+#[must_use]
+pub fn pkce_s256_challenge(verifier: &str) -> String {
+    let digest = Sha256::digest(verifier.as_bytes());
+    base64url_no_pad(&digest)
+}
+
+fn base64url_no_pad(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn base64_std_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn encode_query_params(params: &[(String, String)]) -> String {
+    params
+        .iter()
+        .map(|(k, v)| format!("{}={}", pct_encode(k), pct_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn pct_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn truncate_json(v: &serde_json::Value, max: usize) -> String {
+    v.to_string().chars().take(max).collect()
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn pkce_s256_matches_rfc7636_test_vector() {
+        // RFC 7636 Appendix B exact test vector
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+        assert_eq!(pkce_s256_challenge(verifier), expected);
+    }
+
+    #[test]
+    fn google_and_microsoft_families_cover_all_workspace_plugins() {
+        assert_eq!(
+            oauth_family_for("google-drive").map(|f| f.family),
+            Some("google")
+        );
+        assert_eq!(
+            oauth_family_for("google-gmail").map(|f| f.family),
+            Some("google")
+        );
+        assert_eq!(
+            oauth_family_for("microsoft-outlook").map(|f| f.family),
+            Some("microsoft")
+        );
+        assert_eq!(
+            oauth_family_for("atlassian-jira").map(|f| f.family),
+            Some("atlassian")
+        );
+        assert!(OAUTH_FAMILIES.len() >= 25);
+    }
+
+    #[tokio::test]
+    async fn oauth_pkce_flow_callback_and_auto_refresh_against_local_mock() {
+        // Spin up a local 127.0.0.1 mock OAuth token endpoint serving both code exchange & refresh
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for i in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if i == 0 {
+                    assert!(req.contains("grant_type=authorization_code"));
+                    assert!(req.contains("code_verifier="));
+                    r#"{"access_token":"tok_initial_123","refresh_token":"ref_abc_456","expires_in":10}"#
+                } else {
+                    assert!(req.contains("grant_type=refresh_token"));
+                    assert!(req.contains("refresh_token=ref_abc_456"));
+                    r#"{"access_token":"tok_refreshed_999","expires_in":3600}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let td = std::env::temp_dir().join(format!("pc-oauth-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&td).unwrap();
+
+        let mut apps = OAuthAppsConfig::default();
+        apps.apps.insert(
+            "google".into(),
+            OAuthAppCreds {
+                client_id: "test-client-id".into(),
+                client_secret: "test-client-secret".into(),
+                scopes: None,
+                custom_authorize_url: Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
+                custom_token_url: Some(format!("http://{addr}/token")),
+            },
+        );
+        apps.save(&td).unwrap();
+
+        let flows = OAuthFlowStore::new();
+        let started = flows
+            .start_flow(
+                &td,
+                "google-drive",
+                "http://127.0.0.1:8765/api/plugins/oauth/callback",
+                true,
+            )
+            .unwrap();
+        assert!(started.auth_url.contains("code_challenge_method=S256"));
+        assert!(started.auth_url.contains("access_type=offline"));
+        assert!(started.target_plugins.contains(&"google-gmail".to_owned()));
+        assert!(started.target_plugins.contains(&"google-drive".to_owned()));
+
+        let done = flows
+            .complete_callback(&td, &started.state, "auth_code_xyz")
+            .await
+            .unwrap();
+        assert!(done.has_refresh_token);
+        assert_eq!(done.connected_plugins.len(), 6);
+
+        // Because expires_in was 10s (< 60s window), ensure_fresh_oauth_token must auto-refresh!
+        let fresh = ensure_fresh_oauth_token(&td, "google-drive").await;
+        assert_eq!(fresh.as_deref(), Some("tok_refreshed_999"));
+        // And Gmail in the same family also received the refreshed token!
+        let gmail_cfg = NativePluginsConfig::load(&td);
+        assert_eq!(
+            gmail_cfg.get_setting("google-gmail", "token").as_deref(),
+            Some("tok_refreshed_999")
+        );
+
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&td);
+    }
+}

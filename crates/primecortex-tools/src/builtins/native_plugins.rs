@@ -79,6 +79,11 @@ pub struct NativePluginView {
     pub configured_keys: Vec<String>,
     pub public_settings: BTreeMap<String, String>,
     pub tools: Vec<String>,
+    pub oauth_family: Option<String>,
+    pub oauth_label: Option<String>,
+    pub oauth_console_url: Option<String>,
+    pub oauth_app_configured: bool,
+    pub auth_method: Option<String>,
 }
 
 /// Latest Canvas artifact pushed by `canvas.render` so the split-pane tab updates live.
@@ -425,6 +430,13 @@ impl NativePluginsConfig {
     /// Build sanitized UI views for every plugin in the catalog.
     #[must_use]
     pub fn views(&self) -> Vec<NativePluginView> {
+        self.views_with_oauth(None)
+    }
+
+    /// Build sanitized UI views including OAuth 2.0 family & app-config status.
+    #[must_use]
+    pub fn views_with_oauth(&self, data_dir: Option<&Path>) -> Vec<NativePluginView> {
+        let oauth_apps = data_dir.map(super::plugin_oauth::OAuthAppsConfig::load);
         builtin_plugin_catalog()
             .into_iter()
             .map(|spec| {
@@ -451,6 +463,15 @@ impl NativePluginsConfig {
                         public_settings.insert(f.key.clone(), val.clone());
                     }
                 }
+                let oauth_spec = super::plugin_oauth::oauth_family_for(&spec.id);
+                let oauth_app_configured = oauth_spec.is_some_and(|os| {
+                    oauth_apps
+                        .as_ref()
+                        .and_then(|apps| apps.resolve(os))
+                        .is_some()
+                });
+                let auth_method = entry.settings.get("auth_method").cloned();
+                let is_oauth = auth_method.as_deref() == Some("oauth2");
                 let has_secret_or_cfg = !configured_keys.is_empty();
                 let (connected, status_label) = if spec.auth_kind == "builtin" {
                     (
@@ -471,17 +492,30 @@ impl NativePluginsConfig {
                             .account
                             .as_deref()
                             .map(|u| format!("GitHub @{u}"))
-                            .unwrap_or_else(|| "GitHub Connected".into());
+                            .unwrap_or_else(|| {
+                                if is_oauth {
+                                    "Connected via OAuth".into()
+                                } else {
+                                    "GitHub Connected".into()
+                                }
+                            });
                         (true, who)
                     } else {
                         (false, "Local Git (offline)".into())
                     }
                 } else if has_secret_or_cfg {
-                    (true, "Connected".into())
+                    (
+                        true,
+                        if is_oauth {
+                            "Connected via OAuth".into()
+                        } else {
+                            "Connected".into()
+                        },
+                    )
                 } else if let Some(fb) = &spec.fallback_mode {
                     (entry.enabled, fb.clone())
                 } else {
-                    (false, "Not configured".into())
+                    (false, "Not connected".into())
                 };
                 NativePluginView {
                     id: spec.id,
@@ -498,6 +532,11 @@ impl NativePluginsConfig {
                     configured_keys,
                     public_settings,
                     tools: spec.tools,
+                    oauth_family: oauth_spec.map(|o| o.family.to_owned()),
+                    oauth_label: oauth_spec.map(|o| o.button_label.to_owned()),
+                    oauth_console_url: oauth_spec.map(|o| o.console_url.to_owned()),
+                    oauth_app_configured,
+                    auth_method,
                 }
             })
             .collect()
