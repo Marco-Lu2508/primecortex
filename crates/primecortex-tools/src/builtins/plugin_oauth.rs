@@ -511,6 +511,176 @@ impl OAuthAppsConfig {
     }
 }
 
+/// Official Remote-MCP / OAuth 2.1 resource URLs supporting RFC 9728 + RFC 8414 + RFC 7591
+/// Dynamic Client Registration (DCR) — zero manual Client ID / Secret needed!
+#[must_use]
+pub fn dcr_resource_url_for(family: &str) -> Option<&'static str> {
+    match family {
+        "notion" => Some("https://mcp.notion.com"),
+        "linear" => Some("https://mcp.linear.app"),
+        "atlassian" => Some("https://mcp.atlassian.com"),
+        "sentry" => Some("https://mcp.sentry.dev"),
+        "figma" => Some("https://mcp.figma.com"),
+        "asana" => Some("https://mcp.asana.com"),
+        "intercom" => Some("https://mcp.intercom.com"),
+        "vercel" => Some("https://mcp.vercel.com"),
+        "stripe" => Some("https://mcp.stripe.com"),
+        _ => None,
+    }
+}
+
+/// Automatically discover OAuth 2.1 endpoints (RFC 9728 Protected Resource Metadata +
+/// RFC 8414 Authorization Server Metadata) and register PrimeCortex via RFC 7591
+/// Dynamic Client Registration (`POST /register`), saving the resulting `client_id`
+/// atomically (`0o600`) in `<data_dir>/oauth-apps.json`.
+pub async fn try_dynamic_client_registration(
+    data_dir: &Path,
+    spec: &OAuthFamilySpec,
+    redirect_uri: &str,
+) -> Result<OAuthAppCreds> {
+    let resource_base = dcr_resource_url_for(spec.family).ok_or_else(|| {
+        PrimeCortexError::InvalidInput(format!(
+            "{} does not advertise OAuth 2.1 Dynamic Client Registration",
+            spec.display_name
+        ))
+    })?;
+    register_dcr_against(data_dir, spec.family, resource_base, redirect_uri).await
+}
+
+async fn register_dcr_against(
+    data_dir: &Path,
+    family: &str,
+    resource_base: &str,
+    redirect_uri: &str,
+) -> Result<OAuthAppCreds> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .user_agent("PrimeCortex/1.0")
+        .build()
+        .map_err(|e| PrimeCortexError::Tool(format!("dcr http client: {e}")))?;
+
+    let base = resource_base.trim_end_matches('/');
+    // Step 1: RFC 9728 Protected Resource Metadata (optional; falls back to resource_base)
+    let mut auth_server = base.to_owned();
+    let prm_url = format!("{base}/.well-known/oauth-protected-resource");
+    if let Ok(resp) = client.get(&prm_url).send().await
+        && resp.status().is_success()
+        && let Ok(v) = resp.json::<serde_json::Value>().await
+        && let Some(first) = v
+            .get("authorization_servers")
+            .and_then(|a| a.as_array())
+            .and_then(|a| a.first())
+            .and_then(|x| x.as_str())
+    {
+        auth_server = first.trim_end_matches('/').to_owned();
+    }
+
+    // Step 2: RFC 8414 Authorization Server Metadata
+    let as_meta_url = if let Some((origin, path)) = split_origin_and_path(&auth_server) {
+        if path.is_empty() {
+            format!("{origin}/.well-known/oauth-authorization-server")
+        } else {
+            format!("{origin}/.well-known/oauth-authorization-server{path}")
+        }
+    } else {
+        format!("{auth_server}/.well-known/oauth-authorization-server")
+    };
+    let meta_resp =
+        client.get(&as_meta_url).send().await.map_err(|e| {
+            PrimeCortexError::Tool(format!("OAuth metadata fetch {as_meta_url}: {e}"))
+        })?;
+    if !meta_resp.status().is_success() {
+        return Err(PrimeCortexError::Tool(format!(
+            "OAuth metadata HTTP {} at {as_meta_url}",
+            meta_resp.status()
+        )));
+    }
+    let meta: serde_json::Value = meta_resp
+        .json()
+        .await
+        .map_err(|e| PrimeCortexError::Tool(format!("parse OAuth metadata: {e}")))?;
+
+    let authorize_ep = meta
+        .get("authorization_endpoint")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    let token_ep = meta
+        .get("token_endpoint")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    let reg_ep = meta
+        .get("registration_endpoint")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            PrimeCortexError::Tool(format!(
+                "OAuth server {auth_server} does not expose a dynamic registration_endpoint"
+            ))
+        })?;
+
+    // Step 3: RFC 7591 Dynamic Client Registration (public PKCE client)
+    let reg_body = serde_json::json!({
+        "client_name": "PrimeCortex",
+        "redirect_uris": [redirect_uri],
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
+    });
+    let reg_resp = client
+        .post(reg_ep)
+        .header("Accept", "application/json")
+        .json(&reg_body)
+        .send()
+        .await
+        .map_err(|e| PrimeCortexError::Tool(format!("OAuth DCR POST {reg_ep}: {e}")))?;
+    let status = reg_resp.status();
+    let reg_json: serde_json::Value = reg_resp
+        .json()
+        .await
+        .map_err(|e| PrimeCortexError::Tool(format!("parse OAuth DCR response: {e}")))?;
+    if !status.is_success() {
+        let desc = reg_json
+            .get("error_description")
+            .or_else(|| reg_json.get("error"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("registration rejected");
+        return Err(PrimeCortexError::Tool(format!(
+            "OAuth dynamic registration HTTP {status}: {desc}"
+        )));
+    }
+    let client_id = reg_json
+        .get("client_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| PrimeCortexError::Tool("OAuth DCR response missing client_id".into()))?
+        .to_owned();
+    let client_secret = reg_json
+        .get("client_secret")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+
+    let creds = OAuthAppCreds {
+        client_id,
+        client_secret,
+        scopes: None,
+        custom_authorize_url: authorize_ep,
+        custom_token_url: token_ep,
+    };
+    let mut cfg = OAuthAppsConfig::load(data_dir);
+    cfg.apps.insert(family.to_owned(), creds.clone());
+    cfg.save(data_dir)?;
+    Ok(creds)
+}
+
+fn split_origin_and_path(url: &str) -> Option<(&str, &str)> {
+    let scheme_end = url.find("://")?;
+    let rest = &url[scheme_end + 3..];
+    match rest.find('/') {
+        Some(slash) => Some((&url[..scheme_end + 3 + slash], &rest[slash..])),
+        None => Some((url, "")),
+    }
+}
+
 /// Public view of one OAuth family (never exposes `client_secret`).
 #[derive(Debug, Clone, Serialize)]
 pub struct OAuthFamilyView {
@@ -520,6 +690,7 @@ pub struct OAuthFamilyView {
     pub console_url: String,
     pub env_prefix: String,
     pub app_configured: bool,
+    pub dcr_zero_config: bool,
     pub client_id_hint: Option<String>,
     pub connected_plugins: Vec<String>,
     pub plugin_ids: Vec<String>,
@@ -559,6 +730,7 @@ pub fn list_oauth_family_views(data_dir: &Path) -> Vec<OAuthFamilyView> {
                 console_url: spec.console_url.to_owned(),
                 env_prefix: spec.env_prefix.to_owned(),
                 app_configured: resolved.is_some(),
+                dcr_zero_config: dcr_resource_url_for(spec.family).is_some(),
                 client_id_hint,
                 connected_plugins,
                 plugin_ids: spec.plugin_ids.iter().map(|s| (*s).to_owned()).collect(),
@@ -1297,6 +1469,74 @@ mod tests {
             gmail_cfg.get_setting("google-gmail", "token").as_deref(),
             Some("tok_refreshed_999")
         );
+
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[tokio::test]
+    async fn dcr_discovers_metadata_registers_client_and_saves_0600() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let base_srv = base.clone();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("oauth-protected-resource") {
+                    format!(r#"{{"authorization_servers":["{base_srv}"]}}"#)
+                } else if req.contains("oauth-authorization-server") {
+                    format!(
+                        r#"{{"authorization_endpoint":"{base_srv}/auth","token_endpoint":"{base_srv}/tok","registration_endpoint":"{base_srv}/register"}}"#
+                    )
+                } else {
+                    assert!(req.contains("\"PrimeCortex\""));
+                    r#"{"client_id":"dcr_auto_cid_42","token_endpoint_auth_method":"none"}"#
+                        .to_owned()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let td = std::env::temp_dir().join(format!("pc-dcr-test-{}", uuid::Uuid::new_v4()));
+        let creds = register_dcr_against(
+            &td,
+            "notion",
+            &base,
+            "http://127.0.0.1:8765/api/plugins/oauth/callback",
+        )
+        .await
+        .expect("dcr");
+        assert_eq!(creds.client_id, "dcr_auto_cid_42");
+        assert_eq!(
+            creds.custom_authorize_url.as_deref(),
+            Some(format!("{base}/auth").as_str())
+        );
+        assert_eq!(
+            creds.custom_token_url.as_deref(),
+            Some(format!("{base}/tok").as_str())
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(OAuthAppsConfig::path(&td))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         server.await.unwrap();
         let _ = std::fs::remove_dir_all(&td);

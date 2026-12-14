@@ -47,8 +47,9 @@ pub use builtins::native_plugins::{
 };
 pub use builtins::plugin_oauth::{
     OAUTH_FAMILIES, OAuthAppCreds, OAuthAppsConfig, OAuthCompleteResult, OAuthFamilySpec,
-    OAuthFamilyView, OAuthFlowStore, OAuthStartResult, ensure_fresh_oauth_token,
-    list_oauth_family_views, oauth_family_for,
+    OAuthFamilyView, OAuthFlowStore, OAuthStartResult, dcr_resource_url_for,
+    ensure_fresh_oauth_token, list_oauth_family_views, oauth_family_for,
+    try_dynamic_client_registration,
 };
 pub use builtins::pty_shell::{
     PtySessionInfo, web_kill_session, web_list_sessions, web_open_session, web_read_session,

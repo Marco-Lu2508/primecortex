@@ -5819,10 +5819,32 @@ async fn start_plugin_oauth_handler(
     let redirect_uri = format!("{origin}/api/plugins/oauth/callback");
     let dir = web_data_dir(&state);
 
-    match state
-        .plugin_oauth
-        .start_flow(&dir, &id, &redirect_uri, body.connect_family)
-    {
+    let first_attempt =
+        state
+            .plugin_oauth
+            .start_flow(&dir, &id, &redirect_uri, body.connect_family);
+
+    let flow_res = match first_attempt {
+        Err(ref e)
+            if e.to_string().contains("OAUTH_APP_NOT_CONFIGURED:")
+                && primecortex_tools::dcr_resource_url_for(spec.family).is_some() =>
+        {
+            // Zero-config OAuth 2.1 Dynamic Client Registration (RFC 9728 + RFC 8414 + RFC 7591)
+            match primecortex_tools::try_dynamic_client_registration(&dir, spec, &redirect_uri)
+                .await
+            {
+                Ok(_) => {
+                    state
+                        .plugin_oauth
+                        .start_flow(&dir, &id, &redirect_uri, body.connect_family)
+                }
+                Err(_) => first_attempt,
+            }
+        }
+        other => other,
+    };
+
+    match flow_res {
         Ok(res) => Ok(Json(serde_json::json!({
             "ok": true,
             "auth_url": res.auth_url,
