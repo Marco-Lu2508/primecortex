@@ -23,6 +23,7 @@ pub mod delegation;
 pub mod handoff;
 pub mod inbox;
 pub mod messaging;
+pub mod proactive;
 pub mod rlm_bridge;
 pub mod routines;
 pub mod schedule;
@@ -54,6 +55,11 @@ pub use handoff::{
 };
 pub use inbox::{InboxMessage, InboxStore, NotifyUserTool};
 pub use messaging::{BusMessage, BusSend, INBOX_CAPACITY, MessageBus};
+pub use proactive::{
+    ActionCard, ActionCardStatus, PROACTIVE_FILE_NAME, ProactiveGatewayTarget, ProactivePriority,
+    ProactiveState, ProactiveStore, StandingResponsibility, build_proactive_readonly_registry,
+    compute_state_hash, deliver_card_to_gateways, is_proactive_read_only_tool,
+};
 pub use rlm_bridge::OrchestratedRlmBridge;
 pub use routines::{
     PLUGINS_DIR_NAME, PluginManifest, PluginStore, ROUTINES_FILE_NAME, RoutineSpec, RoutineStore,

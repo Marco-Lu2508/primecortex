@@ -24,6 +24,7 @@
 
 pub mod live;
 pub mod media_api;
+pub mod proactive_api;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -1399,6 +1400,8 @@ pub struct WebState {
     pub pending_oauth: Arc<Mutex<HashMap<String, primecortex_provider::oauth::PkceSession>>>,
     /// Single-use short-lived tickets authorizing `/api/live/ws` upgrades.
     pub live_tickets: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    /// Opt-in proactive always-on agent store (default disabled = 0 solo cost).
+    pub proactive: Arc<primecortex_orchestrate::ProactiveStore>,
 }
 
 impl WebState {
@@ -1444,6 +1447,7 @@ impl WebState {
             a2a: Arc::new(primecortex_a2a::A2aServer::new()),
             pending_oauth: Arc::new(Mutex::new(HashMap::new())),
             live_tickets: Arc::new(Mutex::new(HashMap::new())),
+            proactive: Arc::new(primecortex_orchestrate::ProactiveStore::in_memory()),
         }
     }
 
@@ -1477,6 +1481,9 @@ impl WebState {
         if let Ok(raw) = std::fs::read_to_string(data_dir.join("approval-mode.txt")) {
             let saved = ApprovalMode::from_str_lossy(&raw);
             self.approvals.set_mode(saved);
+        }
+        if let Ok(pstore) = primecortex_orchestrate::ProactiveStore::open(&data_dir) {
+            self.proactive = Arc::new(pstore);
         }
         self.data_dir = Some(data_dir);
         self
@@ -1806,6 +1813,27 @@ pub fn router(state: Arc<WebState>) -> Router {
         )
         .route("/api/media/tts", post(media_api::post_media_tts_handler))
         .route("/api/media/stt", post(media_api::post_media_stt_handler))
+        .route("/api/proactive", get(proactive_api::get_proactive_handler))
+        .route(
+            "/api/proactive/config",
+            post(proactive_api::set_proactive_config_handler),
+        )
+        .route(
+            "/api/proactive/responsibilities",
+            post(proactive_api::upsert_responsibility_handler),
+        )
+        .route(
+            "/api/proactive/responsibilities/{id}",
+            delete(proactive_api::delete_responsibility_handler),
+        )
+        .route(
+            "/api/proactive/cards/{id}/action",
+            post(proactive_api::card_action_handler),
+        )
+        .route(
+            "/api/proactive/run-now",
+            post(proactive_api::run_proactive_now_handler),
+        )
         .route(
             "/api/harness",
             get(get_harness_config_handler).post(set_harness_config_handler),
