@@ -768,6 +768,15 @@ impl ApprovalHub {
             None => false,
         }
     }
+
+    /// Release any queued approvals immediately when the user switches to `FullAuto`.
+    pub fn approve_all_pending(&self) {
+        if let Ok(mut map) = self.pending.try_lock() {
+            for (_, tx) in map.drain() {
+                let _ = tx.send(true);
+            }
+        }
+    }
 }
 
 struct HubApprover {
@@ -1456,9 +1465,13 @@ impl WebState {
         self
     }
 
-    /// Attach the data directory (enables plugin discovery).
+    /// Attach the data directory (enables plugin discovery & persisted approval mode).
     #[must_use]
     pub fn with_data_dir(mut self, data_dir: std::path::PathBuf) -> Self {
+        if let Ok(raw) = std::fs::read_to_string(data_dir.join("approval-mode.txt")) {
+            let saved = ApprovalMode::from_str_lossy(&raw);
+            self.approvals.set_mode(saved);
+        }
         self.data_dir = Some(data_dir);
         self
     }
@@ -2870,6 +2883,8 @@ struct ChatBody {
     text: String,
     #[serde(default)]
     attachments: Vec<WebAttachmentInput>,
+    #[serde(default)]
+    approval_mode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -3180,6 +3195,17 @@ async fn chat(
             steer.from, steer.text
         )));
     }
+    if let Some(ref raw_mode) = body.approval_mode {
+        let parsed = ApprovalMode::from_str_lossy(raw_mode);
+        state.approvals.set_mode(parsed);
+        if parsed == ApprovalMode::FullAuto {
+            state.approvals.approve_all_pending();
+        }
+        if let Some(ref dir) = state.data_dir {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::write(dir.join("approval-mode.txt"), parsed.as_str());
+        }
+    }
     let attachments = body.attachments;
     let text = if body.text.trim().is_empty() {
         if attachments.is_empty() {
@@ -3398,8 +3424,8 @@ async fn chat(
                 return None;
             }
             loop {
-                match brx.recv().await {
-                    Ok(frame) => {
+                match tokio::time::timeout(Duration::from_secs(15), brx.recv()).await {
+                    Ok(Ok(frame)) => {
                         let is_terminal = frame.starts_with("event: done\n")
                             || frame.starts_with("event: error\n");
                         return Some((
@@ -3407,8 +3433,16 @@ async fn chat(
                             (brx, handle, is_terminal),
                         ));
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return None,
+                    Err(_) => {
+                        // Periodic SSE comment keepalive prevents browser/proxy idle stream drops
+                        // during long thinking or multi-step browser automation turns.
+                        return Some((
+                            Ok::<_, std::convert::Infallible>(": keepalive\n\n".to_owned()),
+                            (brx, handle, false),
+                        ));
+                    }
                 }
             }
         },
@@ -5698,6 +5732,13 @@ async fn set_approval_mode_handler(
 ) -> Json<serde_json::Value> {
     let parsed = ApprovalMode::from_str_lossy(&body.mode);
     state.approvals.set_mode(parsed);
+    if parsed == ApprovalMode::FullAuto {
+        state.approvals.approve_all_pending();
+    }
+    if let Some(ref dir) = state.data_dir {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(dir.join("approval-mode.txt"), parsed.as_str());
+    }
     Json(serde_json::json!({
         "ok": true,
         "mode": parsed.as_str(),

@@ -3300,6 +3300,7 @@ $("chat-form").addEventListener("submit", async (ev) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         text,
+        approval_mode: currentApprovalMode,
         attachments: sentAttachments.map((a) => ({
           id: a.id,
           filename: a.filename,
@@ -3391,7 +3392,28 @@ $("chat-form").addEventListener("submit", async (ev) => {
       }
     }
   } catch (e) {
-    addMsg("system", "Connection error: " + e);
+    // Auto-reattach seamlessly if the browser/proxy dropped a long SSE stream while the
+    // detached server turn is still running!
+    let reattached = false;
+    if (currentId) {
+      try {
+        await new Promise((r) => setTimeout(r, 800));
+        const sr = await fetch("/api/sessions");
+        if (sr.ok) {
+          const sd = await sr.json();
+          const cur = (sd.sessions || []).find((s) => s.id === currentId);
+          if (cur && cur.running) {
+            reattached = true;
+          }
+        }
+      } catch (_) {}
+    }
+    if (reattached) {
+      busy = false;
+      void attachLiveSessionStream(currentId);
+      return;
+    }
+    addMsg("system", "Verbindung kurz unterbrochen (" + e + ") — bitte Seite neu laden oder „weiter“ senden.");
   } finally {
     busy = false;
     $("send").title = "Senden";
@@ -3414,8 +3436,9 @@ async function askApproval(payload) {
   const yes = document.createElement("button"); yes.type = "button"; yes.className = "btn accent"; yes.textContent = "Approve (y)";
   const no = document.createElement("button"); no.type = "button"; no.className = "btn secondary"; no.textContent = "Deny (n)";
   const answer = async (approved) => {
-    yes.disabled = true; no.disabled = true;
-    label.textContent = (approved ? "Approved: " : "Denied: ") + payload.tool;
+    yes.remove(); no.remove();
+    box.style.opacity = "0.75";
+    label.textContent = (approved ? "✓ Freigegeben: " : "✕ Abgelehnt: ") + payload.tool;
     await fetch("/api/sessions/" + encodeURIComponent(currentId) + "/approve", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ approval_id: payload.approval_id, approved }),
