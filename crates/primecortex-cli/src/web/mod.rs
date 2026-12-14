@@ -23,6 +23,7 @@
 //! `POST /api/sessions/:id/approve` (the browser buttons).
 
 pub mod live;
+pub mod media_api;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -1799,6 +1800,12 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/live/config", get(live::get_live_config_handler))
         .route("/api/live/ticket", post(live::issue_live_ticket_handler))
         .route("/api/live/ws", get(live::ws_live_handler))
+        .route(
+            "/api/media/artifacts/{session_id}/{filename}",
+            get(media_api::get_media_artifact_handler),
+        )
+        .route("/api/media/tts", post(media_api::post_media_tts_handler))
+        .route("/api/media/stt", post(media_api::post_media_stt_handler))
         .route(
             "/api/harness",
             get(get_harness_config_handler).post(set_harness_config_handler),

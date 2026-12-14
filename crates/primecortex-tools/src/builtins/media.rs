@@ -234,6 +234,12 @@ impl Tool for ImageGenerateTool {
             })));
         }
 
+        if env_nonempty(IMAGE_CMD_ENV).is_none()
+            && let Ok(out) = super::media_suite::run_cloud_image(ctx, &arguments, false).await
+        {
+            return Ok(out);
+        }
+
         let template = configured_image_cmd()?;
 
         let out_path = resolve_confined(&ctx.cwd, &output_arg)?;

@@ -491,6 +491,26 @@ impl Tool for VoiceTranscribeTool {
             } else if !status.whisper_model_exists {
                 missing.push(format!("{WHISPER_MODEL_ENV} points at a missing file"));
             }
+            if let Ok(abs) = super::path::resolve_confined(&ctx.cwd, &audio_arg)
+                && let Ok(audio_bytes) = tokio::fs::read(&abs).await
+            {
+                let mime = super::media_suite::mime_from_filename(&abs.to_string_lossy());
+                if let Ok((transcript, model_used, backend_used)) =
+                    super::media_suite::transcribe_cloud_stt(
+                        &audio_bytes,
+                        mime,
+                        optional_string(&arguments, "model")?.as_deref(),
+                        optional_string(&arguments, "backend")?.as_deref(),
+                    )
+                    .await
+                {
+                    return Ok(ToolOutput::ok(serde_json::json!({
+                        "text": transcript,
+                        "model": model_used,
+                        "engine": backend_used,
+                    })));
+                }
+            }
             return Err(PrimeCortexError::Unsupported(format!(
                 "voice.transcribe has no local STT backend configured ({}); \
                  set both env vars to a whisper.cpp binary and model file \
@@ -776,6 +796,30 @@ impl Tool for VoiceSpeakTool {
                     "path": output_arg,
                     "bytes": bytes.len(),
                     "engine": "openai-audio-http",
+                })));
+            }
+            if !self.force_none
+                && let Ok((mime, bytes, model_used, backend_used)) =
+                    super::media_suite::synthesize_cloud_tts(
+                        &text,
+                        voice.as_deref(),
+                        optional_string(&arguments, "model")?.as_deref(),
+                        optional_string(&arguments, "backend")?.as_deref(),
+                    )
+                    .await
+            {
+                let ext = if mime.contains("mpeg") { "mp3" } else { "wav" };
+                let (saved_path, artifact_url) =
+                    super::media_suite::save_media_artifact(ctx, ext, &bytes, Some(&output_arg))?;
+                return Ok(ToolOutput::ok(serde_json::json!({
+                    "artifact_url": artifact_url,
+                    "path": saved_path.to_string_lossy(),
+                    "output_path": output_arg,
+                    "mime_type": mime,
+                    "bytes": bytes.len(),
+                    "model": model_used,
+                    "engine": backend_used,
+                    "media_kind": "audio",
                 })));
             }
             return Err(PrimeCortexError::Unsupported(

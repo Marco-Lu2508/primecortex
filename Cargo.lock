@@ -2053,6 +2053,7 @@ dependencies = [
  "futures",
  "miniz_oxide",
  "portable-pty",
+ "primecortex-provider",
  "primecortex-types",
  "regex",
  "reqwest 0.12.28",

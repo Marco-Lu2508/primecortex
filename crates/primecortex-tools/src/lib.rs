@@ -159,6 +159,17 @@ pub fn builtin_registry() -> ToolRegistry {
     registry.register(std::sync::Arc::new(BrowserCloseTool));
     registry.register(std::sync::Arc::new(TodoListTool));
     registry.register(std::sync::Arc::new(LspDiagnosticsTool));
+    // Pure-Rust Media Suite (all zero-leak deferred behind tool_search = 0 Turn-1 tokens).
+    registry.register(std::sync::Arc::new(
+        builtins::media_suite::VideoGenerateTool,
+    ));
+    registry.register(std::sync::Arc::new(builtins::media_suite::VideoEditTool));
+    registry.register(std::sync::Arc::new(builtins::media_suite::VideoExtendTool));
+    registry.register(std::sync::Arc::new(builtins::media_suite::VideoUpscaleTool));
+    registry.register(std::sync::Arc::new(builtins::media_suite::ImageEditTool));
+    registry.register(std::sync::Arc::new(
+        builtins::media_suite::MusicGenerateTool,
+    ));
     // tool_search activates deferred MCP + built-in extension tools.
     registry.register(std::sync::Arc::new(ToolSearchTool::new(
         std::sync::Arc::new(mcp_bridge::DeferredStore::new()),
@@ -187,8 +198,10 @@ pub const SMART_DEFERRED_BUILTINS: &[&str] = &[
     "computer.click",
     "computer.screenshot",
     "computer.type",
+    "image.edit",
     "image.generate",
     "image.read",
+    "music.generate",
     "programmatic",
     "shell.kill",
     "shell.list",
@@ -196,6 +209,10 @@ pub const SMART_DEFERRED_BUILTINS: &[&str] = &[
     "shell.read",
     "shell.wait",
     "shell.write",
+    "video.edit",
+    "video.extend",
+    "video.generate",
+    "video.upscale",
     "vision.analyze",
     "voice.speak",
     "voice.transcribe",
@@ -449,7 +466,7 @@ mod tests {
         );
         assert_eq!(
             defs.len(),
-            50,
+            56,
             "audited built-in count changed; update docs/TOOL-AUDIT.md with the change"
         );
         // Audit snapshot for docs/TOOL-AUDIT.md (run with --nocapture):

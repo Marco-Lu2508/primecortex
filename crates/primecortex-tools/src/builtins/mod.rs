@@ -40,6 +40,7 @@ pub mod harness_config;
 pub mod image;
 pub mod lsp;
 pub(crate) mod media;
+pub mod media_suite;
 pub mod native_plugins;
 pub(crate) mod path;
 pub mod plugin_oauth;
