@@ -22,6 +22,8 @@
 //! `approval_requested` and are answered via
 //! `POST /api/sessions/:id/approve` (the browser buttons).
 
+pub mod live;
+
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxPath, Query, Request, State};
@@ -1394,6 +1396,8 @@ pub struct WebState {
     pub a2a: Arc<primecortex_a2a::A2aServer>,
     /// Pending OAuth PKCE sessions keyed by provider slug.
     pub pending_oauth: Arc<Mutex<HashMap<String, primecortex_provider::oauth::PkceSession>>>,
+    /// Single-use short-lived tickets authorizing `/api/live/ws` upgrades.
+    pub live_tickets: Arc<Mutex<HashMap<String, std::time::Instant>>>,
 }
 
 impl WebState {
@@ -1438,6 +1442,7 @@ impl WebState {
             subagents: primecortex_core::SubagentManager::new(),
             a2a: Arc::new(primecortex_a2a::A2aServer::new()),
             pending_oauth: Arc::new(Mutex::new(HashMap::new())),
+            live_tickets: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1595,7 +1600,10 @@ async fn token_gate(
     let Some(expected) = &state.token else {
         return next.run(req).await;
     };
-    if token_matches(req.headers(), expected) || ws_query_token_matches(req.uri(), expected) {
+    if token_matches(req.headers(), expected)
+        || ws_query_token_matches(req.uri(), expected)
+        || live::consume_live_ticket(&state, req.uri())
+    {
         next.run(req).await
     } else {
         (
@@ -1635,7 +1643,9 @@ fn token_matches(headers: &HeaderMap, expected: &str) -> bool {
 /// Browser WebSocket APIs cannot send custom Authorization headers, so allow
 /// `?token=<token>` query param strictly on WebSocket upgrade routes.
 fn ws_query_token_matches(uri: &axum::http::Uri, expected: &str) -> bool {
-    (uri.path().starts_with("/api/terminal/ws/") || uri.path().starts_with("/api/browser/ws/"))
+    (uri.path().starts_with("/api/terminal/ws/")
+        || uri.path().starts_with("/api/browser/ws/")
+        || uri.path() == "/api/live/ws")
         && uri.query().is_some_and(|q| {
             q.split('&').any(|pair| {
                 pair.strip_prefix("token=")
@@ -1786,6 +1796,9 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/browser/tab/switch", post(switch_browser_tab_handler))
         .route("/api/browser/tab/close", post(close_browser_tab_handler))
         .route("/api/browser/{id}", delete(close_browser_session_handler))
+        .route("/api/live/config", get(live::get_live_config_handler))
+        .route("/api/live/ticket", post(live::issue_live_ticket_handler))
+        .route("/api/live/ws", get(live::ws_live_handler))
         .route(
             "/api/harness",
             get(get_harness_config_handler).post(set_harness_config_handler),

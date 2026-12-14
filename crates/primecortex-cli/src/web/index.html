@@ -1564,8 +1564,11 @@
                 </button>
                 <div id="effort-popover" class="effort-popover" role="listbox" aria-label="Reasoning-Stufe"></div>
               </div>
-              <button id="mic" class="btn ghost icon-only" type="button" title="Dictate">
+              <button id="mic" class="btn ghost icon-only" type="button" title="Push-to-Talk / Diktieren">
                 <svg viewBox="0 0 24 24"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+              </button>
+              <button id="live-call-btn" class="btn ghost icon-only" type="button" title="Gemini Live Echtzeit-Sprach- &amp; Video-Anruf (Voll-Duplex + Barge-In)">
+                <svg viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.362 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.338 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
               </button>
               <button id="stop-turn" class="stop-circle" type="button" style="display:none;" title="Stop" aria-label="Stop running turn">
                 <svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
@@ -1576,6 +1579,52 @@
             </div>
           </div>
         </form>
+        <div id="live-call-panel" style="display:none;margin-top:8px;padding:12px 14px;border:1px solid var(--border);border-radius:12px;background:var(--bg-2);">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span id="live-status-dot" style="width:9px;height:9px;border-radius:50%;background:var(--text-3);display:inline-block;"></span>
+              <strong style="font-size:13px;">Gemini Live Anruf</strong>
+              <span id="live-status-text" style="font-size:12px;color:var(--text-2);">Bereit</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <select id="live-backend" class="input" style="height:28px;font-size:12px;width:auto;">
+                <option value="vertex">Vertex AI</option>
+                <option value="gemini_api">Gemini API</option>
+              </select>
+              <select id="live-model" class="input" style="height:28px;font-size:12px;width:auto;">
+                <option value="gemini-3.8-live">gemini-3.8-live</option>
+                <option value="gemini-live-2.5-flash-native-audio">gemini-live-2.5-flash-native-audio</option>
+                <option value="gemini-4-live">gemini-4-live</option>
+              </select>
+              <select id="live-voice" class="input" style="height:28px;font-size:12px;width:auto;">
+                <option value="Puck">Puck</option>
+                <option value="Charon">Charon</option>
+                <option value="Kore">Kore</option>
+                <option value="Fenrir">Fenrir</option>
+                <option value="Aoede">Aoede</option>
+                <option value="Zephyr">Zephyr</option>
+                <option value="Leda">Leda</option>
+                <option value="Orus">Orus</option>
+              </select>
+              <select id="live-vad" class="input" style="height:28px;font-size:12px;width:auto;" title="VAD-Empfindlichkeit">
+                <option value="high:high:450">VAD: Schnell (450ms)</option>
+                <option value="low:low:800">VAD: Ruhig (800ms)</option>
+              </select>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <button id="live-start-btn" class="btn accent" style="height:30px;font-size:12px;" type="button">Anruf starten</button>
+            <button id="live-mute-btn" class="btn secondary" style="height:30px;font-size:12px;display:none;" type="button">Stumm</button>
+            <button id="live-cam-btn" class="btn secondary" style="height:30px;font-size:12px;display:none;" type="button">Kamera</button>
+            <button id="live-screen-btn" class="btn secondary" style="height:30px;font-size:12px;display:none;" type="button">Bildschirm</button>
+            <button id="live-hangup-btn" class="btn secondary" style="height:30px;font-size:12px;display:none;color:#ef4444;" type="button">Auflegen</button>
+            <button id="live-close-panel-btn" class="btn ghost" style="height:30px;font-size:12px;margin-left:auto;" type="button">Schließen</button>
+          </div>
+          <div id="live-video-preview-wrap" style="display:none;margin-top:8px;">
+            <video id="live-video-preview" autoplay muted playsinline style="max-height:140px;border-radius:8px;border:1px solid var(--border);"></video>
+          </div>
+          <div id="live-transcript-box" style="margin-top:8px;max-height:130px;overflow-y:auto;font-size:12px;color:var(--text-2);display:flex;flex-direction:column;gap:4px;"></div>
+        </div>
         <div class="composer-anchor">
           <div class="anchor-left">
             <span class="anchor-item"><svg viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg><span id="anchor-cwd">workspace</span></span>
@@ -7135,6 +7184,252 @@ function startInboxStream() {
 }
 loadInbox();
 startInboxStream();
+
+// ---- Gemini Live API Full-Duplex Audio/Video Call (AudioWorklet PCM16 16k In / 24k Out + Barge-In) ----
+(function initGeminiLiveCallUi() {
+  const callBtn = $("live-call-btn");
+  const panel = $("live-call-panel");
+  if (!callBtn || !panel) return;
+  let liveWs = null;
+  let audioCtx = null;
+  let micStream = null;
+  let videoStream = null;
+  let videoTimer = null;
+  let micMuted = false;
+  let activeSources = [];
+  let nextPlayTime = 0;
+
+  const setStatus = (text, color) => {
+    const t = $("live-status-text");
+    const d = $("live-status-dot");
+    if (t) t.textContent = text;
+    if (d) d.style.background = color || "var(--text-3)";
+  };
+  const appendLiveLine = (who, text) => {
+    const box = $("live-transcript-box");
+    if (!box || !text) return;
+    const row = document.createElement("div");
+    row.innerHTML = `<strong>${escapeHtml(who)}:</strong> ${escapeHtml(text)}`;
+    box.appendChild(row);
+    box.scrollTop = box.scrollHeight;
+  };
+  const flushPlaybackBargeIn = () => {
+    for (const src of activeSources) {
+      try { src.stop(); } catch (_) {}
+    }
+    activeSources = [];
+    if (audioCtx) nextPlayTime = audioCtx.currentTime;
+  };
+  const playPcm24kB64 = (b64) => {
+    if (!audioCtx || !b64) return;
+    try {
+      const bin = atob(b64);
+      const len = Math.floor(bin.length / 2);
+      if (!len) return;
+      const buf = audioCtx.createBuffer(1, len, 24000);
+      const ch = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) {
+        const lo = bin.charCodeAt(i * 2);
+        const hi = bin.charCodeAt(i * 2 + 1);
+        let s = (hi << 8) | lo;
+        if (s >= 0x8000) s -= 0x10000;
+        ch[i] = s / 32768;
+      }
+      const src = audioCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(audioCtx.destination);
+      const now = audioCtx.currentTime;
+      if (nextPlayTime < now) nextPlayTime = now + 0.02;
+      src.start(nextPlayTime);
+      nextPlayTime += buf.duration;
+      activeSources.push(src);
+      src.onended = () => {
+        activeSources = activeSources.filter((x) => x !== src);
+      };
+    } catch (_) {}
+  };
+  const stopVideoShare = () => {
+    if (videoTimer) { clearInterval(videoTimer); videoTimer = null; }
+    if (videoStream) {
+      videoStream.getTracks().forEach((t) => t.stop());
+      videoStream = null;
+    }
+    if ($("live-video-preview-wrap")) $("live-video-preview-wrap").style.display = "none";
+  };
+  const stopLiveCall = () => {
+    stopVideoShare();
+    flushPlaybackBargeIn();
+    if (liveWs) {
+      try { liveWs.send(JSON.stringify({ type: "stop" })); } catch (_) {}
+      try { liveWs.close(); } catch (_) {}
+      liveWs = null;
+    }
+    if (micStream) {
+      micStream.getTracks().forEach((t) => t.stop());
+      micStream = null;
+    }
+    if (audioCtx) {
+      try { audioCtx.close(); } catch (_) {}
+      audioCtx = null;
+    }
+    micMuted = false;
+    if ($("live-start-btn")) $("live-start-btn").style.display = "";
+    if ($("live-mute-btn")) $("live-mute-btn").style.display = "none";
+    if ($("live-cam-btn")) $("live-cam-btn").style.display = "none";
+    if ($("live-screen-btn")) $("live-screen-btn").style.display = "none";
+    if ($("live-hangup-btn")) $("live-hangup-btn").style.display = "none";
+    setStatus("Beendet", "var(--text-3)");
+  };
+
+  const startVideoStream = async (useScreen) => {
+    stopVideoShare();
+    if (!liveWs || liveWs.readyState !== 1) return;
+    try {
+      videoStream = useScreen
+        ? await navigator.mediaDevices.getDisplayMedia({ video: { width: 1024, height: 640 } })
+        : await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
+      const vid = $("live-video-preview");
+      if (vid) {
+        vid.srcObject = videoStream;
+        $("live-video-preview-wrap").style.display = "block";
+      }
+      const canvas = document.createElement("canvas");
+      const ctx2d = canvas.getContext("2d");
+      videoTimer = setInterval(() => {
+        if (!liveWs || liveWs.readyState !== 1 || !vid || vid.videoWidth === 0) return;
+        canvas.width = Math.min(vid.videoWidth, 768);
+        canvas.height = Math.round((vid.videoHeight / vid.videoWidth) * canvas.width);
+        ctx2d.drawImage(vid, 0, 0, canvas.width, canvas.height);
+        const b64 = canvas.toDataURL("image/jpeg", 0.65).split(",")[1];
+        if (b64) liveWs.send(JSON.stringify({ type: "video", data: b64 }));
+      }, 1000);
+    } catch (e) {
+      appendLiveLine("System", "Video nicht verfügbar: " + e.message);
+    }
+  };
+
+  callBtn.addEventListener("click", async () => {
+    const show = panel.style.display === "none";
+    panel.style.display = show ? "block" : "none";
+    if (show) {
+      try {
+        const r = await fetch("/api/live/config");
+        if (r.ok) {
+          const cfg = await r.json();
+          if ($("live-backend") && cfg.default_backend) $("live-backend").value = cfg.default_backend;
+        }
+      } catch (_) {}
+    }
+  });
+  $("live-close-panel-btn")?.addEventListener("click", () => {
+    stopLiveCall();
+    panel.style.display = "none";
+  });
+  $("live-hangup-btn")?.addEventListener("click", stopLiveCall);
+  $("live-mute-btn")?.addEventListener("click", () => {
+    micMuted = !micMuted;
+    $("live-mute-btn").textContent = micMuted ? "Stumm (an)" : "Stumm";
+  });
+  $("live-cam-btn")?.addEventListener("click", () => void startVideoStream(false));
+  $("live-screen-btn")?.addEventListener("click", () => void startVideoStream(true));
+
+  $("live-start-btn")?.addEventListener("click", async () => {
+    stopLiveCall();
+    setStatus("Verbinde…", "#eab308");
+    try {
+      const tr = await fetch("/api/live/ticket", { method: "POST" });
+      const td = tr.ok ? await tr.json() : {};
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const qs = new URLSearchParams();
+      if (td.ticket) qs.set("ticket", td.ticket);
+      if (currentId) qs.set("session_id", currentId);
+      liveWs = new WebSocket(`${proto}//${location.host}/api/live/ws?${qs.toString()}`);
+
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+
+      // Inline AudioWorklet processor downsampling mic Float32 -> 16 kHz PCM16 Mono
+      const workletCode = `
+        class Pcm16Downsampler extends AudioWorkletProcessor {
+          constructor() { super(); this._buf = []; }
+          process(inputs) {
+            const inp = inputs[0]?.[0];
+            if (!inp) return true;
+            const ratio = sampleRate / 16000;
+            for (let i = 0; i < inp.length; i += ratio) {
+              const s = Math.max(-1, Math.min(1, inp[Math.floor(i)] || 0));
+              this._buf.push(s < 0 ? s * 0x8000 : s * 0x7fff);
+            }
+            if (this._buf.length >= 1600) {
+              const pcm = new Int16Array(this._buf.splice(0, 1600));
+              this.port.postMessage(pcm.buffer, [pcm.buffer]);
+            }
+            return true;
+          }
+        }
+        registerProcessor("pcm16-downsampler", Pcm16Downsampler);
+      `;
+      const blobUrl = URL.createObjectURL(new Blob([workletCode], { type: "application/javascript" }));
+      await audioCtx.audioWorklet.addModule(blobUrl);
+      URL.revokeObjectURL(blobUrl);
+      const srcNode = audioCtx.createMediaStreamSource(micStream);
+      const workletNode = new AudioWorkletNode(audioCtx, "pcm16-downsampler");
+      workletNode.port.onmessage = (ev) => {
+        if (micMuted || !liveWs || liveWs.readyState !== 1) return;
+        const u8 = new Uint8Array(ev.data);
+        let bin = "";
+        for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+        liveWs.send(JSON.stringify({ type: "audio", data: btoa(bin) }));
+      };
+      srcNode.connect(workletNode);
+
+      liveWs.onopen = () => {
+        const [vadStart, vadEnd, sil] = ($("live-vad")?.value || "high:high:450").split(":");
+        liveWs.send(JSON.stringify({
+          type: "start",
+          backend: $("live-backend")?.value || "vertex",
+          model: $("live-model")?.value || "gemini-3.8-live",
+          voice: $("live-voice")?.value || "Puck",
+          vad_start: vadStart,
+          vad_end: vadEnd,
+          silence_ms: Number(sil) || 450,
+          session_id: currentId || null,
+        }));
+      };
+      liveWs.onmessage = (ev) => {
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch (_) { return; }
+        if (msg.type === "ready") {
+          setStatus(`Aktiv (${msg.model} · ${msg.voice})`, "#22c55e");
+          $("live-start-btn").style.display = "none";
+          $("live-mute-btn").style.display = "";
+          $("live-cam-btn").style.display = "";
+          $("live-screen-btn").style.display = "";
+          $("live-hangup-btn").style.display = "";
+        } else if (msg.type === "audio") {
+          playPcm24kB64(msg.data);
+        } else if (msg.type === "interrupted") {
+          flushPlaybackBargeIn();
+        } else if (msg.type === "input_transcript") {
+          appendLiveLine("Du", msg.text);
+        } else if (msg.type === "output_transcript") {
+          appendLiveLine("PrimeCortex", msg.text);
+        } else if (msg.type === "task_status") {
+          appendLiveLine(`Agent-Task ${msg.task_id} (${msg.status})`, msg.summary || msg.goal);
+        } else if (msg.type === "error") {
+          setStatus("Fehler: " + msg.message, "#ef4444");
+          appendLiveLine("Fehler", msg.message);
+        }
+      };
+      liveWs.onclose = () => {
+        setStatus("Verbindung getrennt", "var(--text-3)");
+      };
+    } catch (e) {
+      setStatus("Fehler: " + e.message, "#ef4444");
+      stopLiveCall();
+    }
+  });
+})();
 
 // ---------------------------------------------------------------------------
 // Shared Team Knowledge Base (Multi-Container Sync UI)

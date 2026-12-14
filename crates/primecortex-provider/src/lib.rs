@@ -22,6 +22,7 @@ pub mod embeddings;
 pub mod env_template;
 pub mod fake;
 pub mod gemini;
+pub mod gemini_live;
 pub mod models_dev;
 pub mod oauth;
 pub mod openai_compatible;
