@@ -25,6 +25,16 @@ use super::browser_session::{
     web_browser_new_tab, web_browser_open, web_browser_switch_tab, web_browser_tabs,
 };
 
+/// Fast 64-bit FNV-1a hash used for visual screenshot change detection (<0.1ms per frame).
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
 /// One interactive or semantic node in the compact Accessibility Tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AxTreeNode {
@@ -1907,6 +1917,7 @@ impl Tool for BrowserCuaTool {
             );
         }
 
+        let mut page_visually_unchanged = false;
         if include_screenshot
             && vision_data_url.is_none()
             && let Ok(shot) = sess
@@ -1917,7 +1928,15 @@ impl Tool for BrowserCuaTool {
                 .await
             && let Some(b64) = shot.get("data").and_then(|v| v.as_str())
         {
-            vision_data_url = Some(format!("data:image/jpeg;base64,{b64}"));
+            let hash = fnv1a_64(b64.as_bytes());
+            if sess.last_screenshot_hash == Some(hash) && !disable_diffing {
+                // Frame is pixel-identical to the previous screenshot: skip resending redundant
+                // base64/vision tokens and explicitly inform the model that nothing visually changed.
+                page_visually_unchanged = true;
+            } else {
+                sess.last_screenshot_hash = Some(hash);
+                vision_data_url = Some(format!("data:image/jpeg;base64,{b64}"));
+            }
             if let Some(rel) = arguments.get("screenshot_path").and_then(|v| v.as_str())
                 && let Ok(out_path) = resolve_confined(&ctx.cwd, rel)
                 && let Ok(bytes) = super::browser_session::decode_base64_std_pub(b64)
@@ -1990,6 +2009,9 @@ impl Tool for BrowserCuaTool {
         }
         if let Some(ref tbl) = table_out {
             result["table"] = tbl.clone();
+        }
+        if page_visually_unchanged {
+            result["page_visually_unchanged"] = serde_json::json!(true);
         }
         if let Some(ref vurl) = vision_data_url {
             result["_vision_image_data_url"] = serde_json::json!(vurl);

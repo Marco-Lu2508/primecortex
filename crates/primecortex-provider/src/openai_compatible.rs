@@ -109,15 +109,15 @@ impl OpenAiCompatibleProvider {
         if !req.system.is_empty() {
             messages.push(serde_json::json!({ "role": "system", "content": req.system }));
         }
-        // Track the newest 2 tool-attached vision screenshots so long multi-step browser
-        // sessions never blow up context while the model always sees the latest images visually.
+        // Keep only the single newest tool-attached vision screenshot (at high detail)
+        // so multi-step browser sessions stay fast, cheap, and crisp.
         let vision_indices: Vec<usize> = req
             .messages
             .iter()
             .enumerate()
             .filter_map(|(idx, m)| extract_tool_vision_url(m).map(|_| idx))
             .collect();
-        let keep_from = vision_indices.len().saturating_sub(2);
+        let keep_from = vision_indices.len().saturating_sub(1);
         let kept_vision: std::collections::HashSet<usize> =
             vision_indices[keep_from..].iter().copied().collect();
 
@@ -321,7 +321,8 @@ fn message_to_wire(m: &Message) -> serde_json::Value {
                     media_parts.push(serde_json::json!({
                         "type": "image_url",
                         "image_url": {
-                            "url": format!("data:{mime_type};base64,{data_base64}")
+                            "url": format!("data:{mime_type};base64,{data_base64}"),
+                            "detail": "high"
                         }
                     }));
                 } else if mime_type == "audio/wav"

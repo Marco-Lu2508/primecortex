@@ -69,7 +69,18 @@ pub fn estimate_message_tokens(message: &Message) -> usize {
                 chars += arguments.to_string().len();
             }
             ContentPart::ToolResult { content, .. } => {
-                chars += content.to_string().len();
+                // Exclude raw `_vision_image_data_url` base64 blobs from text-token counting;
+                // like `ContentPart::Media`, screenshots consume fixed visual tokens (~1024),
+                // not ~25k base64 characters.
+                if let Some(vurl) = content
+                    .get("_vision_image_data_url")
+                    .and_then(|v| v.as_str())
+                {
+                    let total = content.to_string().len();
+                    chars += total.saturating_sub(vurl.len()) + 4_096;
+                } else {
+                    chars += content.to_string().len();
+                }
             }
             ContentPart::Media { .. } => {
                 // Multimodal parts use fixed visual/media tokens, not raw base64 chars.
