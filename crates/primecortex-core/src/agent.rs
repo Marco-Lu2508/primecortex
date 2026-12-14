@@ -452,6 +452,11 @@ Language & style:
 Fast, surgical execution:
 - Act immediately instead of promising future action; skip todo bookkeeping and narration on focused tasks.
 - Explore in minimum turns: inspect layout once (`fs.ls` / `fs.grep`), then batch all independent `fs.read` calls in parallel in the same turn.
+
+Cross-session memory:
+- Whenever the user shares durable facts (projects, services, hosts, IPs, ports, databases, contacts, preferences, naming conventions, troubleshooting fixes) — even casually in passing — save them immediately with `memory.add`.
+- When the user updates or corrects a prior fact, remove the stale entry with `memory.forget` (after `memory.recall`) and store the updated value with `memory.add`.
+- When asked about prior facts, preferences, or past conversations that are not already in context, check `memory.recall` and `session.search` right away before guessing or scanning an empty workspace. If nothing is stored, state clearly that it is not recorded — never invent missing details.
 - Read before editing and trace bugs to their real root cause—never patch symptoms, break public APIs, or weaken tests.
 - Batch all independent `fs.edit` / `fs.write` calls in parallel in a single turn once the fix or design is clear.
 - Check edge cases upfront (types, precision, boundaries, concurrency, atomic rollback, escaping, security, clippy/lint cleanliness).
@@ -1927,6 +1932,127 @@ fn lesson_error_gate(call_name: &str, raw_error: &str) -> bool {
 fn synthetic_injection_id(prefix: &str, material: &str) -> String {
     let hash = crate::session_store::ledger_text_hash(material);
     format!("{prefix}:{}", &hash[..16])
+}
+
+/// Extract up to 6 distinctive FTS5 search terms from a user prompt for passive
+/// cross-session transcript recall (prioritizing identifiers, codes, and proper nouns).
+fn extract_session_recall_terms(prompt: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "neue",
+        "session",
+        "unabhängige",
+        "welche",
+        "welches",
+        "welcher",
+        "wie",
+        "wann",
+        "was",
+        "wer",
+        "wo",
+        "warum",
+        "heißt",
+        "laut",
+        "deinen",
+        "deiner",
+        "unser",
+        "unsere",
+        "unserem",
+        "unserer",
+        "für",
+        "und",
+        "oder",
+        "aber",
+        "mit",
+        "von",
+        "aus",
+        "dem",
+        "den",
+        "der",
+        "die",
+        "das",
+        "ein",
+        "eine",
+        "einen",
+        "einem",
+        "einer",
+        "ist",
+        "sind",
+        "hat",
+        "haben",
+        "wird",
+        "muss",
+        "kann",
+        "bitte",
+        "kurz",
+        "exakt",
+        "genau",
+        "aktuell",
+        "aktuelle",
+        "aktuellen",
+        "diese",
+        "dieser",
+        "dieses",
+        "woche",
+        "inkl",
+        "gibt",
+        "the",
+        "and",
+        "for",
+        "with",
+        "what",
+        "which",
+        "when",
+        "where",
+        "who",
+        "how",
+        "our",
+        "your",
+        "from",
+        "into",
+        "about",
+        "that",
+        "this",
+        "have",
+        "does",
+        "please",
+        "new",
+    ];
+    let mut scored: Vec<(u8, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in prompt.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_' || c == '.')) {
+        let tok = raw.trim_matches(|c: char| c == '.' || c == '-' || c == '_');
+        if tok.len() < 3 {
+            continue;
+        }
+        let lower = tok.to_lowercase();
+        if STOP.contains(&lower.as_str()) || !seen.insert(lower.clone()) {
+            continue;
+        }
+        let has_digit = tok.chars().any(|c| c.is_ascii_digit());
+        let has_upper_or_dash = tok.contains('-')
+            || tok.contains('_')
+            || tok.chars().filter(|c| c.is_uppercase()).count() >= 2;
+        let prio = if has_digit && has_upper_or_dash {
+            3
+        } else if has_upper_or_dash || has_digit {
+            2
+        } else if tok.len() >= 5 {
+            1
+        } else {
+            0
+        };
+        if prio > 0 {
+            // Quote hyphenated/dotted tokens for safe SQLite FTS5 matching
+            let safe = if tok.contains('-') || tok.contains('.') {
+                format!("\"{}\"", tok.replace('"', ""))
+            } else {
+                tok.to_owned()
+            };
+            scored.push((prio, safe));
+        }
+    }
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+    scored.into_iter().take(6).map(|(_, t)| t).collect()
 }
 
 /// Assemble the dynamic learning blocks under
@@ -4553,7 +4679,7 @@ impl Agent {
         {
             let query =
                 primecortex_memory::RecallQuery::at(&user_text, chrono::Utc::now().timestamp());
-            if let Ok(hits) = guard.recall_scored(&query, 10) {
+            if let Ok(hits) = guard.recall_scored(&query, 12) {
                 picked_hits = hits
                     .into_iter()
                     .filter(|h| {
@@ -4561,9 +4687,11 @@ impl Agent {
                             h.entry.kind,
                             primecortex_types::MemoryKind::Fact
                                 | primecortex_types::MemoryKind::Lesson
+                                | primecortex_types::MemoryKind::Preference
+                                | primecortex_types::MemoryKind::Procedure
                         )
                     })
-                    .take(3)
+                    .take(5)
                     .collect();
             }
         }
@@ -4676,6 +4804,53 @@ impl Agent {
                 }
             }
         }
+        // Passive cross-session transcript recall: query SQLite FTS5 over prior sessions'
+        // user messages using distinctive terms from the prompt so even casually mentioned
+        // facts (where the model never called `memory.add`) are surfaced in <1ms.
+        let session_recall_start = candidates.len();
+        let mut session_recall_snippets: Vec<String> = Vec::new();
+        if let Some(sess_store) = &self.cfg.reflections {
+            let terms = extract_session_recall_terms(&user_text);
+            let mut seen_keys = std::collections::HashSet::new();
+            for term in terms {
+                if session_recall_snippets.len() >= 4 {
+                    break;
+                }
+                if let Ok(hits) =
+                    sess_store.search_messages(&term, 4, Some(&[primecortex_types::Role::User]))
+                {
+                    for hit in hits {
+                        if hit.session_id.to_string() == ctx.session_id {
+                            continue;
+                        }
+                        if !seen_keys.insert((hit.session_id, hit.message_id)) {
+                            continue;
+                        }
+                        let collapsed: String = hit
+                            .snippet
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .chars()
+                            .take(380)
+                            .collect();
+                        if collapsed.is_empty() {
+                            continue;
+                        }
+                        candidates.push(InjectionCandidate {
+                            kind: "session_recall",
+                            item_id: synthetic_injection_id("session_recall", &collapsed),
+                            provenance: crate::session_store::INJECTION_PROVENANCE_STORE,
+                            chars: format!("- {collapsed}\n").chars().count(),
+                        });
+                        session_recall_snippets.push(collapsed);
+                        if session_recall_snippets.len() >= 4 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         // Reflections last (lowest priority).
         let reflections_start = candidates.len();
         candidates.append(&mut reflection_meta);
@@ -4738,6 +4913,17 @@ impl Agent {
                         .take(300)
                         .collect();
                     recall_block.push_str(&format!("- {collapsed}\n"));
+                }
+            }
+            let session_chosen: Vec<_> = session_recall_snippets
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| flags[session_recall_start + *i])
+                .collect();
+            if !session_chosen.is_empty() {
+                recall_block.push_str("\n\n## Relevant prior session mentions\n");
+                for (_, text) in session_chosen {
+                    recall_block.push_str(&format!("- {text}\n"));
                 }
             }
             let playbook_included: Vec<primecortex_memory::PlaybookEntry> = playbook_candidates

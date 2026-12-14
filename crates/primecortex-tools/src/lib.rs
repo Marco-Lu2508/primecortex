@@ -208,6 +208,10 @@ pub const SMART_EAGER_TOOLS: &[&str] = &[
     "shell.run",
     "git.status",
     "git.diff",
+    "memory.add",
+    "memory.recall",
+    "memory.forget",
+    "session.search",
     "tool_search",
 ];
 
