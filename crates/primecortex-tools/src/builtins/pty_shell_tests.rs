@@ -270,3 +270,86 @@ fn definitions_gate_open_and_write_only() {
     assert!(!read.mutates);
     assert!(!kill.mutates);
 }
+
+#[tokio::test]
+async fn agent_can_list_read_and_write_shared_web_pty_terminal_without_stealing_scrollback() {
+    let dir = std::env::temp_dir().join(format!("pc-pty-web-share-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let web_id = format!("web-term-{}", &uuid::Uuid::new_v4().to_string()[..6]);
+
+    // 1. User opens a live terminal in the Web UI (owner = "web")
+    let info = web_open_session(&dir, &web_id, None).expect("web_open_session");
+    assert_eq!(info.owner, "web");
+    web_write_session(&web_id, "echo SHARED_WEB_TERM_777\n").expect("web_write");
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    // 2. WebSocket subscriber gets non-destructive scrollback snapshot (must NOT wipe agent buffer!)
+    let (snap1, _rx) = web_subscribe_session(&web_id).expect("subscribe");
+    assert!(snap1.contains("SHARED_WEB_TERM_777"), "snapshot: {snap1}");
+
+    // 3. Agent in a separate session can see it in shell.list, read it, and write to it!
+    let agent_ctx = ToolContext {
+        cwd: dir.to_string_lossy().into_owned(),
+        session_id: "agent-chat-42".to_owned(),
+    };
+    let listed = ShellListTool
+        .run(&agent_ctx, serde_json::json!({}))
+        .await
+        .expect("shell.list");
+    let sessions = listed.content["sessions"]
+        .as_array()
+        .expect("sessions array");
+    assert!(
+        sessions
+            .iter()
+            .any(|s| s["session"] == web_id && s["shared_web"] == true),
+        "agent must see shared web terminal in shell.list: {sessions:?}"
+    );
+
+    let read1 = ShellReadTool
+        .run(
+            &agent_ctx,
+            serde_json::json!({ "session": web_id, "wait_ms": 300 }),
+        )
+        .await
+        .expect("shell.read");
+    assert!(
+        read1.content["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("SHARED_WEB_TERM_777"),
+        "agent read1: {:?}",
+        read1.content
+    );
+
+    // 4. Even after unread delta is drained, agent peek / read on web session still sees scrollback
+    let read2 = ShellReadTool
+        .run(
+            &agent_ctx,
+            serde_json::json!({ "session": web_id, "wait_ms": 50 }),
+        )
+        .await
+        .expect("shell.read scrollback fallback");
+    assert_eq!(read2.content["from_scrollback"], true);
+    assert!(
+        read2.content["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("SHARED_WEB_TERM_777")
+    );
+
+    // 5. Agent writes to the shared web terminal & web subscriber still has intact scrollback
+    ShellWriteTool
+        .run(
+            &agent_ctx,
+            serde_json::json!({ "session": web_id, "input": "echo AGENT_WROTE_888\n" }),
+        )
+        .await
+        .expect("shell.write");
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let (snap2, _rx2) = web_subscribe_session(&web_id).expect("subscribe 2");
+    assert!(snap2.contains("AGENT_WROTE_888"), "snap2: {snap2}");
+
+    let _ = web_kill_session(&web_id);
+    let _ = std::fs::remove_dir_all(&dir);
+}

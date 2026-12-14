@@ -67,6 +67,8 @@ struct PtySession {
     killer: Box<dyn ChildKiller + Send + Sync>,
     child: Option<PtyChild>,
     buffer: Arc<Mutex<String>>,
+    /// Non-destructive ring scrollback (64 KB) so WebSocket reconnects and agent reads never steal output.
+    scrollback: Arc<Mutex<String>>,
     /// Live broadcast channel for zero-lag WebSocket terminal subscribers.
     live_tx: tokio::sync::broadcast::Sender<String>,
     /// Set by the reader thread on EOF; also set on kill before reaping.
@@ -195,7 +197,9 @@ fn spawn_shell_with_term(
         }
     }
     cmd.env("TERM", term);
-    cmd.env("PS1", "$ ");
+    if term == "dumb" {
+        cmd.env("PS1", "$ ");
+    }
     cmd.cwd(workdir);
 
     let child = pair
@@ -215,10 +219,12 @@ fn spawn_shell_with_term(
         .map_err(|e| PrimeCortexError::Tool(format!("shell.open: writer failed: {e}")))?;
 
     let buffer = Arc::new(Mutex::new(String::new()));
+    let scrollback = Arc::new(Mutex::new(String::new()));
     let eof = Arc::new(Mutex::new(false));
     let (live_tx, _) = tokio::sync::broadcast::channel::<String>(256);
     {
         let buffer = Arc::clone(&buffer);
+        let scrollback = Arc::clone(&scrollback);
         let eof = Arc::clone(&eof);
         let live_tx_reader = live_tx.clone();
         std::thread::spawn(move || {
@@ -235,6 +241,14 @@ fn spawn_shell_with_term(
                                 let excess = buf.chars().count() - MAX_BUFFER_CHARS;
                                 let cut: String = buf.chars().skip(excess).collect();
                                 *buf = cut;
+                            }
+                        }
+                        if let Ok(mut sb) = scrollback.lock() {
+                            sb.push_str(&text);
+                            if sb.chars().count() > 65_536 {
+                                let excess = sb.chars().count() - 65_536;
+                                let cut: String = sb.chars().skip(excess).collect();
+                                *sb = cut;
                             }
                         }
                     }
@@ -257,13 +271,14 @@ fn spawn_shell_with_term(
         killer,
         child: Some(child),
         buffer,
+        scrollback,
         live_tx,
         eof,
         exit: Arc::new(Mutex::new(None)),
     })
 }
 
-/// Platform shell as a PTY command (`/bin/sh` resp. `cmd`).
+/// Platform shell as a PTY command (prefers user's `$SHELL` / `/bin/bash`, falls back to `/bin/sh`).
 fn platform_shell() -> CommandBuilder {
     #[cfg(windows)]
     {
@@ -271,7 +286,21 @@ fn platform_shell() -> CommandBuilder {
     }
     #[cfg(not(windows))]
     {
-        let mut cmd = CommandBuilder::new("/bin/sh");
+        let preferred = std::env::var("PRIMECORTEX_TERMINAL_SHELL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.trim().is_empty()));
+        let shell_bin = preferred
+            .filter(|p| std::path::Path::new(p).is_file())
+            .or_else(|| {
+                if std::path::Path::new("/bin/bash").is_file() {
+                    Some("/bin/bash".to_owned())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| "/bin/sh".to_owned());
+        let mut cmd = CommandBuilder::new(shell_bin);
         cmd.arg("-i");
         cmd
     }
@@ -296,7 +325,8 @@ fn session_key(ctx: &ToolContext, arguments: &serde_json::Value) -> Result<Strin
     }
 }
 
-/// Look up a session owned by `ctx` (ownership is enforced here).
+/// Look up a session accessible to `ctx`: either owned by this agent session
+/// OR a shared interactive `"web"` terminal opened by the user in the Web UI.
 fn owned<'a>(
     table: &'a mut HashMap<String, PtySession>,
     ctx: &ToolContext,
@@ -304,10 +334,10 @@ fn owned<'a>(
 ) -> Result<&'a mut PtySession> {
     let session = table.get_mut(key).ok_or_else(|| {
         PrimeCortexError::NotFound(format!(
-            "shell session {key:?} not found (open one with shell.open first)"
+            "shell session {key:?} not found (open one with shell.open or check shell.list)"
         ))
     })?;
-    if session.owner != ctx.session_id {
+    if session.owner != ctx.session_id && session.owner != "web" {
         return Err(PrimeCortexError::PermissionDenied(format!(
             "shell session {key:?} belongs to a different agent session"
         )));
@@ -398,8 +428,9 @@ pub fn web_resize_session(session_id: &str, cols: u16, rows: u16) -> Result<()> 
     })
 }
 
-/// Subscribe to a live PTY session for zero-lag WebSocket streaming: returns any
-/// currently buffered output snapshot plus a broadcast receiver for future chunks.
+/// Subscribe to a live PTY session for zero-lag WebSocket streaming: returns a
+/// non-destructive snapshot of the rolling scrollback plus a broadcast receiver for future chunks.
+/// Never steals the agent's unread `buffer`.
 pub fn web_subscribe_session(
     session_id: &str,
 ) -> Result<(String, tokio::sync::broadcast::Receiver<String>)> {
@@ -407,11 +438,7 @@ pub fn web_subscribe_session(
         let s = table.get_mut(session_id).ok_or_else(|| {
             PrimeCortexError::NotFound(format!("terminal session {session_id:?} not found"))
         })?;
-        let initial = s
-            .buffer
-            .lock()
-            .map(|mut b| std::mem::take(&mut *b))
-            .unwrap_or_default();
+        let initial = s.scrollback.lock().map(|b| b.clone()).unwrap_or_default();
         Ok((initial, s.live_tx.subscribe()))
     })
 }
@@ -605,9 +632,10 @@ impl Tool for ShellReadTool {
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "session": {"type": "string", "description": "Session id from shell.open (default: the agent session id)."},
+                    "session": {"type": "string", "description": "Session id from shell.open or shell.list (including shared web terminals; default: the agent session id)."},
                     "wait_ms": {"type": "integer", "description": "How long to wait for output when idle, ms (default 500, max 30000)."},
-                    "max_chars": {"type": "integer", "description": "Maximum characters to return (default output cap)."}
+                    "max_chars": {"type": "integer", "description": "Maximum characters to return (default output cap)."},
+                    "peek": {"type": "boolean", "description": "If true, inspect recent non-destructive scrollback instead of consuming unread delta output."}
                 },
                 "additionalProperties": false
             }),
@@ -625,32 +653,61 @@ impl Tool for ShellReadTool {
             .unwrap_or(30_000)
             .clamp(1, MAX_BUFFER_CHARS);
 
+        let peek = arguments
+            .get("peek")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
         // Clone the shared handles so the wait poll does not hold the
         // session-table lock while sleeping.
-        let (buffer, eof, exit_slot) = with_sessions(|table| {
+        let (buffer, scrollback, is_web, eof, exit_slot) = with_sessions(|table| {
             let session = owned(table, ctx, &key)?;
             Ok((
                 Arc::clone(&session.buffer),
+                Arc::clone(&session.scrollback),
+                session.owner == "web",
                 Arc::clone(&session.eof),
                 Arc::clone(&session.exit),
             ))
         })?;
 
-        let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
-        loop {
-            let pending = buffer.lock().map(|buf| buf.chars().count()).unwrap_or(0);
-            let done = eof.lock().map(|f| *f).unwrap_or(false);
-            if pending > 0 || done || std::time::Instant::now() >= deadline {
-                break;
+        if !peek {
+            let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
+            loop {
+                let pending = buffer.lock().map(|buf| buf.chars().count()).unwrap_or(0);
+                let done = eof.lock().map(|f| *f).unwrap_or(false);
+                if pending > 0 || done || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
         }
 
-        let raw = {
-            let mut buf = buffer
-                .lock()
-                .map_err(|_| PrimeCortexError::Tool("shell.read: buffer poisoned".to_owned()))?;
-            std::mem::take(&mut *buf)
+        let mut from_scrollback = false;
+        let raw = if peek {
+            from_scrollback = true;
+            scrollback.lock().map(|sb| sb.clone()).unwrap_or_default()
+        } else {
+            let delta = {
+                let mut buf = buffer.lock().map_err(|_| {
+                    PrimeCortexError::Tool("shell.read: buffer poisoned".to_owned())
+                })?;
+                std::mem::take(&mut *buf)
+            };
+            if delta.is_empty() && is_web {
+                // Shared web terminal: fall back to tail of scrollback so the agent always sees
+                // what is currently on screen even if unread delta was already drained.
+                from_scrollback = true;
+                let sb = scrollback.lock().map(|s| s.clone()).unwrap_or_default();
+                let count = sb.chars().count();
+                if count > 4_000 {
+                    sb.chars().skip(count - 4_000).collect()
+                } else {
+                    sb
+                }
+            } else {
+                delta
+            }
         };
         let (output, truncated) = truncate_middle(&raw, max_chars);
         let exit = exit_slot
@@ -675,6 +732,7 @@ impl Tool for ShellReadTool {
             "cwd": cwd_display,
             "output": output,
             "truncated": truncated,
+            "from_scrollback": from_scrollback,
             "exited": exited,
             "exit_code": exit.as_ref().map(|(code, _)| *code),
             "exit_signal": exit.as_ref().and_then(|(_, sig)| sig.clone()),
@@ -769,7 +827,7 @@ impl Tool for ShellListTool {
         let rows = with_sessions(|table| {
             let mut out = Vec::new();
             for (id, s) in table.iter_mut() {
-                if s.owner != ctx.session_id {
+                if s.owner != ctx.session_id && s.owner != "web" {
                     continue;
                 }
                 let exit = s
@@ -780,13 +838,17 @@ impl Tool for ShellListTool {
                     .or_else(|| s.poll_exit());
                 let exited = s.eof.lock().map(|f| *f).unwrap_or(false) || exit.is_some();
                 let buffered_chars = s.buffer.lock().map(|b| b.chars().count()).unwrap_or(0);
+                let scrollback_chars = s.scrollback.lock().map(|b| b.chars().count()).unwrap_or(0);
                 out.push(serde_json::json!({
                     "session": id,
+                    "owner": s.owner,
+                    "shared_web": s.owner == "web",
                     "cwd": s.cwd_display,
                     "pid": s.pid,
                     "exited": exited,
                     "exit_code": exit.as_ref().map(|(c, _)| *c),
                     "buffered_chars": buffered_chars,
+                    "scrollback_chars": scrollback_chars,
                 }));
             }
             Ok(out)

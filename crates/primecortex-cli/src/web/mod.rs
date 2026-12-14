@@ -25,6 +25,7 @@
 pub mod live;
 pub mod media_api;
 pub mod proactive_api;
+pub mod settings_api;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -865,6 +866,30 @@ impl TurnRunner for AgentTurnRunner {
                 }
                 if let Some(extra) = primecortex_tools::HarnessConfig::load(dir).prompt_block() {
                     cfg.system.push_str(&extra);
+                }
+                let app_cfg = settings_api::AppSettings::load(dir);
+                cfg.guardrails.max_steps = app_cfg.max_steps_per_turn.clamp(10, 5_000);
+                if !app_cfg.system_prompt_append.trim().is_empty() {
+                    cfg.system.push_str("\n\n[User Settings Instructions]\n");
+                    cfg.system.push_str(app_cfg.system_prompt_append.trim());
+                }
+                if app_cfg.share_web_terminal_with_agent
+                    && let Ok(open_terms) = primecortex_tools::web_list_sessions()
+                    && !open_terms.is_empty()
+                {
+                    let summary: Vec<String> = open_terms
+                        .iter()
+                        .map(|t| {
+                            format!(
+                                "{}(owner={},cwd={},alive={})",
+                                t.id, t.owner, t.cwd, t.alive
+                            )
+                        })
+                        .collect();
+                    cfg.system.push_str(&format!(
+                        "\n\n[Open live PTY terminals: {} — you can inspect or drive them with shell.list, shell.read, shell.write, shell.wait]",
+                        summary.join(", ")
+                    ));
                 }
             }
             if !self.fake_locked
@@ -1841,6 +1866,14 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route(
             "/api/proactive/run-now",
             post(proactive_api::run_proactive_now_handler),
+        )
+        .route(
+            "/api/settings",
+            get(settings_api::get_settings_handler).post(settings_api::set_settings_handler),
+        )
+        .route(
+            "/api/settings/reset",
+            post(settings_api::reset_settings_handler),
         )
         .route(
             "/api/harness",
@@ -5482,7 +5515,7 @@ async fn ws_terminal_handler(
         use futures::{SinkExt, StreamExt};
         let (mut sender, mut receiver) = socket.split();
         if !initial.is_empty() {
-            let payload = serde_json::json!({ "type": "output", "data": initial }).to_string();
+            let payload = serde_json::json!({ "type": "snapshot", "data": initial }).to_string();
             let _ = sender.send(Message::Text(payload.into())).await;
         }
         let send_task = tokio::spawn(async move {

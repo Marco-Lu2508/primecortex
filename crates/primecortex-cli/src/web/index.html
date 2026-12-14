@@ -1493,7 +1493,8 @@
       <aside id="subnav-settings" class="subnav" aria-label="Settings sections">
         <button class="subnav-back" data-view="chat" type="button"><svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg>Back to Chat</button>
         <div class="subnav-head">Settings</div>
-        <button class="subnav-btn active" data-view="providers" type="button">Models &amp; Providers</button>
+        <button class="subnav-btn active" data-view="general-settings" type="button">Einstellungen</button>
+        <button class="subnav-btn" data-view="providers" type="button">Models &amp; Providers</button>
         <button class="subnav-btn" data-view="plugins" type="button">Native Plugins</button>
         <button class="subnav-btn" data-view="mcp" type="button">MCP Servers (Optional)</button>
         <button class="subnav-btn" data-view="audit" type="button">Audit &amp; Policy</button>
@@ -1581,35 +1582,14 @@
         </form>
         <div id="live-call-panel" style="display:none;margin-top:8px;padding:12px 14px;border:1px solid var(--border);border-radius:12px;background:var(--bg-2);">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-            <div style="display:flex;align-items:center;gap:8px;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
               <span id="live-status-dot" style="width:9px;height:9px;border-radius:50%;background:var(--text-3);display:inline-block;"></span>
               <strong style="font-size:13px;">Gemini Live Anruf</strong>
               <span id="live-status-text" style="font-size:12px;color:var(--text-2);">Bereit</span>
+              <span id="live-defaults-badge" class="meta-pill" style="font-size:11px;">Auto · Puck · Schnell</span>
             </div>
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-              <select id="live-backend" class="input" style="height:28px;font-size:12px;width:auto;">
-                <option value="vertex">Vertex AI</option>
-                <option value="gemini_api">Gemini API</option>
-              </select>
-              <select id="live-model" class="input" style="height:28px;font-size:12px;width:auto;">
-                <option value="gemini-3.8-live">gemini-3.8-live</option>
-                <option value="gemini-live-2.5-flash-native-audio">gemini-live-2.5-flash-native-audio</option>
-                <option value="gemini-4-live">gemini-4-live</option>
-              </select>
-              <select id="live-voice" class="input" style="height:28px;font-size:12px;width:auto;">
-                <option value="Puck">Puck</option>
-                <option value="Charon">Charon</option>
-                <option value="Kore">Kore</option>
-                <option value="Fenrir">Fenrir</option>
-                <option value="Aoede">Aoede</option>
-                <option value="Zephyr">Zephyr</option>
-                <option value="Leda">Leda</option>
-                <option value="Orus">Orus</option>
-              </select>
-              <select id="live-vad" class="input" style="height:28px;font-size:12px;width:auto;" title="VAD-Empfindlichkeit">
-                <option value="high:high:450">VAD: Schnell (450ms)</option>
-                <option value="low:low:800">VAD: Ruhig (800ms)</option>
-              </select>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <button id="live-open-settings-btn" class="btn ghost" style="height:26px;font-size:11.5px;padding:0 8px;" type="button" title="Anruf-Defaults in den Einstellungen ändern">⚙ Anruf-Einstellungen</button>
             </div>
           </div>
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
@@ -1686,6 +1666,254 @@
             <div style="display:flex;flex-direction:column;gap:8px;min-width:0;">
               <pre id="git-status-box" class="mono" style="margin:0;padding:8px 10px;background:var(--bg-rail);border:1px solid var(--border);border-radius:7px;max-height:110px;overflow:auto;"></pre>
               <pre id="file-preview-box" class="mono" style="margin:0;padding:10px 12px;background:var(--bg-rail);border:1px solid var(--border);border-radius:7px;flex:1;overflow:auto;max-height:360px;">Select a file to inspect.</pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-general-settings" class="view">
+      <div class="panel-scroll">
+        <div class="panel-inner" style="max-width:920px;">
+          <div class="page-head" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+            <div>
+              <h1>Einstellungen</h1>
+              <p>Alles an einem Ort konfigurieren — greift sofort live und wird sicher (`0600`) gespeichert.</p>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <span id="settings-save-status" class="hint" style="font-size:12px;"></span>
+              <button id="settings-save-btn" class="btn accent" type="button">Speichern</button>
+            </div>
+          </div>
+
+          <div id="settings-tabs-bar" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px;border-bottom:1px solid var(--border);padding-bottom:10px;">
+            <button class="btn accent settings-tab-btn" data-stab="ui" type="button" style="height:30px;font-size:12px;">Oberfläche &amp; Chat</button>
+            <button class="btn secondary settings-tab-btn" data-stab="live" type="button" style="height:30px;font-size:12px;">Live-Anruf (1-Klick)</button>
+            <button class="btn secondary settings-tab-btn" data-stab="agent" type="button" style="height:30px;font-size:12px;">Agent &amp; Sicherheit</button>
+            <button class="btn secondary settings-tab-btn" data-stab="media" type="button" style="height:30px;font-size:12px;">Medien &amp; Sprache</button>
+            <button class="btn secondary settings-tab-btn" data-stab="browser-term" type="button" style="height:30px;font-size:12px;">Browser &amp; Terminal</button>
+            <button class="btn secondary settings-tab-btn" data-stab="proactive-backup" type="button" style="height:30px;font-size:12px;">Proaktiv &amp; Backup</button>
+          </div>
+
+          <!-- Tab 1: Oberfläche & Chat -->
+          <div class="card settings-pane" data-spane="ui" style="display:flex;flex-direction:column;gap:14px;">
+            <h3>Oberfläche, Design &amp; Chat-Verhalten</h3>
+            <div class="row" style="gap:12px;flex-wrap:wrap;">
+              <div class="field" style="flex:1;min-width:180px;">
+                <label for="set-theme">Farbschema (Theme)</label>
+                <select id="set-theme" class="input">
+                  <option value="dark">Dunkel (Dark)</option>
+                  <option value="light">Hell (Light)</option>
+                  <option value="system">System automatisch</option>
+                </select>
+              </div>
+              <div class="field" style="flex:1;min-width:180px;">
+                <label for="set-accent">Akzentfarbe</label>
+                <select id="set-accent" class="input">
+                  <option value="amber">Warm Amber (Standard)</option>
+                  <option value="emerald">Emerald Grün</option>
+                  <option value="cobalt">Cobalt Blau</option>
+                  <option value="violet">Violett</option>
+                  <option value="rose">Rose / Rot</option>
+                </select>
+              </div>
+              <div class="field" style="flex:1;min-width:180px;">
+                <label for="set-font-scale">Schriftgröße</label>
+                <select id="set-font-scale" class="input">
+                  <option value="compact">Kompakt (92 %)</option>
+                  <option value="normal">Normal (100 %)</option>
+                  <option value="comfortable">Groß &amp; entspannt (110 %)</option>
+                </select>
+              </div>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;">
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-show-thinking-collapsed" type="checkbox"> <span>Thinking standardmäßig zugeklappt (aufklappbar)</span></label>
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-compact-tools" type="checkbox"> <span>Tool-Calls kompakt („Arbeite…“ / aufklappbar)</span></label>
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-auto-scroll" type="checkbox"> <span>Chat beim Streamen automatisch mitscrollen</span></label>
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-send-enter" type="checkbox"> <span>Enter sendet Nachricht (Shift+Enter = Zeilenumbruch)</span></label>
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-auto-tts" type="checkbox"> <span>Antworten automatisch vorlesen (Cloud-TTS)</span></label>
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-sound-notif" type="checkbox"> <span>Dezente Sound-Signale bei Inbox / Abschluss</span></label>
+            </div>
+          </div>
+
+          <!-- Tab 2: Live-Anruf (1-Klick) -->
+          <div class="card settings-pane" data-spane="live" style="display:none;flex-direction:column;gap:14px;">
+            <h3>Gemini Live Anruf (Einmal einstellen → 1-Klick-Anruf!)</h3>
+            <p class="hint" style="margin-top:-6px;">Wenn „Sofort starten“ aktiv ist, startet ein Klick auf das Telefon-Symbol im Chat direkt den Anruf mit diesen Einstellungen — ohne jedes Mal neu wählen zu müssen.</p>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:600;cursor:pointer;">
+              <input id="set-live-one-click" type="checkbox">
+              <span>1-Klick-Anruf: Telefon-Button startet sofort ohne Auswahl-Menü</span>
+            </label>
+            <div class="row" style="gap:12px;flex-wrap:wrap;">
+              <div class="field" style="flex:1;min-width:190px;">
+                <label for="set-live-backend">Standard-Backend</label>
+                <select id="set-live-backend" class="input">
+                  <option value="auto">Automatisch (Vertex bevorzugt)</option>
+                  <option value="vertex">Google Vertex AI (LlmBidiService)</option>
+                  <option value="gemini_api">Gemini API (AI Studio)</option>
+                </select>
+              </div>
+              <div class="field" style="flex:1;min-width:190px;">
+                <label for="set-live-voice">Stimme</label>
+                <select id="set-live-voice" class="input">
+                  <option value="Puck">Puck (Lebendig)</option>
+                  <option value="Charon">Charon (Tief &amp; ruhig)</option>
+                  <option value="Kore">Kore (Klar &amp; neutral)</option>
+                  <option value="Fenrir">Fenrir (Markant)</option>
+                  <option value="Aoede">Aoede (Warm &amp; natürlich)</option>
+                  <option value="Zephyr">Zephyr (Hell &amp; locker)</option>
+                  <option value="Leda">Leda (Sanft)</option>
+                  <option value="Orus">Orus (Direkt)</option>
+                </select>
+              </div>
+              <div class="field" style="flex:1;min-width:190px;">
+                <label for="set-live-vad">Spracherkennung (VAD)</label>
+                <select id="set-live-vad" class="input">
+                  <option value="fast">Schnell (450 ms Pause)</option>
+                  <option value="balanced">Ausgewogen (650 ms Pause)</option>
+                  <option value="calm">Ruhig (800 ms Pause)</option>
+                </select>
+              </div>
+            </div>
+            <div class="row" style="gap:12px;flex-wrap:wrap;">
+              <div class="field" style="flex:2;min-width:240px;">
+                <label for="set-live-model">Live-Modell (leer = automatisch aus models.dev / Live-Discovery)</label>
+                <select id="set-live-model-picker" class="input" style="margin-bottom:4px;"></select>
+                <input id="set-live-model" class="input mono" placeholder="Leer lassen für Auto oder beliebige Modell-ID eingeben">
+              </div>
+              <div class="field" style="flex:1;min-width:160px;">
+                <label for="set-live-fps">Kamera / Screen-Share FPS</label>
+                <select id="set-live-fps" class="input">
+                  <option value="0.5">0,5 FPS (Sparsam)</option>
+                  <option value="1">1 FPS (Standard)</option>
+                  <option value="2">2 FPS (Flüssig)</option>
+                </select>
+              </div>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;">
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-live-barge-in" type="checkbox"> <span>Echtes Barge-In (Agent verstummt sofort beim Dazwischensprechen)</span></label>
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-live-transcript" type="checkbox"> <span>Live-Transkription im Chat-Verlauf anzeigen</span></label>
+            </div>
+          </div>
+
+          <!-- Tab 3: Agent & Sicherheit -->
+          <div class="card settings-pane" data-spane="agent" style="display:none;flex-direction:column;gap:14px;">
+            <h3>Agent-Verhalten, Sicherheit &amp; System-Regeln</h3>
+            <div class="row" style="gap:12px;flex-wrap:wrap;">
+              <div class="field" style="flex:1;min-width:200px;">
+                <label for="set-approval-mode">Genehmigungsmodus</label>
+                <select id="set-approval-mode" class="input">
+                  <option value="ask">Genehmigung fragen (Sicher)</option>
+                  <option value="auto_edits">Datei-Edits automatisch</option>
+                  <option value="full_auto">Full Auto (Alles automatisch freigeben)</option>
+                </select>
+              </div>
+              <div class="field" style="flex:1;min-width:180px;">
+                <label for="set-effort">Standard-Reasoning-Stufe</label>
+                <select id="set-effort" class="input">
+                  <option value="minimal">Minimal</option>
+                  <option value="low">Low</option>
+                  <option value="medium">Medium</option>
+                  <option value="high">High</option>
+                  <option value="max">Max</option>
+                </select>
+              </div>
+              <div class="field" style="flex:1;min-width:160px;">
+                <label for="set-max-steps">Max. Tool-Schritte pro Turn</label>
+                <input id="set-max-steps" class="input mono" type="number" min="10" max="5000" value="1000">
+              </div>
+            </div>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+              <input id="set-share-web-term" type="checkbox">
+              <span>Offene Live-PTY-Terminals automatisch mit dem Agenten teilen (Agent sieht Session-ID &amp; Output)</span>
+            </label>
+            <div class="field">
+              <label for="set-system-append">Persönliche Zusatz-Anweisungen an den Agenten (werden an jeden Turn angehängt)</label>
+              <textarea id="set-system-append" class="input" rows="4" placeholder="z. B. Antworte immer direkt auf Deutsch, erkläre kurz deine Befehle, verwende keine Floskeln..."></textarea>
+            </div>
+          </div>
+
+          <!-- Tab 4: Medien & Sprache -->
+          <div class="card settings-pane" data-spane="media" style="display:none;flex-direction:column;gap:14px;">
+            <h3>Medien-, Video-, Bild-, Musik- &amp; Sprach-Modelle (Dynamische Overrides)</h3>
+            <p class="hint" style="margin-top:-6px;">Leer lassen = automatischer dynamischer Default / Env-Variable. Hier kannst du jede beliebige alte, neue oder zukünftige Modell-ID eintragen — ohne Neukompilieren.</p>
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;">
+              <div class="field"><label for="set-m-video">Video / Omni Modell (Google)</label><input id="set-m-video" class="input mono" placeholder="Auto (z. B. gemini-omni-1.2-flash)"></div>
+              <div class="field"><label for="set-m-veo">Veo Modell (Google)</label><input id="set-m-veo" class="input mono" placeholder="Auto (z. B. veo-3.1-fast-generate-001)"></div>
+              <div class="field"><label for="set-m-image">Bild-Modell (Google)</label><input id="set-m-image" class="input mono" placeholder="Auto (z. B. gemini-nano-banana-3)"></div>
+              <div class="field"><label for="set-m-az-image">Bild-Deployment (Azure / OpenAI)</label><input id="set-m-az-image" class="input mono" placeholder="Auto (z. B. gpt-image-1)"></div>
+              <div class="field"><label for="set-m-music">Musik-Modell (Lyria)</label><input id="set-m-music" class="input mono" placeholder="Auto (z. B. lyria-3-pro-preview)"></div>
+              <div class="field"><label for="set-m-tts">TTS-Modell (Google)</label><input id="set-m-tts" class="input mono" placeholder="Auto (z. B. gemini-3.8-flash-tts)"></div>
+              <div class="field"><label for="set-m-az-tts">TTS-Deployment (Azure / OpenAI)</label><input id="set-m-az-tts" class="input mono" placeholder="Auto (z. B. gpt-4o-mini-tts)"></div>
+              <div class="field"><label for="set-m-tts-voice">Standard-Vorlesestimme (TTS)</label><input id="set-m-tts-voice" class="input mono" placeholder="Puck"></div>
+              <div class="field"><label for="set-m-stt">STT-Modell (Google)</label><input id="set-m-stt" class="input mono" placeholder="Auto (z. B. gemini-3.5-transcribe)"></div>
+              <div class="field"><label for="set-m-az-stt">STT-Deployment (Azure / Whisper)</label><input id="set-m-az-stt" class="input mono" placeholder="Auto (z. B. whisper-1)"></div>
+              <div class="field"><label for="set-m-live-v">Live-Anruf Override (Vertex AI)</label><input id="set-m-live-v" class="input mono" placeholder="Auto (dynamisch aus models.dev)"></div>
+              <div class="field"><label for="set-m-live-g">Live-Anruf Override (Gemini API)</label><input id="set-m-live-g" class="input mono" placeholder="Auto (dynamisch aus models.dev)"></div>
+            </div>
+          </div>
+
+          <!-- Tab 5: Browser & Terminal -->
+          <div class="card settings-pane" data-spane="browser-term" style="display:none;flex-direction:column;gap:14px;">
+            <h3>Browser-Agent &amp; Live-Terminal (PTY)</h3>
+            <div class="row" style="gap:12px;flex-wrap:wrap;">
+              <div class="field" style="flex:1;min-width:200px;">
+                <label for="set-br-jpeg">Browser Screenshot JPEG-Qualität (<span id="set-br-jpeg-val">65</span>)</label>
+                <input id="set-br-jpeg" type="range" min="35" max="95" value="65">
+              </div>
+              <div class="field" style="flex:1;min-width:200px;">
+                <label for="set-br-settle">Smart-Wait DOM-Settle (ms)</label>
+                <input id="set-br-settle" class="input mono" type="number" min="50" max="2000" value="220">
+              </div>
+            </div>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+              <input id="set-br-diff" type="checkbox">
+              <span>Visuelle Change-Detection (pixel-identische Screenshots überspringen — spart Vision-Tokens)</span>
+            </label>
+            <hr style="border:none;border-top:1px solid var(--border);margin:4px 0;">
+            <div class="row" style="gap:12px;flex-wrap:wrap;">
+              <div class="field" style="flex:1;min-width:180px;">
+                <label for="set-term-font">Terminal Schriftgröße (<span id="set-term-font-val">12.5</span> px)</label>
+                <input id="set-term-font" type="range" min="10" max="20" step="0.5" value="12.5">
+              </div>
+              <div class="field" style="flex:1;min-width:180px;">
+                <label for="set-term-sb">Scrollback-Puffer (KB)</label>
+                <input id="set-term-sb" class="input mono" type="number" min="16" max="1024" value="64">
+              </div>
+              <div class="field" style="flex:1;min-width:200px;">
+                <label for="set-term-shell">Bevorzugte Shell (leer = Auto $SHELL / bash)</label>
+                <input id="set-term-shell" class="input mono" placeholder="/bin/bash">
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 6: Proaktiv & Backup -->
+          <div class="card settings-pane" data-spane="proactive-backup" style="display:none;flex-direction:column;gap:14px;">
+            <h3>Proaktiver Always-On Agent (Opt-In) &amp; Katalog / Backup</h3>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:600;cursor:pointer;">
+              <input id="set-proactive-enabled" type="checkbox">
+              <span>Proaktiven Read-Only Research-Loop aktivieren (Standard: AUS = 0 Solo-Kosten)</span>
+            </label>
+            <div class="row" style="gap:12px;flex-wrap:wrap;">
+              <div class="field" style="flex:1;min-width:200px;">
+                <label for="set-proactive-iv">Prüf-Intervall (Sekunden)</label>
+                <input id="set-proactive-iv" class="input mono" type="number" min="60" max="86400" value="900">
+              </div>
+              <div class="field" style="flex:1;min-width:200px;">
+                <label for="set-proactive-budget">Tages-Token-Budget (Hard Cap)</label>
+                <input id="set-proactive-budget" class="input mono" type="number" min="1000" max="5000000" value="50000">
+              </div>
+            </div>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+              <input id="set-auto-sync-mdev" type="checkbox">
+              <span>models.dev Katalog alle 24 h automatisch aktualisieren</span>
+            </label>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
+              <button id="set-sync-mdev-now" class="btn secondary" type="button">models.dev jetzt synchronisieren</button>
+              <button id="set-export-btn" class="btn secondary" type="button">Einstellungen als JSON exportieren</button>
+              <button id="set-import-btn" class="btn secondary" type="button">JSON importieren</button>
+              <input id="set-import-file" type="file" accept="application/json" style="display:none;">
+              <button id="set-reset-btn" class="btn ghost" style="color:var(--red);margin-left:auto;" type="button">Werkseinstellungen zurücksetzen</button>
             </div>
           </div>
         </div>
@@ -2617,14 +2845,14 @@ $("attach-mention")?.addEventListener("click", () => {
 });
 
 const VIEW_TITLES = {
-  chat: "", files: "", teams: "", providers: "",
+  chat: "", files: "", teams: "", "general-settings": "", providers: "",
   mcp: "", memory: "", skills: "", routines: "",
   plugins: "", audit: "", assistants: ""
 };
 const WORKSPACE_VIEWS = new Set(["files", "terminal", "browser", "teams", "memory", "skills", "routines"]);
-const SETTINGS_VIEWS = new Set(["providers", "mcp", "plugins", "audit", "assistants"]);
+const SETTINGS_VIEWS = new Set(["general-settings", "providers", "mcp", "plugins", "audit", "assistants"]);
 let lastWorkspaceView = "files";
-let lastSettingsView = "providers";
+let lastSettingsView = "general-settings";
 let currentView = "chat";
 
 function activateView(target) {
@@ -5122,6 +5350,17 @@ $("browser-stage")?.addEventListener("keydown", (e) => {
     sendBrowserWs({ type: "key", kind: "keyUp", key: e.key, code: e.code, modifiers: mods });
   }
 });
+function computeTermGridSize() {
+  const out = $("term-output");
+  if (!out) return { cols: 120, rows: 32 };
+  const rect = out.getBoundingClientRect();
+  const fs = parseFloat(getComputedStyle(out).fontSize) || 12.5;
+  const charW = fs * 0.605;
+  const lineH = fs * 1.45;
+  const cols = Math.max(40, Math.min(260, Math.floor((rect.width - 28) / charW)));
+  const rows = Math.max(12, Math.min(100, Math.floor((rect.height - 24) / lineH)));
+  return { cols, rows };
+}
 function closeTermWs() {
   if (termWs) { try { termWs.close(); } catch (e) {} termWs = null; }
 }
@@ -5130,21 +5369,43 @@ function connectTermWs(id) {
   if (!id) return;
   try {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${proto}//${location.host}/api/terminal/ws/${encodeURIComponent(id)}`);
+    const tok = (typeof authToken !== "undefined" && authToken) ? `?token=${encodeURIComponent(authToken)}` : "";
+    const ws = new WebSocket(`${proto}//${location.host}/api/terminal/ws/${encodeURIComponent(id)}${tok}`);
     termWs = ws;
     ws.onopen = () => {
-      try { ws.send(JSON.stringify({ type: "resize", cols: 120, rows: 32 })); } catch (e) {}
+      const sz = computeTermGridSize();
+      termScreens[id] = new VT100Screen(sz.cols, sz.rows);
+      try { ws.send(JSON.stringify({ type: "resize", cols: sz.cols, rows: sz.rows })); } catch (e) {}
     };
     ws.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data);
-        if (msg.type === "output" && msg.data) appendTermChunk(id, msg.data);
+        if (msg.type === "snapshot") {
+          // Non-destructive server scrollback snapshot: reset local buffer to prevent duplicate lines on reconnect/tab switch
+          termBuffers[id] = "";
+          const sz = computeTermGridSize();
+          termScreens[id] = new VT100Screen(sz.cols, sz.rows);
+          if (msg.data) appendTermChunk(id, msg.data);
+        } else if (msg.type === "output" && msg.data) {
+          appendTermChunk(id, msg.data);
+        }
       } catch (e) {}
     };
     ws.onclose = () => {
       if (termWs === ws) termWs = null;
     };
   } catch (e) {}
+}
+if (typeof ResizeObserver !== "undefined" && $("term-output")) {
+  let termResizeTimer = null;
+  new ResizeObserver(() => {
+    if (!activeTermId || !termWs || termWs.readyState !== 1) return;
+    clearTimeout(termResizeTimer);
+    termResizeTimer = setTimeout(() => {
+      const sz = computeTermGridSize();
+      try { termWs.send(JSON.stringify({ type: "resize", cols: sz.cols, rows: sz.rows })); } catch (_) {}
+    }, 120);
+  }).observe($("term-output"));
 }
 async function loadTerminalSessions() {
   try {
@@ -7334,6 +7595,8 @@ startInboxStream();
       }
       const canvas = document.createElement("canvas");
       const ctx2d = canvas.getContext("2d");
+      const fps = Math.max(0.2, Math.min(5, Number((window.pcAppSettings || {}).live_video_fps) || 1));
+      const intervalMs = Math.round(1000 / fps);
       videoTimer = setInterval(() => {
         if (!liveWs || liveWs.readyState !== 1 || !vid || vid.videoWidth === 0) return;
         canvas.width = Math.min(vid.videoWidth, 768);
@@ -7341,42 +7604,50 @@ startInboxStream();
         ctx2d.drawImage(vid, 0, 0, canvas.width, canvas.height);
         const b64 = canvas.toDataURL("image/jpeg", 0.65).split(",")[1];
         if (b64) liveWs.send(JSON.stringify({ type: "video", data: b64 }));
-      }, 1000);
+      }, intervalMs);
     } catch (e) {
       appendLiveLine("System", "Video nicht verfügbar: " + e.message);
     }
   };
 
-  callBtn.addEventListener("click", async () => {
-    const show = panel.style.display === "none";
-    panel.style.display = show ? "block" : "none";
-    if (show) {
-      try {
-        const r = await fetch("/api/live/config");
-        if (r.ok) {
-          const cfg = await r.json();
-          if ($("live-backend") && cfg.default_backend) $("live-backend").value = cfg.default_backend;
-        }
-      } catch (_) {}
-    }
-  });
-  $("live-close-panel-btn")?.addEventListener("click", () => {
-    stopLiveCall();
-    panel.style.display = "none";
-  });
-  $("live-hangup-btn")?.addEventListener("click", stopLiveCall);
-  $("live-mute-btn")?.addEventListener("click", () => {
-    micMuted = !micMuted;
-    $("live-mute-btn").textContent = micMuted ? "Stumm (an)" : "Stumm";
-  });
-  $("live-cam-btn")?.addEventListener("click", () => void startVideoStream(false));
-  $("live-screen-btn")?.addEventListener("click", () => void startVideoStream(true));
+  let cachedLiveServerCfg = null;
+  const ensureLiveServerCfg = async () => {
+    try {
+      const r = await apiFetch("/api/live/config");
+      if (r.ok) cachedLiveServerCfg = await r.json();
+    } catch (_) {}
+    return cachedLiveServerCfg || {};
+  };
 
-  $("live-start-btn")?.addEventListener("click", async () => {
+  const resolveEffectiveLiveParams = async () => {
+    const s = window.pcAppSettings || {};
+    const srv = await ensureLiveServerCfg();
+    const backend = (!s.live_backend || s.live_backend === "auto")
+      ? (srv.default_backend || "vertex")
+      : s.live_backend;
+    const dynList = backend === "vertex" ? (srv.vertex_models || []) : (srv.gemini_api_models || []);
+    const model = (s.live_model && s.live_model.trim())
+      ? s.live_model.trim()
+      : (dynList[0] || "gemini-live-2.5-flash-native-audio");
+    const voice = s.live_voice || "Puck";
+    const vadMap = {
+      fast: ["high", "high", 450, "Schnell"],
+      balanced: ["high", "high", 650, "Ausgewogen"],
+      calm: ["low", "low", 800, "Ruhig"],
+    };
+    const [vadStart, vadEnd, sil, vadLabel] = vadMap[s.live_vad_profile || "fast"] || vadMap.fast;
+    if ($("live-defaults-badge")) {
+      $("live-defaults-badge").textContent = `${backend === "vertex" ? "Vertex" : "Gemini"} · ${voice} · ${vadLabel}`;
+    }
+    return { backend, model, voice, vadStart, vadEnd, sil };
+  };
+
+  const launchLiveCallNow = async () => {
     stopLiveCall();
     setStatus("Verbinde…", "#eab308");
     try {
-      const tr = await fetch("/api/live/ticket", { method: "POST" });
+      const params = await resolveEffectiveLiveParams();
+      const tr = await apiFetch("/api/live/ticket", { method: "POST" });
       const td = tr.ok ? await tr.json() : {};
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
       const qs = new URLSearchParams();
@@ -7423,15 +7694,14 @@ startInboxStream();
       srcNode.connect(workletNode);
 
       liveWs.onopen = () => {
-        const [vadStart, vadEnd, sil] = ($("live-vad")?.value || "high:high:450").split(":");
         liveWs.send(JSON.stringify({
           type: "start",
-          backend: $("live-backend")?.value || "vertex",
-          model: $("live-model")?.value || "gemini-3.8-live",
-          voice: $("live-voice")?.value || "Puck",
-          vad_start: vadStart,
-          vad_end: vadEnd,
-          silence_ms: Number(sil) || 450,
+          backend: params.backend,
+          model: params.model,
+          voice: params.voice,
+          vad_start: params.vadStart,
+          vad_end: params.vadEnd,
+          silence_ms: params.sil,
           session_id: currentId || null,
         }));
       };
@@ -7467,7 +7737,39 @@ startInboxStream();
       setStatus("Fehler: " + e.message, "#ef4444");
       stopLiveCall();
     }
+  };
+
+  callBtn.addEventListener("click", async () => {
+    if (liveWs && liveWs.readyState <= 1) {
+      panel.style.display = panel.style.display === "none" ? "block" : "none";
+      return;
+    }
+    const show = panel.style.display === "none";
+    panel.style.display = show ? "block" : "none";
+    if (show) {
+      await resolveEffectiveLiveParams();
+      const oneClick = (window.pcAppSettings || {}).live_one_click_start !== false;
+      if (oneClick) {
+        void launchLiveCallNow();
+      }
+    }
   });
+  $("live-start-btn")?.addEventListener("click", () => void launchLiveCallNow());
+  $("live-open-settings-btn")?.addEventListener("click", () => {
+    if (typeof activateView === "function") activateView("general-settings");
+    if (typeof window.openSettingsTab === "function") window.openSettingsTab("live");
+  });
+  $("live-close-panel-btn")?.addEventListener("click", () => {
+    stopLiveCall();
+    panel.style.display = "none";
+  });
+  $("live-hangup-btn")?.addEventListener("click", stopLiveCall);
+  $("live-mute-btn")?.addEventListener("click", () => {
+    micMuted = !micMuted;
+    $("live-mute-btn").textContent = micMuted ? "Stumm (an)" : "Stumm";
+  });
+  $("live-cam-btn")?.addEventListener("click", () => void startVideoStream(false));
+  $("live-screen-btn")?.addEventListener("click", () => void startVideoStream(true));
 })();
 
 // ---- Pure-Rust Media Suite UI: Inline Video/Image Lightbox/Audio Players + TTS Vorlesen + Push-to-Talk STT ----
@@ -7974,6 +8276,299 @@ pollBackground();
 
   $("inbox-toggle")?.addEventListener("click", () => refreshProactive());
   refreshProactive();
+})();
+
+// ---------------------------------------------------------------------------
+// Central Comprehensive Settings Page (#view-general-settings) + Live Apply
+// ---------------------------------------------------------------------------
+(function initGeneralSettingsUi() {
+  const ACCENT_MAP = {
+    amber:   { accent: "#d97757", soft: "rgba(217,119,87,0.16)" },
+    emerald: { accent: "#10b981", soft: "rgba(16,185,129,0.16)" },
+    cobalt:  { accent: "#3b82f6", soft: "rgba(59,130,246,0.16)" },
+    violet:  { accent: "#8b5cf6", soft: "rgba(139,92,246,0.16)" },
+    rose:    { accent: "#f43f5e", soft: "rgba(244,63,94,0.16)" },
+  };
+
+  function openSettingsTab(tabName) {
+    document.querySelectorAll(".settings-tab-btn").forEach((b) => {
+      const on = b.dataset.stab === tabName;
+      b.classList.toggle("accent", on);
+      b.classList.toggle("secondary", !on);
+    });
+    document.querySelectorAll(".settings-pane").forEach((p) => {
+      p.style.display = p.dataset.spane === tabName ? "flex" : "none";
+    });
+  }
+  window.openSettingsTab = openSettingsTab;
+
+  document.querySelectorAll(".settings-tab-btn").forEach((b) => {
+    b.addEventListener("click", () => openSettingsTab(b.dataset.stab));
+  });
+
+  function applySettingsLive(s) {
+    window.pcAppSettings = s || {};
+    const root = document.documentElement;
+    // Theme
+    const effTheme = s.theme === "system"
+      ? (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark")
+      : (s.theme || "dark");
+    root.dataset.theme = effTheme;
+    if (effTheme === "light") {
+      root.style.setProperty("--bg", "#f7f6f3");
+      root.style.setProperty("--bg-2", "#ffffff");
+      root.style.setProperty("--bg-rail", "#efede8");
+      root.style.setProperty("--text", "#1a1917");
+      root.style.setProperty("--text-2", "#57534e");
+      root.style.setProperty("--border", "rgba(26,25,23,0.12)");
+    } else {
+      root.style.removeProperty("--bg");
+      root.style.removeProperty("--bg-2");
+      root.style.removeProperty("--bg-rail");
+      root.style.removeProperty("--text");
+      root.style.removeProperty("--text-2");
+      root.style.removeProperty("--border");
+    }
+    // Accent color
+    const ac = ACCENT_MAP[s.accent_color] || ACCENT_MAP.amber;
+    root.style.setProperty("--accent", ac.accent);
+    root.style.setProperty("--accent-soft", ac.soft);
+    // Font scale
+    const scaleMap = { compact: "13px", normal: "14px", comfortable: "15.5px" };
+    root.style.fontSize = scaleMap[s.font_scale] || "14px";
+    // Terminal font size
+    if ($("term-output") && s.terminal_font_size) {
+      $("term-output").style.fontSize = `${s.terminal_font_size}px`;
+    }
+    // Live call badge preview
+    if ($("live-defaults-badge")) {
+      const bLabel = s.live_backend === "vertex" ? "Vertex" : (s.live_backend === "gemini_api" ? "Gemini" : "Auto");
+      const vLabel = s.live_vad_profile === "calm" ? "Ruhig" : (s.live_vad_profile === "balanced" ? "Ausgewogen" : "Schnell");
+      $("live-defaults-badge").textContent = `${bLabel} · ${s.live_voice || "Puck"} · ${vLabel}`;
+    }
+    // Sync approval mode pill in composer if function exists
+    if (typeof loadApprovalMode === "function") void loadApprovalMode();
+  }
+
+  function populateSettingsForm(s) {
+    const setVal = (id, v) => { if ($(id)) $(id).value = v ?? ""; };
+    const setChk = (id, v) => { if ($(id)) $(id).checked = !!v; };
+
+    setVal("set-theme", s.theme || "dark");
+    setVal("set-accent", s.accent_color || "amber");
+    setVal("set-font-scale", s.font_scale || "normal");
+    setChk("set-show-thinking-collapsed", s.show_thinking_collapsed !== false);
+    setChk("set-compact-tools", s.compact_tool_groups !== false);
+    setChk("set-auto-scroll", s.auto_scroll_chat !== false);
+    setChk("set-send-enter", s.send_on_enter !== false);
+    setChk("set-auto-tts", !!s.auto_tts_replies);
+    setChk("set-sound-notif", s.sound_notifications !== false);
+
+    setChk("set-live-one-click", s.live_one_click_start !== false);
+    setVal("set-live-backend", s.live_backend || "auto");
+    setVal("set-live-model", s.live_model || "");
+    setVal("set-live-voice", s.live_voice || "Puck");
+    setVal("set-live-vad", s.live_vad_profile || "fast");
+    setVal("set-live-fps", String(s.live_video_fps || 1));
+    setChk("set-live-barge-in", s.live_barge_in !== false);
+    setChk("set-live-transcript", s.live_auto_transcript_to_chat !== false);
+
+    setVal("set-approval-mode", s.approval_mode || "ask");
+    setVal("set-effort", s.default_reasoning_effort || "high");
+    setVal("set-max-steps", String(s.max_steps_per_turn || 1000));
+    setVal("set-system-append", s.system_prompt_append || "");
+    setChk("set-share-web-term", s.share_web_terminal_with_agent !== false);
+
+    setVal("set-m-video", s.video_model || "");
+    setVal("set-m-veo", s.veo_model || "");
+    setVal("set-m-image", s.image_model || "");
+    setVal("set-m-az-image", s.azure_image_model || "");
+    setVal("set-m-music", s.music_model || "");
+    setVal("set-m-tts", s.tts_model || "");
+    setVal("set-m-az-tts", s.azure_tts_model || "");
+    setVal("set-m-tts-voice", s.tts_voice || "Puck");
+    setVal("set-m-stt", s.stt_model || "");
+    setVal("set-m-az-stt", s.azure_stt_model || "");
+    setVal("set-m-live-v", s.live_vertex_model || "");
+    setVal("set-m-live-g", s.live_gemini_model || "");
+
+    setVal("set-br-jpeg", String(s.browser_jpeg_quality || 65));
+    if ($("set-br-jpeg-val")) $("set-br-jpeg-val").textContent = String(s.browser_jpeg_quality || 65);
+    setVal("set-br-settle", String(s.browser_smart_wait_settle_ms || 220));
+    setChk("set-br-diff", s.browser_visual_diff_skip !== false);
+
+    setVal("set-term-font", String(s.terminal_font_size || 12.5));
+    if ($("set-term-font-val")) $("set-term-font-val").textContent = String(s.terminal_font_size || 12.5);
+    setVal("set-term-sb", String(s.terminal_scrollback_kb || 64));
+    setVal("set-term-shell", s.terminal_preferred_shell || "");
+
+    setChk("set-proactive-enabled", !!s.proactive_enabled);
+    setVal("set-proactive-iv", String(s.proactive_interval_secs || 900));
+    setVal("set-proactive-budget", String(s.proactive_daily_token_budget || 50000));
+    setChk("set-auto-sync-mdev", s.auto_sync_models_dev !== false);
+  }
+
+  function collectSettingsForm() {
+    const val = (id, fb = "") => ($(id) ? $(id).value : fb);
+    const chk = (id, fb = false) => ($(id) ? !!$(id).checked : fb);
+    return {
+      theme: val("set-theme", "dark"),
+      accent_color: val("set-accent", "amber"),
+      font_scale: val("set-font-scale", "normal"),
+      show_thinking_collapsed: chk("set-show-thinking-collapsed", true),
+      compact_tool_groups: chk("set-compact-tools", true),
+      auto_scroll_chat: chk("set-auto-scroll", true),
+      send_on_enter: chk("set-send-enter", true),
+      auto_tts_replies: chk("set-auto-tts", false),
+      sound_notifications: chk("set-sound-notif", true),
+
+      live_one_click_start: chk("set-live-one-click", true),
+      live_backend: val("set-live-backend", "auto"),
+      live_model: val("set-live-model", "").trim(),
+      live_voice: val("set-live-voice", "Puck"),
+      live_vad_profile: val("set-live-vad", "fast"),
+      live_barge_in: chk("set-live-barge-in", true),
+      live_auto_transcript_to_chat: chk("set-live-transcript", true),
+      live_video_fps: Number(val("set-live-fps", "1")) || 1,
+
+      approval_mode: val("set-approval-mode", "ask"),
+      default_reasoning_effort: val("set-effort", "high"),
+      max_steps_per_turn: parseInt(val("set-max-steps", "1000"), 10) || 1000,
+      system_prompt_append: val("set-system-append", ""),
+      share_web_terminal_with_agent: chk("set-share-web-term", true),
+
+      browser_jpeg_quality: parseInt(val("set-br-jpeg", "65"), 10) || 65,
+      browser_visual_diff_skip: chk("set-br-diff", true),
+      browser_smart_wait_settle_ms: parseInt(val("set-br-settle", "220"), 10) || 220,
+
+      video_model: val("set-m-video", "").trim(),
+      veo_model: val("set-m-veo", "").trim(),
+      image_model: val("set-m-image", "").trim(),
+      azure_image_model: val("set-m-az-image", "").trim(),
+      music_model: val("set-m-music", "").trim(),
+      tts_model: val("set-m-tts", "").trim(),
+      azure_tts_model: val("set-m-az-tts", "").trim(),
+      tts_voice: val("set-m-tts-voice", "Puck").trim() || "Puck",
+      stt_model: val("set-m-stt", "").trim(),
+      azure_stt_model: val("set-m-az-stt", "").trim(),
+      live_vertex_model: val("set-m-live-v", "").trim(),
+      live_gemini_model: val("set-m-live-g", "").trim(),
+
+      terminal_font_size: parseFloat(val("set-term-font", "12.5")) || 12.5,
+      terminal_scrollback_kb: parseInt(val("set-term-sb", "64"), 10) || 64,
+      terminal_preferred_shell: val("set-term-shell", "").trim(),
+
+      proactive_enabled: chk("set-proactive-enabled", false),
+      proactive_interval_secs: parseInt(val("set-proactive-iv", "900"), 10) || 900,
+      proactive_daily_token_budget: parseInt(val("set-proactive-budget", "50000"), 10) || 50000,
+      auto_sync_models_dev: chk("set-auto-sync-mdev", true),
+    };
+  }
+
+  async function refreshLiveModelPicker() {
+    const picker = $("set-live-model-picker");
+    if (!picker) return;
+    try {
+      const r = await apiFetch("/api/live/config");
+      if (!r.ok) return;
+      const cfg = await r.json();
+      const all = Array.from(new Set([...(cfg.vertex_models || []), ...(cfg.gemini_api_models || [])]));
+      picker.innerHTML = `<option value="">Automatisch (neuestes dynamisches Live-Modell)</option>` +
+        all.map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join("");
+      picker.onchange = () => {
+        if ($("set-live-model")) $("set-live-model").value = picker.value;
+      };
+    } catch (_) {}
+  }
+
+  async function loadAllSettings() {
+    try {
+      const r = await apiFetch("/api/settings");
+      if (!r.ok) return;
+      const d = await r.json();
+      const s = d.settings || {};
+      populateSettingsForm(s);
+      applySettingsLive(s);
+      void refreshLiveModelPicker();
+    } catch (_) {}
+  }
+
+  async function saveAllSettings(explicitObj) {
+    const status = $("settings-save-status");
+    if (status) status.textContent = "Speichere…";
+    try {
+      const payload = explicitObj || collectSettingsForm();
+      const r = await apiFetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+      populateSettingsForm(d.settings);
+      applySettingsLive(d.settings);
+      if (status) status.textContent = "✓ Gespeichert";
+      setTimeout(() => { if (status && status.textContent === "✓ Gespeichert") status.textContent = ""; }, 2500);
+    } catch (e) {
+      if (status) status.textContent = `Fehler: ${e.message}`;
+    }
+  }
+
+  $("settings-save-btn")?.addEventListener("click", () => void saveAllSettings());
+  $("set-br-jpeg")?.addEventListener("input", () => {
+    if ($("set-br-jpeg-val")) $("set-br-jpeg-val").textContent = $("set-br-jpeg").value;
+  });
+  $("set-term-font")?.addEventListener("input", () => {
+    if ($("set-term-font-val")) $("set-term-font-val").textContent = $("set-term-font").value;
+  });
+  // Live preview of theme/accent/font immediately on dropdown change
+  ["set-theme", "set-accent", "set-font-scale", "set-term-font"].forEach((id) => {
+    $(id)?.addEventListener("change", () => applySettingsLive(collectSettingsForm()));
+  });
+
+  $("set-sync-mdev-now")?.addEventListener("click", async () => {
+    const st = $("settings-save-status");
+    if (st) st.textContent = "Synchronisiere models.dev…";
+    try {
+      const r = await apiFetch("/api/providers/sync", { method: "POST" });
+      if (st) st.textContent = r.ok ? "✓ models.dev aktualisiert" : "Sync fehlgeschlagen";
+      void refreshLiveModelPicker();
+    } catch (e) {
+      if (st) st.textContent = `Fehler: ${e.message}`;
+    }
+  });
+  $("set-export-btn")?.addEventListener("click", () => {
+    const data = JSON.stringify(collectSettingsForm(), null, 2);
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([data], { type: "application/json" }));
+    a.download = "primecortex-settings.json";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+  });
+  $("set-import-btn")?.addEventListener("click", () => $("set-import-file")?.click());
+  $("set-import-file")?.addEventListener("change", async (ev) => {
+    const f = ev.target.files?.[0];
+    if (!f) return;
+    try {
+      const parsed = JSON.parse(await f.text());
+      await saveAllSettings(parsed);
+    } catch (e) {
+      if ($("settings-save-status")) $("settings-save-status").textContent = `Ungültige JSON-Datei: ${e.message}`;
+    }
+    ev.target.value = "";
+  });
+  $("set-reset-btn")?.addEventListener("click", async () => {
+    if (!window.confirm("Alle Einstellungen wirklich auf Werkseinstellungen zurücksetzen?")) return;
+    const r = await apiFetch("/api/settings/reset", { method: "POST" });
+    if (r.ok) {
+      const d = await r.json();
+      populateSettingsForm(d.settings);
+      applySettingsLive(d.settings);
+      if ($("settings-save-status")) $("settings-save-status").textContent = "✓ Zurückgesetzt";
+    }
+  });
+
+  void loadAllSettings();
 })();
 </script>
 </body>

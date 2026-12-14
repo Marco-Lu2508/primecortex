@@ -1,0 +1,368 @@
+//! Comprehensive central Settings API (`GET /api/settings`, `POST /api/settings`, `POST /api/settings/reset`)
+//! persisted atomically (`0o600` on Unix) under `<data_dir>/app-settings.json`.
+//!
+//! Synchronizes seamlessly with:
+//! - `ApprovalHub` (`approval_mode`)
+//! - `MediaModelsConfig` (`<data_dir>/media-models.json`)
+//! - `ProactiveStore` (`proactive_enabled`, `proactive_interval_secs`, `proactive_daily_token_budget`)
+//! - Gemini Live 1-Click Call defaults (backend, model, voice, VAD, barge-in, auto-transcript, FPS)
+//! - UI / Theme / Accent / Font scale / Thinking & Tool-Group display / TTS auto-speak
+//! - Agent guardrails / System prompt appendix / Live-Terminal auto-awareness / Browser & Terminal tuning
+
+use super::{ApprovalMode, WebState, err_json};
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use primecortex_tools::builtins::media_suite::MediaModelsConfig;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::Arc;
+
+pub const APP_SETTINGS_FILE: &str = "app-settings.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AppSettings {
+    // ---- 1. Oberfläche & Chat ----
+    /// `"dark"` | `"light"` | `"system"`
+    pub theme: String,
+    /// `"amber"` | `"emerald"` | `"cobalt"` | `"rose"` | `"violet"`
+    pub accent_color: String,
+    /// `"compact"` | `"normal"` | `"comfortable"`
+    pub font_scale: String,
+    pub show_thinking_collapsed: bool,
+    pub compact_tool_groups: bool,
+    pub auto_scroll_chat: bool,
+    pub send_on_enter: bool,
+    pub auto_tts_replies: bool,
+    pub sound_notifications: bool,
+
+    // ---- 2. Live-Anruf (1-Klick-Defaults) ----
+    /// When true, clicking the phone button immediately starts the call using the saved defaults.
+    pub live_one_click_start: bool,
+    /// `"auto"` | `"vertex"` | `"gemini_api"`
+    pub live_backend: String,
+    /// Optional explicit Live model ID (empty = auto from dynamic models.dev / live discovery).
+    pub live_model: String,
+    /// Preferred voice (`Puck`, `Charon`, `Kore`, `Fenrir`, `Aoede`, `Zephyr`, `Leda`, `Orus`).
+    pub live_voice: String,
+    /// `"fast"` (high/450ms) | `"balanced"` (high/650ms) | `"calm"` (low/800ms)
+    pub live_vad_profile: String,
+    pub live_barge_in: bool,
+    pub live_auto_transcript_to_chat: bool,
+    /// Video/Screen-share frame rate in frames per second (`0.5` | `1.0` | `2.0`).
+    pub live_video_fps: f32,
+
+    // ---- 3. Agent, Sicherheit & Verhalten ----
+    /// `"ask"` | `"auto_edits"` | `"full_auto"`
+    pub approval_mode: String,
+    /// `"minimal"` | `"low"` | `"medium"` | `"high"` | `"max"`
+    pub default_reasoning_effort: String,
+    pub max_steps_per_turn: usize,
+    /// Optional personal system-prompt instructions appended to every turn.
+    pub system_prompt_append: String,
+    /// When true, the agent is automatically informed of open shared web PTY terminals (0 tokens if none open).
+    pub share_web_terminal_with_agent: bool,
+
+    // ---- 4. Browser-Agent & Vision ----
+    pub browser_jpeg_quality: u8,
+    pub browser_visual_diff_skip: bool,
+    pub browser_smart_wait_settle_ms: u64,
+
+    // ---- 5. Medien- & Sprach-Modelle (dynamische Overrides) ----
+    pub video_model: String,
+    pub veo_model: String,
+    pub image_model: String,
+    pub azure_image_model: String,
+    pub music_model: String,
+    pub tts_model: String,
+    pub azure_tts_model: String,
+    pub tts_voice: String,
+    pub stt_model: String,
+    pub azure_stt_model: String,
+    pub live_vertex_model: String,
+    pub live_gemini_model: String,
+
+    // ---- 6. Terminal (PTY) ----
+    pub terminal_font_size: f32,
+    pub terminal_scrollback_kb: u32,
+    pub terminal_preferred_shell: String,
+
+    // ---- 7. Proaktiver Always-On Agent (Opt-In) ----
+    pub proactive_enabled: bool,
+    pub proactive_interval_secs: u64,
+    pub proactive_daily_token_budget: u64,
+
+    // ---- 8. Katalog & Sync ----
+    pub auto_sync_models_dev: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme: "dark".to_owned(),
+            accent_color: "amber".to_owned(),
+            font_scale: "normal".to_owned(),
+            show_thinking_collapsed: true,
+            compact_tool_groups: true,
+            auto_scroll_chat: true,
+            send_on_enter: true,
+            auto_tts_replies: false,
+            sound_notifications: true,
+
+            live_one_click_start: true,
+            live_backend: "auto".to_owned(),
+            live_model: String::new(),
+            live_voice: "Puck".to_owned(),
+            live_vad_profile: "fast".to_owned(),
+            live_barge_in: true,
+            live_auto_transcript_to_chat: true,
+            live_video_fps: 1.0,
+
+            approval_mode: "ask".to_owned(),
+            default_reasoning_effort: "high".to_owned(),
+            max_steps_per_turn: 1000,
+            system_prompt_append: String::new(),
+            share_web_terminal_with_agent: true,
+
+            browser_jpeg_quality: 65,
+            browser_visual_diff_skip: true,
+            browser_smart_wait_settle_ms: 220,
+
+            video_model: String::new(),
+            veo_model: String::new(),
+            image_model: String::new(),
+            azure_image_model: String::new(),
+            music_model: String::new(),
+            tts_model: String::new(),
+            azure_tts_model: String::new(),
+            tts_voice: "Puck".to_owned(),
+            stt_model: String::new(),
+            azure_stt_model: String::new(),
+            live_vertex_model: String::new(),
+            live_gemini_model: String::new(),
+
+            terminal_font_size: 12.5,
+            terminal_scrollback_kb: 64,
+            terminal_preferred_shell: String::new(),
+
+            proactive_enabled: false,
+            proactive_interval_secs: 900,
+            proactive_daily_token_budget: 50_000,
+
+            auto_sync_models_dev: true,
+        }
+    }
+}
+
+fn opt_nonempty(s: &str) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_owned())
+    }
+}
+
+impl AppSettings {
+    #[must_use]
+    pub fn load(data_dir: &Path) -> Self {
+        std::fs::read_to_string(data_dir.join(APP_SETTINGS_FILE))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, data_dir: &Path) -> std::result::Result<(), String> {
+        std::fs::create_dir_all(data_dir)
+            .map_err(|e| format!("settings mkdir {}: {e}", data_dir.display()))?;
+        let path = data_dir.join(APP_SETTINGS_FILE);
+        let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
+        let json = serde_json::to_string_pretty(self).map_err(|e| format!("serialize: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|e| format!("open tmp: {e}"))?;
+            f.write_all(json.as_bytes())
+                .map_err(|e| format!("write tmp: {e}"))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&tmp, &json).map_err(|e| format!("write tmp: {e}"))?;
+        }
+        std::fs::rename(&tmp, &path).map_err(|e| format!("rename: {e}"))?;
+        Ok(())
+    }
+
+    /// Build a synced [`MediaModelsConfig`] from these central settings.
+    #[must_use]
+    pub fn to_media_config(&self) -> MediaModelsConfig {
+        MediaModelsConfig {
+            video_model: opt_nonempty(&self.video_model),
+            veo_model: opt_nonempty(&self.veo_model),
+            image_model: opt_nonempty(&self.image_model),
+            azure_image_model: opt_nonempty(&self.azure_image_model),
+            music_model: opt_nonempty(&self.music_model),
+            tts_model: opt_nonempty(&self.tts_model),
+            azure_tts_model: opt_nonempty(&self.azure_tts_model),
+            stt_model: opt_nonempty(&self.stt_model),
+            azure_stt_model: opt_nonempty(&self.azure_stt_model),
+            live_vertex_model: opt_nonempty(&self.live_vertex_model),
+            live_gemini_model: opt_nonempty(&self.live_gemini_model),
+        }
+    }
+}
+
+/// `GET /api/settings` — return unified settings merged with live runtime state (approval mode, media config, proactive store).
+pub(super) async fn get_settings_handler(
+    State(state): State<Arc<WebState>>,
+) -> Json<serde_json::Value> {
+    let mut s = state
+        .data_dir
+        .as_deref()
+        .map(AppSettings::load)
+        .unwrap_or_default();
+
+    // Sync live runtime truth
+    s.approval_mode = state.approvals.mode().as_str().to_owned();
+    let ps = state.proactive.snapshot();
+    s.proactive_enabled = ps.enabled;
+    s.proactive_interval_secs = ps.interval_secs;
+    s.proactive_daily_token_budget = ps.daily_token_budget;
+
+    if let Some(dir) = state.data_dir.as_deref() {
+        let mc = MediaModelsConfig::load(dir);
+        if s.video_model.is_empty()
+            && let Some(v) = mc.video_model
+        {
+            s.video_model = v;
+        }
+        if s.image_model.is_empty()
+            && let Some(v) = mc.image_model
+        {
+            s.image_model = v;
+        }
+        if s.music_model.is_empty()
+            && let Some(v) = mc.music_model
+        {
+            s.music_model = v;
+        }
+        if s.tts_model.is_empty()
+            && let Some(v) = mc.tts_model
+        {
+            s.tts_model = v;
+        }
+        if s.stt_model.is_empty()
+            && let Some(v) = mc.stt_model
+        {
+            s.stt_model = v;
+        }
+        if s.live_vertex_model.is_empty()
+            && let Some(v) = mc.live_vertex_model
+        {
+            s.live_vertex_model = v;
+        }
+        if s.live_gemini_model.is_empty()
+            && let Some(v) = mc.live_gemini_model
+        {
+            s.live_gemini_model = v;
+        }
+    }
+
+    Json(serde_json::json!({
+        "ok": true,
+        "settings": s,
+    }))
+}
+
+/// `POST /api/settings` — persist unified settings (`0o600`) and apply all live runtime hooks immediately.
+pub(super) async fn set_settings_handler(
+    State(state): State<Arc<WebState>>,
+    Json(mut body): Json<AppSettings>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    body.browser_jpeg_quality = body.browser_jpeg_quality.clamp(35, 95);
+    body.browser_smart_wait_settle_ms = body.browser_smart_wait_settle_ms.clamp(50, 2_000);
+    body.max_steps_per_turn = body.max_steps_per_turn.clamp(10, 5_000);
+    body.terminal_font_size = body.terminal_font_size.clamp(10.0, 22.0);
+    body.terminal_scrollback_kb = body.terminal_scrollback_kb.clamp(16, 1024);
+    body.live_video_fps = body.live_video_fps.clamp(0.2, 5.0);
+
+    // 1. Apply approval mode live
+    let mode = ApprovalMode::from_str_lossy(&body.approval_mode);
+    state.approvals.set_mode(mode);
+    if matches!(mode, ApprovalMode::FullAuto) {
+        state.approvals.approve_all_pending();
+    }
+    body.approval_mode = mode.as_str().to_owned();
+
+    // 2. Apply proactive config live
+    let _ = state.proactive.update_config(
+        Some(body.proactive_enabled),
+        Some(body.proactive_interval_secs),
+        Some(body.proactive_daily_token_budget),
+        None,
+    );
+
+    // 3. Persist settings + synced media-models.json + approval-mode.txt
+    if let Some(dir) = state.data_dir.as_deref() {
+        body.save(dir)
+            .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+        let _ = body.to_media_config().save(dir);
+        let _ = std::fs::write(dir.join("approval-mode.txt"), mode.as_str());
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "settings": body,
+    })))
+}
+
+/// `POST /api/settings/reset` — restore factory defaults cleanly.
+pub(super) async fn reset_settings_handler(
+    State(state): State<Arc<WebState>>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let def = AppSettings::default();
+    if let Some(dir) = state.data_dir.as_deref() {
+        def.save(dir)
+            .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+        let _ = def.to_media_config().save(dir);
+    }
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "settings": def,
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_settings_roundtrip_and_media_sync() {
+        let tmp = std::env::temp_dir().join(format!("pc-app-settings-{}", uuid::Uuid::new_v4()));
+        let s = AppSettings {
+            theme: "light".into(),
+            accent_color: "emerald".into(),
+            live_one_click_start: true,
+            live_voice: "Aoede".into(),
+            live_vad_profile: "calm".into(),
+            video_model: "omni-next".into(),
+            system_prompt_append: "Immer kurz auf Deutsch.".into(),
+            ..AppSettings::default()
+        };
+        s.save(&tmp).expect("save");
+        let loaded = AppSettings::load(&tmp);
+        assert_eq!(loaded, s);
+        let mc = loaded.to_media_config();
+        assert_eq!(mc.video_model.as_deref(), Some("omni-next"));
+        assert!(mc.image_model.is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
