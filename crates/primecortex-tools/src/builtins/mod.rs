@@ -21,6 +21,7 @@
 //! grim/scrot/import; click/type via real `xdotool` when
 //! `DISPLAY` + `xdotool` exist, honest `Unsupported` otherwise).
 
+pub mod attachments;
 pub(crate) mod browser_cdp;
 pub(crate) mod browser_cua;
 pub mod browser_dom;

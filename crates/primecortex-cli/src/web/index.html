@@ -969,6 +969,106 @@
     background: color-mix(in srgb, var(--text) 10%, transparent);
     opacity: 1;
   }
+  /* Multimodal Attachments: Drag-&-Drop, Composer Chips, Inline Preview & Download Cards */
+  .composer-box.drag-over {
+    border-color: var(--accent) !important;
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 30%, transparent) !important;
+  }
+  #attach-preview-bar {
+    display: none;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 12px 2px 12px;
+  }
+  #attach-preview-bar.has-items {
+    display: flex;
+  }
+  .attach-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 8px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: color-mix(in srgb, var(--text) 5%, var(--surface));
+    font-size: 12px;
+    max-width: 240px;
+  }
+  .attach-chip img {
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    object-fit: cover;
+    flex-shrink: 0;
+  }
+  .attach-chip-meta {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .attach-chip-name {
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .attach-chip-size {
+    font-size: 10.5px;
+    color: var(--muted);
+  }
+  .attach-chip-rm {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    font-size: 14px;
+    padding: 0 2px;
+    line-height: 1;
+  }
+  .attach-chip-rm:hover {
+    color: var(--text);
+  }
+  .msg-attachments {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .msg-attach-card {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 11px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: color-mix(in srgb, var(--text) 4%, var(--surface));
+    text-decoration: none;
+    color: var(--text);
+    font-size: 12px;
+    transition: border-color 120ms ease, background 120ms ease;
+  }
+  .msg-attach-card:hover {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+  }
+  .msg-attach-thumb {
+    max-width: 220px;
+    max-height: 150px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    display: block;
+    object-fit: cover;
+  }
+  .attach-badge {
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    color: var(--accent);
+    font-weight: 600;
+  }
 </style>
 </head>
 <body>
@@ -1148,7 +1248,9 @@
           <ul id="mention-items"></ul>
         </div>
         <form id="chat-form" class="composer-box" style="position:relative;">
-          <textarea id="prompt" rows="1" placeholder="Describe a task, @ to reference files, or / for commands..."></textarea>
+          <div id="attach-preview-bar" aria-label="Angehängte Dateien"></div>
+          <input id="file-upload-input" type="file" multiple hidden accept="image/*,application/pdf,audio/*,video/*,.docx,.xlsx,.pptx,.txt,.md,.csv,.json,.xml,.yaml,.yml,.rs,.py,.js,.ts,.html,.css" />
+          <textarea id="prompt" rows="1" placeholder="Describe a task, drop/paste images or PDF/Office files, @ for mentions, or / for commands..."></textarea>
           <div id="approval-popover" class="approval-popover" role="menu" aria-label="Approval mode">
             <button class="approval-opt" data-approval-mode="ask" type="button">
               <span class="approval-opt-title">Genehmigung fragen</span>
@@ -1167,6 +1269,9 @@
             <div class="composer-bar-left" style="gap:4px;">
               <button id="attach-mention" class="btn ghost icon-only" type="button" title="Mention @file, @skill or @session">
                 <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              </button>
+              <button id="attach-file-btn" class="btn ghost icon-only" type="button" title="Datei anhängen (Bild, PDF, DOCX, XLSX, PPTX, Audio/Video — auch Drag-&-Drop & Strg+V)">
+                <svg viewBox="0 0 24 24"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
               </button>
               <button id="approval-mode-btn" class="approval-chip mode-ask" type="button" title="Genehmigungsmodus umschalten">
                 <svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
@@ -2789,7 +2894,8 @@ $("chat-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const input = $("prompt");
   const text = input.value.trim();
-  if (!text) return;
+  const sentAttachments = pendingAttachments.slice();
+  if (!text && sentAttachments.length === 0) return;
   if (busy && currentId) {
     input.value = "";
     autoSizePrompt();
@@ -2799,7 +2905,7 @@ $("chat-form").addEventListener("submit", async (ev) => {
     if (res.ok) addSteerCard({ from: "you (live)", text });
     return;
   }
-  if (text.startsWith("/") && handleWebSlash(text)) {
+  if (text.startsWith("/") && sentAttachments.length === 0 && handleWebSlash(text)) {
     input.value = "";
     autoSizePrompt();
     return;
@@ -2807,8 +2913,13 @@ $("chat-form").addEventListener("submit", async (ev) => {
   if (busy) return;
   if (!currentId) await newSession();
   input.value = "";
+  pendingAttachments = [];
+  renderAttachmentPreviewBar();
   autoSizePrompt();
-  addMsg("user", text);
+  const userMsgEl = addMsg("user", text || "Angehängte Datei(en) analysieren");
+  if (sentAttachments.length > 0 && userMsgEl) {
+    renderMessageAttachmentCards(userMsgEl, sentAttachments);
+  }
   busy = true;
   $("send").title = "Live steuern";
   $("send").setAttribute("aria-label", "Steer running agent");
@@ -2848,7 +2959,16 @@ $("chat-form").addEventListener("submit", async (ev) => {
 
   try {
     const res = await fetch("/api/sessions/" + encodeURIComponent(currentId) + "/chat", {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }),
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        text,
+        attachments: sentAttachments.map((a) => ({
+          id: a.id,
+          filename: a.filename,
+          mime_type: a.mime_type,
+        })),
+      }),
     });
     if (!res.ok || !res.body) { addMsg("system", "HTTP " + res.status); return; }
     const reader = res.body.getReader();
@@ -6651,6 +6771,142 @@ document.addEventListener("keydown", (ev) => {
 });
 loadModelsHeader();
 loadProviders();
+// ---- Multimodal Attachment Upload (Drag-&-Drop, Picker, Strg+V Paste) ----
+let pendingAttachments = [];
+
+function formatBytesHuman(n) {
+  if (!n || n < 1024) return (n || 0) + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+  return (n / (1024 * 1024)).toFixed(1) + " MB";
+}
+
+function renderAttachmentPreviewBar() {
+  const bar = $("attach-preview-bar");
+  if (!bar) return;
+  bar.innerHTML = "";
+  if (pendingAttachments.length === 0) {
+    bar.classList.remove("has-items");
+    return;
+  }
+  bar.classList.add("has-items");
+  pendingAttachments.forEach((att, idx) => {
+    const chip = document.createElement("div");
+    chip.className = "attach-chip";
+    if (att.preview_kind === "image" && att.download_url) {
+      const img = document.createElement("img");
+      img.src = att.download_url;
+      img.alt = att.filename;
+      chip.appendChild(img);
+    }
+    const meta = document.createElement("div");
+    meta.className = "attach-chip-meta";
+    const nm = document.createElement("span");
+    nm.className = "attach-chip-name";
+    nm.textContent = att.filename;
+    const sz = document.createElement("span");
+    sz.className = "attach-chip-size";
+    sz.textContent = (att.preview_kind || "file").toUpperCase() + " · " + formatBytesHuman(att.size_bytes);
+    meta.appendChild(nm);
+    meta.appendChild(sz);
+    chip.appendChild(meta);
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.className = "attach-chip-rm";
+    rm.title = "Anhang entfernen";
+    rm.textContent = "×";
+    rm.addEventListener("click", () => {
+      pendingAttachments.splice(idx, 1);
+      renderAttachmentPreviewBar();
+    });
+    chip.appendChild(rm);
+    bar.appendChild(chip);
+  });
+}
+
+function renderMessageAttachmentCards(msgNode, atts) {
+  const wrap = document.createElement("div");
+  wrap.className = "msg-attachments";
+  for (const att of atts) {
+    const link = document.createElement("a");
+    link.className = "msg-attach-card";
+    link.href = att.download_url;
+    link.target = "_blank";
+    link.rel = "noopener";
+    if (att.preview_kind === "image") {
+      const img = document.createElement("img");
+      img.className = "msg-attach-thumb";
+      img.src = att.download_url;
+      img.alt = att.filename;
+      link.appendChild(img);
+    } else {
+      const badge = document.createElement("span");
+      badge.className = "attach-badge";
+      badge.textContent = att.preview_kind || "file";
+      const lbl = document.createElement("span");
+      lbl.textContent = att.filename + " (" + formatBytesHuman(att.size_bytes) + ")";
+      link.appendChild(badge);
+      link.appendChild(lbl);
+    }
+    wrap.appendChild(link);
+  }
+  msgNode.prepend(wrap);
+}
+
+async function uploadBrowserFiles(fileList) {
+  for (const file of Array.from(fileList || [])) {
+    if (!file || file.size === 0) continue;
+    const dataUrl = await new Promise((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(String(fr.result || ""));
+      fr.onerror = () => reject(fr.error);
+      fr.readAsDataURL(file);
+    }).catch(() => null);
+    if (!dataUrl) continue;
+    const comma = dataUrl.indexOf(",");
+    const b64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+    const res = await fetch("/api/attachments", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        filename: file.name || "pasted-file",
+        mime_type: file.type || "",
+        data_base64: b64,
+      }),
+    }).catch(() => null);
+    if (res && res.ok) {
+      const meta = await res.json();
+      pendingAttachments.push(meta);
+      renderAttachmentPreviewBar();
+    }
+  }
+}
+
+$("attach-file-btn")?.addEventListener("click", () => $("file-upload-input")?.click());
+$("file-upload-input")?.addEventListener("change", (ev) => {
+  uploadBrowserFiles(ev.target.files);
+  ev.target.value = "";
+});
+$("prompt")?.addEventListener("paste", (ev) => {
+  const files = ev.clipboardData?.files;
+  if (files && files.length > 0) {
+    ev.preventDefault();
+    uploadBrowserFiles(files);
+  }
+});
+const composerForm = $("chat-form");
+if (composerForm) {
+  composerForm.addEventListener("dragover", (ev) => {
+    ev.preventDefault();
+    composerForm.classList.add("drag-over");
+  });
+  composerForm.addEventListener("dragleave", () => composerForm.classList.remove("drag-over"));
+  composerForm.addEventListener("drop", (ev) => {
+    ev.preventDefault();
+    composerForm.classList.remove("drag-over");
+    if (ev.dataTransfer?.files?.length) uploadBrowserFiles(ev.dataTransfer.files);
+  });
+}
+
 loadSessions();
 loadMentions();
 pollBackground();

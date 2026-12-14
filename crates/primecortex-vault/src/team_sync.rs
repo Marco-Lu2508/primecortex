@@ -16,6 +16,41 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// Lifecycle state of a shared team knowledge entry.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamKnowledgeStatus {
+    /// Current live operational truth / active runbook.
+    #[default]
+    Active,
+    /// Historical incident / issue that was resolved (kept for troubleshooting reference, clearly flagged).
+    Resolved,
+    /// Outdated entry replaced by a newer entry (excluded from default current-state recall).
+    Superseded,
+}
+
+impl TeamKnowledgeStatus {
+    /// Parse a user-supplied status string (`active` | `resolved` | `superseded`).
+    #[must_use]
+    pub fn parse_lossy(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "active" => Some(Self::Active),
+            "resolved" => Some(Self::Resolved),
+            "superseded" => Some(Self::Superseded),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Resolved => "resolved",
+            Self::Superseded => "superseded",
+        }
+    }
+}
+
 /// One synchronized team knowledge entry (e.g. a switch/VLAN change, incident note, or learned solution).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TeamKnowledgeEntry {
@@ -30,6 +65,159 @@ pub struct TeamKnowledgeEntry {
     pub node_id: String,
     pub updated_at_unix: i64,
     pub sha256: String,
+    /// Lifecycle state (`active`, `resolved`, or `superseded`).
+    #[serde(default)]
+    pub status: TeamKnowledgeStatus,
+    /// Optional unix timestamp when a human/agent last verified this entry is accurate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at_unix: Option<i64>,
+    /// Optional entry id that replaced this one when `status == Superseded`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+}
+
+/// Pre-share secret scanner: detects private keys, API keys, Bearer/JWT tokens, and obvious
+/// hardcoded password/secret assignments before content can leave a local node or enter shared
+/// team storage. Returns a short reason string if blocked.
+#[must_use]
+pub fn scan_for_secrets(text: &str) -> Option<&'static str> {
+    if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
+        return Some("PEM private key block detected");
+    }
+    // High-confidence vendor API key / token prefixes
+    const PREFIXES: &[(&str, &str)] = &[
+        ("sk-proj-", "OpenAI project API key detected"),
+        ("sk-ant-", "Anthropic API key detected"),
+        ("sk_live_", "Stripe live secret key detected"),
+        ("rk_live_", "Stripe restricted live key detected"),
+        ("ghp_", "GitHub personal access token detected"),
+        ("gho_", "GitHub OAuth token detected"),
+        ("ghs_", "GitHub server token detected"),
+        ("github_pat_", "GitHub fine-grained PAT detected"),
+        ("glpat-", "GitLab personal access token detected"),
+        ("xoxb-", "Slack bot token detected"),
+        ("xoxp-", "Slack user token detected"),
+        ("xoxa-", "Slack app token detected"),
+        ("xoxr-", "Slack refresh token detected"),
+        ("AIza", "Google API key detected"),
+        ("AKIA", "AWS access key id detected"),
+        ("ASIA", "AWS temporary access key id detected"),
+        ("SG.", "SendGrid API key detected"),
+        ("npm_", "npm access token detected"),
+    ];
+    for &(prefix, reason) in PREFIXES {
+        for (idx, _) in text.match_indices(prefix) {
+            let after = &text[idx + prefix.len()..];
+            let token_len = after
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-' | b'.'))
+                .count();
+            // Avoid short false positives like "AKIA" in prose or "SG." in "SG.1"
+            let min_len = match prefix {
+                "AKIA" | "ASIA" => 16,
+                "AIza" => 30,
+                "SG." => 20,
+                _ => 12,
+            };
+            let prev_ok = idx == 0 || !text.as_bytes()[idx - 1].is_ascii_alphanumeric();
+            if prev_ok && token_len >= min_len {
+                return Some(reason);
+            }
+        }
+    }
+    // Generic OpenAI-style `sk-<>=20 chars>`
+    for (idx, _) in text.match_indices("sk-") {
+        let prev_ok = idx == 0 || !text.as_bytes()[idx - 1].is_ascii_alphanumeric();
+        let after = &text[idx + 3..];
+        let token_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-'))
+            .count();
+        if prev_ok && token_len >= 20 {
+            return Some("API secret key (`sk-...`) detected");
+        }
+    }
+    // JWT (`eyJ... . eyJ... . ...`) or `Bearer <long-token>`
+    for tok in text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';')) {
+        let trimmed = tok.trim();
+        if trimmed.starts_with("eyJ") {
+            let parts: Vec<&str> = trimmed.split('.').collect();
+            if parts.len() == 3
+                && parts[0].len() >= 10
+                && parts[1].len() >= 10
+                && parts[2].len() >= 10
+                && parts.iter().all(|p| {
+                    p.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                })
+            {
+                return Some("JWT token detected");
+            }
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    if let Some(pos) = lower.find("bearer ") {
+        let rest = text[pos + 7..].trim_start();
+        let tlen = rest
+            .bytes()
+            .take_while(|b| {
+                b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'-' | b'_' | b'+' | b'/' | b'=')
+            })
+            .count();
+        let sample = &rest[..tlen].to_ascii_lowercase();
+        let is_placeholder = sample.is_empty()
+            || sample.starts_with("${")
+            || sample.contains("your_")
+            || sample.contains("example")
+            || sample.contains("placeholder")
+            || sample.contains("redacted")
+            || sample.starts_with('<');
+        if tlen >= 20 && !is_placeholder {
+            return Some("Bearer authorization token detected");
+        }
+    }
+    // Obvious hardcoded credential assignments (`password = ...`, `api_key: ...`, `client_secret=...`)
+    for line in text.lines() {
+        let l = line.trim();
+        let ll = l.to_ascii_lowercase();
+        for kw in [
+            "password",
+            "passwd",
+            "api_key",
+            "apikey",
+            "client_secret",
+            "access_token",
+            "refresh_token",
+            "private_key",
+            "secret_key",
+        ] {
+            if let Some(kpos) = ll.find(kw) {
+                let after = l[kpos + kw.len()..].trim_start();
+                let sep = after.starts_with('=') || after.starts_with(':');
+                if !sep {
+                    continue;
+                }
+                let val = after[1..]
+                    .trim_start()
+                    .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';'));
+                let vlow = val.to_ascii_lowercase();
+                let placeholder = val.len() < 8
+                    || val.starts_with("${")
+                    || val.starts_with('$')
+                    || val.starts_with('<')
+                    || val.contains("redacted")
+                    || val.contains("changeme")
+                    || val.contains("example")
+                    || val.contains("placeholder")
+                    || val.contains("your_")
+                    || val.chars().all(|c| c == '*' || c == '•' || c == 'x');
+                if !placeholder && !vlow.starts_with("env:") && !val.contains(' ') {
+                    return Some("hardcoded password/secret assignment detected");
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Persisted configuration for team knowledge synchronization (`<data_dir>/team-sync.json`).
@@ -260,6 +448,7 @@ impl TeamSyncStore {
     }
 
     /// Publish a new or updated team knowledge entry locally (and mirror into the local vault).
+    /// Blocks automatically if `title` or `body` contains a detected secret/credential.
     pub fn publish_local(
         &self,
         title: &str,
@@ -268,12 +457,42 @@ impl TeamSyncStore {
         tags: Vec<String>,
         explicit_author: Option<&str>,
     ) -> Result<TeamKnowledgeEntry> {
+        self.publish_local_with_meta(
+            title,
+            topic,
+            body,
+            tags,
+            explicit_author,
+            TeamKnowledgeStatus::Active,
+            None,
+            None,
+        )
+    }
+
+    /// Publish with explicit lifecycle status, optional verification timestamp, and `superseded_by`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_local_with_meta(
+        &self,
+        title: &str,
+        topic: &str,
+        body: &str,
+        tags: Vec<String>,
+        explicit_author: Option<&str>,
+        status: TeamKnowledgeStatus,
+        verified_at_unix: Option<i64>,
+        superseded_by: Option<String>,
+    ) -> Result<TeamKnowledgeEntry> {
         let title = title.trim();
         let body = body.trim();
         if title.is_empty() || body.is_empty() {
             return Err(PrimeCortexError::InvalidInput(
                 "team knowledge requires non-empty `title` and `body`".into(),
             ));
+        }
+        if let Some(reason) = scan_for_secrets(title).or_else(|| scan_for_secrets(body)) {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "blocked team share: {reason} — remove credentials or use ${{ENV_VAR}} placeholders before sharing"
+            )));
         }
         let topic = if topic.trim().is_empty() {
             "general"
@@ -290,7 +509,10 @@ impl TeamSyncStore {
         let id = format!("{topic}/{slug}");
         let path = format!("notes/team/{topic}/{slug}.md");
         let now = chrono::Utc::now().timestamp();
-        let sha256 = sha256_hex(&format!("{title}\n{topic}\n{body}\n{author}"));
+        let sha256 = sha256_hex(&format!(
+            "{title}\n{topic}\n{body}\n{author}\n{}",
+            status.as_str()
+        ));
         let entry = TeamKnowledgeEntry {
             id: id.clone(),
             path,
@@ -302,17 +524,83 @@ impl TeamSyncStore {
             node_id: cfg.node_id,
             updated_at_unix: now,
             sha256,
+            status,
+            verified_at_unix,
+            superseded_by,
         };
         self.ingest_entries(std::slice::from_ref(&entry))?;
         Ok(entry)
     }
 
+    /// Update lifecycle status (`active` | `resolved` | `superseded`) of an existing entry.
+    pub fn set_status(
+        &self,
+        id: &str,
+        status: TeamKnowledgeStatus,
+        superseded_by: Option<String>,
+    ) -> Result<TeamKnowledgeEntry> {
+        let updated = {
+            let mut map = self
+                .entries
+                .lock()
+                .map_err(|_| PrimeCortexError::Storage("team entries lock poisoned".into()))?;
+            let entry = map.get_mut(id).ok_or_else(|| {
+                PrimeCortexError::InvalidInput(format!("team entry '{id}' not found"))
+            })?;
+            entry.status = status;
+            entry.superseded_by = superseded_by.filter(|s| !s.trim().is_empty());
+            entry.updated_at_unix = chrono::Utc::now()
+                .timestamp()
+                .max(entry.updated_at_unix + 1);
+            entry.sha256 = sha256_hex(&format!(
+                "{}\n{}\n{}\n{}\n{}",
+                entry.title,
+                entry.topic,
+                entry.body,
+                entry.author,
+                entry.status.as_str()
+            ));
+            let clone = entry.clone();
+            self.save_entries_locked(&map)?;
+            clone
+        };
+        Ok(updated)
+    }
+
+    /// Stamp `verified_at_unix` to the current time for an existing entry.
+    pub fn verify_entry(&self, id: &str) -> Result<TeamKnowledgeEntry> {
+        let mut map = self
+            .entries
+            .lock()
+            .map_err(|_| PrimeCortexError::Storage("team entries lock poisoned".into()))?;
+        let entry = map.get_mut(id).ok_or_else(|| {
+            PrimeCortexError::InvalidInput(format!("team entry '{id}' not found"))
+        })?;
+        let now = chrono::Utc::now().timestamp();
+        entry.verified_at_unix = Some(now);
+        entry.updated_at_unix = now.max(entry.updated_at_unix + 1);
+        let clone = entry.clone();
+        self.save_entries_locked(&map)?;
+        Ok(clone)
+    }
+
     /// Merge remote or local entries (Last-Write-Wins by `updated_at_unix`, deduplicated by `sha256`).
+    /// Rejects any entry containing detected secrets before persisting or mirroring.
     /// Returns the newly accepted/updated entries so callers can trigger proactive notifications!
     pub fn ingest_entries(
         &self,
         incoming: &[TeamKnowledgeEntry],
     ) -> Result<Vec<TeamKnowledgeEntry>> {
+        for item in incoming {
+            if let Some(reason) =
+                scan_for_secrets(&item.title).or_else(|| scan_for_secrets(&item.body))
+            {
+                return Err(PrimeCortexError::InvalidInput(format!(
+                    "blocked team knowledge entry '{}': {reason}",
+                    item.id
+                )));
+            }
+        }
         let mut accepted = Vec::new();
         {
             let mut map = self
@@ -382,6 +670,7 @@ impl TeamSyncStore {
     }
 
     /// Search team entries by keyword across title, topic, body, tags, and author.
+    /// Excludes `Superseded` entries by default so outdated state is never presented as current.
     #[must_use]
     pub fn search(
         &self,
@@ -389,21 +678,39 @@ impl TeamSyncStore {
         topic: Option<&str>,
         limit: usize,
     ) -> Vec<TeamKnowledgeEntry> {
+        self.search_with_options(query, topic, limit, false)
+    }
+
+    /// Search team entries with optional inclusion of `Superseded` historical entries.
+    #[must_use]
+    pub fn search_with_options(
+        &self,
+        query: &str,
+        topic: Option<&str>,
+        limit: usize,
+        include_superseded: bool,
+    ) -> Vec<TeamKnowledgeEntry> {
         let tokens: Vec<String> = query
             .to_lowercase()
             .split(|c: char| !c.is_alphanumeric())
             .filter(|s| s.len() >= 2)
             .map(ToOwned::to_owned)
             .collect();
-        let mut scored: Vec<(usize, TeamKnowledgeEntry)> = self
+        let mut scored: Vec<(usize, u8, TeamKnowledgeEntry)> = self
             .entries
             .lock()
             .map(|g| {
                 g.values()
+                    .filter(|e| include_superseded || e.status != TeamKnowledgeStatus::Superseded)
                     .filter(|e| topic.is_none_or(|t| e.topic.eq_ignore_ascii_case(t)))
                     .filter_map(|e| {
+                        let status_rank = match e.status {
+                            TeamKnowledgeStatus::Active => 2,
+                            TeamKnowledgeStatus::Resolved => 1,
+                            TeamKnowledgeStatus::Superseded => 0,
+                        };
                         if tokens.is_empty() {
-                            return Some((1, e.clone()));
+                            return Some((1, status_rank, e.clone()));
                         }
                         let hay = format!(
                             "{} {} {} {} {}",
@@ -416,7 +723,7 @@ impl TeamSyncStore {
                         .to_lowercase();
                         let hits = tokens.iter().filter(|t| hay.contains(t.as_str())).count();
                         if hits > 0 {
-                            Some((hits, e.clone()))
+                            Some((hits, status_rank, e.clone()))
                         } else {
                             None
                         }
@@ -426,12 +733,13 @@ impl TeamSyncStore {
             .unwrap_or_default();
         scored.sort_by(|a, b| {
             b.0.cmp(&a.0)
-                .then_with(|| b.1.updated_at_unix.cmp(&a.1.updated_at_unix))
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.updated_at_unix.cmp(&a.2.updated_at_unix))
         });
         scored
             .into_iter()
             .take(limit.clamp(1, 50))
-            .map(|(_, e)| e)
+            .map(|(_, _, e)| e)
             .collect()
     }
 
@@ -654,7 +962,8 @@ impl Tool for TeamRecallTool {
                 "properties": {
                     "query": { "type": "string", "description": "Search keywords (e.g. 'SW-01 VLAN', 'proxmox backup')." },
                     "topic": { "type": "string", "description": "Optional category filter." },
-                    "limit": { "type": "integer", "description": "Max results (default 10)." }
+                    "limit": { "type": "integer", "description": "Max results (default 10)." },
+                    "include_superseded": { "type": "boolean", "description": "Include historical superseded entries (default false)." }
                 },
                 "required": ["query"]
             }),
@@ -674,12 +983,35 @@ impl Tool for TeamRecallTool {
             .and_then(|v| v.as_u64())
             .and_then(|n| usize::try_from(n).ok())
             .unwrap_or(10);
+        let include_superseded = arguments
+            .get("include_superseded")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         // Pull latest updates from Hub/Peers before answering if configured.
         let _ = self.store.sync_with_peers().await;
-        let hits = self.store.search(query, topic, limit);
+        let hits = self
+            .store
+            .search_with_options(query, topic, limit, include_superseded);
+        let annotated: Vec<serde_json::Value> = hits
+            .iter()
+            .map(|e| {
+                let mut v = serde_json::to_value(e).unwrap_or_default();
+                let note = match e.status {
+                    TeamKnowledgeStatus::Active => "current active state",
+                    TeamKnowledgeStatus::Resolved => {
+                        "HISTORICAL RESOLVED INCIDENT (previously solved issue, not active state)"
+                    }
+                    TeamKnowledgeStatus::Superseded => {
+                        "SUPERSEDED (outdated — do not treat as current state)"
+                    }
+                };
+                v["lifecycle_note"] = serde_json::json!(note);
+                v
+            })
+            .collect();
         Ok(ToolOutput::ok(serde_json::json!({
-            "count": hits.len(),
-            "entries": hits,
+            "count": annotated.len(),
+            "entries": annotated,
         })))
     }
 }
@@ -786,5 +1118,143 @@ mod tests {
         assert!(!vhits.is_empty(), "mirrored into local vault BM25");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn secret_blocker_rejects_keys_tokens_jwts_and_passwords_but_allows_placeholders() {
+        let dir = std::env::temp_dir().join(format!("pc-team-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = TeamSyncStore::open(&dir, None).expect("open");
+
+        let bad_cases = [
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
+            "Use key sk-proj-abcdefghijklmnopqrstuvwxyz123456 for prod",
+            "GitHub token ghp_1234567890abcdefghijklmnop",
+            "AWS key AKIAIOSFODNN7EXAMPLE999",
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+            "db_password = SuperSecretProdPassword99!",
+        ];
+        for sample in bad_cases {
+            assert!(
+                scan_for_secrets(sample).is_some(),
+                "expected secret scan to block: {sample}"
+            );
+            let err = store
+                .publish_local("Bad Note", "infra", sample, vec![], None)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("blocked team share"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // Safe placeholders & normal infra notes MUST pass!
+        let ok = store.publish_local(
+            "Safe Runbook",
+            "infra",
+            "Set api_key = ${PROD_API_KEY} and Authorization: Bearer ${TOKEN_VAR}. Switch SW-01 VLAN 40.",
+            vec!["runbook".into()],
+            None,
+        );
+        assert!(ok.is_ok(), "safe placeholder note should pass: {ok:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn team_sync_token_verification_dedup_lww_and_status_lifecycle() {
+        let dir = std::env::temp_dir().join(format!("pc-team-life-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = TeamSyncStore::open(&dir, None).expect("open");
+
+        // Token check: open when unset, enforced when configured
+        assert!(store.verify_token(None));
+        store
+            .update_config(
+                None,
+                None,
+                None,
+                None,
+                Some("shared-team-tok-99".into()),
+                None,
+            )
+            .expect("set tok");
+        assert!(!store.verify_token(None));
+        assert!(!store.verify_token(Some("wrong")));
+        assert!(store.verify_token(Some("shared-team-tok-99")));
+
+        // Lifecycle: Active, Resolved, Superseded
+        let old = store
+            .publish_local(
+                "Switch SW-01 VLAN 10",
+                "network",
+                "Legacy VLAN 10 config",
+                vec![],
+                None,
+            )
+            .expect("old");
+        let cur = store
+            .publish_local(
+                "Switch SW-01 VLAN 40",
+                "network",
+                "Current VLAN 40 config",
+                vec![],
+                None,
+            )
+            .expect("cur");
+        let inc = store
+            .publish_local_with_meta(
+                "Switch SW-01 Link Flap",
+                "incident",
+                "SFP module replaced, SW-01 link stable again.",
+                vec!["incident".into()],
+                None,
+                TeamKnowledgeStatus::Resolved,
+                None,
+                None,
+            )
+            .expect("inc");
+
+        // Mark old as superseded by cur, verify cur
+        let sup = store
+            .set_status(
+                &old.id,
+                TeamKnowledgeStatus::Superseded,
+                Some(cur.id.clone()),
+            )
+            .expect("supersede");
+        assert_eq!(sup.status, TeamKnowledgeStatus::Superseded);
+        assert_eq!(sup.superseded_by.as_deref(), Some(cur.id.as_str()));
+
+        let ver = store.verify_entry(&cur.id).expect("verify");
+        assert!(ver.verified_at_unix.is_some());
+
+        // Default recall excludes Superseded, ranks Active above Resolved!
+        let default_hits = store.search("SW-01", None, 10);
+        assert_eq!(default_hits.len(), 2);
+        assert_eq!(default_hits[0].id, cur.id);
+        assert_eq!(default_hits[0].status, TeamKnowledgeStatus::Active);
+        assert_eq!(default_hits[1].id, inc.id);
+        assert_eq!(default_hits[1].status, TeamKnowledgeStatus::Resolved);
+
+        // Opt-in `include_superseded` returns all 3
+        let all_hits = store.search_with_options("SW-01", None, 10, true);
+        assert_eq!(all_hits.len(), 3);
+
+        // LWW conflict & dedup: identical entry ignored, older timestamp ignored, newer wins
+        let dup = store
+            .ingest_entries(std::slice::from_ref(&ver))
+            .expect("dup");
+        assert!(dup.is_empty());
+        let mut stale = ver.clone();
+        stale.updated_at_unix -= 100;
+        stale.body = "Stale overwrite".into();
+        assert!(store.ingest_entries(&[stale]).expect("stale").is_empty());
+        let mut newer = ver;
+        newer.updated_at_unix += 50;
+        newer.body = "Verified VLAN 40 trunk".into();
+        newer.sha256 = sha256_hex("newer-v2");
+        assert_eq!(store.ingest_entries(&[newer]).expect("newer").len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

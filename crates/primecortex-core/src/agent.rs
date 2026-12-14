@@ -4474,6 +4474,22 @@ impl Agent {
         ctx: &ToolContext,
         cancel: CancellationToken,
     ) -> Result<TurnOutcome> {
+        self.run_turn_cancellable_with_media(history, user_text, Vec::new(), ctx, cancel)
+            .await
+    }
+
+    /// Run one cancellable user turn that may also carry routed multimodal
+    /// parts (`ContentPart::Media` or extracted document text) alongside the
+    /// user's prompt. When `extra_parts` is empty, behaves identically to
+    /// [`Agent::run_turn_cancellable`] (zero solo token overhead).
+    pub async fn run_turn_cancellable_with_media(
+        &self,
+        history: &mut Vec<Message>,
+        user_text: impl Into<String>,
+        extra_parts: Vec<ContentPart>,
+        ctx: &ToolContext,
+        cancel: CancellationToken,
+    ) -> Result<TurnOutcome> {
         // Session-start context (SOUL.md first) + personality prefix
         // shape the system prompt for this turn; `@`-references in the
         // user text expand inline before the model sees them. Both are
@@ -4487,7 +4503,16 @@ impl Agent {
         );
         let expanded = crate::context::expand_at_references(&user_text, &ctx.cwd, None).await;
         let turn_user_text = expanded.clone();
-        history.push(Message::user(expanded));
+        if extra_parts.is_empty() {
+            history.push(Message::user(expanded));
+        } else {
+            let mut parts = Vec::with_capacity(1 + extra_parts.len());
+            if !expanded.is_empty() {
+                parts.push(ContentPart::Text { text: expanded });
+            }
+            parts.extend(extra_parts);
+            history.push(Message::user_with_parts(parts));
+        }
         // Lethal-trifecta provenance for this turn (guardrails.rs):
         // seeded from the history just extended (user session history
         // = private; prior untrusted tool results stay untrusted) and

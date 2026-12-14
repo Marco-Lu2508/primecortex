@@ -1173,26 +1173,33 @@ impl ProvidersConfig {
     }
 
     /// Effective API key for `spec` (saved entry wins over env vars).
+    /// Supports `${ENV_VAR}` and `${ENV_VAR:-default}` templating so shared configs
+    /// never need plaintext secrets.
     #[must_use]
     pub fn effective_key(&self, spec: &ProviderSpec) -> Option<String> {
         if let Some(saved) = self.providers.get(spec.id)
             && !saved.api_key.trim().is_empty()
         {
-            return Some(saved.api_key.clone());
+            let expanded = crate::env_template::expand_env_templates_lossy(&saved.api_key);
+            if !expanded.trim().is_empty() {
+                return Some(expanded);
+            }
         }
         env_var_nonempty(spec.env_var)
             .or_else(|| spec.alt_env_vars.iter().find_map(|v| env_var_nonempty(v)))
     }
 
-    /// Effective base URL for `spec`.
+    /// Effective base URL for `spec` (expands `${ENV_VAR}` templates if present).
     #[must_use]
     pub fn effective_base_url(&self, spec: &ProviderSpec) -> String {
-        self.providers
+        let raw = self
+            .providers
             .get(spec.id)
             .and_then(|s| s.base_url.as_ref())
             .filter(|u| !u.trim().is_empty())
             .cloned()
-            .unwrap_or_else(|| spec.base_url.to_owned())
+            .unwrap_or_else(|| spec.base_url.to_owned());
+        crate::env_template::expand_env_templates_lossy(&raw)
     }
 
     /// Effective default model for `spec`.
@@ -1280,7 +1287,12 @@ impl ProvidersConfig {
                     .filter(|m| !m.is_empty())
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(|| self.effective_model(spec));
-                return Some((spec, saved.api_key.clone(), base_url, model));
+                return Some((
+                    spec,
+                    crate::env_template::expand_env_templates_lossy(&saved.api_key),
+                    base_url,
+                    model,
+                ));
             }
         }
         None
@@ -1303,8 +1315,8 @@ impl ProvidersConfig {
                     id: custom.id.clone(),
                     name: custom.name.clone(),
                     wire: custom.wire,
-                    api_key: custom.api_key.clone(),
-                    base_url: custom.base_url.clone(),
+                    api_key: crate::env_template::expand_env_templates_lossy(&custom.api_key),
+                    base_url: crate::env_template::expand_env_templates_lossy(&custom.base_url),
                     model,
                     region: None,
                     is_custom: true,

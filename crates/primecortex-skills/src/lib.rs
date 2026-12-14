@@ -26,6 +26,7 @@ pub use lifecycle::{
     PROMOTION_THRESHOLD, extract_candidate, extract_candidate_model_assisted, promote_if_better,
 };
 pub use registry::{
-    SkillRegistry, TURN_SKILLS_FULL_TEXT_THRESHOLD, TURN_SKILLS_MAX_CHARS, cosine_similarity,
-    keyword_score, render_turn_skills, skill_applies_to,
+    SKILL_SUBFILE_DIRS, SkillLayer, SkillRegistry, TURN_SKILLS_FULL_TEXT_THRESHOLD,
+    TURN_SKILLS_MAX_CHARS, cosine_similarity, keyword_score, render_turn_skills,
+    scan_skill_for_secrets, skill_applies_to,
 };

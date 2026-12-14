@@ -322,4 +322,35 @@ mod tests {
         assert_eq!(reloaded.unread_count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn inbox_rejects_empty_inputs_and_supports_mark_all_read_and_delete() {
+        let store = InboxStore::in_memory();
+        assert!(store.push("", "body", "info", "agent", None, None).is_err());
+        assert!(
+            store
+                .push("title", "   ", "info", "agent", None, None)
+                .is_err()
+        );
+
+        let m1 = store
+            .push("A", "Body A", "urgent", "watcher", None, None)
+            .expect("m1");
+        let m2 = store
+            .push("B", "Body B", "unknown-prio", "team", None, None)
+            .expect("m2");
+        assert_eq!(m1.priority, "urgent");
+        assert_eq!(m2.priority, "info");
+        assert_eq!(store.unread_count(), 2);
+
+        let marked = store.mark_all_read().expect("mark all");
+        assert_eq!(marked, 2);
+        assert_eq!(store.unread_count(), 0);
+        assert!(store.list(true).is_empty());
+        assert_eq!(store.list(false).len(), 2);
+
+        assert!(store.delete(&m1.id).expect("del"));
+        assert!(!store.delete("nonexistent").expect("del missing"));
+        assert_eq!(store.list(false).len(), 1);
+    }
 }

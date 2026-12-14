@@ -307,10 +307,41 @@ fn message_to_wire(m: &Message) -> serde_json::Value {
     };
     let mut tool_calls: Vec<serde_json::Value> = Vec::new();
     let mut text = String::new();
+    let mut media_parts: Vec<serde_json::Value> = Vec::new();
     let mut tool_call_id: Option<String> = None;
     for part in &m.content {
         match part {
             ContentPart::Text { text: t } => text.push_str(t),
+            ContentPart::Media {
+                mime_type,
+                data_base64,
+                ..
+            } => {
+                if mime_type.starts_with("image/") {
+                    media_parts.push(serde_json::json!({
+                        "type": "image_url",
+                        "image_url": {
+                            "url": format!("data:{mime_type};base64,{data_base64}")
+                        }
+                    }));
+                } else if mime_type == "audio/wav"
+                    || mime_type == "audio/mpeg"
+                    || mime_type == "audio/mp3"
+                {
+                    let fmt = if mime_type.contains("wav") {
+                        "wav"
+                    } else {
+                        "mp3"
+                    };
+                    media_parts.push(serde_json::json!({
+                        "type": "input_audio",
+                        "input_audio": {
+                            "data": data_base64,
+                            "format": fmt
+                        }
+                    }));
+                }
+            }
             ContentPart::ToolCall {
                 id,
                 name,
@@ -339,7 +370,16 @@ fn message_to_wire(m: &Message) -> serde_json::Value {
             "content": text,
         });
     }
-    let mut v = serde_json::json!({"role": role, "content": text});
+    let mut v = if media_parts.is_empty() {
+        serde_json::json!({"role": role, "content": text})
+    } else {
+        let mut parts = Vec::with_capacity(media_parts.len() + 1);
+        if !text.is_empty() {
+            parts.push(serde_json::json!({"type": "text", "text": text}));
+        }
+        parts.extend(media_parts);
+        serde_json::json!({"role": role, "content": parts})
+    };
     if !tool_calls.is_empty() {
         v["tool_calls"] = serde_json::json!(tool_calls);
     }

@@ -341,6 +341,18 @@ impl RemoteHub {
 // Turn runner seam
 // ---------------------------------------------------------------------------
 
+/// Attachment descriptor passed from the Web UI into a chat turn.
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+pub struct WebAttachmentInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub filename: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub data_base64: Option<String>,
+}
+
 /// Runs one user turn against a session history and streams the
 /// observable events (text deltas, tool boundaries, approval asks)
 /// to `tx`. The production implementation drives the real
@@ -361,6 +373,23 @@ pub trait TurnRunner: Send + Sync {
         cwd: &'a str,
         persist: bool,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<TurnOutcome, String>> + Send + 'a>>;
+
+    /// Run one turn carrying optional user attachments (images, PDFs, Office docs, audio/video).
+    /// Default delegates to `run_turn` so test runners stay unchanged.
+    #[allow(clippy::too_many_arguments)]
+    fn run_turn_with_attachments<'a>(
+        &'a self,
+        session_id: SessionId,
+        history: &'a mut Vec<Message>,
+        text: String,
+        _attachments: Vec<WebAttachmentInput>,
+        events: mpsc::Sender<TurnUiEvent>,
+        approvals: Arc<ApprovalHub>,
+        cwd: &'a str,
+        persist: bool,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<TurnOutcome, String>> + Send + 'a>> {
+        self.run_turn(session_id, history, text, events, approvals, cwd, persist)
+    }
 }
 
 /// One UI-visible turn event (serialized as an SSE frame).
@@ -777,8 +806,36 @@ impl TurnRunner for AgentTurnRunner {
         cwd: &'a str,
         persist: bool,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<TurnOutcome, String>> + Send + 'a>> {
+        self.run_turn_with_attachments(
+            session_id,
+            history,
+            text,
+            Vec::new(),
+            events,
+            approvals,
+            cwd,
+            persist,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_turn_with_attachments<'a>(
+        &'a self,
+        session_id: SessionId,
+        history: &'a mut Vec<Message>,
+        text: String,
+        attachments: Vec<WebAttachmentInput>,
+        events: mpsc::Sender<TurnUiEvent>,
+        approvals: Arc<ApprovalHub>,
+        cwd: &'a str,
+        persist: bool,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<TurnOutcome, String>> + Send + 'a>> {
         Box::pin(async move {
             let mut active_provider = Arc::clone(&self.provider);
+            let mut active_wire_slug = "chat_completions".to_owned();
+            let mut active_provider_id = active_provider.slug().to_owned();
+            let mut active_model_id = active_provider.default_model().to_owned();
+            let mut active_modalities: Option<Vec<String>> = None;
             let mut cfg = self.cfg.clone();
             // No artificial short turn cap: let long interactive browser/coding workflows run
             // to completion (loop-guard + stall-detector + live Stop button handle stuck states).
@@ -819,6 +876,25 @@ impl TurnRunner for AgentTurnRunner {
                         &r.id,
                         &r.model,
                     );
+                    active_wire_slug = match r.wire {
+                        primecortex_provider::catalog::WireKind::Gemini => "gemini",
+                        primecortex_provider::catalog::WireKind::Messages => "messages",
+                        primecortex_provider::catalog::WireKind::Responses => "responses",
+                        primecortex_provider::catalog::WireKind::Bedrock => "bedrock",
+                        primecortex_provider::catalog::WireKind::ChatCompletions
+                        | primecortex_provider::catalog::WireKind::Fake => "chat_completions",
+                    }
+                    .to_owned();
+                    active_provider_id = r.id.clone();
+                    active_model_id = r.model.clone();
+                    let mut mods = Vec::new();
+                    if model_info.attachment {
+                        mods.push("image".to_owned());
+                        mods.push("pdf".to_owned());
+                    }
+                    if !mods.is_empty() {
+                        active_modalities = Some(mods);
+                    }
                     let requested_effort = pcfg
                         .reasoning_effort
                         .as_deref()
@@ -864,10 +940,26 @@ impl TurnRunner for AgentTurnRunner {
                 if !addendum.is_empty() {
                     extra_sections.push(addendum);
                 }
-                // Progressive on-demand skill disclosure: inject up to 2 highest-scoring
-                // active skills matching this turn's prompt (zero token cost when irrelevant).
+                // Progressive on-demand layered skill disclosure (personal + optional team + workspace).
+                // Zero extra Turn-1 tokens for solo users when no team/workspace skills exist!
                 let skills_path = dir.join("skills");
-                if let Ok(skill_reg) = primecortex_skills::SkillRegistry::load_dir(&skills_path) {
+                let team_skills_path = std::env::var("PRIMECORTEX_TEAM_SKILLS_DIR")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| {
+                        let d = dir.join("team-skills");
+                        d.is_dir().then_some(d)
+                    });
+                let ws_skills_path = std::path::Path::new(cwd)
+                    .join(".primecortex")
+                    .join("skills");
+                let ws_opt = ws_skills_path.is_dir().then_some(ws_skills_path.as_path());
+                if let Ok(skill_reg) = primecortex_skills::SkillRegistry::load_layered(
+                    &skills_path,
+                    team_skills_path.as_deref(),
+                    ws_opt,
+                ) {
                     let scored: Vec<(primecortex_types::Skill, f32)> = skill_reg
                         .select_for_project(&text, Some(cwd))
                         .into_iter()
@@ -886,6 +978,40 @@ impl TurnRunner for AgentTurnRunner {
                     } else {
                         cfg.system = format!("{}\n\n{combined_extra}", cfg.system);
                     }
+                }
+            }
+            // Route user attachments through capability-driven Pure-Rust multimodal router
+            let mut extra_parts: Vec<primecortex_types::ContentPart> = Vec::new();
+            if !attachments.is_empty() {
+                let wire = primecortex_tools::AttachmentWire::from_slug(
+                    &active_wire_slug,
+                    &active_provider_id,
+                );
+                let caps = primecortex_tools::ModelMediaCapabilities::infer(
+                    wire,
+                    &active_model_id,
+                    active_modalities.as_deref(),
+                );
+                for att in &attachments {
+                    let raw_bytes = if let Some(ref b64) = att.data_base64 {
+                        decode_std_base64(b64).unwrap_or_default()
+                    } else if let Some(ref aid) = att.id
+                        && let Some(dir) = &self.data_dir
+                    {
+                        load_uploaded_attachment_bytes(dir, aid).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    if raw_bytes.is_empty() {
+                        continue;
+                    }
+                    let routed = primecortex_tools::route_attachment(
+                        &att.filename,
+                        &att.mime_type,
+                        &raw_bytes,
+                        &caps,
+                    );
+                    extra_parts.push(routed.part);
                 }
             }
             let mut agent = Agent::new(Arc::clone(&active_provider), Arc::new(turn_tools), cfg);
@@ -942,7 +1068,7 @@ impl TurnRunner for AgentTurnRunner {
                 String::new()
             };
             let res = agent
-                .run_turn_cancellable(history, text, &ctx, cancel_token)
+                .run_turn_cancellable_with_media(history, text, extra_parts, &ctx, cancel_token)
                 .await
                 .map_err(|e| e.to_string());
             if let Some(hub) = &self.remote {
@@ -1682,6 +1808,8 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/inbox/read-all", post(read_all_inbox_handler))
         .route("/api/inbox/{id}/read", post(read_inbox_item_handler))
         .route("/api/inbox/{id}", delete(delete_inbox_item_handler))
+        .route("/api/attachments", post(upload_attachment_handler))
+        .route("/api/attachments/{id}", get(download_attachment_handler))
         .route("/api/team/status", get(team_status_handler))
         .route("/api/team/config", post(team_config_handler))
         .route(
@@ -2330,6 +2458,14 @@ async fn remote_stream(
                 ContentPart::Thinking { text } => {
                     Some(TurnUiEvent::TextDelta(format!("(thinking) {text}")))
                 }
+                ContentPart::Media {
+                    mime_type,
+                    filename,
+                    ..
+                } => Some(TurnUiEvent::TextDelta(format!(
+                    "[attachment: {} ({mime_type})]",
+                    filename.as_deref().unwrap_or("file")
+                ))),
             };
             if let Some(ev) = ev {
                 let _ = tx.try_send(ev);
@@ -2728,7 +2864,184 @@ async fn background_status(State(state): State<Arc<WebState>>) -> Json<serde_jso
 
 #[derive(Deserialize)]
 struct ChatBody {
+    #[serde(default)]
     text: String,
+    #[serde(default)]
+    attachments: Vec<WebAttachmentInput>,
+}
+
+#[derive(Deserialize)]
+struct UploadAttachmentBody {
+    filename: String,
+    #[serde(default)]
+    mime_type: String,
+    data_base64: String,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+struct StoredAttachmentMeta {
+    id: String,
+    filename: String,
+    mime_type: String,
+    size_bytes: usize,
+}
+
+fn is_valid_attachment_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn decode_std_base64(input: &str) -> Result<Vec<u8>, String> {
+    let trimmed = input
+        .split_once(";base64,")
+        .map_or(input, |(_, rhs)| rhs)
+        .trim();
+    let mut out = Vec::with_capacity(trimmed.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in trimmed.bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err("invalid base64 payload".into()),
+        };
+        buf = (buf << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn load_uploaded_attachment_bytes(data_dir: &std::path::Path, id: &str) -> Option<Vec<u8>> {
+    if !is_valid_attachment_id(id) {
+        return None;
+    }
+    std::fs::read(data_dir.join("uploads").join(format!("{id}.bin"))).ok()
+}
+
+async fn upload_attachment_handler(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<UploadAttachmentBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    const MAX_UPLOAD_BYTES: usize = 30 * 1024 * 1024;
+    let dir = state
+        .data_dir
+        .as_ref()
+        .ok_or_else(|| err_json(StatusCode::SERVICE_UNAVAILABLE, "data_dir not configured"))?;
+    let bytes =
+        decode_std_base64(&body.data_base64).map_err(|e| err_json(StatusCode::BAD_REQUEST, &e))?;
+    if bytes.is_empty() {
+        return Err(err_json(StatusCode::BAD_REQUEST, "empty attachment"));
+    }
+    if bytes.len() > MAX_UPLOAD_BYTES {
+        return Err(err_json(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "attachment exceeds 30 MiB upload limit",
+        ));
+    }
+    let clean_name = body
+        .filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("attachment")
+        .trim()
+        .to_owned();
+    let filename = if clean_name.is_empty() {
+        "attachment".to_owned()
+    } else {
+        clean_name
+    };
+    let mime_type = primecortex_tools::canonical_mime(&filename, &body.mime_type);
+    let id = format!("att_{}", uuid::Uuid::new_v4().simple());
+    let uploads_dir = dir.join("uploads");
+    std::fs::create_dir_all(&uploads_dir)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    std::fs::write(uploads_dir.join(format!("{id}.bin")), &bytes)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let meta = StoredAttachmentMeta {
+        id: id.clone(),
+        filename: filename.clone(),
+        mime_type: mime_type.clone(),
+        size_bytes: bytes.len(),
+    };
+    let meta_json = serde_json::to_string(&meta).unwrap_or_default();
+    let _ = std::fs::write(uploads_dir.join(format!("{id}.json")), meta_json);
+    let preview_kind = if mime_type.starts_with("image/") {
+        "image"
+    } else if mime_type == "application/pdf" {
+        "pdf"
+    } else if mime_type.starts_with("audio/") {
+        "audio"
+    } else if mime_type.starts_with("video/") {
+        "video"
+    } else {
+        "document"
+    };
+    Ok(Json(serde_json::json!({
+        "id": id,
+        "filename": filename,
+        "mime_type": mime_type,
+        "size_bytes": bytes.len(),
+        "preview_kind": preview_kind,
+        "download_url": format!("/api/attachments/{id}"),
+    })))
+}
+
+async fn download_attachment_handler(
+    State(state): State<Arc<WebState>>,
+    AxPath(id): AxPath<String>,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    if !is_valid_attachment_id(&id) {
+        return Err(err_json(StatusCode::BAD_REQUEST, "invalid attachment id"));
+    }
+    let dir = state
+        .data_dir
+        .as_ref()
+        .ok_or_else(|| err_json(StatusCode::SERVICE_UNAVAILABLE, "data_dir not configured"))?;
+    let uploads_dir = dir.join("uploads");
+    let bytes = std::fs::read(uploads_dir.join(format!("{id}.bin")))
+        .map_err(|_| err_json(StatusCode::NOT_FOUND, "attachment not found"))?;
+    let meta: StoredAttachmentMeta =
+        std::fs::read_to_string(uploads_dir.join(format!("{id}.json")))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(StoredAttachmentMeta {
+                id: id.clone(),
+                filename: format!("{id}.bin"),
+                mime_type: "application/octet-stream".into(),
+                size_bytes: bytes.len(),
+            });
+    let safe_disp_name: String = meta
+        .filename
+        .chars()
+        .filter(|c| *c != '"' && *c != '\r' && *c != '\n')
+        .collect();
+    let disposition = if meta.mime_type.starts_with("image/") || meta.mime_type == "application/pdf"
+    {
+        format!("inline; filename=\"{safe_disp_name}\"")
+    } else {
+        format!("attachment; filename=\"{safe_disp_name}\"")
+    };
+    let resp = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, meta.mime_type)
+        .header(header::CONTENT_DISPOSITION, disposition)
+        .header(header::CACHE_CONTROL, "private, max-age=3600")
+        .body(axum::body::Body::from(bytes))
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    Ok(resp)
 }
 
 #[derive(Deserialize)]
@@ -2865,9 +3178,15 @@ async fn chat(
             steer.from, steer.text
         )));
     }
-    if body.text.trim().is_empty() {
-        return Err(err_json(StatusCode::BAD_REQUEST, "text must not be empty"));
-    }
+    let attachments = body.attachments;
+    let text = if body.text.trim().is_empty() {
+        if attachments.is_empty() {
+            return Err(err_json(StatusCode::BAD_REQUEST, "text must not be empty"));
+        }
+        "Please analyze the attached file(s).".to_owned()
+    } else {
+        body.text
+    };
     let lock = state.turn_lock(id).await;
     // SSE stream: run the turn in a spawned task feeding a channel;
     // the response streams frames as they arrive.
@@ -2875,7 +3194,6 @@ async fn chat(
     let runner = state.runner.clone();
     let approvals = state.approvals.clone();
     let cwd = state.cwd.clone();
-    let text = body.text;
 
     // Mentions (Codeg-parity): `@agent:`/`@assistant:` are
     // non-blocking handoffs — the task card appears in the timeline
@@ -3005,7 +3323,16 @@ async fn chat(
         running.lock().await.insert(id);
         let started = tokio::time::Instant::now();
         let result = runner
-            .run_turn(id, &mut history, text, tx.clone(), approvals, &cwd, true)
+            .run_turn_with_attachments(
+                id,
+                &mut history,
+                text,
+                attachments,
+                tx.clone(),
+                approvals,
+                &cwd,
+                true,
+            )
             .await;
         running.lock().await.remove(&id);
         match result {
@@ -3320,11 +3647,35 @@ struct TeamSinceQuery {
     limit: Option<usize>,
 }
 
+fn check_team_auth(
+    ts: &primecortex_vault::TeamSyncStore,
+    headers: &axum::http::HeaderMap,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let presented = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| {
+            s.strip_prefix("Bearer ")
+                .or_else(|| s.strip_prefix("bearer "))
+        })
+        .map(str::trim);
+    if ts.verify_token(presented) {
+        Ok(())
+    } else {
+        Err(err_json(
+            StatusCode::UNAUTHORIZED,
+            "invalid or missing team sync bearer token",
+        ))
+    }
+}
+
 async fn team_knowledge_get_handler(
     State(state): State<Arc<WebState>>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<TeamSinceQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let ts = get_team_store(&state)?;
+    check_team_auth(&ts, &headers)?;
     let entries = ts.list_since(q.since, q.limit.unwrap_or(100));
     Ok(Json(serde_json::json!({ "entries": entries })))
 }
@@ -3347,9 +3698,11 @@ struct TeamKnowledgePostBody {
 
 async fn team_knowledge_post_handler(
     State(state): State<Arc<WebState>>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<TeamKnowledgePostBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let ts = get_team_store(&state)?;
+    check_team_auth(&ts, &headers)?;
     let my_node = ts.status().node_id;
     let accepted = if let Some(batch) = req.entries {
         ts.ingest_entries(&batch)

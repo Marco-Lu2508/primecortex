@@ -1140,7 +1140,7 @@ fn message_to_wire(m: &Message) -> Option<serde_json::Value> {
                             }));
                         }
                     }
-                    ContentPart::ToolResult { .. } => {}
+                    ContentPart::ToolResult { .. } | ContentPart::Media { .. } => {}
                 }
             }
             if blocks.is_empty() {

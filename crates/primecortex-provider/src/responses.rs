@@ -194,9 +194,28 @@ fn message_to_input(m: &Message) -> Vec<serde_json::Value> {
     };
     let mut items = Vec::new();
     let mut text = String::new();
+    let mut media_blocks: Vec<serde_json::Value> = Vec::new();
     for part in &m.content {
         match part {
             ContentPart::Text { text: t } => text.push_str(t),
+            ContentPart::Media {
+                mime_type,
+                data_base64,
+                filename,
+            } => {
+                if mime_type.starts_with("image/") {
+                    media_blocks.push(serde_json::json!({
+                        "type": "input_image",
+                        "image_url": format!("data:{mime_type};base64,{data_base64}"),
+                    }));
+                } else if mime_type == "application/pdf" {
+                    media_blocks.push(serde_json::json!({
+                        "type": "input_file",
+                        "filename": filename.as_deref().unwrap_or("document.pdf"),
+                        "file_data": format!("data:application/pdf;base64,{data_base64}"),
+                    }));
+                }
+            }
             ContentPart::ToolCall {
                 id,
                 name,
@@ -231,7 +250,14 @@ fn message_to_input(m: &Message) -> Vec<serde_json::Value> {
             ContentPart::Thinking { .. } => {}
         }
     }
-    if !text.is_empty() || items.is_empty() {
+    if !media_blocks.is_empty() {
+        let mut content = Vec::with_capacity(media_blocks.len() + 1);
+        if !text.is_empty() {
+            content.push(serde_json::json!({ "type": "input_text", "text": text }));
+        }
+        content.extend(media_blocks);
+        items.push(serde_json::json!({ "role": role, "content": content }));
+    } else if !text.is_empty() || items.is_empty() {
         items.push(item_for(role, &text));
     }
     items

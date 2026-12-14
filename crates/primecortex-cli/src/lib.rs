@@ -132,6 +132,16 @@ pub fn message_markdown(message: &Message) -> String {
                     "- tool result `{name}` ({tool_call_id}) [{tag}]: {content}"
                 ));
             }
+            ContentPart::Media {
+                mime_type,
+                filename,
+                ..
+            } => {
+                lines.push(format!(
+                    "- attachment `{}` ({mime_type})",
+                    filename.as_deref().unwrap_or("media")
+                ));
+            }
         }
     }
     lines.join("\n")
@@ -211,6 +221,18 @@ pub fn message_search_text(message: &Message) -> String {
                 out.push_str(name);
                 out.push(' ');
                 out.push_str(&content.to_string());
+                out.push('\n');
+            }
+            ContentPart::Media {
+                mime_type,
+                filename,
+                ..
+            } => {
+                if let Some(name) = filename {
+                    out.push_str(name);
+                    out.push(' ');
+                }
+                out.push_str(mime_type);
                 out.push('\n');
             }
         }

@@ -71,6 +71,10 @@ pub fn estimate_message_tokens(message: &Message) -> usize {
             ContentPart::ToolResult { content, .. } => {
                 chars += content.to_string().len();
             }
+            ContentPart::Media { .. } => {
+                // Multimodal parts use fixed visual/media tokens, not raw base64 chars.
+                chars += 4_096;
+            }
         }
     }
     chars.div_ceil(4)

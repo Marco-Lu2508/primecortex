@@ -320,6 +320,18 @@ fn message_to_wire(m: &Message) -> Option<serde_json::Value> {
                     },
                 }));
             }
+            ContentPart::Media {
+                mime_type,
+                data_base64,
+                ..
+            } => {
+                parts.push(serde_json::json!({
+                    "inlineData": {
+                        "mimeType": mime_type,
+                        "data": data_base64,
+                    }
+                }));
+            }
             ContentPart::Thinking { .. } => {}
         }
     }

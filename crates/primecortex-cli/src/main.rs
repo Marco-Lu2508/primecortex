@@ -4296,10 +4296,19 @@ fn playbook_lesson_candidates(
 
 fn load_skills(dir: &Path) -> anyhow::Result<SkillRegistry> {
     let root = skills_dir(dir);
-    if !root.exists() {
+    let team_dir = std::env::var("PRIMECORTEX_TEAM_SKILLS_DIR")
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| p.is_dir());
+    let ws_dir = std::env::current_dir()
+        .ok()
+        .map(|d| d.join(".primecortex").join("skills"))
+        .filter(|p| p.is_dir());
+    if !root.exists() && team_dir.is_none() && ws_dir.is_none() {
         return Ok(SkillRegistry::new());
     }
-    let reg = SkillRegistry::load_dir(&root).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let reg = SkillRegistry::load_layered(&root, ws_dir.as_deref(), team_dir.as_deref())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     // Isolation is visible, never silent: broken/duplicate files are
     // skipped by the loader; surface each warning plus the count so
     // operators (and the turn path) can see what did not load.
@@ -5471,6 +5480,16 @@ fn batch_messages(history: &[Message]) -> Vec<BatchMessage> {
                     text.push_str(&format!("{name}({arguments})"));
                 }
                 primecortex_types::ContentPart::Thinking { text: t } => text.push_str(t),
+                primecortex_types::ContentPart::Media {
+                    mime_type,
+                    filename,
+                    ..
+                } => {
+                    text.push_str(&format!(
+                        "[attachment: {} ({mime_type})]",
+                        filename.as_deref().unwrap_or("file")
+                    ));
+                }
             }
         }
         out.push(BatchMessage {

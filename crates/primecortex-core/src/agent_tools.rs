@@ -538,6 +538,7 @@ impl Tool for SkillListTool {
                 skills.push(serde_json::json!({
                     "name": s.name,
                     "status": format!("{:?}", s.status).to_lowercase(),
+                    "layer": guard.layer_of(&s.name).as_str(),
                     "description": s.description,
                     "scope": s.scope,
                 }));
@@ -559,12 +560,14 @@ impl Tool for SkillViewTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "skill.view".to_owned(),
-            description: "Load the full SKILL.md instructions for a named skill on demand."
+            description: "Load the full SKILL.md instructions for a named skill on demand, \
+                 or read one linked supporting file (`references/`, `scripts/`, `templates/`)."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "Skill name."}
+                    "name": {"type": "string", "description": "Skill name."},
+                    "file_path": {"type": "string", "description": "Optional relative path under references/, scripts/, or templates/."}
                 },
                 "required": ["name"],
                 "additionalProperties": false
@@ -581,6 +584,11 @@ impl Tool for SkillViewTool {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| PrimeCortexError::InvalidInput("skill.view requires `name`".into()))?;
+        let file_path = arguments
+            .get("file_path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let guard = self
             .registry
             .lock()
@@ -588,11 +596,23 @@ impl Tool for SkillViewTool {
         let Some(skill) = guard.get(name) else {
             return Err(PrimeCortexError::NotFound(format!("unknown skill: {name}")));
         };
+        if let Some(fp) = file_path {
+            let content = guard.read_subfile(name, fp)?;
+            return Ok(ToolOutput::ok(serde_json::json!({
+                "name": skill.name,
+                "layer": guard.layer_of(name).as_str(),
+                "file_path": fp,
+                "content": content,
+            })));
+        }
+        let linked_files = guard.list_subfiles(name);
         Ok(ToolOutput::ok(serde_json::json!({
             "name": skill.name,
             "status": format!("{:?}", skill.status).to_lowercase(),
+            "layer": guard.layer_of(name).as_str(),
             "description": skill.description,
             "scope": skill.scope,
+            "linked_files": linked_files,
             "instructions": skill.instructions,
         })))
     }

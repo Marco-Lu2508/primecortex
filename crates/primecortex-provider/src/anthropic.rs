@@ -298,15 +298,46 @@ fn message_to_wire(m: &Message) -> Option<serde_json::Value> {
             Some(serde_json::json!({ "role": "user", "content": blocks }))
         }
         Role::User => {
-            let mut text = String::new();
+            let mut blocks: Vec<serde_json::Value> = Vec::new();
             for part in &m.content {
-                if let ContentPart::Text { text: t } = part {
-                    text.push_str(t);
+                match part {
+                    ContentPart::Text { text } if !text.is_empty() => {
+                        blocks.push(serde_json::json!({ "type": "text", "text": text }));
+                    }
+                    ContentPart::Media {
+                        mime_type,
+                        data_base64,
+                        ..
+                    } => {
+                        if mime_type.starts_with("image/") {
+                            blocks.push(serde_json::json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": mime_type,
+                                    "data": data_base64,
+                                }
+                            }));
+                        } else if mime_type == "application/pdf" {
+                            blocks.push(serde_json::json!({
+                                "type": "document",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": "application/pdf",
+                                    "data": data_base64,
+                                }
+                            }));
+                        }
+                    }
+                    _ => {}
                 }
+            }
+            if blocks.is_empty() {
+                blocks.push(serde_json::json!({ "type": "text", "text": "" }));
             }
             Some(serde_json::json!({
                 "role": "user",
-                "content": [{ "type": "text", "text": text }],
+                "content": blocks,
             }))
         }
         Role::Assistant => {
@@ -334,7 +365,7 @@ fn message_to_wire(m: &Message) -> Option<serde_json::Value> {
                                 .push(serde_json::json!({ "type": "thinking", "thinking": text }));
                         }
                     }
-                    ContentPart::ToolResult { .. } => {}
+                    ContentPart::ToolResult { .. } | ContentPart::Media { .. } => {}
                 }
             }
             if blocks.is_empty() {

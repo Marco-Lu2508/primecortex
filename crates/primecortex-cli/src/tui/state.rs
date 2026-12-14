@@ -2940,7 +2940,7 @@ pub fn messages_to_lines(messages: &[Message]) -> Vec<TranscriptLine> {
                                 lines.push(TranscriptLine::Thinking(text.clone()));
                             }
                         }
-                        ContentPart::ToolResult { .. } => {}
+                        ContentPart::ToolResult { .. } | ContentPart::Media { .. } => {}
                     }
                 }
             }

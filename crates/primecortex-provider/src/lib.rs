@@ -15,9 +15,11 @@
 //! `FakeEmbedder` + OpenAI-compatible client) for hybrid memory recall.
 
 pub mod anthropic;
+pub mod azure_foundry;
 pub mod bedrock;
 pub mod catalog;
 pub mod embeddings;
+pub mod env_template;
 pub mod fake;
 pub mod gemini;
 pub mod models_dev;
@@ -28,7 +30,9 @@ pub mod responses;
 pub mod retry;
 pub mod routing;
 pub mod sse;
+pub mod vertex;
 
+pub use env_template::{expand_env_templates, expand_env_templates_lossy, expand_env_with};
 pub use probe::{OllamaModelInfo, probe_ollama, probe_openai_models};
 
 use async_trait::async_trait;

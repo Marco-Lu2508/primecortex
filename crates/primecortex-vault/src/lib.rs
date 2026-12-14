@@ -11,8 +11,8 @@ pub mod vcs;
 
 pub use db::{GraphEdge, RustVaultDb, SearchHit, VaultDoc};
 pub use team_sync::{
-    TeamKnowledgeEntry, TeamRecallTool, TeamShareTool, TeamSyncConfig, TeamSyncReport,
-    TeamSyncStatus, TeamSyncStore,
+    TeamKnowledgeEntry, TeamKnowledgeStatus, TeamRecallTool, TeamShareTool, TeamSyncConfig,
+    TeamSyncReport, TeamSyncStatus, TeamSyncStore, scan_for_secrets,
 };
 pub use tools::{SharedVault, VaultHistoryTool, VaultNoteTool, VaultSearchTool, VaultSyncTool};
 pub use vcs::{GitSyncReport, VaultCommit, VaultDiff, VaultVcs};

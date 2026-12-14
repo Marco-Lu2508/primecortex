@@ -17,10 +17,146 @@ use primecortex_types::{PrimeCortexError, Result, Skill, SkillStatus};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// Source layer a skill was loaded from (higher priority wins on duplicate names:
+/// `Workspace` > `Personal` > `Team`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillLayer {
+    /// Local user skills under `<data_dir>/skills`.
+    Personal,
+    /// Project-local skills under `<cwd>/.primecortex/skills`.
+    Workspace,
+    /// Optional shared team skills directory (opt-in via `PRIMECORTEX_TEAM_SKILLS_DIR`).
+    Team,
+}
+
+impl SkillLayer {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Personal => "personal",
+            Self::Workspace => "workspace",
+            Self::Team => "team",
+        }
+    }
+}
+
+/// Allowed subdirectories inside a structured skill folder for on-demand loading (0 Turn-1 tokens).
+pub const SKILL_SUBFILE_DIRS: &[&str] = &["references", "scripts", "templates"];
+
+/// Pre-share secret scanner for shared team skills (`SKILL.md` and `references/`/`scripts/`/`templates/`).
+/// Blocks private keys, vendor API keys, Bearer/JWT tokens, and hardcoded password/secret assignments.
+#[must_use]
+pub fn scan_skill_for_secrets(text: &str) -> Option<&'static str> {
+    if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
+        return Some("PEM private key block detected");
+    }
+    const PREFIXES: &[(&str, usize, &str)] = &[
+        ("sk-proj-", 12, "OpenAI API key detected"),
+        ("sk-ant-", 12, "Anthropic API key detected"),
+        ("sk_live_", 12, "Stripe live key detected"),
+        ("ghp_", 12, "GitHub personal access token detected"),
+        ("github_pat_", 12, "GitHub fine-grained PAT detected"),
+        ("glpat-", 12, "GitLab token detected"),
+        ("xoxb-", 12, "Slack bot token detected"),
+        ("xoxp-", 12, "Slack user token detected"),
+        ("AIza", 30, "Google API key detected"),
+        ("AKIA", 16, "AWS access key id detected"),
+    ];
+    for &(prefix, min_len, reason) in PREFIXES {
+        for (idx, _) in text.match_indices(prefix) {
+            let prev_ok = idx == 0 || !text.as_bytes()[idx - 1].is_ascii_alphanumeric();
+            let tlen = text[idx + prefix.len()..]
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-' | b'.'))
+                .count();
+            if prev_ok && tlen >= min_len {
+                return Some(reason);
+            }
+        }
+    }
+    for tok in text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';')) {
+        let t = tok.trim();
+        if t.starts_with("eyJ") {
+            let parts: Vec<&str> = t.split('.').collect();
+            if parts.len() == 3
+                && parts.iter().all(|p| {
+                    p.len() >= 10
+                        && p.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                })
+            {
+                return Some("JWT token detected");
+            }
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    if let Some(pos) = lower.find("bearer ") {
+        let rest = text[pos + 7..].trim_start();
+        let tlen = rest
+            .bytes()
+            .take_while(|b| {
+                b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'-' | b'_' | b'+' | b'/' | b'=')
+            })
+            .count();
+        let sample = rest[..tlen].to_ascii_lowercase();
+        let placeholder = sample.is_empty()
+            || sample.starts_with("${")
+            || sample.contains("your_")
+            || sample.contains("example")
+            || sample.contains("placeholder")
+            || sample.contains("redacted");
+        if tlen >= 20 && !placeholder {
+            return Some("Bearer authorization token detected");
+        }
+    }
+    for line in text.lines() {
+        let l = line.trim();
+        let ll = l.to_ascii_lowercase();
+        for kw in [
+            "password",
+            "passwd",
+            "api_key",
+            "client_secret",
+            "access_token",
+            "private_key",
+            "secret_key",
+        ] {
+            if let Some(kpos) = ll.find(kw) {
+                let after = l[kpos + kw.len()..].trim_start();
+                if !(after.starts_with('=') || after.starts_with(':')) {
+                    continue;
+                }
+                let val = after[1..]
+                    .trim_start()
+                    .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';'));
+                let vlow = val.to_ascii_lowercase();
+                let placeholder = val.len() < 8
+                    || val.starts_with("${")
+                    || val.starts_with('$')
+                    || val.starts_with('<')
+                    || vlow.contains("redacted")
+                    || vlow.contains("example")
+                    || vlow.contains("placeholder")
+                    || vlow.contains("your_")
+                    || val.chars().all(|c| c == '*' || c == 'x');
+                if !placeholder && !vlow.starts_with("env:") && !val.contains(' ') {
+                    return Some("hardcoded password/secret assignment detected");
+                }
+            }
+        }
+    }
+    None
+}
+
 /// In-memory index of skill documents by name.
 #[derive(Debug, Default)]
 pub struct SkillRegistry {
     docs: BTreeMap<String, SkillDocument>,
+    /// Source layer for each loaded skill (defaults to `Personal`).
+    layers: BTreeMap<String, SkillLayer>,
+    /// Backing skill folder path (when loaded from `<dir>/<slug>/SKILL.md`) for on-demand subfiles.
+    skill_dirs: BTreeMap<String, PathBuf>,
     /// Files skipped at load time (unreadable / unparseable /
     /// duplicate name), one human-readable warning each. A broken
     /// SKILL.md no longer kills the whole registry (or, silently,
@@ -102,9 +238,161 @@ impl SkillRegistry {
                 ));
                 continue;
             }
+            let name = doc.name.clone();
             reg.insert(doc);
+            reg.layers.insert(name.clone(), SkillLayer::Personal);
+            if file.file_name().is_some_and(|n| n == "SKILL.md")
+                && let Some(parent) = file.parent()
+            {
+                reg.skill_dirs.insert(name, parent.to_path_buf());
+            }
         }
         Ok(reg)
+    }
+
+    /// Load skills from up to 3 opt-in layers with deterministic precedence:
+    /// `workspace` > `personal` > `team`.
+    ///
+    /// Solo zero-overhead contract: when `workspace_dir` and `team_dir` are `None`
+    /// (or point to non-existent directories), the resulting registry is bit-for-bit
+    /// identical to [`SkillRegistry::load_dir(personal_dir)`] with 0 extra skills
+    /// and 0 extra Turn-1 prompt tokens.
+    pub fn load_layered(
+        personal_dir: impl AsRef<Path>,
+        workspace_dir: Option<&Path>,
+        team_dir: Option<&Path>,
+    ) -> Result<Self> {
+        let mut combined = Self::new();
+        let ordered: [(&Path, SkillLayer, bool); 3] = [
+            (
+                workspace_dir.unwrap_or_else(|| Path::new("")),
+                SkillLayer::Workspace,
+                workspace_dir.is_some_and(Path::is_dir),
+            ),
+            (
+                personal_dir.as_ref(),
+                SkillLayer::Personal,
+                personal_dir.as_ref().is_dir(),
+            ),
+            (
+                team_dir.unwrap_or_else(|| Path::new("")),
+                SkillLayer::Team,
+                team_dir.is_some_and(Path::is_dir),
+            ),
+        ];
+        for (dir, layer, present) in ordered {
+            if !present {
+                continue;
+            }
+            let sub = Self::load_dir(dir)?;
+            combined.load_warnings.extend(sub.load_warnings);
+            for (name, doc) in sub.docs {
+                if combined.docs.contains_key(&name) {
+                    continue; // higher-precedence layer wins cleanly
+                }
+                combined.docs.insert(name.clone(), doc);
+                combined.layers.insert(name.clone(), layer);
+                if let Some(sd) = sub.skill_dirs.get(&name) {
+                    combined.skill_dirs.insert(name, sd.clone());
+                }
+            }
+        }
+        Ok(combined)
+    }
+
+    /// Return the layer a skill was loaded from (`Personal` if inserted in-memory).
+    #[must_use]
+    pub fn layer_of(&self, name: &str) -> SkillLayer {
+        self.layers
+            .get(name)
+            .copied()
+            .unwrap_or(SkillLayer::Personal)
+    }
+
+    /// List relative paths of on-demand supporting files (`references/`, `scripts/`, `templates/`)
+    /// inside a structured skill folder. Never loaded at Turn-1 (0 Turn-1 prompt tokens).
+    #[must_use]
+    pub fn list_subfiles(&self, name: &str) -> Vec<String> {
+        let Some(root) = self.skill_dirs.get(name) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for sub in SKILL_SUBFILE_DIRS {
+            let dir = root.join(sub);
+            if !dir.is_dir() {
+                continue;
+            }
+            collect_subfiles_recursive(root, &dir, &mut out, 0);
+        }
+        out.sort();
+        out
+    }
+
+    /// Read one on-demand supporting file inside `<skill_dir>/{references,scripts,templates}/...`.
+    /// Enforces strict path confinement (rejects `..`, absolute paths, or escapes outside allowed subdirs).
+    pub fn read_subfile(&self, name: &str, rel_path: &str) -> Result<String> {
+        let root = self.skill_dirs.get(name).ok_or_else(|| {
+            PrimeCortexError::NotFound(format!("skill '{name}' has no backing folder"))
+        })?;
+        let target = validate_skill_subfile_path(root, rel_path)?;
+        std::fs::read_to_string(&target)
+            .map_err(|e| PrimeCortexError::Storage(format!("read {}: {e}", target.display())))
+    }
+
+    /// Save a skill document with concurrent-safe file locking + atomic rename.
+    /// When `layer == SkillLayer::Team`, automatically runs [`scan_skill_for_secrets`]
+    /// and rejects any content containing credentials/keys/tokens.
+    pub fn save_to_layer(
+        &mut self,
+        dir: impl AsRef<Path>,
+        doc: &SkillDocument,
+        layer: SkillLayer,
+    ) -> Result<PathBuf> {
+        if layer == SkillLayer::Team
+            && let Some(reason) = scan_skill_for_secrets(&doc.description)
+                .or_else(|| scan_skill_for_secrets(&doc.instructions))
+        {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "blocked shared team skill '{}': {reason} — remove credentials before writing to team skills",
+                doc.name
+            )));
+        }
+        let path = self.save(dir, doc)?;
+        self.layers.insert(doc.name.clone(), layer);
+        if let Some(parent) = path.parent() {
+            self.skill_dirs
+                .insert(doc.name.clone(), parent.to_path_buf());
+        }
+        Ok(path)
+    }
+
+    /// Write an on-demand supporting file (`references/`, `scripts/`, `templates/`) concurrently-safely.
+    /// Blocks secrets when `layer == SkillLayer::Team`.
+    pub fn write_subfile(
+        &self,
+        base_dir: impl AsRef<Path>,
+        skill_name: &str,
+        rel_path: &str,
+        content: &str,
+        layer: SkillLayer,
+    ) -> Result<PathBuf> {
+        crate::format::validate_skill_name(skill_name)?;
+        if layer == SkillLayer::Team
+            && let Some(reason) = scan_skill_for_secrets(content)
+        {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "blocked shared team skill file '{skill_name}/{rel_path}': {reason}"
+            )));
+        }
+        let root = base_dir.as_ref().join(skill_name);
+        let target = validate_skill_subfile_path(&root, rel_path)?;
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                PrimeCortexError::Storage(format!("create {}: {e}", parent.display()))
+            })?;
+        }
+        write_atomic_locked(&root, &target, content.as_bytes())?;
+        Ok(target)
     }
 
     /// Warnings for files skipped by [`SkillRegistry::load_dir`]
@@ -195,8 +483,8 @@ impl SkillRegistry {
         std::fs::create_dir_all(&folder)
             .map_err(|e| PrimeCortexError::Storage(format!("create {}: {e}", folder.display())))?;
         let file = folder.join("SKILL.md");
-        std::fs::write(&file, render(&stored))
-            .map_err(|e| PrimeCortexError::Storage(format!("write {}: {e}", file.display())))?;
+        write_atomic_locked(&folder, &file, render(&stored).as_bytes())?;
+        self.skill_dirs.insert(stored.name.clone(), folder);
         self.docs.insert(stored.name.clone(), stored);
         Ok(file)
     }
@@ -877,6 +1165,126 @@ impl SkillRegistry {
     }
 }
 
+fn collect_subfiles_recursive(root: &Path, cur: &Path, out: &mut Vec<String>, depth: usize) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(cur) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_subfiles_recursive(root, &p, out, depth + 1);
+        } else if p.is_file()
+            && let Ok(rel) = p.strip_prefix(root)
+        {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
+fn validate_skill_subfile_path(skill_root: &Path, rel_path: &str) -> Result<PathBuf> {
+    let clean = rel_path.trim().replace('\\', "/");
+    if clean.is_empty() || clean.starts_with('/') {
+        return Err(PrimeCortexError::InvalidInput(
+            "skill subfile path must be a non-empty relative path".into(),
+        ));
+    }
+    let mut comps = Path::new(&clean).components();
+    let first = comps.next().and_then(|c| c.as_os_str().to_str());
+    if !first.is_some_and(|f| SKILL_SUBFILE_DIRS.contains(&f)) {
+        return Err(PrimeCortexError::InvalidInput(format!(
+            "skill subfile path must start with references/, scripts/, or templates/ (got '{clean}')"
+        )));
+    }
+    for comp in Path::new(&clean).components() {
+        match comp {
+            std::path::Component::Normal(_) => {}
+            _ => {
+                return Err(PrimeCortexError::InvalidInput(format!(
+                    "path traversal rejected in skill subfile '{clean}'"
+                )));
+            }
+        }
+    }
+    Ok(skill_root.join(&clean))
+}
+
+/// Concurrent-safe atomic write using a short-lived lock file (`<dir>/.write.lock`) + temp file rename.
+fn write_atomic_locked(lock_dir: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(lock_dir)
+        .map_err(|e| PrimeCortexError::Storage(format!("create {}: {e}", lock_dir.display())))?;
+    let lock_path = lock_dir.join(".write.lock");
+    let mut acquired = false;
+    for attempt in 0..40 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut lf) => {
+                let _ = write!(lf, "{}", std::process::id());
+                acquired = true;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Clean up stale lock older than 10s
+                if let Ok(meta) = std::fs::metadata(&lock_path)
+                    && let Ok(mod_t) = meta.modified()
+                    && mod_t.elapsed().is_ok_and(|d| d.as_secs() >= 10)
+                {
+                    let _ = std::fs::remove_file(&lock_path);
+                    continue;
+                }
+                if attempt < 39 {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            }
+            Err(e) => {
+                return Err(PrimeCortexError::Storage(format!(
+                    "lock {}: {e}",
+                    lock_path.display()
+                )));
+            }
+        }
+    }
+    if !acquired {
+        return Err(PrimeCortexError::Storage(format!(
+            "timed out waiting for skill write lock {}",
+            lock_path.display()
+        )));
+    }
+    let tmp = target.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let write_res = (|| -> Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| PrimeCortexError::Storage(format!("create {}: {e}", tmp.display())))?;
+        f.write_all(bytes)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| PrimeCortexError::Storage(format!("write {}: {e}", tmp.display())))?;
+        drop(f);
+        std::fs::rename(&tmp, target)
+            .map_err(|e| PrimeCortexError::Storage(format!("rename {}: {e}", target.display())))?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    let _ = std::fs::remove_file(&lock_path);
+    write_res
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1410,5 +1818,169 @@ mod render_turn_tests {
             "expected browser-use in {picked:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layered_skills_precedence_subfiles_secret_blocker_and_zero_solo_overhead() {
+        let base = std::env::temp_dir().join(format!("pc-layered-skills-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let personal = base.join("personal");
+        let workspace = base.join("workspace");
+        let team = base.join("team");
+        std::fs::create_dir_all(&personal).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&team).unwrap();
+
+        let mk = |name: &str, desc: &str, body: &str| SkillDocument {
+            name: name.into(),
+            description: desc.into(),
+            when_to_use: vec![format!("Use for {name} and deploy tasks")],
+            version: 1,
+            status: SkillStatus::Active,
+            eval_score: Some(0.95),
+            scope: None,
+            composition: Vec::new(),
+            extra: BTreeMap::new(),
+            instructions: body.into(),
+        };
+
+        // 1) Solo without team/workspace produces IDENTICAL Turn-1 prompt rendering (0 extra tokens!)
+        let mut p_reg = SkillRegistry::new();
+        p_reg
+            .save(
+                &personal,
+                &mk("deploy-check", "Personal deploy", "Check personal deploy."),
+            )
+            .unwrap();
+        let solo_dir = SkillRegistry::load_dir(&personal).unwrap();
+        let solo_layered = SkillRegistry::load_layered(&personal, None, None).unwrap();
+        let prompt = "run deploy check";
+        let s_a: Vec<(Skill, f32)> = solo_dir
+            .select(prompt)
+            .into_iter()
+            .filter_map(|(n, sc)| solo_dir.skill(&n).map(|sk| (sk, sc)))
+            .collect();
+        let s_b: Vec<(Skill, f32)> = solo_layered
+            .select(prompt)
+            .into_iter()
+            .filter_map(|(n, sc)| solo_layered.skill(&n).map(|sk| (sk, sc)))
+            .collect();
+        assert_eq!(render_turn_skills(&s_a), render_turn_skills(&s_b));
+        assert_eq!(solo_layered.len(), solo_dir.len());
+
+        // 2) Team skill with subfiles (`references/`, `scripts/`, `templates/`): 0 Turn-1 tokens for subfiles!
+        let mut t_reg = SkillRegistry::new();
+        t_reg
+            .save_to_layer(
+                &team,
+                &mk("switch-ops", "Team switch playbook", "Follow VLAN runbook."),
+                SkillLayer::Team,
+            )
+            .unwrap();
+        t_reg
+            .save_to_layer(
+                &team,
+                &mk(
+                    "deploy-check",
+                    "Team deploy",
+                    "Team override should lose to personal.",
+                ),
+                SkillLayer::Team,
+            )
+            .unwrap();
+        t_reg
+            .write_subfile(
+                &team,
+                "switch-ops",
+                "references/vlan-map.md",
+                "VLAN 40 = Management, VLAN 812 = Backup",
+                SkillLayer::Team,
+            )
+            .unwrap();
+        t_reg
+            .write_subfile(
+                &team,
+                "switch-ops",
+                "scripts/verify.sh",
+                "#!/bin/sh\necho ok\n",
+                SkillLayer::Team,
+            )
+            .unwrap();
+
+        // 3) Pre-share secret blocker rejects credentials in Team skills & subfiles!
+        let secret_doc = mk(
+            "bad-team-skill",
+            "Bad",
+            "Use token ghp_1234567890abcdefghijklmnop in CI",
+        );
+        assert!(
+            t_reg
+                .save_to_layer(&team, &secret_doc, SkillLayer::Team)
+                .is_err()
+        );
+        assert!(
+            t_reg
+                .write_subfile(
+                    &team,
+                    "switch-ops",
+                    "references/creds.md",
+                    "api_key = SuperSecretProdKey12345",
+                    SkillLayer::Team,
+                )
+                .is_err()
+        );
+
+        // 4) Workspace beats Personal beats Team
+        let mut w_reg = SkillRegistry::new();
+        w_reg
+            .save_to_layer(
+                &workspace,
+                &mk("deploy-check", "Workspace deploy", "Workspace wins."),
+                SkillLayer::Workspace,
+            )
+            .unwrap();
+
+        let layered =
+            SkillRegistry::load_layered(&personal, Some(&workspace), Some(&team)).unwrap();
+        assert_eq!(layered.layer_of("deploy-check"), SkillLayer::Workspace);
+        assert_eq!(
+            layered.get("deploy-check").unwrap().instructions,
+            "Workspace wins."
+        );
+        assert_eq!(layered.layer_of("switch-ops"), SkillLayer::Team);
+
+        // On-demand subfiles: NOT in Turn-1 prompt, loaded cleanly via read_subfile, traversal blocked!
+        let picked_team: Vec<(Skill, f32)> = layered
+            .select("switch-ops deploy")
+            .into_iter()
+            .filter_map(|(n, sc)| layered.skill(&n).map(|sk| (sk, sc)))
+            .collect();
+        let turn_rendered = render_turn_skills(&picked_team);
+        assert!(!turn_rendered.contains("VLAN 812 = Backup"));
+        assert_eq!(
+            layered.list_subfiles("switch-ops"),
+            vec![
+                "references/vlan-map.md".to_owned(),
+                "scripts/verify.sh".to_owned()
+            ]
+        );
+        assert!(
+            layered
+                .read_subfile("switch-ops", "references/vlan-map.md")
+                .unwrap()
+                .contains("VLAN 812 = Backup")
+        );
+        assert!(
+            layered
+                .read_subfile("switch-ops", "../deploy-check/SKILL.md")
+                .is_err()
+        );
+        assert!(
+            layered
+                .read_subfile("switch-ops", "other/secret.txt")
+                .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

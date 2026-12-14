@@ -50,6 +50,17 @@ pub enum ContentPart {
         /// Reasoning text (may be empty for signed blocks).
         text: String,
     },
+    /// Native multimodal binary attachment (image, PDF, audio, or video) passed directly
+    /// to capable providers (`inlineData`, `image`/`document`, `image_url`, `input_image`/`input_file`).
+    Media {
+        /// IANA MIME type, e.g. `image/png`, `application/pdf`, `audio/mpeg`, `video/mp4`.
+        mime_type: String,
+        /// Standard base64-encoded payload (without `data:...;base64,` prefix).
+        data_base64: String,
+        /// Optional original filename shown in UI cards and sent to file-aware wires (e.g. Responses `input_file`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filename: Option<String>,
+    },
 }
 
 /// A single message in a conversation.
@@ -67,6 +78,15 @@ impl Message {
         Self {
             role: Role::User,
             content: vec![ContentPart::Text { text: text.into() }],
+        }
+    }
+
+    /// A user message carrying arbitrary ordered content parts (text + native media attachments).
+    #[must_use]
+    pub fn user_with_parts(content: Vec<ContentPart>) -> Self {
+        Self {
+            role: Role::User,
+            content,
         }
     }
 

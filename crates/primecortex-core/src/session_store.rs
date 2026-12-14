@@ -2166,6 +2166,18 @@ fn message_search_text(message: &Message) -> String {
                 out.push_str(&content.to_string());
                 out.push('\n');
             }
+            ContentPart::Media {
+                mime_type,
+                filename,
+                ..
+            } => {
+                if let Some(name) = filename {
+                    out.push_str(name);
+                    out.push(' ');
+                }
+                out.push_str(mime_type);
+                out.push('\n');
+            }
         }
     }
     out

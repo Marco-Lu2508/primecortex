@@ -479,14 +479,7 @@ impl OAuthAppsConfig {
         let p = Self::path(data_dir);
         let body = serde_json::to_string_pretty(self)
             .map_err(|e| PrimeCortexError::Tool(format!("serialize oauth-apps: {e}")))?;
-        std::fs::write(&p, body)
-            .map_err(|e| PrimeCortexError::Tool(format!("write oauth-apps: {e}")))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
-        }
-        Ok(())
+        write_private_atomic(&p, body.as_bytes())
     }
 
     /// Resolve effective OAuth App credentials for a family (env vars override saved config).
@@ -1125,6 +1118,48 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+/// Atomically create & replace a secret-bearing file with `0o600` permissions on Unix
+/// (zero TOCTOU window: created via `OpenOptionsExt::mode(0o600)` before writing, then renamed).
+pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| PrimeCortexError::Tool(format!("create dir {}: {e}", parent.display())))?;
+    let tmp = parent.join(format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("secret"),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| PrimeCortexError::Tool(format!("create private {}: {e}", tmp.display())))?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(PrimeCortexError::Tool(format!(
+            "write private {}: {e}",
+            tmp.display()
+        )));
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(PrimeCortexError::Tool(format!(
+            "rename private {}: {e}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1136,6 +1171,34 @@ mod tests {
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
         assert_eq!(pkce_s256_challenge(verifier), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oauth_apps_save_uses_atomic_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let td = std::env::temp_dir().join(format!("pc-oauth-perm-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&td).unwrap();
+        let mut apps = OAuthAppsConfig::default();
+        apps.apps.insert(
+            "google".into(),
+            OAuthAppCreds {
+                client_id: "cid-123".into(),
+                client_secret: "csec-xyz".into(),
+                ..Default::default()
+            },
+        );
+        apps.save(&td).unwrap();
+        let meta = std::fs::metadata(OAuthAppsConfig::path(&td)).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        // Second save overwrites atomically and preserves 0o600
+        apps.apps.get_mut("google").unwrap().client_secret = "csec-updated".into();
+        apps.save(&td).unwrap();
+        let meta2 = std::fs::metadata(OAuthAppsConfig::path(&td)).unwrap();
+        assert_eq!(meta2.permissions().mode() & 0o777, 0o600);
+        let reloaded = OAuthAppsConfig::load(&td);
+        assert_eq!(reloaded.apps["google"].client_secret, "csec-updated");
+        let _ = std::fs::remove_dir_all(&td);
     }
 
     #[test]

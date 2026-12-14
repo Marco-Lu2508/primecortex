@@ -66,6 +66,8 @@ toml = "1.2.3"
 # already in Cargo.lock.
 sha2 = "=0.10.9"
 hmac = "=0.12.1"
+ring = "=0.17.14"
+miniz_oxide = "0.8"
 # Official MCP Rust SDK, stdio client (crates.io latest 3.13.0, needs rustc 1.88;
 # workspace MSRV raised to 1.89 together with this pin — see docs/MSRV-UPGRADE.md)
 # Feature `transport-streamable-http-client-reqwest` adds the real streamable-HTTP client

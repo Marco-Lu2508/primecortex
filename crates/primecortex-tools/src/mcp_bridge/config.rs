@@ -210,12 +210,25 @@ impl McpConfig {
         Ok(())
     }
 
-    /// Expand `$VAR` references in a server's env values from the process
-    /// environment. Unknown variables expand to empty (documented above).
+    /// Expand `$VAR`, `${VAR}`, and `${VAR:-default}` references in a server's
+    /// env values from the process environment. Unknown variables without default
+    /// expand to empty.
     #[must_use]
     pub fn expand_env(&self, server: &McpServerConfig) -> HashMap<String, String> {
         server
             .env
+            .iter()
+            .map(|(k, v)| (k.clone(), expand_dollar_refs(v)))
+            .collect()
+    }
+
+    /// Expand `$VAR` / `${VAR}` / `${VAR:-default}` references inside HTTP header values.
+    #[must_use]
+    pub fn expand_http_headers(
+        &self,
+        headers: &HashMap<String, String>,
+    ) -> HashMap<String, String> {
+        headers
             .iter()
             .map(|(k, v)| (k.clone(), expand_dollar_refs(v)))
             .collect()
@@ -228,6 +241,27 @@ fn expand_dollar_refs(value: &str) -> String {
     while let Some(pos) = rest.find('$') {
         out.push_str(&rest[..pos]);
         let tail = &rest[pos + 1..];
+        if let Some(after_brace) = tail.strip_prefix('{')
+            && let Some(close) = after_brace.find('}')
+        {
+            let expr = &after_brace[..close];
+            let (name, default_val) = match expr.split_once(":-") {
+                Some((n, d)) => (n, Some(d)),
+                None => (expr, None),
+            };
+            let valid =
+                !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if valid {
+                let resolved = std::env::var(name)
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| default_val.map(ToOwned::to_owned))
+                    .unwrap_or_default();
+                out.push_str(&resolved);
+                rest = &after_brace[close + 1..];
+                continue;
+            }
+        }
         let name_len = tail
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
