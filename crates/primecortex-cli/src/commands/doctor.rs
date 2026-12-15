@@ -2,7 +2,6 @@
 
 use super::*;
 
-
 pub(crate) async fn cmd_models(args: &[String]) -> anyhow::Result<()> {
     if args.first().map(String::as_str) == Some("sync") {
         let flags = parse_flags(&args[1..])?;
@@ -66,7 +65,6 @@ pub(crate) async fn cmd_models(args: &[String]) -> anyhow::Result<()> {
         }
     }
 }
-
 
 pub(crate) async fn cmd_doctor(args: &[String], online: bool) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
@@ -223,7 +221,6 @@ pub(crate) async fn cmd_doctor(args: &[String], online: bool) -> anyhow::Result<
     }
     Ok(())
 }
-
 
 pub(crate) async fn cmd_voice(args: &[String]) -> anyhow::Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("status");

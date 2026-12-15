@@ -4,7 +4,6 @@
 use super::routes::attachments::{decode_std_base64, load_uploaded_attachment_bytes};
 use super::*;
 
-
 /// Runs one user turn against a session history and streams the
 /// observable events (text deltas, tool boundaries, approval asks)
 /// to `tx`. The production implementation drives the real
@@ -43,7 +42,6 @@ pub trait TurnRunner: Send + Sync {
         self.run_turn(session_id, history, text, events, approvals, cwd, persist)
     }
 }
-
 
 /// One UI-visible turn event (serialized as an SSE frame).
 #[derive(Debug, Clone)]
@@ -139,7 +137,6 @@ pub enum TurnUiEvent {
     },
 }
 
-
 /// Agent-backed [`TurnRunner`]: builds one [`Agent`] per turn with
 /// the SSE observer + approval hub wired in, plus an optional
 /// persistence sink bound to the session (title derived from the
@@ -164,7 +161,6 @@ pub struct AgentTurnRunner {
     /// When true (`--fake` flag), never swap to a live provider from `providers.json`.
     pub fake_locked: bool,
 }
-
 
 impl AgentTurnRunner {
     /// Build a runner without persistence (tests, ephemeral mode).
@@ -242,13 +238,11 @@ impl AgentTurnRunner {
     }
 }
 
-
 pub(crate) struct SseObserver {
     pub(crate) tx: mpsc::Sender<TurnUiEvent>,
     /// Optional remote hub + session for live fan-out (None = local only).
     pub(crate) remote: Option<(Arc<RemoteHub>, SessionId)>,
 }
-
 
 impl TurnObserver for SseObserver {
     fn on_text_delta(&self, delta: &str) {
@@ -324,7 +318,6 @@ impl TurnObserver for SseObserver {
         }
     }
 }
-
 
 impl TurnRunner for AgentTurnRunner {
     #[allow(clippy::too_many_arguments)]
@@ -650,13 +643,11 @@ impl TurnRunner for AgentTurnRunner {
     }
 }
 
-
 /// One-shot turn timeout guard for tests/callers that want it.
 #[must_use]
 pub fn turn_timeout() -> Duration {
     Duration::from_secs(TURN_TIMEOUT_SECS)
 }
-
 
 /// Provider streaming convenience used by tests that drive the
 /// runner directly (keeps the `ProviderEvent` import honest).

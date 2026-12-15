@@ -5,7 +5,6 @@
 
 use super::*;
 
-
 /// Parsed `--pilot*` flags for `eval bench --pilot` (peeled in
 /// [`cmd_eval_bench`], like the existing bench flags).
 pub(crate) struct PilotCliOpts {
@@ -32,7 +31,6 @@ pub(crate) struct PilotCliOpts {
     pub(crate) oracle: bool,
 }
 
-
 /// Report path derived from the records path: `pilot-report.json`
 /// next to `--pilot-out` (default: `./pilot-report.json`).
 pub(crate) fn pilot_report_path_for(out: &Path) -> PathBuf {
@@ -41,7 +39,6 @@ pub(crate) fn pilot_report_path_for(out: &Path) -> PathBuf {
         _ => PathBuf::from("pilot-report.json"),
     }
 }
-
 
 /// Screening report `--pilot-keep` reads: the explicit
 /// `--pilot-keep-report` path, else `./screen-report.json` in the
@@ -54,7 +51,6 @@ pub(crate) fn pilot_keep_report_path(explicit: Option<&Path>) -> PathBuf {
         None => PathBuf::from("screen-report.json"),
     }
 }
-
 
 /// Kept task ids from a parsed screening report (`ScreenReport`
 /// JSON: `tasks[]` with string `id` and boolean `keep`), in
@@ -79,7 +75,6 @@ pub(crate) fn pilot_keep_ids_from_report(value: &serde_json::Value) -> Result<Ve
     Ok(ids)
 }
 
-
 /// Enumerate every lesson in a train store. The memory API has no
 /// "all lessons" getter (`lessons_for_scope` filters by scope glob),
 /// so probe with every bank file path, every bank parent directory,
@@ -89,7 +84,9 @@ pub(crate) fn pilot_keep_ids_from_report(value: &serde_json::Value) -> Result<Ve
 /// tasks. The caller verifies completeness by comparing
 /// [`primecortex_memory::lessons::lesson_store_snapshot_hash`] of
 /// the result against the store's own snapshot hash.
-pub(crate) fn pilot_all_lessons(store: &primecortex_memory::MemoryStore) -> Vec<primecortex_memory::Lesson> {
+pub(crate) fn pilot_all_lessons(
+    store: &primecortex_memory::MemoryStore,
+) -> Vec<primecortex_memory::Lesson> {
     use std::collections::{BTreeMap, BTreeSet};
     let mut probes: BTreeSet<String> = BTreeSet::new();
     let mut exts: BTreeSet<String> = [
@@ -134,7 +131,6 @@ pub(crate) fn pilot_all_lessons(store: &primecortex_memory::MemoryStore) -> Vec<
     }
     by_id.into_values().collect()
 }
-
 
 /// `primecortex eval bench --pilot` — live paired learning-proof
 /// entry (pc20; `docs/PROOF-DESIGN.md` pilot, pc19 runner).
@@ -983,7 +979,6 @@ pub(crate) async fn cmd_eval_bench_pilot(
     }
     Ok(())
 }
-
 
 #[cfg(test)]
 mod eval_bench_tests;

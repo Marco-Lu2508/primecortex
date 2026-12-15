@@ -3,7 +3,6 @@
 
 use super::*;
 
-
 #[derive(Deserialize)]
 pub(crate) struct CreateScheduleRequest {
     pub(crate) label: String,
@@ -11,7 +10,6 @@ pub(crate) struct CreateScheduleRequest {
     pub(crate) zone: Option<String>,
     pub(crate) prompt: String,
 }
-
 
 pub(crate) async fn list_schedules(
     State(state): State<Arc<WebState>>,
@@ -42,7 +40,6 @@ pub(crate) async fn list_schedules(
     Ok(Json(serde_json::json!({"jobs": rows})))
 }
 
-
 pub(crate) async fn create_schedule(
     State(state): State<Arc<WebState>>,
     Json(req): Json<CreateScheduleRequest>,
@@ -69,7 +66,6 @@ pub(crate) async fn create_schedule(
     ))
 }
 
-
 pub(crate) async fn toggle_schedule(
     State(state): State<Arc<WebState>>,
     AxPath(id): AxPath<String>,
@@ -95,7 +91,6 @@ pub(crate) async fn toggle_schedule(
     ))
 }
 
-
 pub(crate) async fn delete_schedule(
     State(state): State<Arc<WebState>>,
     AxPath(id): AxPath<String>,
@@ -113,13 +108,11 @@ pub(crate) async fn delete_schedule(
     Ok(Json(serde_json::json!({"deleted": removed, "id": id})))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct SaveRulesRequest {
     pub(crate) rules: Option<Vec<primecortex_core::rules::PolicyRule>>,
     pub(crate) raw_toml: Option<String>,
 }
-
 
 pub(crate) async fn get_rules(
     State(state): State<Arc<WebState>>,
@@ -136,7 +129,6 @@ pub(crate) async fn get_rules(
         "raw_toml": raw_toml,
     })))
 }
-
 
 pub(crate) async fn save_rules(
     State(state): State<Arc<WebState>>,

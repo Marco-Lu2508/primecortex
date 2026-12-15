@@ -23,8 +23,7 @@
 mod cli;
 mod commands;
 
-use cli::flags::data_dir;
-use cli::usage::USAGE;
+use cli::USAGE;
 use commands::*;
 use primecortex_cli::{parse_approval_answer, stdin_is_terminal};
 use primecortex_core::StoreSink;

@@ -4,14 +4,12 @@
 
 use super::*;
 
-
 pub(crate) fn web_data_dir(state: &WebState) -> std::path::PathBuf {
     state
         .data_dir
         .clone()
         .unwrap_or_else(|| std::path::PathBuf::from(&state.cwd))
 }
-
 
 pub(crate) fn store_err(e: &PrimeCortexError) -> (StatusCode, Json<serde_json::Value>) {
     let code = match e {
@@ -25,17 +23,14 @@ pub(crate) fn store_err(e: &PrimeCortexError) -> (StatusCode, Json<serde_json::V
     err_json(code, &e.to_string())
 }
 
-
 pub(crate) fn err_json(code: StatusCode, message: &str) -> (StatusCode, Json<serde_json::Value>) {
     (code, Json(serde_json::json!({"error": message})))
 }
-
 
 pub(crate) fn parse_id(text: &str) -> Result<SessionId, (StatusCode, Json<serde_json::Value>)> {
     text.parse::<SessionId>()
         .map_err(|_| err_json(StatusCode::BAD_REQUEST, "invalid session id"))
 }
-
 
 /// SSE frame for one UI event: `event: <kind>\ndata: <json>\n\n`.
 pub(crate) fn sse_frame(event: &TurnUiEvent) -> String {

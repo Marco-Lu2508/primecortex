@@ -72,22 +72,24 @@ pub(crate) const INDEX_HTML: &str = include_str!("index.html");
 pub(crate) const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="16" fill="#0f0f11"/><rect x="3" y="3" width="58" height="58" rx="13" fill="none" stroke="#2a2a32" stroke-width="2"/><path d="M32 13L49 23v18L32 51 15 41V23l17-10z" fill="none" stroke="#f2f2f5" stroke-width="3.6" stroke-linejoin="round"/><path d="M25 27l6 5-6 5M34 37h7" fill="none" stroke="#f2f2f5" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
 
 pub use gate::{ApprovalHub, ApprovalMode, web_token_from_env};
-pub use state::{
-    LiveTurnStream, RemoteDevice, RemoteHub, SteerMessage, WebAttachmentInput, WebState,
-    WEB_DELEGATION_DEPTH_ENV, delegation_depth_from_env,
-};
-pub use routes::delegations::{Mention, parse_mentions};
 pub use router::{router, serve};
+pub use routes::delegations::{Mention, parse_mentions};
+pub use state::{
+    LiveTurnStream, RemoteDevice, RemoteHub, SteerMessage, WEB_DELEGATION_DEPTH_ENV,
+    WebAttachmentInput, WebState, delegation_depth_from_env,
+};
 pub use titles::derive_smart_title;
 pub use turn::{AgentTurnRunner, TurnRunner, TurnUiEvent, turn_timeout};
 
-#[cfg(test)]
-pub(crate) use turn::collect_text;
-pub(crate) use gate::{HubApprover, constant_time_eq, token_gate, token_matches, validate_ws_origin};
+pub(crate) use gate::{
+    HubApprover, constant_time_eq, token_gate, token_matches, validate_ws_origin,
+};
 pub(crate) use routes::err_json;
 pub(crate) use routes::providers::load_discovered_models;
 pub(crate) use state::TURN_TIMEOUT_SECS;
 pub(crate) use titles::{WebPersistSink, spawn_ai_session_title, truncate_title};
+#[cfg(test)]
+pub(crate) use turn::collect_text;
 
 #[cfg(test)]
 mod tests;

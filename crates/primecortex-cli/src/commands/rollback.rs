@@ -2,7 +2,6 @@
 
 use super::*;
 
-
 /// `primecortex rollback [--session ID] [--latest|<checkpoint-id>] [--cwd DIR]`
 /// — restore a checkpoint: list with no id + no such session prints
 /// them; `--latest` restores the newest; an explicit id restores it.
@@ -110,7 +109,6 @@ pub(crate) async fn cmd_rollback(args: &[String]) -> anyhow::Result<()> {
     );
     Ok(())
 }
-
 
 pub(crate) fn newest_checkpoint(
     store: &primecortex_core::CheckpointStore,

@@ -34,8 +34,7 @@ fn run_eval_bench(args: &[&str]) -> std::process::Output {
         .env_remove("PRIMECORTEX_CONFIG")
         .args(["eval", "bench", "--fake", "--data-dir"])
         .arg(
-            std::env::temp_dir()
-                .join(format!("pc-eval-bench-e2e-data-{}-{n}", std::process::id())),
+            std::env::temp_dir().join(format!("pc-eval-bench-e2e-data-{}-{n}", std::process::id())),
         )
         .args(args)
         .stdin(std::process::Stdio::piped())
@@ -85,8 +84,7 @@ fn eval_bench_held_out_adds_split_and_minimal_runs() {
         String::from_utf8_lossy(&out.stderr)
     );
     let text = String::from_utf8_lossy(&out.stdout);
-    let parsed: serde_json::Value =
-        serde_json::from_str(text.trim()).expect("json still printed");
+    let parsed: serde_json::Value = serde_json::from_str(text.trim()).expect("json still printed");
     assert_eq!(parsed["profile"], "minimal");
     assert_eq!(parsed["profile_supported"], true);
     assert_eq!(parsed["train"]["passed"], 5);
@@ -540,8 +538,7 @@ fn eval_bench_pilot_trace_fake_runs_only_contrast_arms() {
     // (seeded=0) rather than a fabricated excerpt.
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let root =
-        std::env::temp_dir().join(format!("pc-pilot-trace-e2e-{}-{n}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("pc-pilot-trace-e2e-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("fixture root");
     let records = root.join("records.jsonl");
@@ -581,8 +578,7 @@ fn eval_bench_pilot_trace_fake_runs_only_contrast_arms() {
         String::from_utf8_lossy(&out.stderr)
     );
     let records_text =
-        String::from_utf8_lossy(&std::fs::read(&records).expect("records written"))
-            .into_owned();
+        String::from_utf8_lossy(&std::fs::read(&records).expect("records written")).into_owned();
     let mut arms = std::collections::BTreeSet::new();
     for line in records_text.lines().filter(|l| !l.trim().is_empty()) {
         let record: serde_json::Value = serde_json::from_str(line).expect("record parses");

@@ -2,7 +2,6 @@
 
 use super::*;
 
-
 pub(crate) fn cmd_vault(args: &[String]) -> anyhow::Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("status");
     let rest = if args.is_empty() { args } else { &args[1..] };
@@ -62,7 +61,6 @@ pub(crate) fn cmd_vault(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-
 pub(crate) async fn cmd_a2a(args: &[String]) -> anyhow::Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("card");
     match sub {
@@ -87,7 +85,6 @@ pub(crate) async fn cmd_a2a(args: &[String]) -> anyhow::Result<()> {
     }
     Ok(())
 }
-
 
 pub(crate) fn cmd_audit(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;

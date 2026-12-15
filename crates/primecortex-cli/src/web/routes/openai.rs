@@ -3,7 +3,6 @@
 
 use super::*;
 
-
 // ---------------------------------------------------------------------------
 // OpenAI-compatible API (/v1/models, /v1/chat/completions)
 // ---------------------------------------------------------------------------
@@ -20,14 +19,12 @@ pub(crate) async fn openai_models(State(state): State<Arc<WebState>>) -> Json<se
     }))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct OpenAiMessage {
     pub(crate) role: String,
     #[serde(default)]
     pub(crate) content: serde_json::Value,
 }
-
 
 #[derive(Deserialize)]
 pub(crate) struct OpenAiChatBody {
@@ -37,7 +34,6 @@ pub(crate) struct OpenAiChatBody {
     #[serde(default)]
     pub(crate) stream: Option<bool>,
 }
-
 
 pub(crate) fn message_text(content: &serde_json::Value) -> String {
     match content {
@@ -50,7 +46,6 @@ pub(crate) fn message_text(content: &serde_json::Value) -> String {
         _ => String::new(),
     }
 }
-
 
 pub(crate) fn openai_to_history(messages: &[OpenAiMessage]) -> (Vec<Message>, String) {
     let mut history: Vec<Message> = Vec::new();
@@ -72,8 +67,11 @@ pub(crate) fn openai_to_history(messages: &[OpenAiMessage]) -> (Vec<Message>, St
     (history, last_user)
 }
 
-
-pub(crate) fn chunk_json(model: &str, delta: serde_json::Value, finish: Option<&str>) -> serde_json::Value {
+pub(crate) fn chunk_json(
+    model: &str,
+    delta: serde_json::Value,
+    finish: Option<&str>,
+) -> serde_json::Value {
     serde_json::json!({
         "id": "chatcmpl-primecortex",
         "object": "chat.completion.chunk",
@@ -86,7 +84,6 @@ pub(crate) fn chunk_json(model: &str, delta: serde_json::Value, finish: Option<&
         }],
     })
 }
-
 
 pub(crate) async fn openai_chat_completions(
     State(state): State<Arc<WebState>>,

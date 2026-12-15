@@ -2,13 +2,11 @@
 
 use super::*;
 
-
 pub(crate) async fn list_terminal_sessions_handler()
 -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let sessions = primecortex_tools::web_list_sessions().map_err(|e| store_err(&e))?;
     Ok(Json(serde_json::json!({ "sessions": sessions })))
 }
-
 
 #[derive(Deserialize)]
 pub(crate) struct OpenTerminalBody {
@@ -17,7 +15,6 @@ pub(crate) struct OpenTerminalBody {
     #[serde(default)]
     pub(crate) cwd: Option<String>,
 }
-
 
 pub(crate) async fn open_terminal_session_handler(
     State(state): State<Arc<WebState>>,
@@ -36,13 +33,11 @@ pub(crate) async fn open_terminal_session_handler(
     Ok(Json(serde_json::json!({ "ok": true, "session": info })))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct WriteTerminalBody {
     pub(crate) id: String,
     pub(crate) input: String,
 }
-
 
 pub(crate) async fn write_terminal_session_handler(
     Json(body): Json<WriteTerminalBody>,
@@ -51,7 +46,6 @@ pub(crate) async fn write_terminal_session_handler(
         .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
     Ok(Json(serde_json::json!({ "ok": true, "bytes": bytes })))
 }
-
 
 #[derive(Deserialize)]
 pub(crate) struct ReadTerminalBody {
@@ -63,7 +57,6 @@ pub(crate) struct ReadTerminalBody {
 pub(crate) const fn default_term_wait() -> u64 {
     250
 }
-
 
 pub(crate) async fn read_terminal_session_handler(
     Json(body): Json<ReadTerminalBody>,
@@ -78,14 +71,12 @@ pub(crate) async fn read_terminal_session_handler(
     })))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct ResizeTerminalBody {
     pub(crate) id: String,
     pub(crate) cols: u16,
     pub(crate) rows: u16,
 }
-
 
 pub(crate) async fn resize_terminal_session_handler(
     Json(body): Json<ResizeTerminalBody>,
@@ -94,7 +85,6 @@ pub(crate) async fn resize_terminal_session_handler(
         .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
-
 
 pub(crate) async fn ws_terminal_handler(
     AxPath(id): AxPath<String>,
@@ -153,7 +143,6 @@ pub(crate) async fn ws_terminal_handler(
         send_task.abort();
     }))
 }
-
 
 pub(crate) async fn kill_terminal_session_handler(
     AxPath(id): AxPath<String>,

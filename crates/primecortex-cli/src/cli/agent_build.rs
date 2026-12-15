@@ -3,7 +3,6 @@
 
 use super::*;
 
-
 /// Attach the learning layer (Reflexion buffer + ACE playbook +
 /// MemGPT paging) to an [`AgentConfig`] for one invocation.
 ///
@@ -138,7 +137,6 @@ pub(crate) fn attach_learning(
     cfg.paging_budget = paging_budget;
 }
 
-
 /// Lesson-store mode from a `PRIMECORTEX_LESSON_STORE` value
 /// (`off|readonly|readwrite|holdout`, see
 /// [`primecortex_memory::lessons::LessonStoreMode::from_env_value`]):
@@ -148,7 +146,6 @@ pub(crate) fn lesson_store_mode_from_value(
 ) -> Option<primecortex_memory::lessons::LessonStoreMode> {
     primecortex_memory::lessons::LessonStoreMode::from_env_value(value)
 }
-
 
 /// Frozen costly-success p50 from a `PRIMECORTEX_COSTLY_P50` value:
 /// digits only (trimmed), parsed as `usize`, `0` rejected (a frozen
@@ -164,7 +161,6 @@ pub(crate) fn costly_p50_override_from_value(value: Option<&str>) -> Option<usiz
     raw.parse::<usize>().ok().filter(|n| *n > 0)
 }
 
-
 /// Whether the learning layer is opted out for this invocation
 /// (`PRIMECORTEX_LEARNING=0|false|off`, case-insensitive).
 pub(crate) fn learning_disabled() -> bool {
@@ -176,7 +172,6 @@ pub(crate) fn learning_disabled() -> bool {
         Some("0" | "false" | "off" | "no")
     )
 }
-
 
 /// Build the ACP server for this invocation (compactor attached only
 /// when a token budget is configured).
@@ -209,11 +204,9 @@ pub(crate) fn build_acp_server(
         .with_context_window_tokens(context_window_tokens)
 }
 
-
 pub(crate) fn registry() -> Arc<ToolRegistry> {
     Arc::new(builtin_registry())
 }
-
 
 /// Load `<data_dir>/mcp.toml` servers into one registry together with
 /// the built-ins. Returns the registry plus the live handle that owns
@@ -223,10 +216,11 @@ pub(crate) fn registry() -> Arc<ToolRegistry> {
 ///   propagated by the caller (see the `mcp tools` command path);
 /// - individual server connect failures are reported on stderr and
 ///   recorded in the handle — they never abort the agent.
-pub(crate) async fn registry_with_mcp(data: &Path) -> anyhow::Result<(Arc<ToolRegistry>, LoadedMcp)> {
+pub(crate) async fn registry_with_mcp(
+    data: &Path,
+) -> anyhow::Result<(Arc<ToolRegistry>, LoadedMcp)> {
     registry_with_mcp_for(data, HarnessProfile::Rich).await
 }
-
 
 /// Like [`registry_with_mcp`], then filtered through
 /// [`profiled_registry`]: under `minimal`/`bash-only` MCP tools are
@@ -245,7 +239,6 @@ pub(crate) fn vault_prompt_addendum(data: &Path) -> String {
     }
     String::new()
 }
-
 
 pub(crate) async fn registry_with_mcp_for(
     data: &Path,
@@ -303,14 +296,16 @@ pub(crate) async fn registry_with_mcp_for(
     Ok((Arc::new(profiled_registry(&reg, profile)), loaded))
 }
 
-
 /// Resolve the harness profile from an explicit flag value and an
 /// env value (`--profile` wins over `$PRIMECORTEX_PROFILE`; neither
 /// set = `smart`, the zero-leak default). An unknown name is an
 /// `Err` carrying the supported list — callers decide between a
 /// loud exit-2 ([`profile_or_exit2`], validated commands) and a
 /// documented fallback (unvalidated helper paths). Pure function.
-pub(crate) fn resolve_profile_from(flag: Option<&str>, env: Option<&str>) -> Result<HarnessProfile, String> {
+pub(crate) fn resolve_profile_from(
+    flag: Option<&str>,
+    env: Option<&str>,
+) -> Result<HarnessProfile, String> {
     let raw = flag.or(env);
     match raw {
         None => Ok(HarnessProfile::Smart),
@@ -324,7 +319,6 @@ pub(crate) fn resolve_profile_from(flag: Option<&str>, env: Option<&str>) -> Res
     }
 }
 
-
 /// [`resolve_profile_from`] for one invocation's flags + env.
 pub(crate) fn resolve_profile(flags: &Flags) -> Result<HarnessProfile, String> {
     resolve_profile_from(
@@ -332,7 +326,6 @@ pub(crate) fn resolve_profile(flags: &Flags) -> Result<HarnessProfile, String> {
         env_nonempty("PRIMECORTEX_PROFILE").as_deref(),
     )
 }
-
 
 /// Validated profile resolution for agent-building commands
 /// (run/repl/wave/eval): an unknown `--profile`/`$PRIMECORTEX_PROFILE`
@@ -348,13 +341,14 @@ pub(crate) fn profile_or_exit2(flags: &Flags) -> HarnessProfile {
     }
 }
 
-
 pub(crate) fn agent_config(reasoning_override: Option<&str>) -> AgentConfig {
     agent_config_for(reasoning_override, None)
 }
 
-
-pub(crate) fn agent_config_for(reasoning_override: Option<&str>, personality: Option<&str>) -> AgentConfig {
+pub(crate) fn agent_config_for(
+    reasoning_override: Option<&str>,
+    personality: Option<&str>,
+) -> AgentConfig {
     let reasoning = reasoning_override
         .map(str::to_owned)
         .or_else(|| env_nonempty("PRIMECORTEX_REASONING"))
@@ -383,7 +377,6 @@ pub(crate) fn agent_config_for(reasoning_override: Option<&str>, personality: Op
     }
 }
 
-
 pub(crate) fn flags_agent_config(flags: &Flags) -> AgentConfig {
     let mut cfg = with_self_refine(
         agent_config_for(flags.reasoning.as_deref(), flags.personality.as_deref()),
@@ -398,7 +391,6 @@ pub(crate) fn flags_agent_config(flags: &Flags) -> AgentConfig {
     cfg
 }
 
-
 /// Layer the `--self-refine N` flag onto an [`AgentConfig`]
 /// (clamped to the core hard cap).
 pub(crate) fn with_self_refine(mut cfg: AgentConfig, rounds: Option<usize>) -> AgentConfig {
@@ -408,7 +400,6 @@ pub(crate) fn with_self_refine(mut cfg: AgentConfig, rounds: Option<usize>) -> A
     cfg
 }
 
-
 /// Approval policy for one invocation: `--approve-all` allows gated
 /// tools, `--deny-gated` denies, otherwise interactive terminal prompt
 /// when stdin is a TTY and silent deny elsewhere (headless-safe).
@@ -417,7 +408,10 @@ pub(crate) fn with_self_refine(mut cfg: AgentConfig, rounds: Option<usize>) -> A
 /// with no human ever seeing its arguments. It stays an explicit
 /// opt-in only; without it, approvals are bound per (tool, args),
 /// single-use, with a 120s TTL (see primecortex-core guardrails).
-pub(crate) fn approver_for(approve_all: bool, deny_gated: bool) -> primecortex_core::agent::Approver {
+pub(crate) fn approver_for(
+    approve_all: bool,
+    deny_gated: bool,
+) -> primecortex_core::agent::Approver {
     if approve_all {
         approve_all_approver()
     } else if deny_gated || !stdin_is_terminal() {
@@ -427,6 +421,36 @@ pub(crate) fn approver_for(approve_all: bool, deny_gated: bool) -> primecortex_c
     }
 }
 
+pub(crate) fn load_skills(dir: &Path) -> anyhow::Result<SkillRegistry> {
+    let root = skills_dir(dir);
+    let team_dir = std::env::var("PRIMECORTEX_TEAM_SKILLS_DIR")
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| p.is_dir());
+    let ws_dir = std::env::current_dir()
+        .ok()
+        .map(|d| d.join(".primecortex").join("skills"))
+        .filter(|p| p.is_dir());
+    if !root.exists() && team_dir.is_none() && ws_dir.is_none() {
+        return Ok(SkillRegistry::new());
+    }
+    let reg = SkillRegistry::load_layered(&root, ws_dir.as_deref(), team_dir.as_deref())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    // Isolation is visible, never silent: broken/duplicate files are
+    // skipped by the loader; surface each warning plus the count so
+    // operators (and the turn path) can see what did not load.
+    if !reg.load_warnings().is_empty() {
+        for warning in reg.load_warnings() {
+            eprintln!("warning: skipped invalid skill file: {warning}");
+        }
+        eprintln!(
+            "warning: skipped {} invalid skill file(s) under {}",
+            reg.skipped_count(),
+            root.display()
+        );
+    }
+    Ok(reg)
+}
 
 #[cfg(test)]
 mod learning_builder_tests {
@@ -458,7 +482,7 @@ mod learning_builder_tests {
             std::env::remove_var("PRIMECORTEX_PAGE_BUDGET");
             std::env::remove_var("PRIMECORTEX_SIDE_MODEL");
         }
-        let dir = crate::data_dir(&Flags::default());
+        let dir = data_dir(&Flags::default());
         let sessions = primecortex_cli::open_session_store(&dir).expect("sessions");
         let memory = primecortex_cli::open_memory_store(&dir).expect("memory");
         let mut seeded = primecortex_types::MemoryEntry::new(
@@ -671,35 +695,4 @@ mod learning_builder_tests {
         });
         assert_eq!(cfg.profile, HarnessProfile::Minimal);
     }
-}
-
-pub(crate) fn load_skills(dir: &Path) -> anyhow::Result<SkillRegistry> {
-    let root = skills_dir(dir);
-    let team_dir = std::env::var("PRIMECORTEX_TEAM_SKILLS_DIR")
-        .ok()
-        .map(|s| PathBuf::from(s.trim()))
-        .filter(|p| p.is_dir());
-    let ws_dir = std::env::current_dir()
-        .ok()
-        .map(|d| d.join(".primecortex").join("skills"))
-        .filter(|p| p.is_dir());
-    if !root.exists() && team_dir.is_none() && ws_dir.is_none() {
-        return Ok(SkillRegistry::new());
-    }
-    let reg = SkillRegistry::load_layered(&root, ws_dir.as_deref(), team_dir.as_deref())
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    // Isolation is visible, never silent: broken/duplicate files are
-    // skipped by the loader; surface each warning plus the count so
-    // operators (and the turn path) can see what did not load.
-    if !reg.load_warnings().is_empty() {
-        for warning in reg.load_warnings() {
-            eprintln!("warning: skipped invalid skill file: {warning}");
-        }
-        eprintln!(
-            "warning: skipped {} invalid skill file(s) under {}",
-            reg.skipped_count(),
-            root.display()
-        );
-    }
-    Ok(reg)
 }

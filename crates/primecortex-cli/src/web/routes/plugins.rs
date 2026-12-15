@@ -3,7 +3,6 @@
 
 use super::*;
 
-
 /// Test connectivity for a configured enterprise native plugin (`POST /api/plugins/native/{id}/test`).
 pub(crate) async fn test_native_plugin_handler(
     State(state): State<Arc<WebState>>,
@@ -19,8 +18,9 @@ pub(crate) async fn test_native_plugin_handler(
     }
 }
 
-
-pub(crate) async fn get_harness_config_handler(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+pub(crate) async fn get_harness_config_handler(
+    State(state): State<Arc<WebState>>,
+) -> Json<serde_json::Value> {
     let dir = web_data_dir(&state);
     let cfg = primecortex_tools::HarnessConfig::load(&dir);
     Json(serde_json::json!({
@@ -29,7 +29,6 @@ pub(crate) async fn get_harness_config_handler(State(state): State<Arc<WebState>
         "supported_themes": primecortex_tools::SUPPORTED_THEMES,
     }))
 }
-
 
 #[derive(Deserialize)]
 pub(crate) struct SetHarnessConfigReq {
@@ -42,7 +41,6 @@ pub(crate) struct SetHarnessConfigReq {
     #[serde(default)]
     pub(crate) default_split_tab: Option<String>,
 }
-
 
 pub(crate) async fn set_harness_config_handler(
     State(state): State<Arc<WebState>>,
@@ -73,19 +71,18 @@ pub(crate) async fn set_harness_config_handler(
     Ok(Json(serde_json::json!({ "ok": true, "config": cfg })))
 }
 
-
-pub(crate) async fn get_approval_mode_handler(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+pub(crate) async fn get_approval_mode_handler(
+    State(state): State<Arc<WebState>>,
+) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "mode": state.approvals.mode().as_str(),
     }))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct SetApprovalModeRequest {
     pub(crate) mode: String,
 }
-
 
 pub(crate) async fn set_approval_mode_handler(
     State(state): State<Arc<WebState>>,
@@ -106,7 +103,6 @@ pub(crate) async fn set_approval_mode_handler(
     }))
 }
 
-
 pub(crate) async fn list_native_plugins_handler(
     State(state): State<Arc<WebState>>,
 ) -> Json<serde_json::Value> {
@@ -122,7 +118,6 @@ pub(crate) async fn list_native_plugins_handler(
     }))
 }
 
-
 pub(crate) async fn list_plugin_oauth_families_handler(
     State(state): State<Arc<WebState>>,
 ) -> Json<serde_json::Value> {
@@ -132,7 +127,6 @@ pub(crate) async fn list_plugin_oauth_families_handler(
     }))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct SaveOAuthAppBody {
     pub(crate) client_id: String,
@@ -141,7 +135,6 @@ pub(crate) struct SaveOAuthAppBody {
     #[serde(default)]
     pub(crate) scopes: Option<String>,
 }
-
 
 pub(crate) async fn save_plugin_oauth_app_handler(
     State(state): State<Arc<WebState>>,
@@ -185,7 +178,6 @@ pub(crate) async fn save_plugin_oauth_app_handler(
     })))
 }
 
-
 #[derive(Deserialize, Default)]
 pub(crate) struct StartOAuthBody {
     #[serde(default)]
@@ -194,11 +186,9 @@ pub(crate) struct StartOAuthBody {
     pub(crate) connect_family: bool,
 }
 
-
 pub(crate) fn default_true_oauth() -> bool {
     true
 }
-
 
 pub(crate) async fn start_plugin_oauth_handler(
     State(state): State<Arc<WebState>>,
@@ -284,7 +274,6 @@ pub(crate) async fn start_plugin_oauth_handler(
     }
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct OAuthCallbackQuery {
     #[serde(default)]
@@ -296,7 +285,6 @@ pub(crate) struct OAuthCallbackQuery {
     #[serde(default)]
     pub(crate) error_description: Option<String>,
 }
-
 
 pub(crate) async fn plugin_oauth_callback_handler(
     State(state): State<Arc<WebState>>,
@@ -393,7 +381,6 @@ h1{{margin:0 0 8px;font-size:18px;}}p{{margin:0;color:#a1a1aa;font-size:13.5px;l
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct UpdateNativePluginRequest {
     #[serde(default)]
@@ -403,7 +390,6 @@ pub(crate) struct UpdateNativePluginRequest {
     #[serde(default)]
     pub(crate) disconnect: bool,
 }
-
 
 pub(crate) async fn update_native_plugin_handler(
     State(state): State<Arc<WebState>>,
@@ -453,13 +439,11 @@ pub(crate) async fn update_native_plugin_handler(
     })))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct GithubDeviceStartReq {
     #[serde(default)]
     pub(crate) client_id: String,
 }
-
 
 pub(crate) async fn github_device_start_handler(
     State(state): State<Arc<WebState>>,
@@ -479,13 +463,11 @@ pub(crate) async fn github_device_start_handler(
     Ok(Json(serde_json::json!({ "ok": true, "device": start })))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct GithubDevicePollReq {
     pub(crate) client_id: String,
     pub(crate) device_code: String,
 }
-
 
 pub(crate) async fn github_device_poll_handler(
     State(state): State<Arc<WebState>>,

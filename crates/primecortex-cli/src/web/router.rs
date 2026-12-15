@@ -1,9 +1,8 @@
 //! Router assembly (UI shell + `/api/*` + OpenAI-compatible surface,
 //! token-gated) and server startup.
 
-use super::*;
 use super::routes::*;
-
+use super::*;
 
 /// Build the full router (UI + API + OpenAI-compat).
 pub fn router(state: Arc<WebState>) -> Router {
@@ -263,7 +262,6 @@ pub fn router(state: Arc<WebState>) -> Router {
         .merge(api)
         .with_state(state)
 }
-
 
 /// Bind + serve until the process is killed (production path).
 pub async fn serve(state: Arc<WebState>, addr: SocketAddr) -> Result<(), String> {

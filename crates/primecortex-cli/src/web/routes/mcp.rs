@@ -2,8 +2,9 @@
 
 use super::*;
 
-
-pub(crate) async fn list_mcp_handler(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+pub(crate) async fn list_mcp_handler(
+    State(state): State<Arc<WebState>>,
+) -> Json<serde_json::Value> {
     let dir = web_data_dir(&state);
     let servers = crate::integrations::list_mcp_summaries(&dir).unwrap_or_default();
     let github = crate::integrations::github_status(&dir);
@@ -14,7 +15,6 @@ pub(crate) async fn list_mcp_handler(State(state): State<Arc<WebState>>) -> Json
     }))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct InstallMcpBody {
     pub(crate) preset: String,
@@ -23,7 +23,6 @@ pub(crate) struct InstallMcpBody {
     #[serde(default)]
     pub(crate) direct: bool,
 }
-
 
 pub(crate) async fn install_mcp_preset_handler(
     State(state): State<Arc<WebState>>,
@@ -44,7 +43,6 @@ pub(crate) async fn install_mcp_preset_handler(
     })))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct AddCustomMcpBody {
     pub(crate) name: String,
@@ -56,7 +54,6 @@ pub(crate) struct AddCustomMcpBody {
     #[serde(default)]
     pub(crate) deferred: bool,
 }
-
 
 pub(crate) async fn add_custom_mcp_handler(
     State(state): State<Arc<WebState>>,
@@ -79,7 +76,6 @@ pub(crate) async fn add_custom_mcp_handler(
     })))
 }
 
-
 pub(crate) async fn remove_mcp_handler(
     State(state): State<Arc<WebState>>,
     AxPath(name): AxPath<String>,
@@ -90,12 +86,12 @@ pub(crate) async fn remove_mcp_handler(
     Ok(Json(serde_json::json!({"removed": removed, "name": name})))
 }
 
-
-pub(crate) async fn get_github_status(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+pub(crate) async fn get_github_status(
+    State(state): State<Arc<WebState>>,
+) -> Json<serde_json::Value> {
     let dir = web_data_dir(&state);
     Json(serde_json::json!(crate::integrations::github_status(&dir)))
 }
-
 
 #[derive(Deserialize)]
 pub(crate) struct ConnectGitHubBody {
@@ -104,7 +100,6 @@ pub(crate) struct ConnectGitHubBody {
     #[serde(default)]
     pub(crate) direct: bool,
 }
-
 
 pub(crate) async fn connect_github_handler(
     State(state): State<Arc<WebState>>,
@@ -127,7 +122,6 @@ pub(crate) async fn connect_github_handler(
         .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
     Ok(Json(serde_json::json!(status)))
 }
-
 
 pub(crate) async fn disconnect_github_handler(
     State(state): State<Arc<WebState>>,

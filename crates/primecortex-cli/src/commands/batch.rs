@@ -3,7 +3,6 @@
 
 use super::*;
 
-
 /// Production `@url:` fetcher over the SSRF-guarded `web.fetch` path
 /// (the same `WebFetchTool` the model calls; loopback only when the
 /// tool allows it — default-deny for private targets).
@@ -38,7 +37,6 @@ impl primecortex_core::UrlFetcher for WebFetchUrlFetcher {
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
@@ -63,7 +61,6 @@ pub(crate) struct BatchRecord {
     pub(crate) outcome: BatchOutcome,
 }
 
-
 /// One ShareGPT message entry.
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct BatchMessage {
@@ -72,7 +69,6 @@ pub(crate) struct BatchMessage {
     /// Message text (tool payloads are stringified JSON).
     pub(crate) content: String,
 }
-
 
 /// Structured per-task outcome for batch records.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -95,7 +91,6 @@ pub(crate) struct BatchOutcome {
     pub(crate) millis: u64,
 }
 
-
 /// Parse a batch prompt file: one task per line, blank lines and
 /// `#`-comment lines skipped. Returns the prompts in file order.
 pub(crate) fn parse_batch_prompts(text: &str) -> Vec<String> {
@@ -105,7 +100,6 @@ pub(crate) fn parse_batch_prompts(text: &str) -> Vec<String> {
         .map(ToOwned::to_owned)
         .collect()
 }
-
 
 /// Build the ShareGPT-shaped message list for one batch task history.
 pub(crate) fn batch_messages(history: &[Message]) -> Vec<BatchMessage> {
@@ -150,7 +144,6 @@ pub(crate) fn batch_messages(history: &[Message]) -> Vec<BatchMessage> {
     }
     out
 }
-
 
 /// `primecortex batch <prompts-file> [--output FILE|-] [--max-concurrent N] [--fake] [--data-dir DIR]`
 ///
@@ -206,13 +199,11 @@ pub(crate) async fn cmd_batch(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-
 /// Internal work item for `run_batch_tasks` (index + prompt).
 pub(crate) struct BatchTaskItem {
     pub(crate) index: usize,
     pub(crate) prompt: String,
 }
-
 
 /// Run batch tasks with bounded concurrency; records in input order.
 pub(crate) async fn run_batch_tasks(
@@ -272,7 +263,6 @@ pub(crate) async fn run_batch_tasks(
     records.sort_by_key(|r| r.index);
     records
 }
-
 
 /// Run one batch task to a structured record.
 pub(crate) async fn run_one_batch_task(

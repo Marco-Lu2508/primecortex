@@ -2,7 +2,6 @@
 
 use super::*;
 
-
 /// Real held-out gate scorer for `refine --apply`: runs the
 /// primecortex-eval builtin scenarios through the configured
 /// provider (same provider family as the reflector turn) against
@@ -15,7 +14,6 @@ pub(crate) struct EvalGateScorer {
     pub(crate) scenarios: Vec<Scenario>,
     pub(crate) cwd: String,
 }
-
 
 #[async_trait::async_trait]
 impl primecortex_core::RefineScorer for EvalGateScorer {
@@ -59,7 +57,6 @@ impl primecortex_core::RefineScorer for EvalGateScorer {
         total / self.scenarios.len() as f32
     }
 }
-
 
 /// `primecortex refine [--focus TEXT] [--apply]` — two-phase harness refinement.
 ///

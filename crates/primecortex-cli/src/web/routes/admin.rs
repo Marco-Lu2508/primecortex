@@ -3,7 +3,6 @@
 
 use super::*;
 
-
 #[derive(Deserialize)]
 pub(crate) struct AuditQuery {
     #[serde(default = "default_audit_days")]
@@ -12,16 +11,13 @@ pub(crate) struct AuditQuery {
     pub(crate) limit: usize,
 }
 
-
 pub(crate) const fn default_audit_days() -> i64 {
     90
 }
 
-
 pub(crate) const fn default_audit_limit() -> usize {
     100
 }
-
 
 pub(crate) async fn list_audit(
     State(state): State<Arc<WebState>>,
@@ -38,7 +34,6 @@ pub(crate) async fn list_audit(
     ))
 }
 
-
 pub(crate) async fn export_session_otel(
     State(state): State<Arc<WebState>>,
     AxPath(id_text): AxPath<String>,
@@ -51,14 +46,12 @@ pub(crate) async fn export_session_otel(
     Ok(Json(doc))
 }
 
-
 pub(crate) async fn list_teams(
     State(state): State<Arc<WebState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let teams = state.teams.list().map_err(|e| store_err(&e))?;
     Ok(Json(serde_json::json!({ "teams": teams })))
 }
-
 
 pub(crate) async fn upsert_team(
     State(state): State<Arc<WebState>>,
@@ -71,12 +64,10 @@ pub(crate) async fn upsert_team(
     ))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct RunTeamBody {
     pub(crate) goal: String,
 }
-
 
 pub(crate) async fn run_team_handler(
     State(state): State<Arc<WebState>>,
@@ -128,14 +119,12 @@ pub(crate) async fn run_team_handler(
     })))
 }
 
-
 pub(crate) async fn list_routines(
     State(state): State<Arc<WebState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let routines = state.routines.list().map_err(|e| store_err(&e))?;
     Ok(Json(serde_json::json!({ "routines": routines })))
 }
-
 
 pub(crate) async fn upsert_routine(
     State(state): State<Arc<WebState>>,
@@ -147,7 +136,6 @@ pub(crate) async fn upsert_routine(
         Json(serde_json::json!({ "routine": saved })),
     ))
 }
-
 
 pub(crate) async fn list_plugins(
     State(state): State<Arc<WebState>>,
@@ -162,7 +150,6 @@ pub(crate) async fn list_plugins(
     ))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct PluginActionBody {
     pub(crate) action: String,
@@ -170,7 +157,6 @@ pub(crate) struct PluginActionBody {
     pub(crate) description: Option<String>,
     pub(crate) enabled: Option<bool>,
 }
-
 
 pub(crate) async fn manage_plugins(
     State(state): State<Arc<WebState>>,

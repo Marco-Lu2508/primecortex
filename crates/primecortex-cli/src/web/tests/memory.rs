@@ -55,8 +55,7 @@ async fn memory_skills_schedules_and_rules_endpoints() {
         .await
         .unwrap();
 
-    let skill_md =
-        "---\nname: web-skill\ndescription: Test skill\n---\nAlways run cargo test.\n";
+    let skill_md = "---\nname: web-skill\ndescription: Test skill\n---\nAlways run cargo test.\n";
     let skill_save = client
         .post(format!("{base}/api/skills"))
         .json(&serde_json::json!({"raw": skill_md}))

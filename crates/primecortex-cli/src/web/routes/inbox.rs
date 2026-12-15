@@ -2,12 +2,13 @@
 
 use super::*;
 
-
 // ---------------------------------------------------------------------------
 // Proactive Inbox API ("Dot"-style autonomous agent notifications)
 // ---------------------------------------------------------------------------
 
-pub(crate) async fn list_inbox_handler(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+pub(crate) async fn list_inbox_handler(
+    State(state): State<Arc<WebState>>,
+) -> Json<serde_json::Value> {
     let messages = state.inbox.list(false);
     let unread = state.inbox.unread_count();
     Json(serde_json::json!({
@@ -15,7 +16,6 @@ pub(crate) async fn list_inbox_handler(State(state): State<Arc<WebState>>) -> Js
         "messages": messages,
     }))
 }
-
 
 #[derive(Deserialize)]
 pub(crate) struct PushInboxBody {
@@ -28,7 +28,6 @@ pub(crate) struct PushInboxBody {
     #[serde(default)]
     pub(crate) action_prompt: Option<String>,
 }
-
 
 pub(crate) async fn push_inbox_handler(
     State(state): State<Arc<WebState>>,
@@ -48,7 +47,6 @@ pub(crate) async fn push_inbox_handler(
     Ok(Json(serde_json::json!({ "ok": true, "message": msg })))
 }
 
-
 pub(crate) async fn read_inbox_item_handler(
     State(state): State<Arc<WebState>>,
     AxPath(id): AxPath<String>,
@@ -57,12 +55,12 @@ pub(crate) async fn read_inbox_item_handler(
     Json(serde_json::json!({ "ok": ok, "unread": state.inbox.unread_count() }))
 }
 
-
-pub(crate) async fn read_all_inbox_handler(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+pub(crate) async fn read_all_inbox_handler(
+    State(state): State<Arc<WebState>>,
+) -> Json<serde_json::Value> {
     let marked = state.inbox.mark_all_read().unwrap_or(0);
     Json(serde_json::json!({ "ok": true, "marked": marked, "unread": 0 }))
 }
-
 
 pub(crate) async fn delete_inbox_item_handler(
     State(state): State<Arc<WebState>>,
@@ -71,7 +69,6 @@ pub(crate) async fn delete_inbox_item_handler(
     let removed = state.inbox.delete(&id).unwrap_or(false);
     Json(serde_json::json!({ "ok": removed, "unread": state.inbox.unread_count() }))
 }
-
 
 pub(crate) async fn inbox_stream_handler(State(state): State<Arc<WebState>>) -> Response {
     let rx = state.inbox.subscribe();

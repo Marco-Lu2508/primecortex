@@ -37,9 +37,8 @@ pub(crate) async fn cmd_acp_serve(args: &[String]) -> anyhow::Result<()> {
         &data,
         pick_provider_for_review(&flags),
     );
-    let server = Arc::new(
-        build_acp_server(provider, tools, cfg, cwd, &flags).with_session_store(store),
-    );
+    let server =
+        Arc::new(build_acp_server(provider, tools, cfg, cwd, &flags).with_session_store(store));
     primecortex_acp::serve_stdio(server).await?;
     Ok(())
 }

@@ -2,7 +2,6 @@
 
 use super::*;
 
-
 pub(crate) fn cmd_providers(args: &[String], direct_connect: bool) -> anyhow::Result<()> {
     use std::io::IsTerminal;
     let (sub, rest): (&str, &[String]) = if direct_connect {
@@ -229,7 +228,6 @@ pub(crate) fn cmd_providers(args: &[String], direct_connect: bool) -> anyhow::Re
         }
     }
 }
-
 
 pub(crate) async fn cmd_oauth(args: &[String]) -> anyhow::Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("list");

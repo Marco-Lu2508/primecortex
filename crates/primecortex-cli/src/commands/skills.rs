@@ -3,8 +3,6 @@
 
 use super::*;
 
-
-
 pub(crate) async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("");
     let rest_all: &[String] = if args.is_empty() { &[] } else { &args[1..] };
@@ -436,7 +434,6 @@ pub(crate) async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
     }
 }
 
-
 /// Parse a plain-text transcript for `skills extract`: role-tagged
 /// lines (`[user] ...`, `user: ...`, `### assistant ...`) start a
 /// new message; other lines continue the current one. Text before
@@ -530,7 +527,6 @@ pub(crate) fn parse_transcript_text(text: &str) -> Vec<Message> {
     messages
 }
 
-
 pub(crate) fn status_label(status: SkillStatus) -> &'static str {
     match status {
         SkillStatus::Active => "active",
@@ -538,7 +534,6 @@ pub(crate) fn status_label(status: SkillStatus) -> &'static str {
         SkillStatus::Archived => "archived",
     }
 }
-
 
 pub(crate) fn scan_score(args: &[String]) -> Option<f32> {
     let mut i = 0;

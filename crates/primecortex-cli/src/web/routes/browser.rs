@@ -3,7 +3,6 @@
 
 use super::*;
 
-
 pub(crate) async fn list_browser_sessions_handler() -> Json<serde_json::Value> {
     let chromium = primecortex_tools::web_browser_available();
     let sessions = primecortex_tools::web_browser_list().await;
@@ -13,7 +12,6 @@ pub(crate) async fn list_browser_sessions_handler() -> Json<serde_json::Value> {
         "sessions": sessions,
     }))
 }
-
 
 #[derive(Deserialize)]
 pub(crate) struct OpenBrowserBody {
@@ -34,7 +32,6 @@ pub(crate) const fn default_bw() -> u32 {
 pub(crate) const fn default_bh() -> u32 {
     800
 }
-
 
 pub(crate) async fn open_browser_session_handler(
     State(state): State<Arc<WebState>>,
@@ -57,13 +54,11 @@ pub(crate) async fn open_browser_session_handler(
     Ok(Json(serde_json::json!({ "ok": true, "session": info })))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct NavigateBrowserBody {
     pub(crate) id: String,
     pub(crate) url: String,
 }
-
 
 pub(crate) async fn navigate_browser_handler(
     Json(body): Json<NavigateBrowserBody>,
@@ -74,13 +69,11 @@ pub(crate) async fn navigate_browser_handler(
     Ok(Json(serde_json::json!({ "ok": true, "frame": frame })))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct ActionBrowserBody {
     pub(crate) id: String,
     pub(crate) action: String,
 }
-
 
 pub(crate) async fn action_browser_handler(
     Json(body): Json<ActionBrowserBody>,
@@ -91,7 +84,6 @@ pub(crate) async fn action_browser_handler(
     Ok(Json(serde_json::json!({ "ok": true, "frame": frame })))
 }
 
-
 pub(crate) async fn frame_browser_handler(
     AxPath(id): AxPath<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -100,7 +92,6 @@ pub(crate) async fn frame_browser_handler(
         .map_err(|e| err_json(StatusCode::NOT_FOUND, &e.to_string()))?;
     Ok(Json(serde_json::json!({ "ok": true, "frame": frame })))
 }
-
 
 #[derive(Deserialize)]
 pub(crate) struct MouseBrowserBody {
@@ -126,7 +117,6 @@ pub(crate) const fn default_click_cnt() -> u32 {
     1
 }
 
-
 pub(crate) async fn mouse_browser_handler(
     Json(body): Json<MouseBrowserBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -145,7 +135,6 @@ pub(crate) async fn mouse_browser_handler(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct KeyBrowserBody {
     pub(crate) id: String,
@@ -159,7 +148,6 @@ pub(crate) struct KeyBrowserBody {
     #[serde(default)]
     pub(crate) modifiers: u32,
 }
-
 
 pub(crate) async fn key_browser_handler(
     Json(body): Json<KeyBrowserBody>,
@@ -176,7 +164,6 @@ pub(crate) async fn key_browser_handler(
     .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
-
 
 pub(crate) async fn ws_browser_handler(
     AxPath(id): AxPath<String>,
@@ -362,7 +349,6 @@ pub(crate) async fn ws_browser_handler(
     }))
 }
 
-
 pub(crate) async fn close_browser_session_handler(
     AxPath(id): AxPath<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -370,7 +356,6 @@ pub(crate) async fn close_browser_session_handler(
         .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
     Ok(Json(serde_json::json!({ "ok": true, "closed": closed })))
 }
-
 
 pub(crate) async fn list_browser_tabs_handler(
     AxPath(id): AxPath<String>,
@@ -381,11 +366,9 @@ pub(crate) async fn list_browser_tabs_handler(
     Ok(Json(serde_json::json!({ "ok": true, "tabs": tabs })))
 }
 
-
 pub(crate) fn default_browser_id() -> String {
     "shared".to_owned()
 }
-
 
 #[derive(Deserialize)]
 pub(crate) struct NewBrowserTabReq {
@@ -394,7 +377,6 @@ pub(crate) struct NewBrowserTabReq {
     #[serde(default)]
     pub(crate) url: Option<String>,
 }
-
 
 pub(crate) async fn new_browser_tab_handler(
     Json(body): Json<NewBrowserTabReq>,
@@ -405,14 +387,12 @@ pub(crate) async fn new_browser_tab_handler(
     Ok(Json(serde_json::json!({ "ok": true, "tabs": tabs })))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct BrowserTabIdReq {
     #[serde(default = "default_browser_id")]
     pub(crate) id: String,
     pub(crate) target_id: String,
 }
-
 
 pub(crate) async fn switch_browser_tab_handler(
     Json(body): Json<BrowserTabIdReq>,
@@ -422,7 +402,6 @@ pub(crate) async fn switch_browser_tab_handler(
         .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
     Ok(Json(serde_json::json!({ "ok": true, "tabs": tabs })))
 }
-
 
 pub(crate) async fn close_browser_tab_handler(
     Json(body): Json<BrowserTabIdReq>,

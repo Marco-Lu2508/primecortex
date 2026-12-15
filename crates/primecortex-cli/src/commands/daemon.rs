@@ -2,7 +2,6 @@
 
 use super::*;
 
-
 /// `primecortex daemon start|status|stop|attach [--data-dir DIR] [--interval SECONDS] [--heartbeat \"id|prompt|seconds\"]`
 ///
 /// - `start`: detach a `daemon run` child (own log + PID file in the

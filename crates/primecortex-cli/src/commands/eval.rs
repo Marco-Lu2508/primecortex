@@ -3,7 +3,6 @@
 
 use super::*;
 
-
 /// `primecortex eval bench --pilot --screen` — Phase-1 screening
 /// entry (pc23; Opus R4 Q2/Q5): instead of the paired pilot (no
 /// train phase), screen the hidden-checker variants of the test
@@ -117,7 +116,6 @@ pub(crate) async fn cmd_eval_bench_screen(
     eprintln!("screen-report: {}", report_path.display());
     Ok(())
 }
-
 
 /// `primecortex eval bench [--held-out] [--profile rich|minimal|bash-only]
 /// [--json] [--fake]` — artifact-state bench rig v2. With `--pilot`

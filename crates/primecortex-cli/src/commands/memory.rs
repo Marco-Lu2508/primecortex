@@ -3,7 +3,6 @@
 
 use super::*;
 
-
 pub(crate) fn kind_label(kind: MemoryKind) -> &'static str {
     match kind {
         MemoryKind::Fact => "fact",
@@ -13,7 +12,6 @@ pub(crate) fn kind_label(kind: MemoryKind) -> &'static str {
         MemoryKind::Insight => "insight",
     }
 }
-
 
 pub(crate) fn parse_kind(text: &str) -> anyhow::Result<MemoryKind> {
     match text.to_lowercase().as_str() {
@@ -27,7 +25,6 @@ pub(crate) fn parse_kind(text: &str) -> anyhow::Result<MemoryKind> {
         )),
     }
 }
-
 
 pub(crate) async fn cmd_memory_async(args: &[String]) -> anyhow::Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("");
@@ -366,7 +363,6 @@ pub(crate) async fn cmd_memory_async(args: &[String]) -> anyhow::Result<()> {
     }
 }
 
-
 /// `primecortex reflect list [--session ID] | show <n>`
 /// Episodic reflection buffer (Reflexion). `list` shows newest first;
 /// `show <n>` prints reflection n (0 = newest) in full with evidence.
@@ -431,7 +427,6 @@ pub(crate) async fn cmd_reflect(args: &[String]) -> anyhow::Result<()> {
         }
     }
 }
-
 
 /// `primecortex playbook list | show <id> | prune | curate`
 /// ACE evolving playbook over the memory store (tagged lessons).
@@ -550,7 +545,6 @@ pub(crate) async fn cmd_playbook(args: &[String]) -> anyhow::Result<()> {
         }
     }
 }
-
 
 /// Fresh-lesson candidates for `playbook curate`: recent `Lesson`
 /// memory entries that are not playbook-tagged yet (capped,

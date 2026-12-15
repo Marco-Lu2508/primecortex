@@ -3,7 +3,6 @@
 
 use super::*;
 
-
 pub(crate) const DISCOVERED_MODELS_FILE: &str = "discovered-models.json";
 
 /// Load cached per-provider live-discovered model IDs from `<data_dir>/discovered-models.json`.
@@ -15,7 +14,6 @@ pub(crate) fn load_discovered_models(
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
 }
-
 
 /// Persist live-discovered model IDs atomically (`0o600` on Unix) under `<data_dir>/discovered-models.json`.
 pub(crate) fn save_discovered_models(
@@ -47,7 +45,6 @@ pub(crate) fn save_discovered_models(
     std::fs::rename(&tmp, &path).map_err(|e| format!("rename: {e}"))?;
     Ok(())
 }
-
 
 /// `POST /api/providers/{id}/discover` — live-discover available models/deployments directly
 /// from the configured provider account (Azure AI Foundry, Google Vertex, Gemini API, or OpenAI-compatible).
@@ -218,7 +215,6 @@ pub(crate) async fn discover_provider_models_handler(
     })))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct UpdateProviderModelsBody {
     #[serde(default)]
@@ -226,7 +222,6 @@ pub(crate) struct UpdateProviderModelsBody {
     #[serde(default)]
     pub(crate) only_discovered: Option<bool>,
 }
-
 
 /// `POST /api/providers/{id}/models` — live-update a provider's explicit `allowed_models`
 /// ("Meine Modelle") and `only_discovered` flag in `providers.json` without restart.
@@ -288,7 +283,6 @@ pub(crate) async fn update_provider_models_handler(
         "only_discovered": out_od,
     })))
 }
-
 
 pub(crate) async fn list_providers(
     State(state): State<Arc<WebState>>,
@@ -570,7 +564,6 @@ pub(crate) async fn list_providers(
         "providers": list,
     })))
 }
-
 
 pub(crate) async fn fetch_provider_models(
     State(state): State<Arc<WebState>>,

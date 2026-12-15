@@ -2,7 +2,6 @@
 
 use super::*;
 
-
 /// `primecortex wave "<prompt>" [--agents N]` — run `run_wave_with`
 /// for real: N parallel children (default 2) on the same prompt,
 /// structured JSON outcomes on stdout. Ctrl-C cancels the wave token
@@ -84,7 +83,6 @@ pub(crate) async fn cmd_wave(args: &[String]) -> anyhow::Result<()> {
     );
     Ok(())
 }
-
 
 /// `primecortex wave <label=goal> [<label=goal> …] [--fake] [--data-dir DIR]`
 ///

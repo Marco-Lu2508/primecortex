@@ -3,7 +3,6 @@
 
 use super::*;
 
-
 pub(crate) async fn list_skills_catalog() -> Json<serde_json::Value> {
     let cat: Vec<serde_json::Value> = primecortex_skills::SkillRegistry::curated_catalog()
         .iter()
@@ -18,12 +17,10 @@ pub(crate) async fn list_skills_catalog() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "catalog": cat }))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct InstallSkillBody {
     pub(crate) name: String,
 }
-
 
 pub(crate) async fn install_skill_template(
     State(state): State<Arc<WebState>>,
@@ -47,12 +44,10 @@ pub(crate) async fn install_skill_template(
     Ok(Json(serde_json::json!({ "ok": true, "name": tpl.name })))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct SkillUpsertRequest {
     pub(crate) raw: String,
 }
-
 
 pub(crate) fn load_web_skills_registry(
     state: &WebState,
@@ -79,7 +74,6 @@ pub(crate) fn load_web_skills_registry(
     .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
 }
 
-
 pub(crate) async fn list_skills(
     State(state): State<Arc<WebState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -103,7 +97,6 @@ pub(crate) async fn list_skills(
     Ok(Json(serde_json::json!({"skills": rows})))
 }
 
-
 pub(crate) async fn get_skill(
     State(state): State<Arc<WebState>>,
     AxPath(name): AxPath<String>,
@@ -124,7 +117,6 @@ pub(crate) async fn get_skill(
         "raw": primecortex_skills::render_skill_md(doc),
     })))
 }
-
 
 pub(crate) async fn save_skill(
     State(state): State<Arc<WebState>>,

@@ -3,7 +3,6 @@
 
 use super::*;
 
-
 // ---------------------------------------------------------------------------
 // Chat (SSE) + approval answer
 // ---------------------------------------------------------------------------
@@ -18,13 +17,11 @@ pub(crate) struct ChatBody {
     pub(crate) approval_mode: Option<String>,
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct ApproveBody {
     pub(crate) approval_id: String,
     pub(crate) approved: bool,
 }
-
 
 pub(crate) async fn approve(
     State(state): State<Arc<WebState>>,
@@ -41,7 +38,6 @@ pub(crate) async fn approve(
         ))
     }
 }
-
 
 pub(crate) async fn chat(
     State(state): State<Arc<WebState>>,
@@ -322,7 +318,6 @@ pub(crate) async fn chat(
         .unwrap_or_else(|_| Response::new(Body::empty())))
 }
 
-
 /// Live-reattach SSE endpoint (`GET /api/sessions/{id}/stream`) for detached background turns.
 pub(crate) async fn attach_session_stream(
     State(state): State<Arc<WebState>>,
@@ -367,7 +362,6 @@ pub(crate) async fn attach_session_stream(
         .body(Body::from_stream(combined))
         .unwrap_or_else(|_| Response::new(Body::empty())))
 }
-
 
 /// Serve crisp PrimeCortex SVG favicon (`/favicon.svg` and `/favicon.ico`).
 pub(crate) async fn favicon_handler() -> Response {

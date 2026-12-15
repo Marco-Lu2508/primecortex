@@ -3,7 +3,6 @@
 
 use super::*;
 
-
 /// Derive an immediate, readable zero-cost chat title from the user's first message
 /// (cleans URLs like `https://www.schlaukopf.de/...` and filler verbs like `Öffne mal`).
 #[must_use]
@@ -96,7 +95,6 @@ pub fn derive_smart_title(raw: &str) -> String {
     truncate_title(&capitalized, 48)
 }
 
-
 pub(crate) fn truncate_title(s: &str, max_chars: usize) -> String {
     let trimmed = s.trim().trim_matches(|c: char| {
         matches!(
@@ -113,7 +111,6 @@ pub(crate) fn truncate_title(s: &str, max_chars: usize) -> String {
         _ => cut,
     }
 }
-
 
 /// Non-blocking background AI chat-title generator:
 /// generates a crisp 2-5 word title after Turn 1 without slowing down the chat response.
@@ -175,12 +172,10 @@ pub(crate) fn spawn_ai_session_title(
     });
 }
 
-
 pub(crate) struct WebPersistSink {
     pub(crate) store: Arc<SessionStore>,
     pub(crate) session: Session,
 }
-
 
 impl SessionSink for WebPersistSink {
     fn on_turn(

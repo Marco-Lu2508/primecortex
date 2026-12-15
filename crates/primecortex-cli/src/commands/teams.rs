@@ -3,7 +3,6 @@
 
 use super::*;
 
-
 pub(crate) async fn cmd_team_sync(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
     let dir = data_dir(&flags);
@@ -134,7 +133,6 @@ pub(crate) async fn cmd_team_sync(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-
 pub(crate) fn cmd_inbox(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
     let dir = data_dir(&flags);
@@ -188,7 +186,6 @@ pub(crate) fn cmd_inbox(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-
 pub(crate) async fn cmd_connectors(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
     let dir = data_dir(&flags);
@@ -234,7 +231,6 @@ pub(crate) async fn cmd_connectors(args: &[String]) -> anyhow::Result<()> {
     }
     Ok(())
 }
-
 
 pub(crate) async fn cmd_teams(args: &[String]) -> anyhow::Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("list");
@@ -334,7 +330,6 @@ pub(crate) async fn cmd_teams(args: &[String]) -> anyhow::Result<()> {
         }
     }
 }
-
 
 pub(crate) async fn cmd_routines(args: &[String]) -> anyhow::Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("list");

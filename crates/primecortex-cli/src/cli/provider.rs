@@ -3,7 +3,6 @@
 
 use super::*;
 
-
 // ---------------------------------------------------------------------------
 // Config / provider resolution
 // ---------------------------------------------------------------------------
@@ -12,7 +11,6 @@ pub(crate) fn env_nonempty(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-
 /// Live provider config from env (+ optional `--model` override).
 pub(crate) struct LiveConfig {
     pub(crate) base_url: String,
@@ -20,7 +18,6 @@ pub(crate) struct LiveConfig {
     pub(crate) model: String,
     pub(crate) slug: String,
 }
-
 
 pub(crate) fn live_config(model_override: Option<&str>) -> Option<LiveConfig> {
     let key = env_nonempty("PRIMECORTEX_API_KEY")?;
@@ -36,7 +33,6 @@ pub(crate) fn live_config(model_override: Option<&str>) -> Option<LiveConfig> {
     })
 }
 
-
 pub(crate) fn live_provider(cfg: &LiveConfig) -> Arc<dyn Provider> {
     Arc::new(OpenAiCompatibleProvider::new(OpenAiCompatibleConfig {
         base_url: cfg.base_url.clone(),
@@ -47,10 +43,8 @@ pub(crate) fn live_provider(cfg: &LiveConfig) -> Arc<dyn Provider> {
     }))
 }
 
-
 /// Default routing file name inside the data dir.
 pub(crate) const ROUTING_FILE_NAME: &str = "routing.toml";
-
 
 /// Where the routing config for this invocation comes from (for
 /// doctor/error messages).
@@ -65,7 +59,6 @@ pub(crate) fn routing_source(flags: &Flags) -> Option<PathBuf> {
             candidate.is_file().then_some(candidate)
         })
 }
-
 
 /// Load the routing config for this invocation (`--config` >
 /// `$PRIMECORTEX_CONFIG` > `<data-dir>/routing.toml` when present).
@@ -115,7 +108,6 @@ pub(crate) fn load_routing_config(flags: &Flags) -> anyhow::Result<Option<Routin
     Ok(Some(cfg))
 }
 
-
 /// Provider for one role — the single path all surfaces share
 /// (run/repl/tui/acp/eval/schedule/wave/models).
 ///
@@ -126,7 +118,10 @@ pub(crate) fn load_routing_config(flags: &Flags) -> anyhow::Result<Option<Routin
 /// built by the registry and fails loudly when unresolvable).
 /// Without any config: env-live (`PRIMECORTEX_API_KEY`) or fake.
 /// A broken named config is an `Err`, never a silent fallback.
-pub(crate) fn pick_provider_for_role(flags: &Flags, role: ModelRole) -> anyhow::Result<Arc<dyn Provider>> {
+pub(crate) fn pick_provider_for_role(
+    flags: &Flags,
+    role: ModelRole,
+) -> anyhow::Result<Arc<dyn Provider>> {
     let routing = load_routing_config(flags)?;
     if flags.fake && routing.is_none() {
         return Ok(Arc::new(FakeProvider::text_only("ready")));
@@ -163,7 +158,6 @@ pub(crate) fn pick_provider_for_role(flags: &Flags, role: ModelRole) -> anyhow::
     Ok(Arc::new(FakeProvider::text_only("ready")))
 }
 
-
 pub(crate) fn provider_key_status_for(flags: &Flags) -> String {
     if flags.fake {
         return "offline".to_owned();
@@ -189,7 +183,6 @@ pub(crate) fn provider_key_status_for(flags: &Flags) -> String {
     "offline".to_owned()
 }
 
-
 /// Reviewer provider for reflection/distillation (honest fallback:
 /// routing reviewer role → env-live → fake template provider).
 ///Never errors: reflection is learning, not control flow — a broken
@@ -202,7 +195,6 @@ pub(crate) fn pick_provider_for_review(flags: &Flags) -> Arc<dyn Provider> {
         )),
     }
 }
-
 
 /// Env-only variant kept for the TUI factory (no Flags in scope):
 /// resolves through `PRIMECORTEX_CONFIG` only, loudly on error via
@@ -219,7 +211,6 @@ pub(crate) fn routing_config_from_env() -> anyhow::Result<Option<RoutingConfig>>
     apply_env_overrides(&mut cfg);
     Ok(Some(cfg))
 }
-
 
 /// Layer `PRIMECORTEX_MODEL`/`_BASE_URL`/`_PROVIDER`/`_REASONING` onto
 /// the worker route of a parsed routing config.
@@ -250,7 +241,6 @@ pub(crate) fn apply_env_overrides(cfg: &mut RoutingConfig) {
         }
     }
 }
-
 
 /// Build the compaction service for this invocation when a token
 /// budget is configured (`--max-context-tokens` /
@@ -283,7 +273,6 @@ pub(crate) fn build_compactor(flags: &Flags) -> Option<Arc<primecortex_core::Com
         primecortex_core::CompactionConfig::with_budget(budget, keep_recent),
     )))
 }
-
 
 /// Side-call provider (Masterplan 2.3): built only when
 /// `PRIMECORTEX_SIDE_MODEL` is non-empty; empty/unset = `None` =

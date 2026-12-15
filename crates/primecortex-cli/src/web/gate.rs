@@ -4,7 +4,6 @@
 use super::routes::remote::device_credential;
 use super::*;
 
-
 /// 3-stage tool approval mode (composer safety selector).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalMode {
@@ -15,7 +14,6 @@ pub enum ApprovalMode {
     /// Auto-approve every tool call without pausing ("Uneingeschränkter Zugriff").
     FullAuto = 2,
 }
-
 
 impl ApprovalMode {
     #[must_use]
@@ -60,7 +58,6 @@ impl ApprovalMode {
     }
 }
 
-
 /// Approval hub: gated-tool asks park here until the browser (or a
 /// test) answers via `POST /api/sessions/:id/approve`.
 #[derive(Default)]
@@ -68,7 +65,6 @@ pub struct ApprovalHub {
     pub(crate) pending: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     pub(crate) mode: std::sync::atomic::AtomicU8,
 }
-
 
 impl ApprovalHub {
     /// Return the active approval mode.
@@ -119,12 +115,10 @@ impl ApprovalHub {
     }
 }
 
-
 pub(crate) struct HubApprover {
     pub(crate) hub: Arc<ApprovalHub>,
     pub(crate) events: mpsc::Sender<TurnUiEvent>,
 }
-
 
 #[async_trait::async_trait]
 impl AsyncApprover for HubApprover {
@@ -145,7 +139,6 @@ impl AsyncApprover for HubApprover {
     }
 }
 
-
 /// Token from `PRIMECORTEX_WEB_TOKEN` (empty = unset).
 #[must_use]
 pub fn web_token_from_env() -> Option<String> {
@@ -153,7 +146,6 @@ pub fn web_token_from_env() -> Option<String> {
         .ok()
         .filter(|v| !v.trim().is_empty())
 }
-
 
 /// Bearer-token gate for `/api/*` and `/v1/*`. Open when no token is
 /// configured (loopback containment is the documented posture);
@@ -216,7 +208,6 @@ pub(crate) async fn token_gate(
         .into_response()
 }
 
-
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -227,7 +218,6 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     }
     diff == 0
 }
-
 
 pub(crate) fn token_matches(headers: &HeaderMap, expected: &str) -> bool {
     let bearer_ok = headers
@@ -244,7 +234,6 @@ pub(crate) fn token_matches(headers: &HeaderMap, expected: &str) -> bool {
     bearer_ok || header_ok
 }
 
-
 /// Browser WebSocket APIs cannot send custom Authorization headers, so allow
 /// `?token=<token>` query param strictly on WebSocket upgrade routes.
 pub(crate) fn ws_query_token_matches(uri: &axum::http::Uri, expected: &str) -> bool {
@@ -259,11 +248,12 @@ pub(crate) fn ws_query_token_matches(uri: &axum::http::Uri, expected: &str) -> b
         })
 }
 
-
 /// Prevent Cross-Site WebSocket Hijacking (CSWSH): whenever a browser sends an
 /// `Origin` header on a WebSocket upgrade, its `host[:port]` authority MUST
 /// match the request's `Host` header (fail-closed -> 403 Forbidden).
-pub(crate) fn validate_ws_origin(headers: &HeaderMap) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+pub(crate) fn validate_ws_origin(
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
     let Some(origin_val) = headers.get(header::ORIGIN) else {
         return Ok(());
     };

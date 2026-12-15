@@ -3,7 +3,6 @@
 
 use super::*;
 
-
 #[derive(Deserialize)]
 pub(crate) struct UploadAttachmentBody {
     pub(crate) filename: String,
@@ -11,7 +10,6 @@ pub(crate) struct UploadAttachmentBody {
     pub(crate) mime_type: String,
     pub(crate) data_base64: String,
 }
-
 
 #[derive(serde::Serialize, Deserialize)]
 pub(crate) struct StoredAttachmentMeta {
@@ -21,7 +19,6 @@ pub(crate) struct StoredAttachmentMeta {
     pub(crate) size_bytes: usize,
 }
 
-
 pub(crate) fn is_valid_attachment_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -29,7 +26,6 @@ pub(crate) fn is_valid_attachment_id(id: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
-
 
 pub(crate) fn decode_std_base64(input: &str) -> Result<Vec<u8>, String> {
     let trimmed = input
@@ -61,14 +57,15 @@ pub(crate) fn decode_std_base64(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-
-pub(crate) fn load_uploaded_attachment_bytes(data_dir: &std::path::Path, id: &str) -> Option<Vec<u8>> {
+pub(crate) fn load_uploaded_attachment_bytes(
+    data_dir: &std::path::Path,
+    id: &str,
+) -> Option<Vec<u8>> {
     if !is_valid_attachment_id(id) {
         return None;
     }
     std::fs::read(data_dir.join("uploads").join(format!("{id}.bin"))).ok()
 }
-
 
 pub(crate) async fn upload_attachment_handler(
     State(state): State<Arc<WebState>>,
@@ -137,7 +134,6 @@ pub(crate) async fn upload_attachment_handler(
         "download_url": format!("/api/attachments/{id}"),
     })))
 }
-
 
 pub(crate) async fn download_attachment_handler(
     State(state): State<Arc<WebState>>,

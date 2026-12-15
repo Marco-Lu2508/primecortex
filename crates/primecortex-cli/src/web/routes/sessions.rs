@@ -3,7 +3,6 @@
 
 use super::*;
 
-
 // ---------------------------------------------------------------------------
 // Handlers: health / index / sessions
 // ---------------------------------------------------------------------------
@@ -18,7 +17,6 @@ pub(crate) async fn health(State(state): State<Arc<WebState>>) -> Json<serde_jso
     }))
 }
 
-
 pub(crate) async fn index() -> Response {
     (
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
@@ -26,7 +24,6 @@ pub(crate) async fn index() -> Response {
     )
         .into_response()
 }
-
 
 pub(crate) fn session_json(s: &Session) -> serde_json::Value {
     serde_json::json!({
@@ -40,7 +37,6 @@ pub(crate) fn session_json(s: &Session) -> serde_json::Value {
         "updated_at": s.updated_at,
     })
 }
-
 
 pub(crate) async fn list_sessions(
     State(state): State<Arc<WebState>>,
@@ -63,7 +59,6 @@ pub(crate) async fn list_sessions(
     })))
 }
 
-
 pub(crate) async fn create_session(
     State(state): State<Arc<WebState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -79,7 +74,6 @@ pub(crate) async fn create_session(
     Ok(Json(serde_json::json!({"session": session_json(&session)})))
 }
 
-
 pub(crate) async fn get_session(
     State(state): State<Arc<WebState>>,
     AxPath(id): AxPath<String>,
@@ -92,12 +86,10 @@ pub(crate) async fn get_session(
     })))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct RenameSessionBody {
     pub(crate) title: String,
 }
-
 
 pub(crate) async fn rename_session(
     State(state): State<Arc<WebState>>,
@@ -121,7 +113,6 @@ pub(crate) async fn rename_session(
     ))
 }
 
-
 pub(crate) async fn delete_session(
     State(state): State<Arc<WebState>>,
     AxPath(id): AxPath<String>,
@@ -131,7 +122,6 @@ pub(crate) async fn delete_session(
     Ok(Json(serde_json::json!({"deleted": id.to_string()})))
 }
 
-
 pub(crate) async fn fork_session(
     State(state): State<Arc<WebState>>,
     AxPath(id): AxPath<String>,
@@ -140,7 +130,6 @@ pub(crate) async fn fork_session(
     let (forked, _) = state.store.fork(id, None).map_err(|e| store_err(&e))?;
     Ok(Json(serde_json::json!({"session": session_json(&forked)})))
 }
-
 
 pub(crate) async fn compact_session(
     State(state): State<Arc<WebState>>,
@@ -171,7 +160,6 @@ pub(crate) async fn compact_session(
     })))
 }
 
-
 pub(crate) async fn list_subagents(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
     let items = state.subagents.list();
     Json(serde_json::json!({
@@ -182,12 +170,10 @@ pub(crate) async fn list_subagents(State(state): State<Arc<WebState>>) -> Json<s
     }))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct SubagentMsgBody {
     pub(crate) message: String,
 }
-
 
 pub(crate) async fn steer_subagent(
     State(state): State<Arc<WebState>>,
@@ -199,7 +185,6 @@ pub(crate) async fn steer_subagent(
         Err(e) => Err(err_json(StatusCode::BAD_REQUEST, &e)),
     }
 }
-
 
 pub(crate) async fn continue_subagent_handler(
     State(state): State<Arc<WebState>>,
@@ -215,7 +200,6 @@ pub(crate) async fn continue_subagent_handler(
     }
 }
 
-
 pub(crate) async fn stop_subagent_handler(
     State(state): State<Arc<WebState>>,
     AxPath(id): AxPath<String>,
@@ -225,7 +209,6 @@ pub(crate) async fn stop_subagent_handler(
         Err(e) => Err(err_json(StatusCode::NOT_FOUND, &e)),
     }
 }
-
 
 pub(crate) async fn cancel_session_turn(
     State(state): State<Arc<WebState>>,

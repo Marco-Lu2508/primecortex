@@ -2,7 +2,6 @@
 
 use super::*;
 
-
 // ---------------------------------------------------------------------------
 // harness / refine commands (wave 6.5: continual harness + /refine)
 // ---------------------------------------------------------------------------
@@ -35,7 +34,6 @@ pub(crate) fn print_skill_store_report(harness: &primecortex_core::HarnessState)
         );
     }
 }
-
 
 /// `primecortex harness list|show <kind> [key]|rollback <audit-id>|audit`
 ///

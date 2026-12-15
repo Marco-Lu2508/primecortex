@@ -3,7 +3,6 @@
 
 use super::*;
 
-
 /// Replayable broadcast handle for a detached background agent turn so closing the browser
 /// never interrupts execution and reopening re-attaches to the live SSE stream seamlessly.
 pub struct LiveTurnStream {
@@ -11,7 +10,6 @@ pub struct LiveTurnStream {
     pub(crate) tx: tokio::sync::broadcast::Sender<String>,
     pub(crate) finished: std::sync::atomic::AtomicBool,
 }
-
 
 impl LiveTurnStream {
     pub(crate) fn new() -> Arc<Self> {
@@ -46,15 +44,12 @@ impl LiveTurnStream {
     }
 }
 
-
 /// Hard cap on one chat turn inside the web server (seconds — 1 hour so long multi-step
 /// browser/coding tasks never cut off mid-run; users can stop any turn live).
 pub(crate) const TURN_TIMEOUT_SECS: u64 = 3600;
 
-
 /// Env var for the delegation depth cap (`1..=8`, default 1).
 pub const WEB_DELEGATION_DEPTH_ENV: &str = "PRIMECORTEX_WEB_DELEGATION_DEPTH";
-
 
 /// Delegation depth from env (clamped 1..=8; default 1).
 #[must_use]
@@ -65,7 +60,6 @@ pub fn delegation_depth_from_env() -> u8 {
         .unwrap_or(primecortex_orchestrate::DEFAULT_DELEGATION_DEPTH);
     primecortex_orchestrate::DelegationContext::clamp_depth(parsed)
 }
-
 
 // ---------------------------------------------------------------------------
 // Remote control (local variant, wave 6.6): paired devices over SSE
@@ -91,7 +85,6 @@ pub struct RemoteDevice {
     pub can_steer: bool,
 }
 
-
 /// Registry of paired devices + live SSE subscribers per session.
 #[derive(Default)]
 pub struct RemoteHub {
@@ -109,7 +102,6 @@ pub struct RemoteHub {
     pub(crate) cancel_tokens: Mutex<HashMap<SessionId, tokio_util::sync::CancellationToken>>,
 }
 
-
 /// One steer message from a paired device (or the primary tab).
 #[derive(Debug, Clone)]
 pub struct SteerMessage {
@@ -120,7 +112,6 @@ pub struct SteerMessage {
     /// Unix seconds when sent.
     pub at: i64,
 }
-
 
 impl RemoteHub {
     /// New empty hub.
@@ -290,7 +281,6 @@ impl RemoteHub {
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // Turn runner seam
 // ---------------------------------------------------------------------------
@@ -306,7 +296,6 @@ pub struct WebAttachmentInput {
     #[serde(default)]
     pub data_base64: Option<String>,
 }
-
 
 // ---------------------------------------------------------------------------
 // Server state + router
@@ -382,7 +371,6 @@ pub struct WebState {
     /// Opt-in Web Auth manager (HttpOnly session cookies, PBKDF2 password, OIDC/SSO, trusted proxy).
     pub auth: Arc<auth::AuthManager>,
 }
-
 
 impl WebState {
     /// Build state from parts (token resolved from env by caller).

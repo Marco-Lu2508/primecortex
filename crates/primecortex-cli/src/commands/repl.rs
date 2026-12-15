@@ -2,7 +2,6 @@
 
 use super::*;
 
-
 pub(crate) async fn cmd_repl(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
     let profile = profile_or_exit2(&flags);

@@ -3,13 +3,11 @@
 
 use super::*;
 
-
 pub(crate) async fn list_canvas_handler() -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "artifacts": primecortex_tools::list_canvas_artifacts(),
     }))
 }
-
 
 #[derive(Deserialize)]
 pub(crate) struct UpsertCanvasReq {
@@ -19,19 +17,20 @@ pub(crate) struct UpsertCanvasReq {
     pub(crate) html: String,
 }
 
-
 pub(crate) fn default_canvas_kind() -> String {
     "page".to_owned()
 }
 
-
-pub(crate) async fn upsert_canvas_handler(Json(body): Json<UpsertCanvasReq>) -> Json<serde_json::Value> {
+pub(crate) async fn upsert_canvas_handler(
+    Json(body): Json<UpsertCanvasReq>,
+) -> Json<serde_json::Value> {
     let art = primecortex_tools::upsert_canvas_artifact(&body.title, &body.kind, &body.html);
     Json(serde_json::json!({ "ok": true, "artifact": art }))
 }
 
-
-pub(crate) async fn workspace_files_handler(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+pub(crate) async fn workspace_files_handler(
+    State(state): State<Arc<WebState>>,
+) -> Json<serde_json::Value> {
     let root = std::path::Path::new(&state.cwd);
     let mut files = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -69,12 +68,10 @@ pub(crate) async fn workspace_files_handler(State(state): State<Arc<WebState>>) 
     Json(serde_json::json!({ "cwd": state.cwd, "files": files, "git_status": git_status }))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct WorkspaceFileQuery {
     pub(crate) path: String,
 }
-
 
 pub(crate) async fn read_workspace_file(
     State(state): State<Arc<WebState>>,
@@ -98,8 +95,9 @@ pub(crate) async fn read_workspace_file(
     })))
 }
 
-
-pub(crate) async fn workspace_diff_handler(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+pub(crate) async fn workspace_diff_handler(
+    State(state): State<Arc<WebState>>,
+) -> Json<serde_json::Value> {
     let root = std::path::Path::new(&state.cwd);
     let out = std::process::Command::new("git")
         .args(["diff", "HEAD"])
@@ -111,7 +109,6 @@ pub(crate) async fn workspace_diff_handler(State(state): State<Arc<WebState>>) -
     let capped: String = out.chars().take(65_536).collect();
     Json(serde_json::json!({ "diff": capped }))
 }
-
 
 pub(crate) async fn trigger_webhook(
     State(state): State<Arc<WebState>>,

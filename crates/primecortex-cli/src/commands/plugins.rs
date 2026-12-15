@@ -2,7 +2,6 @@
 
 use super::*;
 
-
 pub(crate) fn cmd_plugins(args: &[String]) -> anyhow::Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("list");
     let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };

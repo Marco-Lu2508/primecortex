@@ -3,7 +3,6 @@
 
 use super::*;
 
-
 /// `primecortex telegram [--fake] [--data-dir DIR] [--cwd DIR] [--model M] [--approve-all|--deny-gated]`.
 ///
 /// Real Bot API gateway by long-polling (`getUpdates`): every
@@ -65,7 +64,6 @@ pub(crate) async fn cmd_telegram(args: &[String]) -> anyhow::Result<()> {
     primecortex_cli::telegram::run_gateway(cfg, client, driver).await
 }
 
-
 pub(crate) fn build_gateway_driver(
     flags: Flags,
     _dir: &Path,
@@ -95,7 +93,6 @@ pub(crate) fn build_gateway_driver(
     ))
 }
 
-
 pub(crate) async fn cmd_discord(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
     let allowlist = primecortex_cli::gateways::parse_allowlist(
@@ -120,7 +117,6 @@ pub(crate) async fn cmd_discord(args: &[String]) -> anyhow::Result<()> {
     };
     primecortex_cli::gateways::discord::run_discord_gateway(cfg, driver).await
 }
-
 
 pub(crate) async fn cmd_slack(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
@@ -151,7 +147,6 @@ pub(crate) async fn cmd_slack(args: &[String]) -> anyhow::Result<()> {
     };
     primecortex_cli::gateways::slack::run_slack_gateway(&bind, state).await
 }
-
 
 pub(crate) async fn cmd_nextcloud_talk(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
@@ -200,7 +195,6 @@ pub(crate) async fn cmd_nextcloud_talk(args: &[String]) -> anyhow::Result<()> {
     primecortex_cli::gateways::nextcloud_talk::run_nextcloud_talk_gateway(&bind, state).await
 }
 
-
 pub(crate) async fn cmd_whatsapp(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
     let allowlist = primecortex_cli::gateways::parse_allowlist(
@@ -235,7 +229,6 @@ pub(crate) async fn cmd_whatsapp(args: &[String]) -> anyhow::Result<()> {
     };
     primecortex_cli::gateways::whatsapp::run_whatsapp_gateway(&bind, state).await
 }
-
 
 /// `primecortex handoff send -m TEXT [--session ID] [--data-dir DIR]`
 /// / `list` / `get <id>` / `daemon` (local detached continuation).

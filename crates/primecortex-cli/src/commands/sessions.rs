@@ -2,12 +2,10 @@
 
 use super::*;
 
-
 pub(crate) fn parse_session_id(text: &str) -> anyhow::Result<SessionId> {
     text.parse::<SessionId>()
         .map_err(|_| anyhow::anyhow!("invalid session id: {text}"))
 }
-
 
 pub(crate) fn fmt_ts(ts: i64) -> String {
     chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0).map_or_else(
@@ -15,7 +13,6 @@ pub(crate) fn fmt_ts(ts: i64) -> String {
         |d| d.format("%Y-%m-%d %H:%M:%S").to_string(),
     )
 }
-
 
 /// One tool-effect ledger row as a single greppable line (shared by
 /// `sessions ledger` and the ledger section of `sessions replay`).
@@ -34,7 +31,6 @@ pub(crate) fn print_ledger_entry(entry: &primecortex_core::session_store::Ledger
         fmt_ts(entry.created_at)
     );
 }
-
 
 pub(crate) fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("");

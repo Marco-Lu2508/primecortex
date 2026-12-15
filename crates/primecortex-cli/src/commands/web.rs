@@ -2,7 +2,6 @@
 
 use super::*;
 
-
 /// `primecortex web [--port N] [--host ADDR] [--data-dir DIR] [--cwd DIR] [--fake]`.
 ///
 /// Serves the embedded web UI plus the session/chat SSE API and the

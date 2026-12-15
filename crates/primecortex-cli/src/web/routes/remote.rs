@@ -3,7 +3,6 @@
 
 use super::*;
 
-
 // ---------------------------------------------------------------------------
 // Remote control (local variant): pairing, device list, live SSE
 // transcript subscription, steer messages (wave 6.6)
@@ -15,14 +14,12 @@ pub(crate) struct PairStartBody {
     pub(crate) label: Option<String>,
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct PairCompleteBody {
     pub(crate) code: String,
     #[serde(default)]
     pub(crate) label: Option<String>,
 }
-
 
 /// `POST /api/remote/pair/start` — the primary browser asks for a
 /// one-time pairing code to show (and the second device will enter
@@ -40,7 +37,6 @@ pub(crate) async fn pair_start(
         "hint": "enter this code on the second device (POST /api/remote/pair/complete)",
     }))
 }
-
 
 /// `POST /api/remote/pair/complete` — second device exchanges the
 /// one-time code for a long-lived device credential (shown once).
@@ -75,14 +71,12 @@ pub(crate) async fn pair_complete(
     })))
 }
 
-
 /// `GET /api/remote/devices` — paired devices (credentials hidden).
 pub(crate) async fn list_devices(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "devices": state.remote.list().await,
     }))
 }
-
 
 /// `DELETE /api/remote/devices/{id}` — revoke a paired device.
 pub(crate) async fn revoke_device(
@@ -96,7 +90,6 @@ pub(crate) async fn revoke_device(
     }
 }
 
-
 /// Device credential from `X-PrimeCortex-Device` (or Bearer fallback
 /// when the global token is unset — the gate already ran).
 pub(crate) fn device_credential(headers: &HeaderMap) -> Option<String> {
@@ -105,7 +98,6 @@ pub(crate) fn device_credential(headers: &HeaderMap) -> Option<String> {
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_owned())
 }
-
 
 /// `GET /api/sessions/{id}/remote-stream` — live transcript SSE for
 /// a second device/tab: replays the stored history first, then
@@ -179,14 +171,12 @@ pub(crate) async fn remote_stream(
         .unwrap_or_else(|_| Response::new(Body::empty())))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct SteerBody {
     pub(crate) text: String,
     #[serde(default)]
     pub(crate) from: Option<String>,
 }
-
 
 /// `POST /api/sessions/{id}/steer` — a paired device (or the primary
 /// tab) steers the running session: queued for the next step

@@ -2,7 +2,6 @@
 
 use super::*;
 
-
 // ---------------------------------------------------------------------------
 // TUI command (`primecortex tui`)
 // ---------------------------------------------------------------------------
@@ -52,7 +51,6 @@ pub(crate) fn map_crossterm_key(key: crossterm::event::KeyEvent) -> Option<TuiKe
         _ => TuiKey::Other,
     })
 }
-
 
 /// Map a crossterm mouse event to [`MouseKind`] using the exact rendered
 /// [`LayoutHitboxes`] from the last frame — works identically on local TTY,
@@ -206,7 +204,6 @@ pub(crate) fn map_crossterm_mouse(
         _ => None,
     }
 }
-
 
 /// `primecortex tui`: session list + streaming transcript + composer +
 /// keyboard approvals. Without a TTY (stdin and stdout both checked)

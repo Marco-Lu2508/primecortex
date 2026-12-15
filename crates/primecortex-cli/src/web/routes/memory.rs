@@ -3,12 +3,10 @@
 
 use super::*;
 
-
 #[derive(Deserialize)]
 pub(crate) struct MemoryGraphQuery {
     pub(crate) id: Option<String>,
 }
-
 
 pub(crate) async fn get_memory_graph(
     State(state): State<Arc<WebState>>,
@@ -57,7 +55,6 @@ pub(crate) async fn get_memory_graph(
     ))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct MemoryLinkBody {
     pub(crate) from_id: String,
@@ -75,7 +72,6 @@ pub(crate) fn default_supports() -> String {
 pub(crate) const fn default_weight() -> f32 {
     1.0
 }
-
 
 pub(crate) async fn link_memory_nodes(
     State(state): State<Arc<WebState>>,
@@ -97,20 +93,17 @@ pub(crate) async fn link_memory_nodes(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct MemoryQueryParams {
     pub(crate) q: Option<String>,
     pub(crate) limit: Option<usize>,
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct MemoryAddRequest {
     pub(crate) text: String,
     pub(crate) kind: Option<String>,
 }
-
 
 pub(crate) fn memory_kind_from_str(raw: Option<&str>) -> primecortex_types::MemoryKind {
     match raw
@@ -126,7 +119,6 @@ pub(crate) fn memory_kind_from_str(raw: Option<&str>) -> primecortex_types::Memo
         _ => primecortex_types::MemoryKind::Fact,
     }
 }
-
 
 pub(crate) async fn list_memory(
     State(state): State<Arc<WebState>>,
@@ -162,7 +154,6 @@ pub(crate) async fn list_memory(
     Ok(Json(serde_json::json!({"memories": rows})))
 }
 
-
 pub(crate) async fn add_memory(
     State(state): State<Arc<WebState>>,
     Json(req): Json<MemoryAddRequest>,
@@ -194,7 +185,6 @@ pub(crate) async fn add_memory(
         Json(serde_json::json!({"id": id, "ok": true})),
     ))
 }
-
 
 pub(crate) async fn delete_memory(
     State(state): State<Arc<WebState>>,

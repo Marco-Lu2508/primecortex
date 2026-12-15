@@ -3,7 +3,6 @@
 
 use super::*;
 
-
 #[derive(Deserialize)]
 pub(crate) struct ConnectProviderBody {
     pub(crate) id: String,
@@ -24,7 +23,6 @@ pub(crate) struct ConnectProviderBody {
 pub(crate) const fn default_true_web() -> bool {
     true
 }
-
 
 pub(crate) async fn connect_provider(
     State(state): State<Arc<WebState>>,
@@ -147,7 +145,6 @@ pub(crate) async fn connect_provider(
     ))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct CustomProviderBody {
     pub(crate) id: String,
@@ -161,7 +158,6 @@ pub(crate) struct CustomProviderBody {
     #[serde(default)]
     pub(crate) default_model: String,
 }
-
 
 pub(crate) async fn save_custom_provider(
     State(state): State<Arc<WebState>>,
@@ -210,7 +206,6 @@ pub(crate) async fn save_custom_provider(
     ))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct UseProviderBody {
     pub(crate) provider: Option<String>,
@@ -218,7 +213,6 @@ pub(crate) struct UseProviderBody {
     pub(crate) theme: Option<String>,
     pub(crate) reasoning_effort: Option<String>,
 }
-
 
 pub(crate) async fn use_provider(
     State(state): State<Arc<WebState>>,
@@ -253,7 +247,6 @@ pub(crate) async fn use_provider(
     })))
 }
 
-
 pub(crate) async fn sync_models_dev_handler(
     State(state): State<Arc<WebState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -273,7 +266,6 @@ pub(crate) async fn sync_models_dev_handler(
     })))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct OAuthStartBody {
     pub(crate) provider: String,
@@ -282,7 +274,6 @@ pub(crate) struct OAuthStartBody {
     #[serde(default)]
     pub(crate) redirect_uri: Option<String>,
 }
-
 
 pub(crate) async fn oauth_start_handler(
     State(state): State<Arc<WebState>>,
@@ -318,7 +309,6 @@ pub(crate) async fn oauth_start_handler(
     })))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct OAuthExchangeBody {
     pub(crate) provider: String,
@@ -331,7 +321,6 @@ pub(crate) struct OAuthExchangeBody {
     #[serde(default)]
     pub(crate) client_id: Option<String>,
 }
-
 
 pub(crate) async fn oauth_exchange_handler(
     State(state): State<Arc<WebState>>,
@@ -391,7 +380,6 @@ pub(crate) async fn oauth_exchange_handler(
         "oauth": summary,
     })))
 }
-
 
 pub(crate) async fn oauth_disconnect_handler(
     State(state): State<Arc<WebState>>,

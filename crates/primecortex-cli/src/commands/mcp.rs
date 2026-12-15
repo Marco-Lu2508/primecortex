@@ -3,7 +3,6 @@
 
 use super::*;
 
-
 /// `primecortex mcp tools|serve [--data-dir DIR] [--cwd DIR]`.
 ///
 /// - `tools`: connect the servers configured in `<data_dir>/mcp.toml`,
@@ -195,7 +194,6 @@ pub(crate) async fn cmd_mcp(args: &[String]) -> anyhow::Result<()> {
     }
 }
 
-
 pub(crate) fn cmd_github(args: &[String]) -> anyhow::Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("status");
     let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
@@ -255,7 +253,6 @@ pub(crate) fn cmd_github(args: &[String]) -> anyhow::Result<()> {
         }
     }
 }
-
 
 pub(crate) fn cmd_setup(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;

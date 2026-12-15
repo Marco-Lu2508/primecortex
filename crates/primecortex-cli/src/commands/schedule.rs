@@ -3,7 +3,6 @@
 
 use super::*;
 
-
 pub(crate) async fn cmd_schedule(args: &[String]) -> anyhow::Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("");
     let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
@@ -144,7 +143,6 @@ pub(crate) async fn cmd_schedule(args: &[String]) -> anyhow::Result<()> {
         }
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // goal / wave / rollback commands

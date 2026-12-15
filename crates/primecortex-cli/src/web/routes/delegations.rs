@@ -3,7 +3,6 @@
 
 use super::*;
 
-
 // ---------------------------------------------------------------------------
 // Mentions, agents, delegations, assistants, background counter
 // (Codeg-parity wave 6.5: non-blocking handoffs as task cards)
@@ -21,7 +20,6 @@ pub enum Mention {
     /// `@session:<uuid>` — plain reference to another session.
     Session(String),
 }
-
 
 /// Parse `@agent:` / `@assistant:` / `@file:` / `@session:` mentions.
 /// `@file:`/`@session:` are references (kept in the lead prompt);
@@ -54,7 +52,6 @@ pub fn parse_mentions(text: &str) -> Vec<Mention> {
     out
 }
 
-
 /// `GET /api/agents` — probed catalog (installed + found path).
 pub(crate) async fn list_agents() -> Json<serde_json::Value> {
     let catalog = probe_catalog();
@@ -62,7 +59,6 @@ pub(crate) async fn list_agents() -> Json<serde_json::Value> {
         "agents": catalog.iter().map(|e| e.to_json()).collect::<Vec<_>>(),
     }))
 }
-
 
 /// `GET /api/mentions` — the 5 Codeg mention tabs as data (Agents,
 /// Assistants, Files, Sessions, Commits). Files come from the
@@ -99,7 +95,6 @@ pub(crate) async fn list_mentions(State(state): State<Arc<WebState>>) -> Json<se
     }))
 }
 
-
 /// Top-level workspace file names (references for `@file:` mentions).
 pub(crate) fn list_workspace_files(cwd: &str) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(cwd) else {
@@ -116,7 +111,6 @@ pub(crate) fn list_workspace_files(cwd: &str) -> Vec<String> {
     names.truncate(200);
     names
 }
-
 
 /// Recent commit subjects via `git log` (argv-only, read-only).
 /// Empty when `git` or the worktree is absent — never faked.
@@ -140,15 +134,15 @@ pub(crate) fn list_recent_commits(cwd: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
-
 /// `GET /api/delegations` — all task cards, newest first.
-pub(crate) async fn list_delegations(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+pub(crate) async fn list_delegations(
+    State(state): State<Arc<WebState>>,
+) -> Json<serde_json::Value> {
     let all = state.delegations.list().await;
     Json(serde_json::json!({
         "delegations": all.iter().map(|d| d.to_json()).collect::<Vec<_>>(),
     }))
 }
-
 
 /// `GET /api/delegations/{id}` — one task card (poll target).
 pub(crate) async fn get_delegation(
@@ -160,7 +154,6 @@ pub(crate) async fn get_delegation(
         None => Err(err_json(StatusCode::NOT_FOUND, "unknown delegation id")),
     }
 }
-
 
 /// `DELETE /api/delegations/{id}` — cancel a running task card.
 pub(crate) async fn cancel_delegation(
@@ -177,7 +170,6 @@ pub(crate) async fn cancel_delegation(
     }
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct DelegationBody {
     pub(crate) session_id: String,
@@ -189,7 +181,6 @@ pub(crate) struct DelegationBody {
     #[serde(default)]
     pub(crate) depth: Option<u8>,
 }
-
 
 /// `POST /api/delegations` — non-blocking handoff. Returns the
 /// running task card immediately (the worker runs spawned); the UI
@@ -237,7 +228,6 @@ pub(crate) async fn create_delegation(
     Ok(Json(serde_json::json!({"delegation": created.to_json()})))
 }
 
-
 /// Build the orchestrate delegation context from web state.
 pub(crate) async fn delegation_context(
     state: &Arc<WebState>,
@@ -261,14 +251,12 @@ pub(crate) async fn delegation_context(
     })
 }
 
-
 /// `GET /api/assistants` — Personal Assistants.
 pub(crate) async fn list_assistants(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "assistants": state.assistants.list().iter().map(|a| a.to_json()).collect::<Vec<_>>(),
     }))
 }
-
 
 #[derive(Deserialize)]
 pub(crate) struct AssistantBody {
@@ -279,7 +267,6 @@ pub(crate) struct AssistantBody {
     #[serde(default)]
     pub(crate) standing_instructions: Option<String>,
 }
-
 
 /// `POST /api/assistants` — create/replace a Personal Assistant.
 pub(crate) async fn upsert_assistant(
@@ -299,7 +286,6 @@ pub(crate) async fn upsert_assistant(
     Ok(Json(serde_json::json!({"assistant": assistant.to_json()})))
 }
 
-
 /// `DELETE /api/assistants/{name}` — remove one assistant.
 pub(crate) async fn delete_assistant(
     State(state): State<Arc<WebState>>,
@@ -309,9 +295,10 @@ pub(crate) async fn delete_assistant(
     Ok(Json(serde_json::json!({"deleted": name})))
 }
 
-
 /// `GET /api/background` — live background-work counter for the UI.
-pub(crate) async fn background_status(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+pub(crate) async fn background_status(
+    State(state): State<Arc<WebState>>,
+) -> Json<serde_json::Value> {
     let (delegations, turns) = state.background_counts().await;
     Json(serde_json::json!({
         "running_delegations": delegations,

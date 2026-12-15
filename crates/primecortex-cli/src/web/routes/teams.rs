@@ -3,7 +3,6 @@
 
 use super::*;
 
-
 // ---------------------------------------------------------------------------
 // Multi-Container Team Collaboration & Shared Knowledge Sync API
 // ---------------------------------------------------------------------------
@@ -24,7 +23,6 @@ pub(crate) fn get_team_store(
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
 }
 
-
 pub(crate) async fn team_status_handler(
     State(state): State<Arc<WebState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -37,7 +35,6 @@ pub(crate) async fn team_status_handler(
     })))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct TeamConfigBody {
     pub(crate) author: Option<String>,
@@ -47,7 +44,6 @@ pub(crate) struct TeamConfigBody {
     pub(crate) token: Option<String>,
     pub(crate) auto_sync: Option<bool>,
 }
-
 
 pub(crate) async fn team_config_handler(
     State(state): State<Arc<WebState>>,
@@ -67,7 +63,6 @@ pub(crate) async fn team_config_handler(
     Ok(Json(serde_json::json!({ "ok": true, "status": status })))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct TeamSinceQuery {
     #[serde(default)]
@@ -75,7 +70,6 @@ pub(crate) struct TeamSinceQuery {
     #[serde(default)]
     pub(crate) limit: Option<usize>,
 }
-
 
 pub(crate) fn check_team_auth(
     ts: &primecortex_vault::TeamSyncStore,
@@ -99,7 +93,6 @@ pub(crate) fn check_team_auth(
     }
 }
 
-
 pub(crate) async fn team_knowledge_get_handler(
     State(state): State<Arc<WebState>>,
     headers: axum::http::HeaderMap,
@@ -110,7 +103,6 @@ pub(crate) async fn team_knowledge_get_handler(
     let entries = ts.list_since(q.since, q.limit.unwrap_or(100));
     Ok(Json(serde_json::json!({ "entries": entries })))
 }
-
 
 #[derive(Deserialize)]
 pub(crate) struct TeamKnowledgePostBody {
@@ -127,7 +119,6 @@ pub(crate) struct TeamKnowledgePostBody {
     #[serde(default)]
     pub(crate) author: Option<String>,
 }
-
 
 pub(crate) async fn team_knowledge_post_handler(
     State(state): State<Arc<WebState>>,
@@ -177,7 +168,6 @@ pub(crate) async fn team_knowledge_post_handler(
     })))
 }
 
-
 pub(crate) async fn team_sync_now_handler(
     State(state): State<Arc<WebState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -185,7 +175,6 @@ pub(crate) async fn team_sync_now_handler(
     let report = ts.sync_with_peers().await;
     Ok(Json(serde_json::json!({ "ok": true, "report": report })))
 }
-
 
 #[derive(Deserialize)]
 pub(crate) struct TeamSearchQuery {
@@ -196,7 +185,6 @@ pub(crate) struct TeamSearchQuery {
     #[serde(default)]
     pub(crate) limit: Option<usize>,
 }
-
 
 pub(crate) async fn team_search_handler(
     State(state): State<Arc<WebState>>,

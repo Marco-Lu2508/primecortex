@@ -500,4 +500,3 @@ pub(crate) fn print_autonomous(out: &primecortex_orchestrate::AutonomousOutcome)
         }
     }
 }
-

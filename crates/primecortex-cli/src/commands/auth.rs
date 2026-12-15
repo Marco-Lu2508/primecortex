@@ -1,8 +1,5 @@
 //! `auth` subcommand: admin password-hash generation for the web UI.
 
-use super::*;
-
-
 /// `primecortex auth hash-password [PASSWORD]` — generate a PBKDF2-HMAC-SHA256
 /// hash (`$pbkdf2-sha256$i=600000$...`) for `PRIMECORTEX_ADMIN_PASSWORD_HASH`.
 pub(crate) fn cmd_auth(args: &[String]) -> anyhow::Result<()> {

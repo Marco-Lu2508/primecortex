@@ -3,6 +3,9 @@
 
 use super::*;
 
+// ---------------------------------------------------------------------------
+// Session agent construction (persistence via with_sink)
+// ---------------------------------------------------------------------------
 
 /// Session identity used by the sink: title derives from the first user
 /// message once known; until then `None`.
@@ -10,12 +13,10 @@ pub(crate) fn new_session(provider: &Arc<dyn Provider>, cwd: &str) -> Session {
     Session::new_draft(provider.slug(), provider.default_model(), cwd)
 }
 
-
 pub(crate) struct PersistingSink {
     pub(crate) store: Arc<SessionStore>,
     pub(crate) session: Session,
 }
-
 
 impl SessionSink for PersistingSink {
     fn on_turn(
@@ -41,7 +42,6 @@ impl SessionSink for PersistingSink {
         self.store.save(&s, history)
     }
 }
-
 
 pub(crate) fn build_agent(
     provider: Arc<dyn Provider>,
@@ -130,7 +130,6 @@ pub(crate) fn build_agent(
     }
 }
 
-
 pub(crate) fn print_turn(out: &primecortex_core::TurnOutcome) {
     if !out.text.is_empty() {
         println!("{}", out.text);
@@ -160,7 +159,6 @@ pub(crate) fn print_turn(out: &primecortex_core::TurnOutcome) {
         cache_suffix
     );
 }
-
 
 // ---------------------------------------------------------------------------
 // Commands

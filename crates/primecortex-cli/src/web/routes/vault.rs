@@ -3,7 +3,6 @@
 
 use super::*;
 
-
 pub(crate) async fn a2a_agent_card(State(_state): State<Arc<WebState>>) -> Json<serde_json::Value> {
     let base = std::env::var("PRIMECORTEX_PUBLIC_URL")
         .unwrap_or_else(|_| "http://127.0.0.1:8765".to_owned());
@@ -11,11 +10,9 @@ pub(crate) async fn a2a_agent_card(State(_state): State<Arc<WebState>>) -> Json<
     Json(serde_json::to_value(card).unwrap_or_default())
 }
 
-
 pub(crate) struct WebA2aExecutor {
     pub(crate) state: Arc<WebState>,
 }
-
 
 #[async_trait::async_trait]
 impl primecortex_a2a::A2aTaskExecutor for WebA2aExecutor {
@@ -47,7 +44,6 @@ impl primecortex_a2a::A2aTaskExecutor for WebA2aExecutor {
     }
 }
 
-
 pub(crate) async fn a2a_rpc_handler(
     State(state): State<Arc<WebState>>,
     Json(req): Json<primecortex_a2a::JsonRpcRequest>,
@@ -58,13 +54,11 @@ pub(crate) async fn a2a_rpc_handler(
     Json(state.a2a.handle(req, &exec).await)
 }
 
-
 pub(crate) fn vault_dir_for(state: &WebState) -> std::path::PathBuf {
     std::env::var("PRIMECORTEX_VAULT_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| web_data_dir(state).join("vault"))
 }
-
 
 pub(crate) async fn list_vault_notes_handler(
     State(state): State<Arc<WebState>>,
@@ -101,14 +95,12 @@ pub(crate) async fn list_vault_notes_handler(
     })))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct SaveVaultEdgeBody {
     pub(crate) from: String,
     pub(crate) relation: String,
     pub(crate) to: String,
 }
-
 
 pub(crate) async fn save_vault_edge_handler(
     State(state): State<Arc<WebState>>,
@@ -141,7 +133,6 @@ pub(crate) async fn save_vault_edge_handler(
     })))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct SaveVaultNoteBody {
     pub(crate) key: String,
@@ -156,7 +147,6 @@ pub(crate) struct SaveVaultNoteBody {
 pub(crate) fn default_vault_cat() -> String {
     "infra".to_owned()
 }
-
 
 pub(crate) async fn save_vault_note_handler(
     State(state): State<Arc<WebState>>,
@@ -193,7 +183,6 @@ pub(crate) async fn save_vault_note_handler(
     })))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct VaultSearchQuery {
     #[serde(default)]
@@ -201,7 +190,6 @@ pub(crate) struct VaultSearchQuery {
     #[serde(default)]
     pub(crate) category: Option<String>,
 }
-
 
 pub(crate) async fn search_vault_handler(
     State(state): State<Arc<WebState>>,
@@ -227,14 +215,12 @@ pub(crate) async fn search_vault_handler(
     Ok(Json(serde_json::json!({ "hits": results })))
 }
 
-
 #[derive(Deserialize)]
 pub(crate) struct AttachVaultRemoteBody {
     pub(crate) remote_url: String,
     #[serde(default)]
     pub(crate) branch: Option<String>,
 }
-
 
 pub(crate) async fn attach_vault_remote_handler(
     State(state): State<Arc<WebState>>,
@@ -247,7 +233,6 @@ pub(crate) async fn attach_vault_remote_handler(
         .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
     Ok(Json(serde_json::json!({ "ok": true, "git_remote": url })))
 }
-
 
 pub(crate) async fn sync_vault_handler(
     State(state): State<Arc<WebState>>,
