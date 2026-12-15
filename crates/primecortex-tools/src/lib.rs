@@ -57,16 +57,15 @@ pub use builtins::pty_shell::{
 };
 pub use builtins::{
     BridgedProgrammaticTool, BrowserCloseTool, BrowserCuaTool, BrowserEvalTool, BrowserFetchTool,
-    BrowserOpenProfileTool, BrowserOpenTool, BrowserScreenshotTool, BrowserSnapshotTool, CodeExecTool,
-    CodeModeExecuteTool,
-    CodeModeSearchTool, ComputerClickTool, ComputerScreenshotTool, ComputerTypeTool, DiffViewTool,
-    EditFileTool, GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool, GrepTool,
-    ImageGenerateTool, ImageReadTool, ListDirTool, LspDiagnosticsTool, ProgrammaticTool,
-    ReadFileTool, RepoMapTool, RlmSpawnBridge, SandboxBackend, SandboxOutput, ScreenshotBackend,
-    ShellKillTool, ShellListTool, ShellOpenTool, ShellReadTool, ShellRunTool, ShellWaitTool,
-    ShellWriteTool, TodoListTool, VisionAnalyzeTool, VoiceSpeakTool, VoiceStatus,
-    VoiceTranscribeTool, WebFetchTool, WebSearchTool, WriteFileTool, register_codemode_tools,
-    register_codemode_tools_with_gate, voice_status,
+    BrowserOpenProfileTool, BrowserOpenTool, BrowserScreenshotTool, BrowserSnapshotTool,
+    CodeExecTool, CodeModeExecuteTool, CodeModeSearchTool, ComputerClickTool,
+    ComputerScreenshotTool, ComputerTypeTool, DiffViewTool, EditFileTool, GitCommitTool,
+    GitDiffTool, GitLogTool, GitStatusTool, GrepTool, ImageGenerateTool, ImageReadTool,
+    ListDirTool, LspDiagnosticsTool, ProgrammaticTool, ReadFileTool, RepoMapTool, RlmSpawnBridge,
+    SandboxBackend, SandboxOutput, ScreenshotBackend, ShellKillTool, ShellListTool, ShellOpenTool,
+    ShellReadTool, ShellRunTool, ShellWaitTool, ShellWriteTool, TodoListTool, VisionAnalyzeTool,
+    VoiceSpeakTool, VoiceStatus, VoiceTranscribeTool, WebFetchTool, WebSearchTool, WriteFileTool,
+    register_codemode_tools, register_codemode_tools_with_gate, voice_status,
 };
 pub use mcp_bridge::{
     DeferredBuiltinTool, DeferredStore, LoadedMcp, McpConfig, McpServerConfig, ToolSearchTool,

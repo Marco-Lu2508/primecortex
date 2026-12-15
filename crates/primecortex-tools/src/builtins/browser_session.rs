@@ -2071,13 +2071,20 @@ impl Tool for BrowserOpenTool {
         let key = session_key(ctx, &arguments);
         let stealth = optional_bool(&arguments, "stealth", true)?;
         let port = free_port().await?;
-        let dir = std::env::temp_dir()
-            .join(format!("primecortex-browser-{}-{port}", std::process::id()));
-        std::fs::create_dir_all(&dir).map_err(|e| {
-            PrimeCortexError::Tool(format!("browser.open mkdir temp profile: {e}"))
-        })?;
-        launch_isolated_session(ctx, &key, stealth, dir.clone(), Some(dir), initial_url, None)
-            .await
+        let dir =
+            std::env::temp_dir().join(format!("primecortex-browser-{}-{port}", std::process::id()));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| PrimeCortexError::Tool(format!("browser.open mkdir temp profile: {e}")))?;
+        launch_isolated_session(
+            ctx,
+            &key,
+            stealth,
+            dir.clone(),
+            Some(dir),
+            initial_url,
+            None,
+        )
+        .await
     }
 }
 
@@ -3177,6 +3184,67 @@ fn decode_base64_std(input: &str) -> Result<Vec<u8>> {
         }
     }
     Ok(out)
+}
+
+/// Test-only: plant a fake `"shared"` session wired to a fake CDP
+/// WebSocket server (the dummy `sleep` child is reaped on drop), so
+/// `browser.cua` batch semantics can be exercised without Chromium.
+#[cfg(test)]
+pub(crate) async fn plant_fake_shared_session(ws_url: &str) -> Result<()> {
+    let (ws, _) = tokio_tungstenite::connect_async(ws_url)
+        .await
+        .map_err(|e| PrimeCortexError::Tool(format!("fake session ws connect: {e}")))?;
+    let child = Command::new("sleep")
+        .arg("60")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| PrimeCortexError::Tool(format!("fake session child: {e}")))?;
+    let (cursor_tx, _) = tokio::sync::broadcast::channel(16);
+    let (frame_tx, _) = watch::channel(None);
+    let (meta_tx, _) = watch::channel(BrowserPageMeta {
+        url: "https://example.invalid/".to_owned(),
+        title: String::new(),
+        width: 1280,
+        height: 800,
+    });
+    let diagnostics = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let conn = CdpConn::spawn(
+        ws,
+        frame_tx.clone(),
+        meta_tx.clone(),
+        Arc::clone(&diagnostics),
+        false,
+    );
+    let sess = BrowserSession {
+        owner: "shared".to_owned(),
+        child,
+        conn,
+        debug_port: 0,
+        active_target_id: "fake-target".to_owned(),
+        ephemeral_dir: None,
+        width: 1280,
+        height: 800,
+        dpr: 1.5,
+        cursor_x: 640.0,
+        cursor_y: 400.0,
+        refs: HashMap::new(),
+        last_ax_snapshot: None,
+        last_screenshot_hash: None,
+        diagnostics,
+        diagnostics_seen_ts: 0,
+        agent_created_tabs: std::collections::HashSet::new(),
+        kept_tabs: std::collections::HashSet::new(),
+        allow_private_fetch: false,
+        cursor_tx,
+        frame_tx,
+        meta_tx,
+    };
+    if let Ok(mut table) = sessions_table().lock() {
+        table.insert("shared".to_owned(), Arc::new(tokio::sync::Mutex::new(sess)));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1221,8 +1221,19 @@ impl Tool for BrowserCuaTool {
         let mut table_out: Option<serde_json::Value> = None;
         let mut tabs_output: Option<serde_json::Value> = None;
         let mut needs_confirmation_label: Option<String> = None;
+        let mut hard_error: Option<String> = None;
+        let mut gate_halt = false;
 
         for (idx, act) in actions.iter().enumerate() {
+            let kind_label = act
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_owned();
+            gate_halt = false;
+            // One action per step future: a hard error stops the batch
+            // but keeps earlier results (handled after the await).
+            let step: Result<()> = async {
             let kind = act.get("type").and_then(|v| v.as_str()).ok_or_else(|| {
                 PrimeCortexError::InvalidInput(format!("action[{idx}] missing `type`"))
             })?;
@@ -1233,7 +1244,7 @@ impl Tool for BrowserCuaTool {
                     let tabs = web_browser_tabs("shared").await?;
                     tabs_output = Some(serde_json::to_value(&tabs).unwrap_or_default());
                     action_log.push(serde_json::json!({"type": "list_tabs", "count": tabs.len()}));
-                    continue;
+                    return Ok(());
                 }
                 "new_tab" => {
                     let url = action_field(act, "url").and_then(|v| v.as_str());
@@ -1252,7 +1263,7 @@ impl Tool for BrowserCuaTool {
                     let dismissed = try_dismiss_consent_banner(&mut sess).await;
                     tabs_output = Some(serde_json::to_value(&tabs).unwrap_or_default());
                     action_log.push(serde_json::json!({"type": "new_tab", "url": url, "dismissed_consent": dismissed}));
-                    continue;
+                    return Ok(());
                 }
                 "cleanup_temp_tabs" => {
                     let (to_close, kept_count) = if let Ok(arc_t) = lookup_web_browser("shared") {
@@ -1287,7 +1298,7 @@ impl Tool for BrowserCuaTool {
                         "closed": closed,
                         "kept_marked": kept_count
                     }));
-                    continue;
+                    return Ok(());
                 }
                 "switch_tab" => {
                     let tid = act.get("tab_id").and_then(|v| v.as_str()).ok_or_else(|| {
@@ -1296,7 +1307,7 @@ impl Tool for BrowserCuaTool {
                     let tabs = web_browser_switch_tab("shared", tid).await?;
                     tabs_output = Some(serde_json::to_value(&tabs).unwrap_or_default());
                     action_log.push(serde_json::json!({"type": "switch_tab", "tab_id": tid}));
-                    continue;
+                    return Ok(());
                 }
                 "close_tab" => {
                     let tid = act.get("tab_id").and_then(|v| v.as_str()).ok_or_else(|| {
@@ -1305,14 +1316,13 @@ impl Tool for BrowserCuaTool {
                     let tabs = web_browser_close_tab("shared", tid).await?;
                     tabs_output = Some(serde_json::to_value(&tabs).unwrap_or_default());
                     action_log.push(serde_json::json!({"type": "close_tab", "tab_id": tid}));
-                    continue;
+                    return Ok(());
                 }
                 _ => {}
             }
 
             let arc = lookup_web_browser("shared")?;
             let mut sess = arc.lock().await;
-            let mut gate_halt = false;
 
             match kind {
                 "open" | "goto" => {
@@ -2053,8 +2063,18 @@ impl Tool for BrowserCuaTool {
                     )));
                 }
             }
+            Ok(())
+            }
+            .await;
+            if let Err(e) = step {
+                let msg = e.to_string();
+                action_log
+                    .push(serde_json::json!({"type": kind_label, "status": "error", "error": msg}));
+                hard_error = Some(msg);
+                action_log.extend(not_executed_entries(&actions[idx + 1..]));
+                break;
+            }
             if gate_halt {
-                drop(sess);
                 action_log.extend(not_executed_entries(&actions[idx + 1..]));
                 break;
             }
@@ -2157,6 +2177,9 @@ impl Tool for BrowserCuaTool {
         if let Some(ref lbl) = needs_confirmation_label {
             result["needs_confirmation"] = serde_json::json!(true);
             result["needs_confirmation_label"] = serde_json::json!(lbl);
+        }
+        if let Some(ref msg) = hard_error {
+            result["error"] = serde_json::json!(msg);
         }
         if !recent_errors.is_empty() {
             result["recent_errors"] = serde_json::json!(recent_errors);
@@ -2334,5 +2357,95 @@ mod tests {
         let backtab = parse_key_combo("shift+Tab");
         assert_eq!(backtab.key, "Tab");
         assert_eq!(backtab.modifiers, 8);
+    }
+
+    #[tokio::test]
+    async fn cua_hard_error_keeps_prior_results_and_marks_rest_not_executed() {
+        use futures::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        // Fake CDP server: answers every call (empty result, empty AX
+        // tree, empty-string evaluates) so the batch can run headless.
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake cdp");
+        let addr = listener.local_addr().expect("fake cdp addr");
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(stream)
+                        .await
+                        .expect("fake cdp ws accept");
+                    while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                        let req: serde_json::Value = serde_json::from_str(&txt).expect("cdp json");
+                        let Some(id) = req.get("id").and_then(|v| v.as_i64()) else {
+                            continue;
+                        };
+                        let result = match req.get("method").and_then(|v| v.as_str()) {
+                            Some("Runtime.evaluate") => serde_json::json!({
+                                "result": {"type": "string", "value": ""}
+                            }),
+                            Some("Accessibility.getFullAXTree") => {
+                                serde_json::json!({"nodes": []})
+                            }
+                            _ => serde_json::json!({}),
+                        };
+                        let _ = ws
+                            .send(Message::Text(
+                                serde_json::json!({"id": id, "result": result})
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let ws_url = format!("ws://{addr}/devtools/page/fake");
+        crate::builtins::browser_session::plant_fake_shared_session(&ws_url)
+            .await
+            .expect("plant fake shared session");
+        let ctx = ToolContext {
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            session_id: "cua-stub-test".into(),
+        };
+        let out = tokio::time::timeout(
+            Duration::from_secs(30),
+            BrowserCuaTool.run(
+                &ctx,
+                serde_json::json!({"actions": [
+                    {"type": "get_state"},
+                    {"type": "click", "target": 42},
+                    {"type": "wait", "ms": 10},
+                    {"type": "get_state"}
+                ]}),
+            ),
+        )
+        .await
+        .expect("batch must not hang")
+        .expect("hard error inside a batch returns output, not a tool error");
+        let _ = crate::builtins::browser_session::web_browser_close("shared");
+
+        let log = out.content["actions_executed"]
+            .as_array()
+            .expect("actions_executed array");
+        assert_eq!(log.len(), 4, "log: {log:?}");
+        assert_eq!(log[0]["type"], "get_state", "action 1 result kept: {log:?}");
+        assert_eq!(log[1]["type"], "click");
+        assert_eq!(log[1]["status"], "error", "action 2 error entry: {log:?}");
+        assert!(
+            log[1]["error"].as_str().is_some_and(|e| !e.is_empty()),
+            "action 2 carries the error: {log:?}"
+        );
+        assert_eq!(log[2]["status"], "not_executed", "action 3 halted: {log:?}");
+        assert_eq!(log[3]["status"], "not_executed", "action 4 halted: {log:?}");
+        assert!(
+            out.content["error"].as_str().is_some_and(|e| !e.is_empty()),
+            "top-level error present: {}",
+            out.content
+        );
+        assert_eq!(out.content["untrusted_page_content"], true);
     }
 }

@@ -75,13 +75,14 @@ pinnt Anzahl 29 und Eindeutigkeit).
 
 | Tool | Definition | mutates | requires_approval | Test-Treffer | Prod.-Pfad | Def.-Zeichen (≈Tok.) | Ampel |
 |---|---|---:|---:|---:|---|---:|---|
-| browser.close | browser_session.rs:2256 | nein | nein | 1 | ja (Rich) | 158 (≈40) | 🟢 keep |
-| browser.cua | browser_cua.rs:1121 | ja | ja | 6 | ja (Rich) | 6152 (≈1538) | 🟢 keep |
-| browser.eval | browser_session.rs:2132 | ja | ja | 2 | ja (Rich) | 423 (≈106) | 🟢 keep |
+| browser.close | browser_session.rs:2382 | nein | nein | 1 | ja (Rich) | 158 (≈40) | 🟢 keep |
+| browser.cua | browser_cua.rs:1119 | ja | ja | 6 | ja (Rich) | 6152 (≈1538) | 🟢 keep |
+| browser.eval | browser_session.rs:2261 | ja | ja | 2 | ja (Rich) | 423 (≈106) | 🟢 keep |
 | browser.fetch | browser_cdp.rs:122 | nein | nein | 13 | ja (Rich) | 1201 (≈300) | 🟢 keep |
-| browser.open | browser_session.rs:1807 | ja | nein | 5 | ja (Rich) | 853 (≈213) | 🟢 keep |
-| browser.screenshot | browser_session.rs:2186 | nein | nein | 3 | ja (Rich) | 474 (≈119) | 🟢 keep |
-| browser.snapshot | browser_session.rs:2019 | nein | nein | 1 | ja (Rich) | 598 (≈150) | 🟢 keep |
+| browser.open | browser_session.rs:2004 | ja | nein | 5 | ja (Rich) | 775 (≈194) | 🟢 keep |
+| browser.open_profile | browser_session.rs:2095 | ja | ja | 4 | ja (Rich) | 812 (≈203) | 🟢 keep |
+| browser.screenshot | browser_session.rs:2315 | nein | nein | 3 | ja (Rich) | 474 (≈119) | 🟢 keep |
+| browser.snapshot | browser_session.rs:2148 | nein | nein | 1 | ja (Rich) | 598 (≈150) | 🟢 keep |
 | code.exec | code_exec.rs:344 | nein | ja | 13 | ja (Rich) | 1217 (≈305) | 🟢 keep |
 | computer.click | computer.rs:652 | ja | ja | 2 | ja (Rich) | 752 (≈188) | 🟢 keep |
 | computer.screenshot | computer.rs:478 | ja | ja | 1 | ja (Rich) | 852 (≈213) | 🟢 keep |
@@ -217,8 +218,8 @@ Meinung ohne Messung (die Eval-Ablation dazu ist Phase 3.5).
   `cargo fmt --check` (Ergebnisse im Commit-Bericht).
 
 > Sync note (pc16): `repo.map` was added after this audit (30 builtins). The table below is the pc14 snapshot; re-audit required before any removal decision.
-> Sync note (W3 T12): the browser surface is consolidated to the 7 rows above
-> (`browser.open/snapshot/cua/screenshot/eval/close/fetch`); `browser.click`,
+> Sync note (W3 T12+G1): the browser surface is consolidated to the 8 rows above
+> (`browser.open/open_profile/snapshot/cua/screenshot/eval/close/fetch`); `browser.click`,
 > `browser.type`, `browser.goto`, `browser.act`, `browser.tabs`, `browser.new_tab`,
 > `browser.switch_tab` and `browser.close_tab` were removed (folded into
 > `browser.cua` / internal `web_browser_*`). Row values measured with this doc's
