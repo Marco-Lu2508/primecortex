@@ -742,8 +742,16 @@ where
         let passed_count = observations.iter().filter(|o| o.passed).count();
         all_scores.extend(scores.iter().copied());
         all_passed += passed_count;
-        let (ci_low, ci_high) =
-            bootstrap_ci(&scores, resamples, opts.bootstrap_seed ^ (index as u64));
+        // PROV-21: a single observation cannot support a 95% CI —
+        // report the widest honest bounds for a [0, 1] score
+        // instead of the degenerate [x, x].
+        let (ci_low, ci_high) = if scores.is_empty() {
+            (0.0, 0.0)
+        } else if scores.len() == 1 {
+            (0.0, 1.0)
+        } else {
+            bootstrap_ci(&scores, resamples, opts.bootstrap_seed ^ (index as u64))
+        };
         let mut notes: Vec<String> = observations.iter().filter_map(|o| o.note.clone()).collect();
         notes.sort();
         notes.dedup();
@@ -766,7 +774,13 @@ where
         });
     }
     let observation_count = all_scores.len();
-    let (overall_low, overall_high) = bootstrap_ci(&all_scores, resamples, opts.bootstrap_seed);
+    let (overall_low, overall_high) = if all_scores.is_empty() {
+        (0.0, 0.0)
+    } else if all_scores.len() == 1 {
+        (0.0, 1.0)
+    } else {
+        bootstrap_ci(&all_scores, resamples, opts.bootstrap_seed)
+    };
     SuiteReport {
         provider_label: opts.provider_label.clone(),
         seeds: opts.seeds.clone(),
@@ -1972,7 +1986,9 @@ pub struct PairedDelta {
     /// Task-clustered paired bootstrap 95% CI lower bound on
     /// `mean_delta` (Wave 4, additive): resamples whole tasks
     /// (all seeds of a task together), SplitMix64-seeded like the
-    /// suite bootstrap. Degenerate `[mean, mean]` for one task.
+    /// suite bootstrap. Fewer than 2 tasks → full `[-1, 1]` range
+    /// (PROV-21: no between-task variance exists to resample, and
+    /// a `[mean, mean]` point would fake certainty).
     pub clustered_ci95_low: f64,
     /// Task-clustered paired bootstrap 95% CI upper bound.
     pub clustered_ci95_high: f64,
@@ -1983,6 +1999,12 @@ pub struct PairedDelta {
 /// each discordant pair is a fair coin, so
 /// `p = min(1, 2 · P(X ≤ min(b, c)))` with `X ~ Bin(b+c, 0.5)`.
 /// No discordant pairs → 1.0 (no evidence either way).
+///
+/// PROV-21: computed k-anchored in log space (largest tail term via
+/// `ln_gamma`, downward recurrence) — the old from-`0.5^n`
+/// recurrence underflowed to p=0.0 for n≳1074 even for balanced
+/// splits. Extreme one-sided splits still underflow to 0.0, which
+/// is honest there (true p below ~1e-300).
 #[must_use]
 pub fn mcnemar_exact_p_value(b: usize, c: usize) -> f64 {
     let n = b + c;
@@ -1990,15 +2012,48 @@ pub fn mcnemar_exact_p_value(b: usize, c: usize) -> f64 {
         return 1.0;
     }
     let k = b.min(c);
-    // Recurrence from i=0 term 0.5^n to avoid binomial overflow.
-    let mut term = 0.5f64.powi(i32::try_from(n).unwrap_or(i32::MAX));
-    let mut tail = term;
-    for i in 0..k {
-        let next = term * ((n - i) as f64 / (i + 1) as f64);
-        tail += next;
-        term = next;
+    let nf = n as f64;
+    let kf = k as f64;
+    let log_term_k = ln_gamma(nf + 1.0) - ln_gamma(kf + 1.0) - ln_gamma(nf - kf + 1.0)
+        - nf * std::f64::consts::LN_2;
+    // Relative terms t_i = term_i / term_k via downward recurrence
+    // t_{i-1} = t_i * i / (n - i + 1), starting t_k = 1.
+    let mut rel_sum = 1.0f64;
+    let mut t = 1.0f64;
+    for i in (1..=k).rev() {
+        t *= i as f64 / (n - i + 1) as f64;
+        rel_sum += t;
     }
-    (2.0 * tail).min(1.0)
+    (2.0 * log_term_k.exp() * rel_sum).min(1.0)
+}
+
+/// Lanczos approximation of `ln Γ(x)` for `x > 0` (g = 7, n = 9
+/// coefficients; ~1e-15 relative accuracy for x ≥ 1).
+fn ln_gamma(x: f64) -> f64 {
+    const C: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.520_368_121_885_1,
+        -1259.139_216_722_402_8,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507_343_278_686_905,
+        -0.138_571_095_265_720_12,
+        9.984_369_578_019_572e-6,
+        1.505_632_735_149_311_6e-7,
+    ];
+    if x < 0.5 {
+        // Reflection formula.
+        return std::f64::consts::PI.ln()
+            - (std::f64::consts::PI * x).sin().ln()
+            - ln_gamma(1.0 - x);
+    }
+    let x = x - 1.0;
+    let mut a = C[0];
+    let t = x + 7.5;
+    for (i, c) in C.iter().enumerate().skip(1) {
+        a += c / (x + i as f64);
+    }
+    0.5 * (2.0 * std::f64::consts::PI).ln() + (x + 0.5) * t.ln() - t + a.ln()
 }
 
 /// Task-clustered paired bootstrap 95% CI on the mean delta:
@@ -2890,9 +2945,29 @@ fn paired_deltas(
         }
         let pairs = diffs.len();
         let discriminant = u64::from(arm as u8);
-        let (lo, hi) = bootstrap_ci(&diffs, resamples, bootstrap_seed ^ (discriminant + 1));
-        let (cl_lo, cl_hi) =
-            clustered_bootstrap_ci(&by_task, resamples, bootstrap_seed ^ (discriminant + 101));
+        // PROV-21: degenerate data gets the widest honest bounds
+        // (diffs lie in [-1, 1]), never a certainty-looking
+        // [x, x] or [0, 0]; pairs == 0 additionally stamps a note.
+        let (lo, hi) = if pairs < 2 {
+            (-1.0, 1.0)
+        } else {
+            bootstrap_ci(&diffs, resamples, bootstrap_seed ^ (discriminant + 1))
+        };
+        let (cl_lo, cl_hi) = if by_task.len() < 2 {
+            (-1.0, 1.0)
+        } else {
+            clustered_bootstrap_ci(
+                &by_task,
+                resamples,
+                bootstrap_seed ^ (discriminant + 101),
+            )
+        };
+        if pairs == 0 {
+            notes.push(format!(
+                "paired delta {} vs off: no complete pairs (no data; CI is the full [-1, 1] range)",
+                arm.as_str()
+            ));
+        }
         deltas.push(PairedDelta {
             arm,
             baseline: PilotArm::Off,
@@ -4919,13 +4994,22 @@ mod tests {
         assert_eq!(mcnemar_exact_p_value(5, 5), 1.0);
         // One-sided 3/0: p = 2*(1/8) = 0.25.
         assert!((mcnemar_exact_p_value(3, 0) - 0.25).abs() < 1e-12);
+        // PROV-21 regression: balanced large-n must not underflow
+        // to a false p=0.0 "highly significant".
+        let balanced = mcnemar_exact_p_value(600, 600);
+        assert!(balanced > 0.99, "balanced 600/600 p must be ~1, got {balanced}");
+        let balanced2 = mcnemar_exact_p_value(3000, 2900);
+        assert!(balanced2 > 0.01 && balanced2 < 0.5, "near-balanced p sane: {balanced2}");
+        // Extreme one-sided really is tiny.
+        let extreme = mcnemar_exact_p_value(2000, 0);
+        assert!(extreme < 1e-100, "one-sided p tiny: {extreme}");
     }
 
     #[test]
     fn paired_delta_carries_mcnemar_and_clustered_ci() {
         // One task, seeds 1..=4: frozen passes all, off passes none
         // -> b=4, c=0, mean delta 1.0, single-task clustered CI is
-        // the honest degenerate [1, 1], McNemar p = 2/16 = 0.125.
+        // the honest full range (PROV-21), McNemar p = 2/16 = 0.125.
         let mut records = Vec::new();
         for seed in 1..=4u64 {
             records.push(validity_record(
@@ -4943,7 +5027,7 @@ mod tests {
         let d = &deltas[0];
         assert_eq!(d.discordant_pairs, 4);
         assert!((d.mcnemar_p_value - 0.125).abs() < 1e-12, "{d:?}");
-        assert_eq!((d.clustered_ci95_low, d.clustered_ci95_high), (1.0, 1.0));
+        assert_eq!((d.clustered_ci95_low, d.clustered_ci95_high), (-1.0, 1.0));
         assert_eq!(d.mean_delta, 1.0);
 
         // Two tasks with opposite effects: clustered CI stays in
