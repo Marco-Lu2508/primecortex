@@ -59,9 +59,11 @@ pub use handoff::{
 pub use inbox::{InboxMessage, InboxStore, NotifyUserTool};
 pub use messaging::{BusMessage, BusSend, INBOX_CAPACITY, MessageBus};
 pub use proactive::{
-    ActionCard, ActionCardStatus, PROACTIVE_FILE_NAME, ProactiveGatewayTarget, ProactivePriority,
-    ProactiveState, ProactiveStore, StandingResponsibility, build_proactive_readonly_registry,
-    compute_state_hash, deliver_card_to_gateways, is_proactive_read_only_tool,
+    ActionCard, ActionCardStatus, CardSource, IgnoredPatternKind, IgnoredPatternRow,
+    PROACTIVE_FILE_NAME, ProactiveGatewayTarget, ProactivePriority, ProactiveRunOutcome,
+    ProactiveRunRecord, ProactiveRunTrigger, ProactiveState, ProactiveStore,
+    StandingResponsibility, build_proactive_readonly_registry, compute_state_hash,
+    deliver_card_to_gateways, is_proactive_read_only_tool,
 };
 pub use rlm_bridge::{
     DEFAULT_RLM_SPAWN_TIMEOUT, MAX_RLM_DEPTH, OrchestratedRlmBridge, rlm_session_depth,

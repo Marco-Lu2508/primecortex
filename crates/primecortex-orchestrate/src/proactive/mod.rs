@@ -1,0 +1,39 @@
+//! Proactive Always-On Agent (opt-in — default OFF = 0 solo cost).
+//!
+//! Users define **Standing Responsibilities**. The research loop
+//! (Phase A) is mechanically read-only via [`guard`] and meters
+//! tokens before it runs; findings become deduplicated
+//! **Action-Cards** with sources and a run id. A card's draft runs
+//! only after explicit approval in a normal session (Phase B).
+//!
+//! Host requirement: the ticker lives in the web process (attached
+//! in `primecortex-cli` web state, started lazily on the first
+//! proactive API call while enabled). There is no ticker in the
+//! daemon or `schedule run` processes in this task — proactive
+//! requires the web process, like `schedule run` requires its
+//! foreground process. Deferred: CortexDB storage for proactive
+//! state, webhook-route wiring for event checks, morning digest,
+//! salience learning beyond hit counters, plain-text card parser
+//! fallback, daemon ticker hosts, multi-user responsibilities.
+
+pub mod cards;
+pub mod config;
+pub mod gateway;
+pub mod guard;
+pub mod run;
+pub mod state;
+pub mod store;
+
+pub use config::{ProactiveState, compute_state_hash, current_utc_day};
+pub use gateway::deliver_card_to_gateways;
+pub use guard::{build_proactive_readonly_registry, is_proactive_read_only_tool};
+pub use run::{ProactiveRunOutcome, ProactiveRunRecord, ProactiveRunTrigger};
+pub use state::{
+    ActionCard, ActionCardStatus, CardSource, IgnoredPatternKind, IgnoredPatternRow,
+    MAX_EXCERPT_CHARS, PROACTIVE_FILE_NAME, ProactiveGatewayTarget, ProactivePriority,
+    StandingResponsibility, sanitize_excerpt,
+};
+pub use store::ProactiveStore;
+
+#[cfg(test)]
+mod tests;
