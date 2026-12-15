@@ -240,10 +240,36 @@ pub(crate) async fn run_batch_tasks(
         let semaphore = Arc::clone(&semaphore);
         handles.push(tokio::spawn(async move {
             // The semaphore is never closed by this command, so
-            // acquire only fails if a future change closes it; run
-            // the task anyway (without the permit) instead of
-            // panicking the spawned task and losing its record.
-            let _permit = semaphore.acquire().await.ok();
+            // acquire only fails if a future change closes it. In
+            // that case fail this job with an error record instead
+            // of running it unbounded (no permit = no concurrency
+            // bound) or panicking the spawned task.
+            let _permit = match semaphore.acquire().await {
+                Ok(permit) => permit,
+                Err(e) => {
+                    eprintln!(
+                        "batch: task {} not run, concurrency permit unavailable: {e}",
+                        task.index
+                    );
+                    return BatchRecord {
+                        index: task.index,
+                        prompt: task.prompt,
+                        messages: Vec::new(),
+                        outcome: BatchOutcome {
+                            completed: false,
+                            status: "failed".to_owned(),
+                            summary: format!(
+                                "batch task not run: concurrency permit unavailable: {e}"
+                            ),
+                            tools_run: Vec::new(),
+                            prompt_tokens: 0,
+                            completion_tokens: 0,
+                            total_tokens: 0,
+                            millis: 0,
+                        },
+                    };
+                }
+            };
             run_one_batch_task(provider, tools, cfg, cwd, task).await
         }));
     }

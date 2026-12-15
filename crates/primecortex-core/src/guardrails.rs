@@ -300,11 +300,25 @@ pub fn canonical_args(args: &serde_json::Value) -> String {
     out
 }
 
-/// Append `s` as a quoted JSON string (same escaping `serde_json`
-/// applies to a `String`): quote/backslash escapes plus the short
-/// escapes, other control characters as `\u00XX`. Written by hand so
-/// canonical rendering can never fail on a plain string value.
+/// Append `s` as a quoted JSON string.
+///
+/// `serde_json` is the source of truth (the pre-T29 rendering):
+/// it escapes only U+0000..U+001F, `"` and `\`, and writes DEL/C1
+/// controls verbatim. A hand quoter restricted to exactly that
+/// set is kept only as the fallback for the impossible `Err`
+/// from serializing a plain `String`, so canonical rendering
+/// (approval/loop fingerprints) can never drift from serde or
+/// panic. Pinned by `canonical_args_string_quoting_matches_serde_json`.
 fn write_json_string(s: &str, out: &mut String) {
+    match serde_json::to_string(s) {
+        Ok(rendered) => out.push_str(&rendered),
+        Err(_) => write_json_string_fallback(s, out),
+    }
+}
+
+/// Fallback quoter for `write_json_string`: same escaping rules
+/// as `serde_json` (`< 0x20`, `"`, `\` only; DEL/C1 verbatim).
+fn write_json_string_fallback(s: &str, out: &mut String) {
     out.push('"');
     for ch in s.chars() {
         match ch {
@@ -315,7 +329,7 @@ fn write_json_string(s: &str, out: &mut String) {
             '\t' => out.push_str("\\t"),
             '\u{0008}' => out.push_str("\\b"),
             '\u{000c}' => out.push_str("\\f"),
-            c if c.is_control() => {
+            c if (c as u32) < 0x20 => {
                 out.push_str(&format!("\\u{:04x}", c as u32));
             }
             c => out.push(c),
@@ -1153,6 +1167,41 @@ mod tests {
             sha256_hex(&long),
             "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
         );
+    }
+
+    /// Canonical string quoting must match serde_json exactly (the
+    /// pre-T29 rendering): serde escapes only U+0000..U+001F, `"`
+    /// and `\`; DEL (U+007F) and C1 controls (U+0080..U+009F) go
+    /// verbatim. The T29 hand quoter escaped every Unicode Cc char,
+    /// which changed canonical_args (approval/loop fingerprints)
+    /// for strings containing those chars — this test was red
+    /// against that version.
+    #[test]
+    fn canonical_args_string_quoting_matches_serde_json() {
+        let mut samples: Vec<String> = (0u32..=0xFF)
+            .filter_map(char::from_u32)
+            .map(|c| c.to_string())
+            .collect();
+        samples.push("\u{2028}".to_owned());
+        samples.push("\u{feff}".to_owned());
+        samples.push("\u{1f600}".to_owned());
+        samples.push("mix\"ed\\ \u{1f}\u{7f}\u{85}\u{9f} tail\n".to_owned());
+        samples.push(String::new());
+        for s in &samples {
+            let expected = serde_json::to_string(s).expect("string serializes");
+            assert_eq!(
+                canonical_args(&serde_json::json!(s)),
+                expected,
+                "value quoting diverged for {s:?}"
+            );
+            // Object keys go through the same quoter.
+            let keyed = serde_json::json!({ s.as_str(): 1 });
+            assert_eq!(
+                canonical_args(&keyed),
+                format!("{{{expected}:1}}"),
+                "key quoting diverged for {s:?}"
+            );
+        }
     }
 
     #[test]
