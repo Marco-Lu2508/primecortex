@@ -199,9 +199,27 @@ pub(crate) fn parse_and_build(data: &[u8], manifest_segments: &[String]) -> Opti
         }
     }
     let table_count = get_var(body, &mut pos)?;
+    if next_table_id == 0 {
+        return None;
+    }
     for _ in 0..table_count {
         let id = get_var(body, &mut pos)?;
         let name = get_name(body, &mut pos)?;
+        // DB-12: a crafted snapshot must not smuggle the system id,
+        // u64::MAX, or name/id aliasing into the rebuilt state.
+        if id == 0
+            || id == u64::MAX
+            || state
+                .tables_by_name
+                .get(&name)
+                .is_some_and(|existing| *existing != id)
+            || state
+                .tables_by_id
+                .get(&id)
+                .is_some_and(|existing| existing != &name)
+        {
+            return None;
+        }
         state.tables_by_name.insert(name.clone(), id);
         state.tables_by_id.insert(id, name);
     }

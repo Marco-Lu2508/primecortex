@@ -96,6 +96,13 @@ impl<'a> Tx<'a> {
         let id = match self.resolve(table) {
             Some(id) => id,
             None => {
+                // DB-12: never allocate u64::MAX (incrementing past
+                // it would wrap); crafted/system state can push the
+                // allocator to the top legitimately only by filling
+                // every id below it, which this guard reports instead.
+                if *self.next_table_id == u64::MAX {
+                    return Err(Error::Codec("table id space exhausted".into()));
+                }
                 let id = *self.next_table_id;
                 *self.next_table_id += 1;
                 self.new_tables.push((id, table.to_string()));

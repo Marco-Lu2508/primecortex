@@ -475,7 +475,25 @@ impl State {
             return;
         }
         let id = u64::from_le_bytes(value.try_into().unwrap_or_default());
-        if id == SYSTEM_TABLE_ID {
+        // DB-12: reject the system id and u64::MAX (whose +1 would
+        // wrap next_table_id to 0 and hand the system id to user
+        // data), and reject name/id aliasing that would corrupt one
+        // of the two maps. Idempotent re-registration is accepted.
+        if id == SYSTEM_TABLE_ID || id.checked_add(1).is_none() {
+            return;
+        }
+        if self
+            .tables_by_name
+            .get(name)
+            .is_some_and(|existing| *existing != id)
+        {
+            return;
+        }
+        if self
+            .tables_by_id
+            .get(&id)
+            .is_some_and(|existing| existing != name)
+        {
             return;
         }
         self.tables_by_name.insert(name.to_string(), id);
@@ -483,5 +501,43 @@ impl State {
         if id >= self.next_table_id {
             self.next_table_id = id + 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::State;
+
+    fn register(state: &mut State, name: &[u8], id: u64) {
+        state.register_system_entry(name, &id.to_le_bytes());
+    }
+
+    #[test]
+    fn system_entry_rejects_max_id_and_aliasing() {
+        // DB-12: id == u64::MAX must not wrap next_table_id to 0
+        // (or panic in debug); duplicate name/id aliasing must not
+        // corrupt either map.
+        let mut state = State::new(&[]);
+        register(&mut state, b"bad", u64::MAX);
+        assert_eq!(state.next_table_id, 1);
+        assert!(state.tables_by_name.is_empty());
+        assert!(state.tables_by_id.is_empty());
+
+        register(&mut state, b"a", 5);
+        assert_eq!(state.next_table_id, 6);
+        // Same id, different name: rejected, maps unchanged.
+        register(&mut state, b"b", 5);
+        assert_eq!(state.table_id("b"), None);
+        assert_eq!(state.table_name(5), Some("a"));
+        // Same name, different id: rejected.
+        register(&mut state, b"a", 7);
+        assert_eq!(state.table_id("a"), Some(5));
+        assert_eq!(state.table_name(7), None);
+        // Idempotent re-registration of the same pair is fine.
+        register(&mut state, b"a", 5);
+        assert_eq!(state.table_id("a"), Some(5));
+        // System id remains rejected.
+        register(&mut state, b"sys", 0);
+        assert_eq!(state.table_id("sys"), None);
     }
 }

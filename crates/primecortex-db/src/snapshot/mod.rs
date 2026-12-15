@@ -280,8 +280,25 @@ pub fn state_from_snapshot(
         }
     }
     for (id, name) in &data.tables {
+        // DB-12: same validation as the parse-and-build path.
+        if *id == 0
+            || *id == u64::MAX
+            || state
+                .tables_by_name
+                .get(name)
+                .is_some_and(|existing| existing != id)
+            || state
+                .tables_by_id
+                .get(id)
+                .is_some_and(|existing| existing != name)
+        {
+            return None;
+        }
         state.tables_by_name.insert(name.clone(), *id);
         state.tables_by_id.insert(*id, name.clone());
+    }
+    if data.next_table_id == 0 {
+        return None;
     }
     state.next_table_id = data.next_table_id;
     state.last_txid = data.last_txid;

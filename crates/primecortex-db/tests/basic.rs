@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use primecortex_db::maintainer::Maintainer;
-use primecortex_db::{Db, Durability, Error, IndexDef, Key, Options, Table, TableDef};
+use primecortex_db::{
+    Db, Durability, Error, FtsDef, FtsMode, IndexDef, Key, Options, Table, TableDef,
+};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -388,5 +390,100 @@ fn threaded_writers_group_commit() {
         db.get("counters", b"n").unwrap(),
         Some(800u64.to_le_bytes().to_vec())
     );
+    cleanup(&dir);
+}
+
+#[test]
+fn scan_range_inverted_bounds_is_empty_not_panic() {
+    // DB-4: start > end (non-empty) must not panic in BTreeMap::range.
+    let dir = temp_dir("range-inverted");
+    let db = Db::open(&dir, Options::default()).unwrap();
+    db.put("t", b"m", b"v").unwrap();
+    assert_eq!(db.scan_range("t", b"z", b"a").unwrap(), Vec::new());
+    assert_eq!(db.scan_range("t", b"m", b"m").unwrap(), Vec::new());
+    assert_eq!(db.scan_range("t", b"a", b"z").unwrap().len(), 1);
+    cleanup(&dir);
+}
+
+#[test]
+fn typed_table_new_preserves_registered_fts() {
+    // DB-9: Table::new must ensure the table row only, not define an
+    // empty def that drops the registered FTS/index definitions.
+    let dir = temp_dir("table-new-fts");
+    let db = Db::open(&dir, Options::default()).unwrap();
+    db.define(
+        TableDef::new("docs")
+            .with_fts(FtsDef::new(|v: &[u8]| String::from_utf8_lossy(v).into_owned())),
+    )
+    .unwrap();
+    db.put("docs", b"d1", b"silver balloon").unwrap();
+    assert_eq!(
+        db.search_text("docs", "silver", FtsMode::Or, None, 10)
+            .unwrap()
+            .len(),
+        1
+    );
+    let _typed: Table<serde_json::Value> = Table::new(db.clone(), "docs").unwrap();
+    let hits = db
+        .search_text("docs", "silver", FtsMode::Or, None, 10)
+        .unwrap();
+    assert_eq!(hits.len(), 1, "FTS registration survived Table::new");
+    cleanup(&dir);
+}
+
+#[test]
+fn manifest_trash_traversal_is_rejected_and_victim_survives() {
+    // DB-10: a CRC-valid crafted MANIFEST naming ../victim in trash
+    // must be rejected at parse, never followed outside the db dir.
+    let dir = temp_dir("manifest-traversal");
+    let db_dir = dir.join("db");
+    let victim = dir.join("victim");
+    std::fs::write(&victim, b"keep me").unwrap();
+    let segments: Vec<String> = {
+        let db = Db::open(&db_dir, Options::default()).unwrap();
+        db.put("t", b"k", b"v").unwrap();
+        let m = db.stats().unwrap();
+        drop(m);
+        // Recover the segment list from the on-disk manifest via a
+        // fresh load would need internals; list seg files instead.
+        let mut names: Vec<String> = std::fs::read_dir(&db_dir)
+            .unwrap()
+            .filter_map(|e| {
+                let name = e.ok()?.file_name().to_string_lossy().into_owned();
+                name.starts_with("seg-").then_some(name)
+            })
+            .collect();
+        names.sort();
+        names
+    };
+    let crafted = primecortex_db::manifest::Manifest {
+        format_version: primecortex_db::options::FORMAT_VERSION,
+        generation: 1,
+        segments,
+        snapshot: None,
+        trash: vec!["../victim".to_string()],
+    };
+    crafted.store(&db_dir, None).unwrap();
+    let opened = Db::open(&db_dir, Options::default());
+    assert!(opened.is_err(), "crafted manifest must be rejected");
+    drop(opened);
+    assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+    cleanup(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn lock_file_mode_is_owner_only() {
+    // E19 residue: LOCK created/tightened to 0600 like other db files.
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("lock-mode");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock_path = dir.join("LOCK");
+    std::fs::write(&lock_path, b"").unwrap();
+    std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let db = Db::open(&dir, Options::default()).unwrap();
+    db.put("t", b"k", b"v").unwrap();
+    let mode = std::fs::metadata(&lock_path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "LOCK mode {mode:o}");
     cleanup(&dir);
 }

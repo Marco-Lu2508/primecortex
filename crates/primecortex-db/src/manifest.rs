@@ -77,6 +77,12 @@ pub fn write_atomic(
 pub fn retry_trash(dir: &Path, trash: &mut Vec<String>, hook: Option<&dyn IoHook>) -> bool {
     let before = trash.len();
     trash.retain(|name| {
+        // Defense in depth (DB-10): a name that is not a canonical
+        // segment file is dropped from the list without ever being
+        // joined onto `dir` for deletion.
+        if !valid_segment_name(name) {
+            return false;
+        }
         let path = dir.join(name);
         if let Some(hook) = hook
             && hook.on_delete(&path).is_err()
@@ -90,6 +96,35 @@ pub fn retry_trash(dir: &Path, trash: &mut Vec<String>, hook: Option<&dyn IoHook
         }
     });
     trash.len() != before
+}
+
+/// Canonical segment file name check (DB-10): names read from disk
+/// must round-trip through `seg-GGGGGG-NNNNNN.log` formatting exactly,
+/// so no path separator, `..`, or non-numeric component can escape
+/// the database directory when joined onto it.
+fn valid_segment_name(name: &str) -> bool {
+    match crate::segment::parse_segment_name(name) {
+        Some((generation, seq)) => crate::segment::segment_name(generation, seq) == name,
+        None => false,
+    }
+}
+
+/// Canonical snapshot file name check (DB-10): `snap-GGGGGG-TTTTTT.idx`
+/// round-trip, same rationale as [`valid_segment_name`].
+fn valid_snapshot_name(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix("snap-")
+        .and_then(|r| r.strip_suffix(".idx"))
+    else {
+        return false;
+    };
+    let Some((generation, txid)) = rest.split_once('-') else {
+        return false;
+    };
+    let (Ok(generation), Ok(txid)) = (generation.parse::<u64>(), txid.parse::<u64>()) else {
+        return false;
+    };
+    crate::snapshot::snapshot_name(generation, txid) == name
 }
 
 /// Parsed `MANIFEST` contents.
@@ -216,6 +251,16 @@ impl Manifest {
             }
         }
         if pos != body.len() {
+            return Err(corrupt());
+        }
+        // DB-10: every name that will be joined onto the db directory
+        // must be a canonical file name for this format. A crafted
+        // CRC-valid manifest (e.g. trash entry `../victim`) is
+        // corruption, never a path to follow outside `dir`.
+        if snapshot.as_ref().is_some_and(|n| !valid_snapshot_name(n))
+            || segments.iter().any(|n| !valid_segment_name(n))
+            || trash.iter().any(|n| !valid_segment_name(n))
+        {
             return Err(corrupt());
         }
         Ok(Self {

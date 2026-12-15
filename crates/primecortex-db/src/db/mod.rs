@@ -807,12 +807,23 @@ impl Db {
     pub fn open(dir: impl AsRef<Path>, options: Options) -> Result<Db> {
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
-        let lock_file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join("LOCK"))?;
+        let mut lock_opts = std::fs::OpenOptions::new();
+        lock_opts.read(true).write(true).create(true).truncate(false);
+        // E19 residue: LOCK is owner-only like the other db files.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            lock_opts.mode(0o600);
+        }
+        let lock_file = lock_opts.open(dir.join("LOCK"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                dir.join("LOCK"),
+                std::fs::Permissions::from_mode(0o600),
+            );
+        }
         let seq_file = seqfile::SeqFile::open(&dir);
         let (outcome, seq_seen) = {
             let _guard = ExclusiveLock::acquire(&lock_file)?;
