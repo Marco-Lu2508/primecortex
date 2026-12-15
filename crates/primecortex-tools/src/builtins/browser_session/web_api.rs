@@ -167,12 +167,13 @@ pub async fn web_browser_open(
         height: h,
     });
     let diagnostics = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let allow_private_fetch = allow_private_fetch_flag(false);
     let conn = CdpConn::spawn(
         ws,
         frame_tx.clone(),
         meta_tx.clone(),
         Arc::clone(&diagnostics),
-        false,
+        Arc::clone(&allow_private_fetch),
     );
     let mut sess = BrowserSession {
         proxy: Some(proxy_handle),
@@ -195,7 +196,7 @@ pub async fn web_browser_open(
         diagnostics_seen_ts: 0,
         agent_created_tabs: std::collections::HashSet::new(),
         kept_tabs: std::collections::HashSet::new(),
-        allow_private_fetch: false,
+        allow_private_fetch,
         cursor_tx,
         frame_tx,
         meta_tx,

@@ -22,7 +22,7 @@ impl CdpConn {
         frame_tx: watch::Sender<Option<Arc<BrowserScreencastPacket>>>,
         meta_tx: watch::Sender<BrowserPageMeta>,
         diagnostics: Arc<Mutex<std::collections::VecDeque<BrowserDiagnosticEntry>>>,
-        allow_private: bool,
+        allow_private_fetch: AllowPrivateFetch,
     ) -> Arc<Self> {
         let (mut ws_sink, mut ws_stream) = ws.split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
@@ -39,6 +39,9 @@ impl CdpConn {
 
         let pending_rd = Arc::clone(&pending);
         let ack_tx = out_tx.clone();
+        // The reader shares the session's live flag: it loads it on
+        // every `Fetch.requestPaused`, so flips after spawn apply.
+        let allow_private_fetch_rd = Arc::clone(&allow_private_fetch);
         let next_id = Arc::new(AtomicU64::new(1));
         let ack_next_id = Arc::clone(&next_id);
         let read_task = tokio::spawn(async move {
@@ -120,6 +123,9 @@ impl CdpConn {
                             .pointer("/request/url")
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
+                        // Live shared flag (loaded per request): a
+                        // flip on the session applies here immediately.
+                        let allow_private = allow_private_fetch_rd.load(Ordering::Acquire);
                         let verdict = if allow_private {
                             crate::builtins::browser_guard::fetch_verdict_with(url, true)
                         } else {

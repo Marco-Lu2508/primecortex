@@ -31,7 +31,7 @@ pub(crate) use primecortex_types::{PrimeCortexError, Result, ToolDefinition, Too
 pub(crate) use std::collections::HashMap;
 pub(crate) use std::path::PathBuf;
 pub(crate) use std::process::{Child, Command, Stdio};
-pub(crate) use std::sync::atomic::{AtomicU64, Ordering};
+pub(crate) use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub(crate) use std::sync::{Arc, Mutex, OnceLock};
 pub(crate) use std::time::Duration;
 pub(crate) use tokio::net::TcpStream;
@@ -115,8 +115,8 @@ pub(crate) use profile::{
 };
 pub(crate) use render::fetch_rendered_via_session;
 pub(crate) use session::{
-    BrowserSession, apply_authentic_browser_identity, get_owned_session, lookup_web_browser,
-    session_key, sessions_table,
+    AllowPrivateFetch, BrowserSession, allow_private_fetch_flag, apply_authentic_browser_identity,
+    get_owned_session, lookup_web_browser, session_key, sessions_table,
 };
 pub(crate) use tools_extra::{detect_captcha_challenge, eval_string};
 pub(crate) use types::{BrowserDiagnosticEntry, push_diagnostic};
@@ -125,5 +125,7 @@ pub(crate) use view::{attach_session_to_target, fetch_page_targets};
 #[cfg(test)]
 pub(crate) use session::{fake_shared_lock, plant_fake_shared_session};
 
+#[cfg(test)]
+mod conn_flag_tests;
 #[cfg(test)]
 mod tests;

@@ -1,6 +1,17 @@
 //! `BrowserSession` state, the session registry and identity setup.
 use super::*;
 
+/// Shared live SSRF policy for the Fetch interceptor: one flag owned
+/// by the session and cloned into every `CdpConn` reader (initial
+/// attach and every tab re-attach), so a flip after spawn is seen by
+/// the next `Fetch.requestPaused` instead of silently diverging.
+pub(crate) type AllowPrivateFetch = Arc<AtomicBool>;
+
+/// Build a fresh shared [`AllowPrivateFetch`] flag with `initial`.
+pub(crate) fn allow_private_fetch_flag(initial: bool) -> AllowPrivateFetch {
+    Arc::new(AtomicBool::new(initial))
+}
+
 pub(crate) struct BrowserSession {
     /// Filtering forward proxy for this session's Chromium, started
     /// before launch and dropped with the session (which aborts the
@@ -33,14 +44,37 @@ pub(crate) struct BrowserSession {
     pub(crate) kept_tabs: std::collections::HashSet<String>,
     /// Per-session SSRF policy for the Fetch interceptor: `false` in
     /// production; `true` only for the loopback-fixture test seam of
-    /// `browser.fetch`. Carried onto every tab attach of this session.
-    pub(crate) allow_private_fetch: bool,
+    /// `browser.fetch`. Shared with the `CdpConn` reader (one source
+    /// of truth): flip it through [`BrowserSession::set_allow_private_fetch`]
+    /// and the reader applies the new value from the next paused request.
+    pub(crate) allow_private_fetch: AllowPrivateFetch,
     pub(crate) cursor_tx: tokio::sync::broadcast::Sender<BrowserCursorEvent>,
     pub(crate) frame_tx: watch::Sender<Option<Arc<BrowserScreencastPacket>>>,
     pub(crate) meta_tx: watch::Sender<BrowserPageMeta>,
 }
 
 impl BrowserSession {
+    /// Current Fetch-interceptor SSRF policy (the live shared flag
+    /// the `CdpConn` reader consults on every paused request).
+    // Read by the loopback-fixture seam/tests; the reader itself
+    // loads the shared flag directly.
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) fn allow_private_fetch(&self) -> bool {
+        self.allow_private_fetch.load(Ordering::Acquire)
+    }
+
+    /// Set the Fetch-interceptor SSRF policy. The `CdpConn` reader
+    /// shares this flag, so the new value applies from the next
+    /// `Fetch.requestPaused` on every attached tab — no re-attach
+    /// needed and the session field can never disagree with the
+    /// guard actually in force.
+    // Written by the loopback-fixture seam (tests) today.
+    #[allow(dead_code)]
+    pub(crate) fn set_allow_private_fetch(&self, allow: bool) {
+        self.allow_private_fetch.store(allow, Ordering::Release);
+    }
+
     pub(crate) fn emit_cursor(&self, x: f64, y: f64, action: &str, label: &str) {
         let ts_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -253,12 +287,13 @@ pub(crate) async fn plant_fake_shared_session(ws_url: &str) -> Result<()> {
         height: 800,
     });
     let diagnostics = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let allow_private_fetch = allow_private_fetch_flag(false);
     let conn = CdpConn::spawn(
         ws,
         frame_tx.clone(),
         meta_tx.clone(),
         Arc::clone(&diagnostics),
-        false,
+        Arc::clone(&allow_private_fetch),
     );
     let sess = BrowserSession {
         proxy: None,
@@ -281,7 +316,7 @@ pub(crate) async fn plant_fake_shared_session(ws_url: &str) -> Result<()> {
         diagnostics_seen_ts: 0,
         agent_created_tabs: std::collections::HashSet::new(),
         kept_tabs: std::collections::HashSet::new(),
-        allow_private_fetch: false,
+        allow_private_fetch,
         cursor_tx,
         frame_tx,
         meta_tx,

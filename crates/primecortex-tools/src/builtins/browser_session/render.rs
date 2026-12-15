@@ -66,12 +66,13 @@ pub(crate) async fn fetch_rendered_via_session(
         height: 800,
     });
     let diagnostics = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let allow_private_fetch = allow_private_fetch_flag(allow_private);
     let conn = CdpConn::spawn(
         ws,
         frame_tx.clone(),
         meta_tx.clone(),
         Arc::clone(&diagnostics),
-        allow_private,
+        Arc::clone(&allow_private_fetch),
     );
     let mut sess = BrowserSession {
         proxy: Some(proxy_handle),
@@ -94,7 +95,7 @@ pub(crate) async fn fetch_rendered_via_session(
         diagnostics_seen_ts: 0,
         agent_created_tabs: std::collections::HashSet::new(),
         kept_tabs: std::collections::HashSet::new(),
-        allow_private_fetch: allow_private,
+        allow_private_fetch,
         cursor_tx,
         frame_tx,
         meta_tx,

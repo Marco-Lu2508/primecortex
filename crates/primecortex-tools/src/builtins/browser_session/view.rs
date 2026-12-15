@@ -118,13 +118,12 @@ pub(crate) async fn attach_session_to_target(
     let (ws, _) = tokio_tungstenite::connect_async(ws_url)
         .await
         .map_err(|e| PrimeCortexError::Tool(format!("browser tab ws connect: {e}")))?;
-    let allow_private = s.allow_private_fetch;
     s.conn = CdpConn::spawn(
         ws,
         s.frame_tx.clone(),
         s.meta_tx.clone(),
         Arc::clone(&s.diagnostics),
-        allow_private,
+        Arc::clone(&s.allow_private_fetch),
     );
     s.active_target_id = target_id.to_owned();
     s.refs.clear();
