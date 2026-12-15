@@ -25,12 +25,11 @@
 
 pub mod replay;
 
-use std::fs::OpenOptions;
 use std::path::Path;
 
 use crate::error::{Error, Result};
 use crate::hint::{apply_hint, load_hint, remove_hint};
-use crate::manifest::{Manifest, retry_trash, sync_dir};
+use crate::manifest::{Manifest, retry_trash};
 use crate::options::Options;
 use crate::segment::{list_segment_files, segment_name};
 use crate::state::State;
@@ -62,23 +61,19 @@ pub struct LoadOutcome {
     pub tail_ops: Vec<crate::state::AppliedOp>,
 }
 
-fn create_segment_file(dir: &Path, name: &str) -> Result<()> {
-    OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join(name))?;
-    // Directory fsync so the new directory entry itself survives a crash.
-    sync_dir(dir)
-}
-
 fn fresh_manifest(
     dir: &Path,
     generation: u64,
     hook: Option<&dyn crate::options::IoHook>,
+    segment_bytes: u64,
 ) -> Result<Manifest> {
     let name = segment_name(generation, 1);
-    create_segment_file(dir, &name)?;
+    // Preallocated at full length (creation syncs size + dir entry).
+    drop(crate::segment::create_segment_file(
+        dir,
+        &name,
+        segment_bytes,
+    )?);
     let manifest = Manifest::fresh(name);
     manifest.store(dir, hook)?;
     Ok(manifest)
@@ -87,10 +82,11 @@ fn fresh_manifest(
 fn rebuild_manifest_from_disk(
     dir: &Path,
     hook: Option<&dyn crate::options::IoHook>,
+    segment_bytes: u64,
 ) -> Result<Manifest> {
     let names = list_segment_files(dir)?;
     if names.is_empty() {
-        return fresh_manifest(dir, 1, hook);
+        return fresh_manifest(dir, 1, hook, segment_bytes);
     }
     let generation = crate::segment::parse_segment_name(&names[0])
         .map(|(generation, _)| generation)
@@ -139,13 +135,15 @@ pub fn load(dir: &Path, options: &Options, cleanup_orphans: bool) -> Result<Load
 
     let mut manifest = match Manifest::load(dir) {
         Ok(Some(manifest)) => manifest,
-        Ok(None) => rebuild_manifest_from_disk(dir, hook)?,
-        Err(Error::Corruption { .. }) if options.repair => rebuild_manifest_from_disk(dir, hook)?,
+        Ok(None) => rebuild_manifest_from_disk(dir, hook, options.segment_bytes)?,
+        Err(Error::Corruption { .. }) if options.repair => {
+            rebuild_manifest_from_disk(dir, hook, options.segment_bytes)?
+        }
         Err(other) => return Err(other),
     };
 
     if manifest.segments.is_empty() {
-        manifest = fresh_manifest(dir, manifest.generation.max(1), hook)?;
+        manifest = fresh_manifest(dir, manifest.generation.max(1), hook, options.segment_bytes)?;
     }
 
     // Drop segment names whose files are missing (repair) or fail.
@@ -164,7 +162,7 @@ pub fn load(dir: &Path, options: &Options, cleanup_orphans: bool) -> Result<Load
     }
     let mut manifest_dirty = false;
     if keep == 0 {
-        manifest = fresh_manifest(dir, manifest.generation.max(1), hook)?;
+        manifest = fresh_manifest(dir, manifest.generation.max(1), hook, options.segment_bytes)?;
     } else if keep < manifest.segments.len() {
         manifest.segments.truncate(keep);
         manifest.store(dir, hook)?;
@@ -257,7 +255,7 @@ pub fn load(dir: &Path, options: &Options, cleanup_orphans: bool) -> Result<Load
                     None
                 };
                 if apply_hint(&mut state, dir, &name, idx, &hint, tail_arg).is_ok() {
-                    state.segments[idx].len = file_len;
+                    state.segments[idx].len = hint.segment_len;
                     hint_applied = true;
                 } else {
                     seg_tail.clear();

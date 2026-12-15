@@ -359,16 +359,28 @@ impl DbShared {
         self.seq_file.as_ref().map(seqfile::SeqFile::load)
     }
 
+    /// Verified `(epoch, seq, seg, seg_len)` head snapshot, when
+    /// the sequence file supports it and the read is not torn.
+    pub(crate) fn seq_full_snapshot(&self) -> Option<(u64, u64, u64, u64)> {
+        self.seq_file
+            .as_ref()
+            .and_then(seqfile::SeqFile::load_full_verified)
+    }
+
     /// Take the cached append handle for `segment_name`, opening a
     /// fresh one when the cache holds a different segment (or
     /// nothing). The leader stores it back via
-    /// [`Self::store_append_handle`] on success.
+    /// [`Self::store_append_handle`] on success. The handle is
+    /// positioned-read/write (never `O_APPEND`): preallocated
+    /// segments hold a zero tail past the logical end, so the
+    /// leader seeks to the logical offset before every write.
     pub(crate) fn take_append_handle(&self, segment_name: &str) -> Result<File> {
         let mut slot = self.writer_file.lock().unwrap_or_else(|e| e.into_inner());
         match slot.take() {
             Some((name, file)) if name == segment_name => Ok(file),
             _ => Ok(std::fs::OpenOptions::new()
-                .append(true)
+                .read(true)
+                .write(true)
                 .open(self.dir.join(segment_name))?),
         }
     }
@@ -418,12 +430,18 @@ impl DbShared {
     }
 
     /// Publish a just-applied commit generation: `seq` becomes
-    /// `last_txid`, epoch unchanged. Caller holds the file lock.
-    pub(crate) fn note_commit_seq(&self, last_txid: u64) {
+    /// `last_txid`, epoch unchanged, head segment/length from
+    /// `state`. Caller holds the file lock.
+    pub(crate) fn note_commit_seq(&self, state: &State) {
         if let Some(file) = &self.seq_file {
-            let (epoch, _) = file.load();
-            file.store(epoch, last_txid);
-            self.seq_mark_seen(epoch, last_txid);
+            let epoch = file.load().0;
+            file.store_full(
+                epoch,
+                state.last_txid,
+                state.applied_segment as u64,
+                state.applied_offset,
+            );
+            self.seq_mark_seen(epoch, state.last_txid);
         }
     }
 
@@ -431,9 +449,13 @@ impl DbShared {
     /// a commit advancing `seq` (compaction, snapshot record,
     /// rotation, rollback): advance the epoch. Caller holds the
     /// file lock.
-    pub(crate) fn note_epoch_bump(&self, seq: u64) {
+    pub(crate) fn note_epoch_bump(&self, state: &State) {
         if let Some(file) = &self.seq_file {
-            let pair = file.bump_epoch(seq);
+            let pair = file.bump_epoch(
+                state.last_txid,
+                state.applied_segment as u64,
+                state.applied_offset,
+            );
             self.seq_mark_seen(pair.0, pair.1);
         }
     }
@@ -639,9 +661,13 @@ impl Db {
             // while still holding the exclusive lock: peers that
             // were mid-read see an epoch mismatch and take the
             // full catch-up path.
-            let seen = seq_file
-                .as_ref()
-                .map(|file| file.reset(outcome.state.last_txid));
+            let seen = seq_file.as_ref().map(|file| {
+                file.reset(
+                    outcome.state.last_txid,
+                    outcome.state.applied_segment as u64,
+                    outcome.state.applied_offset,
+                )
+            });
             (outcome, seen)
         };
         let stamp = manifest_stamp_of(&dir);

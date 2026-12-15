@@ -12,14 +12,14 @@
 //! files); unselected segments keep their names and positions.
 
 use std::collections::HashSet;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Write;
 
 use crate::codec::frame::{HEADER_LEN, Op, encode_frame_into};
 use crate::db::{DbInner, DbShared};
 use crate::error::{Error, Result};
 use crate::hint;
-use crate::manifest::{Manifest, sync_dir, write_atomic};
+use crate::manifest::{Manifest, write_atomic};
 use crate::options::FORMAT_VERSION;
 use crate::segment::{SegmentMeta, segment_name};
 use crate::snapshot::{build_snapshot, encode_snapshot, snapshot_name};
@@ -194,7 +194,7 @@ pub(crate) fn selective_locked(
     }
     // Generation swapped: peers must reload instead of trusting
     // their mirrored segment list.
-    shared.note_epoch_bump(inner.state.last_txid);
+    shared.note_epoch_bump(&inner.state);
     Ok(())
 }
 
@@ -266,6 +266,7 @@ fn write_selected_segments(
             let frame_len = buf.len() as u64;
             if cur_file.is_some()
                 && cur_len > 0
+                && shared.options.segment_bytes > 0
                 && cur_len + frame_len > shared.options.segment_bytes
             {
                 let name = written
@@ -281,7 +282,8 @@ fn write_selected_segments(
                 cur_file = None;
             }
             if cur_file.is_none() {
-                let (name, file) = create_next_segment(dir, generation, &mut seq)?;
+                let (name, file) =
+                    create_next_segment(dir, generation, &mut seq, shared.options.segment_bytes)?;
                 written.push(WrittenSegment {
                     name: name.clone(),
                     meta: SegmentMeta::new(name),
@@ -355,21 +357,17 @@ fn create_next_segment(
     dir: &std::path::Path,
     generation: u64,
     seq: &mut u64,
+    segment_bytes: u64,
 ) -> Result<(String, File)> {
     loop {
         *seq += 1;
         let name = segment_name(generation, *seq);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dir.join(&name))
-        {
-            Ok(file) => {
-                sync_dir(dir)?;
-                return Ok((name, file));
+        match crate::segment::create_segment_file(dir, &name, segment_bytes) {
+            Ok(file) => return Ok((name, file)),
+            Err(crate::error::Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                continue;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(Error::Io(e)),
+            Err(e) => return Err(e),
         }
     }
 }

@@ -55,6 +55,10 @@ pub enum Durability {
 pub struct Options {
     /// Rotate the active segment after it grows past this many bytes.
     /// A single frame larger than this still lands in its own segment.
+    /// New segments are created preallocated at this length (the
+    /// logical log end stays the last frame end); `0` disables both
+    /// preallocation and rotation (append-grown, one unbounded
+    /// segment — the pre-T1F on-disk shape).
     pub segment_bytes: u64,
     /// Values up to this length are stored inline in the in-memory index.
     pub inline_max: usize,

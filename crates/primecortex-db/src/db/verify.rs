@@ -25,8 +25,10 @@ pub struct VerifyReport {
     /// counts only when its CRC checks and txids stay strictly
     /// increasing across the whole log).
     pub frames_checked: u64,
-    /// Validated bytes: full length of every clean segment plus,
-    /// for a corrupt segment, the offset of its first bad frame.
+    /// Validated logical bytes: validated length of every clean
+    /// segment (past its last frame; preallocated zero tails are
+    /// not counted) plus, for a corrupt segment, the offset of its
+    /// first bad frame.
     pub bytes_checked: u64,
     /// First corruption found, if any. A torn tail (e.g. from a
     /// crashed writer on the active segment) counts as
@@ -73,7 +75,7 @@ impl Db {
             }
             match outcome.end {
                 ScanEnd::Eof if bad_at.is_none() => {
-                    report.bytes_checked += outcome.file_len;
+                    report.bytes_checked += outcome.valid_len;
                 }
                 ScanEnd::Eof => {
                     let at = bad_at.unwrap_or(outcome.file_len);

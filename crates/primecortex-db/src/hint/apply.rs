@@ -10,13 +10,17 @@ use crate::state::{SYSTEM_TABLE_ID, State, ValueRef};
 
 use super::{HintEntry, HintFile, encode_hint, hint_name, parse_hint};
 
-/// Load the hint for `segment` when it exists, parses, and was built
-/// for a segment of exactly `segment_len` bytes. `None` otherwise.
+/// Load the hint for `segment` when it exists, parses, and was
+/// built for a logical length no greater than the segment's
+/// physical file length `segment_file_len` (preallocated files are
+/// physically longer than their logical end; a hint built for more
+/// bytes than the file now holds is stale/truncated and rejected).
+/// `None` otherwise.
 #[must_use]
-pub fn load_hint(dir: &Path, segment: &str, segment_len: u64) -> Option<HintFile> {
+pub fn load_hint(dir: &Path, segment: &str, segment_file_len: u64) -> Option<HintFile> {
     let data = std::fs::read(dir.join(hint_name(segment))).ok()?;
     let hint = parse_hint(&data).ok()?;
-    (hint.segment_len == segment_len).then_some(hint)
+    (hint.segment_len <= segment_file_len).then_some(hint)
 }
 
 /// Build the hint entries for a segment by scanning its frames. The
@@ -47,7 +51,7 @@ pub fn build_hint(dir: &Path, segment: &str) -> Result<HintFile> {
         }
     }
     Ok(HintFile {
-        segment_len: outcome.file_len,
+        segment_len: outcome.valid_len,
         entries,
     })
 }

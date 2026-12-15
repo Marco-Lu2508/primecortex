@@ -190,7 +190,7 @@ fn main() -> ProfResult {
     );
     // pread loop vs mmap slice copy (closed-segment read path).
     pre.seek(SeekFrom::Start(4096))?;
-    pre.write_all(&vec![9u8; 200])?;
+    pre.write_all(&[9u8; 200])?;
     pre.sync_all()?;
     let mut buf = vec![0u8; 200];
     let pread_n = 50_000u64;

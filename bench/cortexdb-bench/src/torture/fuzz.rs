@@ -78,6 +78,17 @@ fn build_fixture(dir: &Path) -> BenchResult<()> {
     Ok(())
 }
 
+/// Logical end of the log in `path` (past the last valid frame).
+/// Since T1F segments are preallocated, physical length includes a
+/// zero tail that is not damageable frame content; the fuzz cases
+/// must keep damaging logical bytes exactly as before.
+fn logical_len(path: &Path) -> BenchResult<u64> {
+    let physical = std::fs::metadata(path)?.len();
+    Ok(primecortex_db::segment::scan_frames(path, 0)
+        .map(|outcome| outcome.valid_len)
+        .unwrap_or(physical))
+}
+
 fn flip_byte(path: &Path, offset: u64, mask: u8) -> BenchResult<()> {
     use std::io::{Read as _, Seek as _, Write as _};
     let mut file = std::fs::OpenOptions::new()
@@ -124,9 +135,7 @@ fn damage_middle(rng: &mut SplitMix64, dir: &Path, segments: &[String]) -> Resul
     let middle_count = segments.len() - 1; // exclude active (last)
     let idx = rng.below(middle_count as u64) as usize;
     let seg_path = dir.join(&segments[idx]);
-    let len = std::fs::metadata(&seg_path)
-        .map_err(|e| e.to_string())?
-        .len();
+    let len = logical_len(&seg_path).map_err(|e| e.to_string())?;
     if len == 0 {
         return Err("empty middle segment".to_string());
     }
@@ -224,9 +233,7 @@ fn tail_case(
     copy_dir(fixture, case_dir).map_err(|e| e.to_string())?;
     let last = segments.last().ok_or_else(|| "no segments".to_string())?;
     let seg_path = case_dir.join(last);
-    let len = std::fs::metadata(&seg_path)
-        .map_err(|e| e.to_string())?
-        .len();
+    let len = logical_len(&seg_path).map_err(|e| e.to_string())?;
     if rng.below(2) == 0 {
         // Truncate inside the tail.
         let cut = if len > 8 {

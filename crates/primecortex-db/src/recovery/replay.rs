@@ -15,6 +15,9 @@ pub(super) fn truncate_segment(dir: &Path, name: &str, at: u64) -> Result<()> {
     let file = OpenOptions::new().write(true).open(dir.join(name))?;
     file.set_len(at)?;
     file.sync_all()?;
+    // A hint built for the pre-truncation length must not resurrect
+    // the dropped frames on a later open.
+    remove_hint(dir, name);
     Ok(())
 }
 
@@ -128,7 +131,7 @@ pub(super) fn replay_scanned(
             });
         }
     }
-    let valid_len = bad_at.or(violation_at).unwrap_or(outcome.file_len);
+    let valid_len = bad_at.or(violation_at).unwrap_or(outcome.valid_len);
     let mut tail = tail;
     // Consume the scanned ops: apply moves keys/values into the
     // index instead of cloning them out of the frame buffers.

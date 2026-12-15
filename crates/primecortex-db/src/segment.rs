@@ -1,13 +1,34 @@
 //! Segment file naming and frame scanning.
 //!
 //! Segments are append-only files `seg-GGGGGG-NNNNNN.log` (generation,
-//! sequence). [`scan_frames`] parses frames from an offset to EOF and
-//! classifies the end: clean EOF, a torn tail (incomplete or bad final
-//! frame with no valid frame after it — a crashed write), or corruption
-//! (a bad frame with a valid frame chain after it, which a torn write
-//! cannot produce).
+//! sequence). Since T1F a segment is created preallocated at the
+//! full `segment_bytes` length (one `create_segment_file` call:
+//! `create_new` + `set_len` + `sync_all` + directory sync); the
+//! *logical* end of the log is the end of the last valid frame and
+//! the preallocated tail beyond it reads as zeroes. Writers never
+//! use `O_APPEND` on such files: they write at explicit logical
+//! offsets, so the physical size never changes after creation
+//! (an oversized frame may extend it, once). `SegmentMeta.len` and
+//! [`ScanOutcome::valid_len`] always carry the logical end, never
+//! the physical file length.
+//!
+//! [`scan_frames`] parses frames from an offset and classifies the
+//! end: clean EOF at the physical end or at a zero tail (the
+//! preallocated region past the last frame), a torn tail (incomplete
+//! or bad final frame with no valid frame after it — a crashed
+//! write), or corruption (a bad frame with a valid frame chain
+//! after it, which a torn write cannot produce).
+//!
+//! Downgrade note (reviewed, not tested against the old binary): a
+//! pre-T1F binary treats the zero tail as a torn tail. On the last
+//! segment that truncates cleanly to the logical end (data frames
+//! intact, preallocation lost); a closed preallocated segment
+//! without a covering snapshot reports corruption instead, because
+//! the old replay rejects a torn tail in a non-last segment. Opening
+//! a preallocated directory with the old binary therefore needs a
+//! snapshot covering the closed segments, or truncating their
+//! tails to the logical end first.
 
-use std::io::Read;
 use std::path::Path;
 
 use crate::codec::crc;
@@ -26,6 +47,30 @@ pub fn parse_segment_name(name: &str) -> Option<(u64, u64)> {
     let rest = name.strip_prefix("seg-")?.strip_suffix(".log")?;
     let (generation, seq) = rest.split_once('-')?;
     Some((generation.parse().ok()?, seq.parse().ok()?))
+}
+
+/// Create a new segment file at full preallocated length `bytes`
+/// (`0` = append-grown, no preallocation) and return its handle
+/// positioned at offset 0. The size is synced (`sync_all`) and the
+/// directory entry is synced before return, so a MANIFEST may
+/// reference the segment as soon as this call succeeds. On Unix the
+/// file is created `0600`. Every segment creation site goes through
+/// here.
+pub(crate) fn create_segment_file(dir: &Path, name: &str, bytes: u64) -> Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(dir.join(name))?;
+    if bytes > 0 {
+        file.set_len(bytes)?;
+    }
+    file.sync_all()?;
+    crate::manifest::sync_dir(dir)?;
+    Ok(file)
 }
 
 /// List segment files in `dir`, sorted by `(generation, seq)`.
@@ -111,8 +156,12 @@ pub struct ScanOutcome {
     pub frames: Vec<ScannedFrame>,
     /// Termination classification.
     pub end: ScanEnd,
-    /// Physical file length observed.
+    /// Physical file length observed (preallocated size or more).
     pub file_len: u64,
+    /// Logical end of the log: offset just past the last valid
+    /// frame (the offset a bad frame starts at, for torn/corrupt
+    /// ends). This, not `file_len`, is a segment's logical length.
+    pub valid_len: u64,
 }
 
 fn parse_frame_at(data: &[u8], pos: usize) -> Option<(usize, u64, Vec<Op>, Vec<OpLoc>)> {
@@ -142,24 +191,23 @@ fn parse_frame_at(data: &[u8], pos: usize) -> Option<(usize, u64, Vec<Op>, Vec<O
 }
 
 /// True when a valid frame chain starting at some offset in
-/// `start..data.len()` runs exactly to EOF. A torn write cannot leave a
-/// valid frame after garbage; finding a chain proves damage instead.
-fn valid_chain_to_eof(data: &[u8], start: usize) -> bool {
+/// `start..data.len()` runs to a clean end (physical EOF or a zero
+/// tail). A torn write cannot leave a valid frame after garbage;
+/// finding a chain proves damage instead.
+pub(super) fn valid_chain_to_eof(data: &[u8], start: usize) -> bool {
     let mut cand = start;
-    while cand < data.len() {
-        if let Some((mut pos, _, _, _)) = parse_frame_at(data, cand) {
-            let mut ok = true;
-            while pos < data.len() {
+    while cand + 4 <= data.len() {
+        if data[cand..cand + 4] == MAGIC
+            && let Some((mut pos, _, _, _)) = parse_frame_at(data, cand)
+        {
+            loop {
+                if pos == data.len() || data[pos..].iter().all(|b| *b == 0) {
+                    return true;
+                }
                 match parse_frame_at(data, pos) {
                     Some((next, _, _, _)) => pos = next,
-                    None => {
-                        ok = false;
-                        break;
-                    }
+                    None => break,
                 }
-            }
-            if ok && pos == data.len() {
-                return true;
             }
         }
         cand += 1;
@@ -167,52 +215,6 @@ fn valid_chain_to_eof(data: &[u8], start: usize) -> bool {
     false
 }
 
-/// Scan frames in the segment at `path` starting at absolute offset `from`.
-pub fn scan_frames(path: &Path, from: u64) -> Result<ScanOutcome> {
-    let mut file = std::fs::File::open(path)?;
-    let file_len = file.metadata()?.len();
-    if from > file_len {
-        return Ok(ScanOutcome {
-            frames: Vec::new(),
-            end: ScanEnd::TornTail { at: file_len },
-            file_len,
-        });
-    }
-    use std::io::Seek;
-    file.seek(std::io::SeekFrom::Start(from))?;
-    let mut data = Vec::with_capacity((file_len - from) as usize);
-    file.read_to_end(&mut data)?;
-    let mut frames = Vec::new();
-    let mut pos = 0usize;
-    let end = loop {
-        let remaining = data.len() - pos;
-        if remaining == 0 {
-            break ScanEnd::Eof;
-        }
-        let at = from + pos as u64;
-        match parse_frame_at(&data, pos) {
-            Some((next, txid, ops, locs)) => {
-                frames.push(ScannedFrame {
-                    offset: at,
-                    frame_len: (next - pos) as u64,
-                    txid,
-                    ops,
-                    locs,
-                });
-                pos = next;
-            }
-            None => {
-                break if valid_chain_to_eof(&data, pos + 1) {
-                    ScanEnd::Corrupt { at }
-                } else {
-                    ScanEnd::TornTail { at }
-                };
-            }
-        }
-    };
-    Ok(ScanOutcome {
-        frames,
-        end,
-        file_len,
-    })
-}
+mod scan;
+
+pub use scan::{scan_frames, scan_frames_upto};
