@@ -778,7 +778,9 @@ impl Provider for VertexProvider {
         Ok(Box::pin(stream))
     }
 
-    /// Live discovery of available publisher models on the configured Vertex AI project/location.
+    /// Live discovery of available publisher models on Vertex AI Model Garden.
+    /// Uses `/v1beta1/publishers/google/models` (the project/location-scoped path
+    /// returns HTTP 404 on Google Vertex Model Garden).
     async fn list_models(&self) -> Result<Vec<crate::ModelInfo>> {
         let token = self.bearer_token().await?;
         let base = self
@@ -788,19 +790,12 @@ impl Provider for VertexProvider {
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.trim_end_matches('/').to_owned())
             .unwrap_or_else(|| format!("https://{}", vertex_host_for_location(&self.cfg.location)));
-        let api_ver = if self.cfg.api_version.trim().is_empty() {
-            DEFAULT_VERTEX_API_VERSION
-        } else {
-            self.cfg.api_version.trim()
-        };
-        let url = format!(
-            "{base}/{api_ver}/projects/{}/locations/{}/publishers/google/models?pageSize=200",
-            self.cfg.project_id, self.cfg.location
-        );
-        let resp = self
-            .client
-            .get(&url)
-            .bearer_auth(&token)
+        let url = format!("{base}/v1beta1/publishers/google/models?pageSize=200");
+        let mut req = self.client.get(&url).bearer_auth(&token);
+        if !self.cfg.project_id.trim().is_empty() {
+            req = req.header("x-goog-user-project", self.cfg.project_id.trim());
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| PrimeCortexError::Provider(format!("vertex list_models: {e}")))?;

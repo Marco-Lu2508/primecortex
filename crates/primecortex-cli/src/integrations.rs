@@ -603,6 +603,8 @@ pub fn run_setup_wizard(data_dir: &Path) -> anyhow::Result<()> {
                         api_key: key,
                         default_model: model,
                         enabled: true,
+                        allowed_models: None,
+                        only_discovered: false,
                     },
                     true,
                 )

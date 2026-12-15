@@ -689,6 +689,8 @@ impl TuiRuntime {
             api_key: api_key.clone(),
             default_model: default_model.clone(),
             enabled: true,
+            allowed_models: None,
+            only_discovered: false,
         };
         match cfg.save_custom_provider(spec, true) {
             Ok(()) => {

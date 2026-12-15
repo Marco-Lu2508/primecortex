@@ -423,14 +423,18 @@ impl Provider for AzureFoundryProvider {
                 "azure-foundry list_models requires an endpoint".into(),
             ));
         }
-        let ver = if self.cfg.api_version.trim().is_empty() {
-            DEFAULT_AZURE_API_VERSION
-        } else {
-            self.cfg.api_version.trim()
-        };
+        // Normalize resource root even if endpoint was configured with `/openai/v1` or `/models`.
+        let root = base
+            .strip_suffix("/openai/v1")
+            .or_else(|| base.strip_suffix("/openai"))
+            .or_else(|| base.strip_suffix("/models"))
+            .unwrap_or(base)
+            .trim_end_matches('/');
+        // Query official Azure Foundry / Azure OpenAI live deployment endpoints and
+        // preserve exact case-sensitive deployment names (`id` / `name` before `model`).
         let urls = [
-            format!("{base}/openai/deployments?api-version={ver}"),
-            format!("{base}/models?api-version={ver}"),
+            format!("{root}/openai/deployments?api-version=2024-10-21"),
+            format!("{root}/models?api-version=2024-05-01-preview"),
         ];
         let mut found: Vec<crate::ModelInfo> = Vec::new();
         for url in &urls {
@@ -446,9 +450,11 @@ impl Provider for AzureFoundryProvider {
                 let items = v
                     .get("data")
                     .or_else(|| v.get("value"))
-                    .and_then(|x| x.as_array());
+                    .and_then(|x| x.as_array())
+                    .or_else(|| v.as_array());
                 if let Some(arr) = items {
                     for entry in arr {
+                        // Preserve exact case-sensitive deployment name
                         let id = entry
                             .get("id")
                             .or_else(|| entry.get("name"))
@@ -463,6 +469,7 @@ impl Provider for AzureFoundryProvider {
                                 id: id.to_owned(),
                                 owned_by: entry
                                     .get("owned_by")
+                                    .or_else(|| entry.get("model"))
                                     .and_then(|x| x.as_str())
                                     .map(ToOwned::to_owned),
                             });

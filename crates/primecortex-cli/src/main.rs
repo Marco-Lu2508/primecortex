@@ -8343,6 +8343,8 @@ fn cmd_providers(args: &[String], direct_connect: bool) -> anyhow::Result<()> {
                     api_key,
                     default_model: model.clone(),
                     enabled: true,
+                    allowed_models: None,
+                    only_discovered: false,
                 },
                 true,
             )

@@ -2135,11 +2135,26 @@
           </div>
           <div class="field">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-              <label for="prov-model">Default Model (dynamisch oder freie Modell-ID)</label>
+              <label for="prov-model">Standard-Modell (Default Model)</label>
               <button id="prov-discover-live-btn" class="btn ghost" style="height:24px;font-size:11px;padding:0 8px;" type="button" title="Aktive Modelle / Deployments live vom Account abrufen">Live vom Account abrufen</button>
             </div>
             <select id="prov-model-picker" class="input" style="display:none;margin-bottom:4px;"></select>
             <input id="prov-model" class="input mono" placeholder="Beliebige Modell-ID oder Azure-Deployment eingeben...">
+          </div>
+          <div class="field" style="padding:10px 12px;border-radius:10px;background:var(--bg-track);border:1px solid var(--border);">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+              <label style="margin:0;color:var(--text);font-weight:600;">Meine Modelle (Chat-Picker)</label>
+              <span id="prov-models-source-badge" class="meta-pill" style="font-size:10.5px;">Katalog</span>
+            </div>
+            <div id="prov-allowed-chips" style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px;"></div>
+            <div class="row" style="gap:6px;">
+              <input id="prov-allowed-add-input" class="input mono" style="height:30px;font-size:12px;" placeholder="Modell-ID hinzufügen (auch mehrere mit Komma)…">
+              <button id="prov-allowed-add-btn" class="btn secondary" style="height:30px;padding:0 10px;font-size:12px;flex-shrink:0;" type="button">+ Hinzufügen</button>
+            </div>
+            <label style="display:flex;align-items:center;gap:8px;margin-top:8px;font-size:12px;color:var(--text-2);cursor:pointer;">
+              <input id="prov-only-discovered" type="checkbox" style="width:14px;height:14px;accent-color:var(--accent);">
+              <span>Nur meine / live entdeckte Account-Modelle anzeigen (kein fremder models.dev-Katalog)</span>
+            </label>
           </div>
           <div class="row">
             <div class="field" style="flex:2;">
@@ -4612,10 +4627,100 @@ $("theme-select")?.addEventListener("change", async () => {
 });
 let activeProviderId = "";
 let activeModelId = "";
+let mpSelectedIdx = -1;
+let editingAllowedModels = [];
+
+function isNonChatModelJs(id) {
+  const s = String(id || "").trim().toLowerCase();
+  const tail = s.split("/").pop() || s;
+  return (
+    tail.includes("embedding") ||
+    tail.startsWith("embed-") ||
+    tail.includes("-embed-") ||
+    tail.endsWith("-embed") ||
+    tail.startsWith("text-embedding") ||
+    tail.startsWith("bge-") ||
+    tail.startsWith("e5-") ||
+    tail.startsWith("voyage-") ||
+    tail.startsWith("rerank") ||
+    tail.includes("-rerank") ||
+    tail.startsWith("tts-") ||
+    tail.endsWith("-tts") ||
+    tail.includes("-tts-") ||
+    tail.startsWith("whisper") ||
+    tail.includes("-transcribe") ||
+    tail.startsWith("dall-e") ||
+    tail.startsWith("gpt-image") ||
+    tail.startsWith("imagen") ||
+    tail.startsWith("veo-") ||
+    tail.startsWith("veo@") ||
+    tail.startsWith("sora-") ||
+    tail.startsWith("flux-") ||
+    tail.startsWith("stable-diffusion") ||
+    tail.startsWith("sdxl") ||
+    tail.includes("moderation") ||
+    tail.startsWith("chirp") ||
+    tail.startsWith("lyria")
+  );
+}
+
+function modelSourceLabel(p) {
+  if (p.models_source === "custom" && Array.isArray(p.allowed_models) && p.allowed_models.length) {
+    return `Meine Modelle (${p.allowed_models.length})`;
+  }
+  if (p.models_source === "discovered" && (p.discovered_count || 0) > 0) {
+    return `Account Live (${p.discovered_count})`;
+  }
+  if (p.is_custom) return "Custom";
+  return "Katalog";
+}
+
+function renderAllowedChips() {
+  const box = $("prov-allowed-chips");
+  if (!box) return;
+  box.innerHTML = "";
+  if (!editingAllowedModels.length) {
+    box.innerHTML = `<span class="helper" style="font-size:11.5px;">Noch keine eigenen Modelle eingetragen — nutzt entdeckte Account-Modelle oder Standard-Modell.</span>`;
+    return;
+  }
+  for (const mid of editingAllowedModels) {
+    const chip = document.createElement("span");
+    chip.style.cssText = "display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:999px;background:var(--bg-2);border:1px solid var(--border);font-size:11.5px;";
+    chip.innerHTML = `<span class="mono">${escapeHtml(mid)}</span><button type="button" aria-label="Entfernen" style="border:0;background:transparent;color:var(--muted);cursor:pointer;font-size:13px;line-height:1;padding:0 2px;">×</button>`;
+    chip.querySelector("button").onclick = () => {
+      editingAllowedModels = editingAllowedModels.filter((x) => x !== mid);
+      renderAllowedChips();
+    };
+    box.appendChild(chip);
+  }
+}
+
+function addAllowedModelsFromInput() {
+  const inp = $("prov-allowed-add-input");
+  if (!inp) return;
+  const parts = inp.value.split(/[,\n]+/).map((s) => s.trim()).filter(Boolean);
+  if (!parts.length) return;
+  for (const id of parts) {
+    if (!editingAllowedModels.includes(id)) editingAllowedModels.push(id);
+  }
+  if (!$("prov-model")?.value.trim() && editingAllowedModels.length) {
+    $("prov-model").value = editingAllowedModels[0];
+  }
+  inp.value = "";
+  renderAllowedChips();
+}
+$("prov-allowed-add-btn")?.addEventListener("click", addAllowedModelsFromInput);
+$("prov-allowed-add-input")?.addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter") {
+    ev.preventDefault();
+    addAllowedModelsFromInput();
+  }
+});
 
 function closeModelPicker() {
   $("model-picker-popover")?.classList.remove("open");
   $("provider-pill")?.setAttribute("aria-expanded", "false");
+  mpSelectedIdx = -1;
 }
 
 async function switchModelQuick(provider, model) {
@@ -4640,25 +4745,39 @@ async function switchModelQuick(provider, model) {
   }
 }
 
+function updateMpKeyboardHighlight() {
+  const items = Array.from(document.querySelectorAll("#mp-list .mp-item"));
+  items.forEach((el, i) => {
+    el.style.outline = i === mpSelectedIdx ? "1.5px solid var(--accent)" : "";
+    if (i === mpSelectedIdx) el.scrollIntoView({ block: "nearest" });
+  });
+}
+
 function renderModelPickerList() {
   const listEl = $("mp-list");
   if (!listEl) return;
+  mpSelectedIdx = -1;
   const q = ($("mp-search-input")?.value || "").trim().toLowerCase();
   const configured = (providersCache || []).filter(
     (p) => p.active || p.status === "saved" || p.status === "env" || p.status === "local" || p.status === "oauth"
   );
-  // Active provider first
-  configured.sort((a, b) => (b.active ? 1 : 0) - (a.active ? 1 : 0));
+  // Active provider first, then alphabetically
+  configured.sort((a, b) => ((b.active ? 1 : 0) - (a.active ? 1 : 0)) || (a.name || a.id).localeCompare(b.name || b.id));
 
   listEl.innerHTML = "";
   let totalShown = 0;
 
   for (const p of configured) {
-    const rawInfos = Array.isArray(p.models_info) && p.models_info.length
-      ? p.models_info
-      : (p.models && p.models.length ? p.models : (p.default_model ? [p.default_model] : [])).map((id) => ({ id, name: id }));
+    // Prefer backend-curated `chat_models_info` (already respects allowed_models / discovered-only & excludes embeddings/TTS/image-only)
+    const rawInfos = Array.isArray(p.chat_models_info) && p.chat_models_info.length
+      ? p.chat_models_info
+      : (Array.isArray(p.models_info) && p.models_info.length
+          ? p.models_info
+          : (p.models && p.models.length ? p.models : (p.default_model ? [p.default_model] : [])).map((id) => ({ id, name: id })));
 
-    // Ensure currently active model is always visible under its provider
+    const isExclusive = p.models_source === "custom" || p.models_source === "discovered";
+    const candidateList = isExclusive ? rawInfos : filterModelsForTier(rawInfos);
+
     const seen = new Set();
     const items = [];
     if (p.id === activeProviderId && activeModelId) {
@@ -4666,8 +4785,9 @@ function renderModelPickerList() {
       items.push(match || { id: activeModelId, name: activeModelId });
       seen.add(activeModelId);
     }
-    for (const m of filterModelsForTier(rawInfos)) {
+    for (const m of candidateList) {
       if (!m || !m.id || seen.has(m.id)) continue;
+      if (isNonChatModelJs(m.id) && m.id !== activeModelId && m.id !== p.default_model) continue;
       seen.add(m.id);
       items.push(m);
     }
@@ -4684,10 +4804,23 @@ function renderModelPickerList() {
 
     const hdr = document.createElement("div");
     hdr.className = "mp-group-hdr";
-    hdr.innerHTML = `<span>${escapeHtml(p.name || p.id)}</span><span>${p.active ? "aktiv" : escapeHtml(p.status || "")}</span>`;
+    const srcLabel = modelSourceLabel(p);
+    hdr.innerHTML = `
+      <span style="display:inline-flex;align-items:center;gap:6px;">
+        <span>${escapeHtml(p.name || p.id)}</span>
+        <span style="font-weight:500;opacity:0.75;text-transform:none;">${escapeHtml(srcLabel)}</span>
+      </span>
+      <button type="button" class="mp-edit-prov" title="Meine Modelle für ${escapeHtml(p.name || p.id)} bearbeiten" style="border:0;background:transparent;color:var(--muted);cursor:pointer;font-size:11px;padding:1px 5px;border-radius:5px;">⚙ Bearbeiten</button>
+    `;
+    hdr.querySelector(".mp-edit-prov").onclick = (ev) => {
+      ev.stopPropagation();
+      closeModelPicker();
+      activateView("providers");
+      setTimeout(() => openProviderConfigModal(p), 30);
+    };
     listEl.appendChild(hdr);
 
-    for (const m of filtered.slice(0, 40)) {
+    for (const m of filtered.slice(0, 50)) {
       const isCur = p.id === activeProviderId && m.id === activeModelId;
       const btn = document.createElement("button");
       btn.type = "button";
@@ -4696,6 +4829,7 @@ function renderModelPickerList() {
       btn.setAttribute("aria-selected", isCur ? "true" : "false");
       const ctxBadge = m.context_limit ? `${Math.round(m.context_limit / 1000)}k` : "";
       const reasBadge = Array.isArray(m.reasoning_levels) && m.reasoning_levels.length ? "⚡" : "";
+      const visBadge = m.vision ? "👁" : "";
       const showSubId = m.name && m.name !== m.id;
       btn.innerHTML = `
         <span class="mp-item-main">
@@ -4704,6 +4838,7 @@ function renderModelPickerList() {
         </span>
         <span class="mp-item-badges">
           ${ctxBadge ? `<span>${ctxBadge}</span>` : ""}
+          ${visBadge ? `<span title="Vision">${visBadge}</span>` : ""}
           ${reasBadge ? `<span title="Reasoning">${reasBadge}</span>` : ""}
           ${isCur ? `<span style="color:var(--accent);font-weight:700;">✓</span>` : ""}
         </span>
@@ -4718,7 +4853,7 @@ function renderModelPickerList() {
     const empty = document.createElement("div");
     empty.style.cssText = "padding:14px 10px;font-size:12px;color:var(--muted);text-align:center;";
     empty.textContent = q
-      ? `Kein Modell für „${q}“ gefunden — unten als Custom-ID eingeben.`
+      ? `Kein Chat-Modell für „${q}“ gefunden — unten als Custom-ID eingeben.`
       : "Noch kein Provider konfiguriert — unten „Provider & API-Keys verwalten“ öffnen.";
     listEl.appendChild(empty);
   }
@@ -4744,6 +4879,22 @@ $("provider-pill")?.addEventListener("click", async (ev) => {
   }
 });
 $("mp-search-input")?.addEventListener("input", renderModelPickerList);
+$("mp-search-input")?.addEventListener("keydown", (ev) => {
+  const items = Array.from(document.querySelectorAll("#mp-list .mp-item"));
+  if (!items.length) return;
+  if (ev.key === "ArrowDown") {
+    ev.preventDefault();
+    mpSelectedIdx = (mpSelectedIdx + 1) % items.length;
+    updateMpKeyboardHighlight();
+  } else if (ev.key === "ArrowUp") {
+    ev.preventDefault();
+    mpSelectedIdx = mpSelectedIdx <= 0 ? items.length - 1 : mpSelectedIdx - 1;
+    updateMpKeyboardHighlight();
+  } else if (ev.key === "Enter" && mpSelectedIdx >= 0 && items[mpSelectedIdx]) {
+    ev.preventDefault();
+    items[mpSelectedIdx].click();
+  }
+});
 $("mp-custom-form")?.addEventListener("submit", (ev) => {
   ev.preventDefault();
   const v = ($("mp-custom-input")?.value || "").trim();
@@ -4938,6 +5089,89 @@ $("model-tier-toggle-btn")?.addEventListener("click", () => {
   syncProviderFilterButtons();
   void loadProviders();
 });
+function openProviderConfigModal(p) {
+  if (!p) return;
+  if ($("prov-modal-title")) $("prov-modal-title").textContent = `Configure ${p.name}`;
+  $("prov-id").value = p.id;
+  $("prov-url").value = p.base_url || "";
+  $("prov-model").value = p.default_model || "";
+  if ($("prov-region")) $("prov-region").value = p.region || "";
+  $("prov-status").textContent = p.note || "";
+
+  // Populate "Meine Modelle" chip editor & only_discovered toggle
+  editingAllowedModels = Array.isArray(p.allowed_models) ? [...p.allowed_models] : [];
+  renderAllowedChips();
+  if ($("prov-only-discovered")) {
+    $("prov-only-discovered").checked = Boolean(p.only_discovered || (p.discovered_count || 0) > 0);
+  }
+  if ($("prov-models-source-badge")) {
+    $("prov-models-source-badge").textContent = modelSourceLabel(p);
+  }
+  if ($("prov-allowed-add-input")) $("prov-allowed-add-input").value = "";
+
+  // Populate curated model picker with pretty names + reasoning indicators
+  const mp = $("prov-model-picker");
+  if (mp) {
+    const baseInfos = Array.isArray(p.chat_models_info) && p.chat_models_info.length
+      ? p.chat_models_info
+      : (p.models_info || []);
+    const infos = (p.models_source === "custom" || p.models_source === "discovered")
+      ? baseInfos
+      : filterModelsForTier(baseInfos);
+    if (infos.length > 0) {
+      mp.style.display = "block";
+      mp.innerHTML = infos.map((m) => {
+        const ctx = m.context_limit ? ` · ${Math.round(m.context_limit / 1000)}k` : "";
+        const reas = (m.reasoning_levels && m.reasoning_levels.length) ? " · reasoning" : "";
+        return `<option value="${escapeHtml(m.id)}" ${m.id === p.default_model ? "selected" : ""}>${escapeHtml(m.name || m.id)}${ctx}${reas}</option>`;
+      }).join("");
+    } else {
+      mp.style.display = "none";
+    }
+  }
+
+  // Populate cloud endpoint/region presets (AWS Bedrock, Google Vertex, Azure, Cloudflare)
+  const presets = p.endpoint_presets || [];
+  const pwrap = $("prov-preset-wrap");
+  const psel = $("prov-endpoint-preset");
+  const rwrap = $("prov-region-wrap");
+  if (pwrap && psel) {
+    if (presets.length > 0) {
+      pwrap.style.display = "flex";
+      if (rwrap) rwrap.style.display = "flex";
+      psel.innerHTML = `<option value="">Select preset or enter custom URL below...</option>` +
+        presets.map((pr, i) => `<option value="${i}">${escapeHtml(pr.label)}</option>`).join("");
+      psel.onchange = () => {
+        const pr = presets[Number(psel.value)];
+        if (!pr) return;
+        $("prov-url").value = pr.base_url || "";
+        if ($("prov-region") && pr.region) $("prov-region").value = pr.region;
+      };
+    } else {
+      pwrap.style.display = "none";
+      if (rwrap) rwrap.style.display = "none";
+    }
+  }
+
+  // Populate OAuth subscription login section
+  const obox = $("prov-oauth-box");
+  if (obox) {
+    if (p.oauth && p.oauth.supported) {
+      obox.style.display = "flex";
+      if ($("prov-oauth-note")) $("prov-oauth-note").textContent = p.oauth.note || "";
+      if ($("prov-oauth-badge")) {
+        $("prov-oauth-badge").textContent = p.oauth.connected ? "Connected" : "Not connected";
+        $("prov-oauth-badge").classList.toggle("ok", Boolean(p.oauth.connected));
+      }
+      if ($("prov-oauth-disconnect")) $("prov-oauth-disconnect").style.display = p.oauth.connected ? "inline-flex" : "none";
+      if ($("prov-oauth-step2")) $("prov-oauth-step2").style.display = "none";
+    } else {
+      obox.style.display = "none";
+    }
+  }
+  $("prov-modal")?.classList.add("open");
+}
+
 function renderProvidersGrid() {
   syncProviderFilterButtons();
   const grid = $("providers-grid"); if (!grid) return;
@@ -4949,82 +5183,26 @@ function renderProvidersGrid() {
     if (q && !p.id.toLowerCase().includes(q) && !p.name.toLowerCase().includes(q)) continue;
     const row = document.createElement("div");
     const statusHtml = isConnected
-      ? `<span class="meta-pill ok" style="justify-self:end;"><span class="status-pill-dot on"></span>${escapeHtml(p.status)}</span>`
+      ? `<span style="display:inline-flex;align-items:center;gap:6px;justify-self:end;">
+           ${!p.active ? `<button type="button" class="btn ghost prov-quick-use" style="height:24px;padding:0 8px;font-size:11px;">Aktivieren</button>` : ""}
+           <span class="meta-pill ok"><span class="status-pill-dot on"></span>${escapeHtml(p.active ? "aktiv" : p.status)}</span>
+         </span>`
       : `<span style="justify-self:end;"></span>`;
     const code = PROV_CODES[p.id] || (p.id || "??").slice(0, 2).toUpperCase();
     const firstInfo = (p.models_info || []).find((m) => m.id === p.default_model) || (p.models_info || [])[0];
     const shortModel = (firstInfo && firstInfo.name) ? firstInfo.name : (p.default_model || "").replace(/^accounts\/fireworks\/models\//, "");
+    const srcHint = isConnected ? ` · ${modelSourceLabel(p)}` : "";
     row.className = "prov-row" + (p.active ? " active" : "");
     row.innerHTML =
       `<span class="prov-name"><span class="prov-mono-badge ${isConnected ? "on" : ""}">${escapeHtml(code)}</span>${escapeHtml(p.name)}</span>` +
-      `<span class="prov-model" style="${isConnected ? "" : "opacity:0.75;"}">${escapeHtml(shortModel)}</span>` +
+      `<span class="prov-model" style="${isConnected ? "" : "opacity:0.75;"}">${escapeHtml(shortModel + srcHint)}</span>` +
       statusHtml +
       `<span class="prov-chev">›</span>`;
-    row.onclick = () => {
-      if ($("prov-modal-title")) $("prov-modal-title").textContent = `Configure ${p.name}`;
-      $("prov-id").value = p.id;
-      $("prov-url").value = p.base_url || "";
-      $("prov-model").value = p.default_model || "";
-      if ($("prov-region")) $("prov-region").value = p.region || "";
-      $("prov-status").textContent = p.note || "";
-
-      // Populate curated model picker with pretty names + reasoning indicators (respects Neueste/Alle toggle)
-      const mp = $("prov-model-picker");
-      if (mp) {
-        const infos = filterModelsForTier(p.models_info || []);
-        if (infos.length > 0) {
-          mp.style.display = "block";
-          mp.innerHTML = infos.map((m) => {
-            const ctx = m.context_limit ? ` · ${Math.round(m.context_limit / 1000)}k` : "";
-            const reas = (m.reasoning_levels && m.reasoning_levels.length) ? " · reasoning" : "";
-            return `<option value="${escapeHtml(m.id)}" ${m.id === p.default_model ? "selected" : ""}>${escapeHtml(m.name || m.id)}${ctx}${reas}</option>`;
-          }).join("");
-        } else {
-          mp.style.display = "none";
-        }
-      }
-
-      // Populate cloud endpoint/region presets (AWS Bedrock, Google Vertex, Azure, Cloudflare)
-      const presets = p.endpoint_presets || [];
-      const pwrap = $("prov-preset-wrap");
-      const psel = $("prov-endpoint-preset");
-      const rwrap = $("prov-region-wrap");
-      if (pwrap && psel) {
-        if (presets.length > 0) {
-          pwrap.style.display = "flex";
-          if (rwrap) rwrap.style.display = "flex";
-          psel.innerHTML = `<option value="">Select preset or enter custom URL below...</option>` +
-            presets.map((pr, i) => `<option value="${i}">${escapeHtml(pr.label)}</option>`).join("");
-          psel.onchange = () => {
-            const pr = presets[Number(psel.value)];
-            if (!pr) return;
-            $("prov-url").value = pr.base_url || "";
-            if ($("prov-region") && pr.region) $("prov-region").value = pr.region;
-          };
-        } else {
-          pwrap.style.display = "none";
-          if (rwrap) rwrap.style.display = "none";
-        }
-      }
-
-      // Populate OAuth subscription login section (OpenAI Codex, Anthropic, Google, Kiro)
-      const obox = $("prov-oauth-box");
-      if (obox) {
-        if (p.oauth && p.oauth.supported) {
-          obox.style.display = "flex";
-          if ($("prov-oauth-note")) $("prov-oauth-note").textContent = p.oauth.note || "";
-          if ($("prov-oauth-badge")) {
-            $("prov-oauth-badge").textContent = p.oauth.connected ? "Connected" : "Not connected";
-            $("prov-oauth-badge").classList.toggle("ok", Boolean(p.oauth.connected));
-          }
-          if ($("prov-oauth-disconnect")) $("prov-oauth-disconnect").style.display = p.oauth.connected ? "inline-flex" : "none";
-          if ($("prov-oauth-step2")) $("prov-oauth-step2").style.display = "none";
-        } else {
-          obox.style.display = "none";
-        }
-      }
-      $("prov-modal")?.classList.add("open");
-    };
+    row.querySelector(".prov-quick-use")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      void switchModelQuick(p.id, p.default_model || (p.models && p.models[0]) || "");
+    });
+    row.onclick = () => openProviderConfigModal(p);
     grid.appendChild(row);
   }
 }
@@ -5852,17 +6030,28 @@ $("term-form")?.addEventListener("submit", async (e) => {
   if (inp) inp.value = "";
 });
 $("prov-save")?.addEventListener("click", async () => {
+  addAllowedModelsFromInput();
   const id = $("prov-id").value.trim(); if (!id) return;
   const api_key = $("prov-key").value;
   const base_url = $("prov-url").value.trim();
   const default_model = $("prov-model").value.trim();
   const region = ($("prov-region")?.value || "").trim();
+  const only_discovered = Boolean($("prov-only-discovered")?.checked);
   const res = await fetch("/api/providers/connect", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ id, api_key, base_url, default_model, region: region || undefined, activate: true }),
+    body: JSON.stringify({
+      id,
+      api_key,
+      base_url,
+      default_model,
+      region: region || undefined,
+      allowed_models: editingAllowedModels,
+      only_discovered,
+      activate: true,
+    }),
   });
   const d = await res.json().catch(() => ({}));
-  $("prov-status").textContent = res.ok ? `Connected ${d.provider} (${d.model})` : (d.error || "Failed");
+  $("prov-status").textContent = res.ok ? `Gespeichert: ${d.provider} (${d.model})` : (d.error || "Failed");
   if (res.ok) { $("prov-key").value = ""; $("prov-modal")?.classList.remove("open"); await loadProviders(); }
 });
 $("prov-fetch-models")?.addEventListener("click", async () => {

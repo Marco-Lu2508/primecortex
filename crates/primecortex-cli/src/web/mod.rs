@@ -1838,7 +1838,10 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/providers/connect", post(connect_provider))
         .route("/api/providers/custom", post(save_custom_provider))
         .route("/api/providers/use", post(use_provider))
-        .route("/api/providers/{id}/models", get(fetch_provider_models))
+        .route(
+            "/api/providers/{id}/models",
+            get(fetch_provider_models).post(update_provider_models_handler),
+        )
         .route("/api/vault/notes", get(list_vault_notes_handler))
         .route("/api/vault/note", post(save_vault_note_handler))
         .route("/api/vault/edge", post(save_vault_edge_handler))
@@ -4560,7 +4563,7 @@ async fn discover_provider_models_handler(
         .data_dir
         .as_deref()
         .ok_or_else(|| err_json(StatusCode::BAD_REQUEST, "data_dir not configured"))?;
-    let cfg = ProvidersConfig::load(dir).unwrap_or_default();
+    let mut cfg = ProvidersConfig::load(dir).unwrap_or_default();
     let mcat = ModelsDevCatalog::load_cached(dir);
     let pid = provider_id.trim().to_owned();
 
@@ -4690,6 +4693,16 @@ async fn discover_provider_models_handler(
     cache.insert(pid.clone(), ids.clone());
     let _ = save_discovered_models(dir, &cache);
 
+    // Enable `only_discovered` on the saved provider so the chat picker shows real
+    // account models exclusively (models.dev serves metadata only).
+    if let Some(entry) = cfg.providers.get_mut(&pid) {
+        entry.only_discovered = true;
+        let _ = cfg.save(dir);
+    } else if let Some(custom) = cfg.custom_providers.get_mut(&pid) {
+        custom.only_discovered = true;
+        let _ = cfg.save(dir);
+    }
+
     let infos: Vec<_> = ids
         .iter()
         .map(|id| resolve_model_info(Some(&mcat), &pid, id))
@@ -4700,6 +4713,76 @@ async fn discover_provider_models_handler(
         "count": ids.len(),
         "models": ids,
         "models_info": infos,
+        "only_discovered": true,
+    })))
+}
+
+#[derive(Deserialize)]
+struct UpdateProviderModelsBody {
+    #[serde(default)]
+    allowed_models: Option<Vec<String>>,
+    #[serde(default)]
+    only_discovered: Option<bool>,
+}
+
+/// `POST /api/providers/{id}/models` — live-update a provider's explicit `allowed_models`
+/// ("Meine Modelle") and `only_discovered` flag in `providers.json` without restart.
+async fn update_provider_models_handler(
+    State(state): State<Arc<WebState>>,
+    AxPath(pid): AxPath<String>,
+    Json(body): Json<UpdateProviderModelsBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(dir) = &state.data_dir else {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "data_dir not attached",
+        ));
+    };
+    let mut cfg = primecortex_provider::catalog::ProvidersConfig::load(dir).unwrap_or_default();
+    let cleaned_allowed = body.allowed_models.map(|list| {
+        let mut dedup = Vec::new();
+        for raw in list {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !dedup.iter().any(|x| x == trimmed) {
+                dedup.push(trimmed.to_owned());
+            }
+        }
+        dedup
+    });
+
+    if let Some(custom) = cfg.custom_providers.get_mut(&pid) {
+        if let Some(list) = cleaned_allowed {
+            custom.allowed_models = if list.is_empty() { None } else { Some(list) };
+        }
+        if let Some(od) = body.only_discovered {
+            custom.only_discovered = od;
+        }
+        let out_allowed = custom.allowed_models.clone().unwrap_or_default();
+        let out_od = custom.only_discovered;
+        cfg.save(dir).map_err(|e| store_err(&e))?;
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "provider": pid,
+            "allowed_models": out_allowed,
+            "only_discovered": out_od,
+        })));
+    }
+
+    let entry = cfg.providers.entry(pid.clone()).or_default();
+    if let Some(list) = cleaned_allowed {
+        entry.allowed_models = if list.is_empty() { None } else { Some(list) };
+    }
+    if let Some(od) = body.only_discovered {
+        entry.only_discovered = od;
+    }
+    let out_allowed = entry.allowed_models.clone().unwrap_or_default();
+    let out_od = entry.only_discovered;
+    cfg.save(dir).map_err(|e| store_err(&e))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "provider": pid,
+        "allowed_models": out_allowed,
+        "only_discovered": out_od,
     })))
 }
 
@@ -4752,7 +4835,40 @@ async fn list_providers(
         .values()
         .map(|c| {
             seen_ids.insert(c.id.clone());
-            let mi = resolve_model_info(Some(&mcat), &c.id, &c.default_model);
+            let mut model_ids: Vec<String> = Vec::new();
+            let mut models_info = Vec::new();
+            let disc = discovered_map.get(&c.id);
+            let allowed = c.allowed_models.as_deref().filter(|a| !a.is_empty());
+            let models_source = if let Some(allowed_ids) = allowed {
+                for id in allowed_ids {
+                    if !model_ids.iter().any(|x| x == id) {
+                        model_ids.push(id.clone());
+                        models_info.push(resolve_model_info(Some(&mcat), &c.id, id));
+                    }
+                }
+                "custom"
+            } else if let Some(disc_ids) = disc.filter(|d| !d.is_empty()) {
+                for id in disc_ids {
+                    if !model_ids.iter().any(|x| x == id) {
+                        model_ids.push(id.clone());
+                        models_info.push(resolve_model_info(Some(&mcat), &c.id, id));
+                    }
+                }
+                "discovered"
+            } else {
+                "custom"
+            };
+            if !c.default_model.trim().is_empty()
+                && !model_ids.iter().any(|x| x == &c.default_model)
+            {
+                model_ids.insert(0, c.default_model.clone());
+                models_info.insert(0, resolve_model_info(Some(&mcat), &c.id, &c.default_model));
+            }
+            let chat_models_info: Vec<_> = models_info
+                .iter()
+                .filter(|m| !primecortex_provider::catalog::is_non_chat_model(&m.id))
+                .cloned()
+                .collect();
             serde_json::json!({
                 "id": c.id,
                 "name": c.name,
@@ -4762,8 +4878,13 @@ async fn list_providers(
                 "masked_key": mask_key(&c.api_key),
                 "base_url": c.base_url,
                 "default_model": c.default_model,
-                "models": [c.default_model],
-                "models_info": [mi],
+                "models": model_ids,
+                "models_info": models_info,
+                "chat_models_info": chat_models_info,
+                "allowed_models": c.allowed_models.clone().unwrap_or_default(),
+                "only_discovered": c.only_discovered,
+                "discovered_count": disc.map_or(0, Vec::len),
+                "models_source": models_source,
                 "endpoint_presets": [],
                 "oauth": serde_json::Value::Null,
                 "key_optional": true,
@@ -4776,42 +4897,79 @@ async fn list_providers(
     for spec in PROVIDER_CATALOG {
         seen_ids.insert(spec.id.to_owned());
         let key = cfg.effective_key(spec).unwrap_or_default();
+        let saved_entry = cfg.providers.get(spec.id);
         let dyn_entry = mcat.providers.get(spec.id);
+        let disc_entry = discovered_map.get(spec.id).filter(|d| !d.is_empty());
+        let allowed_entry = saved_entry
+            .and_then(|e| e.allowed_models.as_deref())
+            .filter(|a| !a.is_empty());
+        let only_discovered = saved_entry.is_some_and(|e| e.only_discovered);
+
         let mut model_ids: Vec<String> = Vec::new();
         let mut models_info = Vec::new();
-        // 1. Live-discovered account models / active Azure deployments come first
-        if let Some(disc_ids) = discovered_map.get(spec.id) {
+
+        // Exclusive model selection:
+        // 1. Explicit `allowed_models` ("Meine Modelle") is authoritative — `models.dev`
+        //    is used ONLY for metadata enrichment (context, vision, reasoning, pricing).
+        // 2. Otherwise, if live `discovered-models.json` has entries for this provider,
+        //    use those real account deployments exclusively (never glue 90+ un-deployed
+        //    `models.dev` catalog entries onto the account!).
+        // 3. Only if neither exists (and `!only_discovered`), fall back to the `models.dev`
+        //    dynamic catalog (or offline fallback).
+        let models_source = if let Some(allowed_ids) = allowed_entry {
+            for id in allowed_ids {
+                if !model_ids.iter().any(|x| x == id) {
+                    model_ids.push(id.clone());
+                    models_info.push(resolve_model_info(Some(&mcat), spec.id, id));
+                }
+            }
+            "custom"
+        } else if let Some(disc_ids) = disc_entry {
             for id in disc_ids {
                 if !model_ids.iter().any(|x| x == id) {
                     model_ids.push(id.clone());
                     models_info.push(resolve_model_info(Some(&mcat), spec.id, id));
                 }
             }
-        }
-        // 2. Full dynamic models.dev catalog (24h auto-refresh — no static truncation!)
-        if let Some(de) = dyn_entry {
-            for m in &de.models {
-                if !model_ids.iter().any(|x| x == &m.id) {
-                    model_ids.push(m.id.clone());
-                    models_info.push(m.clone());
+            "discovered"
+        } else if !only_discovered {
+            if let Some(de) = dyn_entry {
+                for m in &de.models {
+                    if !model_ids.iter().any(|x| x == &m.id) {
+                        model_ids.push(m.id.clone());
+                        models_info.push(m.clone());
+                    }
                 }
             }
-        }
-        // 3. Minimal offline fallback ONLY if neither live discovery nor models.dev yielded any model
-        if model_ids.is_empty() {
-            for &m in spec.models {
-                if !model_ids.iter().any(|x| x == m) {
-                    model_ids.push(m.to_owned());
-                    models_info.push(resolve_model_info(Some(&mcat), spec.id, m));
+            if model_ids.is_empty() {
+                for &m in spec.models {
+                    if !model_ids.iter().any(|x| x == m) {
+                        model_ids.push(m.to_owned());
+                        models_info.push(resolve_model_info(Some(&mcat), spec.id, m));
+                    }
                 }
             }
-        }
+            "catalog"
+        } else {
+            "discovered"
+        };
+
         // Always include the user's saved default_model if custom/free-form
         let eff_model = cfg.effective_model(spec);
         if !eff_model.trim().is_empty() && !model_ids.iter().any(|x| x == &eff_model) {
             model_ids.insert(0, eff_model.clone());
             models_info.insert(0, resolve_model_info(Some(&mcat), spec.id, &eff_model));
         }
+
+        // Chat picker list filters out embedding / pure-TTS / pure-image-or-video / moderation models
+        let chat_models_info: Vec<_> = models_info
+            .iter()
+            .filter(|m| {
+                m.id == eff_model || !primecortex_provider::catalog::is_non_chat_model(&m.id)
+            })
+            .cloned()
+            .collect();
+
         let oauth_info = find_oauth_profile(spec.id).map(|prof| {
             let stored = oauth_store.get(spec.id);
             serde_json::json!({
@@ -4829,7 +4987,7 @@ async fn list_providers(
         } else {
             cfg.status_label(spec)
         };
-        let saved_region = cfg.providers.get(spec.id).and_then(|e| e.region.clone());
+        let saved_region = saved_entry.and_then(|e| e.region.clone());
         list.push(serde_json::json!({
             "id": spec.id,
             "name": spec.name,
@@ -4839,9 +4997,14 @@ async fn list_providers(
             "masked_key": mask_key(&key),
             "base_url": cfg.effective_base_url(spec),
             "region": saved_region,
-            "default_model": cfg.effective_model(spec),
+            "default_model": eff_model,
             "models": model_ids,
             "models_info": models_info,
+            "chat_models_info": chat_models_info,
+            "allowed_models": saved_entry.and_then(|e| e.allowed_models.clone()).unwrap_or_default(),
+            "only_discovered": only_discovered,
+            "discovered_count": disc_entry.map_or(0, Vec::len),
+            "models_source": models_source,
             "endpoint_presets": endpoint_presets_for(spec.id),
             "oauth": oauth_info,
             "key_optional": spec.key_optional,
@@ -4913,6 +5076,10 @@ struct ConnectProviderBody {
     default_model: Option<String>,
     region: Option<String>,
     deployment: Option<String>,
+    #[serde(default)]
+    allowed_models: Option<Vec<String>>,
+    #[serde(default)]
+    only_discovered: Option<bool>,
     #[serde(default = "default_true_web")]
     activate: bool,
 }
@@ -4931,6 +5098,48 @@ async fn connect_provider(
         ));
     };
     let mut cfg = primecortex_provider::catalog::ProvidersConfig::load(dir).unwrap_or_default();
+    let cleaned_allowed = body.allowed_models.clone().map(|list| {
+        let mut dedup = Vec::new();
+        for raw in list {
+            let t = raw.trim();
+            if !t.is_empty() && !dedup.iter().any(|x| x == t) {
+                dedup.push(t.to_owned());
+            }
+        }
+        dedup
+    });
+
+    // Update existing custom provider cleanly when edited via the standard Configure modal.
+    if let Some(custom) = cfg.custom_providers.get_mut(&body.id) {
+        if !body.api_key.trim().is_empty() {
+            custom.api_key = body.api_key.clone();
+        }
+        if let Some(u) = body.base_url.clone().filter(|s| !s.trim().is_empty()) {
+            custom.base_url = u;
+        }
+        if let Some(m) = body.default_model.clone().filter(|s| !s.trim().is_empty()) {
+            custom.default_model = m;
+        }
+        if let Some(list) = cleaned_allowed {
+            custom.allowed_models = if list.is_empty() { None } else { Some(list) };
+        }
+        if let Some(od) = body.only_discovered {
+            custom.only_discovered = od;
+        }
+        let cid = custom.id.clone();
+        let cmodel = custom.default_model.clone();
+        if body.activate {
+            cfg.active_provider = Some(cid.clone());
+            cfg.active_model = Some(cmodel.clone());
+        }
+        cfg.save(dir).map_err(|e| store_err(&e))?;
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "provider": cid,
+            "model": cmodel,
+        })));
+    }
+
     if let Ok(spec) = cfg.connect_provider(
         &body.id,
         body.api_key.clone(),
@@ -4944,6 +5153,12 @@ async fn connect_provider(
             }
             if let Some(d) = body.deployment.filter(|s| !s.trim().is_empty()) {
                 entry.deployment = Some(d);
+            }
+            if let Some(list) = cleaned_allowed {
+                entry.allowed_models = if list.is_empty() { None } else { Some(list) };
+            }
+            if let Some(od) = body.only_discovered {
+                entry.only_discovered = od;
             }
         }
         cfg.save(dir).map_err(|e| store_err(&e))?;
@@ -4974,6 +5189,8 @@ async fn connect_provider(
                 api_key: body.api_key,
                 default_model: model.clone(),
                 enabled: true,
+                allowed_models: cleaned_allowed.filter(|l| !l.is_empty()),
+                only_discovered: body.only_discovered.unwrap_or(false),
             },
             body.activate,
         )
@@ -5040,6 +5257,8 @@ async fn save_custom_provider(
             api_key: body.api_key,
             default_model: model.clone(),
             enabled: true,
+            allowed_models: None,
+            only_discovered: false,
         },
         true,
     )
@@ -7538,6 +7757,91 @@ mod tests {
             .await
             .expect("after logout");
         assert_eq!(after_logout.status(), 401);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn provider_allowed_models_are_exclusive_and_filter_non_chat_models() {
+        let tmp = std::env::temp_dir().join(format!("pc-web-models-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let store = Arc::new(SessionStore::in_memory().expect("store"));
+        let provider = Arc::new(primecortex_provider::fake::FakeProvider::text_only("ok"));
+        let tools = Arc::new(ToolRegistry::new());
+        let runner: Arc<dyn TurnRunner> =
+            Arc::new(AgentTurnRunner::new(provider, tools, Default::default()));
+        let state = Arc::new(
+            WebState::new(
+                store,
+                runner,
+                "openai",
+                "gpt-5.2",
+                None,
+                tmp.to_string_lossy().into_owned(),
+            )
+            .with_data_dir(tmp.clone()),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let base = format!("http://{addr}");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+        // Set explicit allowed_models on `openai` (including an embedding model to test chat filtering)
+        let upd = client
+            .post(format!("{base}/api/providers/openai/models"))
+            .json(&serde_json::json!({
+                "allowed_models": ["My-Exact-Deploy", "text-embedding-3-large"],
+                "only_discovered": true
+            }))
+            .send()
+            .await
+            .expect("update models");
+        assert_eq!(upd.status(), 200);
+
+        let provs: serde_json::Value = client
+            .get(format!("{base}/api/providers"))
+            .send()
+            .await
+            .expect("list")
+            .json()
+            .await
+            .expect("json");
+        let openai = provs["providers"]
+            .as_array()
+            .expect("arr")
+            .iter()
+            .find(|p| p["id"] == "openai")
+            .expect("openai entry");
+        assert_eq!(openai["models_source"], "custom");
+        assert_eq!(openai["only_discovered"], true);
+        let models: Vec<&str> = openai["models"]
+            .as_array()
+            .expect("models")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(models.contains(&"My-Exact-Deploy"));
+        // Must NOT glue unconfigured models.dev/catalog junk like gpt-3.5-turbo onto allowed_models
+        assert!(!models.contains(&"gpt-3.5-turbo"));
+        // Chat-filtered list must exclude text-embedding-3-large
+        let chat_ids: Vec<&str> = openai["chat_models_info"]
+            .as_array()
+            .expect("chat_models_info")
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert!(chat_ids.contains(&"My-Exact-Deploy"));
+        assert!(!chat_ids.contains(&"text-embedding-3-large"));
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);

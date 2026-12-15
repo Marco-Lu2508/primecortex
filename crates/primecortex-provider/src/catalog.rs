@@ -976,10 +976,58 @@ pub struct SavedProviderEntry {
     /// Whether the user explicitly enabled/connected this provider.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Optional explicit allowlist of model IDs for this provider ("Meine Modelle").
+    /// When set and non-empty, the chat picker shows only these IDs (enriched with
+    /// metadata from `models.dev`) instead of dumping the entire catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_models: Option<Vec<String>>,
+    /// When true (or when live-discovered models exist), hide unconfigured `models.dev`
+    /// catalog entries and use `models.dev` strictly for metadata enrichment.
+    #[serde(default)]
+    pub only_discovered: bool,
 }
 
 const fn default_true() -> bool {
     true
+}
+
+/// Returns true if a model ID is clearly a non-chat specialized model (embeddings,
+/// pure TTS/transcription, pure image/video generation, moderation, reranking)
+/// that should be hidden from the chat model picker by default.
+#[must_use]
+pub fn is_non_chat_model(id: &str) -> bool {
+    let s = id.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return false;
+    }
+    let tail = s.rsplit('/').next().unwrap_or(&s);
+    tail.contains("embedding")
+        || tail.starts_with("embed-")
+        || tail.contains("-embed-")
+        || tail.ends_with("-embed")
+        || tail.starts_with("text-embedding")
+        || tail.starts_with("bge-")
+        || tail.starts_with("e5-")
+        || tail.starts_with("voyage-")
+        || tail.starts_with("rerank")
+        || tail.contains("-rerank")
+        || tail.starts_with("tts-")
+        || tail.ends_with("-tts")
+        || tail.contains("-tts-")
+        || tail.starts_with("whisper")
+        || tail.contains("-transcribe")
+        || tail.starts_with("dall-e")
+        || tail.starts_with("gpt-image")
+        || tail.starts_with("imagen")
+        || tail.starts_with("veo-")
+        || tail.starts_with("veo@")
+        || tail.starts_with("sora-")
+        || tail.starts_with("flux-")
+        || tail.starts_with("stable-diffusion")
+        || tail.starts_with("sdxl")
+        || tail.contains("moderation")
+        || tail.starts_with("chirp")
+        || tail.starts_with("lyria")
 }
 
 /// One user-defined custom provider saved inside `<data-dir>/providers.json`.
@@ -1002,6 +1050,12 @@ pub struct CustomProviderSpec {
     /// Enabled flag.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Optional explicit allowlist of model IDs for this custom provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_models: Option<Vec<String>>,
+    /// When true, restrict picker strictly to `allowed_models` / discovered models.
+    #[serde(default)]
+    pub only_discovered: bool,
 }
 
 /// Resolved provider configuration ready to instantiate a [`Provider`].
@@ -1724,6 +1778,8 @@ mod tests {
                 api_key: String::new(),
                 default_model: "qwen3-coder".to_owned(),
                 enabled: true,
+                allowed_models: Some(vec!["qwen3-coder".to_owned(), "qwen3-32b".to_owned()]),
+                only_discovered: true,
             },
             true,
         )
@@ -1736,5 +1792,16 @@ mod tests {
         assert!(cfg.build_provider_for("my-vllm", None).is_some());
         assert!(cfg.remove_provider("my-vllm"));
         assert!(cfg.resolve_active_any(None).is_none());
+
+        assert!(is_non_chat_model("text-embedding-3-large"));
+        assert!(is_non_chat_model("openai/text-embedding-ada-002"));
+        assert!(is_non_chat_model("tts-1-hd"));
+        assert!(is_non_chat_model("whisper-1"));
+        assert!(is_non_chat_model("imagen-3.0-generate-002"));
+        assert!(is_non_chat_model("dall-e-3"));
+        assert!(!is_non_chat_model("gpt-5.2"));
+        assert!(!is_non_chat_model("gemini-2.5-pro"));
+        assert!(!is_non_chat_model("meta/muse-ember-1.1"));
+        assert!(!is_non_chat_model("My-CaseSensitive-Deployment"));
     }
 }
