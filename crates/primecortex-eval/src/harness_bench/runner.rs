@@ -23,7 +23,7 @@ use primecortex_core::AgentConfig;
 use primecortex_provider::Provider;
 use primecortex_tools::{HarnessProfile as ToolsProfile, ToolContext, profiled_registry};
 use primecortex_types::{ContentPart, Message};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
