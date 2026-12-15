@@ -92,7 +92,8 @@ pub use session_store::{
 };
 pub use sink::{SessionSink, StoreSink};
 pub use subagent::{
-    DEFAULT_SUBAGENT_MAX_DEPTH, HARD_SUBAGENT_MAX_DEPTH, MAX_SUBAGENT_TASKS_PER_CALL,
-    SubagentDelegateTool, SubagentManageTool, SubagentManager, SubagentSnapshot, SubagentStatus,
-    attach_subagent_tools, with_subagent_tool,
+    CancelSource, DEFAULT_SUBAGENT_MAX_DEPTH, HARD_SUBAGENT_MAX_DEPTH, MAX_SUBAGENT_TASKS_PER_CALL,
+    READ_ONLY_SUBAGENT_TOOLS, SubagentApprovers, SubagentBudget, SubagentDelegateTool,
+    SubagentManageTool, SubagentManager, SubagentSnapshot, SubagentStatus, attach_subagent_tools,
+    attach_subagent_tools_ex, with_subagent_tool,
 };

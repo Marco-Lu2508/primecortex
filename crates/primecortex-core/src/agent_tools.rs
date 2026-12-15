@@ -8,6 +8,13 @@
 //! - `session.search`
 //! - `skill.list` / `skill.view` / `skill.manage`
 //! - `clarify`
+//!
+//! `mutates` honesty (finding A4): `memory.add`/`forget`/`link` and
+//! `skill.manage` write durable state, so their definitions say
+//! `mutates: true` — parallel dispatch, the effect ledger and the
+//! read-only subagent filter all key on that bit, and a false value
+//! silently bypassed all three. (`memory.page_in`/`page_out` in
+//! `crate::paging` likewise mutate the paged history.)
 
 use crate::session_store::SessionStore;
 use async_trait::async_trait;
@@ -173,7 +180,7 @@ impl Tool for MemoryAddTool {
                 "additionalProperties": false
             }),
             requires_approval: false,
-            mutates: false,
+            mutates: true,
         }
     }
 
@@ -247,7 +254,7 @@ impl Tool for MemoryForgetTool {
                 "additionalProperties": false
             }),
             requires_approval: false,
-            mutates: false,
+            mutates: true,
         }
     }
 
@@ -293,7 +300,7 @@ impl Tool for MemoryLinkTool {
                 "additionalProperties": false
             }),
             requires_approval: false,
-            mutates: false,
+            mutates: true,
         }
     }
 
@@ -645,7 +652,7 @@ impl Tool for SkillManageTool {
                 "additionalProperties": false
             }),
             requires_approval: false,
-            mutates: false,
+            mutates: true,
         }
     }
 
@@ -805,8 +812,9 @@ impl Tool for ClarifyTool {
 }
 
 pub use crate::subagent::{
-    DEFAULT_SUBAGENT_MAX_DEPTH, SubagentDelegateTool, SubagentManageTool, SubagentManager,
-    attach_subagent_tools, with_subagent_tool,
+    CancelSource, DEFAULT_SUBAGENT_MAX_DEPTH, SubagentApprovers, SubagentBudget,
+    SubagentDelegateTool, SubagentManageTool, SubagentManager, attach_subagent_tools,
+    attach_subagent_tools_ex, with_subagent_tool,
 };
 
 #[cfg(test)]
@@ -1062,5 +1070,38 @@ mod tests {
             DEFAULT_SUBAGENT_MAX_DEPTH,
         );
         assert!(!deep.contains("subagent.delegate"));
+    }
+
+    #[test]
+    fn mutating_core_tools_report_honest_mutates_true() {
+        // Finding A4 regression: these tools write durable state; the
+        // old `mutates: false` put them in parallel dispatch, skipped
+        // the effect ledger and let read-only subagents run them.
+        let mem = Arc::new(Mutex::new(MemoryStore::in_memory().expect("mem")));
+        let skills = Arc::new(Mutex::new(SkillRegistry::new()));
+        let mut reg = ToolRegistry::new();
+        register_core_agent_tools(
+            &mut reg,
+            &CoreToolDeps {
+                memory_store: Some(mem),
+                skill_registry: Some(skills),
+                ..Default::default()
+            },
+        );
+        let defs: std::collections::HashMap<String, bool> = reg
+            .definitions()
+            .into_iter()
+            .map(|d| (d.name, d.mutates))
+            .collect();
+        for name in ["memory.add", "memory.forget", "memory.link", "skill.manage"] {
+            assert_eq!(defs.get(name), Some(&true), "{name} must report mutates=true");
+        }
+        for name in ["memory.recall", "memory.graph", "skill.list", "skill.view", "clarify"] {
+            assert_eq!(defs.get(name), Some(&false), "{name} stays read-only");
+        }
+        // Paging tools mutate the paged history (same finding).
+        for def in crate::paging::page_tool_definitions() {
+            assert!(def.mutates, "{} must report mutates=true", def.name);
+        }
     }
 }

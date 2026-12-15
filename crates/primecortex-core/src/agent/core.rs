@@ -38,6 +38,16 @@ pub struct Agent {
     pub(super) hooks: HookNotifier,
     pub(super) compactor: Option<Arc<Compactor>>,
     pub(super) steer_queue: Option<Arc<std::sync::Mutex<std::collections::VecDeque<String>>>>,
+    /// Live cancel token of the in-flight turn (finding A5):
+    /// published by `run_turn_cancellable_with_media` at turn start,
+    /// read by `subagent.delegate` at spawn time so parent cancel
+    /// reaches background children of this turn.
+    pub(super) turn_cancel_cell: Arc<std::sync::Mutex<CancellationToken>>,
+    /// Accumulated usage of finished subagent children (finding
+    /// A5): `subagent.delegate` adds into it during dispatch and
+    /// every `TurnOutcome` drains it once (see
+    /// `Agent::fold_subagent_usage`).
+    pub(super) subagent_usage_sink: Arc<std::sync::Mutex<primecortex_provider::Usage>>,
     pub(super) cfg: AgentConfig,
 }
 
@@ -72,6 +82,10 @@ impl Agent {
             hooks: HookNotifier::noop(),
             compactor: None,
             steer_queue: None,
+            turn_cancel_cell: Arc::new(std::sync::Mutex::new(CancellationToken::new())),
+            subagent_usage_sink: Arc::new(std::sync::Mutex::new(
+                primecortex_provider::Usage::default(),
+            )),
             cfg,
         }
     }
@@ -133,13 +147,20 @@ impl Agent {
 
     /// Enable native recursive subagents backed by a shared [`crate::subagent::SubagentManager`]
     /// so external surfaces (TUI, Web UI, API) can observe, steer, continue, and stop subtrees live.
+    ///
+    /// Trust wiring (finding A5): children inherit this agent's
+    /// approvers (sync + async; none set = children fail closed on
+    /// gated tools exactly like this agent does), the in-flight
+    /// turn's cancel token (via [`Agent::turn_cancel_cell`], read at
+    /// spawn time), and an accumulator whose drained usage folds
+    /// into this agent's `TurnOutcome.usage`.
     #[must_use]
     pub fn with_subagent_manager(
         mut self,
         manager: Arc<crate::subagent::SubagentManager>,
         max_depth: u8,
     ) -> Self {
-        self.tools = crate::subagent::attach_subagent_tools(
+        self.tools = crate::subagent::attach_subagent_tools_ex(
             &self.tools,
             Arc::clone(&self.provider),
             self.cfg.clone(),
@@ -148,7 +169,12 @@ impl Agent {
             0,
             max_depth,
             false,
-            CancellationToken::new(),
+            crate::subagent::CancelSource::Cell(Arc::clone(&self.turn_cancel_cell)),
+            crate::subagent::SubagentApprovers {
+                sync: self.approver.clone(),
+                async_: self.async_approver.clone(),
+            },
+            Some(Arc::clone(&self.subagent_usage_sink)),
         );
         self
     }

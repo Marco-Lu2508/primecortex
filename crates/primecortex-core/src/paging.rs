@@ -214,7 +214,7 @@ pub fn page_tool_definitions() -> [primecortex_types::ToolDefinition; 2] {
                 "additionalProperties": false
             }),
             requires_approval: false,
-            mutates: false,
+            mutates: true,
         },
         primecortex_types::ToolDefinition {
             name: "memory.page_in".to_owned(),
@@ -226,7 +226,7 @@ pub fn page_tool_definitions() -> [primecortex_types::ToolDefinition; 2] {
                 "additionalProperties": false
             }),
             requires_approval: false,
-            mutates: false,
+            mutates: true,
         },
     ]
 }

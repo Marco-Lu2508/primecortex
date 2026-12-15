@@ -567,4 +567,28 @@ impl Agent {
         }
         Ok(())
     }
+
+    /// Fold drained subagent usage (finding A5) into a turn's own
+    /// usage: `subagent.delegate` accumulates finished children's
+    /// provider usage into the agent's sink during dispatch, and
+    /// every `TurnOutcome` construction drains it exactly once —
+    /// child tokens are never invisible, and never double-counted.
+    /// Background children that finish after their parent turn has
+    /// already returned land in the NEXT turn's outcome on the same
+    /// agent (documented attribution limit; the snapshot always
+    /// carries the child's own numbers immediately).
+    pub(super) fn fold_subagent_usage(&self, base: primecortex_provider::Usage) -> primecortex_provider::Usage {
+        let mut usage = base;
+        let Ok(mut sink) = self.subagent_usage_sink.lock() else {
+            return usage;
+        };
+        let drained = std::mem::take(&mut *sink);
+        usage.prompt_tokens += drained.prompt_tokens;
+        usage.completion_tokens += drained.completion_tokens;
+        usage.turns_reported += drained.turns_reported;
+        usage.cache_read_input_tokens += drained.cache_read_input_tokens;
+        usage.cache_creation_input_tokens += drained.cache_creation_input_tokens;
+        usage.cache_turns_reported += drained.cache_turns_reported;
+        usage
+    }
 }

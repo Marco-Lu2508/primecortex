@@ -61,6 +61,14 @@ impl Agent {
         ctx: &ToolContext,
         cancel: CancellationToken,
     ) -> Result<TurnOutcome> {
+        // Publish this turn's cancel token for subagent delegation
+        // (finding A5): `subagent.delegate` reads the cell at spawn
+        // time, so cancelling the parent turn reaches background
+        // children spawned during it instead of expiring with a
+        // fresh token minted at attach time.
+        if let Ok(mut cell) = self.turn_cancel_cell.lock() {
+            *cell = cancel.clone();
+        }
         // Session-start context (SOUL.md first) + personality prefix
         // shape the system prompt for this turn; `@`-references in the
         // user text expand inline before the model sees them. Both are
@@ -112,7 +120,7 @@ impl Agent {
                     tools_run,
                     steps,
                     finished_cleanly: false,
-                    usage: usage.usage(),
+                    usage: self.fold_subagent_usage(usage.usage()),
                     cancelled: true,
                     self_refine_rounds: 0,
                     quiet_stop: false,
@@ -329,7 +337,7 @@ impl Agent {
                             tools_run,
                             steps: step,
                             finished_cleanly: false,
-                            usage: usage.usage(),
+                            usage: self.fold_subagent_usage(usage.usage()),
                             cancelled: true,
                             self_refine_rounds: 0,
                             quiet_stop: false,
@@ -640,7 +648,7 @@ impl Agent {
                     tools_run,
                     steps: step,
                     finished_cleanly: false,
-                    usage: usage.usage(),
+                    usage: self.fold_subagent_usage(usage.usage()),
                     cancelled: true,
                     self_refine_rounds: 0,
                     quiet_stop: false,
@@ -775,7 +783,7 @@ impl Agent {
                     tools_run,
                     steps,
                     finished_cleanly,
-                    usage: usage.usage(),
+                    usage: self.fold_subagent_usage(usage.usage()),
                     cancelled: cancel.is_cancelled(),
                     self_refine_rounds: refine_rounds,
                     quiet_stop,
@@ -1189,7 +1197,7 @@ impl Agent {
                         tools_run,
                         steps: step,
                         finished_cleanly: false,
-                        usage: usage.usage(),
+                        usage: self.fold_subagent_usage(usage.usage()),
                         cancelled: true,
                         self_refine_rounds: 0,
                         quiet_stop: false,
@@ -1372,7 +1380,7 @@ impl Agent {
                                 tools_run,
                                 steps: step,
                                 finished_cleanly: false,
-                                usage: usage.usage(),
+                                usage: self.fold_subagent_usage(usage.usage()),
                                 cancelled: true,
                                 self_refine_rounds: 0,
                                 quiet_stop: false,
@@ -1484,7 +1492,7 @@ impl Agent {
                                         tools_run,
                                         steps: step,
                                         finished_cleanly: false,
-                                        usage: usage.usage(),
+                                        usage: self.fold_subagent_usage(usage.usage()),
                                         cancelled: true,
                                         self_refine_rounds: 0,
                                         quiet_stop: false,
@@ -1565,7 +1573,7 @@ impl Agent {
                                 tools_run,
                                 steps: step,
                                 finished_cleanly: false,
-                                usage: usage.usage(),
+                                usage: self.fold_subagent_usage(usage.usage()),
                                 cancelled: true,
                                 self_refine_rounds: 0,
                                 quiet_stop: false,
@@ -1667,7 +1675,7 @@ impl Agent {
                             tools_run,
                             steps: step + 1,
                             finished_cleanly: false,
-                            usage: usage.usage(),
+                            usage: self.fold_subagent_usage(usage.usage()),
                             cancelled: false,
                             self_refine_rounds: 0,
                             quiet_stop: false,
@@ -1703,7 +1711,7 @@ impl Agent {
                             tools_run,
                             steps: step,
                             finished_cleanly: false,
-                            usage: usage.usage(),
+                            usage: self.fold_subagent_usage(usage.usage()),
                             cancelled: true,
                             self_refine_rounds: 0,
                             quiet_stop: false,
@@ -1803,7 +1811,7 @@ impl Agent {
                             tools_run,
                             steps: step + 1,
                             finished_cleanly: false,
-                            usage: usage.usage(),
+                            usage: self.fold_subagent_usage(usage.usage()),
                             cancelled: false,
                             self_refine_rounds: 0,
                             quiet_stop: false,
@@ -1850,7 +1858,7 @@ impl Agent {
             tools_run,
             steps,
             finished_cleanly: false,
-            usage: usage.usage(),
+            usage: self.fold_subagent_usage(usage.usage()),
             cancelled: cancel.is_cancelled(),
             self_refine_rounds: 0,
             quiet_stop: false,
