@@ -291,27 +291,73 @@ pub(super) fn maybe_add_expel_insight(store: &primecortex_memory::MemoryStore, t
 }
 
 /// Mutating-touch paths of the turn slice (from the last user
-/// message on): target paths of edit/write tool calls only
-/// ([`is_mutating_tool_name`]) — reads never count as episode
-/// "diff" for the write gate. Shell-mediated edits are invisible
-/// here (documented boundary).
+/// message on): target paths of edit/write tool calls, PLUS
+/// path-like tokens of shell-like calls' `command` strings
+/// (LEARN-12 — a shell-mediated edit of a test/verifier file is an
+/// instrument edit exactly like an fs.edit, and the write gate
+/// must see it). Pure reads never count as episode "diff".
 pub(super) fn episode_mutating_touched_paths(history: &[Message], cwd: &str) -> Vec<String> {
     let start = history
         .iter()
         .rposition(|m| m.role == Role::User)
         .unwrap_or(0);
     let mut out: Vec<String> = Vec::new();
+    let push = |path: String, out: &mut Vec<String>| {
+        if !path.is_empty() && !out.contains(&path) {
+            out.push(path);
+        }
+    };
     for message in &history[start..] {
         for part in &message.content {
             if let ContentPart::ToolCall {
                 name, arguments, ..
             } = part
-                && is_mutating_tool_name(name)
             {
-                for path in lesson_target_paths(arguments, cwd) {
-                    if !out.contains(&path) {
-                        out.push(path);
+                if is_mutating_tool_name(name) {
+                    for path in lesson_target_paths(arguments, cwd) {
+                        push(path, &mut out);
                     }
+                    continue;
+                }
+                let lower = name.to_ascii_lowercase();
+                let shell_like =
+                    lower == "shell.run" || lower == "code.exec" || lower.starts_with("shell.");
+                if !shell_like {
+                    continue;
+                }
+                // Shell-mediated edits: every path-like token of the
+                // command string (sed/python/redirection targets),
+                // tokenised with the prompt-path heuristic, plus any
+                // explicit path arguments the shell tool carries.
+                fn command_strings(value: &serde_json::Value, out: &mut Vec<String>) {
+                    match value {
+                        serde_json::Value::Object(map) => {
+                            for (key, item) in map {
+                                if (key == "command" || key == "cmd")
+                                    && let Some(s) = item.as_str()
+                                {
+                                    out.push(s.to_owned());
+                                }
+                                command_strings(item, out);
+                            }
+                        }
+                        serde_json::Value::Array(items) => {
+                            for item in items {
+                                command_strings(item, out);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut commands = Vec::new();
+                command_strings(arguments, &mut commands);
+                for command in &commands {
+                    for path in paths_mentioned_in_text(command, cwd) {
+                        push(path, &mut out);
+                    }
+                }
+                for path in lesson_target_paths(arguments, cwd) {
+                    push(path, &mut out);
                 }
             }
         }

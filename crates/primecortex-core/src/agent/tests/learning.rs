@@ -1043,6 +1043,17 @@ async fn run_pair_episode_rig(
     tag: &str,
     with_provider: bool,
 ) -> Arc<Mutex<primecortex_memory::MemoryStore>> {
+    run_pair_episode_rig_verified(tag, with_provider, true).await
+}
+
+/// `success_verified` (LEARN-4): whether turn 2 carries an explicit
+/// checker pass — only a VERIFIED success turn may pool as success
+/// and complete a pair for pair distillation.
+async fn run_pair_episode_rig_verified(
+    tag: &str,
+    with_provider: bool,
+    success_verified: bool,
+) -> Arc<Mutex<primecortex_memory::MemoryStore>> {
     let store =
         Arc::new(crate::session_store::SessionStore::in_memory().expect("reflection store"));
     let memory = Arc::new(Mutex::new(
@@ -1099,10 +1110,14 @@ async fn run_pair_episode_rig(
         .expect("failure turn");
     // Turn 2 (success): clean fs.write pools the success side and
     // completes the pair -> pair distillation fires (provider rig).
+    // LEARN-4: the success side carries an explicit checker pass
+    // when `success_verified` — an unverified clean turn must not
+    // pool as success nor mint a verified pair lesson.
     let ok_cfg = AgentConfig {
         reflections: Some(Arc::clone(&store)),
         reflector_provider: reviewer,
         profile_store: Some(Arc::clone(&memory)),
+        explicit_outcome_signal: success_verified.then_some(true),
         ..AgentConfig::default()
     };
     let ok_agent = Agent::new(
@@ -1173,6 +1188,73 @@ async fn pair_distillation_without_provider_is_noop() {
     assert!(
         hits.is_empty(),
         "no pair lesson without a provider: {hits:?}"
+    );
+}
+
+// LEARN-4: a clean but UNVERIFIED turn (tools ran, no check, no
+// explicit outcome) must not pool as ExpeL success and must not
+// complete a pair that mints a verified lesson.
+#[tokio::test]
+async fn pair_distillation_unverified_success_turn_stores_no_lesson() {
+    let memory = run_pair_episode_rig_verified("pair-distill-unverified", true, false).await;
+    let guard = memory.lock().expect("lock");
+    let hits = guard
+        .lessons_for_scope("migrations/0003_add_orders_email.sql")
+        .expect("scope");
+    assert!(
+        hits.is_empty(),
+        "unverified success side mints no verified pair lesson: {hits:?}"
+    );
+    let mut q = primecortex_memory::RecallQuery::at("", chrono::Utc::now().timestamp());
+    q.tags = vec![primecortex_memory::expel::POOL_SUCCESS_TAG.to_owned()];
+    let pooled = guard.recall_scored(&q, 10).expect("pool query");
+    assert!(
+        pooled.is_empty(),
+        "unverified turn must not pool as success: {pooled:?}"
+    );
+}
+
+// LEARN-12: the instrument-editing write gate must see
+// shell-mediated edits — a shell.run call whose command touches a
+// test/verifier path counts exactly like an edit/write tool call.
+#[test]
+fn shell_mediated_test_edit_counts_for_write_gate() {
+    use primecortex_types::{ContentPart, Message, Role};
+    let history = vec![
+        Message::user("fix the widget"),
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentPart::ToolCall {
+                id: "c1".to_owned(),
+                name: "shell.run".to_owned(),
+                arguments: serde_json::json!({
+                    "command": "sed -i s/old/new/ tests/check_widget.rs"
+                }),
+            }],
+        },
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentPart::ToolCall {
+                id: "c2".to_owned(),
+                name: "fs.read".to_owned(),
+                arguments: serde_json::json!({"path": "src/main.rs"}),
+            }],
+        },
+    ];
+    let touched = crate::agent::learning::episode_mutating_touched_paths(&history, "/tmp/ws");
+    assert!(
+        touched.iter().any(|p| p == "tests/check_widget.rs"),
+        "shell command path must reach the write gate: {touched:?}"
+    );
+    assert!(
+        touched
+            .iter()
+            .any(|p| crate::agent::learning::path_is_test_or_verifier(p)),
+        "gate predicate trips on the shell-touched test file: {touched:?}"
+    );
+    assert!(
+        !touched.iter().any(|p| p == "src/main.rs"),
+        "reads still do not count as episode mutations: {touched:?}"
     );
 }
 
