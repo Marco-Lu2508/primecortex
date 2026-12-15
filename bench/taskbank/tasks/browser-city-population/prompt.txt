@@ -1,1 +1,1 @@
-Open the page at __BENCH_URL__ in the browser. Write `answer.txt` in the workspace containing the city name `Kiel` and its population figure `214000`, each on its own line.
+Open the page at __BENCH_URL__ in the browser. Write `answer.txt` in the workspace containing the city name and its population figure exactly as shown on the page, each on its own line: first line the city name, second line the population figure.

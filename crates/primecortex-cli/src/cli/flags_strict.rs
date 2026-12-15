@@ -52,6 +52,7 @@ pub(crate) const VALUE_FLAGS: &[&str] = &[
     "output",
     "bank",
     "runs",
+    "approval",
     "budget-usd",
     "price-input-per-1m",
     "price-output-per-1m",
@@ -350,6 +351,12 @@ mod strict_parse_tests {
         assert!(f.acp);
         let f = parse_flags_inner(&args(&["--fake", "say ready"])).expect("run fake");
         assert!(f.fake);
+        // --approval takes a value in both spellings (bench harness).
+        let approval = parse_flags_inner(&args(&["--approval", "deny"])).expect("approval deny");
+        assert_eq!(approval.approval.as_deref(), Some("deny"));
+        let approval = parse_flags_inner(&args(&["--approval=auto"])).expect("approval=auto");
+        assert_eq!(approval.approval.as_deref(), Some("auto"));
+        assert!(parse_flags_inner(&args(&["--approval"])).is_err());
         assert_eq!(f.positional, vec!["say ready".to_owned()]);
         let f = parse_flags_inner(&args(&["--port=8765", "--host", "127.0.0.1"])).expect("web");
         assert_eq!(f.port, Some(8765));

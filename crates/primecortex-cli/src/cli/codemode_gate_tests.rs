@@ -176,7 +176,7 @@ async fn batch_inner_write_is_decided_by_the_gate() {
     );
     let text = serde_json::to_string(&record).expect("record json");
     assert!(
-        text.contains("requires approval but none was granted"),
+        text.contains("denied: no interactive approver in this run (headless)"),
         "gate denial must decide the inner call: {text}"
     );
     assert!(

@@ -9,6 +9,16 @@ use std::sync::Arc;
 
 use super::*;
 
+/// Tool-result text for an approval denial nobody could ask about
+/// (no approver wired: headless `run`, bench). It states the reason
+/// once and instructs the model not to retry the tool, which keeps
+/// a headless turn from looping on the same gated call until the
+/// stall guard fires. The turn loop caches tools denied this way
+/// for the rest of the turn and replays this exact text.
+pub(super) const HEADLESS_APPROVAL_DENIAL_TEXT: &str = "denied: no interactive approver \
+    in this run (headless); do not retry this tool — use other tools or finish and \
+    say what needs approval";
+
 /// Shell command text for tracing facts, redacted (spec T7B items
 /// 4/9): observer/tracing facts must never carry a credential that
 /// happens to sit inside a `shell.run`/`code.exec` command line.
@@ -109,7 +119,8 @@ impl Agent {
     /// `Ok(false)` = the turn was cancelled while snapshotting;
     /// `Err(message)` = the snapshot failed and the mutating call
     /// must NOT run (callers turn it into an honest tool error).
-    /// Honest scope: only `fs.write`/`fs.edit`/`git.commit` paths
+    /// Honest scope: only `fs.write`/`fs.edit`/`fs.delete`/`fs.move`/
+    /// `git.commit` paths
     /// are snapshotted (see [`crate::checkpoint::affected_paths`]);
     /// shell/code/MCP mutations are NOT covered by checkpoints.
     pub(super) async fn snapshot_before_dispatch(
@@ -578,6 +589,11 @@ impl Agent {
                 (output, true, latency)
             }
         }
+    }
+
+    /// Whether any approver is wired that could be asked.
+    pub(super) fn approvals_can_ask(&self) -> bool {
+        self.async_approver.is_some() || self.approver.is_some()
     }
 
     /// Ask for approval: async approver first, then the synchronous

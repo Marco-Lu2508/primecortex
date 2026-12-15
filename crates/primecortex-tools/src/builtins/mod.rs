@@ -36,6 +36,7 @@ pub mod diff_view;
 pub mod edit;
 pub mod enterprise_plugins;
 pub mod fs;
+pub mod fs_manage;
 pub mod git;
 pub(crate) mod glob;
 pub(crate) mod grep_match;
@@ -769,6 +770,7 @@ pub use computer::{
 pub use diff_view::DiffViewTool;
 pub use edit::EditFileTool;
 pub use fs::{GrepTool, ListDirTool, ReadFileTool};
+pub use fs_manage::{FsDeleteTool, FsMoveTool};
 pub use git::{GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool};
 pub use image::ImageReadTool;
 pub use lsp::LspDiagnosticsTool;

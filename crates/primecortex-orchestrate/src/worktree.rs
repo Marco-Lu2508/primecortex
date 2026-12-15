@@ -86,6 +86,9 @@ pub fn create_worktree(repo: &Path, label: &str) -> Result<PathBuf> {
         .take(6)
         .collect();
     let path = worktrees_root(repo).join(format!("{}-{suffix}", sanitize_label(label)));
+    // Creating `.primecortex/worktrees/` must not dirty the repo:
+    // exclude it in info/exclude once (T25 item 6, best effort).
+    let _ = primecortex_core::checkpoint::ensure_primecortex_excluded(repo);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| PrimeCortexError::Storage(format!("create {}: {e}", parent.display())))?;
@@ -233,6 +236,19 @@ mod tests {
     fn clean_worktree_removes_without_force() {
         let repo = temp_repo("clean");
         let wt = create_worktree(&repo, "tidy").expect("create");
+        // T25 item 6: creating .primecortex/worktrees excludes it
+        // in the repo's info/exclude exactly once.
+        let exclude =
+            std::fs::read_to_string(repo.join(".git/info/exclude")).expect("exclude file");
+        assert_eq!(
+            exclude
+                .lines()
+                .filter(|l| l.trim() == ".primecortex/")
+                .count(),
+            1,
+            "exactly one exclude line: {exclude:?}"
+        );
+        assert!(!repo.join(".gitignore").exists());
         remove_worktree(&repo, &wt, false).expect("clean remove");
         assert!(!wt.exists());
         let _ = std::fs::remove_dir_all(&repo);

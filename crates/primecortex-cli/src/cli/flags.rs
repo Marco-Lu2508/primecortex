@@ -104,6 +104,9 @@ pub(crate) struct Flags {
     pub(crate) i_understand_cost: bool,
     /// Repetitions per task (`bench harness --runs N`).
     pub(crate) runs: Option<usize>,
+    /// Bench approval policy (`bench harness --approval auto|deny`,
+    /// default `auto`); raw string, validated by the bench handler.
+    pub(crate) approval: Option<String>,
     /// Optional live budget cap in USD (`--budget-usd`); unset =
     /// no cap (env `PRIMECORTEX_BENCH_BUDGET_USD` overrides).
     pub(crate) budget_usd: Option<f64>,
@@ -339,6 +342,10 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
                 i += 1;
                 flags.runs = args.get(i).and_then(|v| v.parse().ok());
             }
+            "--approval" => {
+                i += 1;
+                flags.approval = args.get(i).cloned();
+            }
             "--budget-usd" => {
                 i += 1;
                 flags.budget_usd = args.get(i).and_then(|v| v.parse().ok());
@@ -485,6 +492,8 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
                     flags.bank = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--runs=") {
                     flags.runs = v.parse().ok();
+                } else if let Some(v) = other.strip_prefix("--approval=") {
+                    flags.approval = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--budget-usd=") {
                     flags.budget_usd = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--price-input-per-1m=") {

@@ -210,7 +210,14 @@ async fn no_approver_denies_gated_tool() {
             is_error, content, ..
         } => {
             assert!(is_error);
-            assert!(content.to_string().contains("not approved"), "{content}");
+            // No approver wired: the headless denial text (T25
+            // item 2), not a generic not-approved error.
+            assert!(
+                content
+                    .to_string()
+                    .contains("denied: no interactive approver in this run (headless)"),
+                "{content}"
+            );
         }
         other => panic!("expected tool result, got {other:?}"),
     }
@@ -512,7 +519,10 @@ async fn hook_require_approval_forces_human_gate() {
         .iter()
         .map(|m| serde_json::to_string(m).unwrap_or_default())
         .collect::<String>();
-    assert!(joined.contains("was not approved"), "{joined}");
+    assert!(
+        joined.contains("denied: no interactive approver in this run (headless)"),
+        "{joined}"
+    );
 }
 
 #[tokio::test]
@@ -691,4 +701,107 @@ async fn mutating_tool_snapshots_checkpoint_before_dispatch() {
         "before"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Reactive provider for the headless-denial test (T25 item 2):
+/// keeps calling `shell.run` until it has seen the headless
+/// denial text twice, then stops with plain text — modelling a
+/// model that follows the do-not-retry instruction. On the old
+/// generic denial text it never stops, so the loop guard aborts
+/// the turn (the pre-fix loop symptom).
+pub(super) struct HeadlessRetryProvider {
+    pub(super) emitted: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl Provider for HeadlessRetryProvider {
+    fn slug(&self) -> &str {
+        "headless-retry"
+    }
+    fn default_model(&self) -> &str {
+        "headless-retry-model"
+    }
+    async fn stream(
+        &self,
+        req: CompletionRequest,
+    ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>> {
+        use std::sync::atomic::Ordering;
+        let last_tool_text: String = req
+            .messages
+            .iter()
+            .rev()
+            .find_map(|m| {
+                m.content.iter().find_map(|p| match p {
+                    ContentPart::ToolResult { content, .. } => Some(content.to_string()),
+                    _ => None,
+                })
+            })
+            .unwrap_or_default();
+        let emitted = self.emitted.load(Ordering::SeqCst);
+        let mut events = Vec::new();
+        if emitted >= 2 && last_tool_text.contains("no interactive approver in this run") {
+            events.push(Ok(ProviderEvent::TextDelta(
+                "stopping without approval".to_owned(),
+            )));
+        } else {
+            let n = self.emitted.fetch_add(1, Ordering::SeqCst) + 1;
+            events.push(Ok(ProviderEvent::ToolCall(
+                primecortex_provider::ToolCallRequest {
+                    id: format!("c{n}"),
+                    name: "shell.run".to_owned(),
+                    arguments: serde_json::json!({"command": "true"}),
+                },
+            )));
+        }
+        events.push(Ok(ProviderEvent::Done {
+            finish_reason: "stop".to_owned(),
+            prompt_tokens: Some(1),
+            completion_tokens: Some(1),
+        }));
+        Ok(Box::pin(futures::stream::iter(events)))
+    }
+}
+
+#[tokio::test]
+async fn headless_denial_text_stops_retries_without_approver() {
+    // No approver wired at all (bench / headless run): both
+    // shell.run calls are denied with the headless text, the
+    // second without re-asking, and the turn finishes cleanly.
+    let provider = HeadlessRetryProvider {
+        emitted: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let agent = Agent::new(Arc::new(provider), gated_registry(), AgentConfig::default());
+    let ctx = ToolContext {
+        cwd: "/tmp".into(),
+        session_id: "s-headless".into(),
+    };
+    let mut history = Vec::new();
+    let out = agent
+        .run_turn(&mut history, "run it", &ctx)
+        .await
+        .expect("turn");
+    assert!(
+        out.finished_cleanly && !out.stall_aborted && !out.loop_guard_stopped,
+        "turn must finish without stall/loop abort: {out:?}"
+    );
+    let denials: Vec<String> = history
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter_map(|p| match p {
+            ContentPart::ToolResult {
+                content, is_error, ..
+            } if *is_error => Some(content.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(denials.len(), 2, "both calls denied: {denials:?}");
+    for denial in &denials {
+        assert!(
+            denial.contains("denied: no interactive approver in this run (headless)")
+                && denial.contains("do not retry this tool"),
+            "headless denial text expected, got: {denial}"
+        );
+    }
+    assert_eq!(denials[0], denials[1], "repeat returns the same text");
+    assert!(out.tools_run.is_empty(), "denied calls never execute");
 }

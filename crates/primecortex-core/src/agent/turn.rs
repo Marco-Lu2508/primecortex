@@ -121,6 +121,7 @@ impl Agent {
             mut last_call_sig,
             mut repeats,
             mut loop_counts,
+            mut headless_denied_tools,
             mut stall_tracker,
             mut stall_would_nudge,
             mut stall_would_abort,
@@ -1693,7 +1694,18 @@ impl Agent {
                                     out
                                 }
                                 GuardrailDecision::NeedsApproval => {
-                                    let approved = self.ask_approval(ctx, call, &cancel).await;
+                                    // Headless denial cache (T25 item
+                                    // 2): a tool already denied this
+                                    // turn because no approver could
+                                    // ask replays the same text
+                                    // without asking again.
+                                    let already_headless_denied =
+                                        headless_denied_tools.contains(&call.name);
+                                    let approved = if already_headless_denied {
+                                        false
+                                    } else {
+                                        self.ask_approval(ctx, call, &cancel).await
+                                    };
                                     if cancel.is_cancelled() {
                                         history.push(Message {
                                             role: Role::Tool,
@@ -1739,6 +1751,11 @@ impl Agent {
                                         executed = ran;
                                         tool_latency = latency;
                                         out
+                                    } else if already_headless_denied || !self.approvals_can_ask() {
+                                        headless_denied_tools.insert(call.name.clone());
+                                        primecortex_types::ToolOutput::error(
+                                            super::approval::HEADLESS_APPROVAL_DENIAL_TEXT,
+                                        )
                                     } else {
                                         primecortex_types::ToolOutput::error(format!(
                                             "tool {} was not approved by the user",

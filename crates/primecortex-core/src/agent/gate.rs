@@ -147,6 +147,11 @@ impl CallGate for AgentCallGate {
         }
         // 4. Approval (fail-closed without an approver).
         if approval_required && !self.ask_approvers(def, args).await {
+            if self.async_approver.is_none() && self.approver.is_none() {
+                return GateVerdict::Deny(
+                    super::approval::HEADLESS_APPROVAL_DENIAL_TEXT.to_owned(),
+                );
+            }
             return GateVerdict::Deny(format!(
                 "inner call to `{}` requires approval but none was granted \
                  (no approver approved, or none is wired)",

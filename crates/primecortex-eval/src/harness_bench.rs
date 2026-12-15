@@ -10,6 +10,7 @@
 //! acknowledgement flag and a within-cap projection.
 
 pub mod bank;
+pub mod bank_validate;
 pub mod guard;
 pub mod runner;
 pub mod schema;
@@ -23,7 +24,9 @@ pub use guard::{
     effective_prices, estimate_cost_for_tokens, estimate_cost_usd, estimate_tokens,
     format_estimate, model_price_per_1m, read_spend_file, resolve_mode, summarise_spend,
 };
-pub use runner::{COMMAND_CHECK_TIMEOUT_SECS, RunBankOpts, chromium_configured, run_bank};
+pub use runner::{
+    ApprovalPolicy, COMMAND_CHECK_TIMEOUT_SECS, RunBankOpts, chromium_configured, run_bank,
+};
 pub use schema::{BenchRow, SCHEMA_VERSION, pilot_record_to_row};
 pub use score::render_report;
 pub use server::FixtureServer;
