@@ -231,6 +231,52 @@ pub fn kill_tree(pid: i32) {
     signal_process_group(pid, 9);
 }
 
+/// Whether process group `pgid` still has a surviving member other
+/// than its leader (TOOLS-17). Linux-only via `/proc/<pid>/stat`
+/// (field 5 is the pgrp; the comm field may contain spaces or
+/// parens, so parse after the last `)`). After the leader was
+/// reaped, its pid can be recycled as an unrelated group leader —
+/// such a recycled leader is exactly the `pid == pgid` entry this
+/// check excludes, so a positive answer proves the group is still
+/// the detached-grandchild group we spawned. Conservative `false`
+/// everywhere else (no second signal).
+#[cfg(target_os = "linux")]
+fn group_has_surviving_member(pgid: i32) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        if pid == pgid {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(close) = stat.rfind(')') else {
+            continue;
+        };
+        let mut fields = stat[close + 1..].split_whitespace();
+        let _state = fields.next();
+        let _ppid = fields.next();
+        if fields.next().and_then(|pgrp| pgrp.parse::<i32>().ok()) == Some(pgid) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+fn group_has_surviving_member(_pgid: i32) -> bool {
+    false
+}
+
 #[cfg(windows)]
 fn windows_taskkill(pid: i32, force: bool) {
     let mut cmd = std::process::Command::new("taskkill");
@@ -461,8 +507,13 @@ async fn drain_handle(
     }
     // A pipe may still be held by a detached grandchild: kill the
     // group once more, give the reader a second grace window, then
-    // abort the handle rather than hang forever.
-    if let Some(pid) = pid {
+    // abort the handle rather than hang forever. The reaped leader's
+    // pid may already have been recycled as an unrelated process-
+    // group leader (TOOLS-17), so the second signal fires only when
+    // a surviving non-leader member proves the group is still ours.
+    if let Some(pid) = pid
+        && group_has_surviving_member(pid)
+    {
         kill_tree(pid);
     }
     if let Ok(Ok(buf)) = tokio::time::timeout(READ_DRAIN_GRACE, &mut handle).await {
@@ -547,4 +598,47 @@ pub async fn run_capped(
 pub fn create_private_temp_dir_mapped(prefix: &str, context: &str) -> Result<PathBuf> {
     create_private_temp_dir(prefix)
         .map_err(|e| PrimeCortexError::Tool(format!("{context}: create workdir: {e}")))
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn group_member_check_survives_leader_reap() {
+        // Leader spawns a detached grandchild in its own group,
+        // then exits; the check must still see the group (so the
+        // drain path may signal it) and stop seeing it once the
+        // grandchild is gone (TOOLS-17).
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg("sleep 30 &")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = spawn_grouped(&mut cmd).expect("spawn grouped sh");
+        let pid = i32::try_from(child.id().expect("child pid")).expect("pid fits");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            group_has_surviving_member(pid),
+            "grandchild sleep must register as a surviving group member"
+        );
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        assert!(
+            group_has_surviving_member(pid),
+            "member check must hold after the leader is reaped"
+        );
+        kill_tree(pid);
+        let mut gone = false;
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if !group_has_surviving_member(pid) {
+                gone = true;
+                break;
+            }
+        }
+        assert!(gone, "group must be gone after kill_tree cleanup");
+    }
 }
