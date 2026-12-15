@@ -157,6 +157,9 @@ pub struct SkillRegistry {
     layers: BTreeMap<String, SkillLayer>,
     /// Backing skill folder path (when loaded from `<dir>/<slug>/SKILL.md`) for on-demand subfiles.
     skill_dirs: BTreeMap<String, PathBuf>,
+    /// Backing SKILL.md file path per skill (folder or flat file),
+    /// for binding eval evidence to the exact bytes evaluated.
+    skill_files: BTreeMap<String, PathBuf>,
     /// Files skipped at load time (unreadable / unparseable /
     /// duplicate name), one human-readable warning each. A broken
     /// SKILL.md no longer kills the whole registry (or, silently,
@@ -260,6 +263,7 @@ impl SkillRegistry {
             }
             let name = doc.name.clone();
             reg.insert(doc);
+            reg.skill_files.insert(name.clone(), file.clone());
             reg.layers.insert(name.clone(), SkillLayer::Personal);
             if file.file_name().is_some_and(|n| n == "SKILL.md")
                 && let Some(parent) = file.parent()
@@ -313,7 +317,10 @@ impl SkillRegistry {
                 combined.docs.insert(name.clone(), doc);
                 combined.layers.insert(name.clone(), layer);
                 if let Some(sd) = sub.skill_dirs.get(&name) {
-                    combined.skill_dirs.insert(name, sd.clone());
+                    combined.skill_dirs.insert(name.clone(), sd.clone());
+                }
+                if let Some(sf) = sub.skill_files.get(&name) {
+                    combined.skill_files.insert(name.clone(), sf.clone());
                 }
             }
         }
@@ -433,11 +440,24 @@ impl SkillRegistry {
     /// on-disk promotion trust gate lives in `format::parse` /
     /// [`SkillRegistry::load_dir`] and [`SkillRegistry::save`].
     pub fn insert(&mut self, doc: SkillDocument) {
+        // An in-memory insert replaces any disk-backed document;
+        // drop its stale file path so `file_path` never binds eval
+        // evidence to bytes that are no longer the loaded skill.
+        self.skill_files.remove(&doc.name);
         self.docs.insert(doc.name.clone(), doc);
+    }
+
+    /// Backing SKILL.md file path for one skill, when it was loaded
+    /// from disk (or saved through this registry). `None` for
+    /// in-memory-only documents from [`Self::insert`].
+    #[must_use]
+    pub fn file_path(&self, name: &str) -> Option<PathBuf> {
+        self.skill_files.get(name).cloned()
     }
 
     /// Remove a skill document by name.
     pub fn remove(&mut self, name: &str) -> Option<SkillDocument> {
+        self.skill_files.remove(name);
         self.docs.remove(name)
     }
 
@@ -507,6 +527,7 @@ impl SkillRegistry {
         let file = folder.join("SKILL.md");
         write_atomic_locked(&folder, &file, render(&stored).as_bytes())?;
         self.skill_dirs.insert(stored.name.clone(), folder);
+        self.skill_files.insert(stored.name.clone(), file.clone());
         self.docs.insert(stored.name.clone(), stored);
         Ok(file)
     }
@@ -1368,6 +1389,37 @@ mod tests {
         let reg = SkillRegistry::load_dir(&dir).expect("load");
         assert_eq!(reg.len(), 2);
         assert!(reg.names().contains(&"fix-flaky-tests".to_owned()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_path_tracks_disk_backed_skills_only() {
+        let dir = temp_dir("filepath");
+        let folder = dir.join("on-disk");
+        std::fs::create_dir_all(&folder).expect("mkdir");
+        std::fs::write(
+            folder.join("SKILL.md"),
+            render(&doc(
+                "on-disk",
+                "on disk helper",
+                &["disk"],
+                SkillStatus::Candidate,
+            )),
+        )
+        .expect("write");
+        let mut reg = SkillRegistry::load_dir(&dir).expect("load");
+        assert_eq!(
+            reg.file_path("on-disk"),
+            Some(folder.join("SKILL.md")),
+            "loaded skill binds to its file bytes"
+        );
+        reg.insert(doc(
+            "memory-only",
+            "memory helper",
+            &["memory"],
+            SkillStatus::Candidate,
+        ));
+        assert_eq!(reg.file_path("memory-only"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

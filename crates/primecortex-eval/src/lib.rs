@@ -50,7 +50,10 @@ pub use rank_eval::{
     FIXTURE_NOW, RankExpectation, RankOutcome, fixture_entries, rank_expectations, run_rank_eval,
     run_rank_eval_on,
 };
-pub use recorded::{EvalRunRecord, eval_runs_dir, load_eval_run, record_eval_run};
+pub use recorded::{
+    EvalRunRecord, SkillBinding, check_skill_promotion, eval_runs_dir, load_eval_run,
+    record_eval_run, record_skill_eval_run, skill_sha256,
+};
 pub use scenario::{
     ArtifactCheck, ArtifactScenario, CheckResult, FakeScript, FakeToolCall, FixtureFile, Scenario,
     ScenarioKind, Split, TraceInfo, collect_glob_matches, evaluate_check, fingerprint, glob_match,
