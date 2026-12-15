@@ -20,6 +20,7 @@ pub mod cards;
 pub mod config;
 pub mod gateway;
 pub mod guard;
+pub mod loop_engine;
 pub mod run;
 pub mod state;
 pub mod store;
@@ -28,6 +29,10 @@ pub mod triggers;
 pub use config::{ProactiveState, compute_state_hash, current_utc_day};
 pub use gateway::deliver_card_to_gateways;
 pub use guard::{build_proactive_readonly_registry, is_proactive_read_only_tool};
+pub use loop_engine::{
+    AUTO_PAUSE_NO_ACCEPT_RUNS, AUTO_PAUSE_REASON, DEEP_RESERVE_TOKENS, ProactiveRunRequest,
+    ProactiveRunner, ProactiveRunnerOutcome, SCAN_RESERVE_TOKENS, run_responsibility_check,
+};
 pub use run::{ProactiveRunOutcome, ProactiveRunRecord, ProactiveRunTrigger};
 pub use state::{
     ActionCard, ActionCardStatus, CardSource, IgnoredPatternKind, IgnoredPatternRow,
@@ -36,5 +41,7 @@ pub use state::{
 };
 pub use store::ProactiveStore;
 
+#[cfg(test)]
+mod loop_tests;
 #[cfg(test)]
 mod tests;

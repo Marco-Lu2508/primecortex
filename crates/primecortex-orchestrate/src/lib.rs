@@ -62,11 +62,13 @@ pub use proactive::triggers::{
     due_responsibilities, enqueue_event_check, in_quiet_hours, next_due_unix, responsibility_due,
 };
 pub use proactive::{
-    ActionCard, ActionCardStatus, CardSource, IgnoredPatternKind, IgnoredPatternRow,
-    PROACTIVE_FILE_NAME, ProactiveGatewayTarget, ProactivePriority, ProactiveRunOutcome,
-    ProactiveRunRecord, ProactiveRunTrigger, ProactiveState, ProactiveStore,
-    StandingResponsibility, build_proactive_readonly_registry, compute_state_hash,
-    deliver_card_to_gateways, is_proactive_read_only_tool,
+    AUTO_PAUSE_NO_ACCEPT_RUNS, AUTO_PAUSE_REASON, ActionCard, ActionCardStatus, CardSource,
+    DEEP_RESERVE_TOKENS, IgnoredPatternKind, IgnoredPatternRow, PROACTIVE_FILE_NAME,
+    ProactiveGatewayTarget, ProactivePriority, ProactiveRunOutcome, ProactiveRunRecord,
+    ProactiveRunRequest, ProactiveRunTrigger, ProactiveRunner, ProactiveRunnerOutcome,
+    ProactiveState, ProactiveStore, SCAN_RESERVE_TOKENS, StandingResponsibility,
+    build_proactive_readonly_registry, compute_state_hash, deliver_card_to_gateways,
+    is_proactive_read_only_tool, run_responsibility_check,
 };
 pub use rlm_bridge::{
     DEFAULT_RLM_SPAWN_TIMEOUT, MAX_RLM_DEPTH, OrchestratedRlmBridge, rlm_session_depth,

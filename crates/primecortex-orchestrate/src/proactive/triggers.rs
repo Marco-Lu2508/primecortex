@@ -188,7 +188,6 @@ pub fn enqueue_event_check(store: &ProactiveStore, responsibility_id: &str) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone as _;
 
     fn ts(y: i32, m: u32, d: u32, h: u32, mi: u32, s: u32) -> i64 {
         Utc.with_ymd_and_hms(y, m, d, h, mi, s)
