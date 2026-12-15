@@ -18,6 +18,7 @@ pub mod promotion;
 pub mod rank_eval;
 pub mod recorded;
 pub mod scenario;
+pub mod skill_bench;
 pub mod specificity;
 pub mod suite;
 pub mod taskbank;
@@ -59,6 +60,7 @@ pub use scenario::{
     ScenarioKind, Split, TraceInfo, collect_glob_matches, evaluate_check, fingerprint, glob_match,
     max_consecutive_repeat, safe_join, walk_relative_files,
 };
+pub use skill_bench::{SkillBenchReport, provider_mode_for_slug, run_skill_bench};
 pub use specificity::{LessonAuditRow, SpecificityGateSummary, evaluate_lesson_specificity_batch};
 pub use suite::{
     ArmEfficiency, PilotArm, RecordEfficiency, SeedObservation, SuiteOpts, SuiteReport, SuiteTask,
