@@ -111,20 +111,24 @@ async fn consent_policy_real_chromium_fixtures() {
         }
     });
     let base = format!("http://{addr}");
-    web_browser_open(
+    // Production opt-in: allowlist exactly this fixture server's
+    // origin for the session, so every guard layer (filtering
+    // proxy, CDP Fetch verdict) lets the loopback pages load.
+    // No global flag flip — the flag setter stays for the
+    // in-process seams that still need it.
+    let fixture_allowlist =
+        Arc::new(PrivateOriginAllowlist::from_origin(&base).expect("fixture origin allowlist"));
+    web_browser_open_with(
         "consent-fixture",
         Some(&format!("{base}/a")),
         None,
         1280,
         800,
+        fixture_allowlist,
     )
     .await
     .expect("open shared chromium");
     let arc = lookup_web_browser("consent-fixture").expect("lookup fixture session");
-    {
-        let sess = arc.lock().await;
-        sess.set_allow_private_fetch(true);
-    }
     // (path, label a RejectOnly click may produce; "" = none)
     let cases: [(&str, &str); 4] = [
         ("/a", ""),
