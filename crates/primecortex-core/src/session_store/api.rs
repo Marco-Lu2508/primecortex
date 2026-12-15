@@ -2,7 +2,7 @@
 
 use primecortex_db::db::Tx;
 use primecortex_db::{Db, Durability, FtsDef, IndexDef, Key, Options, TableDef};
-use primecortex_types::{Message, PrimeCortexError, Result, SessionId};
+use primecortex_types::{Message, PrimeCortexError, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -224,6 +224,11 @@ impl SessionStore {
         })
     }
 
+    /// Legacy file path for file-backed stores (`None` = ephemeral).
+    pub fn legacy_path(&self) -> Option<&Path> {
+        self.legacy_path.as_deref()
+    }
+
     /// The underlying CortexDB handle (crate-internal sharing).
     pub(crate) fn db_handle(&self) -> &Db {
         &self.db
@@ -239,12 +244,5 @@ impl SessionStore {
         };
         let messages = read_messages(&self.db, session_id)?;
         Ok((meta.session, messages))
-    }
-
-    /// Session id parsed from its string form (stored ids are UUIDs).
-    pub(crate) fn parse_id(session_id: &str) -> Result<SessionId> {
-        session_id
-            .parse::<SessionId>()
-            .map_err(|_| PrimeCortexError::Storage("corrupt stored session_id".to_owned()))
     }
 }

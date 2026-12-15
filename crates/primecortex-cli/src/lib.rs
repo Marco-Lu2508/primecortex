@@ -421,16 +421,6 @@ impl PersistedJob {
         self.runs = runs;
         self
     }
-
-    fn from_job_with_runs(job: &Job, runs: &[primecortex_orchestrate::RunRecord]) -> Self {
-        let mut row = Self::from_job(job);
-        row.runs = runs.iter().map(PersistedRun::from_record).collect();
-        if let Some(last) = runs.last() {
-            row.last_run = Some(last.started_at.to_rfc3339());
-            row.status = Some(outcome_label(last.outcome).to_owned());
-        }
-        row
-    }
 }
 
 fn outcome_label(outcome: primecortex_orchestrate::RunOutcomeKind) -> &'static str {
@@ -2037,8 +2027,6 @@ mod heartbeat_tests {
 mod schedule_store_tests {
     use super::*;
     use primecortex_orchestrate::schedule::registry::{JobPayload, JobState};
-    use std::sync::Arc;
-
     fn test_job(id: &str) -> Job {
         let schedule = primecortex_orchestrate::CronSchedule::parse("0 9 * * *").expect("cron");
         let tz = primecortex_orchestrate::schedule::cron::parse_zone("UTC").expect("zone");

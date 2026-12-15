@@ -169,7 +169,7 @@ pub(crate) fn apply_graph_and_contradictions(
         .map(|s| (s.entry.id.to_string(), s.score.text.max(s.score.total)))
         .collect();
     let mut bonuses: HashMap<String, f32> = HashMap::new();
-    let mut consider =
+    let consider =
         |neighbour: &str, weight: f32, relevance: f32, bonuses: &mut HashMap<String, f32>| {
             let bonus = weight.clamp(0.0, 1.0) * relevance;
             let slot = bonuses.entry(neighbour.to_owned()).or_insert(0.0);

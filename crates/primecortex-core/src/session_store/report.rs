@@ -2,7 +2,6 @@
 
 use super::holdout::*;
 use super::power::{holdout_decision, holdout_power_check};
-use std::collections::HashSet;
 
 /// Result of [`holdout_report`] (Opus Runde 6 Q4 primary/secondary
 /// metrics, purely read-side).
@@ -55,7 +54,6 @@ pub struct HoldoutReport {
 /// [`HoldoutReport::decision_hint`]. Rates/counts above are
 /// unchanged — this only ADDS fields.
 #[must_use]
-
 pub fn holdout_report(sessions: &[HoldoutSessionInput]) -> HoldoutReport {
     use std::collections::HashSet;
     /// Per-arm accumulators (all rates stay local until the end —

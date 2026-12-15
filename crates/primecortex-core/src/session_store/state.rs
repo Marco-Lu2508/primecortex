@@ -103,7 +103,6 @@ pub struct LedgerEntry {
 /// store (memory entries, playbook bullets, skill registry,
 /// reflections table). Coarse on purpose: the stores do not record
 /// per-item generation origin yet (see [`TurnInjection`]).
-
 pub const INJECTION_PROVENANCE_STORE: &str = "store";
 /// Provenance of a holdout shadow row (Opus Runde 6 Q4): a lesson the
 /// holdout arm retrieved but deliberately did NOT inject —

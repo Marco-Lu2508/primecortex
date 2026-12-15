@@ -30,6 +30,7 @@ pub mod ledger;
 pub mod ledger_ops;
 pub mod legacy;
 pub mod migrate;
+pub mod migrate_verify;
 pub mod power;
 pub mod reflections;
 pub mod report;

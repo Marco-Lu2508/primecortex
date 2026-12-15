@@ -1,15 +1,13 @@
 //! Memory-store tests (moved from the pre-split single file).
 
+#[allow(clippy::module_inception)]
 mod tests {
-    use super::super::state::{FILE_HEADER, StoredMemoryEntry};
     use super::super::*;
     use crate::graph::RelationKind;
     use crate::rank::RankWeights;
     use crate::rank::{FusionMode, RecallQuery};
     use primecortex_provider::embeddings::Embedder as _;
     use primecortex_types::{MemoryEntry, MemoryKind};
-    use std::collections::BTreeMap;
-    use std::path::Path;
 
     const NOW: i64 = 1_700_000_000;
     const DAY: i64 = 24 * 3600;
@@ -718,14 +716,10 @@ mod tests {
 
 #[cfg(test)]
 mod graph_recall_tests {
-    use super::super::state::{FILE_HEADER, StoredMemoryEntry};
     use super::super::*;
     use crate::graph::RelationKind;
-    use crate::rank::{FusionMode, RecallQuery};
-    use primecortex_provider::embeddings::Embedder as _;
+    use crate::rank::RecallQuery;
     use primecortex_types::{MemoryEntry, MemoryKind};
-    use std::collections::BTreeMap;
-    use std::path::Path;
 
     const NOW: i64 = 1_700_000_000;
     const DAY: i64 = 24 * 3600;
@@ -917,13 +911,11 @@ mod graph_recall_tests {
 
 #[cfg(test)]
 mod v2_tests {
-    use super::super::state::{FILE_HEADER, StoredMemoryEntry};
+    use super::super::state::{FILE_HEADER, MemoryDbState, StoredMemoryEntry};
     use super::super::*;
     use crate::graph::RelationKind;
     use crate::rank::{FusionMode, RecallQuery};
-    use primecortex_provider::embeddings::Embedder as _;
     use primecortex_types::{MemoryEntry, MemoryKind};
-    use std::collections::BTreeMap;
     use std::path::Path;
 
     const NOW: i64 = 1_700_000_000;

@@ -4,7 +4,7 @@ use primecortex_types::{Message, PrimeCortexError, Result, Session, SessionId, S
 
 use super::api::{
     SessionStore, T_INJECTIONS, T_MESSAGES, T_META, T_REFLECTIONS, T_WIRE, db_err, message_key,
-    meta_key, read_meta, session_prefix, write_tx,
+    meta_key, session_prefix, write_tx,
 };
 use super::state::StoredSessionMeta;
 
@@ -160,7 +160,7 @@ impl SessionStore {
             tx.put(T_WIRE, wire.as_bytes(), id.as_bytes())
                 .map_err(db_err)?;
             Ok(())
-        });
+        })?;
         Ok(session)
     }
 
@@ -203,7 +203,7 @@ impl SessionStore {
             tx.put_json(T_META, &meta_key(&sid), &meta)
                 .map_err(db_err)?;
             Ok(())
-        });
+        })?;
         let (session, _) = self.load(id)?;
         Ok(session)
     }

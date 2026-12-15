@@ -1,7 +1,5 @@
 //! Production-holdout types and the repeat-mistake report (pure).
 
-use super::power::{holdout_decision, holdout_power_check};
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum HoldoutArm {
     /// Treatment arm: lessons inject normally.

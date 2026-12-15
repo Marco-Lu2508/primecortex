@@ -2,10 +2,7 @@
 //! legacy `PCMEM01` document shape kept for migration parsing.
 
 use crate::graph::{Relation, RelationKind};
-use crate::lessons::Lesson;
-use crate::rank::normalize_text;
 use primecortex_types::{MemoryEntry, MemoryKind};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Confidence gained when a duplicate upsert merges into an existing entry.
@@ -20,6 +17,7 @@ pub(crate) const CANDIDATE_CAP: usize = 500;
 pub(crate) const VECTOR_FLOOR: f32 = 0.35;
 /// On-disk file header: every persisted store file starts with these
 /// bytes followed by the JSON-serialized [`MemoryDbState`].
+#[cfg(test)]
 pub(crate) const FILE_HEADER: &[u8] = b"PCMEM01\n";
 
 /// One stored memory entry: the public entry plus the store-internal
@@ -175,8 +173,6 @@ impl MemoryDbState {
         before - self.entity_links.len()
     }
 }
-
-/// Identity of the on-disk file as last loaded/flushed by this instance,
 
 pub(crate) fn kind_str(k: MemoryKind) -> &'static str {
     match k {

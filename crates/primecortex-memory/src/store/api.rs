@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::migrate;
-pub(crate) use super::state::{DEDUP_BOOST, REINFORCE_STEP};
 use super::state::{StoredEntityLink, StoredMemoryEntry, StoredRelation, kind_str};
 
 /// Entries table.
@@ -263,9 +262,8 @@ impl MemoryStore {
         &self.db
     }
 
-    /// Deep-clone handle for sibling modules that run their own
-    /// transactions (lessons).
-    pub(crate) fn db_clone(&self) -> Db {
-        self.db.clone()
+    /// Legacy file path for file-backed stores (`None` = ephemeral).
+    pub fn legacy_path(&self) -> Option<&Path> {
+        self.legacy_path.as_deref()
     }
 }

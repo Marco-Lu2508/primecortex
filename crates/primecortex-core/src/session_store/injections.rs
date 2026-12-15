@@ -69,7 +69,7 @@ impl SessionStore {
             }
             put_counters_tx(tx, &counters)?;
             Ok(())
-        });
+        })?;
         Ok(count)
     }
 
@@ -111,7 +111,7 @@ impl SessionStore {
     /// The persisted holdout arm of one session (`None` = unassigned,
     /// unknown, or an unparseable stored label).
     pub fn holdout_arm(&self, session_id: &str) -> Result<Option<HoldoutArm>> {
-        let meta = super::api::read_meta(&self.db_handle(), session_id)?;
+        let meta = super::api::read_meta(self.db_handle(), session_id)?;
         Ok(meta
             .and_then(|m| m.holdout_arm)
             .as_deref()

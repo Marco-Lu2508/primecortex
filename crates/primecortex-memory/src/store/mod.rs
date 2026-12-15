@@ -15,6 +15,7 @@
 pub mod api;
 pub mod heal;
 pub mod migrate;
+pub mod migrate_verify;
 pub mod ops;
 pub mod queries;
 pub mod recall;
@@ -24,8 +25,6 @@ pub mod upsert;
 
 pub use api::MemoryStore;
 pub use state::{DEDUP_BOOST, REINFORCE_STEP};
-
-pub(crate) use state::{MemoryDbState, StoredEntityLink, StoredMemoryEntry, StoredRelation};
 
 #[cfg(test)]
 mod tests;

@@ -1,5 +1,6 @@
 //! Session-store tests (moved from the pre-split single file).
 
+#[allow(clippy::module_inception)]
 mod tests {
     use super::super::*;
     use primecortex_types::{ContentPart, Role};
@@ -329,7 +330,7 @@ mod tests {
 #[cfg(test)]
 mod goal_tests {
     use super::super::*;
-    use primecortex_types::{Message, PrimeCortexError, Role, Session};
+    use primecortex_types::{Message, Session};
 
     fn goal_session() -> Session {
         Session::new_draft("fake", "fake-model", "/tmp")
@@ -391,7 +392,7 @@ mod goal_tests {
 mod fts_tests {
     use super::super::*;
     use primecortex_types::ContentPart;
-    use primecortex_types::{Message, PrimeCortexError, Role, Session};
+    use primecortex_types::{Message, Role, Session};
 
     fn titled(title: &str) -> Session {
         let mut s = Session::new_draft("fake", "fake-model", "/tmp");
@@ -582,7 +583,7 @@ mod fts_tests {
 #[cfg(test)]
 mod ledger_tests {
     use super::super::*;
-    use primecortex_types::{Message, PrimeCortexError, Role, Session};
+    use primecortex_types::{Message, PrimeCortexError, Session};
 
     fn ledger_session() -> Session {
         Session::new_draft("fake", "fake-model", "/tmp")
@@ -884,7 +885,7 @@ mod ledger_tests {
 mod persistence_repair_tests {
     use super::super::*;
     use crate::reflect::{Reflection, ReflectionTrigger};
-    use primecortex_types::{Message, PrimeCortexError, Role, Session};
+    use primecortex_types::{Message, PrimeCortexError, Session};
 
     fn repair_session() -> Session {
         Session::new_draft("fake", "fake-model", "/tmp")
@@ -1278,7 +1279,6 @@ mod persistence_repair_tests {
         holdout_report(&sessions)
     }
 
-    #[test]
     #[test]
     fn holdout_power_check_r7_worked_example_and_high_zero_fraction() {
         // R7 worked example: 30% -> 15% needs ~120 eligible/arm

@@ -1771,7 +1771,7 @@ mod tests {
         // must not eat a just-migrated lesson (this test pins the
         // serde default, not retention).
         legacy.last_used_at = chrono::Utc::now().timestamp();
-        let state = crate::store::MemoryDbState {
+        let state = crate::store::state::MemoryDbState {
             lessons: [("lesson-old".to_owned(), legacy)].into_iter().collect(),
             ..Default::default()
         };
@@ -1854,7 +1854,7 @@ mod tests {
         let mut legacy: Lesson = serde_json::from_value(value).expect("old JSON parses");
         assert!(!legacy.provenance.sub_trajectory);
         legacy.last_used_at = chrono::Utc::now().timestamp();
-        let state = crate::store::MemoryDbState {
+        let state = crate::store::state::MemoryDbState {
             lessons: [("lesson-old27".to_owned(), legacy)].into_iter().collect(),
             ..Default::default()
         };

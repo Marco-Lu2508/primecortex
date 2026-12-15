@@ -89,7 +89,6 @@ impl SessionStore {
     /// Export one session's transcript, ledger effects, and injection events
     /// as an OpenTelemetry-compatible OTLP JSON `resourceSpans` document
     /// (Grok Bot OpenTelemetry export parity).
-
     pub fn export_otel_json(&self, id: SessionId) -> Result<serde_json::Value> {
         let (session, messages) = self.load(id)?;
         let ledger = self.ledger_entries(id, 500).unwrap_or_default();

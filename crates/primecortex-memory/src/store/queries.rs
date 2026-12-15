@@ -4,7 +4,6 @@ use primecortex_db::Key;
 use primecortex_types::{MemoryEntry, Result};
 
 use super::api::{MemoryStore, T_ENTRIES, T_RELATIONS, db_err, fetch_stored};
-use super::state::StoredRelation;
 use super::upsert::decode_relation;
 use crate::graph::{Relation, RelationKind};
 
@@ -24,7 +23,7 @@ impl MemoryStore {
         for (_, bytes) in rows {
             let rel = decode_relation(&bytes)?;
             if rel.entry_id == entry_id {
-                out.push(rel_to_relation(&rel));
+                out.push(rel.to_relation());
             }
         }
         Ok(out)
@@ -40,7 +39,7 @@ impl MemoryStore {
         for (_, bytes) in rows {
             let rel = decode_relation(&bytes)?;
             if rel.target_id == target_id {
-                out.push(rel_to_relation(&rel));
+                out.push(rel.to_relation());
             }
         }
         out.sort_by(|a, b| {
@@ -63,7 +62,7 @@ impl MemoryStore {
         for (_, bytes) in rows {
             let rel = decode_relation(&bytes)?;
             if rel.relation == wanted {
-                out.push(rel_to_relation(&rel));
+                out.push(rel.to_relation());
             }
         }
         out.sort_by(|a, b| {
@@ -129,14 +128,5 @@ impl MemoryStore {
     /// Whether the store is empty.
     pub fn is_empty(&self) -> Result<bool> {
         Ok(self.len()? == 0)
-    }
-}
-
-fn rel_to_relation(rel: &StoredRelation) -> Relation {
-    Relation {
-        entry_id: rel.entry_id.clone(),
-        relation: RelationKind::from_str_lossy(&rel.relation),
-        target_id: rel.target_id.clone(),
-        weight: rel.weight(),
     }
 }

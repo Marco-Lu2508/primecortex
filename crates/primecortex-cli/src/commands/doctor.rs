@@ -198,9 +198,10 @@ pub(crate) async fn cmd_doctor(args: &[String], online: bool) -> anyhow::Result<
         }
     );
     let schedule = dir.join(SCHEDULE_FILE_NAME);
+    let schedule_cdb = dir.join(SCHEDULE_DB_NAME);
     println!(
         "  schedule:   {}",
-        if schedule.exists() {
+        if schedule_cdb.exists() || schedule.exists() {
             "present"
         } else {
             "absent (no jobs persisted yet)"
