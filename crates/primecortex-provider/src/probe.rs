@@ -18,8 +18,9 @@
 //! decides what to do with the answer. Tests use loopback fixtures
 //! only; no real endpoint is ever contacted by the test suite.
 
+use crate::http_client::http_client_with_request_timeout;
+use crate::wire_error::status_error_internal;
 use primecortex_types::{PrimeCortexError, Result};
-use reqwest::Client;
 use std::time::Duration;
 
 /// Per-request timeout for a single probe call.
@@ -36,51 +37,48 @@ pub struct OllamaModelInfo {
     pub capabilities: Vec<String>,
 }
 
-fn probe_client() -> Result<Client> {
-    Client::builder()
-        .timeout(PROBE_TIMEOUT)
-        .build()
-        .map_err(|e| PrimeCortexError::Provider(format!("probe client: {e}")))
-}
-
-async fn status_error(resp: reqwest::Response, what: &str) -> PrimeCortexError {
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    PrimeCortexError::ProviderDetailed {
-        status: Some(status.as_u16()),
-        message: format!(
-            "{what} returned {status}: {}",
-            text.chars().take(300).collect::<String>()
-        ),
-    }
+fn probe_client() -> Result<reqwest::Client> {
+    // Shared builder (connect timeout + SSL_CERT_FILE, D12); the
+    // per-probe total bound is applied around each call below
+    // instead of as a client-wide total timeout.
+    http_client_with_request_timeout(Some(PROBE_TIMEOUT))
 }
 
 async fn get_json(
-    client: &Client,
+    client: &reqwest::Client,
     url: &str,
     api_key: &str,
     what: &str,
 ) -> Result<serde_json::Value> {
-    let mut req = client.get(url);
-    if !api_key.is_empty() {
-        req = req.bearer_auth(api_key);
+    let attempt = async {
+        let mut req = client.get(url);
+        if !api_key.is_empty() {
+            req = req.bearer_auth(api_key);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| PrimeCortexError::ProviderDetailed {
+                status: e.status().map(|s| s.as_u16()),
+                message: format!("{what} request failed: {e}"),
+            })?;
+        if !resp.status().is_success() {
+            return Err(status_error_internal(resp, what).await.into_prime());
+        }
+        resp.json()
+            .await
+            .map_err(|e| PrimeCortexError::ProviderDetailed {
+                status: Some(200),
+                message: format!("invalid {what} response: {e}"),
+            })
+    };
+    match tokio::time::timeout(PROBE_TIMEOUT, attempt).await {
+        Ok(result) => result,
+        Err(_) => Err(PrimeCortexError::ProviderDetailed {
+            status: None,
+            message: format!("{what} timed out after {PROBE_TIMEOUT:?}"),
+        }),
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| PrimeCortexError::ProviderDetailed {
-            status: e.status().map(|s| s.as_u16()),
-            message: format!("{what} request failed: {e}"),
-        })?;
-    if !resp.status().is_success() {
-        return Err(status_error(resp, what).await);
-    }
-    resp.json()
-        .await
-        .map_err(|e| PrimeCortexError::ProviderDetailed {
-            status: Some(200),
-            message: format!("invalid {what} response: {e}"),
-        })
 }
 
 /// Parse an OpenAI-compatible `GET /models` body into model ids,
@@ -151,13 +149,19 @@ pub async fn probe_ollama(base_url: &str) -> Result<Vec<OllamaModelInfo>> {
     for name in parse_ollama_tag_names(&tags) {
         let show_url = format!("{base}/api/show");
         let body = serde_json::json!({ "name": name });
-        let capabilities = match client.post(&show_url).json(&body).send().await {
-            Ok(resp) if resp.status().is_success() => match resp.json().await {
-                Ok(doc) => parse_ollama_capabilities(&doc),
-                Err(_) => Vec::new(),
-            },
-            _ => Vec::new(),
+        let show_attempt = async {
+            let resp = client.post(&show_url).json(&body).send().await;
+            match resp {
+                Ok(resp) if resp.status().is_success() => match resp.json().await {
+                    Ok(doc) => parse_ollama_capabilities(&doc),
+                    Err(_) => Vec::new(),
+                },
+                _ => Vec::new(),
+            }
         };
+        let capabilities: Vec<String> = tokio::time::timeout(PROBE_TIMEOUT, show_attempt)
+            .await
+            .unwrap_or_default();
         out.push(OllamaModelInfo { name, capabilities });
     }
     Ok(out)

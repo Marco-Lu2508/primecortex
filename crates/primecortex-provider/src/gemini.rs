@@ -17,20 +17,27 @@
 //! `CompletionRequest::response_format` and prompt-cache env settings
 //! are not sent (Gemini has no wire field mapping here; structured
 //! output would travel as `generationConfig.responseMimeType`/schema,
-//! which this transport deliberately does not invent), and
-//! `reasoning_effort` is not translated to a thinking budget. Function
+//! which this transport deliberately does not invent). `reasoning_effort`
+//! IS translated to a thinking config via the shared effort map
+//! (`effort.rs`): Gemini 3/4 `thinkingLevel`, Gemini 2.5
+//! `thinkingBudget`; unknown words error instead of downgrading. Function
 //! calls are emitted per streamed `functionCall` part; a server that
 //! splits one call's arguments across chunks would surface multiple
 //! partial calls rather than a merged one.
 
 use super::bedrock::percent_encode_path_segment;
-use super::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper, retry};
+use super::effort::{gemini_thinking_budget as effort_budget, gemini_thinking_level, parse_effort};
+use super::http_client::{ClientSlot, with_idle_timeout};
+use super::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper};
 use super::sse::{SseFrame, sse_frames};
-use super::{CompletionRequest, Provider, ProviderEvent, ToolCallRequest, canonical_finish_reason};
+use super::wire_error::{ProviderHttpError, retry_http, status_error_internal};
+use super::{
+    CompletionRequest, Provider, ProviderEvent, ToolCallRequest, canonical_finish_reason,
+    env_nonempty,
+};
 use async_trait::async_trait;
 use futures::stream::{self, Stream, StreamExt};
 use primecortex_types::{ContentPart, Message, PrimeCortexError, Result, Role};
-use reqwest::{Client, StatusCode};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -40,7 +47,7 @@ pub const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1
 pub const DEFAULT_MODEL: &str = "gemini-2.0-flash";
 
 /// Config for a Gemini endpoint.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GeminiConfig {
     /// Base URL without trailing slash
     /// (default [`DEFAULT_BASE_URL`]).
@@ -64,6 +71,18 @@ impl Default for GeminiConfig {
             slug: "gemini".to_owned(),
             retry: RetryConfig::default(),
         }
+    }
+}
+
+impl std::fmt::Debug for GeminiConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeminiConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &super::redacted_debug(&self.api_key))
+            .field("model", &self.model)
+            .field("slug", &self.slug)
+            .field("retry", &self.retry)
+            .finish()
     }
 }
 
@@ -99,10 +118,6 @@ impl GeminiConfig {
     }
 }
 
-fn env_nonempty(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.is_empty())
-}
-
 /// `GEMINI_API_KEY` wins over the `PRIMECORTEX_`-prefixed fallback;
 /// empty when neither is set.
 fn api_key_from(primary: Option<String>, fallback: Option<String>) -> String {
@@ -112,7 +127,7 @@ fn api_key_from(primary: Option<String>, fallback: Option<String>) -> String {
 /// Streaming Gemini provider.
 pub struct GeminiProvider {
     cfg: GeminiConfig,
-    client: Client,
+    client: ClientSlot,
     sleeper: Arc<dyn Sleeper>,
     jitter: Arc<dyn JitterSource>,
 }
@@ -131,20 +146,7 @@ impl GeminiProvider {
         sleeper: Arc<dyn Sleeper>,
         jitter: Arc<dyn JitterSource>,
     ) -> Self {
-        let mut builder = Client::builder();
-        if let Some(timeout) = cfg.retry.request_timeout {
-            builder = builder.timeout(timeout);
-        }
-        // Supplemental CA bundle via SSL_CERT_FILE, as on the
-        // OpenAI-compatible wire (rustls does not read it by itself).
-        if let Ok(ca) = std::env::var("SSL_CERT_FILE")
-            && !ca.trim().is_empty()
-            && let Ok(pem) = std::fs::read(&ca)
-            && let Ok(cert) = reqwest::Certificate::from_pem(&pem)
-        {
-            builder = builder.add_root_certificate(cert);
-        }
-        let client = builder.build().unwrap_or_else(|_| Client::new());
+        let client = ClientSlot::from_retry_config(&cfg.retry);
         Self {
             cfg,
             client,
@@ -153,7 +155,7 @@ impl GeminiProvider {
         }
     }
 
-    fn build_body(&self, req: &CompletionRequest) -> serde_json::Value {
+    fn build_body(&self, req: &CompletionRequest) -> Result<serde_json::Value> {
         let mut contents: Vec<serde_json::Value> = Vec::new();
         let mut system_text = req.system.clone();
         for m in &req.messages {
@@ -196,17 +198,25 @@ impl GeminiProvider {
         if let Some(max) = req.max_tokens {
             gen_cfg.insert("maxOutputTokens".to_owned(), serde_json::json!(max));
         }
-        if let Some(tc) = gemini_thinking_config(&self.cfg.model, &req.reasoning_effort) {
+        if let Some(tc) = gemini_thinking_config(&self.cfg.model, &req.reasoning_effort)? {
             gen_cfg.insert("thinkingConfig".to_owned(), tc);
         }
         if !gen_cfg.is_empty() {
             body["generationConfig"] = serde_json::Value::Object(gen_cfg);
         }
-        body
+        Ok(body)
     }
 
-    async fn post_once(&self, url: &str, body: &serde_json::Value) -> Result<reqwest::Response> {
-        let mut send = self.client.post(url);
+    async fn post_once(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+    ) -> std::result::Result<reqwest::Response, ProviderHttpError> {
+        let client = self
+            .client
+            .clone_client()
+            .map_err(|e| ProviderHttpError::new(None, e.to_string()))?;
+        let mut send = client.post(url);
         if !self.cfg.api_key.is_empty() {
             send = send.header("x-goog-api-key", &self.cfg.api_key);
         }
@@ -215,22 +225,23 @@ impl GeminiProvider {
             Some(timeout) => match tokio::time::timeout(timeout, send).await {
                 Ok(r) => r,
                 Err(_) => {
-                    return Err(PrimeCortexError::ProviderDetailed {
-                        status: None,
-                        message: format!("request timed out after {timeout:?}"),
-                    });
+                    return Err(ProviderHttpError::new(
+                        None,
+                        format!("request timed out after {timeout:?}"),
+                    ));
                 }
             },
             None => send.await,
         }
-        .map_err(|e| PrimeCortexError::ProviderDetailed {
+        .map_err(|e| ProviderHttpError {
             status: e.status().map(|s| s.as_u16()),
             message: format!("request failed: {e}"),
+            retry_after: None,
         })?;
         if resp.status().is_success() {
             Ok(resp)
         } else {
-            Err(status_error(resp).await)
+            Err(status_error_internal(resp, "provider").await)
         }
     }
 }
@@ -260,63 +271,40 @@ pub(crate) fn is_gemini_3_or_newer(model: &str) -> bool {
 ///
 /// - Gemini 3/4+: uses `thinkingLevel` (`minimal` | `low` | `medium` | `high`) + `includeThoughts`.
 /// - Gemini 2.5 (fallback): uses `thinkingBudget` tokens.
-#[must_use]
-pub(crate) fn gemini_thinking_config(model: &str, effort: &str) -> Option<serde_json::Value> {
-    let e = effort.trim().to_ascii_lowercase();
-    if e.is_empty() {
-        return None;
+/// - Empty effort: `Ok(None)` (provider default). Explicit
+///   `none`/`off`: thinking disabled (`thinkingBudget: 0` on 2.5,
+///   `thinkingLevel: minimal` without thoughts on 3+). Unknown
+///   words: `Err` (D4 — never a silent downgrade to medium).
+pub(crate) fn gemini_thinking_config(
+    model: &str,
+    effort: &str,
+) -> Result<Option<serde_json::Value>> {
+    let word = effort.trim().to_ascii_lowercase();
+    if word.is_empty() {
+        return Ok(None);
     }
-    if is_gemini_3_or_newer(model) {
-        let (level, include_thoughts) = match e.as_str() {
-            "none" | "off" => ("minimal", false),
-            "minimal" => ("minimal", true),
-            "low" => ("low", true),
-            "medium" | "standard" => ("medium", true),
-            "high" | "xhigh" | "max" | "on" => ("high", true),
-            _ => ("medium", true),
-        };
-        let mut tc = serde_json::json!({ "thinkingLevel": level });
-        if include_thoughts {
-            tc["includeThoughts"] = serde_json::json!(true);
-        }
-        return Some(tc);
+    let newer = is_gemini_3_or_newer(model);
+    if word == "none" || word == "off" {
+        return Ok(Some(if newer {
+            serde_json::json!({ "thinkingLevel": "minimal" })
+        } else {
+            serde_json::json!({ "thinkingBudget": 0 })
+        }));
     }
-    let budget = gemini_thinking_budget(&e)?;
+    let Some(level) = parse_effort(effort)? else {
+        return Ok(None);
+    };
+    if newer {
+        let mut tc = serde_json::json!({ "thinkingLevel": gemini_thinking_level(level) });
+        tc["includeThoughts"] = serde_json::json!(true);
+        return Ok(Some(tc));
+    }
+    let budget = effort_budget(level);
     let mut tc = serde_json::json!({ "thinkingBudget": budget });
     if budget > 0 {
         tc["includeThoughts"] = serde_json::json!(true);
     }
-    Some(tc)
-}
-
-/// Map a normalized `reasoning_effort` label into Gemini 2.5 `thinkingBudget` tokens.
-/// Returns `None` when empty (provider default); `Some(0)` when explicitly `off`/`none`.
-fn gemini_thinking_budget(effort: &str) -> Option<u32> {
-    let e = effort.trim().to_ascii_lowercase();
-    if e.is_empty() {
-        return None;
-    }
-    match e.as_str() {
-        "none" | "off" => Some(0),
-        "minimal" | "low" => Some(2_048),
-        "medium" | "standard" => Some(8_192),
-        "high" | "on" => Some(16_384),
-        "xhigh" | "max" => Some(24_576),
-        _ => Some(8_192),
-    }
-}
-
-/// Map a non-2xx response to `ProviderDetailed` (status + body excerpt).
-async fn status_error(resp: reqwest::Response) -> PrimeCortexError {
-    let status: StatusCode = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    PrimeCortexError::ProviderDetailed {
-        status: Some(status.as_u16()),
-        message: format!(
-            "provider returned {status}: {}",
-            text.chars().take(300).collect::<String>()
-        ),
-    }
+    Ok(Some(tc))
 }
 
 /// Gemini `args`/tool-result payloads must be JSON objects (Struct);
@@ -533,7 +521,17 @@ fn parse_chunk(payload: &serde_json::Value, state: &mut GeminiState) -> Vec<Resu
         events.push(Ok(ProviderEvent::Done {
             finish_reason: canonical_finish_reason(finish),
             prompt_tokens: usage_u32(usage, "promptTokenCount"),
-            completion_tokens: usage_u32(usage, "candidatesTokenCount"),
+            // D10: thought tokens are output tokens too; ignoring
+            // thoughtsTokenCount undercounts completion usage.
+            completion_tokens: match (
+                usage_u32(usage, "candidatesTokenCount"),
+                usage_u32(usage, "thoughtsTokenCount"),
+            ) {
+                (Some(c), Some(t)) => Some(c.saturating_add(t)),
+                (Some(c), None) => Some(c),
+                (None, Some(t)) => Some(t),
+                (None, None) => None,
+            },
         }));
     }
     events
@@ -612,14 +610,17 @@ impl Provider for GeminiProvider {
             ));
         }
         let url = self.cfg.endpoint_url();
-        let body = self.build_body(&req);
-        let resp = retry(&self.cfg.retry, &self.sleeper, &self.jitter, |_attempt| {
+        let body = self.build_body(&req)?;
+        let resp = retry_http(&self.cfg.retry, &self.sleeper, &self.jitter, |_attempt| {
             let body = body.clone();
             let url = url.clone();
             async move { self.post_once(&url, &body).await }
         })
         .await?;
-        Ok(events_stream(sse_frames(resp.bytes_stream())))
+        Ok(events_stream(sse_frames(with_idle_timeout(
+            resp.bytes_stream(),
+            self.cfg.retry.idle_timeout,
+        ))))
     }
 
     /// Live discovery of all models available to the configured Gemini API key (`GET /models`).
@@ -629,43 +630,60 @@ impl Provider for GeminiProvider {
                 "gemini api key missing for live discovery".to_owned(),
             ));
         }
-        let url = format!(
-            "{}/models?pageSize=200",
-            self.cfg.base_url.trim_end_matches('/')
-        );
-        let resp = self
-            .client
-            .get(&url)
-            .header("x-goog-api-key", &self.cfg.api_key)
-            .send()
-            .await
-            .map_err(|e| PrimeCortexError::Provider(format!("gemini list_models: {e}")))?;
-        if !resp.status().is_success() {
-            return Err(PrimeCortexError::Provider(format!(
-                "gemini list_models HTTP {}",
-                resp.status().as_u16()
-            )));
-        }
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| PrimeCortexError::Provider(format!("gemini list_models json: {e}")))?;
+        let client = self.client.clone_client()?;
+        let base = self.cfg.base_url.trim_end_matches('/').to_owned();
         let mut out = Vec::new();
-        for item in body
-            .get("models")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default()
-        {
-            let raw = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let id = raw.strip_prefix("models/").unwrap_or(raw).trim().to_owned();
-            if id.is_empty() {
-                continue;
+        // D19: follow nextPageToken pagination (bounded so a
+        // looping server cannot spin discovery forever).
+        let mut page_token: Option<String> = None;
+        for _page in 0..20 {
+            let url = match &page_token {
+                Some(token) => format!(
+                    "{base}/models?pageSize=200&pageToken={}",
+                    percent_encode_path_segment(token)
+                ),
+                None => format!("{base}/models?pageSize=200"),
+            };
+            let resp = client
+                .get(&url)
+                .header("x-goog-api-key", &self.cfg.api_key)
+                .send()
+                .await
+                .map_err(|e| PrimeCortexError::Provider(format!("gemini list_models: {e}")))?;
+            if !resp.status().is_success() {
+                let status = resp.status().as_u16();
+                return Err(PrimeCortexError::Provider(format!(
+                    "gemini list_models HTTP {status}"
+                )));
             }
-            out.push(crate::ModelInfo {
-                id,
-                owned_by: Some("google".to_owned()),
-            });
+            let body: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| PrimeCortexError::Provider(format!("gemini list_models json: {e}")))?;
+            for item in body
+                .get("models")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default()
+            {
+                let raw = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let id = raw.strip_prefix("models/").unwrap_or(raw).trim().to_owned();
+                if id.is_empty() {
+                    continue;
+                }
+                out.push(crate::ModelInfo {
+                    id,
+                    owned_by: Some("google".to_owned()),
+                });
+            }
+            page_token = body
+                .get("nextPageToken")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            if page_token.is_none() {
+                break;
+            }
         }
         Ok(out)
     }
@@ -772,7 +790,7 @@ mod tests {
     #[test]
     fn build_body_uses_gemini_shape() {
         let p = test_provider("http://127.0.0.1:9/v1beta".into());
-        let body = p.build_body(&sample_req());
+        let body = p.build_body(&sample_req()).expect("body");
         assert_eq!(
             body["systemInstruction"]["parts"][0]["text"],
             serde_json::json!("SYS")
@@ -961,5 +979,36 @@ mod tests {
             matches!(&err, PrimeCortexError::Provider(m) if m.contains("GEMINI_API_KEY")),
             "got {err:?}"
         );
+    }
+
+    #[test]
+    fn thoughts_tokens_count_toward_completion() {
+        // D10 regression: candidatesTokenCount 10 + thoughts 5 = 15.
+        let mut state = GeminiState::default();
+        let payload: serde_json::Value = serde_json::from_str(
+            r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":10,"thoughtsTokenCount":5}}"#,
+        )
+        .expect("json");
+        let evts = parse_chunk(&payload, &mut state);
+        assert!(evts.iter().any(|e| matches!(
+            e,
+            Ok(ProviderEvent::Done {
+                completion_tokens: Some(15),
+                prompt_tokens: Some(7),
+                ..
+            })
+        )));
+    }
+
+    #[test]
+    fn unknown_effort_errors_and_debug_redacts_key() {
+        assert!(gemini_thinking_config("gemini-2.5-pro", "ludicrous").is_err());
+        assert!(gemini_thinking_config("gemini-4-flash", "ludicrous").is_err());
+        let secret = "gemini-secret-key-4242";
+        let cfg = GeminiConfig {
+            api_key: secret.to_owned(),
+            ..GeminiConfig::default()
+        };
+        assert!(!format!("{cfg:?}").contains(secret));
     }
 }

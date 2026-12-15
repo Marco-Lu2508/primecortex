@@ -15,9 +15,16 @@
 //! Cosine similarity lives here as a pure helper ([`cosine_similarity`])
 //! so every caller ranks vectors the same way.
 
+use crate::http_client::ClientSlot;
+use crate::retry::RetryConfig;
 use async_trait::async_trait;
 use primecortex_types::{PrimeCortexError, Result};
 use std::sync::Arc;
+
+/// Total bound for one embeddings request (send + body), applied
+/// around the call — the shared client itself has no total
+/// timeout (D5/D12).
+const EMBED_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Turns text into a fixed-dimension vector.
 #[async_trait]
@@ -140,7 +147,7 @@ impl Embedder for FakeEmbedder {
 }
 
 /// Config for the OpenAI-compatible embeddings endpoint.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OpenAiEmbedderConfig {
     /// Base URL without trailing slash, e.g. `https://router.example/v1`.
     pub base_url: String,
@@ -150,6 +157,17 @@ pub struct OpenAiEmbedderConfig {
     pub model: String,
     /// Provider slug for telemetry.
     pub slug: String,
+}
+
+impl std::fmt::Debug for OpenAiEmbedderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAiEmbedderConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &crate::redacted_debug(&self.api_key))
+            .field("model", &self.model)
+            .field("slug", &self.slug)
+            .finish()
+    }
 }
 
 impl Default for OpenAiEmbedderConfig {
@@ -168,17 +186,17 @@ impl Default for OpenAiEmbedderConfig {
 /// env and invokes it — tests never do (offline-first).
 pub struct OpenAiEmbedder {
     cfg: OpenAiEmbedderConfig,
-    client: reqwest::Client,
+    client: ClientSlot,
 }
 
 impl OpenAiEmbedder {
     /// Build from config.
     #[must_use]
     pub fn new(cfg: OpenAiEmbedderConfig) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let client = ClientSlot::from_retry_config(&RetryConfig {
+            request_timeout: Some(EMBED_REQUEST_TIMEOUT),
+            ..RetryConfig::default()
+        });
         Self { cfg, client }
     }
 
@@ -237,34 +255,49 @@ impl Embedder for OpenAiEmbedder {
             "model": self.cfg.model,
             "input": text,
         });
-        let mut req = self.client.post(self.endpoint()).json(&body);
-        if !self.cfg.api_key.is_empty() {
-            req = req.bearer_auth(&self.cfg.api_key);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| PrimeCortexError::ProviderDetailed {
-                status: None,
-                message: format!("embeddings request failed: {e}"),
-            })?;
-        let status = resp.status();
-        let text_body = resp
-            .text()
-            .await
-            .map_err(|e| PrimeCortexError::ProviderDetailed {
-                status: Some(status.as_u16()),
-                message: format!("embeddings response unreadable: {e}"),
-            })?;
-        if !status.is_success() {
-            return Err(PrimeCortexError::ProviderDetailed {
-                status: Some(status.as_u16()),
-                message: format!(
-                    "embeddings endpoint returned {status}: {}",
-                    text_body.chars().take(300).collect::<String>()
-                ),
-            });
-        }
+        let client = self.client.clone_client()?;
+        let attempt = async {
+            let mut req = client.post(self.endpoint()).json(&body);
+            if !self.cfg.api_key.is_empty() {
+                req = req.bearer_auth(&self.cfg.api_key);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| PrimeCortexError::ProviderDetailed {
+                    status: None,
+                    message: format!("embeddings request failed: {e}"),
+                })?;
+            let status = resp.status();
+            let text_body = resp
+                .text()
+                .await
+                .map_err(|e| PrimeCortexError::ProviderDetailed {
+                    status: Some(status.as_u16()),
+                    message: format!("embeddings response unreadable: {e}"),
+                })?;
+            if !status.is_success() {
+                return Err(PrimeCortexError::ProviderDetailed {
+                    status: Some(status.as_u16()),
+                    message: format!(
+                        "embeddings endpoint returned {status}: {}",
+                        text_body.chars().take(300).collect::<String>()
+                    ),
+                });
+            }
+            Ok::<String, PrimeCortexError>(text_body)
+        };
+        let text_body = match tokio::time::timeout(EMBED_REQUEST_TIMEOUT, attempt).await {
+            Ok(result) => result?,
+            Err(_) => {
+                return Err(PrimeCortexError::ProviderDetailed {
+                    status: None,
+                    message: format!(
+                        "embeddings request timed out after {EMBED_REQUEST_TIMEOUT:?}"
+                    ),
+                });
+            }
+        };
         parse_embedding_response(&text_body)
     }
 }
@@ -364,5 +397,14 @@ mod tests {
         assert!(parse_embedding_response("{}").is_err());
         assert!(parse_embedding_response("not json").is_err());
         assert!(parse_embedding_response(r#"{"data":[]}"#).is_err());
+    }
+
+    #[test]
+    fn embedder_config_debug_redacts_api_key() {
+        let cfg = OpenAiEmbedderConfig {
+            api_key: "embed-secret-707".to_owned(),
+            ..OpenAiEmbedderConfig::default()
+        };
+        assert!(!format!("{cfg:?}").contains("embed-secret-707"));
     }
 }

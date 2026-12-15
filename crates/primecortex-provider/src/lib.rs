@@ -18,11 +18,13 @@ pub mod anthropic;
 pub mod azure_foundry;
 pub mod bedrock;
 pub mod catalog;
+pub mod effort;
 pub mod embeddings;
 pub mod env_template;
 pub mod fake;
 pub mod gemini;
 pub mod gemini_live;
+pub mod http_client;
 pub mod models_dev;
 pub mod oauth;
 pub mod openai_compatible;
@@ -32,6 +34,7 @@ pub mod retry;
 pub mod routing;
 pub mod sse;
 pub mod vertex;
+pub mod wire_error;
 
 pub use env_template::{expand_env_templates, expand_env_templates_lossy, expand_env_with};
 pub use probe::{OllamaModelInfo, probe_ollama, probe_openai_models};
@@ -223,6 +226,41 @@ fn cache_key_from(value: Option<String>) -> Option<String> {
 
 fn cache_enabled_from(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
+}
+
+/// Debug marker for a secret-bearing string field: the secret
+/// itself is never printed, an empty value stays visibly empty.
+pub(crate) fn redacted_debug(value: &str) -> &str {
+    if value.is_empty() { "" } else { "<redacted>" }
+}
+
+/// Read a non-empty environment variable (the one implementation
+/// shared by the Gemini/Bedrock/catalog env readers, D20 dedupe).
+pub(crate) fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// Base64URL without padding (RFC 4648 §5) — the single
+/// implementation shared by OAuth PKCE and Vertex JWT signing
+/// (D20 dedupe).
+pub(crate) fn base64url_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        }
+    }
+    out
 }
 
 /// Aggregated token usage across one or more turns.

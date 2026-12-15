@@ -13,8 +13,11 @@
 //! `...arguments.delta` and emitted once `response.output_item.done`
 //! arrives; text and reasoning deltas stream immediately.
 
-use super::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper, retry};
+use super::effort::{parse_effort, responses_effort};
+use super::http_client::{ClientSlot, with_idle_timeout};
+use super::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper};
 use super::sse::{SseFrame, sse_frames};
+use super::wire_error::{ProviderHttpError, retry_http, status_error_internal};
 use super::{
     CompletionRequest, Provider, ProviderEvent, ToolCallRequest, canonical_finish_reason,
     parse_tool_arguments,
@@ -22,13 +25,12 @@ use super::{
 use async_trait::async_trait;
 use futures::stream::{self, Stream, StreamExt};
 use primecortex_types::{ContentPart, Message, PrimeCortexError, Result, Role};
-use reqwest::{Client, StatusCode};
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 
 /// Config for a Responses-API endpoint.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ResponsesConfig {
     /// Base URL without trailing slash, e.g. `https://api.openai.com/v1`.
     pub base_url: String,
@@ -54,10 +56,22 @@ impl Default for ResponsesConfig {
     }
 }
 
+impl std::fmt::Debug for ResponsesConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResponsesConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &super::redacted_debug(&self.api_key))
+            .field("model", &self.model)
+            .field("slug", &self.slug)
+            .field("retry", &self.retry)
+            .finish()
+    }
+}
+
 /// Streaming Responses-API provider.
 pub struct ResponsesProvider {
     cfg: ResponsesConfig,
-    client: Client,
+    client: ClientSlot,
     sleeper: Arc<dyn Sleeper>,
     jitter: Arc<dyn JitterSource>,
     /// `PRIMECORTEX_PROMPT_CACHE_KEY` captured at construction (`None`
@@ -79,11 +93,7 @@ impl ResponsesProvider {
         sleeper: Arc<dyn Sleeper>,
         jitter: Arc<dyn JitterSource>,
     ) -> Self {
-        let mut builder = Client::builder();
-        if let Some(timeout) = cfg.retry.request_timeout {
-            builder = builder.timeout(timeout);
-        }
-        let client = builder.build().unwrap_or_else(|_| Client::new());
+        let client = ClientSlot::from_retry_config(&cfg.retry);
         Self {
             cfg,
             client,
@@ -93,7 +103,7 @@ impl ResponsesProvider {
         }
     }
 
-    fn build_body(&self, req: &CompletionRequest) -> serde_json::Value {
+    fn build_body(&self, req: &CompletionRequest) -> Result<serde_json::Value> {
         let mut input: Vec<serde_json::Value> = Vec::new();
         for m in &req.messages {
             input.extend(message_to_input(m));
@@ -121,8 +131,8 @@ impl ResponsesProvider {
         if !tools.is_empty() {
             body["tools"] = serde_json::json!(tools);
         }
-        if !req.reasoning_effort.is_empty() && req.reasoning_effort != "none" {
-            body["reasoning"] = serde_json::json!({ "effort": req.reasoning_effort });
+        if let Some(level) = parse_effort(&req.reasoning_effort)? {
+            body["reasoning"] = serde_json::json!({ "effort": responses_effort(level) });
         }
         if let Some(max) = req.max_tokens {
             body["max_output_tokens"] = serde_json::json!(max);
@@ -138,12 +148,19 @@ impl ResponsesProvider {
         if let Some(key) = &self.prompt_cache_key {
             body["prompt_cache_key"] = serde_json::json!(key);
         }
-        body
+        Ok(body)
     }
 
-    async fn post_once(&self, url: &str, body: &serde_json::Value) -> Result<reqwest::Response> {
-        let send = self
+    async fn post_once(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+    ) -> std::result::Result<reqwest::Response, ProviderHttpError> {
+        let client = self
             .client
+            .clone_client()
+            .map_err(|e| ProviderHttpError::new(None, e.to_string()))?;
+        let send = client
             .post(url)
             .bearer_auth(&self.cfg.api_key)
             .json(body)
@@ -152,36 +169,24 @@ impl ResponsesProvider {
             Some(timeout) => match tokio::time::timeout(timeout, send).await {
                 Ok(r) => r,
                 Err(_) => {
-                    return Err(PrimeCortexError::ProviderDetailed {
-                        status: None,
-                        message: format!("request timed out after {timeout:?}"),
-                    });
+                    return Err(ProviderHttpError::new(
+                        None,
+                        format!("request timed out after {timeout:?}"),
+                    ));
                 }
             },
             None => send.await,
         }
-        .map_err(|e| PrimeCortexError::ProviderDetailed {
+        .map_err(|e| ProviderHttpError {
             status: e.status().map(|s| s.as_u16()),
             message: format!("request failed: {e}"),
+            retry_after: None,
         })?;
         if resp.status().is_success() {
             Ok(resp)
         } else {
-            Err(status_error(resp).await)
+            Err(status_error_internal(resp, "provider").await)
         }
-    }
-}
-
-/// Map a non-2xx response to `ProviderDetailed` (status + body excerpt).
-async fn status_error(resp: reqwest::Response) -> PrimeCortexError {
-    let status: StatusCode = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    PrimeCortexError::ProviderDetailed {
-        status: Some(status.as_u16()),
-        message: format!(
-            "provider returned {status}: {}",
-            text.chars().take(300).collect::<String>()
-        ),
     }
 }
 
@@ -481,14 +486,17 @@ impl Provider for ResponsesProvider {
         req: CompletionRequest,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ProviderEvent>> + Send>>> {
         let url = format!("{}/responses", self.cfg.base_url.trim_end_matches('/'));
-        let body = self.build_body(&req);
-        let resp = retry(&self.cfg.retry, &self.sleeper, &self.jitter, |_attempt| {
+        let body = self.build_body(&req)?;
+        let resp = retry_http(&self.cfg.retry, &self.sleeper, &self.jitter, |_attempt| {
             let body = body.clone();
             let url = url.clone();
             async move { self.post_once(&url, &body).await }
         })
         .await?;
-        Ok(events_stream(sse_frames(resp.bytes_stream())))
+        Ok(events_stream(sse_frames(with_idle_timeout(
+            resp.bytes_stream(),
+            self.cfg.retry.idle_timeout,
+        ))))
     }
 }
 
@@ -624,10 +632,11 @@ mod tests {
             max_tokens: Some(99),
             response_format: None,
         };
-        let body = p.build_body(&req);
+        let body = p.build_body(&req).expect("body");
         assert_eq!(body["instructions"], serde_json::json!("SYS"));
         assert_eq!(body["tools"][0]["name"], serde_json::json!("fs.read"));
-        assert_eq!(body["reasoning"]["effort"], serde_json::json!("max"));
+        // D4: "max" has no Responses value; mapped to the ceiling.
+        assert_eq!(body["reasoning"]["effort"], serde_json::json!("xhigh"));
         assert_eq!(body["max_output_tokens"], serde_json::json!(99));
         assert_eq!(body["input"][0]["role"], serde_json::json!("user"));
     }
@@ -652,20 +661,40 @@ mod tests {
             response_format: Some(format.clone()),
         };
         p.prompt_cache_key = None;
-        let body = p.build_body(&req);
+        let body = p.build_body(&req).expect("body");
         assert_eq!(body["text"]["format"], format);
         assert!(body.get("prompt_cache_key").is_none());
         assert!(body.get("response_format").is_none());
         p.prompt_cache_key = Some("route-a".to_owned());
-        let body = p.build_body(&req);
+        let body = p.build_body(&req).expect("body");
         assert_eq!(body["text"]["format"], format);
         assert_eq!(body["prompt_cache_key"], serde_json::json!("route-a"));
         let bare = CompletionRequest {
             response_format: None,
             ..req
         };
-        let body = p.build_body(&bare);
+        let body = p.build_body(&bare).expect("body");
         assert!(body.get("text").is_none());
+    }
+
+    #[test]
+    fn unknown_effort_errors_and_debug_redacts_key() {
+        let p = ResponsesProvider::new(ResponsesConfig::default());
+        let req = CompletionRequest {
+            system: String::new(),
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            reasoning_effort: "ludicrous".to_owned(),
+            max_tokens: None,
+            response_format: None,
+        };
+        assert!(p.build_body(&req).is_err());
+        let secret = "sk-resp-secret-777";
+        let cfg = ResponsesConfig {
+            api_key: secret.to_owned(),
+            ..ResponsesConfig::default()
+        };
+        assert!(!format!("{cfg:?}").contains(secret));
     }
 
     #[test]

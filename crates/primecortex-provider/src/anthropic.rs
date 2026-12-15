@@ -27,8 +27,11 @@
 //! such field (structured output travels via tool schemas); nothing is
 //! faked onto the wire.
 
-use super::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper, retry};
+use super::effort::{anthropic_thinking, parse_effort};
+use super::http_client::{ClientSlot, with_idle_timeout};
+use super::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper};
 use super::sse::{SseFrame, sse_frames};
+use super::wire_error::{ProviderHttpError, retry_http, status_error_internal};
 use super::{
     CompletionRequest, Provider, ProviderEvent, ToolCallRequest, canonical_finish_reason,
     parse_tool_arguments,
@@ -36,7 +39,6 @@ use super::{
 use async_trait::async_trait;
 use futures::stream::{self, Stream, StreamExt};
 use primecortex_types::{ContentPart, Message, PrimeCortexError, Result, Role};
-use reqwest::{Client, StatusCode};
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -47,7 +49,7 @@ pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 pub const DEFAULT_MAX_TOKENS: u32 = 8192;
 
 /// Config for an Anthropic-Messages endpoint.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AnthropicConfig {
     /// Base URL without trailing slash, e.g. `https://api.anthropic.com/v1`.
     pub base_url: String,
@@ -73,10 +75,22 @@ impl Default for AnthropicConfig {
     }
 }
 
+impl std::fmt::Debug for AnthropicConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnthropicConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &super::redacted_debug(&self.api_key))
+            .field("model", &self.model)
+            .field("slug", &self.slug)
+            .field("retry", &self.retry)
+            .finish()
+    }
+}
+
 /// Streaming Anthropic Messages provider.
 pub struct AnthropicProvider {
     cfg: AnthropicConfig,
-    client: Client,
+    client: ClientSlot,
     sleeper: Arc<dyn Sleeper>,
     jitter: Arc<dyn JitterSource>,
     /// `PRIMECORTEX_PROMPT_CACHE=1` captured at construction; `false`
@@ -100,11 +114,7 @@ impl AnthropicProvider {
         sleeper: Arc<dyn Sleeper>,
         jitter: Arc<dyn JitterSource>,
     ) -> Self {
-        let mut builder = Client::builder();
-        if let Some(timeout) = cfg.retry.request_timeout {
-            builder = builder.timeout(timeout);
-        }
-        let client = builder.build().unwrap_or_else(|_| Client::new());
+        let client = ClientSlot::from_retry_config(&cfg.retry);
         Self {
             cfg,
             client,
@@ -122,7 +132,7 @@ impl AnthropicProvider {
         }
     }
 
-    fn build_body(&self, req: &CompletionRequest) -> serde_json::Value {
+    fn build_body(&self, req: &CompletionRequest) -> Result<serde_json::Value> {
         let mut messages: Vec<serde_json::Value> = Vec::new();
         for m in &req.messages {
             if let Some(wire) = message_to_wire(m) {
@@ -174,10 +184,21 @@ impl AnthropicProvider {
         {
             last["cache_control"] = self.cache_control_value();
         }
+        // D1: `max_tokens` must strictly exceed `budget_tokens`.
+        // No caller max -> raised above the budget; caller max ->
+        // budget clamped (or thinking omitted when it cannot fit).
+        // Unknown effort words error here (D4), never downgrade.
+        let effort = parse_effort(&req.reasoning_effort)?;
+        let thinking =
+            effort.and_then(|level| anthropic_thinking(level, req.max_tokens, DEFAULT_MAX_TOKENS));
+        let effective_max = thinking.map_or_else(
+            || req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+            |(max, _budget)| max,
+        );
         let mut body = serde_json::json!({
             "model": self.cfg.model,
             "messages": messages,
-            "max_tokens": req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+            "max_tokens": effective_max,
             "stream": true,
         });
         if !req.system.is_empty() {
@@ -198,20 +219,27 @@ impl AnthropicProvider {
         if !tools.is_empty() {
             body["tools"] = serde_json::json!(tools);
         }
-        if !req.reasoning_effort.is_empty() && req.reasoning_effort != "none" {
+        if let Some((_max, budget)) = thinking {
             body["thinking"] = serde_json::json!({
                 "type": "enabled",
-                "budget_tokens": thinking_budget(&req.reasoning_effort),
+                "budget_tokens": budget,
             });
         }
         // `req.response_format` is deliberately NOT sent: the Messages
         // API has no such field (unsupported, ignored — see module docs).
-        body
+        Ok(body)
     }
 
-    async fn post_once(&self, url: &str, body: &serde_json::Value) -> Result<reqwest::Response> {
-        let send = self
+    async fn post_once(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+    ) -> std::result::Result<reqwest::Response, ProviderHttpError> {
+        let client = self
             .client
+            .clone_client()
+            .map_err(|e| ProviderHttpError::new(None, e.to_string()))?;
+        let send = client
             .post(url)
             .header("x-api-key", &self.cfg.api_key)
             .header("anthropic-version", ANTHROPIC_VERSION)
@@ -221,49 +249,24 @@ impl AnthropicProvider {
             Some(timeout) => match tokio::time::timeout(timeout, send).await {
                 Ok(r) => r,
                 Err(_) => {
-                    return Err(PrimeCortexError::ProviderDetailed {
-                        status: None,
-                        message: format!("request timed out after {timeout:?}"),
-                    });
+                    return Err(ProviderHttpError::new(
+                        None,
+                        format!("request timed out after {timeout:?}"),
+                    ));
                 }
             },
             None => send.await,
         }
-        .map_err(|e| PrimeCortexError::ProviderDetailed {
+        .map_err(|e| ProviderHttpError {
             status: e.status().map(|s| s.as_u16()),
             message: format!("request failed: {e}"),
+            retry_after: None,
         })?;
         if resp.status().is_success() {
             Ok(resp)
         } else {
-            Err(status_error(resp).await)
+            Err(status_error_internal(resp, "anthropic").await)
         }
-    }
-}
-
-/// Map a non-2xx response to `ProviderDetailed` (status + body excerpt).
-async fn status_error(resp: reqwest::Response) -> PrimeCortexError {
-    let status: StatusCode = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    PrimeCortexError::ProviderDetailed {
-        status: Some(status.as_u16()),
-        message: format!(
-            "provider returned {status}: {}",
-            text.chars().take(300).collect::<String>()
-        ),
-    }
-}
-
-/// Translate a reasoning-effort word into a thinking budget. The Messages
-/// API has no effort enum; `max` (our default) maps to a large budget,
-/// unknown words to a small one. `minimal`/`low` stay cheap on purpose.
-fn thinking_budget(effort: &str) -> u32 {
-    match effort {
-        "minimal" | "low" => 1024,
-        "medium" => 4096,
-        "high" => 8192,
-        "max" => 16384,
-        _ => 2048,
     }
 }
 
@@ -342,6 +345,11 @@ fn message_to_wire(m: &Message) -> Option<serde_json::Value> {
         }
         Role::Assistant => {
             let mut blocks: Vec<serde_json::Value> = Vec::new();
+            // Indices of thinking blocks still awaiting a signature.
+            // Anthropic rejects unsigned thinking blocks on replay
+            // (signature_delta, D9): signed ones carry `signature`,
+            // unsigned placeholders are dropped at the end.
+            let mut unsigned_thinking: Vec<usize> = Vec::new();
             for part in &m.content {
                 match part {
                     ContentPart::Text { text } => {
@@ -361,14 +369,43 @@ fn message_to_wire(m: &Message) -> Option<serde_json::Value> {
                     })),
                     ContentPart::Thinking { text } => {
                         if !text.is_empty() {
+                            unsigned_thinking.push(blocks.len());
                             blocks
                                 .push(serde_json::json!({ "type": "thinking", "thinking": text }));
                         }
                     }
-                    ContentPart::ToolResult { .. }
-                    | ContentPart::Media { .. }
-                    | ContentPart::ThoughtSignature { .. } => {}
+                    ContentPart::ThoughtSignature { signature, .. } => {
+                        if signature.is_empty() {
+                            continue;
+                        }
+                        match unsigned_thinking.pop() {
+                            Some(pos) => {
+                                blocks[pos]["signature"] = serde_json::json!(signature);
+                            }
+                            None => {
+                                // Signature without preceding thinking
+                                // text: keep it as a signed empty block
+                                // rather than dropping the signature.
+                                blocks.push(serde_json::json!({
+                                    "type": "thinking",
+                                    "thinking": "",
+                                    "signature": signature,
+                                }));
+                            }
+                        }
+                    }
+                    ContentPart::ToolResult { .. } | ContentPart::Media { .. } => {}
                 }
+            }
+            if !unsigned_thinking.is_empty() {
+                let drop: std::collections::HashSet<usize> =
+                    unsigned_thinking.iter().copied().collect();
+                blocks = blocks
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(idx, _)| !drop.contains(idx))
+                    .map(|(_, block)| block)
+                    .collect();
             }
             if blocks.is_empty() {
                 blocks.push(serde_json::json!({ "type": "text", "text": "" }));
@@ -392,7 +429,6 @@ type ToolTable = HashMap<i64, PartialTool>;
 /// tool fragments, and the usage reported by `message_start`/`message_delta`.
 #[derive(Debug, Default)]
 struct AnthropicState {
-    block_kinds: HashMap<i64, String>,
     tools: ToolTable,
     input_tokens: Option<u32>,
     output_tokens: Option<u32>,
@@ -433,7 +469,6 @@ fn parse_event(frame: &SseFrame, state: &mut AnthropicState) -> Vec<Result<Provi
                 .and_then(|t| t.as_str())
                 .unwrap_or("")
                 .to_owned();
-            state.block_kinds.insert(idx, kind.clone());
             if kind == "tool_use" {
                 let mut tool = PartialTool {
                     id: block
@@ -470,6 +505,19 @@ fn parse_event(frame: &SseFrame, state: &mut AnthropicState) -> Vec<Result<Provi
             match dtype {
                 "text_delta" => str_event(delta, "text", ProviderEvent::TextDelta),
                 "thinking_delta" => str_event(delta, "thinking", ProviderEvent::ThinkingDelta),
+                // D9: thinking-block signatures must round-trip so
+                // replayed thinking+tool_use turns validate.
+                "signature_delta" => match delta
+                    .and_then(|d| d.get("signature"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(signature) => vec![Ok(ProviderEvent::ThoughtSignature {
+                        signature: signature.to_owned(),
+                        tool_call_id: None,
+                    })],
+                    None => Vec::new(),
+                },
                 "input_json_delta" => {
                     if let Some(partial) = delta
                         .and_then(|d| d.get("partial_json"))
@@ -489,7 +537,6 @@ fn parse_event(frame: &SseFrame, state: &mut AnthropicState) -> Vec<Result<Provi
         }
         "content_block_stop" => {
             let idx = payload.get("index").and_then(|i| i.as_i64()).unwrap_or(0);
-            state.block_kinds.remove(&idx);
             match state.tools.remove(&idx) {
                 Some(tool) => vec![Ok(ProviderEvent::ToolCall(ToolCallRequest {
                     id: tool.id,
@@ -629,14 +676,17 @@ impl Provider for AnthropicProvider {
         req: CompletionRequest,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ProviderEvent>> + Send>>> {
         let url = format!("{}/messages", self.cfg.base_url.trim_end_matches('/'));
-        let body = self.build_body(&req);
-        let resp = retry(&self.cfg.retry, &self.sleeper, &self.jitter, |_attempt| {
+        let body = self.build_body(&req)?;
+        let resp = retry_http(&self.cfg.retry, &self.sleeper, &self.jitter, |_attempt| {
             let body = body.clone();
             let url = url.clone();
             async move { self.post_once(&url, &body).await }
         })
         .await?;
-        Ok(events_stream(sse_frames(resp.bytes_stream())))
+        Ok(events_stream(sse_frames(with_idle_timeout(
+            resp.bytes_stream(),
+            self.cfg.retry.idle_timeout,
+        ))))
     }
 }
 
@@ -790,9 +840,15 @@ mod tests {
             max_tokens: None,
             response_format: None,
         };
-        let body = p.build_body(&req);
+        let body = p.build_body(&req).expect("body");
         assert_eq!(body["system"], serde_json::json!("SYS"));
-        assert_eq!(body["max_tokens"], serde_json::json!(DEFAULT_MAX_TOKENS));
+        // D1 regression: effort max with no caller max_tokens must
+        // RAISE max_tokens above the 16384 budget (was 8192 -> 400).
+        assert_eq!(body["max_tokens"], serde_json::json!(17408));
+        assert!(
+            body["max_tokens"].as_u64().expect("max") > 16384,
+            "max_tokens must exceed budget_tokens: {body}"
+        );
         assert_eq!(
             body["tools"][0]["input_schema"]["type"],
             serde_json::json!("object")
@@ -871,7 +927,7 @@ mod tests {
         // Caching off: plain-string system, no cache_control anywhere,
         // and response_format is unsupported here — never written.
         p.prompt_cache_enabled = false;
-        let body = p.build_body(&req);
+        let body = p.build_body(&req).expect("body");
         assert_eq!(body["system"], serde_json::json!("SYS"));
         assert!(body["tools"][0].get("cache_control").is_none());
         assert!(body.get("response_format").is_none());
@@ -880,7 +936,7 @@ mod tests {
         // response_format still not faked. At most 3 breakpoints
         // (Anthropic allows 4).
         p.prompt_cache_enabled = true;
-        let body = p.build_body(&req);
+        let body = p.build_body(&req).expect("body");
         assert_eq!(body["system"][0]["type"], serde_json::json!("text"));
         assert_eq!(body["system"][0]["text"], serde_json::json!("SYS"));
         assert_eq!(
@@ -904,7 +960,7 @@ mod tests {
         assert!(body.get("response_format").is_none());
 
         p.prompt_cache_ttl = Some("1h".to_owned());
-        let body_1h = p.build_body(&req);
+        let body_1h = p.build_body(&req).expect("body");
         assert_eq!(
             body_1h["system"][0]["cache_control"],
             serde_json::json!({ "type": "ephemeral", "ttl": "1h" })
@@ -1019,9 +1075,98 @@ mod tests {
     }
 
     #[test]
-    fn thinking_budget_scales_with_effort() {
-        assert_eq!(thinking_budget("minimal"), 1024);
-        assert_eq!(thinking_budget("max"), 16384);
-        assert_eq!(thinking_budget("anything"), 2048);
+    fn thinking_body_shapes_for_max_high_medium() {
+        let p = AnthropicProvider::new(AnthropicConfig::default());
+        let req = |effort: &str, max_tokens: Option<u32>| CompletionRequest {
+            system: String::new(),
+            messages: vec![Message::user("hi")],
+            tools: Vec::new(),
+            reasoning_effort: effort.to_owned(),
+            max_tokens,
+            response_format: None,
+        };
+        // max, no caller max: raised above budget.
+        let body = p.build_body(&req("max", None)).expect("body");
+        assert_eq!(body["thinking"]["budget_tokens"], serde_json::json!(16384));
+        assert!(body["max_tokens"].as_u64().expect("max") > 16384);
+        // high, caller max 8192: budget clamped below max (D1).
+        let body = p.build_body(&req("high", Some(8192))).expect("body");
+        assert_eq!(body["max_tokens"], serde_json::json!(8192));
+        assert_eq!(body["thinking"]["budget_tokens"], serde_json::json!(7168));
+        // medium, caller max 8192: budget 4096 fits untouched.
+        let body = p.build_body(&req("medium", Some(8192))).expect("body");
+        assert_eq!(body["thinking"]["budget_tokens"], serde_json::json!(4096));
+        assert_eq!(body["max_tokens"], serde_json::json!(8192));
+        // Unknown effort word: builder errors, never downgrades (D4).
+        let err = p
+            .build_body(&req("turbo", None))
+            .expect_err("unknown effort");
+        assert!(matches!(err, PrimeCortexError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn signature_delta_parses_and_replays_signed_thinking_only() {
+        // Stream side: signature_delta becomes ThoughtSignature (D9).
+        let mut st = AnthropicState::default();
+        let evts = parse_event(
+            &frame(
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-abc"}}"#,
+            ),
+            &mut st,
+        );
+        assert!(evts.iter().any(|e| matches!(
+            e,
+            Ok(ProviderEvent::ThoughtSignature { signature, .. }) if signature == "sig-abc"
+        )));
+        // Replay side: signed thinking carries its signature;
+        // unsigned thinking is omitted (Anthropic rejects it).
+        let signed = Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentPart::Thinking {
+                    text: "plan".into(),
+                },
+                ContentPart::ThoughtSignature {
+                    signature: "sig-abc".into(),
+                    tool_call_id: None,
+                },
+                ContentPart::Text {
+                    text: "answer".into(),
+                },
+            ],
+        };
+        let wire = message_to_wire(&signed).expect("wire");
+        assert_eq!(wire["content"][0]["type"], serde_json::json!("thinking"));
+        assert_eq!(
+            wire["content"][0]["signature"],
+            serde_json::json!("sig-abc")
+        );
+        let unsigned = Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentPart::Thinking {
+                    text: "plan".into(),
+                },
+                ContentPart::Text {
+                    text: "answer".into(),
+                },
+            ],
+        };
+        let wire = message_to_wire(&unsigned).expect("wire");
+        assert_eq!(wire["content"].as_array().expect("blocks").len(), 1);
+        assert_eq!(wire["content"][0]["type"], serde_json::json!("text"));
+    }
+
+    #[test]
+    fn config_debug_redacts_api_key() {
+        let secret = "sk-ant-test-secret-12345";
+        let cfg = AnthropicConfig {
+            api_key: secret.to_owned(),
+            ..AnthropicConfig::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains(secret), "debug leaks secret: {dbg}");
+        assert!(dbg.contains("<redacted>"));
     }
 }

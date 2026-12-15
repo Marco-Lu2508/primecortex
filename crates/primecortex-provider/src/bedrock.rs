@@ -28,16 +28,18 @@
 //! signer, and a loopback HTTP fixture for the signed request shape.
 //! No real AWS call is ever made by the test suite.
 
-use super::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper, retry};
+use super::effort::parse_effort;
+use super::http_client::{ClientSlot, with_idle_timeout};
+use super::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper};
+use super::wire_error::{ProviderHttpError, retry_http, status_error_internal};
 use super::{
     CompletionRequest, Provider, ProviderEvent, ToolCallRequest, canonical_finish_reason,
-    parse_tool_arguments,
+    env_nonempty, parse_tool_arguments,
 };
 use async_trait::async_trait;
 use futures::stream::{self, Stream, StreamExt};
 use hmac::{Hmac, Mac};
 use primecortex_types::{ContentPart, Message, PrimeCortexError, Result, Role};
-use reqwest::{Client, StatusCode};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -53,7 +55,7 @@ pub const BEDROCK_SERVICE: &str = "bedrock";
 pub const DEFAULT_REGION: &str = "us-east-1";
 
 /// Config for a Bedrock Converse endpoint.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BedrockConfig {
     /// Explicit base URL override (e.g. a loopback fixture in tests).
     /// `None` (default) derives
@@ -87,6 +89,27 @@ impl Default for BedrockConfig {
             slug: "bedrock".to_owned(),
             retry: RetryConfig::default(),
         }
+    }
+}
+
+impl std::fmt::Debug for BedrockConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BedrockConfig")
+            .field("base_url", &self.base_url)
+            .field("region", &self.region)
+            .field("access_key_id", &self.access_key_id)
+            .field(
+                "secret_access_key",
+                &super::redacted_debug(&self.secret_access_key),
+            )
+            .field(
+                "session_token",
+                &self.session_token.as_deref().map(super::redacted_debug),
+            )
+            .field("model", &self.model)
+            .field("slug", &self.slug)
+            .field("retry", &self.retry)
+            .finish()
     }
 }
 
@@ -125,10 +148,6 @@ impl BedrockConfig {
             percent_encode_path_segment(&self.model)
         )
     }
-}
-
-fn env_nonempty(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
 /// Percent-encode one URL path segment (RFC 3986 unreserved characters
@@ -272,7 +291,7 @@ impl SigV4Request {
 
 /// Credentials for SigV4 signing (bundled so [`sign_request`] stays
 /// under clippy's argument limit).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SigV4Credentials {
     /// Access key id.
     pub access_key_id: String,
@@ -280,6 +299,22 @@ pub struct SigV4Credentials {
     pub secret_access_key: String,
     /// Optional session token.
     pub session_token: Option<String>,
+}
+
+impl std::fmt::Debug for SigV4Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SigV4Credentials")
+            .field("access_key_id", &self.access_key_id)
+            .field(
+                "secret_access_key",
+                &super::redacted_debug(&self.secret_access_key),
+            )
+            .field(
+                "session_token",
+                &self.session_token.as_deref().map(super::redacted_debug),
+            )
+            .finish()
+    }
 }
 
 /// One request shape for [`sign_request`] (bundled for clippy).
@@ -777,11 +812,14 @@ fn usage_u32(usage: &serde_json::Value, key: &str) -> Option<u32> {
 
 /// Turn a byte stream of event-stream frames into provider events.
 /// Leftover partial frames at EOF are dropped (the stream ended).
-fn converse_stream(
-    byte_stream: impl Stream<Item = std::result::Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
-) -> Pin<Box<dyn Stream<Item = Result<ProviderEvent>> + Send>> {
-    type State = (
-        Pin<Box<dyn Stream<Item = std::result::Result<bytes::Bytes, reqwest::Error>> + Send>>,
+fn converse_stream<E>(
+    byte_stream: impl Stream<Item = std::result::Result<bytes::Bytes, E>> + Send + 'static,
+) -> Pin<Box<dyn Stream<Item = Result<ProviderEvent>> + Send>>
+where
+    E: std::fmt::Display + 'static,
+{
+    type State<E> = (
+        Pin<Box<dyn Stream<Item = std::result::Result<bytes::Bytes, E>> + Send>>,
         Vec<u8>,
         ConverseState,
         std::collections::VecDeque<Result<ProviderEvent>>,
@@ -789,16 +827,12 @@ fn converse_stream(
     Box::pin(stream::unfold(
         (
             Box::pin(byte_stream)
-                as Pin<
-                    Box<
-                        dyn Stream<Item = std::result::Result<bytes::Bytes, reqwest::Error>> + Send,
-                    >,
-                >,
+                as Pin<Box<dyn Stream<Item = std::result::Result<bytes::Bytes, E>> + Send>>,
             Vec::<u8>::new(),
             ConverseState::default(),
             std::collections::VecDeque::new(),
         ),
-        |(mut inner, mut buffer, mut state, mut pending): State| async move {
+        |(mut inner, mut buffer, mut state, mut pending): State<E>| async move {
             loop {
                 if let Some(ev) = pending.pop_front() {
                     return Some((ev, (inner, buffer, state, pending)));
@@ -848,7 +882,7 @@ fn converse_stream(
 /// Streaming Bedrock Converse provider (SigV4-signed).
 pub struct BedrockProvider {
     cfg: BedrockConfig,
-    client: Client,
+    client: ClientSlot,
     sleeper: Arc<dyn Sleeper>,
     jitter: Arc<dyn JitterSource>,
     prompt_cache_enabled: bool,
@@ -868,11 +902,7 @@ impl BedrockProvider {
         sleeper: Arc<dyn Sleeper>,
         jitter: Arc<dyn JitterSource>,
     ) -> Self {
-        let mut builder = Client::builder();
-        if let Some(timeout) = cfg.retry.request_timeout {
-            builder = builder.timeout(timeout);
-        }
-        let client = builder.build().unwrap_or_else(|_| Client::new());
+        let client = ClientSlot::from_retry_config(&cfg.retry);
         Self {
             cfg,
             client,
@@ -882,7 +912,11 @@ impl BedrockProvider {
         }
     }
 
-    fn build_body(&self, req: &CompletionRequest) -> serde_json::Value {
+    fn build_body(&self, req: &CompletionRequest) -> Result<serde_json::Value> {
+        // Converse has no effort field; validate the word so an
+        // unknown effort errors honestly instead of being ignored
+        // silently (D4).
+        let _ = parse_effort(&req.reasoning_effort)?;
         let mut messages: Vec<serde_json::Value> = Vec::new();
         for m in &req.messages {
             if let Some(wire) = message_to_wire(m) {
@@ -927,7 +961,7 @@ impl BedrockProvider {
         if !tools.is_empty() {
             body["toolConfig"] = serde_json::json!({ "tools": tools });
         }
-        body
+        Ok(body)
     }
 
     async fn post_once(
@@ -935,18 +969,16 @@ impl BedrockProvider {
         url: &str,
         body: &serde_json::Value,
         amz_date: &str,
-    ) -> Result<reqwest::Response> {
+    ) -> std::result::Result<reqwest::Response, ProviderHttpError> {
         if self.cfg.access_key_id.is_empty() || self.cfg.secret_access_key.is_empty() {
-            return Err(PrimeCortexError::ProviderDetailed {
-                status: None,
-                message: "bedrock: AWS credentials missing (set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY)".to_owned(),
-            });
+            return Err(ProviderHttpError::new(
+                None,
+                "bedrock: AWS credentials missing (set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY)",
+            ));
         }
-        let body_bytes =
-            serde_json::to_vec(body).map_err(|e| PrimeCortexError::ProviderDetailed {
-                status: None,
-                message: format!("bedrock: serialize request: {e}"),
-            })?;
+        let body_bytes = serde_json::to_vec(body).map_err(|e| {
+            ProviderHttpError::new(None, format!("bedrock: serialize request: {e}"))
+        })?;
         // Host for SigV4: authority of the URL (host[:port]).
         let host = url
             .split("://")
@@ -979,8 +1011,11 @@ impl BedrockProvider {
             &credentials,
             amz_date,
         );
-        let mut request = self
+        let client = self
             .client
+            .clone_client()
+            .map_err(|e| ProviderHttpError::new(None, e.to_string()))?;
+        let mut request = client
             .post(url)
             .header("content-type", "application/json")
             .header("x-amz-date", amz_date)
@@ -994,22 +1029,23 @@ impl BedrockProvider {
             Some(timeout) => match tokio::time::timeout(timeout, send).await {
                 Ok(r) => r,
                 Err(_) => {
-                    return Err(PrimeCortexError::ProviderDetailed {
-                        status: None,
-                        message: format!("request timed out after {timeout:?}"),
-                    });
+                    return Err(ProviderHttpError::new(
+                        None,
+                        format!("request timed out after {timeout:?}"),
+                    ));
                 }
             },
             None => send.await,
         }
-        .map_err(|e| PrimeCortexError::ProviderDetailed {
+        .map_err(|e| ProviderHttpError {
             status: e.status().map(|s| s.as_u16()),
             message: format!("request failed: {e}"),
+            retry_after: None,
         })?;
         if resp.status().is_success() {
             Ok(resp)
         } else {
-            Err(status_error(resp).await)
+            Err(status_error_internal(resp, "provider").await)
         }
     }
 }
@@ -1050,19 +1086,6 @@ pub fn format_amz_date(unix_secs: u64) -> String {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if month <= 2 { y + 1 } else { y };
     format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z")
-}
-
-/// Map a non-2xx response to `ProviderDetailed` (status + body excerpt).
-async fn status_error(resp: reqwest::Response) -> PrimeCortexError {
-    let status: StatusCode = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    PrimeCortexError::ProviderDetailed {
-        status: Some(status.as_u16()),
-        message: format!(
-            "provider returned {status}: {}",
-            text.chars().take(300).collect::<String>()
-        ),
-    }
 }
 
 /// Map one internal message to a Converse message (`user`/`assistant`).
@@ -1172,16 +1195,19 @@ impl Provider for BedrockProvider {
         req: CompletionRequest,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ProviderEvent>> + Send>>> {
         let url = self.cfg.endpoint_url();
-        let body = self.build_body(&req);
+        let body = self.build_body(&req)?;
         let amz_date = bedrock_amz_date_now();
-        let resp = retry(&self.cfg.retry, &self.sleeper, &self.jitter, |_attempt| {
+        let resp = retry_http(&self.cfg.retry, &self.sleeper, &self.jitter, |_attempt| {
             let body = body.clone();
             let url = url.clone();
             let amz_date = amz_date.clone();
             async move { self.post_once(&url, &body, &amz_date).await }
         })
         .await?;
-        Ok(converse_stream(resp.bytes_stream()))
+        Ok(converse_stream(with_idle_timeout(
+            resp.bytes_stream(),
+            self.cfg.retry.idle_timeout,
+        )))
     }
 }
 
@@ -1534,7 +1560,7 @@ mod tests {
             max_tokens: None,
             response_format: None,
         };
-        let body = p.build_body(&req);
+        let body = p.build_body(&req).expect("body");
         assert_eq!(body["system"][0]["text"], serde_json::json!("SYS"));
         assert_eq!(
             body["inferenceConfig"]["maxTokens"],
@@ -1560,7 +1586,7 @@ mod tests {
 
         let mut p_cached = BedrockProvider::new(BedrockConfig::default());
         p_cached.prompt_cache_enabled = true;
-        let cached_body = p_cached.build_body(&req);
+        let cached_body = p_cached.build_body(&req).expect("body");
         assert_eq!(
             cached_body["system"][1]["cachePoint"]["type"],
             serde_json::json!("default")
@@ -1770,5 +1796,25 @@ mod tests {
             Err(e) => e,
         };
         assert!(err.to_string().contains("AWS credentials missing"), "{err}");
+    }
+
+    #[test]
+    fn config_and_credentials_debug_redact_secrets() {
+        // D13 regression: secret key + session token never print.
+        let cfg = BedrockConfig {
+            access_key_id: "AKIDEXAMPLE".to_owned(),
+            secret_access_key: "bedrock-secret-111".to_owned(),
+            session_token: Some("session-secret-222".to_owned()),
+            ..BedrockConfig::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("bedrock-secret-111"), "{dbg}");
+        assert!(!dbg.contains("session-secret-222"), "{dbg}");
+        let creds = SigV4Credentials {
+            access_key_id: "AKIDEXAMPLE".to_owned(),
+            secret_access_key: "bedrock-secret-333".to_owned(),
+            session_token: None,
+        };
+        assert!(!format!("{creds:?}").contains("bedrock-secret-333"));
     }
 }

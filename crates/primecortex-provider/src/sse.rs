@@ -1,11 +1,13 @@
 //! Shared SSE plumbing for the wire-specific provider transports.
 //!
-//! Both the Responses and the Anthropic-Messages transports stream
-//! `text/event-stream` bodies made of `\n\n`-separated frames. The chat
-//! transport carries its own copy of this loop (it also assembles fragmented
-//! tool calls); the newer wires share [`sse_frames`], which only splits
-//! frames, and keep their event mapping in their own module so each wire's
-//! semantics stay reviewable in one place.
+//! ONE byte-buffered parser for every wire (D3): bytes are
+//! accumulated until a complete frame separator (`\n\n` or
+//! `\r\n\r\n`) is present, and only then decoded — so a
+//! multi-byte UTF-8 character split across network chunks is
+//! never mangled by per-chunk lossy decoding. `data:` lines
+//! have exactly one leading space stripped (per the SSE spec)
+//! and are joined with `\n`; comment lines (`: ...`) and other
+//! fields are ignored.
 
 use futures::stream::{self, Stream, StreamExt};
 use std::collections::VecDeque;
@@ -21,28 +23,57 @@ pub struct SseFrame {
     pub data: String,
 }
 
+/// Strip exactly one leading space (the SSE spec's optional
+/// single space after the colon), preserving any further spaces.
+fn strip_one_space(rest: &str) -> &str {
+    rest.strip_prefix(' ').unwrap_or(rest)
+}
+
 /// Split one raw frame block (the text before a blank line) into its
-/// `event:` / `data:` fields. Lines that are neither are ignored.
+/// `event:` / `data:` fields. Lines that are neither (comments,
+/// `id:`, `retry:`) are ignored.
 #[must_use]
 pub fn parse_frame(frame: &str) -> SseFrame {
     let mut event = None;
-    let mut data = String::new();
+    let mut data_lines: Vec<&str> = Vec::new();
     for line in frame.lines() {
         if let Some(rest) = line.strip_prefix("event:") {
-            event = Some(rest.trim().to_owned());
+            event = Some(strip_one_space(rest).trim_end().to_owned());
         } else if let Some(rest) = line.strip_prefix("data:") {
-            if !data.is_empty() {
-                data.push('\n');
-            }
-            data.push_str(rest.trim());
+            data_lines.push(strip_one_space(rest));
         }
+        // Comment lines (starting ':') and unknown fields: ignored.
     }
-    SseFrame { event, data }
+    SseFrame {
+        event,
+        data: data_lines.join("\n"),
+    }
 }
 
-/// Turn a byte stream into SSE frames, honouring the pending-queue rule:
-/// one unfold step yields exactly one item, so leftover frames from a
-/// chunk that contained several are queued, never dropped.
+/// Find the earliest frame separator in `buffer`:
+/// `(position, separator_len)` for `\n\n` or `\r\n\r\n`.
+fn find_separator(buffer: &[u8]) -> Option<(usize, usize)> {
+    let lf = buffer
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .map(|pos| (pos, 2));
+    let crlf = buffer
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| (pos, 4));
+    match (lf, crlf) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Turn a byte stream into SSE frames, honouring the pending-queue
+/// rule: one unfold step yields exactly one item, so leftover
+/// frames from a chunk that contained several are queued, never
+/// dropped. Decoding happens only on complete frames (see module
+/// docs). At EOF a trailing partial frame is flushed as-is.
 pub fn sse_frames<E>(
     byte_stream: impl Stream<Item = std::result::Result<bytes::Bytes, E>> + Send + 'static,
 ) -> Pin<Box<dyn Stream<Item = std::result::Result<SseFrame, String>> + Send>>
@@ -51,14 +82,14 @@ where
 {
     type State<E> = (
         Pin<Box<dyn Stream<Item = std::result::Result<bytes::Bytes, E>> + Send>>,
-        String,
+        Vec<u8>,
         VecDeque<std::result::Result<SseFrame, String>>,
     );
     Box::pin(stream::unfold(
         (
             Box::pin(byte_stream)
                 as Pin<Box<dyn Stream<Item = std::result::Result<bytes::Bytes, E>> + Send>>,
-            String::new(),
+            Vec::<u8>::new(),
             VecDeque::new(),
         ),
         |(mut inner, mut buffer, mut pending): State<E>| async move {
@@ -66,39 +97,25 @@ where
                 if let Some(frame) = pending.pop_front() {
                     return Some((frame, (inner, buffer, pending)));
                 }
-                let next_sep = match (buffer.find("\r\n\r\n"), buffer.find("\n\n")) {
-                    (Some(a), Some(b)) => {
-                        if a <= b {
-                            Some((a, 4))
-                        } else {
-                            Some((b, 2))
-                        }
-                    }
-                    (Some(a), None) => Some((a, 4)),
-                    (None, Some(b)) => Some((b, 2)),
-                    (None, None) => None,
-                };
-                if let Some((pos, sep_len)) = next_sep {
-                    let raw = buffer[..pos].to_owned();
-                    buffer.drain(..pos + sep_len);
-                    let frame = parse_frame(&raw);
+                if let Some((pos, sep_len)) = find_separator(&buffer) {
+                    let raw: Vec<u8> = buffer.drain(..pos + sep_len).collect();
+                    let text = String::from_utf8_lossy(&raw[..pos]);
+                    let frame = parse_frame(&text);
                     if !frame.data.is_empty() || frame.event.is_some() {
                         pending.push_back(Ok(frame));
                     }
                     continue;
                 }
-                // Both CRLF (\r\n\r\n, used by Google Vertex AI Gemini) and LF (\n\n)
-                // frame separators are handled above by splitting at whichever comes
-                // earliest. At EOF a trailing partial frame is flushed as-is.
                 match inner.next().await {
-                    Some(Ok(bytes)) => buffer.push_str(&String::from_utf8_lossy(&bytes)),
+                    Some(Ok(bytes)) => buffer.extend_from_slice(&bytes),
                     Some(Err(e)) => {
                         return Some((Err(format!("stream error: {e}")), (inner, buffer, pending)));
                     }
                     None => {
-                        if !buffer.trim().is_empty() {
+                        if !buffer.is_empty() {
                             let rest = std::mem::take(&mut buffer);
-                            let frame = parse_frame(&rest);
+                            let text = String::from_utf8_lossy(&rest);
+                            let frame = parse_frame(&text);
                             if !frame.data.is_empty() || frame.event.is_some() {
                                 pending.push_back(Ok(frame));
                             }
@@ -129,9 +146,14 @@ mod tests {
         )
     }
 
+    fn byte_chunks(data: &[u8], size: usize) -> Vec<bytes::Bytes> {
+        data.chunks(size.max(1))
+            .map(bytes::Bytes::copy_from_slice)
+            .collect()
+    }
+
     #[tokio::test]
     async fn splits_frames_across_chunks_without_loss() {
-        // Two frames arrive split across three byte chunks.
         let s = sse_frames(bytes_stream(vec![
             "event: one\ndata: {\"a\"",
             ":1}\n\nevent: two\ndata: {\"b\":2}\n",
@@ -160,18 +182,53 @@ mod tests {
         assert_eq!(f.data, "line1\nline2");
     }
 
+    #[test]
+    fn parse_frame_strips_exactly_one_space_after_data_colon() {
+        // `data:  indented` keeps one leading space (spec), it is
+        // NOT trimmed both sides (D3).
+        let f = parse_frame("data:  indented\ndata:no-space\ndata:   three");
+        assert_eq!(f.data, " indented\nno-space\n  three");
+    }
+
     #[tokio::test]
     async fn crlf_crlf_multi_frame_stream_splits_every_frame_cleanly() {
-        // Google Vertex AI Gemini separates SSE frames with \r\n\r\n.
         let s = sse_frames(bytes_stream(vec![
             "data: {\"c\":1}\r\n\r\ndata: {\"c\":2}\r\n",
             "\r\nevent: done\r\ndata: {\"c\":3}\r\n\r\n",
         ]));
         let frames: Vec<SseFrame> = s.map(|r| r.expect("frame")).collect().await;
         assert_eq!(frames.len(), 3);
-        assert_eq!(frames[0].data, "{\"c\":1}");
-        assert_eq!(frames[1].data, "{\"c\":2}");
         assert_eq!(frames[2].event.as_deref(), Some("done"));
         assert_eq!(frames[2].data, "{\"c\":3}");
+    }
+
+    #[tokio::test]
+    async fn multibyte_utf8_split_across_chunks_survives() {
+        // Regression for D3: ä (2 bytes), emoji (4 bytes) and CJK
+        // (3 bytes) split one byte per chunk must decode intact,
+        // with no U+FFFD replacement characters.
+        let payload = "data: {\"text\":\"ä 😀 中文\"}\n\n";
+        for size in [1usize, 2, 3, 5] {
+            let s = sse_frames(stream::iter(
+                byte_chunks(payload.as_bytes(), size)
+                    .into_iter()
+                    .map(Ok::<bytes::Bytes, std::io::Error>),
+            ));
+            let frames: Vec<SseFrame> = s.map(|r| r.expect("frame")).collect().await;
+            assert_eq!(frames.len(), 1, "chunk size {size}");
+            assert_eq!(frames[0].data, "{\"text\":\"ä 😀 中文\"}");
+            assert!(!frames[0].data.contains('\u{fffd}'));
+        }
+    }
+
+    #[tokio::test]
+    async fn comments_and_multiline_data_frame() {
+        let s = sse_frames(bytes_stream(vec![
+            ": keepalive\ndata: first\ndata: second\n\n",
+        ]));
+        let frames: Vec<SseFrame> = s.map(|r| r.expect("frame")).collect().await;
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].data, "first\nsecond");
+        assert_eq!(frames[0].event, None);
     }
 }

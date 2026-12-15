@@ -8,7 +8,9 @@
 //! Tokens are stored atomically with mode `0600` (Unix) in
 //! `<data-dir>/oauth_tokens.json` and are never exposed unmasked in logs or UIs.
 
+use crate::base64url_encode;
 use crate::catalog::mask_key;
+use crate::http_client::http_client_with_request_timeout;
 use primecortex_types::{PrimeCortexError, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -121,7 +123,7 @@ pub fn find_oauth_profile(provider_id: &str) -> Option<&'static OAuthProviderPro
 }
 
 /// Generated RFC 7636 PKCE pair + authorization URL ready to open in a browser.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PkceSession {
     /// Provider slug.
     pub provider_id: String,
@@ -138,7 +140,7 @@ pub struct PkceSession {
 }
 
 /// Persisted OAuth token entry for one provider.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredOAuthToken {
     /// Bearer access token.
     pub access_token: String,
@@ -160,6 +162,36 @@ pub struct StoredOAuthToken {
     /// Client ID used when obtaining this token (needed for refresh).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
+}
+
+impl std::fmt::Debug for PkceSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PkceSession")
+            .field("provider_id", &self.provider_id)
+            .field("state", &crate::redacted_debug(&self.state))
+            .field("code_verifier", &crate::redacted_debug(&self.code_verifier))
+            .field("code_challenge", &self.code_challenge)
+            .field("authorize_url", &self.authorize_url)
+            .field("redirect_uri", &self.redirect_uri)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for StoredOAuthToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredOAuthToken")
+            .field("access_token", &crate::redacted_debug(&self.access_token))
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_deref().map(crate::redacted_debug),
+            )
+            .field("token_type", &self.token_type)
+            .field("expires_at_unix", &self.expires_at_unix)
+            .field("account_hint", &self.account_hint)
+            .field("token_url", &self.token_url)
+            .field("client_id", &self.client_id)
+            .finish()
+    }
 }
 
 fn default_bearer() -> String {
@@ -217,8 +249,39 @@ impl OAuthTokenStore {
             .map_err(|e| PrimeCortexError::Storage(format!("parse {}: {e}", path.display())))
     }
 
-    /// Save atomically with `0o600` permissions on Unix (no TOCTOU window).
+    /// Path to the advisory lock file guarding load-modify-write
+    /// cycles on the token store (D16).
+    #[must_use]
+    pub fn lock_path(data_dir: &Path) -> PathBuf {
+        data_dir.join(format!("{OAUTH_TOKENS_FILE}.lock"))
+    }
+
+    /// Acquire the cross-process store lock (`File::lock`); the
+    /// returned file must stay alive for the whole critical
+    /// section. Callers always load fresh AFTER acquiring it.
+    fn lock_store(data_dir: &Path) -> Result<std::fs::File> {
+        std::fs::create_dir_all(data_dir)
+            .map_err(|e| PrimeCortexError::Storage(format!("mkdir {}: {e}", data_dir.display())))?;
+        let path = Self::lock_path(data_dir);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| PrimeCortexError::Storage(format!("open {}: {e}", path.display())))?;
+        file.lock()
+            .map_err(|e| PrimeCortexError::Storage(format!("lock {}: {e}", path.display())))?;
+        Ok(file)
+    }
+
+    /// Save atomically under the store lock (`0o600` on Unix).
     pub fn save(&self, data_dir: &Path) -> Result<()> {
+        let _guard = Self::lock_store(data_dir)?;
+        self.save_locked(data_dir)
+    }
+
+    /// Save assuming the caller already holds [`Self::lock_store`].
+    fn save_locked(&self, data_dir: &Path) -> Result<()> {
         std::fs::create_dir_all(data_dir)
             .map_err(|e| PrimeCortexError::Storage(format!("mkdir {}: {e}", data_dir.display())))?;
         let path = Self::path(data_dir);
@@ -270,27 +333,64 @@ impl OAuthTokenStore {
         None
     }
 
-    /// Store or replace a token and persist immediately.
+    fn provider_key(provider_id: &str) -> String {
+        find_oauth_profile(provider_id)
+            .map(|p| p.provider_id.to_owned())
+            .unwrap_or_else(|| provider_id.trim().to_ascii_lowercase())
+    }
+
+    /// Store or replace a token and persist immediately. The
+    /// write reloads the on-disk store under the file lock first,
+    /// so a stale in-memory copy cannot clobber another
+    /// process's tokens (D16).
     pub fn upsert(
         &mut self,
         provider_id: &str,
         token: StoredOAuthToken,
         data_dir: &Path,
     ) -> Result<()> {
-        let key = find_oauth_profile(provider_id)
-            .map(|p| p.provider_id.to_owned())
-            .unwrap_or_else(|| provider_id.trim().to_ascii_lowercase());
-        self.tokens.insert(key, token);
-        self.save(data_dir)
+        let key = Self::provider_key(provider_id);
+        let _guard = Self::lock_store(data_dir)?;
+        let mut fresh = Self::load(data_dir)?;
+        fresh.tokens.insert(key, token);
+        fresh.save_locked(data_dir)?;
+        *self = fresh;
+        Ok(())
     }
 
-    /// Remove a stored token and persist.
+    /// Compare-and-swap upsert used by refresh: the new token is
+    /// written only when the on-disk access token still equals
+    /// `expected_access` (D16). Returns `false` (writing nothing)
+    /// when another process refreshed first.
+    pub fn cas_upsert(
+        &mut self,
+        provider_id: &str,
+        expected_access: Option<&str>,
+        token: StoredOAuthToken,
+        data_dir: &Path,
+    ) -> Result<bool> {
+        let key = Self::provider_key(provider_id);
+        let _guard = Self::lock_store(data_dir)?;
+        let mut fresh = Self::load(data_dir)?;
+        let current = fresh.tokens.get(&key).map(|t| t.access_token.as_str());
+        if current != expected_access {
+            *self = fresh;
+            return Ok(false);
+        }
+        fresh.tokens.insert(key, token);
+        fresh.save_locked(data_dir)?;
+        *self = fresh;
+        Ok(true)
+    }
+
+    /// Remove a stored token and persist (locked reload-modify-write).
     pub fn remove(&mut self, provider_id: &str, data_dir: &Path) -> Result<bool> {
-        let key = find_oauth_profile(provider_id)
-            .map(|p| p.provider_id.to_owned())
-            .unwrap_or_else(|| provider_id.trim().to_ascii_lowercase());
-        let existed = self.tokens.remove(&key).is_some();
-        self.save(data_dir)?;
+        let key = Self::provider_key(provider_id);
+        let _guard = Self::lock_store(data_dir)?;
+        let mut fresh = Self::load(data_dir)?;
+        let existed = fresh.tokens.remove(&key).is_some();
+        fresh.save_locked(data_dir)?;
+        *self = fresh;
         Ok(existed)
     }
 }
@@ -312,9 +412,9 @@ pub fn start_pkce_session(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(profile.redirect_uri)
         .to_owned();
-    let code_verifier = random_urlsafe_token(48);
+    let code_verifier = random_urlsafe_token(48)?;
     let code_challenge = pkce_s256_challenge(&code_verifier);
-    let state = random_urlsafe_token(24);
+    let state = random_urlsafe_token(24)?;
 
     let authorize_url = format!(
         "{}?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
@@ -346,11 +446,8 @@ pub async fn exchange_pkce_code(
 ) -> Result<StoredOAuthToken> {
     let client_id = resolve_client_id(profile, client_id_override);
     let token_url = token_url_override.unwrap_or(profile.token_url);
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| PrimeCortexError::Provider(format!("http client: {e}")))?;
-    let resp = client
+    let client = http_client_with_request_timeout(Some(std::time::Duration::from_secs(20)))?;
+    let send = client
         .post(token_url)
         .form(&[
             ("grant_type", "authorization_code"),
@@ -359,8 +456,10 @@ pub async fn exchange_pkce_code(
             ("redirect_uri", session.redirect_uri.as_str()),
             ("code_verifier", session.code_verifier.as_str()),
         ])
-        .send()
+        .send();
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(20), send)
         .await
+        .map_err(|_| PrimeCortexError::Provider("oauth token exchange timed out".into()))?
         .map_err(|e| PrimeCortexError::Provider(format!("oauth token exchange failed: {e}")))?;
     if !resp.status().is_success() {
         let status = resp.status();
@@ -393,19 +492,18 @@ pub async fn refresh_oauth_token(
         .client_id
         .clone()
         .unwrap_or_else(|| resolve_client_id(profile, None));
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| PrimeCortexError::Provider(format!("http client: {e}")))?;
-    let resp = client
+    let client = http_client_with_request_timeout(Some(std::time::Duration::from_secs(20)))?;
+    let send = client
         .post(token_url)
         .form(&[
             ("grant_type", "refresh_token"),
             ("client_id", client_id.as_str()),
             ("refresh_token", refresh),
         ])
-        .send()
+        .send();
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(20), send)
         .await
+        .map_err(|_| PrimeCortexError::Provider("oauth refresh timed out".into()))?
         .map_err(|e| PrimeCortexError::Provider(format!("oauth refresh failed: {e}")))?;
     if !resp.status().is_success() {
         let status = resp.status();
@@ -424,6 +522,46 @@ pub async fn refresh_oauth_token(
         updated.refresh_token = existing.refresh_token.clone();
     }
     Ok(updated)
+}
+
+/// Refresh the stored token for `provider_id` and persist it with
+/// compare-and-swap (D16): the network refresh runs unlocked, the
+/// write only lands when nobody else refreshed in between; on a
+/// lost race the winner's token is reloaded and returned. A
+/// still-valid stored token is returned without any network call.
+pub async fn refresh_oauth_token_and_store(
+    profile: &OAuthProviderProfile,
+    provider_id: &str,
+    data_dir: &Path,
+) -> Result<StoredOAuthToken> {
+    for _round in 0..2 {
+        let mut store = OAuthTokenStore::load(data_dir)?;
+        let existing = store.get(provider_id).cloned().ok_or_else(|| {
+            PrimeCortexError::Provider(format!(
+                "no OAuth token saved for {provider_id}; run login first"
+            ))
+        })?;
+        if !existing.is_expired() {
+            return Ok(existing);
+        }
+        let updated = refresh_oauth_token(profile, &existing).await?;
+        if store.cas_upsert(
+            provider_id,
+            Some(&existing.access_token),
+            updated.clone(),
+            data_dir,
+        )? {
+            return Ok(updated);
+        }
+        // Lost the race: loop reloads the winner's token (and
+        // returns it above when it is still valid).
+    }
+    let store = OAuthTokenStore::load(data_dir)?;
+    store.get(provider_id).cloned().ok_or_else(|| {
+        PrimeCortexError::Provider(format!(
+            "no OAuth token saved for {provider_id}; run login first"
+        ))
+    })
 }
 
 fn parse_token_response(
@@ -482,58 +620,16 @@ pub fn pkce_s256_challenge(verifier: &str) -> String {
     base64url_encode(&digest)
 }
 
-fn random_urlsafe_token(bytes_len: usize) -> String {
-    // Pure-Rust entropy from OS `/dev/urandom` on Unix, with UUID/time fallback.
+fn random_urlsafe_token(bytes_len: usize) -> Result<String> {
+    // D16: OS randomness from `ring` on EVERY platform — no
+    // /dev/urandom fast path and no time+PID fallback whose output
+    // an attacker who knows the clock could predict.
     let mut buf = vec![0u8; bytes_len];
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom")
-            && f.read_exact(&mut buf).is_ok()
-        {
-            return base64url_encode(&buf);
-        }
-    }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let mut seed = Sha256::digest(format!("{nanos}-{}", std::process::id()).as_bytes()).to_vec();
-    for (i, slot) in buf.iter_mut().enumerate() {
-        if i % seed.len() == 0 && i > 0 {
-            seed = Sha256::digest(&seed).to_vec();
-        }
-        *slot = seed[i % seed.len()];
-    }
-    base64url_encode(&buf)
-}
-
-fn base64url_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 {
-            u32::from(chunk[1])
-        } else {
-            0
-        };
-        let b2 = if chunk.len() > 2 {
-            u32::from(chunk[2])
-        } else {
-            0
-        };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3f) as usize] as char);
-        }
-    }
-    out
+    use ring::rand::SecureRandom as _;
+    ring::rand::SystemRandom::new()
+        .fill(&mut buf)
+        .map_err(|e| PrimeCortexError::Provider(format!("secure random generation failed: {e}")))?;
+    Ok(base64url_encode(&buf))
 }
 
 fn url_encode(s: &str) -> String {
@@ -611,5 +707,87 @@ mod tests {
         assert!(!summary.contains("oauth-secret-access-9999"));
         assert!(!summary.contains("oauth-secret-refresh-8888"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn token_store_cas_only_writes_when_expected_matches() {
+        // D16 regression: a refresh that lost the race must not
+        // overwrite the winner's token.
+        let dir = std::env::temp_dir().join(format!("pc-oauth-cas-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tok = |access: &str| StoredOAuthToken {
+            access_token: access.to_owned(),
+            refresh_token: None,
+            token_type: "Bearer".into(),
+            expires_at_unix: Some(now_unix() + 3600),
+            account_hint: None,
+            token_url: None,
+            client_id: None,
+        };
+        let mut store = OAuthTokenStore::default();
+        store.upsert("openai", tok("access-A"), &dir).expect("seed");
+        assert!(OAuthTokenStore::lock_path(&dir).exists());
+        // Winner refreshes A -> B.
+        assert!(
+            store
+                .cas_upsert("openai", Some("access-A"), tok("access-B"), &dir)
+                .expect("cas winner")
+        );
+        // Loser still expects A: CAS refuses, disk keeps B.
+        assert!(
+            !store
+                .cas_upsert("openai", Some("access-A"), tok("access-C"), &dir)
+                .expect("cas loser")
+        );
+        let reloaded = OAuthTokenStore::load(&dir).expect("reload");
+        assert_eq!(
+            reloaded.get("openai-codex").expect("token").access_token,
+            "access-B"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oauth_debug_redacts_session_and_token_secrets() {
+        // D13 regression for OAuth types.
+        let token = StoredOAuthToken {
+            access_token: "access-secret-101".into(),
+            refresh_token: Some("refresh-secret-202".into()),
+            token_type: "Bearer".into(),
+            expires_at_unix: None,
+            account_hint: None,
+            token_url: None,
+            client_id: None,
+        };
+        let dbg = format!("{token:?}");
+        assert!(!dbg.contains("access-secret-101"), "{dbg}");
+        assert!(!dbg.contains("refresh-secret-202"), "{dbg}");
+        let mut store = OAuthTokenStore::default();
+        store.tokens.insert("openai-codex".into(), token);
+        assert!(!format!("{store:?}").contains("access-secret-101"));
+        let session = PkceSession {
+            provider_id: "openai-codex".into(),
+            state: "state-secret-303".into(),
+            code_verifier: "verifier-secret-404".into(),
+            code_challenge: "challenge".into(),
+            authorize_url: "https://example.invalid/auth".into(),
+            redirect_uri: "http://localhost/cb".into(),
+        };
+        let dbg = format!("{session:?}");
+        assert!(!dbg.contains("state-secret-303"), "{dbg}");
+        assert!(!dbg.contains("verifier-secret-404"), "{dbg}");
+    }
+
+    #[test]
+    fn pkce_sessions_are_unique_per_call() {
+        // Ring-backed randomness: two sessions never share a
+        // verifier/state (the old time+PID fallback could collide
+        // within one clock tick on non-Unix).
+        let prof = find_oauth_profile("openai").expect("profile");
+        let a = start_pkce_session(prof, None, None).expect("a");
+        let b = start_pkce_session(prof, None, None).expect("b");
+        assert_ne!(a.state, b.state);
+        assert_ne!(a.code_verifier, b.code_verifier);
+        assert_eq!(a.code_challenge, pkce_s256_challenge(&a.code_verifier));
     }
 }
