@@ -65,10 +65,21 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 /// Env var holding the optional web API bearer token.
 pub const WEB_TOKEN_ENV: &str = "PRIMECORTEX_WEB_TOKEN";
 
-/// Embedded frontend shell (`web/ui/index.html`, T6 split; its CSS/JS
-/// modules live beside it under `ui/` and are served by the
+/// Embedded frontend shell (T6 split; markup partials under
+/// `web/ui/html/`, assembled at compile time in order; CSS/JS modules
+/// live beside them under `ui/` and are served by the
 /// `routes::assets` handler).
-pub(crate) const INDEX_HTML: &str = include_str!("ui/index.html");
+pub(crate) const INDEX_HTML: &str = concat!(
+    include_str!("ui/html/head.html"),
+    include_str!("ui/html/sidebar.html"),
+    include_str!("ui/html/topbar-chat.html"),
+    include_str!("ui/html/view-files-general.html"),
+    include_str!("ui/html/view-providers-mcp.html"),
+    include_str!("ui/html/view-workspace.html"),
+    include_str!("ui/html/view-settings-tail.html"),
+    include_str!("ui/html/drawers.html"),
+    include_str!("ui/html/inspector.html"),
+);
 
 /// Crisp SVG browser favicon served at `/favicon.svg` and `/favicon.ico`.
 pub(crate) const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="16" fill="#0f0f11"/><rect x="3" y="3" width="58" height="58" rx="13" fill="none" stroke="#2a2a32" stroke-width="2"/><path d="M32 13L49 23v18L32 51 15 41V23l17-10z" fill="none" stroke="#f2f2f5" stroke-width="3.6" stroke-linejoin="round"/><path d="M25 27l6 5-6 5M34 37h7" fill="none" stroke="#f2f2f5" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;

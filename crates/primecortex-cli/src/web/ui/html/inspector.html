@@ -1,0 +1,136 @@
+  <aside id="codeg-inspector" class="inspector" aria-label="Live Split Workspace">
+    <div class="inspector-head">
+      <div class="inspector-tabs" role="tablist">
+        <button class="insp-tab active" data-split-tab="browser" type="button" title="Browser">
+          <span id="split-browser-dot" class="tab-dot"></span>
+          <span id="split-browser-tab-title">Browser</span>
+        </button>
+        <button class="insp-tab" data-split-tab="terminal" type="button" title="Persistent VT100 Terminal">
+          <span>Terminal</span>
+        </button>
+        <button class="insp-tab" data-split-tab="canvas" type="button" title="Pages &amp; Presentations">
+          <span>Seite</span>
+        </button>
+        <button class="insp-tab" data-split-tab="files" type="button" title="Files &amp; Git">
+          <span>Git &amp; Files</span>
+        </button>
+        <button class="insp-tab" data-split-tab="newtab" type="button" title="Neuer Tab">
+          <span>+ Neuer Tab</span>
+        </button>
+      </div>
+      <div style="display:flex;align-items:center;gap:2px;flex-shrink:0;">
+        <button id="split-fullscreen" class="btn ghost icon-only" type="button" title="Fullscreen" aria-label="Fullscreen">
+          <svg viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+        </button>
+        <button id="insp-refresh" class="btn ghost icon-only" type="button" title="Refresh" aria-label="Refresh" style="display:none;">
+          <svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+        </button>
+        <button id="insp-close" class="btn ghost icon-only" type="button" title="Split-Pane schließen" aria-label="Close split pane">
+          <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="inspector-body">
+      <!-- Split Panel 1: Shared Human + Agent Live Browser (Multi-Tab + Edge-to-Edge + Live Agent Cursor!) -->
+      <div id="split-panel-browser" class="split-pane-panel active">
+        <div id="split-browser-tabs-strip" style="display:none;align-items:center;gap:4px;padding:5px 8px;border-bottom:1px solid var(--border);background:var(--bg-panel);overflow-x:auto;flex-shrink:0;"></div>
+        <form id="split-browser-form" style="display:flex;gap:5px;align-items:center;padding:6px 8px;border-bottom:1px solid var(--border);background:var(--bg-rail);flex-shrink:0;">
+          <button id="split-b-back" class="btn ghost icon-only" style="width:28px;height:28px;" type="button" title="Back" disabled>←</button>
+          <button id="split-b-fwd" class="btn ghost icon-only" style="width:28px;height:28px;" type="button" title="Forward" disabled>→</button>
+          <button id="split-b-reload" class="btn ghost icon-only" style="width:28px;height:28px;" type="button" title="Reload" disabled>↻</button>
+          <input id="split-b-url" class="input mono" style="flex:1;height:28px;font-size:12px;border-radius:999px;padding:0 12px;" placeholder="https://www.google.com">
+          <button id="split-b-newtab" class="btn ghost icon-only" style="width:28px;height:28px;display:none;font-size:16px;" type="button" title="New tab">+</button>
+          <button id="split-b-launch" class="btn accent" style="height:28px;padding:0 10px;font-size:11.5px;display:none;" type="button">Start</button>
+          <button id="split-b-close" class="btn ghost icon-only" style="width:28px;height:28px;font-size:14px;color:var(--muted);display:none;" type="button" title="Close browser">×</button>
+        </form>
+        <div id="split-browser-stage" tabindex="0" style="flex:1;position:relative;overflow:hidden;background:#0a0908;outline:none;display:flex;align-items:center;justify-content:center;">
+          <canvas id="split-browser-canvas" style="display:none;width:100%;height:100%;user-select:none;touch-action:none;cursor:default;"></canvas>
+          <img id="split-browser-img" alt="Browser" style="display:none;width:100%;height:100%;object-fit:fill;user-select:none;" draggable="false">
+          <div id="split-agent-banner" class="agent-browser-banner" aria-live="polite">
+            <span class="agent-banner-dot"></span>
+            <span id="split-agent-banner-text"></span>
+          </div>
+          <div id="split-agent-cursor" class="agent-cursor-overlay" aria-hidden="true">
+            <div class="agent-cursor-ripple"></div>
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="#d97745" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"><path d="M4 3l7.2 17 2.5-6.2L20 11.2 4 3z"/></svg>
+            <span id="split-agent-cursor-label" class="agent-cursor-badge">Agent</span>
+          </div>
+          <div id="split-browser-empty" style="text-align:center;padding:24px;color:var(--muted);font-size:12.5px;">
+            <div id="split-browser-hint">…</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Split Panel 2: Live PTY Terminal beside Chat -->
+      <div id="split-panel-terminal" class="split-pane-panel" style="background:#0c0b0a;">
+        <div style="display:flex;align-items:center;justify-content:space-between;padding:6px 10px;border-bottom:1px solid var(--border);background:var(--bg-rail);font-size:11.5px;">
+          <span id="split-term-status" class="mono">Shell bereit</span>
+          <div style="display:flex;gap:4px;">
+            <button id="split-term-open" class="btn secondary" style="height:24px;font-size:11px;padding:0 8px;" type="button">+ Shell</button>
+            <button id="split-term-ctrlc" class="btn ghost" style="height:24px;font-size:11px;padding:0 6px;" type="button">Ctrl+C</button>
+          </div>
+        </div>
+        <pre id="split-term-out" tabindex="0" class="mono" style="flex:1;margin:0;padding:10px 12px;overflow:auto;color:#e6e2da;font-size:12px;line-height:1.38;white-space:pre-wrap;outline:none;">Klicke „+ Shell“ oder öffne eine Terminal-Session — live geteilt mit dem Agenten.</pre>
+        <form id="split-term-form" style="display:flex;gap:6px;padding:6px 8px;border-top:1px solid var(--border);background:var(--bg-rail);">
+          <span class="mono" style="color:var(--accent);padding:5px 2px 0;">$</span>
+          <input id="split-term-in" class="input mono" style="flex:1;height:28px;font-size:12px;" placeholder="Befehl ausführen...">
+          <button class="btn secondary" style="height:28px;font-size:11.5px;" type="submit">Run</button>
+        </form>
+      </div>
+
+      <!-- Split Panel 3: Pages & Presentations (Canvas Artifacts) -->
+      <div id="split-panel-canvas" class="split-pane-panel">
+        <div style="display:flex;align-items:center;justify-content:space-between;padding:6px 10px;border-bottom:1px solid var(--border);background:var(--bg-rail);gap:6px;">
+          <select id="split-canvas-select" class="input" style="height:28px;font-size:12px;flex:1;"></select>
+          <button id="split-canvas-refresh" class="btn ghost" style="height:28px;font-size:11.5px;" type="button">Reload</button>
+        </div>
+        <iframe id="split-canvas-frame" sandbox="allow-scripts" title="Canvas Artifact Preview" style="flex:1;border:0;width:100%;background:#ffffff;display:none;"></iframe>
+        <div id="split-canvas-empty" style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center;color:var(--muted);">
+          <div style="font-size:14px;font-weight:600;color:var(--text);margin-bottom:6px;">Seiten &amp; Präsentationen</div>
+          <div style="font-size:12.5px;max-width:300px;line-height:1.5;">Wenn der Agent mit <code>canvas.render</code> eine HTML-Seite, ein Dashboard oder eine Präsentation erstellt, erscheint sie hier live neben dem Chat.</div>
+        </div>
+      </div>
+
+      <!-- Split Panel 4: Git & Files Inspector -->
+      <div id="split-panel-files" class="split-pane-panel" style="padding:10px 12px;overflow-y:auto;gap:10px;">
+        <div id="inspector-body" style="display:flex;flex-direction:column;gap:10px;">Loading workspace...</div>
+      </div>
+
+      <!-- Split Panel 5: New Tab Launcher -->
+      <div id="split-panel-newtab" class="split-pane-panel">
+        <div class="newtab-wrap">
+          <form id="newtab-search-form" class="newtab-search">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--muted);flex-shrink:0;"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input id="newtab-search-input" placeholder="Dateien suchen oder URL eingeben...">
+          </form>
+          <div style="width:100%;max-width:460px;">
+            <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">Öffnen</div>
+            <div class="newtab-grid">
+              <button class="newtab-tile" data-newtab-open="browser" type="button">
+                <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+                <span>Live Browser</span>
+              </button>
+              <button class="newtab-tile" data-newtab-open="terminal" type="button">
+                <svg viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+                <span>Terminal</span>
+              </button>
+              <button class="newtab-tile" data-newtab-open="canvas" type="button">
+                <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="7" y1="9" x2="17" y2="9"/><line x1="7" y1="13" x2="13" y2="13"/></svg>
+                <span>Seite / Slides</span>
+              </button>
+              <button class="newtab-tile" data-newtab-open="files" type="button">
+                <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                <span>Git &amp; Files</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </aside>
+</div>
+
+<script type="module" src="/ui/js/main.js"></script>
+</body>
+</html>
