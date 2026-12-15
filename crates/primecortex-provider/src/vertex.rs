@@ -6,10 +6,11 @@
 //! - Application Default Credentials (ADC) via `GOOGLE_APPLICATION_CREDENTIALS` or
 //!   `~/.config/gcloud/application_default_credentials.json` (both `service_account` and
 //!   `authorized_user` refresh-token flows).
-//! - All 3 Vertex AI wires:
-//!   1. `VertexWire::Gemini` (`streamGenerateContent?alt=sse` — native images, PDFs, audio & video)
-//!   2. `VertexWire::OpenAiPartner` (`/endpoints/openapi/chat/completions`)
-//!   3. `VertexWire::AnthropicClaude` (`streamRawPredict` with `anthropic_version: "vertex-2023-10-16"`)
+//! - All Vertex AI wires ([`VertexWire`]):
+//!   1. `Gemini` (`streamGenerateContent?alt=sse` — native images, PDFs, audio & video)
+//!   2. `OpenAiPartner` (`/endpoints/openapi/chat/completions`)
+//!   3. `AnthropicClaude` (`streamRawPredict` with `anthropic_version: "vertex-2023-10-16"`)
+//!   4. `MistralRawPredict` and 5. `MetaMuseResponses` (Responses-shaped)
 //! - Per-model region (`global` -> `aiplatform.googleapis.com` or regional e.g. `europe-west4` ->
 //!   `europe-west4-aiplatform.googleapis.com`) and optional request `labels`.
 

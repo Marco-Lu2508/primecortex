@@ -1711,7 +1711,7 @@ fn env_var_nonempty(name: &str) -> Option<String> {
     if name.trim().is_empty() {
         return None;
     }
-    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+    crate::env_nonempty(name)
 }
 
 /// Build a concrete [`Provider`] from a catalog entry + credentials.

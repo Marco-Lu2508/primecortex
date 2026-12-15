@@ -234,6 +234,12 @@ pub(crate) fn redacted_debug(value: &str) -> &str {
     if value.is_empty() { "" } else { "<redacted>" }
 }
 
+/// Read a non-empty environment variable (the one implementation
+/// shared by the Gemini/Bedrock/catalog env readers, D20 dedupe).
+pub(crate) fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
 /// Base64URL without padding (RFC 4648 §5) — the single
 /// implementation shared by OAuth PKCE and Vertex JWT signing
 /// (D20 dedupe).

@@ -33,7 +33,7 @@ use super::http_client::{ClientSlot, with_idle_timeout};
 use super::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper};
 use super::wire_error::{ProviderHttpError, retry_http, status_error_internal};
 use super::{
-    CompletionRequest, Provider, ProviderEvent, ToolCallRequest, canonical_finish_reason,
+    CompletionRequest, Provider, ProviderEvent, ToolCallRequest, canonical_finish_reason, env_nonempty,
     parse_tool_arguments,
 };
 use async_trait::async_trait;
@@ -148,10 +148,6 @@ impl BedrockConfig {
             percent_encode_path_segment(&self.model)
         )
     }
-}
-
-fn env_nonempty(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
 /// Percent-encode one URL path segment (RFC 3986 unreserved characters

@@ -31,7 +31,7 @@ use super::http_client::{ClientSlot, with_idle_timeout};
 use super::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper};
 use super::sse::{SseFrame, sse_frames};
 use super::wire_error::{ProviderHttpError, retry_http, status_error_internal};
-use super::{CompletionRequest, Provider, ProviderEvent, ToolCallRequest, canonical_finish_reason};
+use super::{CompletionRequest, Provider, ProviderEvent, ToolCallRequest, canonical_finish_reason, env_nonempty};
 use async_trait::async_trait;
 use futures::stream::{self, Stream, StreamExt};
 use primecortex_types::{ContentPart, Message, PrimeCortexError, Result, Role};
@@ -113,10 +113,6 @@ impl GeminiConfig {
             percent_encode_path_segment(&self.model)
         )
     }
-}
-
-fn env_nonempty(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
 /// `GEMINI_API_KEY` wins over the `PRIMECORTEX_`-prefixed fallback;
