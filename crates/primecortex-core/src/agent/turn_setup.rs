@@ -199,7 +199,10 @@ impl Agent {
         {
             let all: Vec<primecortex_types::MemoryEntry> = prefs
                 .into_iter()
-                .filter(|e| e.kind == primecortex_types::MemoryKind::Preference)
+                .filter(|e| {
+                    e.kind == primecortex_types::MemoryKind::Preference
+                        && !crate::profile::preference_suppressed(e)
+                })
                 .take(MAX_PROFILE_PREFS_IN_PROMPT)
                 .collect();
             // Simulate `render_profile_preferences`: header, then

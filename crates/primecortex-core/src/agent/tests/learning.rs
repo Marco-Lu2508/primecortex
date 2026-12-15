@@ -1915,10 +1915,11 @@ async fn profile_extraction_without_provider_writes_nothing() {
 }
 
 #[tokio::test]
-async fn profile_nudge_defers_success_until_interval_failure_extracts_now() {
+async fn profile_nudge_defers_success_until_interval_failure_turns_rate_limited() {
     // Hermes nudge: with interval 3, successful turns 1-2 skip
-    // extraction (no Reviewer call), turn 3 extracts. A failure
-    // turn (steps exhausted) extracts immediately regardless.
+    // extraction (no Reviewer call), turn 3 extracts. LEARN-14:
+    // failure turns are rate-limited by the same interval — a
+    // single failure turn at interval 10 extracts nothing.
     let memory = Arc::new(std::sync::Mutex::new(
         primecortex_memory::MemoryStore::in_memory().expect("memory"),
     ));
@@ -1962,7 +1963,8 @@ async fn profile_nudge_defers_success_until_interval_failure_extracts_now() {
     );
     assert_eq!(profile_row_count(&memory), 1, "fact persisted at boundary");
 
-    // Failure turn extracts immediately (no interval wait):
+    // Failure turn is rate-limited too (LEARN-14): at interval 10
+    // a single steps-exhausted turn must NOT extract.
     // exhaust the step budget via a looping tool provider.
     let memory_f = Arc::new(std::sync::Mutex::new(
         primecortex_memory::MemoryStore::in_memory().expect("memory f"),
@@ -1999,10 +2001,10 @@ async fn profile_nudge_defers_success_until_interval_failure_extracts_now() {
     assert!(!out.finished_cleanly, "steps exhausted => failure outcome");
     assert_eq!(
         reviewer_f.calls.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "failure turn extracts immediately"
+        0,
+        "failure turn inside the interval must not extract (rate-limited)"
     );
-    assert_eq!(profile_row_count(&memory_f), 1);
+    assert_eq!(profile_row_count(&memory_f), 0);
 }
 
 // --- harness profiles + loop guard + quiet stop (Welle 4) ---

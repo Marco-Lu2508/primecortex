@@ -337,9 +337,12 @@ pub(super) fn attribute_playbook_outcome(
 
 /// Post-turn profile extraction (best effort, never fails the turn):
 /// Hermes-style nudge — every Nth completed turn
-/// (`profile_nudge_interval`, default 10; `0` = every turn),
-/// failure turns ALWAYS extract. Loads the top related existing
-/// facts for dedup, extracts via the Reviewer provider,
+/// (`profile_nudge_interval`, default 10; `0` = every turn).
+/// LEARN-14: the interval rate-limits ALL turns — failure turns no
+/// longer bypass it (a failure-heavy workload previously fired an
+/// unbounded-rate extraction side call on every non-clean turn);
+/// every turn advances the same counter. Loads the top related
+/// existing facts for dedup, extracts via the Reviewer provider,
 /// persists ADD-only (see [`crate::profile`]).
 async fn extract_profile_after_turn(
     profile_store: Option<&Arc<std::sync::Mutex<primecortex_memory::MemoryStore>>>,
@@ -348,7 +351,7 @@ async fn extract_profile_after_turn(
     counter: &std::sync::Mutex<usize>,
     interval_cfg: usize,
     history: &[Message],
-    finished_cleanly: bool,
+    _finished_cleanly: bool,
 ) {
     let (Some(store), Some(provider)) = (profile_store, provider) else {
         return;
@@ -362,7 +365,7 @@ async fn extract_profile_after_turn(
     // in fake mode the CLI still wires the deterministic fake as
     // Reviewer, whose non-JSON reply parses to nothing.
     let interval = interval_cfg.min(1_000);
-    let should_run = if !finished_cleanly || interval == 0 {
+    let should_run = if interval == 0 {
         true
     } else if let Ok(mut count) = counter.lock() {
         *count += 1;
