@@ -37,6 +37,7 @@ use primecortex_types::{
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub mod acp;
 pub mod auth;
 pub mod batch;
 pub mod daemon;
@@ -62,6 +63,7 @@ pub mod vault;
 pub mod wave;
 pub mod web;
 
+pub(crate) use acp::*;
 pub(crate) use auth::*;
 pub(crate) use batch::*;
 pub(crate) use daemon::*;

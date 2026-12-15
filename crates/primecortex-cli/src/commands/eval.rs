@@ -396,3 +396,112 @@ pub(crate) async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// Legacy bare `primecortex eval` (text-turn scenarios with --profile),
+/// extracted from the `main` dispatch match arm.
+pub(crate) async fn cmd_eval_legacy(args: &[String]) -> anyhow::Result<()> {
+    let flags = parse_flags(args)?;
+    // Stable --profile semantics for eval callers: a known
+    // profile filters the scenario toolset below; an unknown
+    // value prints the unsupported message (with the list)
+    // and exits 2 — no panic, no silent rich fallback.
+    let profile = profile_or_exit2(&flags);
+    let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
+    let mut cfg = agent_config(flags.reasoning.as_deref());
+    cfg.profile = profile;
+    // Eval stays bit-stable by default; the learning layer
+    // joins only with an explicit paging budget (reflections
+    // off in eval — scores must not depend on run history).
+    if !learning_disabled()
+        && let Some(budget) = flags.page_budget.filter(|b| *b > 0).or_else(|| {
+            env_nonempty("PRIMECORTEX_PAGE_BUDGET")
+                .and_then(|v| v.parse::<usize>().ok().filter(|b| *b > 0))
+        })
+    {
+        cfg.paging_budget = Some(budget);
+    }
+    let cwd = cwd(&flags);
+    let scenarios = Scenario::builtin();
+    let eval_tools = Arc::new(profiled_registry(&registry(), profile));
+    let report = run_scenarios(provider, eval_tools, cfg, cwd, &scenarios).await;
+    for s in &report.scores {
+        println!("{}: score={:.3} ({} ms)", s.name, s.score, s.millis);
+    }
+    println!("mean: {:.3}", report.mean);
+    if report.mean < 0.5 {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// Cross-harness fake bench (`--external` probes foreign CLIs honestly;
+/// `--probe-only` reports the probe alone and always exits 0),
+/// extracted from the `main` dispatch match arm.
+// Cross-harness fake bench (--external probes foreign CLIs honestly;
+// --probe-only reports the probe alone and always exits 0).
+pub(crate) async fn cmd_bench(args: &[String]) -> anyhow::Result<()> {
+    let flags = parse_flags(args)?;
+    if flags.probe_only {
+        for harness in primecortex_eval::ExternalHarness::known() {
+            match harness.probe() {
+                Some(path) => {
+                    println!("external {}: installed ({})", harness.name, path.display());
+                }
+                None => {
+                    println!("external {}: not installed", harness.name);
+                }
+            }
+        }
+        // Exit 0 even when nothing is installed: a probe is a
+        // report, not a measurement. Default bench behaviour
+        // (fake scenarios + mean gate) is unchanged below.
+        return Ok(());
+    }
+    let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
+    let cwd = cwd(&flags);
+    let mut fake = FakeProvider::text_only("ready");
+    fake.tool_calls = vec![primecortex_provider::ToolCallRequest {
+        id: "c1".to_owned(),
+        name: "fs.read".to_owned(),
+        arguments: serde_json::json!({ "path": "Cargo.toml" }),
+    }];
+    let rows = primecortex_eval::run_fake_bench(
+        Arc::new(fake),
+        registry(),
+        flags_agent_config(&flags),
+        cwd,
+    )
+    .await;
+    let _ = provider;
+    for row in &rows {
+        println!(
+            "{}: score={:.3} ({} ms) {}",
+            row.scenario,
+            row.score,
+            row.millis,
+            if row.passed { "PASS" } else { "FAIL" }
+        );
+    }
+    let mean = if rows.is_empty() {
+        0.0
+    } else {
+        rows.iter().map(|r| r.score).sum::<f32>() / rows.len() as f32
+    };
+    println!("mean: {mean:.3}");
+    if flags.external {
+        for harness in primecortex_eval::ExternalHarness::known() {
+            match harness.probe() {
+                Some(path) => {
+                    println!("external {}: installed ({})", harness.name, path.display());
+                }
+                None => {
+                    println!("external {}: not installed", harness.name);
+                }
+            }
+        }
+    }
+    if mean < 0.5 {
+        std::process::exit(1);
+    }
+    Ok(())
+}
