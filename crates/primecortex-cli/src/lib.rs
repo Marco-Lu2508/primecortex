@@ -393,6 +393,11 @@ struct PersistedJob {
     status: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     runs: Vec<PersistedRun>,
+    /// Creation instant (RFC3339), additive: legacy rows without
+    /// it get load time once (stored on migration), then it
+    /// survives restarts unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_at: Option<String>,
 }
 
 impl PersistedJob {
@@ -409,6 +414,7 @@ impl PersistedJob {
             last_run: None,
             status: None,
             runs: Vec::new(),
+            created_at: Some(job.created_at.to_rfc3339()),
         }
     }
 
@@ -553,17 +559,40 @@ fn free_schedule_backup_path(path: &Path) -> PathBuf {
     first
 }
 
-/// Copy `src` to `dst` and `sync_all` the backup file.
+/// Copy `src` to `dst` and `sync_all` the backup file. On Unix the
+/// new file is created with mode `0600` before any byte is written
+/// (the backup holds the full schedule; no window at legacy mode).
 fn copy_and_sync_schedule(src: &Path, dst: &Path) -> anyhow::Result<()> {
-    std::fs::copy(src, dst)
+    use std::io::Write as _;
+    let bytes = std::fs::read(src)
         .map_err(|e| anyhow::anyhow!("back up {} to {}: {e}", src.display(), dst.display()))?;
-    let file = std::fs::OpenOptions::new()
-        .write(true)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options
         .open(dst)
-        .map_err(|e| anyhow::anyhow!("open backup {}: {e}", dst.display()))?;
+        .map_err(|e| anyhow::anyhow!("create backup {}: {e}", dst.display()))?;
+    file.write_all(&bytes)
+        .map_err(|e| anyhow::anyhow!("write backup {}: {e}", dst.display()))?;
     file.sync_all()
         .map_err(|e| anyhow::anyhow!("sync backup {}: {e}", dst.display()))?;
     Ok(())
+}
+
+/// Rename the legacy file onto its backup path, tightening the
+/// legacy file's mode to `0600` (Unix) first so the resulting
+/// backup never sits at the legacy mode.
+fn finish_schedule_rename(legacy_path: &Path, backup: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(legacy_path, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(legacy_path, backup)
 }
 
 /// Migration marker row (`__migration` table of the schedule db).
@@ -641,6 +670,26 @@ fn migrate_schedule_json(db: &Db, path: &Path) -> anyhow::Result<()> {
             backup.display()
         )
     })?;
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        // A 0-byte/whitespace-only file holds no data: back it up
+        // like any legacy file and start the fresh db (only
+        // non-empty unparseable content fails closed).
+        eprintln!(
+            "schedule: legacy file {} is empty; backed up to {} and a fresh cortexdb store started",
+            path.display(),
+            backup.display()
+        );
+        write_schedule_marker(
+            db,
+            &ScheduleMarker {
+                source_header: "empty".to_owned(),
+                phase: "done".to_owned(),
+                counts: std::collections::BTreeMap::new(),
+            },
+        )?;
+        let _ = finish_schedule_rename(path, &backup);
+        return Ok(());
+    }
     if bytes.starts_with(b"SQLite format 3\0") {
         eprintln!(
             "schedule: legacy SQLite file {} not imported; bytes preserved at {} and a fresh cortexdb store started",
@@ -655,7 +704,7 @@ fn migrate_schedule_json(db: &Db, path: &Path) -> anyhow::Result<()> {
                 counts: std::collections::BTreeMap::new(),
             },
         )?;
-        let _ = std::fs::rename(path, &backup);
+        let _ = finish_schedule_rename(path, &backup);
         return Ok(());
     }
     let text = String::from_utf8(bytes.clone()).map_err(|e| {
@@ -689,11 +738,16 @@ fn migrate_schedule_json(db: &Db, path: &Path) -> anyhow::Result<()> {
                 row.runs.clone(),
                 primecortex_orchestrate::DEFAULT_MAX_RUNS_PER_JOB,
             );
-            let migrated = PersistedJob {
+            let mut migrated = PersistedJob {
                 runs: Vec::new(),
                 ..row.clone()
             }
             .with_runs(runs);
+            if migrated.created_at.is_none() {
+                // Legacy job without the field: load time once,
+                // stored now so later restarts keep it identical.
+                migrated.created_at = Some(chrono::Utc::now().to_rfc3339());
+            }
             Ok((row.id.as_bytes().to_vec(), serde_json::to_vec(&migrated)?))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -741,7 +795,7 @@ fn migrate_schedule_json(db: &Db, path: &Path) -> anyhow::Result<()> {
             counts,
         },
     )?;
-    if let Err(e) = std::fs::rename(path, &backup) {
+    if let Err(e) = finish_schedule_rename(path, &backup) {
         eprintln!(
             "schedule: migration done but renaming {} onto {} failed: {e}",
             path.display(),
@@ -840,7 +894,11 @@ fn row_to_job(row: &PersistedJob) -> anyhow::Result<Job> {
         } else {
             JobState::Active
         },
-        created_at: chrono::Utc::now(),
+        created_at: row
+            .created_at
+            .as_deref()
+            .map(parse_ts)
+            .unwrap_or_else(chrono::Utc::now),
     })
 }
 
@@ -2095,6 +2153,15 @@ mod schedule_store_tests {
         assert!(!path.exists(), "legacy schedule.json renamed onto backup");
         let bak = PathBuf::from(format!("{}.pre-cortexdb.bak", path.display()));
         assert_eq!(std::fs::read_to_string(&bak).expect("bak"), fixture);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&bak)
+                .expect("bak meta")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "backup must be created 0600");
+        }
         assert!(dir.join(SCHEDULE_DB_NAME).is_dir());
         // Idempotent second load.
         let store2 = FileJobStore::load(&path).expect("second load");
@@ -2116,6 +2183,93 @@ mod schedule_store_tests {
         }
         let store = FileJobStore::load(&path).expect("reload");
         assert_eq!(store.previous_tick().expect("tick"), Some(tick));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_schedule_json_starts_fresh_with_backup() {
+        for bytes in [&b""[..], &b"  \n\t"[..]] {
+            let dir = temp_dir("empty");
+            let path = dir.join(SCHEDULE_FILE_NAME);
+            std::fs::write(&path, bytes).expect("write empty legacy");
+            let store = FileJobStore::load(&path).expect("empty legacy opens fresh");
+            assert!(store.list().expect("list").is_empty());
+            store.insert(test_job("after-empty")).expect("insert");
+            drop(store);
+            let bak = PathBuf::from(format!("{}.pre-cortexdb.bak", path.display()));
+            assert_eq!(
+                std::fs::read(&bak).expect("backup exists"),
+                bytes.to_vec(),
+                "original bytes preserved in backup"
+            );
+            assert!(!path.exists(), "empty legacy renamed onto backup");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn created_at_survives_restart_and_migration() {
+        let fixed = chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05+00:00")
+            .expect("ts")
+            .with_timezone(&chrono::Utc);
+        // Insert path: created_at persists across reopen.
+        let dir = temp_dir("created-at");
+        let path = dir.join(SCHEDULE_FILE_NAME);
+        {
+            let store = FileJobStore::load(&path).expect("load");
+            let mut job = test_job("dated");
+            job.created_at = fixed;
+            store.insert(job).expect("insert");
+        }
+        let store = FileJobStore::load(&path).expect("reopen");
+        assert_eq!(
+            store.get("dated").expect("get").expect("job").created_at,
+            fixed
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Migration path: fixture value migrates; a job without the
+        // field gets load time once, stored identically thereafter.
+        let dir = temp_dir("created-at-migrate");
+        let path = dir.join(SCHEDULE_FILE_NAME);
+        let fixture = serde_json::json!([
+            {
+                "id": "dated", "label": "dated", "expression": "0 9 * * *",
+                "zone": "UTC", "prompt": "hi", "cwd": null, "context_from": null,
+                "paused": false, "created_at": "2026-01-02T03:04:05+00:00"
+            },
+            {
+                "id": "undated", "label": "undated", "expression": "0 9 * * *",
+                "zone": "UTC", "prompt": "hi", "cwd": null, "context_from": null,
+                "paused": false
+            }
+        ])
+        .to_string();
+        std::fs::write(&path, &fixture).expect("write fixture");
+        let before = chrono::Utc::now();
+        let first_stamp;
+        {
+            let store = FileJobStore::load(&path).expect("migrating load");
+            assert_eq!(
+                store.get("dated").expect("get").expect("job").created_at,
+                fixed,
+                "fixture created_at migrates verbatim"
+            );
+            let undated = store.get("undated").expect("get").expect("job");
+            assert!(
+                undated.created_at >= before && undated.created_at <= chrono::Utc::now(),
+                "undated job stamped at load time: {}",
+                undated.created_at
+            );
+            first_stamp = undated.created_at;
+        }
+        let store = FileJobStore::load(&path).expect("second load");
+        assert_eq!(
+            store.get("undated").expect("get").expect("job").created_at,
+            first_stamp,
+            "load-time stamp was stored, not re-stamped"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

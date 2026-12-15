@@ -221,6 +221,10 @@ impl GuardedChild {
 
     /// SIGINT the child (Unix; kill fallback elsewhere), then wait
     /// at most `timeout` for exit; on expiry kill + reap.
+    // Retained test helper: the ticker e2e now polls with
+    // `signal_int` + `try_wait` (retryable), but other tests may
+    // prefer this one-shot form.
+    #[allow(dead_code)]
     pub fn wait_after_int(&mut self, timeout: Duration) -> Option<ExitStatus> {
         if !self.signal_int() {
             self.kill_now();
@@ -229,6 +233,7 @@ impl GuardedChild {
     }
 
     /// Kill the child (SIGKILL / TerminateProcess), without waiting.
+    #[allow(dead_code)]
     pub fn kill_now(&mut self) {
         if let Some(child) = self.child.as_mut() {
             let _ = child.kill();

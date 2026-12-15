@@ -1640,6 +1640,15 @@ mod migration_tests {
         assert!(!path.exists(), "legacy path freed by migration rename");
         let bak = std::path::PathBuf::from(format!("{}.pre-cortexdb.bak", path.display()));
         assert_eq!(std::fs::read(&bak).expect("read bak"), fixture);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&bak)
+                .expect("bak meta")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "backup must be created 0600");
+        }
         // Idempotent: second open, same state.
         let store = SessionStore::open(&path).expect("second open");
         assert_eq!(store.list().expect("list").len(), 2);
@@ -1780,6 +1789,30 @@ mod migration_tests {
         // per id); every distinct session from both handles survives.
         assert_eq!(got, want);
         let _ = std::fs::remove_dir_all(format!("{}.cdb", path.display()));
+    }
+
+    #[test]
+    fn empty_and_whitespace_legacy_files_start_fresh_with_backup() {
+        for bytes in [&b""[..], &b"  \n\t"[..]] {
+            let path = temp_path("mig-empty");
+            std::fs::write(&path, bytes).expect("write empty legacy");
+            let store = SessionStore::open(&path).expect("empty legacy opens fresh");
+            assert!(store.list().expect("list").is_empty());
+            let s = sess("after empty", 100, 200);
+            store
+                .save(&s, &[Message::user("hi")])
+                .expect("save on fresh db");
+            drop(store);
+            let bak = std::path::PathBuf::from(format!("{}.pre-cortexdb.bak", path.display()));
+            assert_eq!(
+                std::fs::read(&bak).expect("backup exists"),
+                bytes.to_vec(),
+                "original bytes preserved in backup"
+            );
+            assert!(!path.exists(), "empty legacy renamed onto backup");
+            let _ = std::fs::remove_file(&bak);
+            let _ = std::fs::remove_dir_all(format!("{}.cdb", path.display()));
+        }
     }
 
     /// Child entry for the multi-process test (no-op without env).

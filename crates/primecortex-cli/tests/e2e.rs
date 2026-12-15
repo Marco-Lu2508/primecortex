@@ -830,7 +830,7 @@ fn unknown_command_exits_2() {
 
 /// `schedule run` ticker (E2E): a seconds-field job fires as an agent
 /// turn with the fake provider, run history persists into
-/// schedule.json (last_run/status), and SIGINT stops it cleanly.
+/// schedule.cdb (last_run/status), and SIGINT stops it cleanly.
 #[test]
 fn schedule_run_ticker_fires_and_persists_history() {
     let data = temp_data("schedule-run");
@@ -877,15 +877,29 @@ fn schedule_run_ticker_fires_and_persists_history() {
     .stdin(std::process::Stdio::null());
     let mut guard = common::GuardedChild::spawn(&mut cmd);
 
+    // Explicit ready line first (the ticker prints it once its loop
+    // is armed), then the first fired job. generous deadlines: these
+    // waits must survive a heavily loaded parallel test run.
+    let ready_line = guard
+        .wait_for_line(
+            |line| line.contains("schedule ticker: checking"),
+            Duration::from_secs(60),
+        )
+        .unwrap_or_default();
+    assert!(
+        !ready_line.is_empty(),
+        "ticker ready line within 60s\n{}",
+        guard.diagnostics()
+    );
     let fired_line = guard
         .wait_for_line(
             |line| line.contains(&job_id) && line.contains("success"),
-            Duration::from_secs(20),
+            Duration::from_secs(60),
         )
         .unwrap_or_default();
     assert!(
         !fired_line.is_empty(),
-        "ticker must fire {job_id} within 20s\n{}",
+        "ticker must fire {job_id} within 60s\n{}",
         guard.diagnostics()
     );
     assert!(
@@ -893,16 +907,28 @@ fn schedule_run_ticker_fires_and_persists_history() {
         "fake reply expected: {fired_line}"
     );
 
-    // SIGINT stops the ticker cleanly (exit 0); wait at most 10s,
-    // then the guard kills it.
+    // SIGINT stops the ticker cleanly (exit 0). Under load a tick's
+    // turn can still be finishing when the signal lands, and the
+    // loop only observes it between ticks, so re-send SIGINT while
+    // polling for exit instead of one fixed 10s wait.
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
-        let status = guard.wait_after_int(Duration::from_secs(10));
+        use std::time::Instant;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut status = None;
+        while Instant::now() < deadline {
+            guard.signal_int();
+            if let Some(exited) = guard.try_wait() {
+                status = Some(exited);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
         assert_eq!(
             status.and_then(|s| s.code()),
             Some(0),
-            "ticker must exit cleanly on SIGINT within 10s (signal={:?});\n{}",
+            "ticker must exit cleanly on SIGINT within 30s (signal={:?});\n{}",
             status.and_then(|s| s.signal()),
             guard.diagnostics()
         );
@@ -913,18 +939,30 @@ fn schedule_run_ticker_fires_and_persists_history() {
         let _ = guard.wait_timeout(Duration::from_secs(10));
     }
 
-    // History persisted in schedule.cdb: reopening through the
-    // public store API sees the recorded run(s).
+    // History persisted in schedule.cdb: poll through the public
+    // store API with a generous deadline (the recording tick may
+    // still be landing when the ticker exits under load).
     assert!(data.join("schedule.cdb").is_dir(), "schedule.cdb exists");
     let store =
         primecortex_cli::FileJobStore::load(&data.join(primecortex_cli::SCHEDULE_FILE_NAME))
             .expect("open schedule store");
-    let runs = store.runs_for(&job_id).expect("runs");
-    assert!(!runs.is_empty(), "at least one recorded run: {runs:?}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut runs = Vec::new();
+    while std::time::Instant::now() < deadline {
+        runs = store.runs_for(&job_id).expect("runs");
+        if runs
+            .iter()
+            .any(|r| r.outcome == primecortex_orchestrate::RunOutcomeKind::Success)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
     assert!(
         runs.iter()
             .any(|r| r.outcome == primecortex_orchestrate::RunOutcomeKind::Success),
-        "a successful run was recorded: {runs:?}"
+        "a successful run was recorded within 30s: {runs:?}\n{}",
+        guard.diagnostics()
     );
 
     // `schedule list` still works after the ticker stopped.

@@ -63,19 +63,31 @@ pub(crate) fn free_backup_path(path: &Path) -> PathBuf {
     first
 }
 
-/// Copy `src` to `dst` and `sync_all` the backup file.
+/// Copy `src` to `dst` and `sync_all` the backup file. On Unix the
+/// new file is created with mode `0600` before any byte is written
+/// (the backup holds the full memory corpus; no window at the
+/// legacy file's mode).
 fn copy_and_sync(src: &Path, dst: &Path) -> Result<()> {
-    std::fs::copy(src, dst).map_err(|e| {
+    use std::io::Write as _;
+    let bytes = std::fs::read(src).map_err(|e| {
         PrimeCortexError::Storage(format!(
             "back up {} to {}: {e}",
             src.display(),
             dst.display()
         ))
     })?;
-    let file = std::fs::OpenOptions::new()
-        .write(true)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options
         .open(dst)
-        .map_err(|e| PrimeCortexError::Storage(format!("open backup {}: {e}", dst.display())))?;
+        .map_err(|e| PrimeCortexError::Storage(format!("create backup {}: {e}", dst.display())))?;
+    file.write_all(&bytes)
+        .map_err(|e| PrimeCortexError::Storage(format!("write backup {}: {e}", dst.display())))?;
     file.sync_all()
         .map_err(|e| PrimeCortexError::Storage(format!("sync backup {}: {e}", dst.display())))?;
     Ok(())
@@ -184,6 +196,13 @@ fn expected_counts(state: &MemoryDbState) -> BTreeMap<String, usize> {
 
 /// Rename the legacy file onto its backup path (best-effort).
 fn finish_rename(legacy_path: &Path, backup: &Path) {
+    // The renamed legacy file becomes the backup: tighten its mode
+    // to 0600 first so the backup never sits at the legacy mode.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(legacy_path, std::fs::Permissions::from_mode(0o600));
+    }
     if let Err(e) = std::fs::rename(legacy_path, backup) {
         tracing::warn!(
             "memory migration done but renaming {} onto {} failed: {e}",
@@ -204,6 +223,26 @@ fn migrate_legacy(db: &Db, legacy_path: &Path) -> Result<()> {
             backup_note(&backup)
         ))
     })?;
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        // A 0-byte/whitespace-only file holds no data: back it up
+        // like any legacy file and start the fresh db (only
+        // non-empty unparseable content fails closed).
+        tracing::warn!(
+            "legacy memory file {} is empty; backed up to {} and a fresh cortexdb store started",
+            legacy_path.display(),
+            backup.display()
+        );
+        write_marker(
+            db,
+            &MigrationMarker {
+                source_header: "empty".to_owned(),
+                phase: "done".to_owned(),
+                counts: BTreeMap::new(),
+            },
+        )?;
+        finish_rename(legacy_path, &backup);
+        return Ok(());
+    }
     if bytes.starts_with(b"SQLite format 3\0") {
         tracing::warn!(
             "legacy SQLite memory file {} not imported (no SQLite importer); \
