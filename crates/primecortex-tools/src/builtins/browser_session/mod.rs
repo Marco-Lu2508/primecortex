@@ -53,6 +53,9 @@ pub(crate) use crate::{Tool, ToolContext};
 mod banner;
 mod conn;
 mod conn_api;
+mod consent;
+#[cfg(test)]
+mod consent_fixtures;
 mod frames;
 mod human;
 mod input;
@@ -89,13 +92,16 @@ pub use view::{
 };
 pub use web_api::{web_browser_list, web_browser_open};
 
-pub(crate) use banner::try_dismiss_consent_banner;
+pub(crate) use banner::handle_consent_banner;
+#[cfg(test)]
+pub(crate) use banner::handle_consent_banner_with_policy;
 pub(crate) use conn::CdpConn;
 pub(crate) use conn_api::{decode_base64_std, decode_base64_std_pub};
-pub(crate) use frames::{
-    collect_child_frames, eval_in_oopif_target, find_iframe_viewport_offset,
-    is_consent_accept_label,
+pub(crate) use consent::{
+    ConsentButtonKind, ConsentCandidate, ConsentPolicy, ConsentReport, attach_refs_by_name,
+    classify_consent_label, report_from_candidates, select_reject_index,
 };
+pub(crate) use frames::{collect_child_frames, eval_in_oopif_target, find_iframe_viewport_offset};
 pub(crate) use human::{
     human_click, human_click_opts, human_drag, human_move_mouse, human_scroll_at, human_type,
 };
@@ -115,7 +121,7 @@ pub(crate) use types::{BrowserDiagnosticEntry, push_diagnostic};
 pub(crate) use view::{attach_session_to_target, fetch_page_targets};
 
 #[cfg(test)]
-pub(crate) use session::plant_fake_shared_session;
+pub(crate) use session::{fake_shared_lock, plant_fake_shared_session};
 
 #[cfg(test)]
 mod tests;

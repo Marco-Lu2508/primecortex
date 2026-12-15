@@ -1,37 +1,5 @@
-//! Consent-label matching, OOPIF evaluation and AX-ref extraction.
+//! OOPIF evaluation and AX-ref extraction.
 use super::*;
-
-/// Normalize a button label for cookie/GDPR consent matching.
-pub(crate) fn is_consent_accept_label(raw: &str) -> bool {
-    let norm: String = raw
-        .trim()
-        .to_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    matches!(
-        norm.as_str(),
-        "zustimmen"
-            | "alle akzeptieren"
-            | "akzeptieren"
-            | "alles akzeptieren"
-            | "akzeptieren und weiter"
-            | "akzeptieren & weiter"
-            | "alle cookies akzeptieren"
-            | "einverstanden"
-            | "alle zulassen"
-            | "accept all"
-            | "accept"
-            | "accept cookies"
-            | "accept all cookies"
-            | "agree"
-            | "i agree"
-            | "allow all"
-            | "allow all cookies"
-            | "ok, verstanden"
-            | "verstanden"
-    )
-}
 
 /// Collect child frame IDs from `Page.getFrameTree` (excluding main frame).
 pub(crate) fn collect_child_frames(node: &serde_json::Value, is_root: bool, out: &mut Vec<String>) {

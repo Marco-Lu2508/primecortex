@@ -22,6 +22,10 @@ pub(crate) struct BrowserSession {
     pub(crate) cursor_y: f64,
     pub(crate) refs: HashMap<String, AxRef>,
     pub(crate) last_ax_snapshot: Option<crate::builtins::browser_cua::AxTreeSnapshot>,
+    /// Most recent consent-banner report (kept after a RejectOnly
+    /// click so the observation can still carry `action: "rejected"`
+    /// once the banner is gone).
+    pub(crate) last_consent_banner: Option<ConsentReport>,
     pub(crate) last_screenshot_hash: Option<u64>,
     pub(crate) diagnostics: Arc<Mutex<std::collections::VecDeque<BrowserDiagnosticEntry>>>,
     pub(crate) diagnostics_seen_ts: u64,
@@ -217,6 +221,14 @@ pub(crate) fn lookup_web_browser(id: &str) -> Result<Arc<tokio::sync::Mutex<Brow
         .ok_or_else(|| PrimeCortexError::NotFound(format!("browser session {id:?} not found")))
 }
 
+/// Test-only: serialize tests that plant a fake `"shared"` session
+/// (the session table is global, so parallel planting would race).
+#[cfg(test)]
+pub(crate) fn fake_shared_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// Test-only: plant a fake `"shared"` session wired to a fake CDP
 /// WebSocket server (the dummy `sleep` child is reaped on drop), so
 /// `browser.cua` batch semantics can be exercised without Chromium.
@@ -263,6 +275,7 @@ pub(crate) async fn plant_fake_shared_session(ws_url: &str) -> Result<()> {
         cursor_y: 400.0,
         refs: HashMap::new(),
         last_ax_snapshot: None,
+        last_consent_banner: None,
         last_screenshot_hash: None,
         diagnostics,
         diagnostics_seen_ts: 0,

@@ -128,3 +128,255 @@ fn browser_screenshot_definition_is_read_only_session_tool() {
     assert!(!def.requires_approval);
     assert!(!def.mutates);
 }
+
+/// Fake-CDP consent case: the scan-JS evaluate returns `candidates`
+/// as JSON, mouse presses and scan count are recorded, a fake shared
+/// session is planted and one policy handling runs against it.
+async fn run_consent_case(
+    candidates: &[(f64, f64, &str)],
+    policy: ConsentPolicy,
+) -> (Option<ConsentReport>, Vec<(f64, f64)>, usize) {
+    use futures::{SinkExt, StreamExt};
+    use std::sync::{Arc as StdArc, Mutex as StdMutex};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let _guard = fake_shared_lock().lock().await;
+    let candidates_json = serde_json::to_string(
+        &candidates
+            .iter()
+            .map(|(x, y, l)| serde_json::json!({"x": x, "y": y, "label": l}))
+            .collect::<Vec<_>>(),
+    )
+    .expect("candidates json");
+    let pressed: StdArc<StdMutex<Vec<(f64, f64)>>> = StdArc::new(StdMutex::new(Vec::new()));
+    let scans: StdArc<StdMutex<usize>> = StdArc::new(StdMutex::new(0));
+    let pressed_srv = StdArc::clone(&pressed);
+    let scans_srv = StdArc::clone(&scans);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let pressed_c = StdArc::clone(&pressed_srv);
+            let scans_c = StdArc::clone(&scans_srv);
+            let cand_c = candidates_json.clone();
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    let Ok(req) = serde_json::from_str::<serde_json::Value>(&txt) else {
+                        continue;
+                    };
+                    let Some(id) = req.get("id").and_then(|v| v.as_i64()) else {
+                        continue;
+                    };
+                    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    if method == "Input.dispatchMouseEvent"
+                        && req.pointer("/params/type").and_then(|v| v.as_str())
+                            == Some("mousePressed")
+                    {
+                        let x = req
+                            .pointer("/params/x")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0);
+                        let y = req
+                            .pointer("/params/y")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0);
+                        if let Ok(mut g) = pressed_c.lock() {
+                            g.push((x, y));
+                        }
+                    }
+                    let result = if method == "Runtime.evaluate" {
+                        let expr = req
+                            .pointer("/params/expression")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let value = if expr.contains("pcx_consent_scan") {
+                            if let Ok(mut g) = scans_c.lock() {
+                                *g += 1;
+                            }
+                            cand_c.clone()
+                        } else {
+                            String::new()
+                        };
+                        serde_json::json!({"result": {"type": "string", "value": value}})
+                    } else {
+                        serde_json::json!({})
+                    };
+                    let _ = ws
+                        .send(Message::Text(
+                            serde_json::json!({"id": id, "result": result})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                }
+            });
+        }
+    });
+    let ws_url = format!("ws://{addr}/devtools/page/fake");
+    plant_fake_shared_session(&ws_url).await.expect("plant");
+    let arc = lookup_web_browser("shared").expect("lookup");
+    let mut sess = arc.lock().await;
+    let report = handle_consent_banner_with_policy(&mut sess, policy).await;
+    drop(sess);
+    let _ = web_browser_close("shared");
+    let presses = pressed.lock().expect("press log").clone();
+    let n_scans = *scans.lock().expect("scan count");
+    (report, presses, n_scans)
+}
+
+#[tokio::test]
+async fn consent_policy_never_clicks_accept_and_reject_only_clicks_reject() {
+    // (a) accept-only banner.
+    let accept_only = [(100.0, 40.0, "Accept all")];
+    let (report, presses, scans) = run_consent_case(&accept_only, ConsentPolicy::Report).await;
+    assert!(presses.is_empty(), "Report must click nothing: {presses:?}");
+    assert_eq!(scans, 1);
+    let report = report.expect("banner detected in Report");
+    assert_eq!(report.buttons.len(), 1);
+    assert_eq!(report.buttons[0].kind, ConsentButtonKind::Accept);
+    assert!(report.action.is_none());
+    let (report, presses, _) = run_consent_case(&accept_only, ConsentPolicy::RejectOnly).await;
+    assert!(presses.is_empty(), "no reject button: nothing clicked");
+    assert!(report.expect("detected").action.is_none());
+
+    // (b) accept + reject: Report clicks nothing; RejectOnly clicks
+    // exactly the reject button at its recorded coordinates.
+    let both = [(100.0, 40.0, "Accept all"), (220.0, 40.0, "Reject all")];
+    let (report, presses, _) = run_consent_case(&both, ConsentPolicy::Report).await;
+    assert!(presses.is_empty(), "Report must click nothing: {presses:?}");
+    let report = report.expect("detected");
+    assert_eq!(report.buttons[1].kind, ConsentButtonKind::Reject);
+    let (report, presses, _) = run_consent_case(&both, ConsentPolicy::RejectOnly).await;
+    assert_eq!(presses, vec![(220.0, 40.0)], "only reject clicked");
+    let report = report.expect("detected");
+    assert_eq!(report.action.as_deref(), Some("rejected"));
+    assert_eq!(report.clicked_label.as_deref(), Some("Reject all"));
+
+    // (c) German labels.
+    let german = [
+        (100.0, 40.0, "Alle akzeptieren"),
+        (220.0, 40.0, "Nur notwendige"),
+    ];
+    let (report, presses, _) = run_consent_case(&german, ConsentPolicy::RejectOnly).await;
+    assert_eq!(presses, vec![(220.0, 40.0)], "German reject clicked");
+    let report = report.expect("detected");
+    assert_eq!(report.buttons[0].kind, ConsentButtonKind::Accept);
+    assert_eq!(report.buttons[1].kind, ConsentButtonKind::Reject);
+
+    // (d) shadow-root candidates arrive through the same scan path.
+    let shadow = [
+        (120.0, 60.0, "Accept all cookies"),
+        (260.0, 60.0, "Only necessary"),
+    ];
+    let (_, presses, _) = run_consent_case(&shadow, ConsentPolicy::Report).await;
+    assert!(presses.is_empty(), "shadow Report clicks nothing");
+    let (report, presses, _) = run_consent_case(&shadow, ConsentPolicy::RejectOnly).await;
+    assert_eq!(presses, vec![(260.0, 60.0)], "shadow reject clicked");
+    assert_eq!(
+        report.expect("detected").action.as_deref(),
+        Some("rejected")
+    );
+
+    // Off: no scan at all.
+    let (report, presses, scans) = run_consent_case(&both, ConsentPolicy::Off).await;
+    assert!(report.is_none());
+    assert!(presses.is_empty());
+    assert_eq!(scans, 0, "Off must not evaluate the scan JS");
+}
+
+#[test]
+fn consent_policy_env_parse_table() {
+    use ConsentPolicy::{Off, RejectOnly, Report};
+    assert_eq!(ConsentPolicy::parse(None), Report);
+    assert_eq!(ConsentPolicy::parse(Some("")), Report);
+    assert_eq!(ConsentPolicy::parse(Some("report")), Report);
+    assert_eq!(ConsentPolicy::parse(Some(" REPORT ")), Report);
+    assert_eq!(ConsentPolicy::parse(Some("reject")), RejectOnly);
+    assert_eq!(ConsentPolicy::parse(Some("RejectOnly")), RejectOnly);
+    assert_eq!(ConsentPolicy::parse(Some("off")), Off);
+    assert_eq!(ConsentPolicy::parse(Some("bogus")), Report);
+    assert!(ConsentPolicy::is_known(Some("reject")));
+    assert!(!ConsentPolicy::is_known(Some("bogus")));
+    assert!(ConsentPolicy::is_known(None));
+}
+
+#[test]
+fn consent_label_classification_table() {
+    use ConsentButtonKind::{Accept, Reject, Settings, Unknown};
+    for label in [
+        "Accept all",
+        "accept",
+        " ACCEPT ALL COOKIES! ",
+        "I agree",
+        "Alle akzeptieren",
+        "Zustimmen",
+        "ok, verstanden",
+        "Accepter tout",
+        "Acceptance of cookies is required to continue reading this article today",
+    ] {
+        let expect = if label.starts_with("Acceptance") {
+            Unknown
+        } else {
+            Accept
+        };
+        assert_eq!(classify_consent_label(label), expect, "{label:?}");
+    }
+    for label in [
+        "Reject all",
+        "Reject all cookies",
+        "Decline",
+        "Only necessary",
+        "Necessary only",
+        "Continue without accepting",
+        "Accept necessary only",
+        "Alle ablehnen",
+        "Nur notwendige",
+        "Nur essenzielle Cookies",
+        "Tout refuser",
+        "Rechazar todo",
+        "Rifiuta tutto",
+        "Alles weigeren",
+    ] {
+        assert_eq!(classify_consent_label(label), Reject, "{label:?}");
+    }
+    for label in ["Cookie settings", "Manage preferences", "Einstellungen"] {
+        assert_eq!(classify_consent_label(label), Settings, "{label:?}");
+    }
+    for label in ["Subscribe", "Sign in", "Read more"] {
+        assert_eq!(classify_consent_label(label), Unknown, "{label:?}");
+    }
+}
+
+#[test]
+fn consent_report_dedupes_selects_reject_and_serializes() {
+    let report = report_from_candidates(vec![
+        ConsentCandidate {
+            label: "Accept all".into(),
+            x: 10.0,
+            y: 20.0,
+        },
+        ConsentCandidate {
+            label: "accept all".into(),
+            x: 30.0,
+            y: 20.0,
+        },
+        ConsentCandidate {
+            label: "Reject all".into(),
+            x: 50.0,
+            y: 20.0,
+        },
+    ])
+    .expect("report");
+    assert_eq!(report.buttons.len(), 2, "duplicate label deduped");
+    assert_eq!(select_reject_index(&report), Some(1));
+    let json = report.to_json();
+    assert_eq!(json["detected"], true);
+    assert_eq!(json["buttons"][0]["kind"], "accept");
+    assert_eq!(json["buttons"][1]["kind"], "reject");
+    assert_eq!(json["buttons"][1]["ref"], "Reject all");
+    assert!(json.get("action").is_none());
+}

@@ -219,6 +219,7 @@ pub(crate) async fn launch_isolated_session(
         cursor_y: 400.0,
         refs: HashMap::new(),
         last_ax_snapshot: None,
+        last_consent_banner: None,
         last_screenshot_hash: None,
         diagnostics,
         diagnostics_seen_ts: 0,

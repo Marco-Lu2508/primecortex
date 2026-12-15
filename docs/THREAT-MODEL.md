@@ -86,6 +86,22 @@ where isolation is policy-only, it says so.
   profiles (`1–64` chars of `[A-Za-z0-9_-]`) under the data dir's
   `browser-profiles/` folder; `browser.open` stays ephemeral-only.
 
+### Browser consent banners — reported, never auto-accepted
+
+- The browser harness never clicks an accept/agree/allow button on
+  the operator's behalf. Consent banners are detected (main DOM,
+  shadow roots, child frames, OOPIF targets) and reported in the
+  observation as `consent_banner` buttons (`label`, `kind`, `ref`)
+  so the model acts only through the normal click path with its
+  existing confirmation gate. `PRIMECORTEX_BROWSER_CONSENT` selects
+  `report` (default: click nothing), `reject` (click exactly one
+  reject/necessary-only-labelled button, recorded as
+  `action: "rejected"`), or `off` (no detection); unknown values
+  fall back to `report` with a one-time warning. Residual risk,
+  unchanged: a model (or prompted page) can still talk the operator
+  into approving an accept click through the normal tool approval
+  path — consent remains the operator's decision point.
+
 ### Sandbox (`code.exec`) — real isolation, honest limits
 
 `code.exec` resolves a backend in order (`code_exec.rs::resolve_backend`),

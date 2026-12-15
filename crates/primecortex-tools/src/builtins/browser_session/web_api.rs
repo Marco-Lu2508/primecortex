@@ -174,6 +174,7 @@ pub async fn web_browser_open(
         cursor_y: f64::from(h) / 2.0,
         refs: HashMap::new(),
         last_ax_snapshot: None,
+        last_consent_banner: None,
         last_screenshot_hash: None,
         diagnostics,
         diagnostics_seen_ts: 0,

@@ -1,23 +1,61 @@
-//! Consent-banner dismissal in the live page.
+//! Consent-banner detection in the live page (never auto-accepts).
+//!
+//! Detection reuses the main-DOM / shadow-root walk, the
+//! accessibility tree of child frames and OOPIF targets. What
+//! happens with the hits is decided by [`ConsentPolicy`]: `Report`
+//! clicks nothing, `RejectOnly` clicks at most one reject-labelled
+//! button, `Off` never reaches this module.
 use super::*;
 
-/// Automatically detect and human-click Cookie/GDPR consent dialogs ("Zustimmen", "Alle akzeptieren",
-/// "Accept all", etc.) across Main DOM, nested Shadow DOMs (Consentmanager/Usercentrics/OneTrust/Cookiebot),
-/// Same-Origin `<iframe>`s, AND Out-Of-Process Cross-Origin `<iframe>` Targets (OOPIFs such as
-/// Sourcepoint `privacy-mgmt.com`, Google Funding Choices, Quantcast).
-pub(crate) async fn try_dismiss_consent_banner(sess: &mut BrowserSession) -> Option<String> {
-    const SHADOW_CONSENT_JS: &str = r#"(() => {
-      const LABELS = new Set([
-        'zustimmen','alle akzeptieren','akzeptieren','alles akzeptieren','akzeptieren und weiter',
-        'akzeptieren & weiter','alle cookies akzeptieren','einverstanden','alle zulassen',
-        'accept all','accept','accept cookies','accept all cookies','agree','i agree',
-        'allow all','allow all cookies','ok, verstanden'
-      ]);
+/// Detect the banner under the env policy and act per policy.
+/// The resulting report is stored on the session (so a just-rejected
+/// banner still shows `action: "rejected"` after it disappears) and
+/// returned for the observation payload.
+pub(crate) async fn handle_consent_banner(sess: &mut BrowserSession) -> Option<ConsentReport> {
+    handle_consent_banner_with_policy(sess, ConsentPolicy::from_env()).await
+}
+
+/// Detect the banner under an explicit `policy` (test seam; production
+/// callers use [`handle_consent_banner`]).
+pub(crate) async fn handle_consent_banner_with_policy(
+    sess: &mut BrowserSession,
+    policy: ConsentPolicy,
+) -> Option<ConsentReport> {
+    if policy == ConsentPolicy::Off {
+        sess.last_consent_banner = None;
+        return None;
+    }
+    let mut report = report_from_candidates(detect_consent_candidates(sess).await)?;
+    if policy == ConsentPolicy::RejectOnly
+        && let Some(idx) = select_reject_index(&report)
+    {
+        let (x, y, label) = {
+            let b = &report.buttons[idx];
+            (b.x, b.y, b.label.clone())
+        };
+        if human_click(sess, x, y, &label).await.is_ok() {
+            report.action = Some("rejected".to_owned());
+            report.clicked_label = Some(label);
+            tokio::time::sleep(Duration::from_millis(450)).await;
+        }
+    }
+    sess.last_consent_banner = Some(report.clone());
+    Some(report)
+}
+
+/// Raw candidates from all detection stages (unclassified, deduped
+/// and capped by `report_from_candidates`).
+async fn detect_consent_candidates(sess: &mut BrowserSession) -> Vec<ConsentCandidate> {
+    // Stage 1: main DOM + nested shadow roots. Only buttons inside a
+    // consent-like context (CMP ancestor or fixed/dialog container)
+    // are collected; classification happens in Rust.
+    const SCAN_JS: &str = r#"(() => {
+      const pcx_consent_scan = true;
       const CMP_RE = /cookie|consent|privacy|datenschutz|gdpr|cmp|onetrust|usercentrics|didomi|sp_message|qc-cmp|quantcast|truste|cookiebot|borlabs|klaro|tcf|dialog|modal|overlay/i;
       const roots = [document];
       const seen = new Set();
-      let best = null;
-      while (roots.length) {
+      const found = [];
+      while (roots.length && found.length < 12) {
         const root = roots.shift();
         if (!root || seen.has(root)) continue;
         seen.add(root);
@@ -27,10 +65,10 @@ pub(crate) async fn try_dismiss_consent_banner(sess: &mut BrowserSession) -> Opt
           const tag = (el.tagName || '').toUpperCase();
           const role = (el.getAttribute && el.getAttribute('role')) || '';
           if (tag !== 'BUTTON' && tag !== 'A' && role !== 'button' && !(tag === 'INPUT' && (el.type === 'button' || el.type === 'submit'))) continue;
-          const txt = ((el.innerText || el.textContent || el.value || el.getAttribute?.('aria-label') || '') + '').trim().toLowerCase().replace(/\s+/g, ' ');
-          if (!LABELS.has(txt)) continue;
+          const label = ((el.innerText || el.textContent || el.value || el.getAttribute?.('aria-label') || '') + '').trim().replace(/\s+/g, ' ').slice(0, 80);
+          if (!label) continue;
           const r = el.getBoundingClientRect();
-          if (r.width < 32 || r.height < 18 || r.bottom < 0 || r.top > window.innerHeight || r.right < 0 || r.left > window.innerWidth) continue;
+          if (r.width < 24 || r.height < 16 || r.bottom < 0 || r.top > window.innerHeight || r.right < 0 || r.left > window.innerWidth) continue;
           const cs = getComputedStyle(el);
           if (cs.visibility === 'hidden' || cs.display === 'none' || parseFloat(cs.opacity) < 0.1) continue;
           let inCtx = false;
@@ -45,35 +83,56 @@ pub(crate) async fn try_dismiss_consent_banner(sess: &mut BrowserSession) -> Opt
             cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
           }
           if (!inCtx) continue;
-          const label = ((el.innerText || el.textContent || el.value || 'Zustimmen') + '').trim().slice(0, 28);
-          best = { x: r.left + r.width / 2, y: r.top + r.height / 2, label };
-          break;
+          found.push({ x: r.left + r.width / 2, y: r.top + r.height / 2, label });
+          if (found.length >= 12) break;
         }
-        if (best) break;
       }
-      return best ? JSON.stringify(best) : '';
+      return JSON.stringify(found);
     })()"#;
-
-    if let Some(raw) = eval_string(sess, SHADOW_CONSENT_JS).await
+    if let Some(raw) = eval_string(sess, SCAN_JS).await
         && !raw.is_empty()
         && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
-        && let (Some(x), Some(y)) = (v["x"].as_f64(), v["y"].as_f64())
+        && let Some(arr) = v.as_array()
     {
-        let label = v["label"].as_str().unwrap_or("Zustimmen").to_owned();
-        if human_click(sess, x, y, &label).await.is_ok() {
-            tokio::time::sleep(Duration::from_millis(450)).await;
-            return Some(label);
+        let out: Vec<ConsentCandidate> = arr
+            .iter()
+            .filter_map(|e| {
+                Some(ConsentCandidate {
+                    x: e["x"].as_f64()?,
+                    y: e["y"].as_f64()?,
+                    label: e["label"].as_str()?.to_owned(),
+                })
+            })
+            .collect();
+        if !out.is_empty() {
+            return out;
         }
     }
+    // Stage 2: child frames via the accessibility tree. Only labels
+    // that classify as a consent button (accept/reject/settings) are
+    // collected — acceptance there is reporting-only, never a click.
+    let stage2 = ax_child_frame_candidates(sess).await;
+    if !stage2.is_empty() {
+        return stage2;
+    }
+    // Stage 3: out-of-process cross-origin iframe CDP targets.
+    oopif_candidates(sess).await
+}
 
+/// Stage 2: collect classifiable buttons/links from child-frame AX trees.
+async fn ax_child_frame_candidates(sess: &mut BrowserSession) -> Vec<ConsentCandidate> {
     let Ok(ft) = sess.cdp("Page.getFrameTree", serde_json::json!({})).await else {
-        return None;
+        return Vec::new();
     };
     let mut child_frames = Vec::new();
     if let Some(tree) = ft.get("frameTree") {
         collect_child_frames(tree, true, &mut child_frames);
     }
+    let mut out = Vec::new();
     for fid in child_frames.into_iter().take(12) {
+        if out.len() >= 12 {
+            break;
+        }
         let Ok(ax) = sess
             .cdp(
                 "Accessibility.getFullAXTree",
@@ -97,8 +156,10 @@ pub(crate) async fn try_dismiss_consent_banner(sess: &mut BrowserSession) -> Opt
             let name = node
                 .pointer("/name/value")
                 .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            if !is_consent_accept_label(name) {
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            if name.is_empty() || classify_consent_label(&name) == ConsentButtonKind::Unknown {
                 continue;
             }
             let Some(bid) = node.get("backendDOMNodeId").and_then(|v| v.as_i64()) else {
@@ -144,83 +205,104 @@ pub(crate) async fn try_dismiss_consent_banner(sess: &mut BrowserSession) -> Opt
                 }
             }
             if x > 5.0 && y > 5.0 && x < f64::from(sess.width) && y < f64::from(sess.height) {
-                let label = name.trim().to_owned();
-                if human_click(sess, x, y, &label).await.is_ok() {
-                    tokio::time::sleep(Duration::from_millis(450)).await;
-                    return Some(label);
+                out.push(ConsentCandidate { label: name, x, y });
+                if out.len() >= 12 {
+                    break;
                 }
             }
         }
     }
+    out
+}
 
-    // Stage 3: Out-Of-Process Cross-Origin <iframe> CDP targets (OOPIFs — e.g. Sourcepoint
-    // `cdn.privacy-mgmt.com`, Quantcast, Google Funding Choices). Under Chrome Site Isolation
-    // these iframes have their own CDP target in `/json/list` with `type == "iframe"`.
-    if let Ok(client) = reqwest::Client::builder()
+/// Stage 3: OOPIF targets (Sourcepoint/Quantcast style overlays).
+/// Returns classifiable buttons only; coordinates are converted to
+/// the main viewport but nothing is clicked here.
+async fn oopif_candidates(sess: &mut BrowserSession) -> Vec<ConsentCandidate> {
+    const OOPIF_SCAN_JS: &str = r#"(() => {
+      const pcx_consent_scan = true;
+      const roots = [document];
+      const seen = new Set();
+      const found = [];
+      while (roots.length && found.length < 12) {
+        const root = roots.shift();
+        if (!root || seen.has(root)) continue;
+        seen.add(root);
+        for (const el of (root.querySelectorAll ? root.querySelectorAll('*') : [])) {
+          if (el.shadowRoot) roots.push(el.shadowRoot);
+          const tag = (el.tagName || '').toUpperCase();
+          const role = (el.getAttribute && el.getAttribute('role')) || '';
+          if (tag !== 'BUTTON' && tag !== 'A' && role !== 'button') continue;
+          const label = ((el.innerText || el.textContent || el.getAttribute?.('aria-label') || '') + '').trim().replace(/\s+/g, ' ').slice(0, 80);
+          if (!label) continue;
+          const cs = getComputedStyle(el);
+          if (cs.visibility === 'hidden' || cs.display === 'none' || parseFloat(cs.opacity) < 0.1) continue;
+          el.scrollIntoView({ block: 'center', behavior: 'instant' });
+          const r = el.getBoundingClientRect();
+          if (r.width < 24 || r.height < 16) continue;
+          found.push({ x: r.left + r.width / 2, y: r.top + r.height / 2, label });
+          if (found.length >= 12) break;
+        }
+      }
+      return JSON.stringify(found);
+    })()"#;
+    let Ok(client) = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
         .build()
-        && let Ok(resp) = client
-            .get(format!("http://127.0.0.1:{}/json/list", sess.debug_port))
-            .send()
-            .await
-        && let Ok(targets) = resp.json::<Vec<serde_json::Value>>().await
+    else {
+        return Vec::new();
+    };
+    let Ok(resp) = client
+        .get(format!("http://127.0.0.1:{}/json/list", sess.debug_port))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    let Ok(targets) = resp.json::<Vec<serde_json::Value>>().await else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for t in targets
+        .into_iter()
+        .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("iframe"))
+        .take(6)
     {
-        const OOPIF_CONSENT_JS: &str = r#"(() => {
-          const LABELS = new Set([
-            'zustimmen','alle akzeptieren','akzeptieren','alles akzeptieren','akzeptieren und weiter',
-            'akzeptieren & weiter','alle cookies akzeptieren','einverstanden','alle zulassen',
-            'accept all','accept','accept cookies','accept all cookies','agree','i agree',
-            'allow all','allow all cookies','ok, verstanden'
-          ]);
-          const roots = [document];
-          const seen = new Set();
-          while (roots.length) {
-            const root = roots.shift();
-            if (!root || seen.has(root)) continue;
-            seen.add(root);
-            for (const el of (root.querySelectorAll ? root.querySelectorAll('*') : [])) {
-              if (el.shadowRoot) roots.push(el.shadowRoot);
-              const tag = (el.tagName || '').toUpperCase();
-              const role = (el.getAttribute && el.getAttribute('role')) || '';
-              if (tag !== 'BUTTON' && tag !== 'A' && role !== 'button') continue;
-              const txt = ((el.innerText || el.textContent || el.getAttribute?.('aria-label') || '') + '').trim().toLowerCase().replace(/\s+/g, ' ');
-              if (!LABELS.has(txt)) continue;
-              const cs = getComputedStyle(el);
-              if (cs.visibility === 'hidden' || cs.display === 'none' || parseFloat(cs.opacity) < 0.1) continue;
-              el.scrollIntoView({ block: 'center', behavior: 'instant' });
-              const r = el.getBoundingClientRect();
-              if (r.width < 24 || r.height < 16) continue;
-              const label = ((el.innerText || el.textContent || 'Zustimmen') + '').trim().slice(0, 28);
-              return JSON.stringify({ x: r.left + r.width / 2, y: r.top + r.height / 2, label });
-            }
-          }
-          return '';
-        })()"#;
-
-        for t in targets
-            .into_iter()
-            .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("iframe"))
-            .take(6)
-        {
-            let Some(ws_url) = t.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) else {
+        let Some(ws_url) = t.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let iframe_url = t.get("url").and_then(|v| v.as_str()).unwrap_or_default();
+        let Some(hit) = eval_in_oopif_target(ws_url, OOPIF_SCAN_JS).await else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&hit) else {
+            continue;
+        };
+        let Some(arr) = v.as_array() else {
+            continue;
+        };
+        let (ox, oy) = find_iframe_viewport_offset(sess, iframe_url).await;
+        for e in arr {
+            let (Some(lx), Some(ly), Some(label)) =
+                (e["x"].as_f64(), e["y"].as_f64(), e["label"].as_str())
+            else {
                 continue;
             };
-            let iframe_url = t.get("url").and_then(|v| v.as_str()).unwrap_or_default();
-            if let Some(hit) = eval_in_oopif_target(ws_url, OOPIF_CONSENT_JS).await
-                && !hit.is_empty()
-                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&hit)
-                && let (Some(lx), Some(ly)) = (v["x"].as_f64(), v["y"].as_f64())
-            {
-                let label = v["label"].as_str().unwrap_or("Zustimmen").to_owned();
-                let (ox, oy) = find_iframe_viewport_offset(sess, iframe_url).await;
-                let abs_x = (ox + lx).clamp(8.0, f64::from(sess.width) - 8.0);
-                let abs_y = (oy + ly).clamp(8.0, f64::from(sess.height) - 8.0);
-                // Glide the visible human Bezier mouse directly onto the consent button & click!
-                let _ = human_click(sess, abs_x, abs_y, &label).await;
-                tokio::time::sleep(Duration::from_millis(550)).await;
-                return Some(label);
+            if classify_consent_label(label) == ConsentButtonKind::Unknown {
+                continue;
+            }
+            out.push(ConsentCandidate {
+                x: (ox + lx).clamp(8.0, f64::from(sess.width) - 8.0),
+                y: (oy + ly).clamp(8.0, f64::from(sess.height) - 8.0),
+                label: label.to_owned(),
+            });
+            if out.len() >= 12 {
+                break;
             }
         }
+        if !out.is_empty() {
+            break;
+        }
     }
-    None
+    out
 }
