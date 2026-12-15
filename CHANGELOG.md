@@ -4,6 +4,29 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+Hygiene round (T29): the 22 production `unwrap`/`expect` sites on
+integ `fcb3610` are replaced with non-panicking code — the eval
+trace recorder recovers from a poisoned lock (`PoisonError`
+into-inner) instead of wedging every later trace call after one
+panicking thread (red/green poison test), plain-data serializations
+fall back or map into the crate/command error, and invariant
+expects became pattern matches. `clippy::unwrap_used` and
+`clippy::expect_used` are now denied workspace-wide
+(`[workspace.lints.clippy]`, `[lints] workspace = true` in every
+crate, `clippy.toml` still allows them in test functions; the
+`panic` lint stays allowed for now — dozens of `unreachable!`
+match arms in the providers would need a redesign pass). The
+committed CortexDB A/B raw samples (1.26 MB) are replaced by
+compact per-row summaries (74 KB total; `scripts/summarize.py`,
+and `scripts/ab.sh` now writes the compact summary directly) —
+raw samples stay out of git and are reproduced with `ab.sh` at
+the SHAs named in `docs/BENCHMARKS.md`. Browser sessions are now
+closed at `repl`, `tui`, `acp` and `daemon run` end as well
+(whole-command drop guard: browsers stay open between repl turns
+and daemon ticks), with fake-Chromium tests proving the child is
+reaped and the ephemeral profile dir removed for `repl` and
+`daemon run`. Lint policy: `CONTRIBUTING.md`.
+
 Task bank v3 + learning-effect track + one fixture server (T30):
 bank v2 tied at 36/36 across harnesses, so v3 keeps its 12 tasks as
 a regression subset and adds 25 harder ones (37 total) — multi-page,
