@@ -10,9 +10,7 @@
 //!   `reload`, `new_tab`, `switch_tab`, `close_tab`, `list_tabs`, `dismiss_cookies`,
 //!   `mark_handoff`, `wait`, `get_state`, `screenshot`), always gliding the visible Bezier mouse.
 
-use super::browser_guard::{
-    ActionGate, gate_click, not_executed_entries, strip_control_chars,
-};
+use super::browser_guard::{ActionGate, gate_click, not_executed_entries, strip_control_chars};
 use super::path::resolve_confined;
 use super::web_http::{guard_url, parse_http_url};
 use crate::{Tool, ToolContext};
@@ -1386,28 +1384,29 @@ impl Tool for BrowserCuaTool {
                         needs_confirmation_label = Some(lbl);
                         gate_halt = true;
                     } else {
-                    let btn = match act.get("button").and_then(|v| v.as_str()).unwrap_or("left") {
-                        "right" | "r" => "right",
-                        "middle" | "m" => "middle",
-                        _ => "left",
-                    };
-                    let count = act
-                        .get("click_count")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(1)
-                        .clamp(1, 3) as u32;
-                    let dur = act
-                        .get("duration_ms")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(40)
-                        .clamp(20, 2000);
-                    let mod_mask = act
-                        .get("key")
-                        .and_then(|v| v.as_str())
-                        .map_or(0, |k| parse_key_combo(&format!("{k}+a")).modifiers);
-                    human_click_opts(&mut sess, x, y, &lbl, btn, count, dur, mod_mask).await?;
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    action_log.push(serde_json::json!({"type": "click", "x": x.round(), "y": y.round(), "label": lbl}));
+                        let btn = match act.get("button").and_then(|v| v.as_str()).unwrap_or("left")
+                        {
+                            "right" | "r" => "right",
+                            "middle" | "m" => "middle",
+                            _ => "left",
+                        };
+                        let count = act
+                            .get("click_count")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(1)
+                            .clamp(1, 3) as u32;
+                        let dur = act
+                            .get("duration_ms")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(40)
+                            .clamp(20, 2000);
+                        let mod_mask = act
+                            .get("key")
+                            .and_then(|v| v.as_str())
+                            .map_or(0, |k| parse_key_combo(&format!("{k}+a")).modifiers);
+                        human_click_opts(&mut sess, x, y, &lbl, btn, count, dur, mod_mask).await?;
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        action_log.push(serde_json::json!({"type": "click", "x": x.round(), "y": y.round(), "label": lbl}));
                     }
                 }
                 "drag" => {
@@ -2065,9 +2064,11 @@ impl Tool for BrowserCuaTool {
         let arc = lookup_web_browser("shared")?;
         let mut sess = arc.lock().await;
         let snapshot = build_ax_snapshot(&mut sess, 180).await;
-        let state_text = strip_control_chars(
-            &diff_ax_snapshots(sess.last_ax_snapshot.as_ref(), &snapshot, disable_diffing),
-        );
+        let state_text = strip_control_chars(&diff_ax_snapshots(
+            sess.last_ax_snapshot.as_ref(),
+            &snapshot,
+            disable_diffing,
+        ));
         let body_text = eval_string(
             &mut sess,
             "document.body ? document.body.innerText.slice(0, 1200) : ''",

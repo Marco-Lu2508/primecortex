@@ -168,12 +168,7 @@ async fn run_browser_fetch(
     let budget = Duration::from_secs(timeout_secs);
     let (title, text) = tokio::time::timeout(
         budget,
-        super::browser_session::fetch_rendered_via_session(
-            &binary,
-            &target,
-            allow_private,
-            budget,
-        ),
+        super::browser_session::fetch_rendered_via_session(&binary, &target, allow_private, budget),
     )
     .await
     .map_err(|_| {

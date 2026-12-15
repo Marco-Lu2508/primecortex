@@ -21,10 +21,10 @@ use super::browser_cdp::{
     chromium_argv, chromium_env, discover_page, ephemeral_profile_dir, extract_rendered_text,
     free_port,
 };
+use super::browser_guard::{box_from_content_quad, strip_control_chars};
 use super::path::{
     optional_bool, optional_string, optional_usize, required_string, resolve_confined,
 };
-use super::browser_guard::{box_from_content_quad, strip_control_chars};
 use super::web_http::{guard_url, parse_http_url};
 use crate::{Tool, ToolContext};
 use async_trait::async_trait;
@@ -333,8 +333,7 @@ impl CdpConn {
                         let Some(params) = val.get("params") else {
                             continue;
                         };
-                        let Some(request_id) =
-                            params.get("requestId").and_then(|v| v.as_str())
+                        let Some(request_id) = params.get("requestId").and_then(|v| v.as_str())
                         else {
                             continue;
                         };
@@ -342,10 +341,11 @@ impl CdpConn {
                             .pointer("/request/url")
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
-                        let verdict = super::browser_guard::fetch_verdict_with(
-                            url,
-                            allow_private,
-                        );
+                        let verdict = if allow_private {
+                            super::browser_guard::fetch_verdict_with(url, true)
+                        } else {
+                            super::browser_guard::fetch_verdict(url)
+                        };
                         let reply_id = ack_next_id.fetch_add(1, Ordering::Relaxed);
                         let reply = match verdict {
                             super::browser_guard::FetchVerdict::Allow => {
@@ -1188,7 +1188,11 @@ pub(crate) async fn fetch_rendered_via_session(
     let settle = Duration::from_secs(10).min(budget);
     let deadline = std::time::Instant::now() + settle;
     while std::time::Instant::now() < deadline {
-        if eval_string(&mut sess, "document.readyState").await.as_deref() == Some("complete") {
+        if eval_string(&mut sess, "document.readyState")
+            .await
+            .as_deref()
+            == Some("complete")
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1961,7 +1965,7 @@ impl Tool for BrowserOpenTool {
             diagnostics_seen_ts: 0,
             agent_created_tabs: std::collections::HashSet::new(),
             kept_tabs: std::collections::HashSet::new(),
-        allow_private_fetch: false,
+            allow_private_fetch: false,
             cursor_tx,
             frame_tx,
             meta_tx,
@@ -2220,12 +2224,9 @@ impl Tool for BrowserScreenshotTool {
                 }),
             )
             .await?;
-        let b64 = shot
-            .get("data")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                PrimeCortexError::Tool("browser.screenshot: CDP returned no image data".into())
-            })?;
+        let b64 = shot.get("data").and_then(|v| v.as_str()).ok_or_else(|| {
+            PrimeCortexError::Tool("browser.screenshot: CDP returned no image data".into())
+        })?;
         let bytes = decode_base64_std(b64)?;
         let url = eval_string(&mut sess, "location.href")
             .await
@@ -3102,10 +3103,7 @@ mod tests {
             session_id: "browser-test".into(),
         };
         let err = BrowserOpenTool
-            .run(
-                &ctx,
-                serde_json::json!({"profile_dir": "some-profile"}),
-            )
+            .run(&ctx, serde_json::json!({"profile_dir": "some-profile"}))
             .await
             .expect_err("persistent profile attach must refuse before any launch");
         assert!(

@@ -56,9 +56,8 @@ pub use builtins::pty_shell::{
     web_resize_session, web_subscribe_session, web_write_session,
 };
 pub use builtins::{
-    BridgedProgrammaticTool, BrowserCloseTool, BrowserCuaTool, BrowserEvalTool,
-    BrowserFetchTool, BrowserOpenTool, BrowserScreenshotTool, BrowserSnapshotTool,
-    CodeExecTool, CodeModeExecuteTool,
+    BridgedProgrammaticTool, BrowserCloseTool, BrowserCuaTool, BrowserEvalTool, BrowserFetchTool,
+    BrowserOpenTool, BrowserScreenshotTool, BrowserSnapshotTool, CodeExecTool, CodeModeExecuteTool,
     CodeModeSearchTool, ComputerClickTool, ComputerScreenshotTool, ComputerTypeTool, DiffViewTool,
     EditFileTool, GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool, GrepTool,
     ImageGenerateTool, ImageReadTool, ListDirTool, LspDiagnosticsTool, ProgrammaticTool,
@@ -484,7 +483,10 @@ mod tests {
             "browser.close_tab",
         ] {
             assert!(!reg.contains(dropped), "{dropped} must stay unregistered");
-            assert!(reg.get(dropped).is_none(), "{dropped} must refuse as unknown");
+            assert!(
+                reg.get(dropped).is_none(),
+                "{dropped} must refuse as unknown"
+            );
         }
         let def = |name: &str| {
             reg.definitions()
@@ -495,7 +497,10 @@ mod tests {
         let open = def("browser.open");
         assert!(!open.requires_approval && open.mutates, "open: {open:?}");
         let shot = def("browser.screenshot");
-        assert!(!shot.requires_approval && !shot.mutates, "screenshot: {shot:?}");
+        assert!(
+            !shot.requires_approval && !shot.mutates,
+            "screenshot: {shot:?}"
+        );
         let eval = def("browser.eval");
         assert!(eval.requires_approval && eval.mutates, "eval: {eval:?}");
         let cua = def("browser.cua");

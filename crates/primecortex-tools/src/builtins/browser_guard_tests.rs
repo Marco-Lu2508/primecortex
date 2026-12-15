@@ -120,7 +120,11 @@ fn irreversible_labels_match_spec_patterns_case_insensitively() {
         "  pay  ",
     ] {
         assert!(is_irreversible_label(label), "{label:?}");
-        assert_eq!(gate_click(label), ActionGate::NeedsConfirmation, "{label:?}");
+        assert_eq!(
+            gate_click(label),
+            ActionGate::NeedsConfirmation,
+            "{label:?}"
+        );
     }
 }
 
@@ -134,7 +138,7 @@ fn benign_labels_execute_the_gate() {
 
 #[test]
 fn batch_halt_marks_later_actions_not_executed() {
-    let actions = vec![
+    let actions = [
         serde_json::json!({"type": "click", "target": 1}),
         serde_json::json!({"type": "wait", "ms": 100}),
         serde_json::json!({"type": "get_state"}),
