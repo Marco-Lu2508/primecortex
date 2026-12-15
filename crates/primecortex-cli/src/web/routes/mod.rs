@@ -165,3 +165,11 @@ pub mod vault;
 pub(crate) use provider_connect::*;
 pub(crate) use providers::*;
 pub(crate) use vault::*;
+
+pub mod browser;
+pub mod plugins;
+pub mod terminal;
+
+pub(crate) use browser::*;
+pub(crate) use plugins::*;
+pub(crate) use terminal::*;
