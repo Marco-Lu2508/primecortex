@@ -56,7 +56,9 @@ pub(crate) fn cmd_vault(args: &[String]) -> anyhow::Result<()> {
                 report.pulled, report.pushed, report.branch, report.detail
             );
         }
-        other => exit_usage(&format!("unknown vault subcommand {other:?} (status|search|log|sync)")),
+        other => exit_usage(&format!(
+            "unknown vault subcommand {other:?} (status|search|log|sync)"
+        )),
     }
     Ok(())
 }

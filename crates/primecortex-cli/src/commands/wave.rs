@@ -93,7 +93,9 @@ pub(crate) async fn cmd_wave(args: &[String]) -> anyhow::Result<()> {
 /// True when every wave child finished cleanly (CLI-1).
 #[must_use]
 pub(crate) fn wave_all_ok(outcomes: &[primecortex_orchestrate::ChildOutcome]) -> bool {
-    outcomes.iter().all(primecortex_orchestrate::ChildOutcome::ok)
+    outcomes
+        .iter()
+        .all(primecortex_orchestrate::ChildOutcome::ok)
 }
 
 /// `primecortex wave <label=goal> [<label=goal> …] [--fake] [--data-dir DIR]`

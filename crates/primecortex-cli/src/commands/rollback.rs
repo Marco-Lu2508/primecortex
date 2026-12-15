@@ -29,10 +29,7 @@ pub(crate) async fn cmd_rollback(args: &[String]) -> anyhow::Result<()> {
     // id, resolved across sessions (the advertised
     // `[--latest|<checkpoint-id>]` form). Only when no checkpoint
     // matches does it fall back to the historical session-list form.
-    if flags.session.is_none()
-        && !flags.latest
-        && flags.positional.len() == 1
-    {
+    if flags.session.is_none() && !flags.latest && flags.positional.len() == 1 {
         let root = Path::new(&cwd).join(primecortex_core::CHECKPOINT_ROOT);
         if let Some((session, id)) = find_checkpoint(&store, &root, &flags.positional[0]) {
             let m = store
@@ -211,8 +208,8 @@ mod rollback_resolution_tests {
     use std::path::PathBuf;
 
     fn seeded(tag: &str) -> (PathBuf, PathBuf, Vec<(String, String, i64)>) {
-        let root = std::env::temp_dir()
-            .join(format!("pc-cli25-{tag}-{}", uuid::Uuid::new_v4().simple()));
+        let root =
+            std::env::temp_dir().join(format!("pc-cli25-{tag}-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&root).expect("mkdir");
         std::fs::write(root.join("note.txt"), "v1").expect("seed file");
         let store = CheckpointStore::new(&root);

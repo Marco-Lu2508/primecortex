@@ -218,8 +218,7 @@ mod symlink_collect_tests {
     /// outside-root names, no cycle hang).
     #[test]
     fn collect_skips_symlinked_dirs_and_cycles() {
-        let base =
-            std::env::temp_dir().join(format!("pc-cli32-{}", uuid::Uuid::new_v4()));
+        let base = std::env::temp_dir().join(format!("pc-cli32-{}", uuid::Uuid::new_v4()));
         let root = base.join("root");
         let outside = base.join("outside");
         std::fs::create_dir_all(&root).expect("root");

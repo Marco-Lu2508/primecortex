@@ -297,6 +297,7 @@ pub(crate) fn pre_dispatch(command: &str, args: &[String]) {
     // never the full usage at exit 0 (CLI-35).
     if matches!(command, "help" | "--help" | "-h")
         && let Some(target) = args.first()
+        && !target.starts_with('-')
     {
         match super::usage::usage_for_command(target) {
             Some(line) => {
@@ -382,8 +383,8 @@ mod strict_parse_tests {
         // Money flags: NaN/inf/negative must not pass (NaN would
         // silently uncap `spend > budget` comparisons).
         for bad_value in ["nan", "inf", "-5"] {
-            let err = parse_flags_inner(&args(&["--budget-usd", bad_value]))
-                .expect_err("budget junk");
+            let err =
+                parse_flags_inner(&args(&["--budget-usd", bad_value])).expect_err("budget junk");
             assert!(err.to_string().contains("--budget-usd"), "{err}");
             let err = parse_flags_inner(&args(&["--price-input-per-1m", bad_value]))
                 .expect_err("price junk");

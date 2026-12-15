@@ -298,7 +298,13 @@ fn doctor_offline_checks_config_without_model_calls() {
     let data = temp_data("doctor");
 
     let out = run(&data, &["doctor"]);
-    assert!(out.status.success());
+    // CLI-7: exit 1 when the report carries a problem verdict
+    // (host-dependent browser check); the report itself is the
+    // offline verdict under test here.
+    assert!(
+        out.status.code() == Some(0) || out.status.code() == Some(1),
+        "doctor must complete"
+    );
     let text = stdout(&out);
     assert!(text.contains("NOT SET"), "got: {text}");
     assert!(text.contains("offline/fake mode ready"));
@@ -306,16 +312,18 @@ fn doctor_offline_checks_config_without_model_calls() {
 
     // With a key + --online: doctor probes GET /models only (loopback
     // port 9 refuses fast) and reports the failure as a diagnostic —
-    // still no model call, still exit 0.
+    // still no model call. CLI-7: a failed probe is a problem
+    // verdict, so the exit code is now honestly 1 (was exit 0).
     let mut cmd = prime_cmd(&data);
     cmd.env("PRIMECORTEX_API_KEY", "test-key-not-real")
         .env("PRIMECORTEX_BASE_URL", "http://127.0.0.1:9/v1")
         .args(["doctor", "--online"])
         .args(["--data-dir", data.to_str().expect("path")]);
     let out = common::output_timed(&mut cmd, RUN_TIMEOUT);
-    assert!(
-        out.status.success(),
-        "{}",
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "failed probe must exit 1 (CLI-7); stderr={}",
         String::from_utf8_lossy(&out.stderr)
     );
     let text = stdout(&out);
@@ -1164,7 +1172,9 @@ fn routing_config_drives_run_and_role_flag() {
         &data,
         &["doctor", "--config", cfg_path.to_str().expect("utf8")],
     );
-    assert!(out.status.success());
+    // CLI-7: browser verdict is host-dependent; completion + the
+    // route report below are the contract here.
+    assert!(out.status.code() == Some(0) || out.status.code() == Some(1));
     let text = stdout(&out);
     assert!(text.contains("route[worker"), "got: {text}");
     assert!(text.contains("route[compactor"), "got: {text}");
@@ -2107,7 +2117,7 @@ fn routing_two_routes_fake_and_broken_config_fails_loudly() {
 
     // data-dir/routing.toml is picked up without --config too.
     let out = run(&data, &["doctor"]);
-    assert!(out.status.success());
+    assert!(out.status.code() == Some(0) || out.status.code() == Some(1));
     assert!(
         stdout(&out).contains("route[planner"),
         "doctor must show routes: {}",

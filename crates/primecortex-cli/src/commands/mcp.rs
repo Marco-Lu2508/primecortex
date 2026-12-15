@@ -7,15 +7,14 @@ use super::*;
 /// (CLI-23): accepts `--name value` and `--name=value` for any of
 /// `names`; a present flag with a missing/empty value is an `Err`
 /// naming the flag (never a silently token-less install).
-pub(crate) fn scan_local_token(
-    rest: &[String],
-    names: &[&str],
-) -> Result<Option<String>, String> {
+pub(crate) fn scan_local_token(rest: &[String], names: &[&str]) -> Result<Option<String>, String> {
     for (i, arg) in rest.iter().enumerate() {
         for name in names {
             let bare = format!("--{name}");
             if arg == &bare {
-                let value = rest.get(i + 1).filter(|v| !v.is_empty() && !v.starts_with("--"));
+                let value = rest
+                    .get(i + 1)
+                    .filter(|v| !v.is_empty() && !v.starts_with("--"));
                 return match value {
                     Some(v) => Ok(Some(v.clone())),
                     None => Err(format!("flag {bare} requires a value")),
@@ -406,8 +405,7 @@ mod mcp_token_scan_tests {
     fn scan_local_token_accepts_eq_and_rejects_missing() {
         let names = &["token", "auth"];
         assert_eq!(
-            scan_local_token(&args(&["install", "github", "--token=abc"]), names)
-                .expect("eq form"),
+            scan_local_token(&args(&["install", "github", "--token=abc"]), names).expect("eq form"),
             Some("abc".to_owned())
         );
         assert_eq!(
@@ -422,8 +420,8 @@ mod mcp_token_scan_tests {
         assert!(err.contains("--token"), "{err}");
         let err = scan_local_token(&args(&["--token"]), names).expect_err("trailing");
         assert!(err.contains("--token"), "{err}");
-        let err = scan_local_token(&args(&["--token", "--direct"]), names)
-            .expect_err("flag as value");
+        let err =
+            scan_local_token(&args(&["--token", "--direct"]), names).expect_err("flag as value");
         assert!(err.contains("--token"), "{err}");
         assert_eq!(mcp_tools_exit_code(0), 0);
         assert_eq!(mcp_tools_exit_code(2), 1);

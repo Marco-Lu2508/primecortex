@@ -96,8 +96,7 @@ mod tests {
         let (_d, ws2, list2) = trust_target(&["/tmp/other".to_owned()]).expect("positional");
         assert!(!list2);
         assert_eq!(ws2, PathBuf::from("/tmp/other"));
-        let (_d3, _ws3, _l3) =
-            trust_target(&["--data-dir=/tmp/eq".to_owned()]).expect("eq form");
+        let (_d3, _ws3, _l3) = trust_target(&["--data-dir=/tmp/eq".to_owned()]).expect("eq form");
     }
 
     #[test]

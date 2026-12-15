@@ -333,8 +333,7 @@ pub(crate) fn parse_member_specs(
     }
     if members.is_empty() {
         return Err(
-            "at least one member is required (quote a prompt containing ',' or ':')"
-                .to_owned(),
+            "at least one member is required (quote a prompt containing ',' or ':')".to_owned(),
         );
     }
     Ok(members)

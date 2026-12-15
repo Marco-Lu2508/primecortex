@@ -115,16 +115,17 @@ pub(crate) fn load_routing_config(flags: &Flags) -> anyhow::Result<Option<Routin
 /// smoke check into live paid calls, and a broken data-dir routing
 /// file never breaks `--fake`.
 pub(crate) fn fake_wins(flags: &Flags) -> bool {
-    flags.fake
-        && flags.config.is_none()
-        && env_nonempty("PRIMECORTEX_CONFIG").is_none()
+    flags.fake && flags.config.is_none() && env_nonempty("PRIMECORTEX_CONFIG").is_none()
 }
 
 /// Per-role `reasoning_effort` from the invocation's routing config
 /// (CLI-9), when one loads and resolves (`None` on any failure — the
 /// caller layers flag/env/default on top, so a broken config stays a
 /// loud error on the provider path, not here).
-pub(crate) fn route_reasoning_effort(flags: &Flags, role: primecortex_provider::routing::ModelRole) -> Option<String> {
+pub(crate) fn route_reasoning_effort(
+    flags: &Flags,
+    role: primecortex_provider::routing::ModelRole,
+) -> Option<String> {
     let cfg = load_routing_config(flags).ok().flatten()?;
     cfg.resolve(role).ok().and_then(|r| r.reasoning_effort)
 }
@@ -410,8 +411,9 @@ mod provider_tests {
             ..Default::default()
         };
         assert!(super::fake_wins(&flags));
-        let provider = super::pick_provider_for_role(&flags, primecortex_provider::routing::ModelRole::Worker)
-            .expect("fake must win without loading the broken routing file");
+        let provider =
+            super::pick_provider_for_role(&flags, primecortex_provider::routing::ModelRole::Worker)
+                .expect("fake must win without loading the broken routing file");
         assert_eq!(provider.slug(), "fake");
         unsafe {
             match saved {

@@ -17,10 +17,7 @@ fn temp_data(tag: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
-        "pc-w5-exit-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("pc-w5-exit-{tag}-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("mkdir temp data");
     dir
 }
@@ -60,7 +57,14 @@ fn usage_errors_exit_2_everywhere() {
         vec!["vault", "bogus", "--data-dir", d],
         vec!["a2a", "discover"],
         vec![
-            "schedule", "add", "lbl", "not-a-cron", "UTC", "hi", "--data-dir", d,
+            "schedule",
+            "add",
+            "lbl",
+            "not-a-cron",
+            "UTC",
+            "hi",
+            "--data-dir",
+            d,
         ],
         vec!["repl", "bogus-id", "--fake", "--data-dir", d],
         vec!["tui", "bogus-id", "--data-dir", d],
@@ -101,7 +105,12 @@ fn goal_show_with_unknown_wellformed_id_errors_not_fallthrough() {
 #[test]
 fn help_topics_exit_codes() {
     let out = run(&["help", "bogus-command"]);
-    assert_eq!(code(&out), Some(2), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        code(&out),
+        Some(2),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let out = run(&["--help", "bogus-command"]);
     assert_eq!(code(&out), Some(2));
     for args in [["--help", "run"], ["help", "run"]] {

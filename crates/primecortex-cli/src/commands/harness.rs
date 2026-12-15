@@ -82,10 +82,14 @@ pub(crate) fn cmd_harness(args: &[String]) -> anyhow::Result<()> {
         }
         "show" => {
             let Some(kind_text) = flags.positional.first().cloned() else {
-                exit_usage("usage: harness show <prompt_notes|memory|skills|subagents|base_prompt> [key]");
+                exit_usage(
+                    "usage: harness show <prompt_notes|memory|skills|subagents|base_prompt> [key]",
+                );
             };
             let Some(kind) = primecortex_core::ComponentKind::parse(&kind_text) else {
-                exit_usage(&format!("harness show: unknown kind {kind_text:?} (expected prompt_notes|memory|skills|subagents|base_prompt)"));
+                exit_usage(&format!(
+                    "harness show: unknown kind {kind_text:?} (expected prompt_notes|memory|skills|subagents|base_prompt)"
+                ));
             };
             if kind == primecortex_core::ComponentKind::BasePrompt {
                 println!(

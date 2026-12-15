@@ -92,7 +92,8 @@ pub fn resolve_data_dir_with(
     appdata: Option<PathBuf>,
 ) -> PathBuf {
     fn present(p: Option<&Path>) -> Option<PathBuf> {
-        p.filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf)
+        p.filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
     }
     fn present_owned(p: Option<PathBuf>) -> Option<PathBuf> {
         p.filter(|p| !p.as_os_str().is_empty())
@@ -171,7 +172,7 @@ pub fn read_secret_line_from<R: std::io::BufRead + ?Sized>(
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     })();
     let _ = crossterm::terminal::disable_raw_mode();
-    eprint!("\n");
+    eprintln!();
     result
 }
 
@@ -1822,13 +1823,7 @@ mod tests {
         );
         // Empty explicit/env paths are absent, never the cwd.
         assert_eq!(
-            resolve_data_dir_with(
-                Some(Path::new("")),
-                Some(Path::new("")),
-                None,
-                None,
-                None
-            ),
+            resolve_data_dir_with(Some(Path::new("")), Some(Path::new("")), None, None, None),
             PathBuf::from("./primecortex-data")
         );
     }

@@ -1633,11 +1633,7 @@ fn mcp_server_slug(name: &str) -> Option<String> {
         })
         .collect();
     let slug = mapped.trim_matches('-').to_owned();
-    if slug.is_empty() {
-        None
-    } else {
-        Some(slug)
-    }
+    if slug.is_empty() { None } else { Some(slug) }
 }
 
 /// Split a command line respecting single/double quotes and
@@ -2372,8 +2368,7 @@ mod tests {
     /// the current schema and is listed back — no legacy JSON doc.
     #[test]
     fn tui_schedule_job_persists_through_file_job_store() {
-        let dir =
-            std::env::temp_dir().join(format!("pc-cli4-{}", uuid::Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!("pc-cli4-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let status = add_schedule_job_blocking(&dir, "daily", "0 9 * * *", "say hi");
         assert!(status.contains("added cron job"), "{status}");
@@ -2392,24 +2387,17 @@ mod tests {
     /// and an unparseable existing file is never appended to.
     #[test]
     fn tui_mcp_add_slugifies_refuses_duplicates_and_quotes() {
-        let dir =
-            std::env::temp_dir().join(format!("pc-cli21-{}", uuid::Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!("pc-cli21-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).expect("mkdir");
-        let status = add_mcp_server_blocking(
-            &dir,
-            "evil]\n[servers.pwned",
-            "https://example.invalid/mcp",
-        );
+        let status =
+            add_mcp_server_blocking(&dir, "evil]\n[servers.pwned", "https://example.invalid/mcp");
         assert!(status.contains("added MCP"), "{status}");
         let text = std::fs::read_to_string(dir.join("mcp.toml")).expect("read mcp");
         let cfg = McpConfig::from_toml(&text).expect("mcp.toml parses");
         assert_eq!(cfg.servers.len(), 1, "no injected table: {cfg:?}");
         assert!(!cfg.servers.contains_key("pwned"));
-        let dup = add_mcp_server_blocking(
-            &dir,
-            "evil]\n[servers.pwned",
-            "https://example.invalid/mcp",
-        );
+        let dup =
+            add_mcp_server_blocking(&dir, "evil]\n[servers.pwned", "https://example.invalid/mcp");
         assert!(dup.contains("already exists"), "{dup}");
         let quoted = add_mcp_server_blocking(&dir, "quoted", "my-cmd \"a b\" 'c d'");
         assert!(quoted.contains("added MCP"), "{quoted}");
@@ -2420,5 +2408,4 @@ mod tests {
         assert_eq!(srv.args, vec!["a b".to_owned(), "c d".to_owned()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 }

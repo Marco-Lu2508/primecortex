@@ -87,10 +87,14 @@ pub(crate) fn cmd_providers(args: &[String], direct_connect: bool) -> anyhow::Re
                 let _ = std::io::stderr().flush();
                 // CLI-19: no echo for the key on a TTY.
                 let mut stdin = std::io::stdin().lock();
-                primecortex_cli::read_secret_line_from(&mut stdin)?.trim().to_owned()
+                primecortex_cli::read_secret_line_from(&mut stdin)?
+                    .trim()
+                    .to_owned()
             } else {
                 let mut stdin = std::io::stdin().lock();
-                primecortex_cli::read_secret_line_from(&mut stdin)?.trim().to_owned()
+                primecortex_cli::read_secret_line_from(&mut stdin)?
+                    .trim()
+                    .to_owned()
             };
             cfg.connect_provider(
                 spec.id,
@@ -322,10 +326,7 @@ pub(crate) fn extract_oauth_code(
                     "code" => code = Some(percent_decode(v)),
                     "state" => state = Some(percent_decode(v)),
                     "error" => {
-                        return Err(format!(
-                            "provider returned error: {}",
-                            percent_decode(v)
-                        ));
+                        return Err(format!("provider returned error: {}", percent_decode(v)));
                     }
                     _ => {}
                 }
@@ -334,7 +335,9 @@ pub(crate) fn extract_oauth_code(
         if let (Some(got), Some(expected)) = (&state, expected_state)
             && got != expected
         {
-            return Err("state mismatch (redirect does not belong to the pending session)".to_owned());
+            return Err(
+                "state mismatch (redirect does not belong to the pending session)".to_owned(),
+            );
         }
         if let Some(code) = code.filter(|c| !c.is_empty()) {
             return Ok(code);
@@ -458,14 +461,19 @@ pub(crate) async fn cmd_oauth(args: &[String]) -> anyhow::Result<()> {
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("oauth logout {pid}: removed={removed}");
         }
-        other => exit_usage(&format!("unknown oauth subcommand {other:?} (list|start|logout)")),
+        other => exit_usage(&format!(
+            "unknown oauth subcommand {other:?} (list|start|logout)"
+        )),
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod oauth_flow_tests {
-    use super::{clear_pending_pkce_session, extract_oauth_code, load_pending_pkce_session, save_pending_pkce_session};
+    use super::{
+        clear_pending_pkce_session, extract_oauth_code, load_pending_pkce_session,
+        save_pending_pkce_session,
+    };
     use primecortex_provider::oauth::PkceSession;
 
     fn session() -> PkceSession {
@@ -495,11 +503,9 @@ mod oauth_flow_tests {
             .expect("url"),
             "abc/def"
         );
-        let mismatch = extract_oauth_code(
-            "http://127.0.0.1/cb?code=x&state=other",
-            Some("state-123"),
-        )
-        .expect_err("state mismatch");
+        let mismatch =
+            extract_oauth_code("http://127.0.0.1/cb?code=x&state=other", Some("state-123"))
+                .expect_err("state mismatch");
         assert!(mismatch.contains("state mismatch"), "{mismatch}");
         let denied = extract_oauth_code("http://127.0.0.1/cb?error=access_denied", None)
             .expect_err("provider error");
@@ -511,8 +517,7 @@ mod oauth_flow_tests {
     /// so a separate `--code` invocation can complete the exchange.
     #[test]
     fn pending_pkce_session_roundtrip() {
-        let dir =
-            std::env::temp_dir().join(format!("pc-cli36-{}", uuid::Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!("pc-cli36-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         assert!(load_pending_pkce_session(&dir).expect("absent").is_none());
         let sess = session();

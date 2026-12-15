@@ -20,10 +20,7 @@ pub(crate) fn parse_optional_session_id(text: Option<&str>) -> anyhow::Result<Op
 /// First positional as a session id for `repl`/`tui`/`goal`
 /// (CLI-11): absent → `None`; present-but-unparseable → usage error
 /// exit 2 naming the bad id.
-pub(crate) fn positional_session_id_or_usage(
-    flags: &Flags,
-    command: &str,
-) -> Option<SessionId> {
+pub(crate) fn positional_session_id_or_usage(flags: &Flags, command: &str) -> Option<SessionId> {
     match parse_optional_session_id(flags.positional.first().map(String::as_str)) {
         Ok(id) => id,
         Err(e) => exit_usage(&format!(
@@ -89,22 +86,16 @@ pub(crate) fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
             let Some(value) = rest_iter.next() else {
                 exit_usage("usage: sessions tree [--max-depth N]");
             };
-            max_depth = Some(
-                value
-                    .parse()
-                    .unwrap_or_else(|_| exit_usage(&format!("--max-depth expects a number, got {value:?}"))),
-            );
+            max_depth = Some(value.parse().unwrap_or_else(|_| {
+                exit_usage(&format!("--max-depth expects a number, got {value:?}"))
+            }));
         } else if let Some(value) = arg.strip_prefix("--max-depth=") {
-            max_depth = Some(
-                value
-                    .parse()
-                    .unwrap_or_else(|_| exit_usage(&format!("--max-depth expects a number, got {value:?}"))),
-            );
+            max_depth = Some(value.parse().unwrap_or_else(|_| {
+                exit_usage(&format!("--max-depth expects a number, got {value:?}"))
+            }));
         } else if sub == "grep" && arg == "--role" {
             let Some(role_value) = rest_iter.next() else {
-                exit_usage(
-                    "usage: sessions grep \"<query>\" [--role user|assistant|system|tool]",
-                );
+                exit_usage("usage: sessions grep \"<query>\" [--role user|assistant|system|tool]");
             };
             grep_role = Some(role_value.clone());
         } else if sub == "grep"

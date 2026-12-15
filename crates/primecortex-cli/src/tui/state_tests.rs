@@ -59,9 +59,15 @@ fn enter_submits_turn_and_shows_placeholder_rows() {
         ]
     );
     // A second Enter while streaming cancels instead of submitting.
+    // CLI-6: the turn stays `running`+`cancelling` until its
+    // TurnDone lands (submit blocked in between).
     let effects = st.apply_key(Key::Enter);
     assert_eq!(effects, vec![Effect::CancelTurn]);
-    assert!(!st.running);
+    assert!(st.running && st.cancelling);
+    st.apply_event(TurnEvent::TurnFinished {
+        summary: "[cancelled]".to_owned(),
+    });
+    assert!(!st.running && !st.cancelling);
 }
 
 #[test]
@@ -594,9 +600,13 @@ fn autocomplete_steer_tool_output_and_custom_provider_flow() {
     assert!(st.running, "steering must keep turn running");
 
     // Empty Enter during running turn cancels cleanly.
+    // CLI-6: cancelling until the turn's TurnDone lands.
     let eff = st.apply_key(Key::Enter);
     assert_eq!(eff, vec![Effect::CancelTurn]);
-    assert!(!st.running);
+    assert!(st.running && st.cancelling);
+    st.apply_event(TurnEvent::TurnFinished {
+        summary: "[cancelled]".to_owned(),
+    });
 
     // 4. Tool output preview & click/Ctrl-O collapse toggle.
     st.apply_event(TurnEvent::ToolStarted {
@@ -891,10 +901,7 @@ fn esc_cancel_blocks_resubmit_until_turn_done() {
     assert!(matches!(fx.first(), Some(Effect::SubmitTurn(_))), "{fx:?}");
     assert!(st.running);
     let fx = st.apply_key(Key::Esc);
-    assert!(
-        fx.iter().any(|e| matches!(e, Effect::CancelTurn)),
-        "{fx:?}"
-    );
+    assert!(fx.iter().any(|e| matches!(e, Effect::CancelTurn)), "{fx:?}");
     assert!(st.running, "cancelled turn is still stopping");
     assert!(st.cancelling);
     type_str(&mut st, "second");

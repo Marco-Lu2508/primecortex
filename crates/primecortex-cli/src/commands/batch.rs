@@ -433,7 +433,7 @@ pub(crate) async fn run_one_batch_task(
 
 #[cfg(test)]
 mod batch_record_tests {
-    use super::{BatchOutcome, panic_batch_record, write_batch_record, BatchRecord};
+    use super::{BatchOutcome, BatchRecord, panic_batch_record, write_batch_record};
 
     /// CLI-40: a panicked task's record carries its own index/prompt.
     #[test]

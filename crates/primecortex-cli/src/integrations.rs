@@ -1029,8 +1029,7 @@ mod wizard_failure_tests {
     use std::io::Cursor;
 
     fn temp_data(tag: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("pc-cli1718-{tag}-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("pc-cli1718-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         dir
     }
@@ -1046,7 +1045,10 @@ mod wizard_failure_tests {
         let err = connect_github(&dir, "ghp_example_token_123456", false)
             .expect_err("corrupt mcp.toml must fail the connect");
         let msg = err.to_string();
-        assert!(msg.contains("failed to enable the GitHub MCP entry"), "{msg}");
+        assert!(
+            msg.contains("failed to enable the GitHub MCP entry"),
+            "{msg}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

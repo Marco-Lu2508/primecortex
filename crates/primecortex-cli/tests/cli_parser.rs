@@ -264,9 +264,21 @@ fn documented_valid_invocations_keep_working() {
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert!(stdout(&out).contains("primecortex"), "{}", stdout(&out));
 
-    // README: `primecortex doctor`.
+    // README: `primecortex doctor` runs to completion and prints
+    // its report. CLI-7: the exit code is honest — 1 when the
+    // report contains a problem verdict (e.g. no usable browser
+    // binary on this host), 0 when clean; both complete the run.
     let out = run(&data, &["doctor"]);
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        exit_code(&out) == 0 || exit_code(&out) == 1,
+        "doctor must complete, stderr: {}",
+        stderr(&out)
+    );
+    assert!(
+        stdout(&out).contains("primecortex doctor"),
+        "{}",
+        stdout(&out)
+    );
 
     // `primecortex models [--fake]`.
     let out = run(&data, &["models", "--fake"]);
