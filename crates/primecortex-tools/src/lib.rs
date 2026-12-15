@@ -27,6 +27,10 @@ pub use builtins::attachments::{
     RoutedAttachment, canonical_mime, extract_docx_text, extract_pdf_text, extract_pptx_text,
     extract_xlsx_markdown, route_attachment,
 };
+pub use builtins::browser_allowlist::{
+    PrivateOriginAllowlist, browser_private_allowlist_for, clear_browser_private_allowlist,
+    set_browser_private_allowlist,
+};
 pub use builtins::browser_diag::{ChromiumDoctorReport, chromium_doctor_report};
 pub use builtins::browser_session::{
     BrowserCursorEvent, BrowserFrame, BrowserPageMeta, BrowserScreencastPacket, BrowserSessionInfo,

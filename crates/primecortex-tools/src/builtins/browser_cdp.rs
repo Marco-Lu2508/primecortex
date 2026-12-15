@@ -20,9 +20,10 @@
 //! hostname resolving to a private address remains a documented
 //! residual risk (see the tool description).
 
+use super::browser_allowlist::{PrivateOriginAllowlist, resolve_browser_allowlist};
 use super::path::truncate_middle;
 use super::scrubbed_env;
-use super::web_http::{guard_url, parse_http_url};
+use super::web_http::{guard_url_with_allowlist, parse_http_url};
 use crate::{Tool, ToolContext};
 use async_trait::async_trait;
 use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
@@ -126,7 +127,7 @@ fn browser_fetch_definition() -> ToolDefinition {
              Chromium binary named by PRIMECORTEX_CHROMIUM; without it this tool honestly \
              returns Unsupported — use web.fetch for static pages. The start URL is \
              SSRF-guarded before launch (private/loopback hostnames and IP literals \
-             and non-80/443 ports are refused); there is no argument to lift this. \
+             and non-80/443 ports are refused); there is no tool argument to lift this (an operator may allowlist exact private origins via PRIMECORTEX_BROWSER_ALLOW_ORIGINS). \
              Every request inside the renderer (redirects and subresources \\
              included) is re-checked by the CDP Fetch SSRF guard before it \\
              proceeds. RESIDUAL RISK: Chromium resolves DNS itself and \\
@@ -155,6 +156,7 @@ fn browser_fetch_definition() -> ToolDefinition {
 async fn run_browser_fetch(
     arguments: serde_json::Value,
     allow_private: bool,
+    private_allowlist: std::sync::Arc<PrivateOriginAllowlist>,
 ) -> Result<ToolOutput> {
     let url = super::path::required_string(&arguments, "url")?;
     let timeout_secs = super::path::optional_usize(&arguments, "timeout_seconds")?
@@ -162,14 +164,20 @@ async fn run_browser_fetch(
         .clamp(1, MAX_TIMEOUT_SECS as usize) as u64;
 
     let parsed = parse_http_url(&url)?;
-    guard_url(&parsed, allow_private)?;
+    guard_url_with_allowlist(&parsed, allow_private, &private_allowlist)?;
     let target = parsed.to_string();
 
     let binary = configured_chromium()?;
     let budget = Duration::from_secs(timeout_secs);
     let (title, text) = tokio::time::timeout(
         budget,
-        super::browser_session::fetch_rendered_via_session(&binary, &target, allow_private, budget),
+        super::browser_session::fetch_rendered_via_session(
+            &binary,
+            &target,
+            allow_private,
+            budget,
+            private_allowlist,
+        ),
     )
     .await
     .map_err(|_| {
@@ -194,8 +202,9 @@ impl Tool for BrowserFetchTool {
         browser_fetch_definition()
     }
 
-    async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
-        run_browser_fetch(arguments, false).await
+    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let private_allowlist = resolve_browser_allowlist(&[ctx.session_id.as_str()])?;
+        run_browser_fetch(arguments, false, private_allowlist).await
     }
 }
 
@@ -207,7 +216,12 @@ impl Tool for BrowserFetchToolTestInner {
     }
 
     async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
-        run_browser_fetch(arguments, self.allow_private).await
+        run_browser_fetch(
+            arguments,
+            self.allow_private,
+            std::sync::Arc::new(PrivateOriginAllowlist::default()),
+        )
+        .await
     }
 }
 

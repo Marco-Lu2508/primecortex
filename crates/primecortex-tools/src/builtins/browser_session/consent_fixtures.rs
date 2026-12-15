@@ -122,8 +122,8 @@ async fn consent_policy_real_chromium_fixtures() {
     .expect("open shared chromium");
     let arc = lookup_web_browser("consent-fixture").expect("lookup fixture session");
     {
-        let mut sess = arc.lock().await;
-        sess.allow_private_fetch = true;
+        let sess = arc.lock().await;
+        sess.set_allow_private_fetch(true);
     }
     // (path, label a RejectOnly click may produce; "" = none)
     let cases: [(&str, &str); 4] = [

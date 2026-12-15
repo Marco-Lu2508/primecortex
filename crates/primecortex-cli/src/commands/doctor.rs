@@ -66,6 +66,27 @@ pub(crate) async fn cmd_models(args: &[String]) -> anyhow::Result<()> {
     }
 }
 
+/// One-line `browser:` summary for `doctor`: binary + status, and
+/// on a launch failure the classified hint plus the single most
+/// relevant stderr line (never the multi-line tail or backtrace
+/// frames; the full bounded tail stays in tool errors).
+fn browser_doctor_line(browser: &ChromiumDoctorReport) -> String {
+    match (&browser.binary, &browser.problem) {
+        (Some(bin), None) => format!(
+            "  browser:   {bin} — ok ({} ms)",
+            browser.elapsed.map(|d| d.as_millis()).unwrap_or(0)
+        ),
+        (Some(bin), Some(problem)) => match (&browser.hint, &browser.stderr_line) {
+            (Some(hint), Some(line)) => {
+                format!("  browser:   {bin} — failed: {hint} (stderr: {line})")
+            }
+            _ => format!("  browser:   {bin} — failed: {problem}"),
+        },
+        (None, Some(problem)) => format!("  browser:   {problem}"),
+        (None, None) => "  browser:   unknown".to_owned(),
+    }
+}
+
 pub(crate) async fn cmd_doctor(args: &[String], online: bool) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
     let dir = data_dir(&flags);
@@ -213,15 +234,7 @@ pub(crate) async fn cmd_doctor(args: &[String], online: bool) -> anyhow::Result<
     // only, no network), reporting the classified hint when the
     // browser cannot start in this environment.
     let browser = chromium_doctor_report().await;
-    match (&browser.binary, &browser.problem) {
-        (Some(bin), None) => println!(
-            "  browser:   {bin} — ok ({} ms)",
-            browser.elapsed.map(|d| d.as_millis()).unwrap_or(0)
-        ),
-        (Some(bin), Some(problem)) => println!("  browser:   {bin} — failed: {problem}"),
-        (None, Some(problem)) => println!("  browser:   {problem}"),
-        (None, None) => println!("  browser:   unknown"),
-    }
+    println!("{}", browser_doctor_line(&browser));
 
     if key_set && online {
         // Explicit --online: endpoint probe only (GET /models or the
@@ -331,3 +344,7 @@ pub(crate) async fn cmd_voice(args: &[String]) -> anyhow::Result<()> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "doctor_tests.rs"]
+mod tests;

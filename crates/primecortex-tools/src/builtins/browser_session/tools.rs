@@ -51,16 +51,25 @@ impl Tool for BrowserOpenTool {
             )));
         }
         let initial_url = optional_string(&arguments, "url")?;
+        let private_allowlist = resolve_browser_allowlist(&[ctx.session_id.as_str()])?;
         if let Some(ref u) = initial_url {
             let parsed = parse_http_url(u)?;
-            guard_url(&parsed, false)?;
+            guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
         }
 
         // Seamless Human+Agent co-browsing: when no isolated custom session/profile is requested,
         // ALWAYS attach to (or launch) the shared live browser ("shared") so the user watches the
         // agent's human-like mouse glide live in the split-pane and shares persistent logins/cookies.
         if explicit_session.is_none() || explicit_session.as_deref() == Some("shared") {
-            let res = web_browser_open("shared", initial_url.as_deref(), None, 1280, 800).await?;
+            let res = web_browser_open_with(
+                "shared",
+                initial_url.as_deref(),
+                None,
+                1280,
+                800,
+                private_allowlist,
+            )
+            .await?;
             let mut consent: Option<ConsentReport> = None;
             let mut ax_state = String::new();
             if let Ok(arc) = lookup_web_browser("shared") {
@@ -111,6 +120,7 @@ impl Tool for BrowserOpenTool {
             Some(dir),
             initial_url,
             None,
+            private_allowlist,
         )
         .await
     }
@@ -147,9 +157,10 @@ impl Tool for BrowserOpenProfileTool {
             PrimeCortexError::Tool(format!("browser.open_profile mkdir profile: {e}"))
         })?;
         let initial_url = optional_string(&arguments, "url")?;
+        let private_allowlist = resolve_browser_allowlist(&[ctx.session_id.as_str()])?;
         if let Some(ref u) = initial_url {
             let parsed = parse_http_url(u)?;
-            guard_url(&parsed, false)?;
+            guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
         }
         let key = session_key(ctx, &arguments);
         let stealth = optional_bool(&arguments, "stealth", true)?;
@@ -161,6 +172,7 @@ impl Tool for BrowserOpenProfileTool {
             None,
             initial_url,
             Some(&name),
+            private_allowlist,
         )
         .await
     }

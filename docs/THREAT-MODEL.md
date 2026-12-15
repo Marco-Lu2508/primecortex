@@ -77,11 +77,12 @@ where isolation is policy-only, it says so.
   (`browser_guard::fetch_verdict`) re-decides **every** HTTP(S)
   request inside Chromium — page navigations, redirects and
   subresources — before it proceeds, and blocks non-http(s) schemes;
-  the start URL is guarded before launch as before. Two residuals
-  remain uncovered: WebSocket connections opened by page JavaScript,
-  and DNS rebinding — a public hostname resolving to a private IP is
-  not pinned (Chromium resolves DNS itself; unlike `web.fetch` there
-  is no DNS pinning in the renderer). Persistent browser profiles
+  the start URL is guarded before launch as before. DNS rebinding
+  is pinned at the filtering forward proxy for proxied TCP traffic
+  (the address validated is the address dialled; Chromium never
+  resolves a proxied hostname itself); the residual is non-TCP
+  bypass (QUIC is disabled on proxied launches) and any traffic a
+  future non-proxied scheme might carry. Persistent browser profiles
   need approval via `browser.open_profile` and are confined to named
   profiles (`1–64` chars of `[A-Za-z0-9_-]`) under the data dir's
   `browser-profiles/` folder; `browser.open` stays ephemeral-only.
@@ -91,6 +92,28 @@ where isolation is policy-only, it says so.
   user-namespace setup blocks the sandbox, where the container
   itself is the boundary); launch and `doctor` diagnostics explain
   this when Chromium dies with `No usable sandbox`.
+- **Operator opt-in for private browser targets (exact origins
+  only).** The guards above refuse loopback/private targets by
+  default, which also refuses the operator's own dev server
+  (`http://localhost:3000`) and loopback fixture servers. An
+  operator may opt in to *exact* origins
+  (`PRIMECORTEX_BROWSER_ALLOW_ORIGINS`, comma-separated
+  `scheme://host:port`; host must be exactly `localhost` or a
+  literal loopback/private IP; wildcards, paths and public hosts
+  are rejected). Matching is exact after case/default-port
+  normalisation — `127.0.0.1:3000` does not cover `localhost`,
+  another port, or the other scheme — and the same list is
+  consulted at the start-URL guard, per request in the renderer
+  (redirects/subresources re-decided via
+  `browser_guard::fetch_verdict_for`), and at the proxy's
+  connect-time check (a literal entry dials only that literal; a
+  `localhost` entry requires loopback answers). In-process
+  callers (the harness bench) register the list per tool-session
+  instead of using env, so parallel runs cannot leak origins.
+  Why exact-only: a broader pattern (host suffix, port range)
+  would let a page reach neighbouring internal services the
+  operator never named; the opt-in should name precisely the
+  origin being trusted. Default remains empty (deny).
 
 ### Browser consent banners — reported, never auto-accepted
 

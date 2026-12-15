@@ -31,13 +31,14 @@ pub(crate) use primecortex_types::{PrimeCortexError, Result, ToolDefinition, Too
 pub(crate) use std::collections::HashMap;
 pub(crate) use std::path::PathBuf;
 pub(crate) use std::process::{Child, Command, Stdio};
-pub(crate) use std::sync::atomic::{AtomicU64, Ordering};
+pub(crate) use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub(crate) use std::sync::{Arc, Mutex, OnceLock};
 pub(crate) use std::time::Duration;
 pub(crate) use tokio::net::TcpStream;
 pub(crate) use tokio::sync::{mpsc, oneshot, watch};
 pub(crate) use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 
+pub(crate) use super::browser_allowlist::{PrivateOriginAllowlist, resolve_browser_allowlist};
 pub(crate) use super::browser_cdp::{
     chromium_argv, chromium_env, ephemeral_profile_dir, extract_rendered_text, free_port,
 };
@@ -48,7 +49,7 @@ pub(crate) use super::browser_proxy::BrowserProxy;
 pub(crate) use super::path::{
     optional_bool, optional_string, optional_usize, required_string, resolve_confined,
 };
-pub(crate) use super::web_http::{guard_url, parse_http_url};
+pub(crate) use super::web_http::{guard_url_with_allowlist, parse_http_url};
 pub(crate) use crate::{Tool, ToolContext};
 
 mod banner;
@@ -92,6 +93,7 @@ pub use view::{
     web_browser_cursor_at, web_browser_resize, web_browser_resize_dpr,
     web_browser_subscribe_cursor, web_browser_subscribe_stream,
 };
+pub(crate) use web_api::web_browser_open_with;
 pub use web_api::{web_browser_list, web_browser_open};
 
 pub(crate) use banner::handle_consent_banner;
@@ -115,8 +117,8 @@ pub(crate) use profile::{
 };
 pub(crate) use render::fetch_rendered_via_session;
 pub(crate) use session::{
-    BrowserSession, apply_authentic_browser_identity, get_owned_session, lookup_web_browser,
-    session_key, sessions_table,
+    AllowPrivateFetch, BrowserSession, allow_private_fetch_flag, apply_authentic_browser_identity,
+    get_owned_session, lookup_web_browser, session_key, sessions_table,
 };
 pub(crate) use tools_extra::{detect_captcha_challenge, eval_string};
 pub(crate) use types::{BrowserDiagnosticEntry, push_diagnostic};
@@ -125,5 +127,7 @@ pub(crate) use view::{attach_session_to_target, fetch_page_targets};
 #[cfg(test)]
 pub(crate) use session::{fake_shared_lock, plant_fake_shared_session};
 
+#[cfg(test)]
+mod conn_flag_tests;
 #[cfg(test)]
 mod tests;

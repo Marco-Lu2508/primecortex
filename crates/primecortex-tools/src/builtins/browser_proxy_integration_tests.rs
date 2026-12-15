@@ -1,4 +1,5 @@
 use super::*;
+use crate::builtins::browser_allowlist::PrivateOriginAllowlist;
 use crate::builtins::web_http::DnsResolver;
 use primecortex_types::Result;
 use std::net::SocketAddr;
@@ -125,8 +126,12 @@ async fn read_until_contains(stream: &mut TcpStream, needle: &str) -> String {
 #[tokio::test]
 async fn connect_tunnel_echoes_bytes_with_allow_private() {
     let (origin_addr, _origin_task) = echo_origin().await;
-    let (proxy_addr, _handle) =
-        BrowserProxy::start_with_resolver(true, Arc::new(EmptyResolver)).expect("proxy starts");
+    let (proxy_addr, _handle) = BrowserProxy::start_with_resolver(
+        true,
+        Arc::new(EmptyResolver),
+        Arc::new(PrivateOriginAllowlist::default()),
+    )
+    .expect("proxy starts");
     let mut client = TcpStream::connect(proxy_addr)
         .await
         .expect("connect to proxy");
@@ -153,8 +158,12 @@ async fn connect_tunnel_echoes_bytes_with_allow_private() {
 #[tokio::test]
 async fn connect_refused_without_allow_private() {
     let (origin_addr, _origin_task) = echo_origin().await;
-    let (proxy_addr, _handle) =
-        BrowserProxy::start_with_resolver(false, Arc::new(EmptyResolver)).expect("proxy starts");
+    let (proxy_addr, _handle) = BrowserProxy::start_with_resolver(
+        false,
+        Arc::new(EmptyResolver),
+        Arc::new(PrivateOriginAllowlist::default()),
+    )
+    .expect("proxy starts");
     let mut client = TcpStream::connect(proxy_addr)
         .await
         .expect("connect to proxy");
@@ -171,8 +180,12 @@ async fn connect_refused_without_allow_private() {
 #[tokio::test]
 async fn absolute_uri_get_forwarded_with_host_preserved() {
     let (origin_addr, captured, _origin_task) = http_capture_origin().await;
-    let (proxy_addr, _handle) =
-        BrowserProxy::start_with_resolver(true, Arc::new(EmptyResolver)).expect("proxy starts");
+    let (proxy_addr, _handle) = BrowserProxy::start_with_resolver(
+        true,
+        Arc::new(EmptyResolver),
+        Arc::new(PrivateOriginAllowlist::default()),
+    )
+    .expect("proxy starts");
     let mut client = TcpStream::connect(proxy_addr)
         .await
         .expect("connect to proxy");
@@ -213,5 +226,57 @@ async fn absolute_uri_get_forwarded_with_host_preserved() {
     assert!(
         !seen.to_ascii_lowercase().contains("proxy-connection"),
         "hop-by-hop header leaked upstream: {seen:?}"
+    );
+}
+
+/// Item 6: with `allow_private = false`, the exact allowlisted
+/// loopback origin is forwarded, and the same host on any other
+/// port is refused 403 at the proxy.
+#[tokio::test]
+async fn proxy_honours_exact_origin_allowlist() {
+    let (origin_addr, _captured, _origin_task) = http_capture_origin().await;
+    let allowlist = Arc::new(
+        PrivateOriginAllowlist::from_origin(&format!("http://{origin_addr}"))
+            .expect("origin allowlist parses"),
+    );
+    let (proxy_addr, _handle) =
+        BrowserProxy::start_with_resolver(false, Arc::new(EmptyResolver), allowlist)
+            .expect("proxy starts");
+
+    // Wrong port first: refused before any dialling (no listener
+    // needed there), so the capture origin still serves below.
+    let mut refused = TcpStream::connect(proxy_addr)
+        .await
+        .expect("connect to proxy");
+    refused
+        .write_all(
+            format!(
+                "GET http://127.0.0.1:{}/path HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                origin_addr.port() + 1
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("send wrong-port GET");
+    let head = read_until_head_end(&mut refused).await;
+    assert!(
+        head.starts_with("HTTP/1.1 403"),
+        "wrong port refused: {head:?}"
+    );
+
+    let mut client = TcpStream::connect(proxy_addr)
+        .await
+        .expect("connect to proxy");
+    client
+        .write_all(
+            format!("GET http://{origin_addr}/path HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .expect("send allowlisted GET");
+    let response = read_until_contains(&mut client, "ok").await;
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "allowlisted origin forwarded: {response:?}"
     );
 }

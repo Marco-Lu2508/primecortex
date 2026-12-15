@@ -1,0 +1,212 @@
+//! Regression tests for the shared Fetch SSRF flag (one source of
+//! truth): after `CdpConn::spawn`, flipping the shared flag must
+//! change the next `Fetch.requestPaused` verdict. Fake CDP websocket
+//! on loopback only — no Chromium. Against the old by-value capture
+//! the flip-after-spawn round trips stay `Fetch.failRequest`.
+use super::*;
+
+struct FakeCdp {
+    send_tx: mpsc::UnboundedSender<String>,
+    reply_rx: mpsc::UnboundedReceiver<String>,
+    server_task: tokio::task::JoinHandle<()>,
+}
+
+/// Start a one-connection fake CDP server: the test sends strings
+/// (e.g. `Fetch.requestPaused`) and collects the client's replies.
+async fn start_fake_cdp() -> (String, FakeCdp) {
+    use futures::{SinkExt, StreamExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake cdp");
+    let addr = listener.local_addr().expect("fake cdp addr");
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<String>();
+    let (reply_tx, reply_rx) = mpsc::unbounded_channel::<String>();
+    let server_task = tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+            return;
+        };
+        loop {
+            tokio::select! {
+                msg = ws.next() => match msg {
+                    Some(Ok(Message::Text(txt))) => {
+                        let _ = reply_tx.send(txt.to_string());
+                    }
+                    _ => break,
+                },
+                cmd = cmd_rx.recv() => match cmd {
+                    Some(txt) => {
+                        if ws.send(Message::Text(txt.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+            }
+        }
+    });
+    (
+        format!("ws://{addr}/devtools/page/fake"),
+        FakeCdp {
+            send_tx: cmd_tx,
+            reply_rx,
+            server_task,
+        },
+    )
+}
+
+/// Send one `Fetch.requestPaused` for `url` and return the reader's
+/// reply (the next text frame the client sends back).
+async fn request_paused(fake: &mut FakeCdp, request_id: &str, url: &str) -> serde_json::Value {
+    let req = serde_json::json!({
+        "method": "Fetch.requestPaused",
+        "params": { "requestId": request_id, "request": { "url": url } }
+    });
+    fake.send_tx
+        .send(req.to_string())
+        .expect("send requestPaused");
+    let reply = tokio::time::timeout(Duration::from_secs(5), fake.reply_rx.recv())
+        .await
+        .expect("reader reply within budget")
+        .expect("reply channel open");
+    serde_json::from_str(&reply).expect("reply is json")
+}
+
+fn assert_continued(reply: &serde_json::Value) {
+    assert_eq!(
+        reply.get("method").and_then(|v| v.as_str()),
+        Some("Fetch.continueRequest"),
+        "allowed loopback request must continue: {reply}"
+    );
+}
+
+fn assert_blocked(reply: &serde_json::Value) {
+    assert_eq!(
+        reply.get("method").and_then(|v| v.as_str()),
+        Some("Fetch.failRequest"),
+        "blocked loopback request must fail: {reply}"
+    );
+    assert_eq!(
+        reply
+            .pointer("/params/errorReason")
+            .and_then(|v| v.as_str()),
+        Some("Aborted"),
+        "blocked request aborts: {reply}"
+    );
+}
+
+#[tokio::test]
+async fn fetch_guard_flag_flip_after_spawn_changes_verdict() {
+    let flag = allow_private_fetch_flag(false);
+    let (ws_url, mut fake) = start_fake_cdp().await;
+    let (ws, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .expect("connect fake cdp");
+    let (frame_tx, _) = watch::channel(None);
+    let (meta_tx, _) = watch::channel(BrowserPageMeta {
+        url: "https://example.invalid/".to_owned(),
+        title: String::new(),
+        width: 1280,
+        height: 800,
+    });
+    let diagnostics = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let conn = CdpConn::spawn(
+        ws,
+        frame_tx,
+        meta_tx,
+        diagnostics,
+        Arc::clone(&flag),
+        Arc::new(PrivateOriginAllowlist::default()),
+    );
+
+    // Production default at spawn: loopback target is blocked.
+    let reply = request_paused(&mut fake, "req-1", "http://127.0.0.1:9/x").await;
+    assert_blocked(&reply);
+
+    // Flip AFTER spawn — the exact step the old by-value capture
+    // ignored. This store is what `set_allow_private_fetch` performs.
+    flag.store(true, Ordering::Release);
+    let reply = request_paused(&mut fake, "req-2", "http://127.0.0.1:9/x").await;
+    assert_continued(&reply);
+
+    // Flip back: blocked again.
+    flag.store(false, Ordering::Release);
+    let reply = request_paused(&mut fake, "req-3", "http://127.0.0.1:9/x").await;
+    assert_blocked(&reply);
+
+    drop(conn);
+    fake.server_task.abort();
+}
+
+#[tokio::test]
+async fn session_setter_flips_the_reader_guard() {
+    let _guard = fake_shared_lock().lock().await;
+    let (ws_url, mut fake) = start_fake_cdp().await;
+    plant_fake_shared_session(&ws_url)
+        .await
+        .expect("plant fake shared session");
+    let arc = lookup_web_browser("shared").expect("lookup planted session");
+    {
+        let sess = arc.lock().await;
+        assert!(
+            !sess.allow_private_fetch(),
+            "planted session starts blocked"
+        );
+        sess.set_allow_private_fetch(true);
+        assert!(sess.allow_private_fetch(), "getter sees the setter flip");
+    }
+    // The planted session's reader shares the flag: now allowed.
+    let reply = request_paused(&mut fake, "req-session-1", "http://127.0.0.1:9/x").await;
+    assert_continued(&reply);
+    {
+        let sess = arc.lock().await;
+        sess.set_allow_private_fetch(false);
+    }
+    let reply = request_paused(&mut fake, "req-session-2", "http://127.0.0.1:9/x").await;
+    assert_blocked(&reply);
+    let _ = web_browser_close("shared");
+    fake.server_task.abort();
+}
+
+/// Item 6: with the production flag off, the reader allows only
+/// the exact allowlisted origin — other ports and the `localhost`
+/// spelling of the same service stay blocked.
+#[tokio::test]
+async fn fetch_guard_honours_exact_origin_allowlist() {
+    let flag = allow_private_fetch_flag(false);
+    let allowlist =
+        Arc::new(PrivateOriginAllowlist::from_origin("http://127.0.0.1:9").expect("origin parses"));
+    let (ws_url, mut fake) = start_fake_cdp().await;
+    let (ws, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .expect("connect fake cdp");
+    let (frame_tx, _) = watch::channel(None);
+    let (meta_tx, _) = watch::channel(BrowserPageMeta {
+        url: "https://example.invalid/".to_owned(),
+        title: String::new(),
+        width: 1280,
+        height: 800,
+    });
+    let diagnostics = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let conn = CdpConn::spawn(
+        ws,
+        frame_tx,
+        meta_tx,
+        diagnostics,
+        Arc::clone(&flag),
+        allowlist,
+    );
+
+    let reply = request_paused(&mut fake, "req-allow-1", "http://127.0.0.1:9/x").await;
+    assert_continued(&reply);
+    // Redirect-style hop to a different private origin: blocked.
+    let reply = request_paused(&mut fake, "req-allow-2", "http://127.0.0.1:10/x").await;
+    assert_blocked(&reply);
+    let reply = request_paused(&mut fake, "req-allow-3", "http://localhost:9/x").await;
+    assert_blocked(&reply);
+
+    drop(conn);
+    fake.server_task.abort();
+}

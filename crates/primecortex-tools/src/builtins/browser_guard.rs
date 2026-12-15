@@ -11,6 +11,7 @@
 //! traffic the proxy cannot see — non-proxied schemes such as
 //! `data:`/`blob:` — and for no-Chromium paths.
 
+use super::browser_allowlist::PrivateOriginAllowlist;
 use super::web_http::{guard_url, parse_http_url};
 
 /// Verdict for one paused CDP `Fetch` request.
@@ -56,6 +57,33 @@ pub(crate) fn fetch_verdict_with(url: &str, allow_private: bool) -> FetchVerdict
     match parse_http_url(url) {
         Ok(parsed) if guard_url(&parsed, allow_private).is_ok() => FetchVerdict::Allow,
         _ => FetchVerdict::Block,
+    }
+}
+
+/// [`fetch_verdict`] with an explicit private-target policy and
+/// the session's exact-origin allowlist: a request whose origin
+/// matches an allowlisted `scheme://host:port` is allowed even
+/// under the production policy, every other private/loopback
+/// target (another port, `localhost` vs `127.0.0.1` mismatch, a
+/// redirect into a different private origin) follows the normal
+/// verdict. The `allow_private = true` arm remains the test seam
+/// (`BrowserFetchTool::for_test_allow_private` rendering loopback
+/// fixtures); production sessions pass `false`.
+#[must_use]
+pub(crate) fn fetch_verdict_for(
+    url: &str,
+    allow_private: bool,
+    allowlist: &PrivateOriginAllowlist,
+) -> FetchVerdict {
+    if let Ok(parsed) = parse_http_url(url)
+        && allowlist.allows_url(&parsed)
+    {
+        return FetchVerdict::Allow;
+    }
+    if allow_private {
+        fetch_verdict_with(url, true)
+    } else {
+        fetch_verdict(url)
     }
 }
 
