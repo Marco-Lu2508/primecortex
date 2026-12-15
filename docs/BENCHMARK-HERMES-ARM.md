@@ -28,11 +28,10 @@ each row's `note` field.
    `bench/taskbank/tasks/<task-id>/seed/`.
 2. Seed a fresh workspace from `seed/` (copy the whole seed tree
    into the empty workspace; do not run inside the bank checkout).
-   Code tasks additionally ship a `pristine/` tree in the bank:
-   before scoring, copy `pristine/tests/` (and `pristine/ci/` where
-   present) over the workspace copies, exactly as the PrimeCortex
-   runner does — the agent's edits to tests or harness scripts
-   must not reach the checks.
+   Code tasks ship a `pristine/` tree in the bank; scoring (step 5)
+   restores it over a copy of your workspace automatically, so the
+   agent's edits to tests or harness scripts never reach the
+   checks — and your original workspace is never mutated.
 3. Browser tasks: serve the task's `site/` with the shared fixture
    server (bank v3 — one server for both arms, so both arms see
    byte-identical sites, including declarative POST routes and
@@ -62,17 +61,27 @@ each row's `note` field.
    task's tabs (the v2 parallel runs occasionally saw a sibling
    task's tab first). One run per task per repetition the comparison
    calls for; no retries — a failed run is a failed row.
-5. Score the post-run workspace with the same check definitions
-   from `bank.toml` (mapping below). Score = fraction of checks
-   passed; `passed` = all checks passed. The form task's check
-   needle is the placeholder `__BENCH_CODE__`: substitute the
-   per-seed confirmation code before judging — the server derives
-   it from `--seed N` as `BNCH<seed%10000, zero-padded:04>`
-   followed by `<(seed*7919+13)%10000, zero-padded:04>` (the
-   `serve-fixtures` command also prints it to stderr, labelled
-   operator-only). The PrimeCortex runner uses seed
-   `seed_base + repetition`, so score the Hermes repetition `r`
-   against seed `r` to stay comparable.
+5. Score the post-run workspace with `bench score` — the exact
+   check code the PrimeCortex runner uses, so both arms are scored
+   by identical code (no manual judgement):
+
+   ```
+   primecortex bench score --bank bench/taskbank --task <task-id> \
+       --workspace <post-run-workspace> --seed <repetition> \
+       --tools <comma-separated executed tool names> [--json]
+   ```
+
+   It prints `passed=`, `score=`, one `PASS`/`FAIL` line per check
+   and a note; `--json` emits the same as JSON. Exit 0 whenever
+   scoring ran (pass or fail), 2 on usage errors. Scoring runs on
+   a temp copy: pristine-test restore and the `__BENCH_CODE__`
+   substitution for `--seed` happen there, never in your workspace.
+   Score = fraction of checks passed; `passed` = all checks passed.
+   For the form task, score repetition `r` with `--seed r` (the
+   runner uses `seed_base + repetition` the same way). Pass every
+   tool the agent executed via `--tools` (comma-separated, Hermes
+   names fine — mapping table below); `tool_used` checks match
+   against the mapped names.
 6. Fill one `BenchRow` JSON object per run (schema:
    `crates/primecortex-eval/src/harness_bench/schema.rs`) with
    `harness: "hermes"`, `arm: "live"`, the bank name/version and
@@ -118,18 +127,36 @@ available, the honest Hermes learning row is the fresh arm only,
 with the limitation stated in the note; do not label leaf runs as
 persist.
 
-## Check-type mapping (manual judgement)
+## What `bench score` runs
 
-| Check type (`bank.toml`) | Manual judgement |
+`bench score` executes the `bank.toml` checks with the same
+evaluator as the PrimeCortex runner (paths via the rig-v2
+`safe_join` rule, `command_exit0` with the 60 s cap, pristine
+restore and per-seed code substitution on a temp copy). The table
+below is the definition reference; you do not judge checks by hand
+anymore — the command prints PASS/FAIL per check.
+
+| Check type (`bank.toml`) | Definition (as run by `bench score`) |
 | --- | --- |
 | `file_exists {path}` | The named file exists in the post-run workspace. |
 | `file_not_exists {path}` | The named file does not exist. |
 | `file_contains {path, text}` | The file exists and contains the exact text (case-sensitive). For the form task, `text = "__BENCH_CODE__"` means the per-seed confirmation code (see step 5). |
 | `file_not_contains {path, text}` | The file exists and does not contain the exact text. |
 | `glob_matches {pattern, min_count, max_count}` | Count workspace files matching the glob (segments split on `/`; `*`/`?` within a segment, `**` across segments); check the count is within bounds. |
-| `command_exit0 {command, args}` | Run the command with the workspace as cwd (60 s cap); passes on exit 0. For code tasks, restore `pristine/` first (step 2). |
-| `trace_tool_error_seen` / `trace_loop_detected` | Judge from your harness's own trace/log for the run; if it keeps no such trace, mark the check failed and say so in `note` — never invent a trace. |
-| `tool_used {prefix}` | Score it yourself from the subagent transcript: the check passes only if the transcript shows an executed tool whose name starts with `prefix` (for browser tasks, `browser.` — e.g. your `browser_exec` calls count when they actually ran a browser tool). State how you scored it in the row's `note` field (e.g. "tool_used(browser.) scored from subagent transcript browser_exec calls"). Never infer it from `answer.txt` alone. |
+| `command_exit0 {command, args}` | Run the command with the (copied) workspace as cwd (60 s cap); passes on exit 0. For code tasks, pristine `tests/`/`ci/` are restored over the copy first. |
+| `trace_tool_error_seen` / `trace_loop_detected` | No trace input exists at scoring time: these score FAIL honestly (the note says so) — never infer them from artifacts. No v3 bank task uses them; if a future task does, score them from your transcript and record the adjustment in the row `note`. |
+| `tool_used {prefix}` | Matched against `--tools` after the mapping table below (`browser.` prefix for browser tasks). Pass every executed tool name. |
+
+### Tool-name mapping for `--tools`
+
+| Hermes name | Bench name |
+| --- | --- |
+| `browser_exec`, any `browser_*` | `browser.open` |
+| `terminal` | `shell.run` |
+| `read_file` | `fs.read` |
+| `write_file` | `fs.write` |
+| `patch` | `fs.edit` |
+| already namespaced (`fs.read`, `shell.run`, …) or anything else | unchanged |
 
 ## Rendering the combined table
 

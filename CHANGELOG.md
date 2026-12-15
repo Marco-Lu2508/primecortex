@@ -24,7 +24,10 @@ dir) arms, with per-family instance-1 vs 2..N summaries; offline it
 is plumbing-verified with scripted providers (a lesson written after
 instance 1 is visible in instance 2's request under persist, absent
 under fresh). No live numbers are claimed; the orchestrator runs the
-live v3 passes.
+live v3 passes. `primecortex bench score` scores an existing
+post-run workspace with the identical check code (temp copy,
+pristine-restored, per-seed code substitution, `--tools` name
+mapping), so the manual arm needs no manual judgement.
 
 Smart-profile browser loop + Chromium leaks + bench honesty (T28):
 fixed the default-profile (`smart`) search loop — the turn loop's

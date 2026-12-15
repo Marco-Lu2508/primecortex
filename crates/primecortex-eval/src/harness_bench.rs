@@ -20,6 +20,7 @@ pub mod routes;
 pub mod runner;
 pub mod schema;
 pub mod score;
+pub mod scoring;
 pub mod server;
 pub mod server_http;
 pub mod support;
@@ -41,4 +42,5 @@ pub use schema::{
     BenchRow, SCHEMA_VERSION, format_tools_note, git_sha_and_source, pilot_record_to_row,
 };
 pub use score::render_report;
+pub use scoring::{ScoreReport, ScoredCheck, format_score_human, map_tool_names, score_workspace};
 pub use server::{FixtureServer, serve_task_fixtures};

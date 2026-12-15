@@ -80,6 +80,12 @@ fn copy_tree(src: &Path, dest: &Path) -> Option<()> {
     Some(())
 }
 
+/// Copy a whole workspace tree for `bench score` (the scoring
+/// temp copy). `None` on any IO failure.
+pub(crate) fn copy_workspace_tree(src: &Path, dest: &Path) -> Option<()> {
+    copy_tree(src, dest)
+}
+
 /// `command_exit0` with the bank's 60s cap (the shared rig evaluator
 /// applies no timeout; bench tasks must not hang a run forever).
 fn evaluate_command_capped(command: &str, args: &[String], root: &Path) -> CheckResult {
