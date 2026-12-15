@@ -268,4 +268,7 @@ pub struct ActionCard {
     pub expires_at_unix: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_session_id: Option<String>,
+    /// Terminal execution failure reason (reaper: `"interrupted"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_error: Option<String>,
 }

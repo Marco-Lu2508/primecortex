@@ -156,6 +156,27 @@ impl ProactiveRunner for WebProactiveRunner {
     }
 }
 
+/// Session ids with a live turn right now (running or attached
+/// live streams) — the reaper's keep-set.
+async fn live_execution_session_ids(state: &WebState) -> HashSet<String> {
+    let mut out = HashSet::new();
+    {
+        let running = state.running_turns.lock().await;
+        out.extend(running.iter().map(|sid| sid.to_string()));
+    }
+    {
+        let live = state.live_turns.lock().await;
+        out.extend(live.keys().map(|sid| sid.to_string()));
+    }
+    out
+}
+
+/// Fail `Executing` cards whose execution session has no live turn.
+async fn reap_interrupted_cards(state: &WebState) {
+    let live = live_execution_session_ids(state).await;
+    let _ = state.proactive.reap_interrupted_cards(&live);
+}
+
 /// Spawn the single 60 s proactive ticker when a persistent store
 /// is attached and proactive mode is enabled. Idempotent; called
 /// lazily from the proactive handlers (see `WebState` field doc).
@@ -179,9 +200,11 @@ pub(super) fn ensure_proactive_ticker(state: &Arc<WebState>) {
     }
     let bg = Arc::clone(state);
     tokio::spawn(async move {
+        reap_interrupted_cards(&bg).await;
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
             interval.tick().await;
+            reap_interrupted_cards(&bg).await;
             let snap = bg.proactive.snapshot();
             if !snap.enabled {
                 continue;
@@ -432,6 +455,7 @@ pub(super) async fn card_action_handler(
         if let Ok(Some(executing)) = state.proactive.mark_card_executing(&id, &sid.to_string()) {
             response_card = executing;
         }
+        state.running_turns.lock().await.insert(sid);
         let state_bg = Arc::clone(&state);
         let prompt = updated.draft_action.clone();
         let card_id_bg = id.clone();
@@ -459,6 +483,7 @@ pub(super) async fn card_action_handler(
             let _ = state_bg
                 .proactive
                 .set_card_execution_status(&card_id_bg, status);
+            state_bg.running_turns.lock().await.remove(&sid);
         });
     } else if act_low == "ignore" || act_low == "mute" {
         // Learn permanent user preference in the Vault if data_dir is configured.

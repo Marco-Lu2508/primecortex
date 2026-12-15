@@ -115,6 +115,7 @@ impl ProactiveStore {
                 run_id: run_id.to_owned(),
                 expires_at_unix: None,
                 execution_session_id: None,
+                execution_error: None,
             };
             g.cards.insert(0, card.clone());
             if g.cards.len() > 200 {
@@ -293,9 +294,39 @@ impl ProactiveStore {
             return Ok(None);
         };
         card.status = status;
+        if status == ActionCardStatus::Done {
+            card.execution_error = None;
+        }
         let updated = card.clone();
         self.persist_locked(&g)?;
         Ok(Some(updated))
+    }
+
+    /// Reap cards stuck in `Executing` whose execution session has
+    /// no live turn in `live_session_ids` (or none recorded): they
+    /// become `Failed` with reason `"interrupted"`. Returns how
+    /// many cards were reaped. Called at ticker start and per tick.
+    pub fn reap_interrupted_cards(&self, live_session_ids: &HashSet<String>) -> Result<usize> {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut changed = 0;
+        for card in &mut g.cards {
+            if card.status != ActionCardStatus::Executing {
+                continue;
+            }
+            let live = card
+                .execution_session_id
+                .as_ref()
+                .is_some_and(|sid| live_session_ids.contains(sid));
+            if !live {
+                card.status = ActionCardStatus::Failed;
+                card.execution_error = Some("interrupted".to_owned());
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.persist_locked(&g)?;
+        }
+        Ok(changed)
     }
 
     /// Queue an event-driven check (coalesced: at most one per responsibility).
