@@ -179,7 +179,7 @@ async fn absolute_uri_get_forwarded_with_host_preserved() {
     client
         .write_all(
             format!(
-                "GET http://{origin_addr}/path?q=1 HTTP/1.1\r\nHost: {origin_addr}\r\nX-Test: yes\r\n\r\n"
+                "GET http://{origin_addr}/path?q=1 HTTP/1.1\r\nHost: {origin_addr}\r\nProxy-Connection: keep-alive\r\nX-Test: yes\r\n\r\n"
             )
             .as_bytes(),
         )
@@ -203,5 +203,15 @@ async fn absolute_uri_get_forwarded_with_host_preserved() {
     assert!(
         seen.contains("X-Test: yes\r\n"),
         "headers preserved: {seen:?}"
+    );
+    // One request per upstream connection: a keep-alive client must not
+    // be able to send a second (unchecked) request down this tunnel.
+    assert!(
+        seen.contains("Connection: close\r\n"),
+        "upstream must be told to close: {seen:?}"
+    );
+    assert!(
+        !seen.to_ascii_lowercase().contains("proxy-connection"),
+        "hop-by-hop header leaked upstream: {seen:?}"
     );
 }

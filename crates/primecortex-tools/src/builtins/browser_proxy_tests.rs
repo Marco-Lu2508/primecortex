@@ -1,3 +1,4 @@
+use super::transport::rewrite_request_line;
 use super::*;
 use crate::builtins::web_http::DnsResolver;
 use primecortex_types::PrimeCortexError;
@@ -178,4 +179,19 @@ fn rewrite_request_line_replaces_only_the_target() {
     assert!(text.contains("X-Test: yes\r\n"));
     assert!(text.ends_with("\r\n\r\n"));
     assert!(!text.contains("http://example.com/a?b=1 HTTP"));
+}
+
+#[test]
+fn forward_head_forces_one_request_per_upstream_connection() {
+    let raw = b"GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\nProxy-Connection: keep-alive\r\nconnection: keep-alive\r\nKeep-Alive: timeout=5\r\nX-Test: yes\r\n\r\n";
+    let out = forward_head(raw, "/a");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.starts_with("GET /a HTTP/1.1\r\n"), "got: {text:?}");
+    assert!(text.contains("Host: example.com\r\n"), "got: {text:?}");
+    assert!(text.contains("X-Test: yes\r\n"), "got: {text:?}");
+    let lower = text.to_ascii_lowercase();
+    assert!(!lower.contains("proxy-connection"), "got: {text:?}");
+    assert!(!lower.contains("keep-alive"), "got: {text:?}");
+    assert_eq!(lower.matches("connection:").count(), 1, "got: {text:?}");
+    assert!(text.ends_with("Connection: close\r\n\r\n"), "got: {text:?}");
 }

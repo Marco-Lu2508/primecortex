@@ -104,3 +104,38 @@ pub(super) fn rewrite_request_line(raw_head: &[u8], origin_form: &str) -> Vec<u8
     out.extend_from_slice(&raw_head[pos..]);
     out
 }
+
+/// Request headers that must not travel past the proxy: the RFC 9110
+/// §7.6.1 hop-by-hop set this proxy can meet, plus `Proxy-Connection`,
+/// the legacy keep-alive hint browsers send to proxies.
+const HOP_BY_HOP: [&str; 4] = [
+    "connection",
+    "proxy-connection",
+    "keep-alive",
+    "proxy-authorization",
+];
+
+/// Head for a forwarded plain-HTTP request: origin-form target,
+/// hop-by-hop headers removed and `Connection: close` set, so one
+/// upstream connection carries exactly one request. Without this a
+/// keep-alive client could send its next request — possibly for a
+/// different host that was never checked — down the byte tunnel to
+/// the first upstream, which could then answer as that other origin.
+pub(super) fn forward_head(raw_head: &[u8], origin_form: &str) -> Vec<u8> {
+    let rewritten = rewrite_request_line(raw_head, origin_form);
+    let text = String::from_utf8_lossy(&rewritten);
+    let head = text.strip_suffix("\r\n\r\n").unwrap_or(&text);
+    let mut out = String::with_capacity(rewritten.len() + 20);
+    for (index, line) in head.split("\r\n").enumerate() {
+        if index > 0 {
+            let name = line.split(':').next().unwrap_or_default();
+            if HOP_BY_HOP.contains(&name.trim().to_ascii_lowercase().as_str()) {
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    out.push_str("Connection: close\r\n\r\n");
+    out.into_bytes()
+}

@@ -39,7 +39,7 @@ mod transport;
 
 use crate::builtins::web_http::{DnsResolver, SystemResolver};
 use policy::{Decision, decide, resolve_and_validate};
-use transport::{connect_validated, read_head, rewrite_request_line};
+use transport::{connect_validated, forward_head, read_head};
 
 /// Maximum request-head size (request line + headers) the proxy
 /// reads before deciding; anything larger is refused with `400`.
@@ -201,7 +201,7 @@ async fn handle_connection(
             }
         }
         Decision::Forward { origin_form, .. } => {
-            let rewritten = rewrite_request_line(&parsed.raw_head, origin_form);
+            let rewritten = forward_head(&parsed.raw_head, origin_form);
             if upstream.write_all(&rewritten).await.is_err() {
                 return;
             }
