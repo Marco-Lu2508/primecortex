@@ -32,7 +32,9 @@ use std::time::Duration;
 ///   honestly at request time instead of disabling verification)
 /// - build failure: `Err`, never a silently downgraded client
 pub fn http_client(cfg: &RetryConfig) -> Result<Client> {
-    let mut builder = Client::builder().connect_timeout(cfg.connect_timeout);
+    let mut builder = Client::builder()
+        .connect_timeout(cfg.connect_timeout)
+        .tcp_keepalive(Some(Duration::from_secs(30)));
     builder = apply_ssl_cert_file(builder);
     builder
         .build()
