@@ -437,6 +437,31 @@ pub(super) async fn card_action_handler(
     AxPath(id): AxPath<String>,
     Json(body): Json<CardActionBody>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let act_low = body.action.trim().to_ascii_lowercase();
+    // WEB-9: approve is one-shot. A replayed approve (double-click,
+    // retried POST) on a non-actionable card is a 409 and never
+    // spawns a second execution.
+    if act_low == "approve" || act_low == "execute" {
+        let snap = state.proactive.snapshot();
+        match snap.cards.iter().find(|c| c.id == id) {
+            None => {
+                return Err(err_json(StatusCode::NOT_FOUND, "action card not found"));
+            }
+            Some(card)
+                if !matches!(
+                    card.status,
+                    primecortex_orchestrate::ActionCardStatus::Pending
+                        | primecortex_orchestrate::ActionCardStatus::Snoozed
+                ) =>
+            {
+                return Err(err_json(
+                    StatusCode::CONFLICT,
+                    "action card is not actionable (already approved, executing, or finished)",
+                ));
+            }
+            Some(_) => {}
+        }
+    }
     let updated = state
         .proactive
         .apply_card_action(
@@ -445,19 +470,35 @@ pub(super) async fn card_action_handler(
             body.snooze_minutes,
             body.ignore_pattern.as_deref(),
         )
-        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("not actionable") {
+                err_json(StatusCode::CONFLICT, &msg)
+            } else {
+                err_json(StatusCode::BAD_REQUEST, &msg)
+            }
+        })?
         .ok_or_else(|| err_json(StatusCode::NOT_FOUND, "action card not found"))?;
 
     let mut response_card = updated.clone();
     let mut launched_session: Option<String> = None;
-    let act_low = body.action.trim().to_ascii_lowercase();
     if act_low == "approve" || act_low == "execute" {
-        // Execute the prepared draft_action as a real session turn in the background.
+        // Execute the prepared draft_action as a real session turn
+        // in the background — only when THIS call wins the
+        // Approved -> Executing transition (atomic in the store).
         let sid = SessionId::new_v4();
+        let executing = state
+            .proactive
+            .mark_card_executing(&id, &sid.to_string())
+            .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?
+            .ok_or_else(|| {
+                err_json(
+                    StatusCode::CONFLICT,
+                    "action card execution was already claimed",
+                )
+            })?;
+        response_card = executing;
         launched_session = Some(sid.to_string());
-        if let Ok(Some(executing)) = state.proactive.mark_card_executing(&id, &sid.to_string()) {
-            response_card = executing;
-        }
         state.running_turns.lock().await.insert(sid);
         let state_bg = Arc::clone(&state);
         let prompt = updated.draft_action.clone();
@@ -645,6 +686,7 @@ mod tests {
     struct FakeTurnRunner {
         text: String,
         fail: bool,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl TurnRunner for FakeTurnRunner {
@@ -661,6 +703,8 @@ mod tests {
         {
             let text = self.text.clone();
             let fail = self.fail;
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async move {
                 if fail {
                     return Err("fake turn failure".to_owned());
@@ -694,6 +738,7 @@ mod tests {
         let runner: Arc<dyn TurnRunner> = Arc::new(FakeTurnRunner {
             text: text.to_owned(),
             fail,
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         });
         Arc::new(WebState::new(
             Arc::new(SessionStore::in_memory().expect("store")),
@@ -858,6 +903,7 @@ mod tests {
         let runner: Arc<dyn TurnRunner> = Arc::new(FakeTurnRunner {
             text: text.to_owned(),
             fail: false,
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         });
         let mut ws = WebState::new(
             Arc::new(SessionStore::in_memory().expect("store")),
@@ -928,5 +974,75 @@ mod tests {
             "ticker should run after enable"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// WEB-9: card approve is one-shot — a replayed approve is 409
+    /// and must not spawn a second execution turn.
+    #[tokio::test]
+    async fn approve_replay_is_conflict_and_runs_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let runner: Arc<dyn TurnRunner> = Arc::new(FakeTurnRunner {
+            text: "done text".to_owned(),
+            fail: false,
+            calls: Arc::clone(&calls),
+        });
+        let state = Arc::new(WebState::new(
+            Arc::new(SessionStore::in_memory().expect("store")),
+            runner,
+            "fake",
+            "fake-model",
+            None,
+            "/tmp",
+        ));
+        let card = state
+            .proactive
+            .push_action_card(
+                None,
+                "Task",
+                "summary",
+                ProactivePriority::Action,
+                "do the thing",
+                None,
+            )
+            .expect("push")
+            .expect("card");
+        let approve = || CardActionBody {
+            action: "approve".to_owned(),
+            snooze_minutes: None,
+            ignore_pattern: None,
+        };
+        let Json(first) = card_action_handler(
+            State(Arc::clone(&state)),
+            AxPath(card.id.clone()),
+            Json(approve()),
+        )
+        .await
+        .expect("first approve");
+        assert_eq!(first["card"]["status"], "executing");
+        assert!(
+            poll_card_status(&state.proactive, &card.id, "done").await,
+            "card should reach done"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let replay = card_action_handler(
+            State(Arc::clone(&state)),
+            AxPath(card.id.clone()),
+            Json(approve()),
+        )
+        .await;
+        let (status, _body) = replay.expect_err("replayed approve must be refused");
+        assert_eq!(status, StatusCode::CONFLICT);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "replayed approve must not execute twice"
+        );
+        assert!(
+            poll_card_status(&state.proactive, &card.id, "done").await,
+            "card must stay done after replay"
+        );
     }
 }

@@ -214,11 +214,13 @@ async fn unauthorized_chat_never_starts_a_turn() {
         "no turn may start: {:?}",
         driver.prompts()
     );
-    // At most the short refusal — and certainly not the reply text.
-    for s in mock.sent() {
-        assert_ne!(s["text"], serde_json::json!("must never be sent"));
-        assert_eq!(s["text"], serde_json::json!("not authorized"));
-    }
+    // WEB-15: unauthorized chats are dropped silently — no reply at
+    // all (strangers must not burn send quota or learn the bot lives).
+    assert!(
+        mock.sent().is_empty(),
+        "unauthorized message must not trigger a reply: {:?}",
+        mock.sent()
+    );
     handle.abort();
 }
 
@@ -398,4 +400,85 @@ async fn poll_loop_persists_offset_and_processes_batches() {
     assert_eq!(load_offset(&path), Some(13));
     handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn msg_from(update_id: i64, chat_id: i64, from_id: i64, text: &str) -> IncomingMessage {
+    IncomingMessage {
+        update_id,
+        chat_id,
+        from_id: Some(from_id),
+        text: text.to_owned(),
+    }
+}
+
+/// WEB-3: an allowlisted GROUP chat without a user allowlist must
+/// not authorize every group member — the message is refused and
+/// no turn runs.
+#[tokio::test]
+async fn group_chat_without_user_allowlist_is_refused() {
+    let mock = MockState::new();
+    let (base, handle) = serve_mock(Arc::clone(&mock)).await;
+    let client = TelegramClient::new(base, "test-token");
+    let cfg = GatewayConfig::new(vec![-100123], temp_dir("group-no-users"));
+    let driver = RecordingDriver::new("must never run");
+    let mut state = GatewayState::default();
+
+    let handled = handle_message(
+        &msg_from(1, -100123, 999, "@primecortex_bot summarize the workspace"),
+        &cfg,
+        &client,
+        &(driver.clone() as Arc<dyn TurnDriver>),
+        &mut state,
+    )
+    .await;
+    assert!(
+        matches!(handled, primecortex_cli::telegram::Handled::Unauthorized),
+        "{handled:?}"
+    );
+    assert!(driver.prompts().is_empty(), "group member must not drive the agent");
+    assert!(mock.sent().is_empty(), "refusal is silent (WEB-15)");
+    handle.abort();
+}
+
+/// WEB-3: with a user allowlist, a listed group member runs turns
+/// (per-user session) while an unlisted member is refused.
+#[tokio::test]
+async fn group_user_allowlist_gates_senders() {
+    let mock = MockState::new();
+    let (base, handle) = serve_mock(Arc::clone(&mock)).await;
+    let client = TelegramClient::new(base, "test-token");
+    let mut cfg = GatewayConfig::new(vec![-100123], temp_dir("group-users"));
+    cfg.user_allowlist = vec![42];
+    let driver = RecordingDriver::new("group reply");
+    let mut state = GatewayState::default();
+    let drv = driver.clone() as Arc<dyn TurnDriver>;
+
+    let stranger = handle_message(
+        &msg_from(1, -100123, 999, "@primecortex_bot do things"),
+        &cfg,
+        &client,
+        &drv,
+        &mut state,
+    )
+    .await;
+    assert!(
+        matches!(stranger, primecortex_cli::telegram::Handled::Unauthorized),
+        "{stranger:?}"
+    );
+    assert!(driver.prompts().is_empty());
+
+    let member = handle_message(
+        &msg_from(2, -100123, 42, "@primecortex_bot do things"),
+        &cfg,
+        &client,
+        &drv,
+        &mut state,
+    )
+    .await;
+    assert!(
+        matches!(member, primecortex_cli::telegram::Handled::Turn { .. }),
+        "{member:?}"
+    );
+    assert_eq!(driver.prompts(), vec![(-100123, "do things".to_owned())]);
+    handle.abort();
 }

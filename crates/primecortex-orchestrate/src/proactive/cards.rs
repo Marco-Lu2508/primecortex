@@ -217,8 +217,22 @@ impl ProactiveStore {
             return Ok(None);
         };
         let now = chrono::Utc::now().timestamp();
+        // WEB-9: approve/snooze/ignore are one-shot transitions out
+        // of an actionable status only — a replayed action on an
+        // already-approved/executing/finished card is refused
+        // instead of resurrecting it.
+        let actionable = matches!(
+            g.cards[idx].status,
+            ActionCardStatus::Pending | ActionCardStatus::Snoozed
+        );
         match action.trim().to_ascii_lowercase().as_str() {
             "approve" | "execute" => {
+                if !actionable {
+                    return Err(PrimeCortexError::InvalidInput(format!(
+                        "action card is not actionable in status {:?} (approve is one-shot)",
+                        g.cards[idx].status
+                    )));
+                }
                 g.cards[idx].status = ActionCardStatus::Approved;
                 Self::note_card_accepted_locked(&mut g, card_id);
             }
@@ -226,11 +240,23 @@ impl ProactiveStore {
                 Self::note_card_accepted_locked(&mut g, card_id);
             }
             "snooze" | "later" => {
+                if !actionable {
+                    return Err(PrimeCortexError::InvalidInput(format!(
+                        "action card is not actionable in status {:?}",
+                        g.cards[idx].status
+                    )));
+                }
                 let mins = snooze_minutes.unwrap_or(60).clamp(5, 10_080);
                 g.cards[idx].status = ActionCardStatus::Snoozed;
                 g.cards[idx].snooze_until_unix = Some(now + mins * 60);
             }
             "ignore" | "mute" => {
+                if !actionable {
+                    return Err(PrimeCortexError::InvalidInput(format!(
+                        "action card is not actionable in status {:?}",
+                        g.cards[idx].status
+                    )));
+                }
                 g.cards[idx].status = ActionCardStatus::Ignored;
                 let pat = ignore_pattern
                     .map(str::trim)
@@ -262,6 +288,9 @@ impl ProactiveStore {
     }
 
     /// Mark a card `Executing` with its execution session id (approve closure).
+    /// Only the holder of the `Approved` state wins this transition
+    /// (WEB-9): any other status returns `Ok(None)` and the caller
+    /// must not spawn an execution turn.
     pub fn mark_card_executing(
         &self,
         card_id: &str,
@@ -271,6 +300,9 @@ impl ProactiveStore {
         let Some(card) = g.cards.iter_mut().find(|c| c.id == card_id) else {
             return Ok(None);
         };
+        if card.status != ActionCardStatus::Approved {
+            return Ok(None);
+        }
         card.status = ActionCardStatus::Executing;
         card.execution_session_id = Some(execution_session_id.to_owned());
         let updated = card.clone();
@@ -293,6 +325,12 @@ impl ProactiveStore {
         let Some(card) = g.cards.iter_mut().find(|c| c.id == card_id) else {
             return Ok(None);
         };
+        // WEB-9: a terminal status may only be reached from
+        // `Executing` — a late completion must not overwrite a
+        // card already reaped/ignored/finished.
+        if card.status != ActionCardStatus::Executing {
+            return Ok(None);
+        }
         card.status = status;
         if status == ActionCardStatus::Done {
             card.execution_error = None;

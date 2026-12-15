@@ -50,6 +50,13 @@ pub(crate) async fn cmd_telegram(args: &[String]) -> anyhow::Result<()> {
         env_nonempty("PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS").as_deref(),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
+    // WEB-3: optional user-level allowlist. Without it, private
+    // chats pass on chat id alone and group chats are refused by
+    // the gateway; with it, every sender's user id must be listed.
+    let user_allowlist = primecortex_cli::telegram::parse_user_allowlist(
+        env_nonempty("PRIMECORTEX_TELEGRAM_ALLOWED_USER_IDS").as_deref(),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
     let token =
         primecortex_cli::telegram::bot_token_from_env().map_err(|e| anyhow::anyhow!("{e}"))?;
     if flags.allow_any_sender {
@@ -57,11 +64,23 @@ pub(crate) async fn cmd_telegram(args: &[String]) -> anyhow::Result<()> {
             "telegram: --allow-any-sender is not supported (PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS must list explicit chat ids)"
         );
     }
-    let summary = allowlist
-        .iter()
-        .map(|id| id.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
+    let summary = format!(
+        "chats={} users={}",
+        allowlist
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(","),
+        if user_allowlist.is_empty() {
+            "(none — private chats only, groups refused)".to_owned()
+        } else {
+            user_allowlist
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        }
+    );
     gateway_approve_all_gate("telegram", &flags, &summary)?;
     let api_base = primecortex_cli::telegram::api_base_from_env();
     let dir = data_dir(&flags);
@@ -97,7 +116,8 @@ pub(crate) async fn cmd_telegram(args: &[String]) -> anyhow::Result<()> {
         workdir,
     ));
     let client = primecortex_cli::telegram::TelegramClient::new(api_base, token);
-    let cfg = primecortex_cli::telegram::GatewayConfig::new(allowlist, dir);
+    let mut cfg = primecortex_cli::telegram::GatewayConfig::new(allowlist, dir);
+    cfg.user_allowlist = user_allowlist;
     primecortex_cli::telegram::run_gateway(cfg, client, driver).await
 }
 

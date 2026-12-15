@@ -241,7 +241,11 @@ pub struct DaemonStatus {
 #[must_use]
 pub fn daemon_status(paths: &DaemonPaths) -> DaemonStatus {
     let pid = read_pid(paths);
-    let alive = pid.is_some_and(pid_alive);
+    // WEB-16: liveness alone is not enough — a recycled PID (live
+    // process, not our daemon) must read as stale, matching the
+    // identity check `stop` performs before signalling.
+    let token = read_pid_token(paths);
+    let alive = pid.is_some_and(|p| pid_alive(p) && pid_belongs_to_daemon(p, token.as_deref()));
     DaemonStatus {
         pid,
         alive,
@@ -284,6 +288,24 @@ fn parse_heartbeats_text(text: &str) -> Result<Vec<DaemonHeartbeat>, String> {
         }
     }
     Ok(heartbeats)
+}
+
+/// Environment variable bounding one heartbeat turn
+/// (`PRIMECORTEX_DAEMON_HEARTBEAT_TIMEOUT_SECS`).
+pub const DAEMON_HEARTBEAT_TIMEOUT_ENV: &str = "PRIMECORTEX_DAEMON_HEARTBEAT_TIMEOUT_SECS";
+
+/// Per-heartbeat turn timeout (WEB-17): env override
+/// ([`DAEMON_HEARTBEAT_TIMEOUT_ENV`], seconds, `>0`) or ten tick
+/// intervals (the 5s default tick bounds a stalled heartbeat at
+/// 50s instead of wedging the loop forever).
+#[must_use]
+pub fn daemon_heartbeat_timeout(interval: Duration) -> Duration {
+    std::env::var(DAEMON_HEARTBEAT_TIMEOUT_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .map(Duration::from_secs)
+        .unwrap_or_else(|| interval * 10)
 }
 
 /// Next tick on a fixed raster: `scheduled + interval`, or
@@ -449,6 +471,10 @@ pub async fn run_daemon_loop(
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     write_pid_file(&paths, my_pid, Some(&token))?;
     let agent = Agent::new(provider, tools, cfg);
+    // WEB-17: bound each heartbeat turn so a stalled provider
+    // stream cannot wedge the loop (later ticks + PID-file
+    // refresh would otherwise never happen).
+    let heartbeat_timeout = daemon_heartbeat_timeout(interval);
     let mut last_fired: std::collections::HashMap<String, std::time::Instant> =
         std::collections::HashMap::new();
     println!(
@@ -492,8 +518,13 @@ pub async fn run_daemon_loop(
                     "daemon heartbeat {} firing ({}s interval)",
                     hb.id, hb.interval_seconds
                 );
-                match agent.run_turn(&mut history, hb.prompt.clone(), &ctx).await {
-                    Ok(out) => {
+                match tokio::time::timeout(
+                    heartbeat_timeout,
+                    agent.run_turn(&mut history, hb.prompt.clone(), &ctx),
+                )
+                .await
+                {
+                    Ok(Ok(out)) => {
                         println!(
                             "daemon heartbeat {} done ({} steps, {} chars)",
                             hb.id,
@@ -501,8 +532,14 @@ pub async fn run_daemon_loop(
                             out.text.len()
                         );
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         println!("daemon heartbeat {} error: {e}", hb.id);
+                    }
+                    Err(_) => {
+                        println!(
+                            "daemon heartbeat {} timed out after {:?} (continuing)",
+                            hb.id, heartbeat_timeout
+                        );
                     }
                 }
                 // Record the firing time only after the turn ran, so
@@ -565,11 +602,15 @@ mod tests {
         let st = daemon_status(&paths);
         assert_eq!(st.pid, None);
         assert!(!st.alive && !st.stale);
-        // Own pid: alive.
+        // Own pid: alive process, but the test binary's cmdline is
+        // not a daemon — WEB-16 expects stale, not "running".
         std::fs::write(paths.pid_file(), format!("{}\n", std::process::id())).expect("write pid");
         let st = daemon_status(&paths);
         assert_eq!(st.pid, Some(std::process::id()));
-        assert!(st.alive && !st.stale);
+        assert!(
+            !st.alive && st.stale,
+            "non-daemon pid must read stale (WEB-16): {st:?}"
+        );
         // Implausible pid (above any sane pid_max on this host class):
         // if the host reuses it, pid_alive is the ground truth — use a
         // pid that is dead by checking a huge value through kill probe.
@@ -724,5 +765,102 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+
+    /// WEB-16: status must not report a recycled PID (live but not
+    /// our daemon) as a running daemon.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn status_treats_recycled_pid_as_stale() {
+        let paths = tmp_paths("status-impostor");
+        std::fs::create_dir_all(&paths.data_dir).expect("mkdir");
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        write_pid_file(&paths, child.id(), Some("bogus-token")).expect("write pid");
+        let st = daemon_status(&paths);
+        assert_eq!(st.pid, Some(child.id()));
+        assert!(
+            !st.alive && st.stale,
+            "recycled pid must read stale, not running: {st:?}"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+
+    /// Provider whose stream never yields (stalled turn).
+    struct HangingProvider;
+
+    #[async_trait::async_trait]
+    impl Provider for HangingProvider {
+        fn slug(&self) -> &str {
+            "hanging-fake"
+        }
+        fn default_model(&self) -> &str {
+            "hanging-model"
+        }
+        async fn stream(
+            &self,
+            _req: primecortex_provider::CompletionRequest,
+        ) -> primecortex_types::Result<
+            std::pin::Pin<
+                Box<dyn futures::Stream<Item = primecortex_types::Result<primecortex_provider::ProviderEvent>> + Send>,
+            >,
+        > {
+            Ok(Box::pin(futures::stream::pending()))
+        }
+    }
+
+    /// WEB-17: a stalled heartbeat turn must time out so later
+    /// ticks (and PID-file refreshes) keep happening.
+    #[tokio::test]
+    async fn stalled_heartbeat_turn_times_out_and_ticks_continue() {
+        // Env drives the per-heartbeat timeout in the loop; the
+        // 1s budget keeps this test fast.
+        unsafe { std::env::set_var("PRIMECORTEX_DAEMON_HEARTBEAT_TIMEOUT_SECS", "1") };
+        let paths = tmp_paths("hb-timeout");
+        save_heartbeats(
+            &paths,
+            &[DaemonHeartbeat {
+                id: "hb".to_owned(),
+                prompt: "wake".to_owned(),
+                interval_seconds: 60,
+            }],
+        )
+        .expect("save heartbeats");
+        let provider: Arc<dyn Provider> = Arc::new(HangingProvider);
+        let tools = Arc::new(ToolRegistry::new());
+        let loop_paths = paths.clone();
+        let handle = tokio::spawn(async move {
+            let _ = run_daemon_loop(
+                loop_paths,
+                Duration::from_millis(100),
+                provider,
+                tools,
+                AgentConfig::default(),
+                ".".to_owned(),
+            )
+            .await;
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let first = std::fs::metadata(paths.pid_file())
+            .and_then(|m| m.modified())
+            .expect("pid file written");
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        let later = std::fs::metadata(paths.pid_file())
+            .and_then(|m| m.modified())
+            .expect("pid file still there");
+        handle.abort();
+        unsafe { std::env::remove_var("PRIMECORTEX_DAEMON_HEARTBEAT_TIMEOUT_SECS") };
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
+        assert!(
+            later > first,
+            "pid file must keep refreshing after a stalled heartbeat turn times out (first={first:?} later={later:?})"
+        );
     }
 }
