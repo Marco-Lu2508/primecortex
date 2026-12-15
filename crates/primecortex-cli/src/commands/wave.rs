@@ -46,6 +46,7 @@ pub(crate) async fn cmd_wave(args: &[String]) -> anyhow::Result<()> {
         .map(|n| ChildTask {
             label: format!("child-{n}"),
             goal: prompt.clone(),
+            isolation: primecortex_orchestrate::IsolationMode::Shared,
         })
         .collect();
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -107,6 +108,7 @@ pub(crate) async fn cmd_wave_spawned(args: &[String]) -> anyhow::Result<()> {
                 tasks.push(primecortex_orchestrate::ChildTask {
                     label: label.trim().to_owned(),
                     goal: goal.trim().to_owned(),
+                    isolation: primecortex_orchestrate::IsolationMode::Shared,
                 });
             }
             _ => {

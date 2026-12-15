@@ -32,12 +32,40 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// One independent child goal.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ChildTask {
     /// Stable label for this child (for UI tabs / logs).
     pub label: String,
     /// The goal prompt handed to the child agent.
     pub goal: String,
+    /// Filesystem isolation for the child (default shared cwd).
+    #[serde(default)]
+    pub isolation: IsolationMode,
+}
+
+impl ChildTask {
+    /// A shared-cwd child task (the historical shape).
+    #[must_use]
+    pub fn new(label: impl Into<String>, goal: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            goal: goal.into(),
+            isolation: IsolationMode::Shared,
+        }
+    }
+}
+
+/// How a wave child relates to the parent working tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum IsolationMode {
+    /// Child shares the parent cwd (historical behaviour).
+    #[default]
+    Shared,
+    /// Child runs in its own git worktree under
+    /// `<cwd>/.primecortex/worktrees/` (see [`crate::worktree`]);
+    /// a clean completed child is removed again, a dirty or failed
+    /// child keeps its worktree and reports the path.
+    Worktree,
 }
 
 /// Structured terminal status of one child task (replaces the old `bool`).
@@ -91,6 +119,11 @@ pub struct ChildOutcome {
     pub summary: String,
     /// Structured terminal status.
     pub status: ChildStatus,
+    /// Kept worktree path when the child ran isolated and its tree
+    /// was dirty or the child did not complete cleanly; `None` for
+    /// shared children and for isolated children whose clean tree
+    /// was removed again.
+    pub worktree_path: Option<String>,
 }
 
 impl ChildOutcome {
@@ -241,6 +274,7 @@ impl WaveHandle {
                     label: "child".to_owned(),
                     summary: format!("child task panicked: {e}"),
                     status: ChildStatus::Panicked(e.to_string()),
+                    worktree_path: None,
                 }),
             }
         }
@@ -336,6 +370,26 @@ async fn run_child(
     _bus: MessageBus,
 ) -> ChildOutcome {
     let label = task.label.clone();
+    // Worktree isolation (T17 item 5): create the child's tree before
+    // spawn and hand it to the shared substrate as its cwd (the
+    // substrate already takes a cwd parameter; shared children pass
+    // the parent cwd unchanged, exactly as before).
+    let (child_cwd, worktree) = match task.isolation {
+        IsolationMode::Shared => (cwd.clone(), None),
+        IsolationMode::Worktree => {
+            match crate::worktree::create_worktree(std::path::Path::new(&cwd), &label) {
+                Ok(path) => (path.to_string_lossy().into_owned(), Some(path)),
+                Err(e) => {
+                    return ChildOutcome {
+                        label,
+                        summary: format!("worktree create failed: {e}"),
+                        status: ChildStatus::Failed(e.to_string()),
+                        worktree_path: None,
+                    };
+                }
+            }
+        }
+    };
     let mut history: Vec<Message> = Vec::new();
     // Fold queued steering notes into history (turn-boundary delivery).
     for note in MessageBus::drain_now(&mut inbox) {
@@ -351,7 +405,7 @@ async fn run_child(
         provider,
         tools,
         cfg,
-        cwd,
+        child_cwd,
         label.clone(),
         task.goal,
         &mut history,
@@ -371,26 +425,30 @@ async fn run_child(
             late.len()
         )
     };
-    match outcome {
+    let mut outcome = match outcome {
         ChildTurnResult::Finished(Ok(out)) if out.cancelled => ChildOutcome {
             label,
             summary: "cancelled".to_owned(),
             status: ChildStatus::Cancelled,
+            worktree_path: None,
         },
         ChildTurnResult::Finished(Ok(out)) if out.finished_cleanly => ChildOutcome {
             label,
             summary: format!("{}{late_note}", out.text),
             status: ChildStatus::Completed,
+            worktree_path: None,
         },
         ChildTurnResult::Finished(Ok(out)) => ChildOutcome {
             label,
             summary: out.text,
             status: ChildStatus::Incomplete("turn ended without a clean stop".to_owned()),
+            worktree_path: None,
         },
         ChildTurnResult::Finished(Err(e)) => ChildOutcome {
             label,
             summary: format!("error: {e}"),
             status: ChildStatus::Failed(e.to_string()),
+            worktree_path: None,
         },
         ChildTurnResult::TimedOut(timeout) => ChildOutcome {
             label,
@@ -398,8 +456,22 @@ async fn run_child(
             status: ChildStatus::TimedOut {
                 timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             },
+            worktree_path: None,
         },
+    };
+    // Isolated-child accounting: only a clean tree AND a clean
+    // completion is removed again (and reports `None`); dirty or
+    // non-completed children keep their tree with the path reported.
+    if let Some(path) = worktree {
+        let clean = crate::worktree::is_clean(&path).unwrap_or(false);
+        let removed = clean
+            && outcome.status.is_ok()
+            && crate::worktree::remove_worktree(std::path::Path::new(&cwd), &path, false).is_ok();
+        if !removed {
+            outcome.worktree_path = Some(path.to_string_lossy().into_owned());
+        }
     }
+    outcome
 }
 
 #[cfg(test)]
@@ -473,6 +545,7 @@ mod tests {
             vec![ChildTask {
                 label: "gate-child".to_owned(),
                 goal: "write via codemode".to_owned(),
+                isolation: IsolationMode::Shared,
             }],
             CancellationToken::new(),
             WaveConfig::unbounded(),
@@ -522,6 +595,7 @@ mod tests {
         ChildTask {
             label: label.to_owned(),
             goal: format!("do {label}"),
+            isolation: IsolationMode::Shared,
         }
     }
 
@@ -904,5 +978,174 @@ mod tests {
             .await
             .expect("wave must return after cancel");
         assert_eq!(out[0].status, ChildStatus::Cancelled);
+    }
+
+    /// Tool that drops a marker file into its execution cwd — lets
+    /// the isolation tests observe where a child actually ran.
+    struct MarkerTool;
+
+    #[async_trait]
+    impl primecortex_tools::Tool for MarkerTool {
+        fn definition(&self) -> primecortex_types::ToolDefinition {
+            primecortex_types::ToolDefinition {
+                name: "test.marker".to_owned(),
+                description: "write a marker into ctx.cwd".to_owned(),
+                parameters: serde_json::json!({ "type": "object" }),
+                requires_approval: false,
+                mutates: false,
+            }
+        }
+
+        async fn run(
+            &self,
+            ctx: &primecortex_tools::ToolContext,
+            _arguments: serde_json::Value,
+        ) -> PcResult<primecortex_types::ToolOutput> {
+            let path = std::path::Path::new(&ctx.cwd).join("marker.txt");
+            std::fs::write(&path, "child was here\n")
+                .map_err(|e| primecortex_types::PrimeCortexError::Storage(e.to_string()))?;
+            Ok(primecortex_types::ToolOutput::ok(serde_json::json!(
+                "marked"
+            )))
+        }
+    }
+
+    fn marker_registry() -> Arc<ToolRegistry> {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(MarkerTool));
+        Arc::new(reg)
+    }
+
+    fn git_repo(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pc-t17b-wave-{tag}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir repo");
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .arg("-c")
+                .arg("user.name=PrimeCortex Tests")
+                .arg("-c")
+                .arg("user.email=tests@example.invalid")
+                .args(args)
+                .status()
+                .expect("run git")
+                .success();
+            assert!(ok, "git {args:?} must succeed");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.join("seed.txt"), "seed\n").expect("seed");
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "seed"]);
+        dir
+    }
+
+    fn isolated_task(label: &str, isolation: IsolationMode) -> ChildTask {
+        ChildTask {
+            label: label.to_owned(),
+            goal: "drop the marker".to_owned(),
+            isolation,
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_child_writes_into_the_parent_tree() {
+        use primecortex_provider::fake::ScriptedToolProvider;
+        let repo = git_repo("shared");
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedToolProvider::one_call(
+            "test.marker",
+            serde_json::json!({}),
+        ));
+        let out = run_wave(
+            provider,
+            marker_registry(),
+            AgentConfig::default(),
+            repo.to_string_lossy().into_owned(),
+            vec![isolated_task("shared-kid", IsolationMode::Shared)],
+        )
+        .await;
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].worktree_path, None, "shared child: {out:?}");
+        assert!(
+            repo.join("marker.txt").exists(),
+            "shared child marker must land in the parent tree"
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[tokio::test]
+    async fn worktree_child_write_stays_out_of_the_parent_tree() {
+        use primecortex_provider::fake::ScriptedToolProvider;
+        let repo = git_repo("isolated");
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedToolProvider::one_call(
+            "test.marker",
+            serde_json::json!({}),
+        ));
+        let out = run_wave(
+            provider,
+            marker_registry(),
+            AgentConfig::default(),
+            repo.to_string_lossy().into_owned(),
+            vec![isolated_task("iso-kid", IsolationMode::Worktree)],
+        )
+        .await;
+        assert_eq!(out.len(), 1);
+        assert!(
+            !repo.join("marker.txt").exists(),
+            "isolated write must not land in the parent tree"
+        );
+        let kept = out[0]
+            .worktree_path
+            .clone()
+            .expect("dirty isolated child keeps + reports its worktree");
+        let kept_path = std::path::PathBuf::from(&kept);
+        assert!(kept_path.starts_with(crate::worktree::worktrees_root(&repo)));
+        assert!(
+            kept_path.join("marker.txt").exists(),
+            "marker must be inside the kept worktree: {kept}"
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[tokio::test]
+    async fn unchanged_isolated_child_is_removed_and_failed_child_kept() {
+        use primecortex_provider::fake::FakeProvider;
+        let repo = git_repo("cleanup");
+        let out = run_wave(
+            Arc::new(FakeProvider::text_only("nothing to do")),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            repo.to_string_lossy().into_owned(),
+            vec![isolated_task("tidy-kid", IsolationMode::Worktree)],
+        )
+        .await;
+        assert_eq!(out.len(), 1);
+        assert!(out[0].status.is_ok(), "tidy child: {out:?}");
+        assert_eq!(out[0].worktree_path, None, "clean child removes its tree");
+        let root = crate::worktree::worktrees_root(&repo);
+        let leftovers: usize = std::fs::read_dir(&root)
+            .map(|read| read.flatten().count())
+            .unwrap_or(0);
+        assert_eq!(leftovers, 0, "no worktree may be left behind");
+
+        let failed = run_wave(
+            Arc::new(FailingProvider),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            repo.to_string_lossy().into_owned(),
+            vec![isolated_task("bad-kid", IsolationMode::Worktree)],
+        )
+        .await;
+        assert_eq!(failed[0].status.kind(), "failed");
+        let kept = failed[0]
+            .worktree_path
+            .clone()
+            .expect("failed isolated child keeps its worktree");
+        assert!(std::path::Path::new(&kept).exists());
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }

@@ -405,6 +405,7 @@ async fn run_delegation(
             vec![crate::wave::ChildTask {
                 label,
                 goal: task.to_owned(),
+                isolation: crate::wave::IsolationMode::Shared,
             }],
         )
         .await;

@@ -59,6 +59,7 @@ pub mod schedule_tool;
 pub(crate) mod store_json;
 pub mod teams;
 pub mod wave;
+pub mod worktree;
 
 pub use assistants::{
     ASSISTANTS_FILE_NAME, AssistantStore, PersonalAssistant, assistants_path, open_assistant_store,
@@ -116,6 +117,9 @@ pub use schedule::{
 pub use schedule_tool::ScheduleManageTool;
 pub use teams::{BotTeam, TEAMS_FILE_NAME, TeamMember, TeamRunOutcome, TeamStore, run_team};
 pub use wave::{
-    ChildOutcome, ChildStatus, ChildTask, WaveConfig, WaveHandle, run_wave, run_wave_spawned,
-    run_wave_with,
+    ChildOutcome, ChildStatus, ChildTask, IsolationMode, WaveConfig, WaveHandle, run_wave,
+    run_wave_spawned, run_wave_with,
+};
+pub use worktree::{
+    WORKTREES_DIR, create_worktree, is_clean, remove_worktree, sanitize_label, worktrees_root,
 };

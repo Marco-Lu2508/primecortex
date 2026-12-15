@@ -200,6 +200,7 @@ pub async fn run_team(
                 m.system_prompt.trim(),
                 goal.trim()
             ),
+            isolation: crate::wave::IsolationMode::Shared,
         })
         .collect();
 
