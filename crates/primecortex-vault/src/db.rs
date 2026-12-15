@@ -504,3 +504,138 @@ fn collect_markdown_files(base: &Path, dir: &Path, out: &mut Vec<(String, PathBu
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pc-db-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ext6_index_does_not_follow_symlinked_dirs() {
+        let root = test_root("ext6");
+        let outside = test_root("ext6-out");
+        fs::write(outside.join("secret.md"), "# Outside\nuniquetokenoutside\n").expect("w");
+        fs::create_dir_all(root.join("notes")).expect("notes");
+        fs::write(root.join("notes/ok.md"), "# Ok\nnormaltokenhere\n").expect("ok");
+        std::os::unix::fs::symlink(&outside, root.join("notes/link")).expect("symlink");
+        let db = RustVaultDb::open(&root).expect("open");
+        assert!(
+            db.search("uniquetokenoutside", None, 5).is_empty(),
+            "files outside the vault root must not be indexed"
+        );
+        assert_eq!(db.search("normaltokenhere", None, 5).len(), 1);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ext6_index_survives_symlink_cycle() {
+        let root = test_root("ext6loop");
+        fs::create_dir_all(root.join("notes")).expect("notes");
+        fs::write(root.join("notes/ok.md"), "# Ok\nlooptokenhere\n").expect("ok");
+        std::os::unix::fs::symlink(&root, root.join("notes/loop")).expect("symlink");
+        let db = RustVaultDb::open(&root).expect("open must survive a symlink cycle");
+        assert_eq!(db.search("looptokenhere", None, 5).len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ext8_truncated_blob_is_repaired_and_garbage_head_ignored() {
+        let root = test_root("ext8");
+        let mut db = RustVaultDb::open(&root).expect("open");
+        let doc = db
+            .put_note("notes/a.md", "A", "note", "durable body content", vec![], "tester")
+            .expect("put");
+        let blob_path = root
+            .join(".primecortex-db/objects")
+            .join(&doc.content_sha256[..2])
+            .join(&doc.content_sha256);
+        fs::write(&blob_path, b"x").expect("truncate blob");
+        db.put_note("notes/a.md", "A", "note", "durable body content", vec![], "tester")
+            .expect("re-put");
+        assert_eq!(
+            fs::read(&blob_path).expect("read blob"),
+            b"durable body content",
+            "a truncated blob must be repaired, not kept because it exists"
+        );
+        let vcs = crate::VaultVcs::open(&root).expect("vcs");
+        fs::write(root.join(".primecortex-vcs/HEAD"), "not-a-sha\n").expect("garbage head");
+        assert_eq!(vcs.head(), None, "garbage HEAD must be ignored");
+        let commit = vcs.commit("tester", "after garbage head").expect("commit");
+        assert_eq!(commit.parent, None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ext27_put_note_refuses_symlink_escapes() {
+        let root = test_root("ext27");
+        let outside = test_root("ext27-out");
+        fs::create_dir_all(root.join("notes")).expect("notes");
+        std::os::unix::fs::symlink(&outside, root.join("notes/shared")).expect("dir symlink");
+        let mut db = RustVaultDb::open(&root).expect("open");
+        let err = db
+            .put_note(
+                "notes/shared/evil.md",
+                "Evil",
+                "note",
+                "evil body",
+                vec![],
+                "tester",
+            )
+            .expect_err("write through symlinked dir must be refused");
+        assert!(err.to_string().contains("symlink") || err.to_string().contains("escapes"), "{err}");
+        assert!(!outside.join("evil.md").exists(), "nothing may be written outside");
+        // Symlinked final component.
+        fs::write(outside.join("target.md"), "orig").expect("target");
+        std::os::unix::fs::symlink(outside.join("target.md"), root.join("notes/linked.md"))
+            .expect("file symlink");
+        assert!(
+            db.put_note("notes/linked.md", "L", "note", "evil2", vec![], "tester")
+                .is_err(),
+            "write through a symlinked file must be refused"
+        );
+        assert_eq!(fs::read_to_string(outside.join("target.md")).expect("t"), "orig");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn ext30_put_note_blocks_secrets_and_digest_excludes_them() {
+        let root = test_root("ext30");
+        let mut db = RustVaultDb::open(&root).expect("open");
+        let body = format!("password = {}12345", "syntheticvalue");
+        assert!(
+            db.put_note("notes/leak.md", "Leak", "note", &body, vec![], "tester")
+                .is_err(),
+            "put_note must block secret-bearing bodies"
+        );
+        assert!(!root.join("notes/leak.md").exists());
+        // A secret file arriving via sync (direct write + index) must
+        // not leak into the prompt digest.
+        fs::create_dir_all(root.join("notes")).expect("notes");
+        fs::write(root.join("notes/leaked.md"), format!("# Leak\n{body}\n")).expect("write");
+        db.index_workspace_markdown().expect("index");
+        let digest = db.prompt_digest(10, 10_000);
+        assert!(
+            !digest.contains("syntheticvalue"),
+            "prompt digest must exclude secret-bearing docs: {digest}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+}

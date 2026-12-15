@@ -814,4 +814,110 @@ mod tests {
             serde_json::json!(-32000)
         );
     }
+
+    #[tokio::test]
+    async fn ext24_concurrent_executions_are_bounded() {
+        let srv = Arc::new(A2aServer::new());
+        let exec: Arc<dyn A2aTaskExecutor> = Arc::new(HangingExec);
+        let mut handles = Vec::new();
+        // Literal on purpose: this test must compile (and fail) against
+        // the unfixed code; it mirrors DEFAULT_MAX_CONCURRENT_EXECUTIONS.
+        for _ in 0..8 {
+            let s = Arc::clone(&srv);
+            let e = Arc::clone(&exec);
+            handles.push(tokio::spawn(async move {
+                s.handle(rpc(1, "tasks/send", send_params("hang")), &*e).await
+            }));
+        }
+        // Wait until all slots are taken.
+        for _ in 0..100 {
+            if srv.tasks.lock().expect("tasks").len() >= 8 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let ninth = tokio::time::timeout(
+            Duration::from_secs(2),
+            srv.handle(rpc(9, "tasks/send", send_params("overflow")), &*exec),
+        )
+        .await
+        .expect("saturated server must refuse promptly, not queue unbounded work");
+        let ninth_code = ninth.error.as_ref().and_then(|e| e["code"].as_i64());
+        assert_eq!(
+            ninth_code,
+            Some(-32000),
+            "saturated send must be refused with -32000"
+        );
+        for h in handles {
+            h.abort();
+        }
+        let _ = srv;
+    }
+
+    #[tokio::test]
+    async fn ext25_discover_rejects_private_targets_before_any_connection() {
+        for url in ["http://127.0.0.1:9", "http://localhost:9"] {
+            let err = discover_agent(url).await.expect_err("private target refused");
+            assert!(
+                err.to_string().contains("SSRF") || err.to_string().contains("refusing"),
+                "discover must reject with the SSRF guard, got: {err}"
+            );
+            let tool_err = A2aDiscoverTool
+                .run(
+                    &ToolContext {
+                        cwd: ".".into(),
+                        session_id: "s".into(),
+                    },
+                    serde_json::json!({"url": url}),
+                )
+                .await
+                .expect_err("tool discover must refuse private targets");
+            assert!(
+                tool_err.to_string().contains("SSRF") || tool_err.to_string().contains("refusing"),
+                "{tool_err}"
+            );
+        }
+        let def = A2aDiscoverTool.definition();
+        assert!(!def.mutates);
+    }
+
+    #[tokio::test]
+    async fn ext33_task_access_is_bound_to_creator_session() {
+        let srv = A2aServer::new();
+        let mut params = send_params("session bound task");
+        params["sessionId"] = serde_json::json!("session-1");
+        let res = srv.handle(rpc(1, "tasks/send", params), &EchoExec).await;
+        let task: A2aTask = serde_json::from_value(res.result.expect("result")).expect("task");
+        // Correct session may read.
+        let mut get_params = serde_json::json!({"id": task.id});
+        get_params["sessionId"] = serde_json::json!("session-1");
+        let ok = srv.handle(rpc(2, "tasks/get", get_params), &EchoExec).await;
+        assert!(ok.error.is_none(), "creator session may read: {ok:?}");
+        // Missing or wrong session may not read or cancel a
+        // session-bound task.
+        let missing = srv
+            .handle(rpc(3, "tasks/get", serde_json::json!({"id": task.id})), &EchoExec)
+            .await;
+        assert!(missing.error.is_some(), "sessionless get must be refused: {missing:?}");
+        let wrong = srv
+            .handle(
+                rpc(
+                    4,
+                    "tasks/cancel",
+                    serde_json::json!({"id": task.id, "sessionId": "session-2"}),
+                ),
+                &EchoExec,
+            )
+            .await;
+        assert!(wrong.error.is_some(), "foreign-session cancel must be refused: {wrong:?}");
+        // Unbound tasks (no sessionId at send) keep legacy access.
+        let res2 = srv
+            .handle(rpc(5, "tasks/send", send_params("unbound")), &EchoExec)
+            .await;
+        let task2: A2aTask = serde_json::from_value(res2.result.expect("result")).expect("task");
+        let legacy = srv
+            .handle(rpc(6, "tasks/get", serde_json::json!({"id": task2.id})), &EchoExec)
+            .await;
+        assert!(legacy.error.is_none(), "unbound task remains readable: {legacy:?}");
+    }
 }

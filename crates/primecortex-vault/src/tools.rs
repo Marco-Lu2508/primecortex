@@ -471,3 +471,102 @@ impl Tool for VaultGraphTool {
         })))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pc-tools-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn ctx(dir: &std::path::Path) -> ToolContext {
+        ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s1".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn ext1_rollback_is_a_separate_approval_gated_tool() {
+        let dir = test_root("ext1");
+        let vault = SharedVault::open(dir.clone(), "agent-1").expect("vault");
+        vault
+            .put_and_commit("notes/a.md", "A", "note", "version one", vec![], "c1")
+            .expect("put1");
+        let c1 = vault.vcs.head().expect("c1");
+        vault
+            .put_and_commit("notes/a.md", "A", "note", "version two", vec![], "c2")
+            .expect("put2");
+
+        let history = VaultHistoryTool {
+            vault: vault.clone(),
+        };
+        let hdef = history.definition();
+        assert!(!hdef.mutates && !hdef.requires_approval, "history itself is read-only");
+        let refused = history
+            .run(
+                &ctx(&dir),
+                serde_json::json!({"action": "rollback", "sha": c1}),
+            )
+            .await;
+        assert!(
+            refused.is_err(),
+            "vault.history must refuse rollback; use the approval-gated rollback tool"
+        );
+
+        let mut reg = ToolRegistry::new();
+        vault.register_tools(&mut reg);
+        let rollback = reg.get("vault.rollback").expect("vault.rollback tool exists");
+        let rdef = rollback.definition();
+        assert!(rdef.mutates, "rollback mutates the vault");
+        assert!(rdef.requires_approval, "rollback must be approval-gated");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ext10_put_and_commit_propagates_poisoned_lock() {
+        let dir = test_root("ext10");
+        let vault = SharedVault::open(dir.clone(), "agent-1").expect("vault");
+        let db = Arc::clone(&vault.db);
+        let handle = std::thread::spawn(move || {
+            let _guard = db.lock().expect("lock");
+            panic!("poison the vault lock");
+        });
+        assert!(handle.join().is_err());
+        let err = vault
+            .put_and_commit("notes/x.md", "X", "note", "body", vec![], "c")
+            .expect_err("poisoned lock must surface as an error, not silent Ok");
+        assert!(err.to_string().contains("poison"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ext30_vault_note_tool_blocks_secret_bodies() {
+        let dir = test_root("ext30tool");
+        let vault = SharedVault::open(dir.clone(), "agent-1").expect("vault");
+        let tool = VaultNoteTool {
+            vault: vault.clone(),
+        };
+        let body = format!("password = {}12345", "syntheticvalue");
+        let err = tool
+            .run(
+                &ctx(&dir),
+                serde_json::json!({"key": "notes/leak.md", "body": body}),
+            )
+            .await
+            .expect_err("vault.note must scan bodies for secrets");
+        assert!(err.to_string().contains("secret"), "{err}");
+        assert!(!dir.join("notes/leak.md").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

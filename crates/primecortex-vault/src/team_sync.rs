@@ -1594,4 +1594,373 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn ext9_scanner_catches_json_basic_bearer_masking_and_credential_urls() {
+        let bad: Vec<String> = vec![
+            r#"{"api_key": "synthetic-value-123456"}"#.to_owned(),
+            r#"{"password": "synthetic-value-123456"}"#.to_owned(),
+            "Authorization: Basic c3ludGhldGljLXBhc3N3b3JkLTEyMzQ1Njc4OTA=".to_owned(),
+            "Bearer *** then Bearer syntheticlongtoken1234567890".to_owned(),
+            "postgres://svcuser:syntheticpass@db.example.com/app".to_owned(),
+            format!("DATABASE_URL=postgres://svcuser:{}@db.example.com/app", "syntheticpass"),
+            format!("database_url = {}-value-123456", "synthetic"),
+        ];
+        for sample in &bad {
+            assert!(
+                scan_for_secrets(sample).is_some(),
+                "scanner must block: {sample}"
+            );
+        }
+        let ok_cases = [
+            r#"{"api_key": "${API_KEY}"}"#,
+            "Authorization: Bearer ${TOKEN}",
+            "see https://user@example.com/docs for details",
+            "Basic authentication is documented elsewhere",
+        ];
+        for sample in ok_cases {
+            assert!(
+                scan_for_secrets(sample).is_none(),
+                "scanner must allow placeholder/non-secret: {sample} -> {:?}",
+                scan_for_secrets(sample)
+            );
+        }
+    }
+
+    #[test]
+    fn ext3_hash_covers_all_entry_fields_and_path_is_confined() {
+        let dir = std::env::temp_dir().join(format!("pc-team-ext3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = TeamSyncStore::open(&dir, None).expect("open");
+        let entry = store
+            .publish_local("Hash Cover Note", "infra", "body one", vec!["a".into()], None)
+            .expect("publish");
+        let now = chrono::Utc::now().timestamp();
+        let mut tampers: Vec<(&str, TeamKnowledgeEntry)> = Vec::new();
+        let mut t = entry.clone();
+        t.id = "infra/other-note".into();
+        t.updated_at_unix += 1;
+        tampers.push(("id", t));
+        let mut t = entry.clone();
+        t.path = "MEMORY.md".into();
+        t.updated_at_unix += 1;
+        tampers.push(("path", t));
+        let mut t = entry.clone();
+        t.node_id = "node-other".into();
+        t.updated_at_unix += 1;
+        tampers.push(("node_id", t));
+        let mut t = entry.clone();
+        t.tags = vec!["forged".into()];
+        t.updated_at_unix += 1;
+        tampers.push(("tags", t));
+        let mut t = entry.clone();
+        t.verified_at_unix = Some(now);
+        t.updated_at_unix += 1;
+        tampers.push(("verified_at_unix", t));
+        let mut t = entry.clone();
+        t.superseded_by = Some("infra/whatever".into());
+        t.updated_at_unix += 1;
+        tampers.push(("superseded_by", t));
+        let mut t = entry.clone();
+        t.updated_at_unix += 10_000;
+        tampers.push(("updated_at_unix", t));
+        for (field, tampered) in tampers {
+            let err = store
+                .ingest_entries(&[tampered])
+                .expect_err(&format!("tampered {field} must be rejected"));
+            assert!(err.to_string().contains("sha256 mismatch"), "{field}: {err}");
+        }
+        // Even with a recomputed hash, a path outside notes/team/** and
+        // an id/path mismatch must be rejected.
+        let mut evil = entry.clone();
+        evil.path = "MEMORY.md".into();
+        evil.updated_at_unix += 5;
+        evil.sha256 = compute_entry_hash(&evil);
+        assert!(
+            store.ingest_entries(&[evil]).is_err(),
+            "mirrored path outside notes/team/** must be rejected"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Minimal fake team hub on loopback for sync tests.
+    struct FakeHub {
+        base: String,
+        requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    fn hub_entry(idx: usize, updated: i64) -> TeamKnowledgeEntry {
+        let id = format!("infra/entry-{idx:04}");
+        let mut e = TeamKnowledgeEntry {
+            id: id.clone(),
+            path: format!("notes/team/{id}.md"),
+            title: format!("Entry {idx}"),
+            topic: "infra".into(),
+            body: format!("body {idx}"),
+            tags: vec![],
+            author: "alice".into(),
+            node_id: "node-a".into(),
+            updated_at_unix: updated,
+            sha256: String::new(),
+            status: TeamKnowledgeStatus::Active,
+            verified_at_unix: None,
+            superseded_by: None,
+        };
+        e.sha256 = compute_entry_hash(&e);
+        e
+    }
+
+    async fn start_fake_hub(
+        entries: Vec<TeamKnowledgeEntry>,
+        required_token: Option<String>,
+        garbage_get: bool,
+    ) -> FakeHub {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind hub");
+        let addr = listener.local_addr().expect("addr");
+        let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let entries = Arc::new(Mutex::new(entries));
+        let reqs = Arc::clone(&requests);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let reqs = Arc::clone(&reqs);
+                let entries = Arc::clone(&entries);
+                let required = required_token.clone();
+                tokio::spawn(async move {
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    loop {
+                        match tokio::time::timeout(
+                            std::time::Duration::from_millis(300),
+                            sock.read(&mut chunk),
+                        )
+                        .await
+                        {
+                            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                            Ok(Ok(n)) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if buf.windows(4).any(|w| w == b"\r\n\r\n")
+                                    && body_complete(&buf)
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    let first = text.lines().next().unwrap_or("").to_owned();
+                    reqs.lock().expect("reqs").push(first.clone());
+                    let authed = match &required {
+                        None => true,
+                        Some(tok) => text
+                            .to_ascii_lowercase()
+                            .contains(&format!("authorization: bearer {tok}").to_ascii_lowercase()),
+                    };
+                    let (code, body): (&str, String) = if !authed {
+                        ("401 Unauthorized", r#"{"error":"bad token"}"#.to_owned())
+                    } else if first.starts_with("POST") {
+                        ("200 OK", r#"{"accepted":0}"#.to_owned())
+                    } else if first.starts_with("GET") && garbage_get {
+                        ("200 OK", "this is not json".to_owned())
+                    } else if first.starts_with("GET") {
+                        let served = serve_get(&entries.lock().expect("entries"), &first);
+                        (
+                            "200 OK",
+                            serde_json::json!({"entries": served}).to_string(),
+                        )
+                    } else {
+                        ("404 Not Found", "{}".to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {code}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        FakeHub {
+            base: format!("http://{addr}"),
+            requests,
+        }
+    }
+
+    fn body_complete(buf: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(buf);
+        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+            return false;
+        };
+        let len: usize = head
+            .lines()
+            .filter_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().to_owned()))
+            .filter_map(|v| v.parse().ok())
+            .next()
+            .unwrap_or(0);
+        body.len() >= len
+    }
+
+    fn query_param<'a>(first: &'a str, key: &str) -> Option<String> {
+        let query = first.split('?').nth(1)?;
+        query.split('&').filter_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            (k == key).then(|| v.to_owned())
+        }).next()
+    }
+
+    fn serve_get(all: &[TeamKnowledgeEntry], first: &str) -> Vec<TeamKnowledgeEntry> {
+        let since: i64 = query_param(first, "since").and_then(|v| v.parse().ok()).unwrap_or(0);
+        if let Some(limit_s) = query_param(first, "limit") {
+            // Cursor mode (fixed client): oldest-first pages.
+            let limit: usize = limit_s.parse().unwrap_or(100);
+            let after = query_param(first, "after").unwrap_or_default();
+            let mut v: Vec<TeamKnowledgeEntry> = all
+                .iter()
+                .filter(|e| {
+                    e.updated_at_unix > since
+                        || (e.updated_at_unix == since && e.id.as_str() > after.as_str())
+                })
+                .cloned()
+                .collect();
+            v.sort_by(|a, b| {
+                a.updated_at_unix
+                    .cmp(&b.updated_at_unix)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            v.truncate(limit.clamp(1, 500));
+            v
+        } else {
+            // Legacy mode (current server): newest-first, default 100.
+            let mut v: Vec<TeamKnowledgeEntry> = all
+                .iter()
+                .filter(|e| e.updated_at_unix > since)
+                .cloned()
+                .collect();
+            v.sort_by_key(|e| std::cmp::Reverse(e.updated_at_unix));
+            v.truncate(100);
+            v
+        }
+    }
+
+    fn ctx(dir: &Path) -> ToolContext {
+        ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "test-session".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn ext2_recall_makes_no_network_calls_and_share_is_gated() {
+        let hub = start_fake_hub(vec![], Some("shared-tok".into()), false).await;
+        let dir = std::env::temp_dir().join(format!("pc-team-ext2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = TeamSyncStore::open(&dir, None).expect("open");
+        store
+            .update_config(
+                Some("alice".into()),
+                Some("node-a".into()),
+                Some(hub.base.clone()),
+                None,
+                Some("shared-tok".into()),
+                None,
+            )
+            .expect("cfg");
+        let recall = TeamRecallTool {
+            store: store.clone(),
+        };
+        let out = recall
+            .run(
+                &ctx(&dir),
+                serde_json::json!({"query": "anything"}),
+            )
+            .await
+            .expect("recall");
+        assert_eq!(out.content["count"], 0);
+        assert!(
+            hub.requests.lock().expect("reqs").is_empty(),
+            "team.recall must be a pure local read, got: {:?}",
+            hub.requests.lock().expect("reqs")
+        );
+        let share_def = TeamShareTool {
+            store: store.clone(),
+        }
+        .definition();
+        assert!(share_def.requires_approval, "team.share egress must be approval-gated");
+        assert!(share_def.mutates);
+        let mut reg = ToolRegistry::new();
+        store.register_tools(&mut reg);
+        let sync_tool = reg.get("team.sync").expect("explicit team.sync tool");
+        let sync_def = sync_tool.definition();
+        assert!(sync_def.mutates && sync_def.requires_approval);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ext4_pull_failure_neither_marks_synced_nor_advances_watermark() {
+        let mut poison = hub_entry(0, 1_000);
+        poison.sha256 = "0".repeat(64);
+        let hub = start_fake_hub(vec![poison], Some("shared-tok".into()), false).await;
+        let dir = std::env::temp_dir().join(format!("pc-team-ext4f-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = TeamSyncStore::open(&dir, None).expect("open");
+        store
+            .update_config(
+                None,
+                None,
+                Some(hub.base.clone()),
+                None,
+                Some("shared-tok".into()),
+                None,
+            )
+            .expect("cfg");
+        let report = store.sync_with_peers().await;
+        assert!(
+            !report.errors.is_empty(),
+            "pull failure must be reported: {report:?}"
+        );
+        assert!(
+            !report.synced_targets.contains(&hub.base),
+            "a failed pull must not be marked synced: {report:?}"
+        );
+        assert_eq!(
+            store.status().last_sync_unix,
+            0,
+            "watermark must not advance past failed entries"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ext4_sync_pages_through_all_entries() {
+        let base_ts = chrono::Utc::now().timestamp() - 20_000;
+        let entries: Vec<TeamKnowledgeEntry> =
+            (0..505).map(|i| hub_entry(i, base_ts + i as i64)).collect();
+        let hub = start_fake_hub(entries, Some("shared-tok".into()), false).await;
+        let dir = std::env::temp_dir().join(format!("pc-team-ext4p-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = TeamSyncStore::open(&dir, None).expect("open");
+        store
+            .update_config(
+                None,
+                None,
+                Some(hub.base.clone()),
+                None,
+                Some("shared-tok".into()),
+                None,
+            )
+            .expect("cfg");
+        let report = store.sync_with_peers().await;
+        assert!(report.errors.is_empty(), "sync errors: {:?}", report.errors);
+        assert_eq!(
+            store.status().entry_count,
+            505,
+            "every entry must be pulled via paging, not just the newest page"
+        );
+        assert!(store.status().last_sync_unix > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

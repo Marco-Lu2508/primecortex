@@ -768,4 +768,74 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&bare);
     }
+
+    #[test]
+    fn ext7_rollback_with_missing_blob_deletes_nothing() {
+        let root = test_root("ext7");
+        let vcs = VaultVcs::open(&root).expect("open");
+        fs::write(root.join("keep.md"), "keep me").expect("keep");
+        let _ = vcs.commit("tester", "base").expect("base commit");
+        let good = write_blob(&root, b"good content");
+        let mut tree = BTreeMap::new();
+        tree.insert("a-good.md".to_owned(), good);
+        tree.insert("z-missing.md".to_owned(), "b".repeat(64));
+        let sha = craft_commit(&vcs, &root, tree);
+        assert!(vcs.rollback(&sha).is_err(), "missing blob must fail rollback");
+        assert_eq!(
+            fs::read_to_string(root.join("keep.md")).expect("keep survives"),
+            "keep me",
+            "a failed rollback must not delete current files"
+        );
+        assert!(
+            !root.join("a-good.md").exists(),
+            "a failed rollback must not partially restore files"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ext28_attach_git_remote_rejects_option_like_values() {
+        let root = test_root("ext28");
+        let vcs = VaultVcs::open(&root).expect("open");
+        for (url, branch) in [
+            ("--upload-pack=touch /tmp/pwned", Some("main")),
+            ("https://example.com/repo.git", Some("--upload-pack=touch /tmp/pwned")),
+            ("https://example.com/repo.git", Some("-x")),
+            ("-f", Some("main")),
+        ] {
+            let err = vcs
+                .attach_git_remote(url, branch)
+                .expect_err("option-like values must be rejected");
+            assert!(
+                err.to_string().contains("option") || err.to_string().contains("branch"),
+                "rejection must explain itself: {err}"
+            );
+        }
+        assert!(
+            !root.join(".git").exists(),
+            "rejected values must not reach git at all"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ext34_commit_snapshots_only_knowledge_files_without_secrets() {
+        let root = test_root("ext34");
+        let vcs = VaultVcs::open(&root).expect("open");
+        fs::create_dir_all(root.join("notes")).expect("notes");
+        fs::write(root.join("notes/ok.md"), "# Fine\n").expect("ok");
+        fs::write(root.join("credentials.json"), "{\"user\":\"synthetic\"}\n").expect("cred");
+        fs::write(root.join("id_rsa"), "synthetic key material\n").expect("key");
+        let body = format!("password = {}12345", "syntheticvalue");
+        fs::write(root.join("notes/leak.md"), format!("# Leak\n{body}\n")).expect("leak");
+        let commit = vcs.commit("tester", "snapshot").expect("commit");
+        assert!(commit.tree.contains_key("notes/ok.md"), "{:?}", commit.tree.keys().collect::<Vec<_>>());
+        for banned in ["credentials.json", "id_rsa", "notes/leak.md"] {
+            assert!(
+                !commit.tree.contains_key(banned),
+                "secret/arbitrary file {banned} must not be snapshotted"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
 }
