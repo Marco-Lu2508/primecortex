@@ -2897,7 +2897,7 @@ fn bench_harness_fake_dry_run_and_report() {
     assert!(out.status.success(), "report failed");
     let report = stdout(&out);
     assert!(
-        report.contains("offline contract run — not model quality"),
+        report.contains("Offline contract run — not model quality"),
         "{report}"
     );
     let _ = std::fs::remove_dir_all(&data);
