@@ -30,7 +30,11 @@ pub fn web_validate_bind(host: &str) -> Result<IpAddr, String> {
 pub fn host_of_authority(authority: &str) -> String {
     let a = authority.trim();
     if let Some(rest) = a.strip_prefix('[') {
-        return rest.split(']').next().unwrap_or_default().to_ascii_lowercase();
+        return rest
+            .split(']')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
     }
     a.split(':').next().unwrap_or_default().to_ascii_lowercase()
 }
@@ -64,7 +68,10 @@ pub(crate) async fn host_check(
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    let host_hdr = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
+    let host_hdr = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok());
     let Some(host_hdr) = host_hdr.map(str::trim).filter(|s| !s.is_empty()) else {
         return (
             StatusCode::MISDIRECTED_REQUEST,
@@ -86,7 +93,10 @@ pub(crate) async fn host_check(
 fn is_mutating(method: &axum::http::Method) -> bool {
     matches!(
         *method,
-        axum::http::Method::POST | axum::http::Method::PUT | axum::http::Method::PATCH | axum::http::Method::DELETE
+        axum::http::Method::POST
+            | axum::http::Method::PUT
+            | axum::http::Method::PATCH
+            | axum::http::Method::DELETE
     )
 }
 
@@ -129,7 +139,9 @@ pub(crate) async fn origin_check(
         } else if headers.contains_key(header::COOKIE)
             && state.auth.user_from_cookie_header(headers).await.is_some()
         {
-            return forbidden("mutating request with an ambient cookie needs Origin/Sec-Fetch-Site");
+            return forbidden(
+                "mutating request with an ambient cookie needs Origin/Sec-Fetch-Site",
+            );
         }
     }
     next.run(req).await
@@ -144,10 +156,22 @@ const CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-
 pub(crate) async fn security_headers(req: Request<Body>, next: Next) -> Response {
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
-    h.insert(header::HeaderName::from_static("content-security-policy"), header::HeaderValue::from_static(CSP));
-    h.insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
-    h.insert(header::REFERRER_POLICY, header::HeaderValue::from_static("no-referrer"));
-    h.insert(header::X_FRAME_OPTIONS, header::HeaderValue::from_static("DENY"));
+    h.insert(
+        header::HeaderName::from_static("content-security-policy"),
+        header::HeaderValue::from_static(CSP),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        header::HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(
+        header::X_FRAME_OPTIONS,
+        header::HeaderValue::from_static("DENY"),
+    );
     resp
 }
 
@@ -231,10 +255,7 @@ pub(crate) fn validate_provider_base_url(raw: &str) -> Result<String, String> {
     if host == "metadata.google.internal" || host == "metadata" {
         return Err("base_url points at a cloud metadata host".to_owned());
     }
-    let loopback = host == "localhost"
-        || host
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
+    let loopback = host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
     let link_local_or_unspecified = host.parse::<IpAddr>().is_ok_and(|ip| {
         ip.is_unspecified()
             || match ip {
@@ -250,4 +271,3 @@ pub(crate) fn validate_provider_base_url(raw: &str) -> Result<String, String> {
     }
     Ok(url.to_owned())
 }
-

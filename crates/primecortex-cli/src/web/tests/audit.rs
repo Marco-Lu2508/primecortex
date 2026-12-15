@@ -38,10 +38,17 @@ async fn audit_otel_teams_routines_plugins_and_webhook_endpoints() {
         .unwrap();
 
     let state = Arc::new(
-        WebState::new(store, runner, "fake", "m", Some("hook-token".to_owned()), "/tmp")
-            .with_delegation_runtime(provider, tools, Default::default())
-            .with_teams(teams)
-            .with_routines(routines),
+        WebState::new(
+            store,
+            runner,
+            "fake",
+            "m",
+            Some("hook-token".to_owned()),
+            "/tmp",
+        )
+        .with_delegation_runtime(provider, tools, Default::default())
+        .with_teams(teams)
+        .with_routines(routines),
     );
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

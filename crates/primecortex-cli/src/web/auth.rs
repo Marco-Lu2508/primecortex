@@ -786,7 +786,8 @@ pub fn build_oidc_state_cookie(binding: &str, secure: bool) -> String {
 /// Build the cookie value that clears the OIDC state binding.
 #[must_use]
 pub fn build_clear_oidc_state_cookie(secure: bool) -> String {
-    let mut cookie = format!("{OIDC_STATE_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
+    let mut cookie =
+        format!("{OIDC_STATE_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
     if secure {
         cookie.push_str("; Secure");
     }
@@ -877,7 +878,9 @@ pub async fn auth_login_handler(
     headers: HeaderMap,
     Json(payload): Json<LoginPayload>,
 ) -> Response {
-    let peer_key = peer.0.map(|ip| ip.to_string())
+    let peer_key = peer
+        .0
+        .map(|ip| ip.to_string())
         .unwrap_or_else(|| "unknown".to_owned());
     if state.auth.login_limited(&peer_key).await {
         return (
@@ -918,7 +921,11 @@ pub async fn auth_login_handler(
     {
         match state.auth.password.as_ref() {
             Some(cfg) => {
-                let user_in = payload.username.as_deref().map(str::trim).unwrap_or_default();
+                let user_in = payload
+                    .username
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default();
                 let user_ok = constant_time_eq(user_in.as_bytes(), cfg.username.as_bytes());
                 let pass_ok = verify_password(pass_in, &cfg.password_hash);
                 if user_ok && pass_ok {
@@ -1003,7 +1010,11 @@ pub async fn auth_step_up_handler(
     let mut credential_id: Option<String> = None;
     if let (Some(expected), Some(provided)) = (
         state.token.as_deref(),
-        payload.token.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        payload
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
     ) && constant_time_eq(provided.as_bytes(), expected.as_bytes())
     {
         credential_id = Some("token".to_owned());
@@ -1173,7 +1184,10 @@ pub async fn auth_oidc_callback_handler(
     // Browser binding: the callback must carry the `pc_oidc_state`
     // cookie issued by the start handler for this exact flow.
     let presented_binding = extract_cookie(&headers, OIDC_STATE_COOKIE_NAME).unwrap_or_default();
-    if !constant_time_eq(presented_binding.as_bytes(), pending.browser_binding.as_bytes()) {
+    if !constant_time_eq(
+        presented_binding.as_bytes(),
+        pending.browser_binding.as_bytes(),
+    ) {
         return Redirect::temporary("/?auth_error=oidc_state_binding_mismatch").into_response();
     }
     let doc = match state.auth.oidc_discovery(cfg).await {

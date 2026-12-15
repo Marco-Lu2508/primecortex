@@ -85,7 +85,6 @@ pub fn decode_std_base64_limited(input: &str, max_bytes: usize) -> Result<Vec<u8
     Ok(out)
 }
 
-
 pub(crate) fn load_uploaded_attachment_bytes(
     data_dir: &std::path::Path,
     id: &str,

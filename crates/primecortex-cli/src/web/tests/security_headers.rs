@@ -11,12 +11,22 @@ fn fake_state(token: Option<&str>) -> Arc<WebState> {
     let store = Arc::new(SessionStore::in_memory().expect("store"));
     let provider = Arc::new(primecortex_provider::fake::FakeProvider::text_only("ok"));
     let tools = Arc::new(ToolRegistry::new());
-    let runner: Arc<dyn TurnRunner> = Arc::new(AgentTurnRunner::new(provider, tools, Default::default()));
-    Arc::new(WebState::new(store, runner, "fake", "m", token.map(ToOwned::to_owned), "/tmp"))
+    let runner: Arc<dyn TurnRunner> =
+        Arc::new(AgentTurnRunner::new(provider, tools, Default::default()));
+    Arc::new(WebState::new(
+        store,
+        runner,
+        "fake",
+        "m",
+        token.map(ToOwned::to_owned),
+        "/tmp",
+    ))
 }
 
 async fn serve(state: Arc<WebState>) -> (String, tokio::task::AbortHandle) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
     let addr = listener.local_addr().expect("addr");
     let srv = tokio::spawn(async move {
         let _ = axum::serve(
@@ -33,19 +43,45 @@ async fn serve(state: Arc<WebState>) -> (String, tokio::task::AbortHandle) {
 async fn security_headers_present_on_responses() {
     let (base, abort) = serve(fake_state(None)).await;
     let client = reqwest::Client::new();
-    let resp = client.get(format!("{base}/health")).send().await.expect("health");
+    let resp = client
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .expect("health");
     assert_eq!(resp.status(), 200);
     let h = resp.headers();
-    let csp = h.get("content-security-policy").and_then(|v| v.to_str().ok()).expect("csp");
+    let csp = h
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .expect("csp");
     assert!(csp.contains("default-src 'self'"), "csp: {csp}");
-    assert!(csp.contains("script-src 'self' 'unsafe-inline'"), "csp: {csp}");
-    assert!(csp.contains("style-src 'self' 'unsafe-inline'"), "csp: {csp}");
+    assert!(
+        csp.contains("script-src 'self' 'unsafe-inline'"),
+        "csp: {csp}"
+    );
+    assert!(
+        csp.contains("style-src 'self' 'unsafe-inline'"),
+        "csp: {csp}"
+    );
     assert!(csp.contains("img-src 'self' data: blob:"), "csp: {csp}");
-    assert!(csp.contains("font-src 'self' data: https://fonts.gstatic.com"), "csp: {csp}");
+    assert!(
+        csp.contains("font-src 'self' data: https://fonts.gstatic.com"),
+        "csp: {csp}"
+    );
     assert!(csp.contains("style-src-elem"), "csp: {csp}");
-    assert_eq!(h.get("x-content-type-options").and_then(|v| v.to_str().ok()), Some("nosniff"));
-    assert_eq!(h.get("referrer-policy").and_then(|v| v.to_str().ok()), Some("no-referrer"));
-    assert_eq!(h.get("x-frame-options").and_then(|v| v.to_str().ok()), Some("DENY"));
+    assert_eq!(
+        h.get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        h.get("referrer-policy").and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    assert_eq!(
+        h.get("x-frame-options").and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
     abort.abort();
 }
 

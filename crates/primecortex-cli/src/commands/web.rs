@@ -81,8 +81,8 @@ pub(crate) async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
         .host
         .clone()
         .unwrap_or_else(|| primecortex_cli::web::web_default_bind().to_owned());
-    let bind_ip = primecortex_cli::web::web_validate_bind(&host)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let bind_ip =
+        primecortex_cli::web::web_validate_bind(&host).map_err(|e| anyhow::anyhow!("{e}"))?;
     let addr = std::net::SocketAddr::new(bind_ip, port);
     // Fail closed: a non-loopback bind without any auth method would
     // expose the agent (PTY terminal, provider keys, MCP installs)

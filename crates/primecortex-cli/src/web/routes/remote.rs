@@ -53,7 +53,9 @@ pub(crate) async fn pair_complete(
     peer: PeerAddr,
     Json(body): Json<PairCompleteBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let peer_key = peer.0.map(|ip| ip.to_string())
+    let peer_key = peer
+        .0
+        .map(|ip| ip.to_string())
         .unwrap_or_else(|| "unknown".to_owned());
     if state.pair_limiter.is_locked(&peer_key).await {
         return Err(err_json(

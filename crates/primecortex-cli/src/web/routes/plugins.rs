@@ -96,9 +96,7 @@ pub(crate) async fn set_approval_mode_handler(
     // source: it requires a fresh step-up re-authentication (or the
     // operator env PRIMECORTEX_ALLOW_FULL_AUTO=1), is never granted
     // from the chat body, and never force-answers pending approvals.
-    if parsed == ApprovalMode::FullAuto
-        && !step_up_satisfied(&state, &headers, peer_ip).await
-    {
+    if parsed == ApprovalMode::FullAuto && !step_up_satisfied(&state, &headers, peer_ip).await {
         return Err(err_json(
             StatusCode::FORBIDDEN,
             "full_auto requires step-up authentication (POST /api/auth/step-up) or PRIMECORTEX_ALLOW_FULL_AUTO=1",

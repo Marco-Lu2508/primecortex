@@ -93,16 +93,16 @@ pub use routes::delegations::{Mention, parse_mentions};
 pub use security::{web_default_bind, web_validate_bind};
 pub use settings_api::AppSettings;
 pub use state::{
-    web_turn_timeout_secs, LiveTurnStream, PendingPairingCode, RemoteDevice, RemoteHub,
-    SteerMessage, WEB_DELEGATION_DEPTH_ENV, WebAttachmentInput, WebState, delegation_depth_from_env,
+    LiveTurnStream, PendingPairingCode, RemoteDevice, RemoteHub, SteerMessage,
+    WEB_DELEGATION_DEPTH_ENV, WebAttachmentInput, WebState, delegation_depth_from_env,
+    web_turn_timeout_secs,
 };
 pub use titles::derive_smart_title;
 pub use turn::{AgentTurnRunner, TurnRunner, TurnUiEvent, turn_timeout};
 
 pub(crate) use gate::{
     HubApprover, PeerAddr, constant_time_eq, current_user_id, step_up_satisfied, token_gate,
-    token_matches,
-    validate_ws_origin,
+    token_matches, validate_ws_origin,
 };
 pub(crate) use routes::err_json;
 pub(crate) use routes::providers::load_discovered_models;

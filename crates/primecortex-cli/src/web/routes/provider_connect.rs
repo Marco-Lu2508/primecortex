@@ -98,7 +98,9 @@ pub(crate) async fn connect_provider(
         }
         cfg.save(dir).map_err(|e| store_err(&e))?;
         if requested_base.is_some() {
-            let actor = current_user_id(&state, &headers, peer_ip).await.unwrap_or_else(|| "-".to_owned());
+            let actor = current_user_id(&state, &headers, peer_ip)
+                .await
+                .unwrap_or_else(|| "-".to_owned());
             super::security::audit_web_event(&state, "provider_base_url_change", &actor, &body.id);
         }
         return Ok(Json(serde_json::json!({
@@ -131,7 +133,9 @@ pub(crate) async fn connect_provider(
         }
         cfg.save(dir).map_err(|e| store_err(&e))?;
         if requested_base.is_some() {
-            let actor = current_user_id(&state, &headers, peer_ip).await.unwrap_or_else(|| "-".to_owned());
+            let actor = current_user_id(&state, &headers, peer_ip)
+                .await
+                .unwrap_or_else(|| "-".to_owned());
             super::security::audit_web_event(&state, "provider_base_url_change", &actor, &body.id);
         }
         return Ok(Json(serde_json::json!({
@@ -169,7 +173,9 @@ pub(crate) async fn connect_provider(
         .map_err(|e| store_err(&e))?;
         cfg.save(dir).map_err(|e| store_err(&e))?;
         if requested_base.is_some() {
-            let actor = current_user_id(&state, &headers, peer_ip).await.unwrap_or_else(|| "-".to_owned());
+            let actor = current_user_id(&state, &headers, peer_ip)
+                .await
+                .unwrap_or_else(|| "-".to_owned());
             super::security::audit_web_event(&state, "provider_base_url_change", &actor, &body.id);
         }
         return Ok(Json(serde_json::json!({

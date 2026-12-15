@@ -31,15 +31,20 @@ impl IpRateLimiter {
     /// New empty limiter.
     #[must_use]
     pub fn new() -> Self {
-        Self { inner: Mutex::new(HashMap::new()) }
+        Self {
+            inner: Mutex::new(HashMap::new()),
+        }
     }
 
     /// Whether `key` is currently locked out.
     pub async fn is_locked(&self, key: &str) -> bool {
         let mut map = self.inner.lock().await;
         let now = Instant::now();
-        let Some(st) = map.get_mut(key) else { return false };
-        st.failures.retain(|t| now.duration_since(*t).as_secs() < FAILURE_WINDOW_SECS);
+        let Some(st) = map.get_mut(key) else {
+            return false;
+        };
+        st.failures
+            .retain(|t| now.duration_since(*t).as_secs() < FAILURE_WINDOW_SECS);
         if st.failures.is_empty() && st.locked_until.is_none_or(|u| u <= now) {
             map.remove(key);
             return false;
@@ -57,7 +62,8 @@ impl IpRateLimiter {
             locked_until: None,
             lock_strikes: 0,
         });
-        st.failures.retain(|t| now.duration_since(*t).as_secs() < FAILURE_WINDOW_SECS);
+        st.failures
+            .retain(|t| now.duration_since(*t).as_secs() < FAILURE_WINDOW_SECS);
         st.failures.push(now);
         if st.failures.len() >= 10 && st.locked_until.is_none_or(|u| u <= now) {
             let shift = st.lock_strikes.min(4);
@@ -161,5 +167,3 @@ pub(crate) async fn ws_ticket_handler(
         "expires_in_secs": WS_TICKET_TTL_SECS,
     })))
 }
-
-

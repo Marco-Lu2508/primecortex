@@ -10,19 +10,33 @@ fn base_state(token: Option<&str>) -> (Arc<WebState>, std::path::PathBuf) {
     let store = Arc::new(SessionStore::in_memory().expect("store"));
     let provider = Arc::new(primecortex_provider::fake::FakeProvider::text_only("ok"));
     let tools = Arc::new(ToolRegistry::new());
-    let runner: Arc<dyn TurnRunner> = Arc::new(AgentTurnRunner::new(provider, tools, Default::default()));
+    let runner: Arc<dyn TurnRunner> =
+        Arc::new(AgentTurnRunner::new(provider, tools, Default::default()));
     let state = Arc::new(
-        WebState::new(store, runner, "fake", "m", token.map(ToOwned::to_owned), tmp.to_string_lossy().into_owned())
-            .with_data_dir(tmp.clone()),
+        WebState::new(
+            store,
+            runner,
+            "fake",
+            "m",
+            token.map(ToOwned::to_owned),
+            tmp.to_string_lossy().into_owned(),
+        )
+        .with_data_dir(tmp.clone()),
     );
     (state, tmp)
 }
 
 async fn serve(state: Arc<WebState>) -> (String, tokio::task::AbortHandle) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
     let addr = listener.local_addr().expect("addr");
     let srv = tokio::spawn(async move {
-        let _ = axum::serve(listener, router(state).into_make_service_with_connect_info::<SocketAddr>()).await;
+        let _ = axum::serve(
+            listener,
+            router(state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
     });
     (format!("http://{addr}"), srv.abort_handle())
 }
@@ -45,11 +59,22 @@ async fn full_auto_requires_step_up_and_is_audited() {
     std::fs::create_dir_all(&tmp).expect("mkdir");
     let store = Arc::new(SessionStore::in_memory().expect("store"));
     let provider = Arc::new(primecortex_provider::fake::FakeProvider::text_only("ok"));
-    let runner: Arc<dyn TurnRunner> = Arc::new(AgentTurnRunner::new(provider, Arc::new(ToolRegistry::new()), Default::default()));
+    let runner: Arc<dyn TurnRunner> = Arc::new(AgentTurnRunner::new(
+        provider,
+        Arc::new(ToolRegistry::new()),
+        Default::default(),
+    ));
     let state = Arc::new(
-        WebState::new(store, runner, "fake", "m", Some("secret-tok".to_owned()), tmp.to_string_lossy().into_owned())
-            .with_data_dir(tmp.clone())
-            .with_auth(Arc::new(mgr)),
+        WebState::new(
+            store,
+            runner,
+            "fake",
+            "m",
+            Some("secret-tok".to_owned()),
+            tmp.to_string_lossy().into_owned(),
+        )
+        .with_data_dir(tmp.clone())
+        .with_auth(Arc::new(mgr)),
     );
     let (base, abort) = serve(Arc::clone(&state)).await;
     let client = reqwest::Client::new();
@@ -62,7 +87,11 @@ async fn full_auto_requires_step_up_and_is_audited() {
         .send()
         .await
         .expect("send");
-    assert_eq!(denied.status(), 403, "full_auto without step-up must be 403");
+    assert_eq!(
+        denied.status(),
+        403,
+        "full_auto without step-up must be 403"
+    );
     assert_eq!(state.approvals.mode(), ApprovalMode::Ask);
 
     // The mode can no longer be smuggled through the chat body.
@@ -77,7 +106,11 @@ async fn full_auto_requires_step_up_and_is_audited() {
         .expect("chat");
     assert_eq!(chat.status(), 200);
     let _ = chat.text().await;
-    assert_eq!(state.approvals.mode(), ApprovalMode::Ask, "chat body must not set the mode");
+    assert_eq!(
+        state.approvals.mode(),
+        ApprovalMode::Ask,
+        "chat body must not set the mode"
+    );
 
     // Step-up with the password, then full_auto is accepted.
     let step = client
@@ -87,7 +120,12 @@ async fn full_auto_requires_step_up_and_is_audited() {
         .send()
         .await
         .expect("step-up");
-    assert_eq!(step.status(), 200, "step-up: {}", step.text().await.unwrap_or_default());
+    assert_eq!(
+        step.status(),
+        200,
+        "step-up: {}",
+        step.text().await.unwrap_or_default()
+    );
     let ok = client
         .post(format!("{base}/api/approval-mode"))
         .bearer_auth("secret-tok")
@@ -97,7 +135,11 @@ async fn full_auto_requires_step_up_and_is_audited() {
         .expect("send");
     assert_eq!(ok.status(), 200);
     assert_eq!(state.approvals.mode(), ApprovalMode::FullAuto);
-    assert!(read_audit(&tmp).contains("approval_mode_full_auto"), "audit: {}", read_audit(&tmp));
+    assert!(
+        read_audit(&tmp).contains("approval_mode_full_auto"),
+        "audit: {}",
+        read_audit(&tmp)
+    );
 
     // Operator env is the other accepted path (fresh state, no step-up).
     unsafe { std::env::set_var("PRIMECORTEX_ALLOW_FULL_AUTO", "1") };
@@ -180,15 +222,21 @@ async fn webhook_fail_closed_and_timestamp_window() {
     let tmp = std::env::temp_dir().join(format!("pc-web-sec-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&tmp).expect("mkdir");
     let store = Arc::new(SessionStore::in_memory().expect("store"));
-    let provider = Arc::new(primecortex_provider::fake::FakeProvider::text_only("hook-ok"));
+    let provider = Arc::new(primecortex_provider::fake::FakeProvider::text_only(
+        "hook-ok",
+    ));
     let tools = Arc::new(ToolRegistry::new());
-    let runner: Arc<dyn TurnRunner> = Arc::new(AgentTurnRunner::new(provider, tools, Default::default()));
+    let runner: Arc<dyn TurnRunner> =
+        Arc::new(AgentTurnRunner::new(provider, tools, Default::default()));
     let routines = Arc::new(RoutineStore::in_memory());
     routines
         .upsert(RoutineSpec {
             id: "open-hook".into(),
             name: "Open".into(),
-            trigger: RoutineTrigger::Webhook { secret_env: None, event: "*".into() },
+            trigger: RoutineTrigger::Webhook {
+                secret_env: None,
+                event: "*".into(),
+            },
             legacy_signature: false,
             prompt: "Handle {{payload}}".into(),
             cwd: Some("/tmp".into()),
@@ -222,8 +270,17 @@ async fn webhook_fail_closed_and_timestamp_window() {
     let client = reqwest::Client::new();
 
     // Neither secret nor token configured -> 503 (was: unauthenticated turn).
-    let open = client.post(format!("{base}/api/webhooks/open-hook")).body("{}").send().await.expect("send");
-    assert_eq!(open.status(), 503, "webhook without secret/token must be 503");
+    let open = client
+        .post(format!("{base}/api/webhooks/open-hook"))
+        .body("{}")
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(
+        open.status(),
+        503,
+        "webhook without secret/token must be 503"
+    );
 
     unsafe { std::env::set_var("PC_TEST_HOOK_SECRET", "hook-secret-1") };
     let body = r#"{"ref":"main"}"#;
@@ -264,7 +321,11 @@ async fn webhook_fail_closed_and_timestamp_window() {
         .await
         .expect("send");
     unsafe { std::env::remove_var("PC_TEST_HOOK_SECRET") };
-    assert_eq!(legacy.status(), 401, "body-only signature must need the legacy flag");
+    assert_eq!(
+        legacy.status(),
+        401,
+        "body-only signature must need the legacy flag"
+    );
     abort.abort();
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -276,7 +337,9 @@ async fn webhook_legacy_routine_accepts_body_only_signature() {
     let tmp = std::env::temp_dir().join(format!("pc-web-sec-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&tmp).expect("mkdir");
     let store = Arc::new(SessionStore::in_memory().expect("store"));
-    let provider = Arc::new(primecortex_provider::fake::FakeProvider::text_only("hook-ok"));
+    let provider = Arc::new(primecortex_provider::fake::FakeProvider::text_only(
+        "hook-ok",
+    ));
     let runner: Arc<dyn TurnRunner> = Arc::new(AgentTurnRunner::new(
         provider,
         Arc::new(ToolRegistry::new()),
@@ -317,7 +380,11 @@ async fn webhook_legacy_routine_accepts_body_only_signature() {
         .await
         .expect("send");
     unsafe { std::env::remove_var("PC_TEST_HOOK_SECRET") };
-    assert_eq!(res.status(), 200, "legacy body-only signature must pass for legacy routine");
+    assert_eq!(
+        res.status(),
+        200,
+        "legacy body-only signature must pass for legacy routine"
+    );
     abort.abort();
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -328,9 +395,7 @@ async fn webhook_legacy_routine_accepts_body_only_signature() {
 async fn team_peer_token_cannot_ingest_other_peers_entry() {
     let tmp = std::env::temp_dir().join(format!("pc-web-sec-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&tmp).expect("mkdir");
-    let ts = Arc::new(
-        primecortex_vault::TeamSyncStore::open(&tmp, None).expect("team store"),
-    );
+    let ts = Arc::new(primecortex_vault::TeamSyncStore::open(&tmp, None).expect("team store"));
     ts.update_peer_tokens(vec![primecortex_vault::PeerToken {
         token: "peer-tok-a".to_owned(),
         author: "alice".to_owned(),
@@ -387,7 +452,11 @@ async fn team_peer_token_cannot_ingest_other_peers_entry() {
         .send()
         .await
         .expect("send");
-    assert_eq!(forged.status(), 400, "foreign-authored entry must be rejected");
+    assert_eq!(
+        forged.status(),
+        400,
+        "foreign-authored entry must be rejected"
+    );
 
     // Alice's own entry under her token -> accepted.
     let own = client
@@ -397,7 +466,12 @@ async fn team_peer_token_cannot_ingest_other_peers_entry() {
         .send()
         .await
         .expect("send");
-    assert_eq!(own.status(), 200, "own entry must pass: {}", own.text().await.unwrap_or_default());
+    assert_eq!(
+        own.status(),
+        200,
+        "own entry must pass: {}",
+        own.text().await.unwrap_or_default()
+    );
 
     // Unknown token -> 401 (authenticate_token None).
     let bad = client

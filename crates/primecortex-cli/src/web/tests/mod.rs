@@ -28,7 +28,6 @@ pub(super) fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-
 #[tokio::test]
 async fn fake_provider_collects_text() {
     let p = primecortex_provider::fake::FakeProvider::text_only("ready");
