@@ -10,14 +10,16 @@
 //! - **Azure AI Model Inference / MaaS** (`DeepSeek-*`, `Llama-*`, `Mistral-*`, `Grok-*`, `Phi-*`,
 //!   `Cohere-*`, `Qwen-*`) via `/models/chat/completions?api-version=2024-05-01-preview`
 
-use crate::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper, retry};
+use crate::effort::{anthropic_thinking, openai_effort, parse_effort, responses_effort};
+use crate::http_client::{ClientSlot, with_idle_timeout};
+use crate::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper};
 use crate::sse::{SseFrame, sse_frames};
+use crate::wire_error::{ProviderHttpError, retry_http, status_error_internal};
 use crate::{CompletionRequest, Provider, ProviderEvent, ToolCallRequest};
 use async_trait::async_trait;
 use futures::stream::Stream;
 use futures::{StreamExt, TryStreamExt};
 use primecortex_types::{ContentPart, Message, PrimeCortexError, Result, Role};
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::pin::Pin;
@@ -32,12 +34,27 @@ pub const DEFAULT_AZURE_INFERENCE_API_VERSION: &str = "2024-05-01-preview";
 const AZURE_ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// Authentication method for Azure AI Foundry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AzureAuth {
     /// Static Azure Foundry / OpenAI key (`api-key`, or `x-api-key` on Anthropic wire).
     ApiKey(String),
     /// Microsoft Entra ID OAuth2 token (`Authorization: Bearer <token>`).
     EntraBearer(String),
+}
+
+impl std::fmt::Debug for AzureAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ApiKey(key) => f
+                .debug_tuple("ApiKey")
+                .field(&crate::redacted_debug(key))
+                .finish(),
+            Self::EntraBearer(token) => f
+                .debug_tuple("EntraBearer")
+                .field(&crate::redacted_debug(token))
+                .finish(),
+        }
+    }
 }
 
 impl AzureAuth {
@@ -148,7 +165,7 @@ fn is_nextgen_openai_model(bare: &str) -> bool {
 }
 
 /// Configuration for [`AzureFoundryProvider`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AzureFoundryConfig {
     /// Base resource endpoint (e.g. `https://my-resource.services.ai.azure.com` or `https://my-res.openai.azure.com`).
     pub endpoint: String,
@@ -162,6 +179,19 @@ pub struct AzureFoundryConfig {
     pub wire: AzureFoundryWire,
     /// Retry / timeout settings.
     pub retry: RetryConfig,
+}
+
+impl std::fmt::Debug for AzureFoundryConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AzureFoundryConfig")
+            .field("endpoint", &self.endpoint)
+            .field("deployment", &self.deployment)
+            .field("api_version", &self.api_version)
+            .field("auth", &self.auth)
+            .field("wire", &self.wire)
+            .field("retry", &self.retry)
+            .finish()
+    }
 }
 
 impl AzureFoundryConfig {
@@ -226,7 +256,7 @@ impl AzureFoundryConfig {
 /// Native Azure AI Foundry streaming provider.
 pub struct AzureFoundryProvider {
     cfg: AzureFoundryConfig,
-    client: Client,
+    client: ClientSlot,
     sleeper: Arc<dyn Sleeper>,
     jitter: Arc<dyn JitterSource>,
 }
@@ -243,20 +273,16 @@ impl AzureFoundryProvider {
         sleeper: Arc<dyn Sleeper>,
         jitter: Arc<dyn JitterSource>,
     ) -> Self {
-        let mut b = Client::builder();
-        if let Some(t) = cfg.retry.request_timeout {
-            b = b.timeout(t);
-        }
+        let client = ClientSlot::from_retry_config(&cfg.retry);
         Self {
             cfg,
-            client: b.build().unwrap_or_else(|_| Client::new()),
+            client,
             sleeper,
             jitter,
         }
     }
 
-    #[must_use]
-    pub fn build_body(&self, req: &CompletionRequest) -> serde_json::Value {
+    pub fn build_body(&self, req: &CompletionRequest) -> Result<serde_json::Value> {
         match self.cfg.wire {
             AzureFoundryWire::ChatCompletions | AzureFoundryWire::ModelInference => {
                 self.build_chat_body(req)
@@ -266,7 +292,7 @@ impl AzureFoundryProvider {
         }
     }
 
-    fn build_chat_body(&self, req: &CompletionRequest) -> serde_json::Value {
+    fn build_chat_body(&self, req: &CompletionRequest) -> Result<serde_json::Value> {
         let mut messages = Vec::new();
         if !req.system.is_empty() {
             messages.push(serde_json::json!({ "role": "system", "content": req.system }));
@@ -297,11 +323,8 @@ impl AzureFoundryProvider {
                 .collect();
             body["tools"] = serde_json::json!(tools);
         }
-        if !req.reasoning_effort.is_empty()
-            && req.reasoning_effort != "none"
-            && req.reasoning_effort != "off"
-        {
-            body["reasoning_effort"] = serde_json::json!(req.reasoning_effort);
+        if let Some(level) = parse_effort(&req.reasoning_effort)? {
+            body["reasoning_effort"] = serde_json::json!(openai_effort(level));
         }
         if let Some(max) = req.max_tokens {
             if self.cfg.wire == AzureFoundryWire::ModelInference {
@@ -310,10 +333,10 @@ impl AzureFoundryProvider {
                 body["max_completion_tokens"] = serde_json::json!(max);
             }
         }
-        body
+        Ok(body)
     }
 
-    fn build_responses_body(&self, req: &CompletionRequest) -> serde_json::Value {
+    fn build_responses_body(&self, req: &CompletionRequest) -> Result<serde_json::Value> {
         let mut input = Vec::new();
         for m in &req.messages {
             input.extend(msg_to_responses_input(m));
@@ -341,22 +364,19 @@ impl AzureFoundryProvider {
                 .collect();
             body["tools"] = serde_json::json!(tools);
         }
-        if !req.reasoning_effort.is_empty()
-            && req.reasoning_effort != "none"
-            && req.reasoning_effort != "off"
-        {
+        if let Some(level) = parse_effort(&req.reasoning_effort)? {
             body["reasoning"] = serde_json::json!({
-                "effort": req.reasoning_effort,
+                "effort": responses_effort(level),
                 "summary": "auto",
             });
         }
         if let Some(max) = req.max_tokens {
             body["max_output_tokens"] = serde_json::json!(max);
         }
-        body
+        Ok(body)
     }
 
-    fn build_anthropic_body(&self, req: &CompletionRequest) -> serde_json::Value {
+    fn build_anthropic_body(&self, req: &CompletionRequest) -> Result<serde_json::Value> {
         let mut messages = Vec::new();
         for m in &req.messages {
             if let Some(w) = msg_to_anthropic(m) {
@@ -369,7 +389,13 @@ impl AzureFoundryProvider {
             .trim()
             .strip_prefix("anthropic/")
             .unwrap_or(self.cfg.deployment.trim());
-        let max_tokens = req.max_tokens.unwrap_or(8192);
+        // D1/D4: shared anthropic table, max raised/clamped.
+        let thinking = parse_effort(&req.reasoning_effort)?
+            .and_then(|level| anthropic_thinking(level, req.max_tokens, 8192));
+        let max_tokens = thinking.map_or_else(
+            || req.max_tokens.unwrap_or(8192),
+            |(max, _budget)| max,
+        );
         let mut body = serde_json::json!({
             "model": short_model,
             "messages": messages,
@@ -393,16 +419,66 @@ impl AzureFoundryProvider {
                 .collect();
             body["tools"] = serde_json::json!(tools);
         }
-        if let Some(budget) = anthropic_thinking_budget(&req.reasoning_effort) {
-            let capped = budget.min(max_tokens.saturating_sub(1024).max(1024));
-            if max_tokens > capped {
-                body["thinking"] = serde_json::json!({
-                    "type": "enabled",
-                    "budget_tokens": capped,
-                });
-            }
+        if let Some((_max, budget)) = thinking {
+            body["thinking"] = serde_json::json!({
+                "type": "enabled",
+                "budget_tokens": budget,
+            });
         }
-        body
+        Ok(body)
+    }
+
+    /// One Azure HTTP attempt with wire-appropriate auth headers;
+    /// non-2xx maps to [`ProviderHttpError`] (Retry-After kept, D6).
+    async fn post_once(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+    ) -> std::result::Result<reqwest::Response, ProviderHttpError> {
+        let client = self
+            .client
+            .clone_client()
+            .map_err(|e| ProviderHttpError::new(None, e.to_string()))?;
+        let wire = self.cfg.wire;
+        let mut rb = client
+            .post(url)
+            .header("Content-Type", "application/json")
+            .json(body);
+        if wire == AzureFoundryWire::AnthropicMessages {
+            rb = rb.header("anthropic-version", AZURE_ANTHROPIC_VERSION);
+            rb = match &self.cfg.auth {
+                AzureAuth::ApiKey(k) => rb.header("x-api-key", k).header("api-key", k),
+                AzureAuth::EntraBearer(tok) => rb.bearer_auth(tok),
+            };
+        } else {
+            rb = match &self.cfg.auth {
+                AzureAuth::ApiKey(k) => rb.header("api-key", k),
+                AzureAuth::EntraBearer(tok) => rb.bearer_auth(tok),
+            };
+        }
+        let send = rb.send();
+        let resp = match self.cfg.retry.request_timeout {
+            Some(timeout) => match tokio::time::timeout(timeout, send).await {
+                Ok(r) => r,
+                Err(_) => {
+                    return Err(ProviderHttpError::new(
+                        None,
+                        format!("request timed out after {timeout:?}"),
+                    ));
+                }
+            },
+            None => send.await,
+        }
+        .map_err(|e| ProviderHttpError {
+            status: e.status().map(|s| s.as_u16()),
+            message: format!("Azure Foundry: {e}"),
+            retry_after: None,
+        })?;
+        if resp.status().is_success() {
+            Ok(resp)
+        } else {
+            Err(status_error_internal(resp, "azure-foundry").await)
+        }
     }
 }
 
@@ -437,15 +513,40 @@ impl Provider for AzureFoundryProvider {
             format!("{root}/models?api-version=2024-05-01-preview"),
         ];
         let mut found: Vec<crate::ModelInfo> = Vec::new();
+        // D19: surface per-endpoint failures instead of swallowing
+        // them — if nothing lists, the caller sees WHY (status /
+        // transport), not a bare Unsupported.
+        let mut last_error: Option<String> = None;
+        let client = self.client.clone_client()?;
         for url in &urls {
-            let mut req = self.client.get(url);
+            let mut req = client.get(url);
             match &self.cfg.auth {
                 AzureAuth::ApiKey(k) => req = req.header("api-key", k),
                 AzureAuth::EntraBearer(t) => req = req.bearer_auth(t),
             }
-            if let Ok(resp) = req.send().await
-                && resp.status().is_success()
-                && let Ok(v) = resp.json::<serde_json::Value>().await
+            let resp = match req.send().await {
+                Ok(resp) => resp,
+                Err(e) => {
+                    last_error = Some(format!("{url}: {e}"));
+                    continue;
+                }
+            };
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let snippet = resp.text().await.unwrap_or_default();
+                last_error = Some(format!(
+                    "{url} returned {status}: {}",
+                    snippet.chars().take(200).collect::<String>()
+                ));
+                continue;
+            }
+            let v: serde_json::Value = match resp.json().await {
+                Ok(v) => v,
+                Err(e) => {
+                    last_error = Some(format!("{url}: invalid json: {e}"));
+                    continue;
+                }
+            };
             {
                 let items = v
                     .get("data")
@@ -479,9 +580,14 @@ impl Provider for AzureFoundryProvider {
             }
         }
         if found.is_empty() {
-            return Err(PrimeCortexError::Unsupported(
-                "no live deployments returned by Azure Foundry endpoint".into(),
-            ));
+            return Err(match last_error {
+                Some(detail) => PrimeCortexError::Provider(format!(
+                    "azure-foundry list_models failed: {detail}"
+                )),
+                None => PrimeCortexError::Unsupported(
+                    "no live deployments returned by Azure Foundry endpoint".into(),
+                ),
+            });
         }
         Ok(found)
     }
@@ -491,58 +597,20 @@ impl Provider for AzureFoundryProvider {
         req: CompletionRequest,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ProviderEvent>> + Send>>> {
         let url = self.cfg.request_url();
-        let body = self.build_body(&req);
-        let client = self.client.clone();
-        let auth = self.cfg.auth.clone();
+        let body = self.build_body(&req)?;
         let wire = self.cfg.wire;
 
-        let resp = retry(&self.cfg.retry, &self.sleeper, &self.jitter, |_| {
-            let client = client.clone();
+        let resp = retry_http(&self.cfg.retry, &self.sleeper, &self.jitter, |_attempt| {
             let url = url.clone();
             let body = body.clone();
-            let auth = auth.clone();
-            async move {
-                let mut rb = client
-                    .post(&url)
-                    .header("Content-Type", "application/json")
-                    .json(&body);
-                if wire == AzureFoundryWire::AnthropicMessages {
-                    rb = rb.header("anthropic-version", AZURE_ANTHROPIC_VERSION);
-                    rb = match auth {
-                        AzureAuth::ApiKey(k) => rb.header("x-api-key", &k).header("api-key", k),
-                        AzureAuth::EntraBearer(tok) => rb.bearer_auth(tok),
-                    };
-                } else {
-                    rb = match auth {
-                        AzureAuth::ApiKey(k) => rb.header("api-key", k),
-                        AzureAuth::EntraBearer(tok) => rb.bearer_auth(tok),
-                    };
-                }
-                let r = rb
-                    .send()
-                    .await
-                    .map_err(|e| PrimeCortexError::Provider(format!("Azure Foundry: {e}")))?;
-                let status = r.status();
-                if !status.is_success() {
-                    let snippet = r.text().await.unwrap_or_default();
-                    return Err(PrimeCortexError::ProviderDetailed {
-                        status: Some(status.as_u16()),
-                        message: format!(
-                            "azure-foundry HTTP {}: {}",
-                            status.as_u16(),
-                            snippet.chars().take(400).collect::<String>()
-                        ),
-                    });
-                }
-                Ok(r)
-            }
+            async move { self.post_once(&url, &body).await }
         })
         .await?;
 
         let bytes = resp
             .bytes_stream()
             .map_err(|e| format!("Azure stream: {e}"));
-        let frames = sse_frames(bytes);
+        let frames = sse_frames(with_idle_timeout(bytes, self.cfg.retry.idle_timeout));
         let state = AzureStreamState::new(wire);
         let stream = futures::stream::unfold(
             (frames, state, VecDeque::<ProviderEvent>::new(), false),
@@ -592,6 +660,8 @@ struct AzureStreamState {
     completion_tokens: Option<u32>,
     finish_reason: String,
     done_emitted: bool,
+    /// A wire terminal event was seen; `Done` requires one (D2).
+    terminal_seen: bool,
 }
 
 impl AzureStreamState {
@@ -604,12 +674,17 @@ impl AzureStreamState {
             completion_tokens: None,
             finish_reason: "stop".to_owned(),
             done_emitted: false,
+            terminal_seen: false,
         }
     }
 
     fn ingest(&mut self, frame: &SseFrame, out: &mut VecDeque<ProviderEvent>) {
         let data = frame.data.trim();
-        if data.is_empty() || data == "[DONE]" {
+        if data.is_empty() {
+            return;
+        }
+        if data == "[DONE]" {
+            self.terminal_seen = true;
             return;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
@@ -629,7 +704,8 @@ impl AzureStreamState {
                     .pointer("/choices/0/finish_reason")
                     .and_then(|x| x.as_str())
                 {
-                    self.finish_reason = fr.to_owned();
+                    self.finish_reason = crate::canonical_finish_reason(fr);
+                    self.terminal_seen = true;
                 }
                 if let Some(delta) = v.pointer("/choices/0/delta") {
                     if let Some(r) = delta
@@ -696,9 +772,8 @@ impl AzureStreamState {
                         let raw_args = item
                             .get("arguments")
                             .and_then(|x| x.as_str())
-                            .unwrap_or("{}");
-                        let arguments = serde_json::from_str(raw_args)
-                            .unwrap_or_else(|_| serde_json::json!({}));
+                            .unwrap_or("");
+                        let arguments = crate::parse_tool_arguments(raw_args);
                         out.push_back(ProviderEvent::ToolCall(ToolCallRequest {
                             id,
                             name: name.to_owned(),
@@ -707,6 +782,8 @@ impl AzureStreamState {
                     }
                 }
                 Some("response.completed") => {
+                    self.terminal_seen = true;
+                    self.finish_reason = crate::canonical_finish_reason("completed");
                     if let Some(u) = v.pointer("/response/usage") {
                         if let Some(p) = u.get("input_tokens").and_then(|x| x.as_u64()) {
                             self.prompt_tokens = u32::try_from(p).ok();
@@ -766,6 +843,18 @@ impl AzureStreamState {
                                     out.push_back(ProviderEvent::ThinkingDelta(t.to_owned()));
                                 }
                             }
+                            Some("signature_delta") => {
+                                if let Some(sig) = delta
+                                    .get("signature")
+                                    .and_then(|x| x.as_str())
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    out.push_back(ProviderEvent::ThoughtSignature {
+                                        signature: sig.to_owned(),
+                                        tool_call_id: None,
+                                    });
+                                }
+                            }
                             Some("input_json_delta") => {
                                 if let Some(frag) =
                                     delta.get("partial_json").and_then(|x| x.as_str())
@@ -783,8 +872,7 @@ impl AzureStreamState {
                     if let Some(tc) = self.anthropic_tools.remove(&idx)
                         && !tc.name.is_empty()
                     {
-                        let arguments = serde_json::from_str(&tc.args)
-                            .unwrap_or_else(|_| serde_json::json!({}));
+                        let arguments = crate::parse_tool_arguments(&tc.args);
                         out.push_back(ProviderEvent::ToolCall(ToolCallRequest {
                             id: tc.id,
                             name: tc.name,
@@ -794,11 +882,15 @@ impl AzureStreamState {
                 }
                 Some("message_delta") => {
                     if let Some(fr) = v.pointer("/delta/stop_reason").and_then(|x| x.as_str()) {
-                        self.finish_reason = fr.to_owned();
+                        self.finish_reason = crate::canonical_finish_reason(fr);
+                        self.terminal_seen = true;
                     }
                     if let Some(c) = v.pointer("/usage/output_tokens").and_then(|x| x.as_u64()) {
                         self.completion_tokens = u32::try_from(c).ok();
                     }
+                }
+                Some("message_stop") => {
+                    self.terminal_seen = true;
                 }
                 _ => {}
             },
@@ -817,8 +909,7 @@ impl AzureStreamState {
                 } else {
                     tc.id
                 };
-                let arguments =
-                    serde_json::from_str(&tc.args).unwrap_or_else(|_| serde_json::json!({}));
+                let arguments = crate::parse_tool_arguments(&tc.args);
                 out.push_back(ProviderEvent::ToolCall(ToolCallRequest {
                     id,
                     name: tc.name,
@@ -828,8 +919,7 @@ impl AzureStreamState {
         }
         for (_, tc) in std::mem::take(&mut self.anthropic_tools) {
             if !tc.name.is_empty() {
-                let arguments =
-                    serde_json::from_str(&tc.args).unwrap_or_else(|_| serde_json::json!({}));
+                let arguments = crate::parse_tool_arguments(&tc.args);
                 out.push_back(ProviderEvent::ToolCall(ToolCallRequest {
                     id: tc.id,
                     name: tc.name,
@@ -837,21 +927,14 @@ impl AzureStreamState {
                 }));
             }
         }
-        out.push_back(ProviderEvent::Done {
-            finish_reason: self.finish_reason.clone(),
-            prompt_tokens: self.prompt_tokens,
-            completion_tokens: self.completion_tokens,
-        });
-    }
-}
-
-fn anthropic_thinking_budget(effort: &str) -> Option<u32> {
-    match effort.trim().to_ascii_lowercase().as_str() {
-        "minimal" | "low" => Some(1024),
-        "medium" => Some(4096),
-        "high" => Some(8192),
-        "xhigh" | "max" => Some(16384),
-        _ => None,
+        // D2: no Done without a terminal event.
+        if self.terminal_seen {
+            out.push_back(ProviderEvent::Done {
+                finish_reason: self.finish_reason.clone(),
+                prompt_tokens: self.prompt_tokens,
+                completion_tokens: self.completion_tokens,
+            });
+        }
     }
 }
 
@@ -1004,6 +1087,7 @@ fn msg_to_anthropic(m: &Message) -> Option<serde_json::Value> {
         Role::System => return None,
     };
     let mut blocks = Vec::new();
+    let mut unsigned_thinking: Vec<usize> = Vec::new();
     for p in &m.content {
         match p {
             ContentPart::Text { text } if !text.is_empty() => {
@@ -1059,8 +1143,41 @@ fn msg_to_anthropic(m: &Message) -> Option<serde_json::Value> {
                     "is_error": is_error,
                 }));
             }
+            ContentPart::Thinking { text } => {
+                if !text.is_empty() {
+                    unsigned_thinking.push(blocks.len());
+                    blocks.push(serde_json::json!({ "type": "thinking", "thinking": text }));
+                }
+            }
+            ContentPart::ThoughtSignature { signature, .. } => {
+                if signature.is_empty() {
+                    continue;
+                }
+                match unsigned_thinking.pop() {
+                    Some(pos) => {
+                        blocks[pos]["signature"] = serde_json::json!(signature);
+                    }
+                    None => {
+                        blocks.push(serde_json::json!({
+                            "type": "thinking",
+                            "thinking": "",
+                            "signature": signature,
+                        }));
+                    }
+                }
+            }
             _ => {}
         }
+    }
+    if !unsigned_thinking.is_empty() {
+        let drop: std::collections::HashSet<usize> =
+            unsigned_thinking.iter().copied().collect();
+        blocks = blocks
+            .into_iter()
+            .enumerate()
+            .filter(|(idx, _)| !drop.contains(idx))
+            .map(|(_, block)| block)
+            .collect();
     }
     (!blocks.is_empty()).then(|| serde_json::json!({ "role": role, "content": blocks }))
 }
@@ -1297,5 +1414,67 @@ mod tests {
         assert_eq!(tools4[0].name, "shell");
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn eof_without_terminal_emits_no_done_and_args_are_marked() {
+        // D2 + D8 regression on the chat wire.
+        let mut st = AzureStreamState::new(AzureFoundryWire::ChatCompletions);
+        let mut out = VecDeque::new();
+        let payload = serde_json::json!({
+            "choices": [{
+                "delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "c1",
+                    "function": {"name": "shell", "arguments": "{\"cmd\":"}
+                }]},
+                "finish_reason": null,
+            }]
+        })
+        .to_string();
+        st.ingest(
+            &SseFrame {
+                event: None,
+                data: payload,
+            },
+            &mut out,
+        );
+        st.flush(&mut out);
+        assert!(
+            !out.iter().any(|e| matches!(e, ProviderEvent::Done { .. })),
+            "no Done without terminal event: {out:?}"
+        );
+        let call = out.iter().find_map(|e| match e {
+            ProviderEvent::ToolCall(c) => Some(c.clone()),
+            _ => None,
+        });
+        let call = call.expect("tool call flushed");
+        assert_eq!(
+            crate::malformed_arguments_detail(&call.arguments).as_deref(),
+            Some("{\"cmd\":")
+        );
+    }
+
+    #[test]
+    fn finish_reason_canonicalized_and_debug_redacts_auth() {
+        let mut st = AzureStreamState::new(AzureFoundryWire::ChatCompletions);
+        let mut out = VecDeque::new();
+        st.ingest(
+            &SseFrame {
+                event: None,
+                data: r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#.to_owned(),
+            },
+            &mut out,
+        );
+        st.flush(&mut out);
+        assert!(out.iter().any(|e| matches!(
+            e,
+            ProviderEvent::Done { finish_reason, .. } if finish_reason == "tool_calls"
+        )));
+        let secret = "azure-secret-key-31337";
+        let dbg = format!("{:?}", AzureAuth::ApiKey(secret.to_owned()));
+        assert!(!dbg.contains(secret), "{dbg}");
+        let dbg = format!("{:?}", AzureAuth::EntraBearer("entra-secret-222".into()));
+        assert!(!dbg.contains("entra-secret-222"), "{dbg}");
     }
 }
