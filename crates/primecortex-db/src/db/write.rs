@@ -129,6 +129,7 @@ impl Db {
                 group_new_tables,
                 next_table_id,
                 own_overlay: BTreeMap::new(),
+                table_cache: None,
                 ops: Vec::new(),
                 new_tables: Vec::new(),
                 index_maintainer: inner.index_maintainer.clone(),

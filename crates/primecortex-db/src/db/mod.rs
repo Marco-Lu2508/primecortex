@@ -73,12 +73,62 @@ pub struct PreparedFrame {
     pub completed: Option<std::sync::mpsc::Sender<std::result::Result<(), String>>>,
 }
 
+/// Fast non-cryptographic hasher (FxHash-style multiply-xor over
+/// 8-byte chunks) for the short-lived transaction overlay maps.
+/// Overlays are per-transaction scratch space keyed by the
+/// caller's own keys and are discarded at commit: worst case for
+/// adversarial keys is a slower single transaction, never wrong
+/// results (the map still resolves collisions by equality).
+/// SipHash measured ~2x the hashing cost on bulk overlays.
+/// Public only because [`OverlayMap`] names it in its type.
+#[derive(Default)]
+pub struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    fn finish(&self) -> u64 {
+        // SplitMix64-style avalanche: the multiply-xor core alone
+        // leaves sequential keys (differing only in trailing
+        // bytes) clustered in the low bits hashbrown indexes by
+        // (measured 30x bulk slowdown on `k%08d` keys without
+        // this). Three multiply-xors restore full-bit spread.
+        let mut hash = self.0;
+        hash ^= hash >> 33;
+        hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        hash ^= hash >> 33;
+        hash = hash.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        hash ^= hash >> 33;
+        hash
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+        let mut hash = self.0;
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            hash = (hash.rotate_left(5) ^ u64::from_le_bytes(*chunk)).wrapping_mul(SEED);
+        }
+        if !remainder.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..remainder.len()].copy_from_slice(remainder);
+            hash = (hash.rotate_left(5) ^ u64::from_le_bytes(tail)).wrapping_mul(SEED);
+        }
+        self.0 = hash;
+    }
+}
+
+/// Hash map with [`FastHasher`] (transaction overlays only; see
+/// the hasher doc for the threat-model note).
+pub(crate) type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
+
 /// Visible unapplied writes for queued generations, grouped by
 /// table: `table_id -> key -> (generation, value)`. Per-table
 /// inner maps let transaction reads probe with a borrowed key
 /// slice (no owned-key allocation per lookup); hash maps keep
 /// bulk-transaction overlay inserts O(1) instead of tree descents.
-pub type OverlayMap = BTreeMap<u64, HashMap<Vec<u8>, (u64, Option<Vec<u8>>)>>;
+pub type OverlayMap = BTreeMap<
+    u64,
+    HashMap<Vec<u8>, (u64, Option<Vec<u8>>), std::hash::BuildHasherDefault<FastHasher>>,
+>;
 
 /// In-flight group-commit accumulation (writers encode under this lock).
 #[derive(Debug)]
@@ -837,5 +887,34 @@ impl Db {
     #[must_use]
     pub fn repaired_bytes(&self) -> u64 {
         self.shared.repaired_bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
+
+    use super::FastHasher;
+
+    /// Regression pin (T1G): sequential keys must spread across
+    /// hashbrown's low-bit bucket index. The un-avalanched
+    /// multiply-xor core clustered `k%08d` keys catastrophically
+    /// (measured 30x bulk slowdown); `finish()` must avalanche.
+    #[test]
+    fn fast_hasher_spreads_sequential_keys() {
+        let hasher = BuildHasherDefault::<FastHasher>::default();
+        let mut buckets = HashSet::new();
+        for i in 0..100_000u64 {
+            let key = format!("k{i:08}").into_bytes();
+            let mut h = hasher.build_hasher();
+            key.hash(&mut h);
+            buckets.insert(h.finish() & 0x1F_FFFF);
+        }
+        assert!(
+            buckets.len() > 90_000,
+            "only {} distinct low-21 buckets",
+            buckets.len()
+        );
     }
 }

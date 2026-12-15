@@ -1,11 +1,11 @@
 //! Transaction closure handle: reads see own writes, queued
 //! generations, then applied state.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
-use super::{DbShared, FrameOp, OverlayMap, validate_table_name};
+use super::{DbShared, FastMap, FrameOp, OverlayMap, validate_table_name};
 use crate::codec::frame::Op;
 use crate::error::{Error, Result};
 use crate::maintainer::IndexMaintainer;
@@ -20,7 +20,11 @@ pub struct Tx<'a> {
     pub(crate) group_overlay: &'a OverlayMap,
     pub(crate) group_new_tables: &'a [(u64, String, u64)],
     pub(crate) next_table_id: &'a mut u64,
-    pub(crate) own_overlay: BTreeMap<u64, HashMap<Vec<u8>, Option<Vec<u8>>>>,
+    pub(crate) own_overlay: BTreeMap<u64, FastMap<Vec<u8>, Option<Vec<u8>>>>,
+    /// Last table resolved by `ensure_table` (name -> id): bulk
+    /// closures put to one table repeatedly, and name->id is
+    /// immutable within a transaction, so the cache is exact.
+    pub(crate) table_cache: Option<(String, u64)>,
     pub(crate) ops: Vec<FrameOp>,
     pub(crate) new_tables: Vec<(u64, String)>,
     pub(crate) index_maintainer: Arc<IndexMaintainer>,
@@ -46,13 +50,22 @@ impl<'a> Tx<'a> {
     /// Resolve or create `table`; a created table is registered in the
     /// same frame (`__tables` put) as its first write.
     pub fn ensure_table(&mut self, table: &str) -> Result<u64> {
-        validate_table_name(table)?;
-        if let Some(id) = self.resolve(table) {
-            return Ok(id);
+        if let Some((name, id)) = &self.table_cache
+            && name == table
+        {
+            return Ok(*id);
         }
-        let id = *self.next_table_id;
-        *self.next_table_id += 1;
-        self.new_tables.push((id, table.to_string()));
+        validate_table_name(table)?;
+        let id = match self.resolve(table) {
+            Some(id) => id,
+            None => {
+                let id = *self.next_table_id;
+                *self.next_table_id += 1;
+                self.new_tables.push((id, table.to_string()));
+                id
+            }
+        };
+        self.table_cache = Some((table.to_string(), id));
         Ok(id)
     }
 
@@ -64,10 +77,11 @@ impl<'a> Tx<'a> {
         {
             return Ok(value.clone());
         }
-        if let Some((_, value)) = self
-            .group_overlay
-            .get(&table_id)
-            .and_then(|entries| entries.get(key))
+        if !self.group_overlay.is_empty()
+            && let Some((_, value)) = self
+                .group_overlay
+                .get(&table_id)
+                .and_then(|entries| entries.get(key))
         {
             return Ok(value.clone());
         }
@@ -87,10 +101,11 @@ impl<'a> Tx<'a> {
         {
             return Ok(value.clone());
         }
-        if let Some((_, value)) = self
-            .group_overlay
-            .get(&table_id)
-            .and_then(|entries| entries.get(key))
+        if !self.group_overlay.is_empty()
+            && let Some((_, value)) = self
+                .group_overlay
+                .get(&table_id)
+                .and_then(|entries| entries.get(key))
         {
             return Ok(value.clone());
         }
