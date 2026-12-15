@@ -152,6 +152,77 @@ fn main() -> ProfResult {
         map_n as f64,
     );
     std::hint::black_box((tree.len(), hash.len()));
+    // sync_data vs sync_all on a preallocated (fixed-size) file:
+    // T1F item 1 claims size metadata no longer changes after
+    // creation, so sync_data should match sync_all's cost class.
+    let pre_path = dir.join("prealloc-probe.log");
+    {
+        let f = std::fs::File::create(&pre_path)?;
+        f.set_len(64 * 1024 * 1024)?;
+        f.sync_all()?;
+    }
+    let mut pre = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&pre_path)?;
+    use std::io::{Read, Seek, SeekFrom};
+    let start = Instant::now();
+    for _ in 0..sync_n {
+        pre.seek(SeekFrom::Start(4096))?;
+        pre.write_all(&frame)?;
+        pre.sync_data()?;
+    }
+    report(
+        "prealloc_write_sync_data",
+        start.elapsed().as_nanos() as f64,
+        sync_n as f64,
+    );
+    let start = Instant::now();
+    for _ in 0..sync_n {
+        pre.seek(SeekFrom::Start(8192))?;
+        pre.write_all(&frame)?;
+        pre.sync_all()?;
+    }
+    report(
+        "prealloc_write_sync_all",
+        start.elapsed().as_nanos() as f64,
+        sync_n as f64,
+    );
+    // pread loop vs mmap slice copy (closed-segment read path).
+    pre.seek(SeekFrom::Start(4096))?;
+    pre.write_all(&vec![9u8; 200])?;
+    pre.sync_all()?;
+    let mut buf = vec![0u8; 200];
+    let pread_n = 50_000u64;
+    let start = Instant::now();
+    for _ in 0..pread_n {
+        pre.seek(SeekFrom::Start(4096))?;
+        pre.read_exact(&mut buf)?;
+        std::hint::black_box(&buf);
+    }
+    report(
+        "seek_read_200b",
+        start.elapsed().as_nanos() as f64,
+        pread_n as f64,
+    );
+    // SAFETY: probe file is private to this process/example, written
+    // above and never truncated while mapped (memmap2 precedent).
+    let map = unsafe { memmap2::Mmap::map(&pre)? };
+    std::hint::black_box(map[4096]);
+    let start = Instant::now();
+    let mut acc = 0u8;
+    for _ in 0..pread_n {
+        acc ^= map[4096 + 77];
+        std::hint::black_box(&map[4096..4296]);
+    }
+    std::hint::black_box(acc);
+    report(
+        "mmap_slice_200b_ref",
+        start.elapsed().as_nanos() as f64,
+        pread_n as f64,
+    );
+    drop(map);
+    drop(pre);
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

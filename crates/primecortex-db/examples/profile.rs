@@ -5,6 +5,7 @@
 //! Normal). Prints `PROFILE <name> <ns_per_op> ns/op` lines.
 //!
 //! Run: `cargo run --release -p primecortex-db --example profile`
+//! (T1F phase splits: `--example profile_t1f` companion.)
 
 use std::time::Instant;
 
