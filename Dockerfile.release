@@ -1,7 +1,9 @@
 # syntax=docker/dockerfile:1
 # Fast multi-arch release Dockerfile used by `.github/workflows/release.yml` to package
 # the pre-built `ubuntu-24.04` Linux binaries (`amd64` and `arm64`) into GHCR images.
-FROM ubuntu:24.04 AS runtime
+# Debian trixie (glibc 2.41) runs binaries linked on ubuntu-24.04 (glibc 2.39) and ships
+# Chromium as a normal apt package (Ubuntu 24.04 only has the snap).
+FROM debian:trixie-slim AS runtime
 ARG TARGETARCH
 ARG VERSION=dev
 
@@ -13,17 +15,10 @@ LABEL org.opencontainers.image.title="PrimeCortex" \
 
 ENV DEBIAN_FRONTEND=noninteractive
 # Same browser package set as Dockerfile (chromium + fonts) so the GHCR
-# image matches its Browser CUA label. Ubuntu 24.04 ships Chromium only
-# as a snap, which cannot run in Docker, so install Debian's chromium
-# .deb for TARGETARCH (amd64/arm64 deb names match TARGETARCH) and let
-# apt resolve its library dependencies from the Ubuntu repositories.
+# image matches its Browser CUA label.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    bash ca-certificates git curl ripgrep xvfb fonts-dejavu-core fonts-liberation \
-    && chromium_deb="$(curl -fsSL https://deb.debian.org/debian/pool/main/c/chromium/ \
-        | grep -oE "chromium_[^\"]+_${TARGETARCH}\.deb" | sort -V | tail -n 1)" \
-    && curl -fsSL -o /tmp/chromium.deb "https://deb.debian.org/debian/pool/main/c/chromium/${chromium_deb}" \
-    && apt-get install -y --no-install-recommends /tmp/chromium.deb \
-    && rm -rf /var/lib/apt/lists/* /tmp/chromium.deb
+    bash ca-certificates git curl ripgrep xvfb chromium fonts-dejavu-core fonts-liberation \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY dist-bin/${TARGETARCH}/primecortex /usr/local/bin/primecortex
 RUN chmod +x /usr/local/bin/primecortex
