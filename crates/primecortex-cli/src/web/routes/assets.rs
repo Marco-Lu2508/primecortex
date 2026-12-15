@@ -41,6 +41,11 @@ pub(crate) const UI_ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../ui/css/overrides.css"),
     ),
     (
+        "css/theme.css",
+        "text/css; charset=utf-8",
+        include_str!("../ui/css/theme.css"),
+    ),
+    (
         "css/views.css",
         "text/css; charset=utf-8",
         include_str!("../ui/css/views.css"),

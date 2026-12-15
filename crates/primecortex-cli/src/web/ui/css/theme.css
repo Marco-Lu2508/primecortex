@@ -1,0 +1,174 @@
+/* PrimeCortex design-system token layer (T23). Source of truth:
+   design-system/primecortex/MASTER.md — read it before changing a value.
+   Accent: oxidised copper, the worked-metal colour of a Rust engine;
+   deepened on warm paper, lightened on matte obsidian. Signal colours
+   (success/warning/danger) mean ok/warn/error only.
+   Loaded LAST in every stylesheet list; older sheets below keep working
+   through the aliases in the second half of this file. The JS palettes
+   (js/themes.js, js/settings-ui.js) set the same variables inline and
+   must stay in sync with these values. */
+:root {
+  color-scheme: dark;
+  --bg: #0f0f11;
+  --bg-rail: #131316;
+  --bg-drawer: #131316;
+  --bg-panel: #121215;
+  --bg-elev: #18181c;
+  --bg-menu: #1e1e23;
+  --bg-2: #18181c;
+  --bg-surface: #18181c;
+  --surface: #18181c;
+  --bg-seg-active: #25252b;
+  --seg-active-shadow: 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --bg-track: rgba(255, 255, 255, 0.05);
+  --bg-hover: rgba(255, 255, 255, 0.055);
+  --bg-active: rgba(255, 255, 255, 0.09);
+  --border: rgba(255, 255, 255, 0.075);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --text: #f2f2f5;
+  --text-dim: #aeaeb8;
+  --text-2: #aeaeb8;
+  --muted: #8b8b98;
+  --text-3: #8b8b98;
+  --primary: #d97a4a;
+  --accent: #d97a4a;
+  --primary-hover: #e58c5c;
+  --accent-hover: #e58c5c;
+  --primary-soft: color-mix(in oklab, var(--primary) 16%, transparent);
+  --accent-soft: color-mix(in oklab, var(--primary) 16%, transparent);
+  --on-primary: #200f06;
+  --on-accent: #200f06;
+  --success: #4ade80;
+  --green: #4ade80;
+  --green-soft: color-mix(in oklab, var(--success) 14%, transparent);
+  --warning: #e5c07b;
+  --danger: #f87171;
+  --red: #f87171;
+  --btn-neutral-bg: #1c1c21;
+  --btn-neutral-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --btn-neutral-hover: linear-gradient(180deg, rgba(255, 255, 255, 0.06) 0%, rgba(255, 255, 255, 0.02) 100%);
+  --btn-accent-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+  --input-bg: #141418;
+  --input-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.09);
+  --shadow-composer: inset 0 0 0 1px rgba(255, 255, 255, 0.09), 0 14px 40px -16px rgba(0, 0, 0, 0.72);
+  --shadow-menu: 0 0 0 1px rgba(255, 255, 255, 0.1), 0 18px 48px -12px rgba(0, 0, 0, 0.8);
+  --focus-ring: 0 0 0 1px rgba(255, 255, 255, 0.24), 0 0 0 3px rgba(255, 255, 255, 0.07);
+  --font: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+  --serif: "Newsreader", Georgia, "Times New Roman", serif;
+  --mono: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --sidebar-w: 244px;
+  --reading-width: 688px;
+  --control-h: 34px;
+  --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px;
+  --space-6: 24px; --space-8: 32px; --space-10: 40px;
+  --radius-control: 8px; --radius-panel: 12px; --radius-composer: 18px; --radius-pill: 999px;
+  --motion-fast: 120ms ease-out;
+  --motion-med: 180ms ease-out;
+  --type-meta: 11px; --type-small: 12px; --type-control: 12.5px;
+  --type-body: 13px; --type-message: 14px; --type-title: 20px; --type-hero: 27px;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #faf9f5;
+  --bg-rail: #f0eee6;
+  --bg-drawer: #f0eee6;
+  --bg-panel: #f4f2eb;
+  --bg-elev: #ffffff;
+  --bg-menu: #ffffff;
+  --bg-2: #ffffff;
+  --bg-surface: #ffffff;
+  --surface: #ffffff;
+  --bg-seg-active: #ffffff;
+  --seg-active-shadow: 0 1px 2px rgba(42, 37, 29, 0.10), inset 0 0 0 1px rgba(42, 37, 29, 0.08);
+  --bg-track: rgba(42, 37, 29, 0.06);
+  --bg-hover: rgba(42, 37, 29, 0.055);
+  --bg-active: rgba(42, 37, 29, 0.095);
+  --border: rgba(42, 37, 29, 0.10);
+  --border-strong: rgba(42, 37, 29, 0.18);
+  --text: #22201c;
+  --text-dim: #524f48;
+  --text-2: #524f48;
+  --muted: #6b675e;
+  --text-3: #6b675e;
+  --primary: #a94f28;
+  --accent: #a94f28;
+  --primary-hover: #9a4a24;
+  --accent-hover: #9a4a24;
+  --primary-soft: color-mix(in oklab, var(--primary) 12%, transparent);
+  --accent-soft: color-mix(in oklab, var(--primary) 12%, transparent);
+  --on-primary: #ffffff;
+  --on-accent: #ffffff;
+  --success: #15803d;
+  --green: #15803d;
+  --green-soft: color-mix(in oklab, var(--success) 12%, transparent);
+  --warning: #92600a;
+  --danger: #dc2626;
+  --red: #dc2626;
+  --btn-neutral-bg: #ffffff;
+  --btn-neutral-shadow: 0 1px 2px rgba(42, 37, 29, 0.07), inset 0 0 0 1px rgba(42, 37, 29, 0.14);
+  --btn-neutral-hover: linear-gradient(180deg, rgba(42, 37, 29, 0.01) 0%, rgba(42, 37, 29, 0.04) 100%);
+  --btn-accent-shadow: 0 2px 8px rgba(42, 37, 29, 0.25);
+  --input-bg: #ffffff;
+  --input-shadow: inset 0 1px 2px rgba(42, 37, 29, 0.04), inset 0 0 0 1px rgba(42, 37, 29, 0.14);
+  --shadow-composer: inset 0 0 0 1px rgba(42, 37, 29, 0.11), 0 8px 24px -10px rgba(42, 37, 29, 0.11), 0 1px 3px rgba(42, 37, 29, 0.04);
+  --shadow-menu: 0 0 0 1px rgba(42, 37, 29, 0.10), 0 14px 36px -10px rgba(42, 37, 29, 0.16), 0 2px 6px rgba(42, 37, 29, 0.05);
+  --focus-ring: 0 0 0 1px rgba(42, 37, 29, 0.28), 0 0 0 3px rgba(42, 37, 29, 0.08);
+}
+/* Global focus, motion, and scrollbars (one switch each, not per component) */
+:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+*::-webkit-scrollbar-button { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
+}
+/* One control height for buttons and inputs in a row; ghost/icon-only
+   toolbar buttons keep their smaller 28px height by specificity. */
+.btn { height: var(--control-h); }
+.input, select.input { height: var(--control-h); }
+/* Native select chevron (Pitfall 31): text must not run under the arrow. */
+select {
+  appearance: none; -webkit-appearance: none; padding-right: 30px; cursor: pointer;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239b968e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 10px center;
+}
+/* Modals never clip header or footer on short viewports (Pitfall 41). */
+.modal-card, .plugin-modal-card { max-height: calc(100vh - 32px); overflow-y: auto; }
+/* Textareas resize vertically only, so grids cannot be torn horizontally. */
+textarea { resize: vertical; }
+/* Composer chips never wrap to two lines (Pitfall 38). */
+.composer-chip, .approval-chip { white-space: nowrap; flex-shrink: 0; }
+/* Reading column shared by transcript, composer, and empty state. */
+#transcript > *, .msg-row, .composer-box, .composer-anchor, .hero { max-width: var(--reading-width); }
+/* Popover rows hover on a quiet fill, never the accent (Pitfall 0b);
+   the active row carries a check, not colour alone. Stylesheet rules
+   only: rows must not carry inline background styles. */
+.theme-opt:hover, .approval-opt:hover, .mp-item:hover { background: var(--bg-hover); }
+.theme-opt:focus-visible, .approval-opt:focus-visible, .mp-item:focus-visible { background: var(--bg-active); }
+.theme-opt.active::after, .approval-opt.active .approval-opt-title::after {
+  content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--primary); flex-shrink: 0;
+}
+.theme-opt.active::after { margin-left: auto; }
+/* Media inside the transcript must never widen the page on mobile. */
+.msg img, .msg video, .msg canvas, .msg svg { max-width: 100%; }
+.msg table { display: block; overflow-x: auto; }
+/* Session rows: title takes the slack, relative time stays tabular. */
+.session-row { gap: 10px; }
+.session-row .stitle { flex: 1; min-width: 0; }
+/* The zero-value background counter is dead chrome; keep it hidden even
+   if a stale inline display sneaks back. */
+#background { display: none !important; }
+/* Agent cursor badge uses the on-accent pair so it stays readable in
+   both themes (replaces the hardcoded white on accent). */
+.agent-cursor-badge { background: var(--primary); color: var(--on-accent); border-color: var(--border-strong); }
+/* Primary buttons: flat copper fill, no gradient wash (SaaS-card tell). */
+.btn.accent { background-image: none; text-shadow: none; }
+.btn.accent:hover:not(:disabled) { background-image: none; }
+/* Tool cards: left rule is meaning (running/ok/error), not decoration. */
+.tool-card { border-left: 2px solid var(--primary); }
+.tool-card.ok { border-left-color: var(--success); }
+.tool-card.err { border-left-color: var(--danger); }
+@media (max-width: 640px) {
+  .hero h2 { font-size: 23px; }
+  #transcript { padding-inline: 16px; }
+  .composer-wrap { padding-inline: 12px; }
+}
+
