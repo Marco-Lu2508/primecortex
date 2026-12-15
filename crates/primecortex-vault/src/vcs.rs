@@ -8,7 +8,7 @@
 //!   teammate changes (`git pull --rebase --autostash`), re-indexes the pure-Rust
 //!   vault DB, and pushes new commits cleanly.
 
-use crate::db::{now_unix, sha256_hex};
+use crate::db::{now_unix, sha256_hex, write_atomic};
 use primecortex_types::{PrimeCortexError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -94,7 +94,7 @@ pub fn validate_tree_path(rel: &str) -> Result<PathBuf> {
 /// refusing symlink escapes: the nearest existing ancestor must
 /// canonicalize inside the canonical root, and an existing final
 /// component must not be a symlink (writing through it would escape).
-fn confined_dest(root: &Path, rel: &str) -> Result<PathBuf> {
+pub(crate) fn confined_dest(root: &Path, rel: &str) -> Result<PathBuf> {
     let rel_path = validate_tree_path(rel)?;
     let dest = root.join(&rel_path);
     if let Ok(meta) = fs::symlink_metadata(&dest)
@@ -177,6 +177,51 @@ fn git_checked(root: &Path, args: &[&str]) -> Result<std::process::Output> {
     Ok(out)
 }
 
+/// Reject remote URLs that git would parse as options (a leading
+/// `-`) or that smuggle whitespace/control characters into argv.
+fn validate_remote_url(url: &str) -> Result<()> {
+    if url.starts_with('-') {
+        return Err(PrimeCortexError::InvalidInput(format!(
+            "remote_url {url:?} looks like a git option (leading '-'); refusing to pass it to git"
+        )));
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(PrimeCortexError::InvalidInput(format!(
+            "remote_url {url:?} contains whitespace or control characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Reject branch names git would parse as options or that are not
+/// valid refnames (subset of `git check-ref-format` rules).
+fn validate_git_branch(branch: &str) -> Result<()> {
+    let invalid = |why: &str| {
+        PrimeCortexError::InvalidInput(format!("invalid git branch {branch:?}: {why} (option-like or malformed branch names are refused)"))
+    };
+    if branch.is_empty() {
+        return Err(invalid("empty branch name"));
+    }
+    if branch.starts_with('-') {
+        return Err(invalid("branch name looks like a git option (leading '-')"));
+    }
+    if branch.starts_with('/')
+        || branch.ends_with('/')
+        || branch.ends_with('.')
+        || branch.contains("..")
+        || branch.contains("//")
+        || branch.contains("@{")
+        || branch == "@"
+        || branch.ends_with(".lock")
+        || branch
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
+    {
+        return Err(invalid("malformed branch name"));
+    }
+    Ok(())
+}
+
 /// Pure-Rust version control repository living inside `<vault-root>/.primecortex-vcs`.
 #[derive(Debug, Clone)]
 pub struct VaultVcs {
@@ -204,28 +249,39 @@ impl VaultVcs {
         self.vcs_dir().join("HEAD")
     }
 
-    /// Current HEAD commit SHA, if any commits exist.
+    /// Current HEAD commit SHA, if any commits exist. A truncated
+    /// or garbage HEAD file is ignored (never used as a parent id).
     #[must_use]
     pub fn head(&self) -> Option<String> {
         fs::read_to_string(self.head_path())
             .ok()
             .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
+            .filter(|s| is_valid_object_id(&s))
     }
 
-    /// Snapshot all non-hidden files under `root` into a new pure-Rust commit.
+    /// Snapshot the vault's knowledge files into a new pure-Rust
+    /// commit. Only files passing [`git_sync_allowlisted`] and the
+    /// pre-share secret scan are snapshotted: arbitrary files dropped
+    /// in the vault root (credentials, keys, env files) are never
+    /// copied into the blob store.
     pub fn commit(&self, author: &str, message: &str) -> Result<VaultCommit> {
         let mut tree = BTreeMap::new();
         let mut files = Vec::new();
         walk_files(&self.root, &self.root, &mut files);
         for (rel, full) in files {
+            if !git_sync_allowlisted(&rel) {
+                continue;
+            }
             let bytes = fs::read(&full)
                 .map_err(|e| PrimeCortexError::Storage(format!("read {rel}: {e}")))?;
+            if crate::team_sync::scan_for_secrets(&String::from_utf8_lossy(&bytes)).is_some() {
+                continue;
+            }
             let blob_sha = sha256_hex(&bytes);
             let blob_path = self.vcs_dir().join("blobs").join(&blob_sha);
-            if !blob_path.exists() {
-                fs::write(&blob_path, &bytes)
-                    .map_err(|e| PrimeCortexError::Storage(format!("write blob: {e}")))?;
+            let intact = fs::read(&blob_path).is_ok_and(|existing| sha256_hex(&existing) == blob_sha);
+            if !intact {
+                write_atomic(&blob_path, &bytes)?;
             }
             tree.insert(rel, blob_sha);
         }
@@ -250,13 +306,11 @@ impl VaultVcs {
         };
         let commit_json = serde_json::to_string_pretty(&commit)
             .map_err(|e| PrimeCortexError::Storage(format!("serialize commit: {e}")))?;
-        fs::write(
-            self.vcs_dir().join("commits").join(format!("{sha}.json")),
-            commit_json,
-        )
-        .map_err(|e| PrimeCortexError::Storage(format!("write commit: {e}")))?;
-        fs::write(self.head_path(), &sha)
-            .map_err(|e| PrimeCortexError::Storage(format!("write HEAD: {e}")))?;
+        write_atomic(
+            &self.vcs_dir().join("commits").join(format!("{sha}.json")),
+            commit_json.as_bytes(),
+        )?;
+        write_atomic(&self.head_path(), sha.as_bytes())?;
         Ok(commit)
     }
 
@@ -330,19 +384,18 @@ impl VaultVcs {
     }
 
     /// Restore the working vault files to an earlier commit snapshot `sha` (pure Rust rollback).
+    ///
+    /// All-or-nothing up to the preflight: every target blob is read,
+    /// hash-verified, and its destination confined *before* anything
+    /// is deleted or written, and the current tree is first recorded
+    /// as a recovery commit. A missing/corrupt blob therefore fails
+    /// the rollback with the working tree untouched. Only
+    /// snapshot-eligible files are removed when absent from the
+    /// target; other files in the vault dir are left alone.
     pub fn rollback(&self, sha: &str) -> Result<VaultCommit> {
         let target = self.load_commit(sha)?;
-        // Remove current tracked files that are absent from `target`.
-        let mut current_files = Vec::new();
-        walk_files(&self.root, &self.root, &mut current_files);
-        for (rel, full) in current_files {
-            if !target.tree.contains_key(&rel) {
-                let _ = fs::remove_file(full);
-            }
-        }
-        // Materialize every blob from `target`. Destinations are
-        // confined to the vault root (lexical validation + symlink
-        // escape check) before anything is written.
+        // Preflight: resolve + read + hash-verify every blob first.
+        let mut plan: Vec<(String, PathBuf, String)> = Vec::with_capacity(target.tree.len());
         for (rel, blob_sha) in &target.tree {
             if !is_valid_object_id(blob_sha) {
                 return Err(PrimeCortexError::InvalidInput(format!(
@@ -352,15 +405,44 @@ impl VaultVcs {
             let dest = confined_dest(&self.root, rel)?;
             let blob = fs::read(self.vcs_dir().join("blobs").join(blob_sha))
                 .map_err(|e| PrimeCortexError::Storage(format!("read blob {blob_sha}: {e}")))?;
+            if sha256_hex(&blob) != *blob_sha {
+                return Err(PrimeCortexError::Storage(format!(
+                    "blob {blob_sha} for {rel:?} is corrupt (hash mismatch); rollback aborted"
+                )));
+            }
+            plan.push((rel.clone(), dest, blob_sha.clone()));
+        }
+        // Recovery snapshot of the current tree before mutating.
+        self.commit(
+            "rollback-recovery",
+            &format!(
+                "pre-rollback snapshot before {}",
+                &sha[..sha.len().min(12)]
+            ),
+        )?;
+        // Remove current snapshot-eligible files absent from target.
+        let mut current_files = Vec::new();
+        walk_files(&self.root, &self.root, &mut current_files);
+        for (rel, full) in current_files {
+            if !target.tree.contains_key(&rel) && git_sync_allowlisted(&rel) {
+                let _ = fs::remove_file(full);
+            }
+        }
+        // Materialize the verified plan.
+        for (rel, dest, blob_sha) in &plan {
+            let blob = fs::read(self.vcs_dir().join("blobs").join(blob_sha))
+                .map_err(|e| PrimeCortexError::Storage(format!("read blob {blob_sha}: {e}")))?;
+            if sha256_hex(&blob) != *blob_sha {
+                return Err(PrimeCortexError::Storage(format!(
+                    "blob {blob_sha} for {rel:?} changed during rollback; \
+                     the pre-rollback recovery commit holds the previous tree"
+                )));
+            }
             if let Some(parent) = dest.parent() {
-                // `dest` is confined: its existing ancestor chain was
-                // verified inside the root, and non-existent tail
-                // components cannot be symlinks yet.
                 fs::create_dir_all(parent)
                     .map_err(|e| PrimeCortexError::Storage(format!("mkdir restore: {e}")))?;
             }
-            fs::write(&dest, blob)
-                .map_err(|e| PrimeCortexError::Storage(format!("restore {rel}: {e}")))?;
+            write_atomic(dest, &blob)?;
         }
         self.commit(
             "rollback",
@@ -381,6 +463,10 @@ impl VaultVcs {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("main");
+        // Values are passed positionally to git argv: they must never
+        // be parseable as git options or malformed refnames.
+        validate_remote_url(url)?;
+        validate_git_branch(branch_name)?;
         if !self.root.join(".git").exists() {
             let init = git_output(&self.root, &["init", "-b", branch_name])?;
             if !init.status.success() {

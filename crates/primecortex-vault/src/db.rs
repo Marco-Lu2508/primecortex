@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// One durable document stored in the pure-Rust vault database.
@@ -101,10 +102,14 @@ impl RustVaultDb {
         fs::create_dir_all(&subdir)
             .map_err(|e| PrimeCortexError::Storage(format!("mkdir blob dir: {e}")))?;
         let path = subdir.join(&sha);
-        if !path.exists() {
-            fs::write(&path, bytes)
-                .map_err(|e| PrimeCortexError::Storage(format!("write blob: {e}")))?;
+        // A truncated/corrupt existing blob must be repaired, not
+        // kept forever because the path merely exists.
+        if let Ok(existing) = fs::read(&path) {
+            if sha256_hex(&existing) == sha {
+                return Ok(sha);
+            }
         }
+        write_atomic(&path, bytes)?;
         Ok(sha)
     }
 
@@ -156,7 +161,7 @@ impl RustVaultDb {
     /// so files synced via Git from another container immediately enter the BM25 index.
     pub fn index_workspace_markdown(&mut self) -> Result<()> {
         let mut discovered = Vec::new();
-        collect_markdown_files(&self.root, &self.root, &mut discovered);
+        collect_markdown_files(&self.root, &self.root, &mut discovered, 0);
         for (rel, full) in discovered {
             let Ok(body) = fs::read_to_string(&full) else {
                 continue;
@@ -195,13 +200,25 @@ impl RustVaultDb {
         author: &str,
     ) -> Result<VaultDoc> {
         let clean_key = sanitize_rel_key(key)?;
-        let full_path = self.root.join(&clean_key);
+        // Front-door secret scan: the same pre-share check the exits
+        // (team share, git sync) already apply.
+        if let Some(reason) = crate::team_sync::scan_for_secrets(body)
+            .or_else(|| crate::team_sync::scan_for_secrets(title))
+        {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "blocked vault note: secret-like content detected ({reason}); \
+                 remove credentials or use ${{ENV_VAR}} placeholders"
+            )));
+        }
+        // Confined destination: refuse writes through symlinked
+        // parents or a symlinked final component (checked before
+        // and after parent creation).
+        let full_path = crate::vcs::confined_dest(&self.root, &clean_key)?;
         if let Some(parent) = full_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| PrimeCortexError::Storage(format!("mkdir note parent: {e}")))?;
         }
-        fs::write(&full_path, body)
-            .map_err(|e| PrimeCortexError::Storage(format!("write note {}: {e}", clean_key)))?;
+        let full_path = crate::vcs::confined_dest(&self.root, &clean_key)?;
         let sha = self.write_blob(body.as_bytes())?;
         let doc = VaultDoc {
             key: clean_key.clone(),
@@ -217,7 +234,20 @@ impl RustVaultDb {
             updated_at: now_unix(),
             author: author.to_owned(),
         };
+        // WAL first (durable), then publish the visible file via a
+        // hidden temp sibling + rename: a WAL failure leaves the
+        // previous visible file untouched, and a crash before the
+        // rename leaves only a dotfile temp the indexer skips.
         self.append_wal(&WalOp::PutDoc { doc: doc.clone() })?;
+        let tmp = write_temp_sibling(&full_path, body.as_bytes())?;
+        if let Err(e) = fs::rename(&tmp, &full_path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(PrimeCortexError::Storage(format!(
+                "publish note {}: {e}",
+                clean_key
+            )));
+        }
+        sync_parent_dir(&full_path);
         self.docs.insert(clean_key, doc.clone());
         self.rebuild_index();
         Ok(doc)
@@ -363,6 +393,13 @@ impl RustVaultDb {
         docs.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.key.cmp(&b.key)));
         let mut out = String::from("## Shared Knowledge Vault (Auto-Injected)\n");
         for d in docs.into_iter().take(max_docs) {
+            // Never inject secret-bearing docs into prompts, even if
+            // one arrived via an external sync.
+            if crate::team_sync::scan_for_secrets(&d.body).is_some()
+                || crate::team_sync::scan_for_secrets(&d.title).is_some()
+            {
+                continue;
+            }
             let preview: String = d
                 .body
                 .lines()
@@ -427,6 +464,62 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Write `bytes` to a hidden temp sibling of `path`, fsynced, and
+/// return the temp path. Callers rename it into place so a crash
+/// never leaves a truncated file at the visible path.
+pub(crate) fn write_temp_sibling(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| PrimeCortexError::Storage(format!("mkdir {}: {e}", parent.display())))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("vault-file");
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.tmp-{}-{seq}", std::process::id()));
+    let mut f = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp)
+        .map_err(|e| PrimeCortexError::Storage(format!("create {}: {e}", tmp.display())))?;
+    if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(PrimeCortexError::Storage(format!(
+            "write {}: {e}",
+            tmp.display()
+        )));
+    }
+    Ok(tmp)
+}
+
+/// Best-effort fsync of `path`'s parent directory so a rename is
+/// durable (unsupported on some platforms; errors are ignored).
+pub(crate) fn sync_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+}
+
+/// Atomically replace `path` with `bytes`: temp sibling + fsync +
+/// rename + parent-dir sync.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = write_temp_sibling(path, bytes)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(PrimeCortexError::Storage(format!(
+            "rename {} -> {}: {e}",
+            tmp.display(),
+            path.display()
+        )));
+    }
+    sync_parent_dir(path);
+    Ok(())
+}
+
 pub(crate) fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -485,19 +578,34 @@ fn infer_category(rel: &str) -> String {
     }
 }
 
-fn collect_markdown_files(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+/// Collect Markdown files under `dir`, never following symlinks
+/// (a symlinked dir could escape the vault or cycle forever) and
+/// never descending past a fixed depth.
+fn collect_markdown_files(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>, depth: usize) {
+    const MAX_DEPTH: usize = 32;
+    if depth > MAX_DEPTH {
+        return;
+    }
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
     for entry in rd.flatten() {
+        // `DirEntry::file_type` does not follow symlinks.
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
         }
-        if path.is_dir() {
-            collect_markdown_files(base, &path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("md")
+        if file_type.is_dir() {
+            collect_markdown_files(base, &path, out, depth + 1);
+        } else if file_type.is_file()
+            && path.extension().and_then(|e| e.to_str()) == Some("md")
             && let Ok(rel) = path.strip_prefix(base)
         {
             out.push((rel.to_string_lossy().replace('\\', "/"), path));
