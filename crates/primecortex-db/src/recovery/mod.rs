@@ -155,42 +155,25 @@ pub fn load(dir: &Path, options: &Options, cleanup_orphans: bool) -> Result<Load
     let mut covered_bytes: u64 = 0;
     let mut loaded: Option<(State, usize, u64)> = None;
     if let Some(snap_name) = manifest.snapshot.clone() {
-        let parsed = std::fs::read(dir.join(&snap_name))
-            .ok()
-            .and_then(|bytes| {
-                let size = bytes.len() as u64;
-                crate::snapshot::parse_snapshot(&bytes)
-                    .ok()
-                    .map(|d| (d, size))
-            })
-            .filter(|(data, _)| data.generation == manifest.generation);
-        match parsed {
-            Some((data, size)) => {
-                let covered: u64 = data
-                    .segments
-                    .iter()
-                    .enumerate()
-                    .map(|(i, seg)| {
-                        if i < data.applied_segment {
-                            seg.len
-                        } else if i == data.applied_segment {
-                            data.applied_offset
-                        } else {
-                            0
-                        }
-                    })
-                    .sum();
-                match crate::snapshot::state_from_snapshot(&data, &manifest.segments) {
-                    Some((state, applied)) => {
-                        covered_bytes = covered;
-                        snapshot_size = size;
-                        maintainer_snapshots = data.maintainer_blobs;
-                        loaded = Some((state, applied, data.applied_offset));
-                    }
-                    None => snapshot_ignored = true,
-                }
+        let built = std::fs::read(dir.join(&snap_name)).ok().and_then(|bytes| {
+            let size = bytes.len() as u64;
+            crate::snapshot::parse::parse_and_build(&bytes, &manifest.segments).map(
+                |(state, applied, generation, blobs, covered)| {
+                    (state, applied, generation, blobs, covered, size)
+                },
+            )
+        });
+        match built {
+            Some((state, applied, generation, blobs, covered, size))
+                if generation == manifest.generation =>
+            {
+                covered_bytes = covered;
+                snapshot_size = size;
+                maintainer_snapshots = blobs;
+                let offset = state.applied_offset;
+                loaded = Some((state, applied, offset));
             }
-            None => snapshot_ignored = true,
+            _ => snapshot_ignored = true,
         }
     }
     let snapshot_loaded = loaded.is_some();

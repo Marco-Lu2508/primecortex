@@ -168,6 +168,13 @@ pub struct DbShared {
     pub gen_cond: std::sync::Condvar,
     /// Sharded LRU value cache keyed by `ValueRef` identity.
     pub cache: ShardedCache,
+    /// Frames whose CRC this process has already verified:
+    /// `(segment_idx, frame_offset, frame_len)`. First read of any
+    /// value in a frame verifies the whole frame; later values skip
+    /// straight to their bytes (a frame must not be re-CRC'd per
+    /// value — group frames can hold thousands). Cleared when the
+    /// segment layout changes (compaction swap, reload).
+    pub verified_frames: Mutex<std::collections::HashSet<(usize, u64, u64)>>,
     /// `LOCK` file handle for inter-process locking.
     pub lock_file: File,
     /// Read handles for segment files, by name.
@@ -304,6 +311,16 @@ impl DbShared {
             .count() as u64
     }
 
+    /// Take (consume) the pending snapshot blob for
+    /// `(table, ordinal)`, if any.
+    pub(crate) fn take_pending(inner: &mut DbInner, table: &str, ordinal: u64) -> Option<Vec<u8>> {
+        let pos = inner
+            .pending_maintainer_snapshots
+            .iter()
+            .position(|(t, o, _)| t == table && *o == ordinal)?;
+        Some(inner.pending_maintainer_snapshots.remove(pos).2)
+    }
+
     /// Deliver a pending snapshot blob for `(table, ordinal)` to a
     /// maintainer. The blob is consumed whether or not `restore`
     /// accepts it; returns the `restore` verdict (false = rebuild
@@ -314,15 +331,10 @@ impl DbShared {
         ordinal: u64,
         maintainer: &dyn Maintainer,
     ) -> bool {
-        let Some(pos) = inner
-            .pending_maintainer_snapshots
-            .iter()
-            .position(|(t, o, _)| t == table && *o == ordinal)
-        else {
-            return false;
-        };
-        let (_, _, blob) = inner.pending_maintainer_snapshots.remove(pos);
-        maintainer.restore(table, &blob)
+        match Self::take_pending(inner, table, ordinal) {
+            Some(blob) => maintainer.restore(table, &blob),
+            None => false,
+        }
     }
 
     /// Drop a pending blob without delivering it (stale head).
@@ -363,6 +375,59 @@ impl DbShared {
         let total: u64 = state.segments.iter().map(|m| m.len).sum();
         let live: u64 = state.segments.iter().map(|m| m.live_bytes).sum();
         (total, live)
+    }
+
+    /// Open (and cache) a read handle for every segment in `state`,
+    /// ignoring failures. Handles are opened proactively so that a
+    /// peer compaction unlinking old segments cannot break reads
+    /// through refs resolved just before: on Unix an open fd keeps
+    /// the unlinked file readable, and on Windows the delete fails
+    /// while held open and lands in the trash list instead.
+    pub(crate) fn ensure_segment_readers(&self, state: &State) {
+        let mut readers = self.seg_readers.lock().unwrap_or_else(|e| e.into_inner());
+        for meta in &state.segments {
+            if !readers.contains_key(&meta.name)
+                && let Ok(file) = File::open(self.dir.join(&meta.name))
+            {
+                readers.insert(meta.name.clone(), file);
+            }
+        }
+    }
+
+    /// Whether this frame's CRC was already verified by this process.
+    pub(crate) fn frame_verified(&self, key: &(usize, u64, u64)) -> bool {
+        self.verified_frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(key)
+    }
+
+    /// Record a frame as CRC-verified (bounded: clears when full).
+    pub(crate) fn mark_frame_verified(&self, key: (usize, u64, u64)) {
+        let mut set = self
+            .verified_frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if set.len() >= 16_384 {
+            set.clear();
+        }
+        set.insert(key);
+    }
+
+    /// Forget all verified frames (segment layout changed).
+    pub(crate) fn clear_verified_frames(&self) {
+        self.verified_frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Catch up regardless of `read_catch_up` (used to retry a read
+    /// that hit a stale generation after a peer compaction).
+    pub(crate) fn force_catch_up(&self) -> Result<()> {
+        let mut group = self.lock_group();
+        let mut inner = self.lock_state_write();
+        crate::db::catch_up::catch_up_inner(self, &mut inner, &mut group)
     }
 }
 
@@ -425,6 +490,7 @@ impl Db {
             writer_gate: Mutex::new(()),
             gen_cond: std::sync::Condvar::new(),
             cache: ShardedCache::new(options.cache_bytes),
+            verified_frames: Mutex::new(std::collections::HashSet::new()),
             seg_readers: Mutex::new(HashMap::new()),
             repaired_bytes: outcome.repaired_bytes,
             throttled_commits: AtomicU64::new(0),
@@ -434,6 +500,10 @@ impl Db {
             options,
             lock_file,
         });
+        {
+            let inner = shared.lock_state_read();
+            shared.ensure_segment_readers(&inner.state);
+        }
         Ok(Self { shared })
     }
 

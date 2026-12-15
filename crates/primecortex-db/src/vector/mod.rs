@@ -3,6 +3,8 @@
 //! a table via [`crate::TableDef::with_vector`]; query through
 //! `Db::search_vector` / `ReadView::search_vector`.
 
+pub mod snapshot;
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
@@ -219,6 +221,19 @@ impl VectorMaintainer {
         let tables = self.tables.lock().unwrap_or_else(|e| e.into_inner());
         tables.values().map(|t| t.zero_vectors).sum()
     }
+
+    /// Snapshot blobs for every registered table, sorted by table
+    /// name (for the DB snapshot writer).
+    #[must_use]
+    pub(crate) fn snapshot_all(&self) -> Vec<(String, Vec<u8>)> {
+        let tables = self.tables.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<(String, Vec<u8>)> = tables
+            .iter()
+            .map(|(name, table)| (name.clone(), table.snapshot_bytes()))
+            .collect();
+        out.sort();
+        out
+    }
 }
 
 impl Maintainer for VectorMaintainer {
@@ -241,6 +256,19 @@ impl Maintainer for VectorMaintainer {
         let mut tables = self.tables.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(index) = tables.get_mut(table) {
             index.rebuild(&entries);
+        }
+    }
+
+    fn snapshot(&self, table: &str) -> Option<Vec<u8>> {
+        let tables = self.tables.lock().unwrap_or_else(|e| e.into_inner());
+        tables.get(table).map(|index| index.snapshot_bytes())
+    }
+
+    fn restore(&self, table: &str, bytes: &[u8]) -> bool {
+        let mut tables = self.tables.lock().unwrap_or_else(|e| e.into_inner());
+        match tables.get_mut(table) {
+            Some(index) => index.restore_bytes(bytes),
+            None => false,
         }
     }
 }

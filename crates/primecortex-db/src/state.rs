@@ -26,6 +26,13 @@ pub enum ValueRef {
         segment: usize,
         /// Encoded op length in the segment (live accounting).
         record_len: u64,
+        /// Absolute offset of the value bytes in the segment file
+        /// (the snapshot stores this position instead of the bytes).
+        offset: u64,
+        /// Absolute offset of the containing frame header.
+        frame_offset: u64,
+        /// Total containing frame length including the 12-byte header.
+        frame_len: u64,
     },
     /// Bytes held in a segment at a known offset.
     File {
@@ -210,14 +217,17 @@ impl State {
         frame_len: u64,
         inline_max: usize,
     ) -> ValueRef {
+        let value_offset = frame_offset + HEADER_LEN + loc.value_offset.unwrap_or_default();
         if value.len() <= inline_max {
             ValueRef::Inline {
                 bytes: value.to_vec(),
                 segment,
                 record_len: loc.record_len,
+                offset: value_offset,
+                frame_offset,
+                frame_len,
             }
         } else {
-            let value_offset = frame_offset + HEADER_LEN + loc.value_offset.unwrap_or_default();
             ValueRef::File {
                 segment,
                 offset: value_offset,

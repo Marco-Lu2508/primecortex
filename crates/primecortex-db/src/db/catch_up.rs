@@ -27,8 +27,55 @@ impl DbShared {
     }
 }
 
-/// Catch up with locks already held (state write + group).
+/// Errors that can mean a peer compaction changed the generation
+/// mid-operation (segment unlinked under us, or frames that no
+/// longer line up with our mirrored state).
+pub(crate) fn is_stale_generation_error(error: &Error) -> bool {
+    matches!(error, Error::Corruption { .. })
+        || matches!(error, Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Catch up with locks already held (state write + group). If the
+/// attempt fails because a peer compaction swapped the generation
+/// mid-flight (manifest read first, segments deleted under the
+/// append/scan path, or a reload racing another compaction), reload
+/// from the newest manifest and retry, a bounded number of times.
+/// A reload replaces state wholesale, so partial applies from the
+/// failed attempt are discarded.
 pub(crate) fn catch_up_inner(
+    shared: &DbShared,
+    inner: &mut DbInner,
+    group: &mut GroupInner,
+) -> Result<()> {
+    let mut result = catch_up_inner_once(shared, inner, group);
+    for _ in 0..3 {
+        match result {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if !is_stale_generation_error(&error) {
+                    return Err(error);
+                }
+                let disk = match Manifest::load(&shared.dir) {
+                    Ok(Some(manifest)) => manifest,
+                    _ => return Err(error),
+                };
+                if disk.generation == inner.manifest.generation
+                    && is_prefix(&inner.state.segments_names(), &disk.segments)
+                {
+                    return Err(error);
+                }
+                if !group.frames.is_empty() || group.leader_active {
+                    return Err(error);
+                }
+                result = reload(shared, inner, group);
+            }
+        }
+    }
+    result
+}
+
+/// Catch up with locks already held (state write + group).
+fn catch_up_inner_once(
     shared: &DbShared,
     inner: &mut DbInner,
     group: &mut GroupInner,
@@ -55,6 +102,7 @@ pub(crate) fn catch_up_inner(
         if !group.frames.is_empty() || group.leader_active {
             // A local generation is in flight; applying it on top of a
             // reloaded state would corrupt positions. Retry next time.
+            shared.ensure_segment_readers(&inner.state);
             return Ok(());
         }
         return reload(shared, inner, group);
@@ -82,6 +130,7 @@ pub(crate) fn catch_up_inner(
             inner.manifest = disk_manifest;
             shared.refresh_stamp(inner);
             sync_allocators(inner, group);
+            shared.ensure_segment_readers(&inner.state);
             return Ok(());
         }
     }
@@ -134,6 +183,7 @@ pub(crate) fn catch_up_inner(
     inner.manifest = disk_manifest;
     shared.refresh_stamp(inner);
     sync_allocators(inner, group);
+    shared.ensure_segment_readers(&inner.state);
     Ok(())
 }
 
@@ -212,10 +262,12 @@ fn reload(shared: &DbShared, inner: &mut DbInner, group: &mut GroupInner) -> Res
     inner.pending_tail_ops = outcome.tail_ops;
     inner.maintainer_restore_head = restore_head;
     shared.cache.clear();
+    shared.clear_verified_frames();
     {
         let mut readers = shared.seg_readers.lock().unwrap_or_else(|e| e.into_inner());
         readers.clear();
     }
+    shared.ensure_segment_readers(&inner.state);
     group.overlay.clear();
     group.new_tables.clear();
     group.next_table_id = inner.state.next_table_id;
@@ -231,17 +283,52 @@ fn reload(shared: &DbShared, inner: &mut DbInner, group: &mut GroupInner) -> Res
         inner
             .vector_maintainer
             .register_table(name, def.vector.as_ref());
-        if let Some(tid) = inner.state.table_id(name) {
+        // Built-in snapshots first (plus tail ops); rebuild when declined.
+        let mut fts_restored = false;
+        let mut vector_restored = false;
+        if let Some(blob) = DbShared::take_pending(inner, name, crate::snapshot::FTS_BLOB_ORDINAL)
+            && inner.fts_maintainer.restore(name, &blob)
+        {
+            fts_restored = true;
+        }
+        if let Some(blob) =
+            DbShared::take_pending(inner, name, crate::snapshot::VECTOR_BLOB_ORDINAL)
+            && inner.vector_maintainer.restore(name, &blob)
+        {
+            vector_restored = true;
+        }
+        if fts_restored {
+            DbShared::deliver_tail_ops(
+                inner,
+                name,
+                inner.fts_maintainer.as_ref() as &dyn Maintainer,
+            );
+        }
+        if vector_restored {
+            DbShared::deliver_tail_ops(
+                inner,
+                name,
+                inner.vector_maintainer.as_ref() as &dyn Maintainer,
+            );
+        }
+        let needs_entries = !def.indexes.is_empty() || !fts_restored || !vector_restored;
+        if needs_entries && let Some(tid) = inner.state.table_id(name) {
             let entries = shared.table_entries(&inner.state, tid)?;
-            inner
-                .index_maintainer
-                .rebuild(name, Box::new(entries.clone().into_iter()));
-            inner
-                .fts_maintainer
-                .rebuild(name, Box::new(entries.clone().into_iter()));
-            inner
-                .vector_maintainer
-                .rebuild(name, Box::new(entries.into_iter()));
+            if !def.indexes.is_empty() {
+                inner
+                    .index_maintainer
+                    .rebuild(name, Box::new(entries.clone().into_iter()));
+            }
+            if !fts_restored {
+                inner
+                    .fts_maintainer
+                    .rebuild(name, Box::new(entries.clone().into_iter()));
+            }
+            if !vector_restored {
+                inner
+                    .vector_maintainer
+                    .rebuild(name, Box::new(entries.into_iter()));
+            }
         }
     }
     let maintainers: Vec<(String, std::sync::Arc<dyn crate::maintainer::Maintainer>)> =

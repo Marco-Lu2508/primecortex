@@ -9,6 +9,61 @@ use primecortex_db::codec::crc::crc32c;
 use primecortex_db::fts::FtsMode;
 use primecortex_db::{Db, Durability, FtsDef, Key, Options, TableDef, VectorDef};
 
+/// Release-only: snapshot vs replay open at 1M keys (DB-SPEC target:
+/// snapshot open under 300 ms). Compiled out in debug builds.
+#[cfg(not(debug_assertions))]
+fn measure_open_1m() {
+    let dir = std::env::temp_dir().join(format!("pcx2-quickbench-1m-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let keys = 1_000_000u64;
+    {
+        let db = Db::open(&dir, Options::default().auto_compact(false)).expect("open 1m db");
+        let mut done = 0u64;
+        while done < keys {
+            let end = (done + 5_000).min(keys);
+            let from = done;
+            db.write(|tx| {
+                for i in from..end {
+                    tx.put("bench", format!("k{i:08}").as_bytes(), &[b'v'; 200])?;
+                }
+                Ok(())
+            })
+            .expect("seed 1m");
+            done = end;
+        }
+        db.snapshot().expect("snapshot 1m");
+    }
+    let snapshot_open = {
+        let start = Instant::now();
+        let db = Db::open(&dir, Options::default().auto_compact(false)).expect("1m snapshot open");
+        let elapsed = start.elapsed();
+        assert_eq!(db.stats().expect("stats").keys, keys as usize + 1);
+        elapsed
+    };
+    for entry in std::fs::read_dir(&dir).expect("read 1m dir") {
+        let path = entry.expect("entry").path();
+        if path.to_string_lossy().ends_with(".idx") {
+            std::fs::remove_file(&path).expect("remove 1m snapshot");
+        }
+    }
+    let replay_open = {
+        let start = Instant::now();
+        let db = Db::open(&dir, Options::default().auto_compact(false)).expect("1m replay open");
+        let elapsed = start.elapsed();
+        assert_eq!(db.stats().expect("stats").keys, keys as usize + 1);
+        elapsed
+    };
+    println!(
+        "open_snapshot(1m): {:.1} ms",
+        snapshot_open.as_secs_f64() * 1000.0
+    );
+    println!(
+        "open_replay(1m): {:.1} ms",
+        replay_open.as_secs_f64() * 1000.0
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn main() {
     let dir = std::env::temp_dir().join(format!("pcx1-quickbench-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -94,6 +149,52 @@ fn main() {
         }
         db.snapshot().expect("snapshot 100k");
     }
+    // Breakdown: what snapshot open spends time on vs replay scan.
+    {
+        let snap_path = std::fs::read_dir(&open_dir)
+            .expect("read open dir")
+            .filter_map(|e| e.ok().map(|en| en.path()))
+            .find(|p| p.to_string_lossy().ends_with(".idx"))
+            .expect("snapshot file present");
+        let manifest = primecortex_db::manifest::Manifest::load(&open_dir)
+            .expect("manifest load")
+            .expect("manifest present");
+        let start = Instant::now();
+        let bytes = std::fs::read(&snap_path).expect("read snapshot");
+        let read_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let start = Instant::now();
+        let crc_value = crc32c(&bytes);
+        std::hint::black_box(crc_value);
+        let crc_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let start = Instant::now();
+        let parsed = primecortex_db::snapshot::parse_snapshot(&bytes).expect("parse snapshot");
+        let parse_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let start = Instant::now();
+        let (state, _) = primecortex_db::snapshot::state_from_snapshot(&parsed, &manifest.segments)
+            .expect("build state from snapshot");
+        let build_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let start = Instant::now();
+        let mut scan_bytes = 0u64;
+        for name in &manifest.segments {
+            scan_bytes += primecortex_db::segment::scan_frames(&open_dir.join(name), 0)
+                .expect("scan segment")
+                .file_len;
+        }
+        let scan_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "breakdown_snapshot(100k): read {:.1} ms, crc {:.1} ms, parse {:.1} ms, build {:.1} ms ({} entries, {} bytes)",
+            read_ms,
+            crc_ms,
+            parse_ms,
+            build_ms,
+            state.key_count(),
+            bytes.len()
+        );
+        println!(
+            "breakdown_replay_scan(100k): scan {:.1} ms ({} segment bytes)",
+            scan_ms, scan_bytes
+        );
+    }
     let snapshot_open = {
         let start = Instant::now();
         let db =
@@ -124,6 +225,8 @@ fn main() {
         replay_open.as_secs_f64() * 1000.0
     );
     let _ = std::fs::remove_dir_all(&open_dir);
+    #[cfg(not(debug_assertions))]
+    measure_open_1m();
 
     // CRC-32C throughput (slicing-by-8).
     let mut buffer = vec![0u8; 16 * 1024 * 1024];
@@ -231,6 +334,98 @@ fn main() {
         "vector_top10_20kx384: {:.3} ms/query ({vec_queries} queries, {vec_hits} hits)",
         start.elapsed().as_secs_f64() * 1000.0 / vec_queries as f64
     );
+
+    // Maintainer snapshot restore vs rebuild-from-values timing:
+    // snapshot the seeded bench db, then time define() (which
+    // restores FTS/vector blobs) on a fresh handle against define()
+    // on a snapshot-less copy (which rebuilds from all values).
+    db.snapshot().expect("snapshot bench maintainers");
+    drop(db);
+    let restore_top = {
+        let db = Db::open(&dir, Options::default()).expect("reopen for restore");
+        let start = Instant::now();
+        db.define(
+            TableDef::new("bench_fts").with_fts(FtsDef::new(|value: &[u8]| {
+                String::from_utf8_lossy(value).into_owned()
+            })),
+        )
+        .expect("define fts restore");
+        db.define(
+            TableDef::new("bench_vec").with_vector(VectorDef::new(384, |value: &[u8]| {
+                Some(
+                    value
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|chunk| f32::from_le_bytes(*chunk))
+                        .collect(),
+                )
+            })),
+        )
+        .expect("define vector restore");
+        let elapsed = start.elapsed();
+        let hits = db
+            .search_text("bench_fts", "alpha", FtsMode::Or, None, 1)
+            .expect("fts search after restore");
+        println!(
+            "fts_vector_restore_define: {:.1} ms (20k docs + 20kx384 vectors)",
+            elapsed.as_secs_f64() * 1000.0
+        );
+        hits.first().map(|(k, _)| k.clone())
+    };
+    let copy_dir =
+        std::env::temp_dir().join(format!("pcx2-quickbench-copy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&copy_dir);
+    std::fs::create_dir_all(&copy_dir).expect("create copy dir");
+    for entry in std::fs::read_dir(&dir).expect("read bench dir") {
+        let entry = entry.expect("bench entry");
+        let path = entry.path();
+        if path.is_file() {
+            std::fs::copy(&path, copy_dir.join(entry.file_name())).expect("copy bench file");
+        }
+    }
+    for entry in std::fs::read_dir(&copy_dir).expect("read copy dir") {
+        let path = entry.expect("copy entry").path();
+        if path.to_string_lossy().ends_with(".idx") {
+            std::fs::remove_file(&path).expect("remove copy snapshot");
+        }
+    }
+    let rebuild_top = {
+        let db = Db::open(&copy_dir, Options::default()).expect("open rebuild copy");
+        let start = Instant::now();
+        db.define(
+            TableDef::new("bench_fts").with_fts(FtsDef::new(|value: &[u8]| {
+                String::from_utf8_lossy(value).into_owned()
+            })),
+        )
+        .expect("define fts rebuild");
+        db.define(
+            TableDef::new("bench_vec").with_vector(VectorDef::new(384, |value: &[u8]| {
+                Some(
+                    value
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|chunk| f32::from_le_bytes(*chunk))
+                        .collect(),
+                )
+            })),
+        )
+        .expect("define vector rebuild");
+        let elapsed = start.elapsed();
+        let hits = db
+            .search_text("bench_fts", "alpha", FtsMode::Or, None, 1)
+            .expect("fts search after rebuild");
+        println!(
+            "fts_vector_rebuild_define: {:.1} ms (20k docs + 20kx384 vectors)",
+            elapsed.as_secs_f64() * 1000.0
+        );
+        hits.first().map(|(k, _)| k.clone())
+    };
+    assert_eq!(restore_top, rebuild_top, "restore and rebuild agree");
+    let _ = std::fs::remove_dir_all(&copy_dir);
+    let db =
+        Db::open(&dir, Options::default().durability(Durability::Normal)).expect("reopen bench db");
 
     println!("stats: {:?}", db.stats().expect("stats"));
     let _ = std::fs::remove_dir_all(&dir);

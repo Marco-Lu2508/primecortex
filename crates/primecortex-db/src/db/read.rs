@@ -75,10 +75,15 @@ impl DbShared {
                 offset: *offset,
             });
         };
-        // Lazy value CRC: re-read the containing frame and verify its
-        // header-inclusive CRC before returning any of its bytes. A
-        // mismatch is corruption, never silently returned data.
-        let bytes = if *frame_len > 0 {
+        // Lazy value CRC: on first read of a frame, re-read it and
+        // verify its header-inclusive CRC before returning any of
+        // its bytes (mismatch is corruption, never silently
+        // returned data). Later values in the same frame skip
+        // straight to their bytes via the verified-frame set.
+        let frame_key = (*segment, *frame_offset, *frame_len);
+        let bytes = if *frame_len > 0 && self.frame_verified(&frame_key) {
+            self.read_segment_value(&meta.name, *offset, *len)?
+        } else if *frame_len > 0 {
             let frame = self.read_segment_value(&meta.name, *frame_offset, *frame_len)?;
             let corrupt = || Error::Corruption {
                 segment: meta.name.clone(),
@@ -98,6 +103,7 @@ impl DbShared {
             if hasher.finish() != stored {
                 return Err(corrupt());
             }
+            self.mark_frame_verified(frame_key);
             let rel = offset.checked_sub(*frame_offset).ok_or_else(corrupt)? as usize;
             let end = rel.checked_add(*len as usize).ok_or_else(corrupt)?;
             frame.get(rel..end).ok_or_else(corrupt)?.to_vec()
@@ -151,17 +157,38 @@ impl Db {
     {
         self.shared.catch_up()?;
         let inner = self.shared.lock_state_read();
+        self.shared.ensure_segment_readers(&inner.state);
         f(&ReadView::new(&self.shared, &inner))
+    }
+
+    /// Read with one stale-generation retry: if materialization hits
+    /// a segment a peer compaction just unlinked (or a frame from
+    /// the old generation), catch up to the newest generation —
+    /// regardless of `read_catch_up` — and run the read once more.
+    /// Used by the convenience readers; `Db::read` itself takes an
+    /// `FnOnce` closure and cannot be re-run, but its proactively
+    /// opened segment handles cover the same race on Unix.
+    fn read_with_retry<T, F>(&self, f: F) -> Result<T>
+    where
+        F: Fn(&ReadView<'_>) -> Result<T>,
+    {
+        match self.read(|r| f(r)) {
+            Err(e) if crate::db::catch_up::is_stale_generation_error(&e) => {
+                self.shared.force_catch_up()?;
+                self.read(|r| f(r))
+            }
+            other => other,
+        }
     }
 
     /// Fetch one raw value (catch-up per options).
     pub fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.read(|r| r.get(table, key))
+        self.read_with_retry(|r| r.get(table, key))
     }
 
     /// Prefix scan (catch-up per options).
     pub fn scan_prefix(&self, table: &str, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        self.read(|r| r.scan_prefix(table, prefix))
+        self.read_with_retry(|r| r.scan_prefix(table, prefix))
     }
 
     /// Range scan `[start, end)`; empty `end` is unbounded.
@@ -171,12 +198,12 @@ impl Db {
         start: &[u8],
         end: &[u8],
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        self.read(|r| r.scan_range(table, start, end))
+        self.read_with_retry(|r| r.scan_range(table, start, end))
     }
 
     /// Reverse prefix scan.
     pub fn scan_rev(&self, table: &str, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        self.read(|r| r.scan_rev(table, prefix))
+        self.read_with_retry(|r| r.scan_rev(table, prefix))
     }
 
     /// Number of keys with `prefix`.
@@ -191,7 +218,7 @@ impl Db {
         index: &str,
         prefix: &[u8],
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        self.read(|r| r.index_scan(table, index, prefix))
+        self.read_with_retry(|r| r.index_scan(table, index, prefix))
     }
 
     /// Full-text BM25 search (see [`ReadView::search_text`]).
@@ -203,7 +230,7 @@ impl Db {
         prefix: Option<&[u8]>,
         k: usize,
     ) -> Result<Vec<(Vec<u8>, f64)>> {
-        self.read(|r| r.search_text(table, query, mode, prefix, k))
+        self.read_with_retry(|r| r.search_text(table, query, mode, prefix, k))
     }
 
     /// Brute-force cosine vector search (see
@@ -215,7 +242,7 @@ impl Db {
         prefix: Option<&[u8]>,
         k: usize,
     ) -> Result<Vec<(Vec<u8>, f32)>> {
-        self.read(|r| r.search_vector(table, query, prefix, k))
+        self.read_with_retry(|r| r.search_vector(table, query, prefix, k))
     }
 
     /// Point-in-time counters (catches up first, per options).

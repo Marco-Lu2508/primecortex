@@ -12,8 +12,12 @@
 //! A `ref` is `kind u8`: 0 = inline `(segment varint, record_len
 //! varint, bytes)`, 1 = file `(segment, offset, len, record_len,
 //! frame_offset, frame_len varints)`; segment indexes the snapshot's
-//! own segment list. A corrupt or unknown-version snapshot is never
-//! an open error: the loader ignores it and replays the full log.
+//! own segment list. Version 2 encodes inline refs as kind 1 using
+//! their segment position (the bytes stay in the segment and are
+//! lazy-CRC-verified on read), which keeps snapshots position-only
+//! and small; kind 0 remains readable for completeness. A corrupt
+//! or unknown-version snapshot is never an open error: the loader
+//! ignores it and replays the full log.
 
 pub mod parse;
 
@@ -23,8 +27,15 @@ use crate::codec::crc::crc32c;
 use crate::codec::varint::encode_u64;
 use crate::state::{State, ValueRef};
 
-/// Snapshot format version written and accepted.
-pub const SNAPSHOT_VERSION: u32 = 1;
+/// Snapshot format version written and accepted. Version 1 stored
+/// inline value bytes; version 2 stores positions only (v1 files are
+/// ignored at open and the log replays, never an error).
+pub const SNAPSHOT_VERSION: u32 = 2;
+
+/// Blob ordinal reserved for the built-in FTS maintainer's blob.
+pub const FTS_BLOB_ORDINAL: u64 = u64::MAX;
+/// Blob ordinal reserved for the built-in vector maintainer's blob.
+pub const VECTOR_BLOB_ORDINAL: u64 = u64::MAX - 1;
 
 const MAGIC: [u8; 4] = *b"CDBS";
 
@@ -59,7 +70,9 @@ pub struct SnapshotData {
     /// `(table_id, key, ref)` entries; ref segment indexes `segments`.
     pub entries: Vec<(u64, Vec<u8>, ValueRef)>,
     /// `(table, ordinal, blob)` maintainer snapshots; `ordinal` is the
-    /// maintainer's index among maintainers registered for that table.
+    /// maintainer's index among custom maintainers registered for
+    /// that table, or [`FTS_BLOB_ORDINAL`]/[`VECTOR_BLOB_ORDINAL`]
+    /// for the built-in maintainers.
     pub maintainer_blobs: Vec<(String, u64, Vec<u8>)>,
 }
 
@@ -130,6 +143,27 @@ fn put_ref(out: &mut Vec<u8>, value_ref: &ValueRef) {
             bytes,
             segment,
             record_len,
+            offset,
+            frame_offset,
+            frame_len,
+        } if *frame_len > 0 => {
+            // Position-only encoding: the bytes stay in the segment
+            // (lazy-CRC-verified on read); the snapshot stores just
+            // the file location. Falls back to kind 0 below only for
+            // refs without a known segment position.
+            out.push(1);
+            encode_u64(*segment as u64, out);
+            encode_u64(*offset, out);
+            encode_u64(bytes.len() as u64, out);
+            encode_u64(*record_len, out);
+            encode_u64(*frame_offset, out);
+            encode_u64(*frame_len, out);
+        }
+        ValueRef::Inline {
+            bytes,
+            segment,
+            record_len,
+            ..
         } => {
             out.push(0);
             encode_u64(*segment as u64, out);
@@ -158,7 +192,10 @@ fn put_ref(out: &mut Vec<u8>, value_ref: &ValueRef) {
 /// Encode a snapshot.
 #[must_use]
 pub fn encode_snapshot(data: &SnapshotData) -> Vec<u8> {
-    let mut out = Vec::with_capacity(256);
+    let capacity = 256usize
+        .saturating_add(data.entries.len().saturating_mul(32))
+        .saturating_add(data.segments.len().saturating_mul(32));
+    let mut out = Vec::with_capacity(capacity);
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
     out.extend_from_slice(&data.generation.to_le_bytes());
@@ -233,10 +270,16 @@ pub fn state_from_snapshot(
                 bytes,
                 segment,
                 record_len,
+                offset,
+                frame_offset,
+                frame_len,
             } => ValueRef::Inline {
                 bytes: bytes.clone(),
                 segment: *remap.get(*segment)?,
                 record_len: *record_len,
+                offset: *offset,
+                frame_offset: *frame_offset,
+                frame_len: *frame_len,
             },
             ValueRef::File {
                 segment,

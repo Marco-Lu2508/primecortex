@@ -27,9 +27,13 @@ pub(crate) struct DocEntry {
 pub(crate) struct FtsTable {
     extract: super::FtsExtractFn,
     pub(crate) terms: BTreeMap<String, Vec<Posting>>,
+    /// Per-term tombstone counts, kept in sync with `terms` posting
+    /// flags so compaction checks are O(1) instead of rescanning the
+    /// whole posting list on every delete.
+    pub(crate) tombstone_counts: HashMap<String, u64>,
     pub(crate) docs: BTreeMap<u32, DocEntry>,
-    key_to_seq: HashMap<Vec<u8>, u32>,
-    next_seq: u32,
+    pub(crate) key_to_seq: HashMap<Vec<u8>, u32>,
+    pub(crate) next_seq: u32,
     pub(crate) total_len: u64,
     pub(crate) live_docs: u64,
 }
@@ -48,6 +52,7 @@ impl FtsTable {
         Self {
             extract,
             terms: BTreeMap::new(),
+            tombstone_counts: HashMap::new(),
             docs: BTreeMap::new(),
             key_to_seq: HashMap::new(),
             next_seq: 0,
@@ -82,10 +87,12 @@ impl FtsTable {
                     && !list[idx].tombstone
                 {
                     list[idx].tombstone = true;
+                    *self.tombstone_counts.entry(term.clone()).or_insert(0) += 1;
                 }
-                let tombstones = list.iter().filter(|p| p.tombstone).count();
                 // Compact once strictly more than 25% are tombstones.
-                compact = !list.is_empty() && tombstones * 4 > list.len();
+                // The count is maintained incrementally (never rescanned).
+                let tombstones = self.tombstone_counts.get(&term).copied().unwrap_or(0);
+                compact = !list.is_empty() && tombstones * 4 > list.len() as u64;
             }
             if compact {
                 self.compact_term(&term);
@@ -103,6 +110,9 @@ impl FtsTable {
         };
         if remove {
             self.terms.remove(term);
+            self.tombstone_counts.remove(term);
+        } else {
+            self.tombstone_counts.insert(term.to_string(), 0);
         }
     }
 
@@ -160,20 +170,36 @@ impl FtsTable {
         };
         self.total_len += u64::from(doc_len);
         for (term, tf) in counts {
-            let list = self.terms.entry(term).or_default();
-            match list.binary_search_by_key(&seq, |p| p.doc_seq) {
-                Ok(idx) => {
-                    list[idx].tf = tf;
-                    list[idx].tombstone = false;
+            let mut revived = false;
+            match self.terms.get_mut(&term) {
+                Some(list) => match list.binary_search_by_key(&seq, |p| p.doc_seq) {
+                    Ok(idx) => {
+                        revived = list[idx].tombstone;
+                        list[idx].tf = tf;
+                        list[idx].tombstone = false;
+                    }
+                    Err(idx) => list.insert(
+                        idx,
+                        Posting {
+                            doc_seq: seq,
+                            tf,
+                            tombstone: false,
+                        },
+                    ),
+                },
+                None => {
+                    self.terms.insert(
+                        term.clone(),
+                        vec![Posting {
+                            doc_seq: seq,
+                            tf,
+                            tombstone: false,
+                        }],
+                    );
                 }
-                Err(idx) => list.insert(
-                    idx,
-                    Posting {
-                        doc_seq: seq,
-                        tf,
-                        tombstone: false,
-                    },
-                ),
+            }
+            if revived && let Some(count) = self.tombstone_counts.get_mut(&term) {
+                *count = count.saturating_sub(1);
             }
         }
     }
@@ -199,6 +225,7 @@ impl FtsTable {
     /// Drop all index state and reinsert every `(key, value)` pair.
     pub(crate) fn rebuild(&mut self, entries: &[(Vec<u8>, Vec<u8>)]) {
         self.terms.clear();
+        self.tombstone_counts.clear();
         self.docs.clear();
         self.key_to_seq.clear();
         self.next_seq = 0;
@@ -242,6 +269,35 @@ mod tests {
         index.apply_delete(b"k2", b"shared word");
         index.apply_delete(b"k3", b"shared word");
         assert!(!index.terms.contains_key("shared"));
+    }
+
+    #[test]
+    fn tombstone_counter_tracks_bulk_deletes_and_revives() {
+        let mut index = plain_table();
+        for i in 0..8u8 {
+            let key = format!("k{i}");
+            index.apply_put(key.as_bytes(), None, b"shared x");
+        }
+        // Third tombstone of eight crosses 25%: list compacts, count resets.
+        index.apply_delete(b"k0", b"shared x");
+        index.apply_delete(b"k1", b"shared x");
+        assert_eq!(index.terms["shared"].len(), 8);
+        assert_eq!(index.tombstone_counts["shared"], 2);
+        index.apply_delete(b"k2", b"shared x");
+        assert_eq!(index.terms["shared"].len(), 5);
+        assert_eq!(index.tombstone_counts["shared"], 0);
+        // Reviving a deleted doc re-inserts its posting live.
+        index.apply_put(b"k0", None, b"shared x");
+        assert_eq!(index.terms["shared"].len(), 6);
+        assert!(index.terms["shared"].iter().all(|p| !p.tombstone));
+        assert_eq!(
+            index.tombstone_counts.get("shared").copied().unwrap_or(0),
+            0
+        );
+        // Update tombstones then revives the same term: counter nets to 0.
+        index.apply_put(b"k0", Some(b"shared x"), b"shared y");
+        assert_eq!(index.tombstone_counts["shared"], 0);
+        assert_eq!(index.live_docs(), 6);
     }
 
     #[test]
