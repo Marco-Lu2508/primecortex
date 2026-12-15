@@ -6,9 +6,10 @@
 //! **Action-Cards** with sources and a run id. A card's draft runs
 //! only after explicit approval in a normal session (Phase B).
 //!
-//! Host requirement: the ticker lives in the web process (attached
-//! in `primecortex-cli` web state, started lazily on the first
-//! proactive API call while enabled). There is no ticker in the
+//! Host requirement: the ticker lives in the web process (started
+//! from `serve()` when a persistent store is attached and proactive
+//! mode is enabled; the config API can start/stop it later).
+//! There is no ticker in the
 //! daemon or `schedule run` processes in this task — proactive
 //! requires the web process, like `schedule run` requires its
 //! foreground process. Deferred: CortexDB storage for proactive

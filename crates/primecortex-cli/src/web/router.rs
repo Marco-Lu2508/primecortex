@@ -294,6 +294,10 @@ pub fn router(state: Arc<WebState>) -> Router {
 
 /// Bind + serve until the process is killed (production path).
 pub async fn serve(state: Arc<WebState>, addr: SocketAddr) -> Result<(), String> {
+    // Proactive ticker: exactly one 60 s task, spawned here when a
+    // persistent store is attached and proactive mode is enabled
+    // (no-op otherwise; the config API can start it later).
+    super::proactive_api::ensure_proactive_ticker(&state);
     // Background auto-sync loop for multi-container Team Knowledge Base (pulls teammate
     // changes every 30s and pushes proactive Inbox notifications on new remote updates).
     if let Some(ts) = state.team_sync.clone() {

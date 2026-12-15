@@ -434,11 +434,11 @@ pub struct WebState {
     pub allow_privileged: bool,
     /// Opt-in proactive always-on agent store (default disabled = 0 solo cost).
     pub proactive: Arc<primecortex_orchestrate::ProactiveStore>,
-    /// Ticker spawn guard: the proactive ticker task is started
-    /// lazily by `proactive_api::ensure_proactive_ticker` on the
-    /// first proactive API call (the builder chain has no
-    /// `Arc<Self>` yet at `with_data_dir` time, and later builders
-    /// attach the real inbox). `true` once spawned.
+    /// Ticker spawn guard: `true` once the single proactive ticker
+    /// task exists. Spawned by `proactive_api::ensure_proactive_ticker`
+    /// from `router::serve` (server start) and re-checked on
+    /// proactive API calls so enabling in the UI starts it without
+    /// a restart (the builder chain has no `Arc<Self>` yet).
     pub(crate) proactive_ticker_started: std::sync::atomic::AtomicBool,
     /// Opt-in Web Auth manager (HttpOnly session cookies, PBKDF2 password, OIDC/SSO, trusted proxy).
     pub auth: Arc<auth::AuthManager>,

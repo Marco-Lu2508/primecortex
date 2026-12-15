@@ -148,3 +148,54 @@ fn sanitize_excerpt_redacts_and_truncates() {
     assert!(!out.contains("fakefakefake"));
     assert!(out.chars().count() <= 500);
 }
+
+#[test]
+fn reaper_fails_executing_cards_without_live_turn() {
+    let tmp = std::env::temp_dir().join(format!("pc-proactive-reap-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+    let fixture = r#"{
+        "enabled": true,
+        "cards": [
+            {"id":"dead","responsibility_id":null,"title":"Dead","summary":"s",
+             "priority":"action","draft_action":"do","state_hash":"h1",
+             "status":"executing","created_at_unix":1,"run_id":"r",
+             "execution_session_id":"dead-session"},
+            {"id":"live","responsibility_id":null,"title":"Live","summary":"s",
+             "priority":"action","draft_action":"do","state_hash":"h2",
+             "status":"executing","created_at_unix":1,"run_id":"r",
+             "execution_session_id":"live-session"},
+            {"id":"orphan","responsibility_id":null,"title":"Orphan","summary":"s",
+             "priority":"action","draft_action":"do","state_hash":"h3",
+             "status":"executing","created_at_unix":1,"run_id":"r"},
+            {"id":"pending","responsibility_id":null,"title":"Pending","summary":"s",
+             "priority":"action","draft_action":"do","state_hash":"h4",
+             "status":"pending","created_at_unix":1,"run_id":"r"}
+        ]
+    }"#;
+    std::fs::write(tmp.join("proactive.json"), fixture).expect("write fixture");
+    let store = ProactiveStore::open(&tmp).expect("open");
+    let live: std::collections::HashSet<String> = ["live-session".to_owned()].into_iter().collect();
+    assert_eq!(store.reap_interrupted_cards(&live).expect("reap"), 2);
+    let snap = store.snapshot();
+    let by_id = |id: &str| snap.cards.iter().find(|c| c.id == id).expect("card");
+    assert_eq!(by_id("dead").status, super::state::ActionCardStatus::Failed);
+    assert_eq!(
+        by_id("dead").execution_error.as_deref(),
+        Some("interrupted")
+    );
+    assert_eq!(
+        by_id("orphan").status,
+        super::state::ActionCardStatus::Failed
+    );
+    assert_eq!(
+        by_id("live").status,
+        super::state::ActionCardStatus::Executing
+    );
+    assert_eq!(
+        by_id("pending").status,
+        super::state::ActionCardStatus::Pending
+    );
+    // Idempotent: live card still executing, nothing left to reap.
+    assert_eq!(store.reap_interrupted_cards(&live).expect("reap2"), 0);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

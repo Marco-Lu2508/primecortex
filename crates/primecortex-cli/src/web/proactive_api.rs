@@ -156,9 +156,33 @@ impl ProactiveRunner for WebProactiveRunner {
     }
 }
 
+/// Session ids with a live turn right now (running or attached
+/// live streams) — the reaper's keep-set.
+async fn live_execution_session_ids(state: &WebState) -> HashSet<String> {
+    let mut out = HashSet::new();
+    {
+        let running = state.running_turns.lock().await;
+        out.extend(running.iter().map(|sid| sid.to_string()));
+    }
+    {
+        let live = state.live_turns.lock().await;
+        out.extend(live.keys().map(|sid| sid.to_string()));
+    }
+    out
+}
+
+/// Fail `Executing` cards whose execution session has no live turn.
+async fn reap_interrupted_cards(state: &WebState) {
+    let live = live_execution_session_ids(state).await;
+    let _ = state.proactive.reap_interrupted_cards(&live);
+}
+
 /// Spawn the single 60 s proactive ticker when a persistent store
 /// is attached and proactive mode is enabled. Idempotent; called
-/// lazily from the proactive handlers (see `WebState` field doc).
+/// from `router::serve` at server start and re-checked on
+/// proactive API calls (enabling starts it without a restart;
+/// disabling makes the loop skip checks). The ticker reaps
+/// interrupted `Executing` cards at start and on every tick.
 pub(super) fn ensure_proactive_ticker(state: &Arc<WebState>) {
     use std::sync::atomic::Ordering;
     if state.proactive_ticker_started.swap(true, Ordering::SeqCst) {
@@ -179,9 +203,11 @@ pub(super) fn ensure_proactive_ticker(state: &Arc<WebState>) {
     }
     let bg = Arc::clone(state);
     tokio::spawn(async move {
+        reap_interrupted_cards(&bg).await;
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
             interval.tick().await;
+            reap_interrupted_cards(&bg).await;
             let snap = bg.proactive.snapshot();
             if !snap.enabled {
                 continue;
@@ -432,6 +458,7 @@ pub(super) async fn card_action_handler(
         if let Ok(Some(executing)) = state.proactive.mark_card_executing(&id, &sid.to_string()) {
             response_card = executing;
         }
+        state.running_turns.lock().await.insert(sid);
         let state_bg = Arc::clone(&state);
         let prompt = updated.draft_action.clone();
         let card_id_bg = id.clone();
@@ -459,6 +486,7 @@ pub(super) async fn card_action_handler(
             let _ = state_bg
                 .proactive
                 .set_card_execution_status(&card_id_bg, status);
+            state_bg.running_turns.lock().await.remove(&sid);
         });
     } else if act_low == "ignore" || act_low == "mute" {
         // Learn permanent user preference in the Vault if data_dir is configured.
@@ -818,5 +846,87 @@ mod tests {
             poll_card_status(&state.proactive, &card.id, "failed").await,
             "card should reach failed"
         );
+    }
+
+    fn persistent_state(text: &str, enabled: bool) -> (Arc<WebState>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("pc-proactive-ticker-{}", SessionId::new_v4()));
+        let pstore =
+            primecortex_orchestrate::ProactiveStore::open(&dir).expect("open proactive store");
+        pstore
+            .update_config(Some(enabled), None, None, None)
+            .expect("config");
+        let runner: Arc<dyn TurnRunner> = Arc::new(FakeTurnRunner {
+            text: text.to_owned(),
+            fail: false,
+        });
+        let mut ws = WebState::new(
+            Arc::new(SessionStore::in_memory().expect("store")),
+            runner,
+            "fake",
+            "fake-model",
+            None,
+            "/tmp",
+        );
+        ws.proactive = Arc::new(pstore);
+        (Arc::new(ws), dir)
+    }
+
+    async fn poll_runs(store: &primecortex_orchestrate::ProactiveStore, at_least: usize) -> bool {
+        for _ in 0..200 {
+            if store.snapshot().runs.len() >= at_least {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn ticker_start_hook_runs_due_responsibility_without_api_call() {
+        use std::sync::atomic::Ordering;
+        let text = r#"{"cards":[{"title":"CI failed","summary":"clippy failed","priority":"urgent","draft_action":"fix it","sources":[]}]}"#;
+        let (state, dir) = persistent_state(text, true);
+        state
+            .proactive
+            .upsert_responsibility(None, "CI Watcher", "watch ci", true)
+            .expect("upsert");
+        // Exactly what router::serve calls at server start.
+        ensure_proactive_ticker(&state);
+        assert!(state.proactive_ticker_started.load(Ordering::SeqCst));
+        assert!(
+            poll_runs(&state.proactive, 1).await,
+            "ticker should run a due responsibility with no API call"
+        );
+        let snap = state.proactive.snapshot();
+        assert_eq!(snap.cards.len(), 1);
+        assert_eq!(snap.tokens_used_today, 15);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ticker_not_spawned_when_disabled_and_starts_on_enable() {
+        use std::sync::atomic::Ordering;
+        let (state, dir) = persistent_state(r#"{"cards":[]}"#, false);
+        state
+            .proactive
+            .upsert_responsibility(None, "CI Watcher", "watch ci", true)
+            .expect("upsert");
+        ensure_proactive_ticker(&state);
+        assert!(!state.proactive_ticker_started.load(Ordering::SeqCst));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(state.proactive.snapshot().runs.is_empty());
+
+        // Enabling (what the config handler does) starts the ticker.
+        state
+            .proactive
+            .update_config(Some(true), None, None, None)
+            .expect("enable");
+        ensure_proactive_ticker(&state);
+        assert!(state.proactive_ticker_started.load(Ordering::SeqCst));
+        assert!(
+            poll_runs(&state.proactive, 1).await,
+            "ticker should run after enable"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
