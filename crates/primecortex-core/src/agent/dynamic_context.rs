@@ -3,8 +3,6 @@
 
 use primecortex_types::{ContentPart, Message, Role};
 
-use super::*;
-
 /// Inject the per-turn dynamic learning context (playbook, picked
 /// skills, reflections, profile preferences) into a REQUEST CLONE of
 /// the history: appended as a suffix to this turn's user message (the
@@ -62,55 +60,6 @@ pub(super) fn inject_mid_turn_annexes(
             });
         }
     }
-}
-
-/// Speculative read-only tool dispatch launched during `stream.next()` so
-/// disk/network reads overlap with the tail of LLM streaming.
-pub(super) async fn dispatch_tool_speculative(
-    tools: Arc<ToolRegistry>,
-    observer: Option<SharedTurnObserver>,
-    ctx: ToolContext,
-    call: ToolCall,
-    cancel: CancellationToken,
-) -> (primecortex_types::ToolOutput, std::time::Duration) {
-    if let Some(obs) = &observer {
-        obs.on_tool_started(&call.name, &call.arguments);
-    }
-    let started = std::time::Instant::now();
-    let output = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => primecortex_types::ToolOutput::error(
-            format!("tool {} cancelled", call.name)
-        ),
-        result = tools.dispatch(&ctx, &call) => match result {
-            Ok(o) => o,
-            Err(PrimeCortexError::NotFound(m)) => primecortex_types::ToolOutput::error(m),
-            Err(e) => primecortex_types::ToolOutput::error(e.to_string()),
-        },
-    };
-    if let Some(obs) = &observer {
-        obs.on_tool_finished(&call.name, output.is_error);
-        let preview: String = output.content.to_string().chars().take(600).collect();
-        obs.on_tool_result(&call.name, output.is_error, &preview);
-        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let bytes_returned = serde_json::to_vec(&output.content).map_or(0, |v| v.len());
-        obs.on_tool_call_timed(&ToolCallFacts {
-            name: call.name.clone(),
-            is_error: output.is_error,
-            latency_ms,
-            bytes_returned,
-            command: if matches!(call.name.as_str(), "shell.run" | "code.exec") {
-                call.arguments
-                    .get("command")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned)
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            },
-        });
-    }
-    (output, started.elapsed())
 }
 
 /// Hard cap for learned content injected per turn, in Unicode

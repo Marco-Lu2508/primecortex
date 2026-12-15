@@ -1,0 +1,552 @@
+//! Tool dispatch plumbing: checkpoints, approvals, effect ledger,
+//! observed dispatch and tool-result finishing.
+
+use primecortex_tools::{ToolContext, ToolRegistry};
+use primecortex_types::{Message, ToolCall};
+use tokio_util::sync::CancellationToken;
+
+use std::sync::Arc;
+
+use super::*;
+
+/// Speculative read-only tool dispatch launched during `stream.next()` so
+/// disk/network reads overlap with the tail of LLM streaming.
+pub(super) async fn dispatch_tool_speculative(
+    tools: Arc<ToolRegistry>,
+    observer: Option<SharedTurnObserver>,
+    ctx: ToolContext,
+    call: ToolCall,
+    cancel: CancellationToken,
+) -> (primecortex_types::ToolOutput, std::time::Duration) {
+    if let Some(obs) = &observer {
+        obs.on_tool_started(&call.name, &call.arguments);
+    }
+    let started = std::time::Instant::now();
+    let output = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => primecortex_types::ToolOutput::error(
+            format!("tool {} cancelled", call.name)
+        ),
+        result = tools.dispatch(&ctx, &call) => match result {
+            Ok(o) => o,
+            Err(PrimeCortexError::NotFound(m)) => primecortex_types::ToolOutput::error(m),
+            Err(e) => primecortex_types::ToolOutput::error(e.to_string()),
+        },
+    };
+    if let Some(obs) = &observer {
+        obs.on_tool_finished(&call.name, output.is_error);
+        let preview: String = output.content.to_string().chars().take(600).collect();
+        obs.on_tool_result(&call.name, output.is_error, &preview);
+        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let bytes_returned = serde_json::to_vec(&output.content).map_or(0, |v| v.len());
+        obs.on_tool_call_timed(&ToolCallFacts {
+            name: call.name.clone(),
+            is_error: output.is_error,
+            latency_ms,
+            bytes_returned,
+            command: if matches!(call.name.as_str(), "shell.run" | "code.exec") {
+                call.arguments
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            },
+        });
+    }
+    (output, started.elapsed())
+}
+
+impl Agent {
+    /// Snapshot affected paths before a mutating dispatch (best
+    /// effort: a disk failure is logged on stderr and never blocks
+    /// the tool — checkpoints are a safety net, not a gate).
+    pub(super) fn snapshot_before_dispatch(
+        &self,
+        ctx: &ToolContext,
+        call: &ToolCall,
+        mutates: bool,
+    ) {
+        if !self.cfg.checkpoints || !mutates {
+            return;
+        }
+        let paths = crate::checkpoint::affected_paths(&call.name, &call.arguments);
+        if paths.is_empty() {
+            return;
+        }
+        let store = crate::checkpoint::CheckpointStore::new(&ctx.cwd);
+        if let Err(e) = store.snapshot(&ctx.session_id, &call.name, &paths) {
+            eprintln!(
+                "primecortex: checkpoint before {} failed (continuing): {e}",
+                call.name
+            );
+        }
+    }
+
+    /// Collect one model reply as joined text (no tools, no history
+    /// mutation) for Self-Refine feedback/refine rounds. Returns
+    /// `Ok(None)` when the cancel token fired mid-stream. Observer
+    /// text deltas still stream live.
+    pub(super) async fn collect_model_text(
+        &self,
+        history: &[Message],
+        ctx: &ToolContext,
+        cancel: &CancellationToken,
+    ) -> Result<Option<String>> {
+        let req = CompletionRequest {
+            system: self.cfg.system.clone(),
+            messages: history.to_vec(),
+            tools: Vec::new(),
+            reasoning_effort: self.cfg.reasoning_effort.clone(),
+            max_tokens: None,
+            response_format: None,
+        };
+        let mut stream = match tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            opened = self.provider.stream(req) => Some(opened),
+        } {
+            Some(Ok(s)) => s,
+            Some(Err(e)) => {
+                self.hooks.on_error(&e);
+                return Err(e);
+            }
+            None => return Ok(None),
+        };
+        let mut text = String::new();
+        while let Some(event) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            next = stream.next() => next,
+        } {
+            match event? {
+                ProviderEvent::TextDelta(t) => {
+                    if let Some(observer) = &self.observer {
+                        observer.on_text_delta(&t);
+                    }
+                    text.push_str(&t);
+                }
+                ProviderEvent::ThinkingDelta(t) => {
+                    if let Some(observer) = &self.observer {
+                        observer.on_thinking_delta(&t);
+                    }
+                }
+                ProviderEvent::ToolCall(_)
+                | ProviderEvent::ThoughtSignature { .. }
+                | ProviderEvent::Done { .. }
+                | ProviderEvent::CacheUsage { .. } => {}
+            }
+        }
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let _ = ctx;
+        Ok(Some(text))
+    }
+
+    /// Dispatch one tool call with observer notifications, honouring
+    /// cancellation: a tool that is still running when the token fires
+    /// is dropped and reported as a cancelled error output. Returns
+    /// the output plus the measured dispatch latency (the same
+    /// `dispatch_started` clock the trace facts use): the stall
+    /// tracker's long-tool exemption keys on it.
+    pub(super) async fn dispatch_observed(
+        &self,
+        ctx: &ToolContext,
+        call: &ToolCall,
+        cancel: &CancellationToken,
+    ) -> (primecortex_types::ToolOutput, std::time::Duration) {
+        if let Some(observer) = &self.observer {
+            observer.on_tool_started(&call.name, &call.arguments);
+        }
+        // Additive trace emission (Phase 1.2): dispatch timing starts
+        // here so both exits below (paging tools, normal/cancelled
+        // dispatch) report the same facts shape.
+        let dispatch_started = std::time::Instant::now();
+        let timed_facts = |output: &primecortex_types::ToolOutput| ToolCallFacts {
+            name: call.name.clone(),
+            is_error: output.is_error,
+            latency_ms: u64::try_from(dispatch_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            bytes_returned: serde_json::to_vec(&output.content).map_or(0, |v| v.len()),
+            // Additive (pc28): carry the requested shell command so
+            // downstream efficiency reporting can classify cargo /
+            // verify dispatches from facts, not from tool names.
+            // Non-shell tools and missing/non-string arguments stay
+            // honestly empty; the string is never derived from output.
+            command: if matches!(call.name.as_str(), "shell.run" | "code.exec") {
+                call.arguments
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            },
+        };
+        // MemGPT paging tools operate on the agent-local page state.
+        if matches!(call.name.as_str(), "memory.page_in" | "memory.page_out") {
+            let page_id = call
+                .arguments
+                .get("page_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let output = match self.paged_state.lock() {
+                Ok(mut guard) => match guard.as_mut() {
+                    Some(paged) => {
+                        let (payload, is_error) =
+                            crate::paging::run_page_tool(paged, &call.name, page_id);
+                        primecortex_types::ToolOutput {
+                            content: payload,
+                            is_error,
+                        }
+                    }
+                    None => primecortex_types::ToolOutput::error(
+                        "paging not active for this turn (no paging budget configured)",
+                    ),
+                },
+                Err(_) => primecortex_types::ToolOutput::error("paging state poisoned"),
+            };
+            if let Some(observer) = &self.observer {
+                observer.on_tool_finished(&call.name, output.is_error);
+                observer.on_tool_call_timed(&timed_facts(&output));
+            }
+            return (output, dispatch_started.elapsed());
+        }
+        let output = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => primecortex_types::ToolOutput::error(
+                format!("tool {} cancelled", call.name)
+            ),
+            result = self.tools.dispatch(ctx, call) => match result {
+                Ok(o) => o,
+                Err(PrimeCortexError::NotFound(m)) => primecortex_types::ToolOutput::error(m),
+                Err(e) => primecortex_types::ToolOutput::error(e.to_string()),
+            },
+        };
+        if let Some(observer) = &self.observer {
+            observer.on_tool_finished(&call.name, output.is_error);
+            let preview: String = output.content.to_string().chars().take(600).collect();
+            observer.on_tool_result(&call.name, output.is_error, &preview);
+            observer.on_tool_call_timed(&timed_facts(&output));
+        }
+        (output, dispatch_started.elapsed())
+    }
+
+    /// Post-dispatch bookkeeping for one tool result, applied in
+    /// batch order (serial and parallel paths share this verbatim):
+    /// error learning marks + first-error state hint, executed-only
+    /// `tools_run` accounting, PostToolUse hook + redaction,
+    /// trifecta provenance noting/marker, history append.
+    /// `run_post=false` reproduces the malformed/nudged
+    /// continue-path (no PostToolUse, no provenance marking);
+    /// `mark_recovered=false` + `nudged=true` reproduces the
+    /// loop-guard nudge marks (turn error + nudge, no recovered mark).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish_tool_result(
+        &self,
+        ctx: &ToolContext,
+        call: &ToolCall,
+        content: serde_json::Value,
+        is_error: bool,
+        executed: bool,
+        dispatched: bool,
+        run_post: bool,
+        mark_recovered: bool,
+        nudged: bool,
+        history: &mut Vec<Message>,
+        tools_run: &mut Vec<String>,
+        turn_tool_error: &mut bool,
+        recovered_tool_error: &mut bool,
+        loop_guard_nudged: &mut bool,
+        state_on_error_done: &mut bool,
+        touched_paths: &[String],
+        dynamic_context: &mut String,
+        injected_memory_ids: &mut Vec<String>,
+        provenance: &mut crate::guardrails::TurnProvenance,
+        mutates: bool,
+        tool_latency: std::time::Duration,
+        stall_tracker: &mut StallTracker,
+        lesson_state: &mut LessonTurnState,
+        injection_plan: &mut Vec<InjectionPlanRow>,
+        lesson_call_log: &mut Vec<String>,
+    ) {
+        // Stall detection (Masterplan 2.6): feed the progress
+        // tracker with the PRE-hook content and the authoritative
+        // executed flag before any post-processing can replace it.
+        stall_tracker.note_call_timed(
+            call,
+            &content,
+            is_error,
+            executed,
+            mutates,
+            &ctx.cwd,
+            tool_latency,
+        );
+        // pc16: log this call's arguments for the followed proxy
+        // (arguments only — never the tool name, see `lesson_followed`).
+        lesson_call_log.push(call.arguments.to_string());
+        // pc16 first-touch: an EXECUTED call touching a path injects
+        // the top-k lessons for that path's scope (≤1× per scope glob
+        // per turn, probation-gated) at the tail of the dynamic
+        // suffix — visible from the next model call on.
+        if executed {
+            let targets = lesson_target_paths(&call.arguments, &ctx.cwd);
+            if !targets.is_empty() {
+                self.inject_lessons_for_scope(
+                    &ctx.session_id,
+                    &targets,
+                    &[
+                        primecortex_memory::LessonTrigger::TaskStart,
+                        primecortex_memory::LessonTrigger::FirstTouch,
+                    ],
+                    &ctx.cwd,
+                    lesson_state,
+                    dynamic_context,
+                    injection_plan,
+                );
+            }
+        }
+        if is_error {
+            *turn_tool_error = true;
+            if mark_recovered {
+                *recovered_tool_error = true;
+            }
+            if nudged {
+                *loop_guard_nudged = true;
+            }
+            let raw_error = tool_content_error_text(&content);
+            if !*state_on_error_done {
+                *state_on_error_done = true;
+                self.state_hint_for_error(
+                    &raw_error,
+                    &ctx.cwd,
+                    touched_paths,
+                    dynamic_context,
+                    injected_memory_ids,
+                );
+            }
+            // pc16 on-failure: only REAL failures (read/grep
+            // exploration errors excluded by `lesson_error_gate`)
+            // look up `on_failure` lessons by normalized signature,
+            // ≤1× per (signature, turn) — see `inject_lessons_for_error`.
+            if lesson_error_gate(&call.name, &raw_error) {
+                self.inject_lessons_for_error(
+                    &ctx.session_id,
+                    &raw_error,
+                    &ctx.cwd,
+                    lesson_state,
+                    dynamic_context,
+                    injection_plan,
+                );
+            }
+        }
+        // Executed-only `tools_run`: denied/blocked/unapproved/
+        // ledger-blocked/nudged calls never reach this list, so
+        // the quiet-stop classification below (and every other
+        // consumer) sees only tools that actually ran.
+        if executed {
+            tools_run.push(call.name.clone());
+        }
+        // PostToolUse hooks may replace the content; secrets are
+        // redacted regardless (fail-closed default in the notifier).
+        let final_content = if run_post {
+            let final_content = self.hooks.post_tool_use(call, &content, is_error);
+            // Provenance marker + turn tracking: results of
+            // untrusted-class tools (web/browser/MCP, reads outside
+            // the workspace) are labelled as data-not-instructions
+            // and poison the trifecta context for later egress.
+            if dispatched
+                && crate::guardrails::is_untrusted_result_tool(
+                    &call.name,
+                    Some(&call.arguments),
+                    &ctx.cwd,
+                )
+            {
+                provenance.note_tool_result(&call.name, Some(&call.arguments), &ctx.cwd);
+                crate::guardrails::mark_untrusted_content(final_content)
+            } else {
+                final_content
+            }
+        } else {
+            content
+        };
+        history.push(Message {
+            role: Role::Tool,
+            content: vec![ContentPart::ToolResult {
+                tool_call_id: call.id.clone(),
+                name: call.name.clone(),
+                content: final_content,
+                is_error,
+            }],
+        });
+    }
+
+    /// The attached session store for the tool-effect ledger, when
+    /// ledgering is on: `effect_ledger_enabled` config gate, the
+    /// `PRIMECORTEX_EFFECT_LEDGER=0` env opt-out (read per dispatch),
+    /// and a store attached via `reflections` (no store = nowhere
+    /// durable to log = ledger off, see `AgentConfig` docs).
+    pub(super) fn effect_ledger_store(&self) -> Option<Arc<crate::session_store::SessionStore>> {
+        if !self.cfg.effect_ledger_enabled {
+            return None;
+        }
+        let env_off = std::env::var("PRIMECORTEX_EFFECT_LEDGER")
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off" | "no"
+                )
+            })
+            .unwrap_or(false);
+        if env_off {
+            return None;
+        }
+        self.cfg.reflections.clone()
+    }
+
+    /// Dispatch one tool through the append-only effect ledger:
+    /// for a `mutates` tool with a ledger store attached, write the
+    /// `pending` row (deterministic effect key) BEFORE dispatch and
+    /// finalize it (`completed`/`failed` + result hash) afterwards.
+    /// Fail-closed on the write side: a ledger error — or a key that
+    /// is already recorded (post-crash retry) — blocks the tool
+    /// entirely, it never runs unlogged. A FINALIZATION error after
+    /// execution cannot un-run the effect: it is warned loudly and
+    /// the entry stays `pending` for `sessions verify` to flag.
+    /// Non-mutating tools and the no-store/no-ledger case dispatch
+    /// exactly as [`Agent::dispatch_observed`].
+    ///
+    /// Returns `(output, executed, latency)`: `executed` is `true` only when
+    /// the dispatch function was actually entered — ledger-blocked
+    /// calls (write failure / already-recorded key) return `false`
+    /// so callers never count them as run.
+    pub(super) async fn dispatch_with_ledger(
+        &self,
+        ctx: &ToolContext,
+        call: &ToolCall,
+        cancel: &CancellationToken,
+        mutates: bool,
+        turn_index: i64,
+        call_index: &mut i64,
+    ) -> (primecortex_types::ToolOutput, bool, std::time::Duration) {
+        // Interactive live-browser tools (`browser.open`, `browser.cua`, `browser.goto`, ...)
+        // operate on live observable UI state and must remain re-executable after server restarts
+        // or session compaction without being permanently refused by a prior completed ledger key.
+        let Some(store) = (mutates && !call.name.starts_with("browser."))
+            .then(|| self.effect_ledger_store())
+            .flatten()
+        else {
+            let (output, latency) = self.dispatch_observed(ctx, call, cancel).await;
+            return (output, true, latency);
+        };
+        let effect_key = format!("{}:{turn_index}:{}", ctx.session_id, *call_index);
+        *call_index += 1;
+        let args_hash = crate::session_store::ledger_text_hash(&call.arguments.to_string());
+        match store.ledger_begin(
+            &ctx.session_id,
+            turn_index,
+            &effect_key,
+            &call.name,
+            &args_hash,
+        ) {
+            Err(e) => (
+                primecortex_types::ToolOutput::error(format!(
+                    "tool {} not executed: effect ledger write failed (fail-closed): {e}",
+                    call.name
+                )),
+                false,
+                std::time::Duration::ZERO,
+            ),
+            Ok((existing, false)) => (
+                primecortex_types::ToolOutput::error(format!(
+                    "tool {} not executed: effect {effect_key} already recorded \
+                     with status {} — refusing to re-execute an effect of \
+                     unknown outcome (inspect: sessions ledger/verify {})",
+                    call.name, existing.status, ctx.session_id
+                )),
+                false,
+                std::time::Duration::ZERO,
+            ),
+            Ok((_, true)) => {
+                let (output, latency) = self.dispatch_observed(ctx, call, cancel).await;
+                let status = if output.is_error {
+                    crate::session_store::TOOL_EFFECT_FAILED
+                } else {
+                    crate::session_store::TOOL_EFFECT_COMPLETED
+                };
+                let result_hash =
+                    crate::session_store::ledger_text_hash(&output.content.to_string());
+                if let Err(e) = store.ledger_complete(&effect_key, status, &result_hash) {
+                    eprintln!(
+                        "primecortex: WARN effect ledger completion for {effect_key} \
+                         failed after tool {} already executed (entry stays pending \
+                         as a crash suspect): {e}",
+                        call.name
+                    );
+                }
+                (output, true, latency)
+            }
+        }
+    }
+
+    /// Ask for approval: async approver first, then the synchronous
+    /// callback, then deny. The async future is dropped on cancel.
+    ///
+    /// Bound approvals (pc9): a still-valid pre-grant for exactly
+    /// `hash(tool + canonical args)` is consumed (single-use) and
+    /// covers this call without asking. Otherwise the approver is
+    /// asked; a "yes" is recorded against that exact key and burned
+    /// immediately, so it can never be replayed for a second dispatch
+    /// — changed args miss the ledger and trigger a fresh ask.
+    pub(super) async fn ask_approval(
+        &self,
+        ctx: &ToolContext,
+        call: &ToolCall,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let ledger = &self.cfg.guardrails.approvals;
+        if ledger.consume_now(&call.name, &call.arguments) {
+            return true;
+        }
+        let verdict = if let Some(approver) = &self.async_approver {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => false,
+                verdict = approver.approve(&ctx.session_id, &call.name, &call.arguments) => verdict,
+            }
+        } else {
+            self.approver
+                .as_ref()
+                .map(|a| a(&call.name, &call.arguments))
+                .unwrap_or(false)
+        };
+        if verdict {
+            let now = std::time::Instant::now();
+            ledger.grant(
+                &call.name,
+                &call.arguments,
+                crate::guardrails::DEFAULT_APPROVAL_TTL,
+                now,
+            );
+            let _ = ledger.consume(&call.name, &call.arguments, now);
+        }
+        verdict
+    }
+
+    pub(super) fn notify_sink(
+        &self,
+        history: &[Message],
+        ctx: &ToolContext,
+        steps: usize,
+    ) -> Result<()> {
+        let session_id = ctx
+            .session_id
+            .parse::<SessionId>()
+            .unwrap_or_else(|_| SessionId::default());
+        if let Some(sink) = &self.sink {
+            sink.on_turn(session_id, history, steps)?;
+        }
+        Ok(())
+    }
+}
