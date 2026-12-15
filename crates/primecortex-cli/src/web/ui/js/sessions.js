@@ -35,7 +35,21 @@ function renderSessionsList() {
   if (!filtered.length) {
     const empty = document.createElement("li");
     empty.className = "sessions-empty";
-    empty.textContent = q ? "No matching threads." : "No threads yet. Send a prompt or click New thread.";
+    const emptyStr = {
+      de: "Keine übereinstimmenden Chats.",
+      fr: "Aucune conversation correspondante.",
+      es: "Sin chats coincidentes.",
+      ja: "該当するスレッドはありません。",
+      zh: "没有匹配的对话。",
+    }[currentLang] || "No matching threads.";
+    const emptyAll = {
+      de: "Noch keine Chats. Schick eine Nachricht oder klicke Neuer Chat.",
+      fr: "Aucune conversation pour le moment. Envoyez un message ou cliquez sur Nouveau chat.",
+      es: "Aún no hay chats. Envía un mensaje o haz clic en Nuevo chat.",
+      ja: "スレッドはまだありません。メッセージを送信するか、新しいチャットをクリックしてください。",
+      zh: "暂无对话。发送消息或点击新对话。",
+    }[currentLang] || "No threads yet. Send a prompt or click New thread.";
+    empty.textContent = q ? emptyStr : emptyAll;
     ul.appendChild(empty);
     return;
   }
@@ -44,13 +58,19 @@ function renderSessionsList() {
     li.className = "session-row" + (s.id === currentId ? " active" : "");
     const span = document.createElement("span");
     span.className = "stitle";
-    const de = (typeof currentLang !== "undefined" && currentLang === "de");
-    span.textContent = s.title || (de ? "Neuer Chat" : "New chat");
-    span.title = s.title || (de ? "Doppelklick zum Umbenennen" : "Double-click to rename");
+    const sessStr = {
+      de: { fresh: "Neuer Chat", dbl: "Doppelklick zum Umbenennen", prompt: "Chat umbenennen:", rename: "Umbenennen", del: "Chat löschen" },
+      fr: { fresh: "Nouveau chat", dbl: "Double-cliquer pour renommer", prompt: "Renommer le chat :", rename: "Renommer", del: "Supprimer le chat" },
+      es: { fresh: "Nuevo chat", dbl: "Doble clic para renombrar", prompt: "Renombrar chat:", rename: "Renombrar", del: "Eliminar chat" },
+      ja: { fresh: "新しいチャット", dbl: "ダブルクリックで名前を変更", prompt: "チャット名を変更:", rename: "名前を変更", del: "チャットを削除" },
+      zh: { fresh: "新对话", dbl: "双击重命名", prompt: "重命名对话:", rename: "重命名", del: "删除对话" },
+    }[currentLang] || { fresh: "New chat", dbl: "Double-click to rename", prompt: "Rename chat:", rename: "Rename", del: "Delete thread" };
+    span.textContent = s.title || sessStr.fresh;
+    span.title = s.title || sessStr.dbl;
     const doRename = async (ev) => {
       ev.stopPropagation();
       const cur = s.title || "";
-      const next = window.prompt(de ? "Chat umbenennen:" : "Rename chat:", cur);
+      const next = window.prompt(sessStr.prompt, cur);
       if (!next || !next.trim() || next.trim() === cur) return;
       await fetch("/api/sessions/" + encodeURIComponent(s.id), {
         method: "PATCH",
@@ -61,10 +81,10 @@ function renderSessionsList() {
     };
     span.ondblclick = doRename;
     const ren = document.createElement("button");
-    ren.type = "button"; ren.className = "sdel"; ren.title = de ? "Umbenennen" : "Rename"; ren.textContent = "✎";
+    ren.type = "button"; ren.className = "sdel"; ren.title = sessStr.rename; ren.textContent = "✎";
     ren.onclick = doRename;
     const del = document.createElement("button");
-    del.type = "button"; del.className = "sdel"; del.title = de ? "Chat löschen" : "Delete thread"; del.textContent = "×";
+    del.type = "button"; del.className = "sdel"; del.title = sessStr.del; del.textContent = "×";
     del.onclick = async (ev) => {
       ev.stopPropagation();
       await fetch("/api/sessions/" + encodeURIComponent(s.id), { method: "DELETE" });
