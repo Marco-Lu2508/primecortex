@@ -1,6 +1,7 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { APPROVAL_LABELS, renderApprovalMode } from "./approval-mode.js";
 import { $, currentApprovalMode, currentLang, lastHarnessRev, setCurrentLang, setLastHarnessRev, splitBrowserId } from "./state.js";
+import { applyWebTheme } from "./themes.js";
 
 // ---- International Multi-Language i18n (EN / DE / FR / ES / JA / ZH) + Live Harness Sync ----
 const I18N = {
@@ -170,8 +171,8 @@ async function syncHarnessConfig(initial = false) {
     setLastHarnessRev(cfg.revision);
     if (cfg.language && cfg.language !== currentLang) applyLanguage(cfg.language);
     else if (initial) applyLanguage(cfg.language || "en");
-    if (cfg.theme && typeof applyTheme === "function") {
-      try { applyTheme(cfg.theme); } catch (e) {}
+    if (cfg.theme) {
+      try { applyWebTheme(cfg.theme); } catch (e) {}
     }
   } catch (e) {
     if (initial) applyLanguage("en");

@@ -1,4 +1,6 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
+import { apiFetch } from "./api.js";
+import { escapeHtml } from "./markdown.js";
 import { $ } from "./state.js";
 
 // ---------------------------------------------------------------------------
@@ -35,16 +37,16 @@ import { $ } from "./state.js";
       }
       cardsEl.innerHTML = cards.map((c) => {
         const pColor = c.priority === "urgent" ? "#f87171" : c.priority === "action" ? "#fbbf24" : "#94a3b8";
-        return `<div class="pc-action-card" data-card-id="${esc(c.id)}" style="border:1px solid var(--border);border-left:3px solid ${pColor};border-radius:10px;padding:10px;background:rgba(255,255,255,0.03);display:flex;flex-direction:column;gap:6px;">
+        return `<div class="pc-action-card" data-card-id="${escapeHtml(c.id)}" style="border:1px solid var(--border);border-left:3px solid ${pColor};border-radius:10px;padding:10px;background:rgba(255,255,255,0.03);display:flex;flex-direction:column;gap:6px;">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-            <strong style="font-size:12.5px;color:var(--text);">${esc(c.title)}</strong>
-            <span style="font-size:10px;font-weight:600;text-transform:uppercase;color:${pColor};">${esc(c.priority)}</span>
+            <strong style="font-size:12.5px;color:var(--text);">${escapeHtml(c.title)}</strong>
+            <span style="font-size:10px;font-weight:600;text-transform:uppercase;color:${pColor};">${escapeHtml(c.priority)}</span>
           </div>
-          <div style="font-size:11.5px;color:var(--muted);line-height:1.45;">${esc(c.summary)}</div>
-          <div style="font-size:11px;color:var(--text);opacity:0.82;background:rgba(0,0,0,0.22);border-radius:6px;padding:5px 7px;">Entwurf: ${esc(c.draft_action)}</div>
+          <div style="font-size:11.5px;color:var(--muted);line-height:1.45;">${escapeHtml(c.summary)}</div>
+          <div style="font-size:11px;color:var(--text);opacity:0.82;background:rgba(0,0,0,0.22);border-radius:6px;padding:5px 7px;">Entwurf: ${escapeHtml(c.draft_action)}</div>
           <div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:2px;">
             <button type="button" class="btn primary pc-card-act" data-act="approve" style="height:24px;font-size:11px;padding:0 8px;">Freigeben &amp; Ausführen</button>
-            <button type="button" class="btn secondary pc-card-act" data-act="open" data-draft="${esc(c.draft_action)}" style="height:24px;font-size:11px;padding:0 8px;">Im Chat öffnen</button>
+            <button type="button" class="btn secondary pc-card-act" data-act="open" data-draft="${escapeHtml(c.draft_action)}" style="height:24px;font-size:11px;padding:0 8px;">Im Chat öffnen</button>
             <button type="button" class="btn ghost pc-card-act" data-act="snooze" style="height:24px;font-size:11px;padding:0 7px;">Später erinnern</button>
             <button type="button" class="btn ghost pc-card-act" data-act="ignore" style="height:24px;font-size:11px;padding:0 7px;">Künftig ignorieren</button>
           </div>

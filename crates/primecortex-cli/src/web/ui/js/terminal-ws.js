@@ -22,8 +22,7 @@ function connectTermWs(id) {
   if (!id) return;
   try {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const tok = (typeof authToken !== "undefined" && authToken) ? `?token=${encodeURIComponent(authToken)}` : "";
-    const ws = new WebSocket(`${proto}//${location.host}/api/terminal/ws/${encodeURIComponent(id)}${tok}`);
+    const ws = new WebSocket(`${proto}//${location.host}/api/terminal/ws/${encodeURIComponent(id)}`);
     setTermWs(ws);
     ws.onopen = () => {
       const sz = computeTermGridSize();

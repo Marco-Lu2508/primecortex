@@ -1,4 +1,5 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
+import { activateView } from "./core-views.js";
 import { escapeHtml } from "./markdown.js";
 import { openSession } from "./sessions.js";
 import { $, inboxItemsCache, setInboxItemsCache } from "./state.js";
@@ -56,7 +57,7 @@ function renderInbox() {
     b.onclick = async () => {
       await fetch("/api/inbox/" + encodeURIComponent(b.dataset.inboxId) + "/read", { method: "POST" }).catch(() => {});
       $("inbox-drawer").style.display = "none";
-      if (typeof setView === "function") setView("chat");
+      activateView("chat");
       await openSession(b.dataset.inboxOpen);
       await loadInbox();
     };
@@ -65,7 +66,7 @@ function renderInbox() {
     b.onclick = async () => {
       await fetch("/api/inbox/" + encodeURIComponent(b.dataset.inboxId) + "/read", { method: "POST" }).catch(() => {});
       $("inbox-drawer").style.display = "none";
-      if (typeof setView === "function") setView("chat");
+      activateView("chat");
       $("prompt").value = b.dataset.inboxRun;
       $("chat-form").dispatchEvent(new Event("submit", { cancelable: true }));
       await loadInbox();

@@ -1,4 +1,5 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
+import { apiFetch } from "./api.js";
 import { loadApprovalMode } from "./approval-mode.js";
 import { escapeHtml } from "./markdown.js";
 import { $, transcript } from "./state.js";

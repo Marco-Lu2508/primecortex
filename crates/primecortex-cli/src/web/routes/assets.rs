@@ -11,6 +11,7 @@ const ASSET_APP_CSS: &str = include_str!("../ui/app.css");
 const ASSET_CSS_COMPONENTS_CSS: &str = include_str!("../ui/css/components.css");
 const ASSET_CSS_OVERRIDES_CSS: &str = include_str!("../ui/css/overrides.css");
 const ASSET_CSS_VIEWS_CSS: &str = include_str!("../ui/css/views.css");
+const ASSET_JS_API_JS: &str = include_str!("../ui/js/api.js");
 const ASSET_JS_APPROVAL_MODE_JS: &str = include_str!("../ui/js/approval-mode.js");
 const ASSET_JS_APPROVALS_JS: &str = include_str!("../ui/js/approvals.js");
 const ASSET_JS_ATTACHMENTS_JS: &str = include_str!("../ui/js/attachments.js");
@@ -77,6 +78,7 @@ pub(crate) async fn ui_asset(AxPath(asset): AxPath<String>) -> Response {
         "css/components.css" => (ASSET_CSS_COMPONENTS_CSS, "text/css; charset=utf-8"),
         "css/overrides.css" => (ASSET_CSS_OVERRIDES_CSS, "text/css; charset=utf-8"),
         "css/views.css" => (ASSET_CSS_VIEWS_CSS, "text/css; charset=utf-8"),
+        "js/api.js" => (ASSET_JS_API_JS, "text/javascript; charset=utf-8"),
         "js/approval-mode.js" => (ASSET_JS_APPROVAL_MODE_JS, "text/javascript; charset=utf-8"),
         "js/approvals.js" => (ASSET_JS_APPROVALS_JS, "text/javascript; charset=utf-8"),
         "js/attachments.js" => (ASSET_JS_ATTACHMENTS_JS, "text/javascript; charset=utf-8"),

@@ -1,4 +1,5 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
+import { apiFetch } from "./api.js";
 import { activateView } from "./core-views.js";
 import { escapeHtml } from "./markdown.js";
 import { $, currentId, transcript } from "./state.js";

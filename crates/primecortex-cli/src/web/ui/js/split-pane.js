@@ -1,6 +1,7 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { loadSplitCanvas } from "./canvas.js";
 import { activateView } from "./core-views.js";
+import { loadInspector } from "./inspector.js";
 import { scheduleSplitBrowserResize } from "./split-browser-a.js";
 import { launchSplitBrowser, navigateSplitBrowser, syncSplitBrowserSessions } from "./split-browser-b.js";
 import { openSplitTerminalSession, syncSplitTerminal } from "./split-mirror.js";
@@ -36,8 +37,8 @@ function switchSplitTab(tab) {
     syncSplitTerminal();
   } else if (tab === "canvas") {
     loadSplitCanvas();
-  } else if (tab === "files" && typeof refreshInspector === "function") {
-    refreshInspector();
+  } else if (tab === "files") {
+    loadInspector();
   }
 }
 document.querySelectorAll("[data-split-tab]").forEach((btn) => {
