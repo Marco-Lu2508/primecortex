@@ -318,6 +318,75 @@ pub fn parse_approval_answer(line: Option<&str>) -> bool {
     }
 }
 
+/// One terminal approval answer, including the T17A "always"
+/// choice (save an exact-args rule for this identical call).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalAnswer {
+    /// Allow this one call only.
+    Yes,
+    /// Allow and save an exact-args rule so the identical call
+    /// needs no prompt next time.
+    Always,
+    /// Deny (the default for anything unrecognized, including EOF).
+    No,
+}
+
+/// Parse a terminal approval line into [`ApprovalAnswer`]:
+/// `y`/`yes` allow once, `a`/`always` allow and remember, every
+/// other input (including EOF) denies.
+#[must_use]
+pub fn parse_approval_answer_ext(line: Option<&str>) -> ApprovalAnswer {
+    match line {
+        Some(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => ApprovalAnswer::Yes,
+            "a" | "always" => ApprovalAnswer::Always,
+            _ => ApprovalAnswer::No,
+        },
+        None => ApprovalAnswer::No,
+    }
+}
+
+/// [`approval_prompt`] variant offering the `always` choice.
+/// Used only by [`terminal_approver_with_remember`], where a
+/// data dir exists to save the exact-args rule into.
+#[must_use]
+pub fn approval_prompt_with_always(tool: &str, arguments: &serde_json::Value) -> String {
+    match arguments.get("command").and_then(serde_json::Value::as_str) {
+        Some(command) => format!("Run gated tool {tool} with command {command:?}? [y/N/always] "),
+        None => format!("Run gated tool {tool} with arguments {arguments}? [y/N/always] "),
+    }
+}
+
+/// Save an exact-args `Allow` rule for `(tool, arguments)` into
+/// the operator ruleset at `<data_dir>/rules.toml` and persist
+/// it atomically. Only the data-dir file is read or written —
+/// workspace rules are never loaded into the set being saved, so
+/// a cloned repository can never gain an approval through this
+/// path. Re-saving an identical rule is a no-op.
+pub fn remember_exact_approval(
+    data_dir: &Path,
+    tool: &str,
+    arguments: &serde_json::Value,
+) -> anyhow::Result<()> {
+    use primecortex_core::rules::{PolicyRule, PolicyRuleSet};
+    let path = PolicyRuleSet::data_dir_rules_path(data_dir);
+    let existing = if path.is_file() {
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?;
+        PolicyRuleSet::from_toml(&text)
+            .map_err(|e| anyhow::anyhow!("parse {}: {e}", path.display()))?
+    } else {
+        PolicyRuleSet::default()
+    };
+    let rule = PolicyRule::exact_args_for(tool, arguments);
+    if existing.rules.contains(&rule) {
+        return Ok(());
+    }
+    let next = existing.append_rule(rule);
+    next.save_to_data_dir(data_dir)
+        .map_err(|e| anyhow::anyhow!("save {}: {e}", path.display()))
+}
+
 /// Terminal approver: prompt on stderr (so stdout stays clean for
 /// `run` output), read one line from stdin, approve on `y`/`yes` only.
 /// EOF denies. Sync by design: the agent loop invokes it inline.
@@ -331,6 +400,35 @@ pub fn terminal_approver() -> primecortex_core::agent::Approver {
         match std::io::stdin().read_line(&mut line) {
             Ok(0) | Err(_) => false,
             Ok(_) => parse_approval_answer(Some(&line)),
+        }
+    })
+}
+
+/// Terminal approver offering `[y/N/always]`: `always` allows
+/// this call AND saves an exact-args rule via
+/// [`remember_exact_approval`] (data-dir `rules.toml` only). A
+/// save failure is reported on stderr but never turns an
+/// explicit `always` answer into a denial of this call.
+#[must_use]
+pub fn terminal_approver_with_remember(data_dir: PathBuf) -> primecortex_core::agent::Approver {
+    Arc::new(move |tool: &str, arguments: &serde_json::Value| {
+        use std::io::Write;
+        eprint!("{}", approval_prompt_with_always(tool, arguments));
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        let answer = match std::io::stdin().read_line(&mut line) {
+            Ok(0) | Err(_) => ApprovalAnswer::No,
+            Ok(_) => parse_approval_answer_ext(Some(&line)),
+        };
+        match answer {
+            ApprovalAnswer::Yes => true,
+            ApprovalAnswer::Always => {
+                if let Err(e) = remember_exact_approval(&data_dir, tool, arguments) {
+                    eprintln!("primecortex: WARN could not save always-allow rule for {tool}: {e}");
+                }
+                true
+            }
+            ApprovalAnswer::No => false,
         }
     })
 }
@@ -1550,6 +1648,58 @@ mod tests {
         assert!(!parse_approval_answer(Some("")));
         assert!(!parse_approval_answer(Some("n")));
         assert!(!parse_approval_answer(None));
+    }
+
+    #[test]
+    fn approval_answer_ext_parsing_and_prompt() {
+        assert_eq!(parse_approval_answer_ext(Some("y")), ApprovalAnswer::Yes);
+        assert_eq!(parse_approval_answer_ext(Some("YES")), ApprovalAnswer::Yes);
+        assert_eq!(
+            parse_approval_answer_ext(Some(" always ")),
+            ApprovalAnswer::Always
+        );
+        assert_eq!(parse_approval_answer_ext(Some("a")), ApprovalAnswer::Always);
+        assert_eq!(parse_approval_answer_ext(Some("n")), ApprovalAnswer::No);
+        assert_eq!(parse_approval_answer_ext(Some("")), ApprovalAnswer::No);
+        assert_eq!(parse_approval_answer_ext(None), ApprovalAnswer::No);
+        let prompt = approval_prompt_with_always(
+            "shell.run",
+            &serde_json::json!({"command": "cargo test *"}),
+        );
+        assert!(prompt.contains("[y/N/always]"), "{prompt}");
+    }
+
+    #[test]
+    fn remember_exact_approval_writes_only_data_dir_rules() {
+        use primecortex_core::rules::PolicyRuleSet;
+        let base = std::env::temp_dir().join(format!(
+            "pcx4-remember-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let data = base.join("data");
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).expect("ws dir");
+        let args = serde_json::json!({"command": "echo *"});
+        remember_exact_approval(&data, "shell.run", &args).expect("remember");
+        // Idempotent: a second identical remember keeps one rule.
+        remember_exact_approval(&data, "shell.run", &args).expect("remember again");
+        let set = PolicyRuleSet::load_default(Some(&data), Some(&ws)).expect("load");
+        assert_eq!(
+            set.rules.len(),
+            1,
+            "exactly one saved rule: {:?}",
+            set.rules
+        );
+        assert_eq!(
+            set.evaluate_for_decision("shell.run", Some(&args), true),
+            Some(primecortex_core::GuardrailDecision::Allow)
+        );
+        assert!(
+            !ws.join(".primecortex").join("rules.toml").exists(),
+            "workspace rules file must never be written by this path"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

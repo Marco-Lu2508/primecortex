@@ -23,6 +23,11 @@ pub(crate) struct ChatBody {
 pub(crate) struct ApproveBody {
     pub(crate) approval_id: String,
     pub(crate) approved: bool,
+    /// T17A: when true and `approved`, also save an exact-args
+    /// rule for this identical call ("always allow this exact
+    /// call"). Additive; old clients omit it (default false).
+    #[serde(default)]
+    pub(crate) remember: bool,
 }
 
 pub(crate) async fn approve(
@@ -30,7 +35,10 @@ pub(crate) async fn approve(
     AxPath(_id): AxPath<String>,
     Json(body): Json<ApproveBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let answered = state.approvals.answer(&body.approval_id, body.approved);
+    let answered =
+        state
+            .approvals
+            .answer_remembered(&body.approval_id, body.approved, body.remember);
     if answered {
         Ok(Json(serde_json::json!({"answered": true})))
     } else {

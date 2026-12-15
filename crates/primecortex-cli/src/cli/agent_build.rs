@@ -497,6 +497,26 @@ pub(crate) fn approver_for(
     }
 }
 
+/// Like [`approver_for`], but the interactive terminal approver
+/// offers `always` and saves an exact-args rule into
+/// `data_dir/rules.toml` (`None` keeps the plain yes/no prompt).
+pub(crate) fn approver_for_with_remember(
+    approve_all: bool,
+    deny_gated: bool,
+    data_dir: Option<std::path::PathBuf>,
+) -> primecortex_core::agent::Approver {
+    if approve_all {
+        approve_all_approver()
+    } else if deny_gated || !stdin_is_terminal() {
+        deny_all_approver()
+    } else {
+        match data_dir {
+            Some(dir) => primecortex_cli::terminal_approver_with_remember(dir),
+            None => terminal_approver(),
+        }
+    }
+}
+
 /// Trust/gate wiring for one built agent (findings A1/A3): install
 /// the Code Mode [`primecortex_tools::CallGate`] so inner
 /// `codemode.execute` calls run through this agent's real pipeline

@@ -112,7 +112,11 @@ pub(crate) fn build_agent(
     let mut agent = Agent::new(provider, tools, agent_cfg)
         .with_subagents()
         .with_sink(sink)
-        .with_approver(approver_for(flags.approve_all, flags.deny_gated));
+        .with_approver(approver_for_with_remember(
+            flags.approve_all,
+            flags.deny_gated,
+            Some(data.clone()),
+        ));
     if let Ok(hooks_cfg) =
         primecortex_core::HooksConfig::load_default(Some(&data), Some(Path::new(&session.cwd)))
         && !hooks_cfg.hooks.is_empty()

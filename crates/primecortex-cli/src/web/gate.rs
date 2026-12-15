@@ -64,8 +64,13 @@ impl ApprovalMode {
 /// (the idle watchdog) do not count other sessions' approvals.
 #[derive(Default)]
 pub struct ApprovalHub {
-    pub(crate) pending: Mutex<HashMap<String, (String, oneshot::Sender<bool>)>>,
+    pub(crate) pending:
+        Mutex<HashMap<String, (String, String, serde_json::Value, oneshot::Sender<bool>)>>,
     pub(crate) mode: std::sync::atomic::AtomicU8,
+    /// Optional data dir for saved exact-args approvals
+    /// (`remember` answers): set from the web builder's data dir.
+    /// `None` = remembered answers are plain one-time approvals.
+    pub(crate) remember_dir: std::sync::Mutex<Option<std::path::PathBuf>>,
 }
 
 impl ApprovalHub {
@@ -83,11 +88,26 @@ impl ApprovalHub {
 
     /// Register a pending approval for `session_id` and return its
     /// id + receiver. The responder is dropped (deny) when nobody
-    /// answers.
+    /// answers. The pending entry carries no tool arguments
+    /// (`null`); production asks use
+    /// [`ApprovalHub::register_with_args`] so a remembered answer
+    /// can save the exact call.
     pub(crate) fn register(
         &self,
         session_id: &str,
         tool: &str,
+    ) -> (String, oneshot::Receiver<bool>) {
+        self.register_with_args(session_id, tool, serde_json::Value::Null)
+    }
+
+    /// Like [`ApprovalHub::register`], keeping the exact tool and
+    /// arguments so [`ApprovalHub::answer_remembered`] can save
+    /// an exact-args rule for this identical call.
+    pub(crate) fn register_with_args(
+        &self,
+        session_id: &str,
+        tool: &str,
+        arguments: serde_json::Value,
     ) -> (String, oneshot::Receiver<bool>) {
         let id = format!("{}-{}", tool, uuid::Uuid::new_v4());
         let (tx, rx) = oneshot::channel();
@@ -95,7 +115,10 @@ impl ApprovalHub {
         // future which already holds no lock; blocking is fine here
         // because the map is only ever held for insert/remove.
         if let Ok(mut map) = self.pending.try_lock() {
-            map.insert(id.clone(), (session_id.to_owned(), tx));
+            map.insert(
+                id.clone(),
+                (session_id.to_owned(), tool.to_owned(), arguments, tx),
+            );
         }
         (id, rx)
     }
@@ -111,18 +134,48 @@ impl ApprovalHub {
     #[must_use]
     pub fn pending_count_for_session(&self, session_id: &str) -> usize {
         self.pending.try_lock().map_or(0, |m| {
-            m.values().filter(|(sid, _)| sid == session_id).count()
+            m.values()
+                .filter(|(sid, _, _, _)| sid == session_id)
+                .count()
         })
+    }
+
+    /// Set the data dir remembered approvals save into
+    /// (`<dir>/rules.toml`, exact-args rules only).
+    pub fn set_remember_dir(&self, dir: std::path::PathBuf) {
+        if let Ok(mut slot) = self.remember_dir.lock() {
+            *slot = Some(dir);
+        }
     }
 
     /// Answer a pending approval. `false` when unknown/expired.
     pub fn answer(&self, approval_id: &str, approved: bool) -> bool {
-        let sender = match self.pending.try_lock() {
-            Ok(mut map) => map.remove(approval_id).map(|(_sid, tx)| tx),
+        self.answer_remembered(approval_id, approved, false)
+    }
+
+    /// Answer a pending approval, optionally remembering it: when
+    /// `approved && remember` and a remember dir is configured,
+    /// an exact-args `Allow` rule for the pending `(tool,
+    /// arguments)` is appended to `<remember_dir>/rules.toml`
+    /// before the approval is delivered. A save failure is
+    /// warned on stderr and never turns the approval into a
+    /// denial. `false` when unknown/expired.
+    pub fn answer_remembered(&self, approval_id: &str, approved: bool, remember: bool) -> bool {
+        let entry = match self.pending.try_lock() {
+            Ok(mut map) => map.remove(approval_id),
             Err(_) => None,
         };
-        match sender {
-            Some(tx) => tx.send(approved).is_ok(),
+        match entry {
+            Some((_session_id, tool, arguments, tx)) => {
+                if approved
+                    && remember
+                    && let Some(dir) = self.remember_dir.lock().ok().and_then(|slot| slot.clone())
+                    && let Err(e) = crate::remember_exact_approval(&dir, &tool, &arguments)
+                {
+                    eprintln!("primecortex: WARN could not save always-allow rule for {tool}: {e}");
+                }
+                tx.send(approved).is_ok()
+            }
             None => false,
         }
     }
@@ -139,7 +192,9 @@ impl AsyncApprover for HubApprover {
         if self.hub.mode().auto_approves(tool) {
             return true;
         }
-        let (id, rx) = self.hub.register(session_id, tool);
+        let (id, rx) = self
+            .hub
+            .register_with_args(session_id, tool, arguments.clone());
         let _ = self
             .events
             .send(TurnUiEvent::ApprovalRequested {
@@ -149,6 +204,25 @@ impl AsyncApprover for HubApprover {
             })
             .await;
         rx.await.unwrap_or(false)
+    }
+
+    /// Save an exact-args rule for this call into the hub's
+    /// remember dir (data-dir `rules.toml` only); no-op when no
+    /// remember dir is configured. The remembered-answer path in
+    /// production is `answer_remembered`; this trait override is
+    /// the same save for hosts that call it directly.
+    fn remember_approval(&self, tool: &str, arguments: &serde_json::Value) {
+        let dir = self
+            .hub
+            .remember_dir
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(dir) = dir
+            && let Err(e) = crate::remember_exact_approval(&dir, tool, arguments)
+        {
+            eprintln!("primecortex: WARN could not save always-allow rule for {tool}: {e}");
+        }
     }
 }
 
@@ -360,5 +434,48 @@ pub(crate) async fn step_up_satisfied(
     match current_user_id(state, headers, peer_ip).await {
         Some(uid) => state.auth.step_up_fresh(&uid).await,
         None => false,
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn remembered_answer_saves_exact_args_rule_and_plain_answer_does_not() {
+        use primecortex_core::rules::PolicyRuleSet;
+        let base = std::env::temp_dir().join(format!(
+            "pcx4-hub-remember-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let hub = ApprovalHub::default();
+        hub.set_remember_dir(base.clone());
+        let args = serde_json::json!({"command": "echo *"});
+        // Plain answer: approved once, nothing saved.
+        let (id, rx) = hub.register_with_args("sess-1", "shell.run", args.clone());
+        assert!(hub.answer(&id, true));
+        assert_eq!(rx.await.expect("receiver"), true);
+        assert!(
+            !PolicyRuleSet::data_dir_rules_path(&base).exists(),
+            "plain yes must not save a rule"
+        );
+        // Remembered answer: approved AND exact rule saved.
+        let (id, rx) = hub.register_with_args("sess-1", "shell.run", args.clone());
+        assert!(hub.answer_remembered(&id, true, true));
+        assert_eq!(rx.await.expect("receiver"), true);
+        let set = PolicyRuleSet::load_default(Some(&base), None).expect("load saved");
+        assert_eq!(set.rules.len(), 1);
+        assert_eq!(
+            set.evaluate_for_decision("shell.run", Some(&args), true),
+            Some(primecortex_core::GuardrailDecision::Allow)
+        );
+        // Denied+remembered saves nothing.
+        let (id, rx) = hub.register_with_args("sess-1", "shell.run", args.clone());
+        assert!(hub.answer_remembered(&id, false, true));
+        assert_eq!(rx.await.expect("receiver"), false);
+        let set = PolicyRuleSet::load_default(Some(&base), None).expect("reload");
+        assert_eq!(set.rules.len(), 1, "denied answer must not save");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
