@@ -10,18 +10,30 @@ function resetWorkGroup() {
   openToolCards.clear();
 }
 
+function workLabels() {
+  return {
+    de: { busy: "Arbeite…", done: "Gearbeitet", thinking: "Denken" },
+    fr: { busy: "En cours…", done: "Terminé", thinking: "Réflexion" },
+    es: { busy: "Trabajando…", done: "Hecho", thinking: "Pensando" },
+    ja: { busy: "作業中…", done: "完了", thinking: "思考中" },
+    zh: { busy: "进行中…", done: "已完成", thinking: "思考中" },
+  }[currentLang] || { busy: "Working…", done: "Worked", thinking: "Thinking" };
+}
+function thinkingLabel() { return workLabels().thinking; }
+
 function updateWorkGroupSummary(group, finished) {
   if (!group) return;
   const count = Number(group.dataset.toolCount || 0);
   const sum = group.querySelector(":scope > summary");
   if (!sum) return;
+  const labels = workLabels();
   if (finished) {
     group.classList.add("done");
-    const lbl = count > 1 ? `Gearbeitet (${count})` : "Gearbeitet";
+    const lbl = count > 1 ? `${labels.done} (${count})` : labels.done;
     sum.innerHTML = `<span class="thinking-pulse"></span><span>${lbl}</span>${CHEVRON_SVG}`;
   } else {
     group.classList.remove("done");
-    const lbl = count > 1 ? `Arbeite… (${count})` : "Arbeite…";
+    const lbl = count > 1 ? `${labels.busy} (${count})` : labels.busy;
     sum.innerHTML = `<span class="thinking-pulse"></span><span>${lbl}</span>${CHEVRON_SVG}`;
   }
 }
@@ -31,7 +43,8 @@ function ensureWorkGroup(initialDone) {
     const g = document.createElement("details");
     g.className = "work-group" + (initialDone ? " done" : "");
     g.dataset.toolCount = "0";
-    g.innerHTML = `<summary><span class="thinking-pulse"></span><span>${initialDone ? "Gearbeitet" : "Arbeite…"}</span>${CHEVRON_SVG}</summary><div class="work-group-body"></div>`;
+    const labels = workLabels();
+    g.innerHTML = `<summary><span class="thinking-pulse"></span><span>${initialDone ? labels.done : labels.busy}</span>${CHEVRON_SVG}</summary><div class="work-group-body"></div>`;
     transcript.appendChild(g);
     activeWorkGroup = g;
   }
@@ -43,7 +56,7 @@ function addThinkingBlock(text, done) {
   hideHero();
   const node = document.createElement("details");
   node.className = "thinking-card" + (done ? " done" : "");
-  node.innerHTML = `<summary><span class="thinking-pulse"></span><span>Thinking</span>${CHEVRON_SVG}</summary><div class="thinking-body"></div>`;
+  node.innerHTML = `<summary><span class="thinking-pulse"></span><span>${thinkingLabel()}</span>${CHEVRON_SVG}</summary><div class="thinking-body"></div>`;
   node.querySelector(".thinking-body").textContent = text;
   transcript.appendChild(node);
   return node;
@@ -51,9 +64,9 @@ function addThinkingBlock(text, done) {
 
 function toolStatusPrefix(done, isErr) {
   const de = (typeof currentLang !== "undefined" && currentLang === "de");
-  if (!done) return de ? "⟳ Läuft · " : "⟳ Running · ";
-  if (isErr) return de ? "✕ Fehler · " : "✕ Error · ";
-  return de ? "✓ Fertig · " : "✓ Done · ";
+  if (!done) return de ? "⟳ Läuft: " : "⟳ Running: ";
+  if (isErr) return de ? "✕ Fehler: " : "✕ Error: ";
+  return de ? "✓ Fertig: " : "✓ Done: ";
 }
 function addToolCard(name, args, done, isErr, preview) {
   hideHero();
@@ -122,4 +135,4 @@ function finalizeOpenToolCards() {
   }
 }
 
-export { CHEVRON_SVG, activeWorkGroup, addThinkingBlock, addToolCard, ensureWorkGroup, finalizeOpenToolCards, resetWorkGroup, toolStatusPrefix, updateWorkGroupSummary };
+export { CHEVRON_SVG, activeWorkGroup, addThinkingBlock, addToolCard, ensureWorkGroup, finalizeOpenToolCards, resetWorkGroup, thinkingLabel, toolStatusPrefix, updateWorkGroupSummary };

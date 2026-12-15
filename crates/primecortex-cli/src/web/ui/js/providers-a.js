@@ -45,7 +45,7 @@ async function loadProviders() {
     if ($("models-dev-meta")) {
       if (data.models_dev_provider_count > 0) {
         $("models-dev-meta").style.display = "block";
-        $("models-dev-meta").textContent = `Catalog synced: ${data.models_dev_provider_count} providers · ${data.models_dev_model_count} models from models.dev`;
+        $("models-dev-meta").textContent = `Catalog synced: ${data.models_dev_provider_count} providers, ${data.models_dev_model_count} models from models.dev`;
       } else {
         $("models-dev-meta").style.display = "none";
       }

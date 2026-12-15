@@ -7,7 +7,7 @@ import { handleWebSlash } from "./mentions.js";
 import { attachLiveSessionStream, loadSessions, newSession } from "./sessions.js";
 import { notifyBrowserAgentState, setSplitAgentBanner } from "./split-browser-a.js";
 import { $, busy, currentApprovalMode, currentId, currentLang, openToolCards, pendingAttachments, picker, setBusy, setPendingAttachments, transcript } from "./state.js";
-import { CHEVRON_SVG, addToolCard, finalizeOpenToolCards, resetWorkGroup } from "./workgroup.js";
+import { CHEVRON_SVG, addToolCard, finalizeOpenToolCards, resetWorkGroup, thinkingLabel } from "./workgroup.js";
 
 $("prompt").addEventListener("keydown", (ev) => {
   if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); $("chat-form").requestSubmit(); }
@@ -62,7 +62,7 @@ $("chat-form").addEventListener("submit", async (ev) => {
     thinkingFinalized = true;
     thinkingNode.classList.add("done");
     const sum = thinkingNode.querySelector(":scope > summary");
-    if (sum) sum.innerHTML = `<span class="thinking-pulse"></span><span>Thinking</span>${CHEVRON_SVG}`;
+    if (sum) sum.innerHTML = `<span class="thinking-pulse"></span><span>${thinkingLabel()}</span>${CHEVRON_SVG}`;
   };
   const ensureAssistant = () => {
     finishThinking();
@@ -74,7 +74,7 @@ $("chat-form").addEventListener("submit", async (ev) => {
       thinkingStartMs = Date.now();
       thinkingNode = document.createElement("details");
       thinkingNode.className = "thinking-card";
-      thinkingNode.innerHTML = `<summary><span class="thinking-pulse"></span><span>Thinking</span>${CHEVRON_SVG}</summary><div class="thinking-body"></div>`;
+      thinkingNode.innerHTML = `<summary><span class="thinking-pulse"></span><span>${thinkingLabel()}</span>${CHEVRON_SVG}</summary><div class="thinking-body"></div>`;
       transcript.appendChild(thinkingNode);
     }
     return thinkingNode.querySelector(".thinking-body");

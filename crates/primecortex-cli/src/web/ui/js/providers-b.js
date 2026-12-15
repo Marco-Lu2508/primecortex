@@ -130,7 +130,7 @@ function renderProvidersGrid() {
     const code = PROV_CODES[p.id] || (p.id || "??").slice(0, 2).toUpperCase();
     const firstInfo = (p.models_info || []).find((m) => m.id === p.default_model) || (p.models_info || [])[0];
     const shortModel = (firstInfo && firstInfo.name) ? firstInfo.name : (p.default_model || "").replace(/^accounts\/fireworks\/models\//, "");
-    const srcHint = isConnected ? ` · ${modelSourceLabel(p)}` : "";
+    const srcHint = isConnected ? `, ${modelSourceLabel(p)}` : "";
     row.className = "prov-row" + (p.active ? " active" : "");
     row.innerHTML =
       `<span class="prov-name"><span class="prov-mono-badge ${isConnected ? "on" : ""}">${escapeHtml(code)}</span>${escapeHtml(p.name)}</span>` +

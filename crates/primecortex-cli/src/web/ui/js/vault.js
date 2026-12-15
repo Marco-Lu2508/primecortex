@@ -11,8 +11,8 @@ async function loadVault(queryText) {
     const notes = queryText ? (d.hits || []) : (d.notes || []);
     if (!queryText && $("vault-meta")) {
       const headShort = d.head ? d.head.slice(0, 10) : "no commits";
-      const rem = d.git_remote ? ` · remote: ${d.git_remote}` : " · standalone pure-Rust VCS";
-      $("vault-meta").textContent = `${d.doc_count || 0} notes · ${d.edge_count || 0} graph edges · HEAD ${headShort}${rem}`;
+      const rem = d.git_remote ? `, remote: ${d.git_remote}` : ", standalone pure-Rust VCS";
+      $("vault-meta").textContent = `${d.doc_count || 0} notes, ${d.edge_count || 0} graph edges, HEAD ${headShort}${rem}`;
       if ($("vault-remote-url") && d.git_remote && !$("vault-remote-url").value) {
         $("vault-remote-url").value = d.git_remote;
       }

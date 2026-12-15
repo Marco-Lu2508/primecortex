@@ -228,9 +228,21 @@ function renderModelPickerList() {
   if (totalShown === 0) {
     const empty = document.createElement("div");
     empty.style.cssText = "padding:14px 10px;font-size:12px;color:var(--muted);text-align:center;";
-    empty.textContent = q
-      ? `Kein Chat-Modell für „${q}“ gefunden — unten als Custom-ID eingeben.`
-      : "Noch kein Provider konfiguriert — unten „Provider & API-Keys verwalten“ öffnen.";
+    const mpEmpty = {
+      de: "Noch kein Provider konfiguriert — unten „Provider & API-Keys verwalten“ öffnen.",
+      fr: "Aucun fournisseur configuré — ouvrez « Gérer fournisseurs & clés API » ci-dessous.",
+      es: "Aún no hay proveedores configurados — abre « Gestionar proveedores y claves API » abajo.",
+      ja: "プロバイダーが未設定です。下の「プロバイダーとAPIキーを管理」を開いてください。",
+      zh: "尚未配置提供商 — 请打开下方的“管理提供商与 API 密钥”。",
+    }[currentLang] || "No provider configured yet — open “Manage providers & API keys” below.";
+    const mpNoMatch = {
+      de: `Kein Chat-Modell für „${q}“ gefunden — unten als Custom-ID eingeben.`,
+      fr: `Aucun modèle de chat pour « ${q} » — saisissez un ID personnalisé ci-dessous.`,
+      es: `Sin modelo de chat para «${q}» — ingresa un ID personalizado abajo.`,
+      ja: `「${q}」のチャットモデルが見つかりません。下にカスタムIDを入力してください。`,
+      zh: `未找到“${q}”的聊天模型 — 请在下方输入自定义 ID。`,
+    }[currentLang] || `No chat model for “${q}” — enter a custom ID below.`;
+    empty.textContent = q ? mpNoMatch : mpEmpty;
     listEl.appendChild(empty);
   }
 }

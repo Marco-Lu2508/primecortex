@@ -171,4 +171,32 @@ textarea { resize: vertical; }
   #transcript { padding-inline: 16px; }
   .composer-wrap { padding-inline: 12px; }
 }
+/* Subnav heads are labels, not eyebrows: sentence case, no tracking. */
+.subnav-head { text-transform: none; letter-spacing: 0; font-weight: 500; }
+/* Native checkboxes/radios take the accent instead of the OS blue. */
+input[type="checkbox"], input[type="radio"] { accent-color: var(--primary); }
+/* Mobile workspace/settings: the subnav becomes a horizontal strip on
+   top so content gets the full width (the 160-228px rail squeezed every
+   panel at 390px), grids stack, and rows wrap instead of clipping. */
+@media (max-width: 760px) {
+  .workspace-body { flex-direction: column; }
+  .subnav {
+    width: 100%; flex-direction: row; align-items: center; flex-shrink: 0;
+    overflow-x: auto; overflow-y: hidden; padding: 8px;
+    border-right: 0; border-bottom: 1px solid var(--border);
+  }
+  .subnav-head { display: none; }
+  .subnav-back { margin: 0 6px 0 0; flex-shrink: 0; white-space: nowrap; }
+  .subnav-btn { width: auto; flex-shrink: 0; white-space: nowrap; }
+  .views-stage { flex: 1; min-height: 0; }
+  .panel-scroll { padding: 16px 14px 48px; }
+  .panel-inner { gap: 16px; }
+  .grid-2 { grid-template-columns: 1fr; }
+  .files-split { grid-template-columns: 1fr; min-height: 0; }
+  .native-plugin-grid { grid-template-columns: 1fr; }
+  .toolbar-row, .page-head, .row { flex-wrap: wrap; }
+  .prov-row { grid-template-columns: minmax(0, 1fr) 14px; }
+  .prov-row .prov-model, .prov-row > :nth-child(3) { display: none; }
+  .modal-card, .plugin-modal-card { max-width: calc(100vw - 24px); }
+}
 

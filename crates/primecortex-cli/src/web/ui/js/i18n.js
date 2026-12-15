@@ -29,6 +29,7 @@ const I18N = {
     set_plugins: "Native Plugins", set_mcp: "MCP Servers (Optional)", set_audit: "Audit & Policy",
     set_assistants: "Remote & Devices",
     mp_search_ph: "Search models or providers…", mp_manage: "Manage providers & API keys",
+    mp_custom_ph: "Enter a custom model ID…", mp_use: "Use",
   },
   de: {
     new_chat: "Neuer Chat", live_browser: "Browser", plugins: "Plugins", search: "Suche",
@@ -54,6 +55,7 @@ const I18N = {
     set_plugins: "Native Plugins", set_mcp: "MCP-Server (optional)", set_audit: "Audit & Richtlinien",
     set_assistants: "Remote & Geräte",
     mp_search_ph: "Modelle oder Provider suchen…", mp_manage: "Provider & API-Schlüssel verwalten",
+    mp_custom_ph: "Eigene Modell-ID eingeben…", mp_use: "Nutzen",
   },
   fr: {
     new_chat: "Nouveau chat", live_browser: "Navigateur", plugins: "Plugins", search: "Rechercher",
@@ -79,6 +81,7 @@ const I18N = {
     set_plugins: "Plugins natifs", set_mcp: "Serveurs MCP (optionnel)", set_audit: "Audit & politique",
     set_assistants: "Distant & appareils",
     mp_search_ph: "Rechercher modèles ou fournisseurs…", mp_manage: "Gérer fournisseurs & clés API",
+    mp_custom_ph: "Saisir un ID de modèle personnalisé…", mp_use: "Utiliser",
   },
   es: {
     new_chat: "Nuevo chat", live_browser: "Navegador", plugins: "Plugins", search: "Buscar",
@@ -104,6 +107,7 @@ const I18N = {
     set_plugins: "Plugins nativos", set_mcp: "Servidores MCP (opcional)", set_audit: "Auditoría y políticas",
     set_assistants: "Remoto y dispositivos",
     mp_search_ph: "Buscar modelos o proveedores…", mp_manage: "Gestionar proveedores y claves API",
+    mp_custom_ph: "Ingresa un ID de modelo personalizado…", mp_use: "Usar",
   },
   ja: {
     new_chat: "新しいチャット", live_browser: "ブラウザ", plugins: "プラグイン", search: "検索",
@@ -129,6 +133,7 @@ const I18N = {
     set_plugins: "ネイティブプラグイン", set_mcp: "MCPサーバー（任意）", set_audit: "監査 & ポリシー",
     set_assistants: "リモート & デバイス",
     mp_search_ph: "モデルやプロバイダーを検索…", mp_manage: "プロバイダーとAPIキーを管理",
+    mp_custom_ph: "カスタムモデルIDを入力…", mp_use: "使う",
   },
   zh: {
     new_chat: "新对话", live_browser: "浏览器", plugins: "插件", search: "搜索",
@@ -154,6 +159,7 @@ const I18N = {
     set_plugins: "原生插件", set_mcp: "MCP 服务器（可选）", set_audit: "审计与策略",
     set_assistants: "远程与设备",
     mp_search_ph: "搜索模型或提供商…", mp_manage: "管理提供商与 API 密钥",
+    mp_custom_ph: "输入自定义模型 ID…", mp_use: "使用",
   },
 };
 
@@ -232,7 +238,10 @@ function applyLanguage(lang) {
   setText('#subnav-settings .subnav-btn[data-view="audit"]', t.set_audit);
   setText('#subnav-settings .subnav-btn[data-view="assistants"]', t.set_assistants);
   if ($("mp-search-input")) $("mp-search-input").placeholder = t.mp_search_ph;
+  if ($("mp-custom-input")) $("mp-custom-input").placeholder = t.mp_custom_ph;
   setText("#mp-manage-providers-btn span:first-child", t.mp_manage);
+  const mpUseBtn = document.querySelector("#mp-custom-form button[type=\"submit\"]");
+  if (mpUseBtn) mpUseBtn.textContent = t.mp_use;
 }
 
 async function syncHarnessConfig(initial = false) {
