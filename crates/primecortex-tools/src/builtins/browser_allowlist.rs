@@ -34,6 +34,20 @@
 use crate::builtins::web_http::is_global_ip;
 use primecortex_types::{PrimeCortexError, Result};
 use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+/// Shared live SSRF policy for the browser Fetch interceptor and
+/// the filtering proxy: one flag owned by the session and cloned
+/// into every `CdpConn` reader and the session's proxy, loaded
+/// per decision, so a flip after spawn/start applies everywhere
+/// instead of silently diverging between layers.
+pub(crate) type AllowPrivateFetch = Arc<AtomicBool>;
+
+/// Build a fresh shared [`AllowPrivateFetch`] flag with `initial`.
+pub(crate) fn allow_private_fetch_flag(initial: bool) -> AllowPrivateFetch {
+    Arc::new(AtomicBool::new(initial))
+}
 
 /// Env var with comma-separated exact origins (`scheme://host:port`)
 /// the browser may reach despite the private-target SSRF guards,

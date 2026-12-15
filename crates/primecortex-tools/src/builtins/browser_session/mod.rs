@@ -31,14 +31,16 @@ pub(crate) use primecortex_types::{PrimeCortexError, Result, ToolDefinition, Too
 pub(crate) use std::collections::HashMap;
 pub(crate) use std::path::PathBuf;
 pub(crate) use std::process::{Child, Command, Stdio};
-pub(crate) use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+pub(crate) use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) use std::sync::{Arc, Mutex, OnceLock};
 pub(crate) use std::time::Duration;
 pub(crate) use tokio::net::TcpStream;
 pub(crate) use tokio::sync::{mpsc, oneshot, watch};
 pub(crate) use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 
-pub(crate) use super::browser_allowlist::{PrivateOriginAllowlist, resolve_browser_allowlist};
+pub(crate) use super::browser_allowlist::{
+    AllowPrivateFetch, PrivateOriginAllowlist, allow_private_fetch_flag, resolve_browser_allowlist,
+};
 pub(crate) use super::browser_cdp::{
     chromium_argv, chromium_env, ephemeral_profile_dir, extract_rendered_text, free_port,
 };
@@ -117,8 +119,8 @@ pub(crate) use profile::{
 };
 pub(crate) use render::fetch_rendered_via_session;
 pub(crate) use session::{
-    AllowPrivateFetch, BrowserSession, allow_private_fetch_flag, apply_authentic_browser_identity,
-    get_owned_session, lookup_web_browser, session_key, sessions_table,
+    BrowserSession, apply_authentic_browser_identity, get_owned_session, lookup_web_browser,
+    session_key, sessions_table,
 };
 pub(crate) use tools_extra::{detect_captcha_challenge, eval_string};
 pub(crate) use types::{BrowserDiagnosticEntry, push_diagnostic};

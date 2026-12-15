@@ -18,8 +18,11 @@ pub(crate) async fn fetch_rendered_via_session(
     std::fs::create_dir_all(&profile_dir).map_err(|e| {
         PrimeCortexError::Tool(format!("browser.fetch: create ephemeral profile: {e}"))
     })?;
-    let (proxy_addr, proxy_handle) =
-        BrowserProxy::start(allow_private, Arc::clone(&private_allowlist))?;
+    let allow_private_fetch = allow_private_fetch_flag(allow_private);
+    let (proxy_addr, proxy_handle) = BrowserProxy::start(
+        Arc::clone(&allow_private_fetch),
+        Arc::clone(&private_allowlist),
+    )?;
     let argv = chromium_argv(binary, port, &profile_dir, Some(proxy_addr));
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
@@ -68,7 +71,6 @@ pub(crate) async fn fetch_rendered_via_session(
         height: 800,
     });
     let diagnostics = Arc::new(Mutex::new(std::collections::VecDeque::new()));
-    let allow_private_fetch = allow_private_fetch_flag(allow_private);
     let conn = CdpConn::spawn(
         ws,
         frame_tx.clone(),

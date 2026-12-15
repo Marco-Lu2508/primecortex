@@ -1,17 +1,6 @@
 //! `BrowserSession` state, the session registry and identity setup.
 use super::*;
 
-/// Shared live SSRF policy for the Fetch interceptor: one flag owned
-/// by the session and cloned into every `CdpConn` reader (initial
-/// attach and every tab re-attach), so a flip after spawn is seen by
-/// the next `Fetch.requestPaused` instead of silently diverging.
-pub(crate) type AllowPrivateFetch = Arc<AtomicBool>;
-
-/// Build a fresh shared [`AllowPrivateFetch`] flag with `initial`.
-pub(crate) fn allow_private_fetch_flag(initial: bool) -> AllowPrivateFetch {
-    Arc::new(AtomicBool::new(initial))
-}
-
 pub(crate) struct BrowserSession {
     /// Filtering forward proxy for this session's Chromium, started
     /// before launch and dropped with the session (which aborts the

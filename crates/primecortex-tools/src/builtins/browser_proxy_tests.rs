@@ -1,6 +1,8 @@
 use super::transport::rewrite_request_line;
 use super::*;
-use crate::builtins::browser_allowlist::PrivateOriginAllowlist;
+use crate::builtins::browser_allowlist::{
+    AllowPrivateFetch, PrivateOriginAllowlist, allow_private_fetch_flag,
+};
 use crate::builtins::web_http::DnsResolver;
 use primecortex_types::PrimeCortexError;
 use std::collections::HashMap;
@@ -42,10 +44,18 @@ fn empty_allowlist() -> PrivateOriginAllowlist {
     PrivateOriginAllowlist::default()
 }
 
+fn no_flag() -> AllowPrivateFetch {
+    allow_private_fetch_flag(false)
+}
+
+fn yes_flag() -> AllowPrivateFetch {
+    allow_private_fetch_flag(true)
+}
+
 #[test]
 fn connect_decision_allows_public_80_and_443() {
     assert_eq!(
-        decide("CONNECT", "example.com:443", false, &empty_allowlist()),
+        decide("CONNECT", "example.com:443", &no_flag(), &empty_allowlist()),
         Ok(Decision::Connect {
             host: "example.com".to_owned(),
             port: 443,
@@ -53,7 +63,7 @@ fn connect_decision_allows_public_80_and_443() {
         })
     );
     assert_eq!(
-        decide("CONNECT", "example.com:80", false, &empty_allowlist()),
+        decide("CONNECT", "example.com:80", &no_flag(), &empty_allowlist()),
         Ok(Decision::Connect {
             host: "example.com".to_owned(),
             port: 80,
@@ -67,15 +77,20 @@ fn connect_decision_blocks_metadata_and_loopback_literals() {
     // Cloud metadata endpoint (link-local) and loopback literals are
     // refused by the guard before any DNS or dialling happens.
     assert_eq!(
-        decide("CONNECT", "169.254.169.254:80", false, &empty_allowlist()),
+        decide(
+            "CONNECT",
+            "169.254.169.254:80",
+            &no_flag(),
+            &empty_allowlist()
+        ),
         Err(403)
     );
     assert_eq!(
-        decide("CONNECT", "127.0.0.1:443", false, &empty_allowlist()),
+        decide("CONNECT", "127.0.0.1:443", &no_flag(), &empty_allowlist()),
         Err(403)
     );
     assert_eq!(
-        decide("CONNECT", "127.0.0.1:18080", false, &empty_allowlist()),
+        decide("CONNECT", "127.0.0.1:18080", &no_flag(), &empty_allowlist()),
         Err(403)
     );
 }
@@ -83,15 +98,20 @@ fn connect_decision_blocks_metadata_and_loopback_literals() {
 #[test]
 fn connect_decision_blocks_nonstandard_ports() {
     assert_eq!(
-        decide("CONNECT", "example.com:8443", false, &empty_allowlist()),
+        decide(
+            "CONNECT",
+            "example.com:8443",
+            &no_flag(),
+            &empty_allowlist()
+        ),
         Err(403)
     );
     assert_eq!(
-        decide("CONNECT", "example.com:22", false, &empty_allowlist()),
+        decide("CONNECT", "example.com:22", &no_flag(), &empty_allowlist()),
         Err(403)
     );
     assert_eq!(
-        decide("CONNECT", "example.com:0", false, &empty_allowlist()),
+        decide("CONNECT", "example.com:0", &no_flag(), &empty_allowlist()),
         Err(403)
     );
 }
@@ -99,7 +119,12 @@ fn connect_decision_blocks_nonstandard_ports() {
 #[test]
 fn connect_decision_allow_private_allows_loopback_fixture() {
     assert_eq!(
-        decide("CONNECT", "127.0.0.1:18080", true, &empty_allowlist()),
+        decide(
+            "CONNECT",
+            "127.0.0.1:18080",
+            &yes_flag(),
+            &empty_allowlist()
+        ),
         Ok(Decision::Connect {
             host: "127.0.0.1".to_owned(),
             port: 18080,
@@ -113,7 +138,7 @@ fn connect_decision_allowlist_allows_exact_origin_only() {
     let list = PrivateOriginAllowlist::from_origin("http://127.0.0.1:18080")
         .expect("loopback origin parses");
     assert_eq!(
-        decide("CONNECT", "127.0.0.1:18080", false, &list),
+        decide("CONNECT", "127.0.0.1:18080", &no_flag(), &list),
         Ok(Decision::Connect {
             host: "127.0.0.1".to_owned(),
             port: 18080,
@@ -122,9 +147,12 @@ fn connect_decision_allowlist_allows_exact_origin_only() {
     );
     // Other port, and the localhost spelling of the same service:
     // both stay refused — the match is exact.
-    assert_eq!(decide("CONNECT", "127.0.0.1:18081", false, &list), Err(403));
     assert_eq!(
-        decide("GET", "http://localhost:18080/x", false, &list),
+        decide("CONNECT", "127.0.0.1:18081", &no_flag(), &list),
+        Err(403)
+    );
+    assert_eq!(
+        decide("GET", "http://localhost:18080/x", &no_flag(), &list),
         Err(403)
     );
 }
@@ -132,7 +160,12 @@ fn connect_decision_allowlist_allows_exact_origin_only() {
 #[test]
 fn absolute_decision_maps_ws_and_wss_onto_http_policies() {
     assert_eq!(
-        decide("GET", "ws://example.com/chat", false, &empty_allowlist()),
+        decide(
+            "GET",
+            "ws://example.com/chat",
+            &no_flag(),
+            &empty_allowlist()
+        ),
         Ok(Decision::Forward {
             host: "example.com".to_owned(),
             port: 80,
@@ -141,7 +174,12 @@ fn absolute_decision_maps_ws_and_wss_onto_http_policies() {
         })
     );
     assert_eq!(
-        decide("GET", "wss://example.com/chat", false, &empty_allowlist()),
+        decide(
+            "GET",
+            "wss://example.com/chat",
+            &no_flag(),
+            &empty_allowlist()
+        ),
         Ok(Decision::Forward {
             host: "example.com".to_owned(),
             port: 443,
@@ -150,7 +188,12 @@ fn absolute_decision_maps_ws_and_wss_onto_http_policies() {
         })
     );
     assert_eq!(
-        decide("GET", "http://example.com/a?b=1", false, &empty_allowlist()),
+        decide(
+            "GET",
+            "http://example.com/a?b=1",
+            &no_flag(),
+            &empty_allowlist()
+        ),
         Ok(Decision::Forward {
             host: "example.com".to_owned(),
             port: 80,
@@ -163,14 +206,22 @@ fn absolute_decision_maps_ws_and_wss_onto_http_policies() {
 #[test]
 fn absolute_decision_rejects_origin_form_and_private_literals() {
     // Origin-form without CONNECT is not a forward-proxy request.
-    assert_eq!(decide("GET", "/path", false, &empty_allowlist()), Err(400));
+    assert_eq!(
+        decide("GET", "/path", &no_flag(), &empty_allowlist()),
+        Err(400)
+    );
     // Private/loopback absolute targets are policy refusals.
     assert_eq!(
-        decide("GET", "http://127.0.0.1:8080/x", false, &empty_allowlist()),
+        decide(
+            "GET",
+            "http://127.0.0.1:8080/x",
+            &no_flag(),
+            &empty_allowlist()
+        ),
         Err(403)
     );
     assert_eq!(
-        decide("GET", "http://10.0.0.5/x", false, &empty_allowlist()),
+        decide("GET", "http://10.0.0.5/x", &no_flag(), &empty_allowlist()),
         Err(403)
     );
 }
@@ -181,12 +232,20 @@ async fn hostname_resolving_to_private_ip_is_blocked() {
     // looking name whose DNS answer is loopback. The syntactic
     // decision passes; resolve+validate must refuse it whole.
     let fake = FakeResolver::new(&[("rebind.example", &[loopback()][..])]);
-    assert!(decide("CONNECT", "rebind.example:443", false, &empty_allowlist()).is_ok());
+    assert!(
+        decide(
+            "CONNECT",
+            "rebind.example:443",
+            &no_flag(),
+            &empty_allowlist()
+        )
+        .is_ok()
+    );
     let err = resolve_and_validate(
         "rebind.example",
         443,
         "https",
-        false,
+        &no_flag(),
         &empty_allowlist(),
         &fake,
     )
@@ -208,7 +267,7 @@ async fn mixed_public_and_private_answer_is_blocked_whole() {
         "mixed.example",
         443,
         "https",
-        false,
+        &no_flag(),
         &empty_allowlist(),
         &fake,
     )
@@ -228,7 +287,7 @@ async fn public_hostname_resolves_and_allow_private_skips_validation() {
         "example.com",
         443,
         "https",
-        false,
+        &no_flag(),
         &empty_allowlist(),
         &public,
     )
@@ -244,7 +303,7 @@ async fn public_hostname_resolves_and_allow_private_skips_validation() {
         "rebind.example",
         443,
         "https",
-        true,
+        &yes_flag(),
         &empty_allowlist(),
         &private,
     )
@@ -258,13 +317,13 @@ async fn allowlisted_localhost_requires_loopback_answers() {
     let list = PrivateOriginAllowlist::from_origin("http://localhost:3000")
         .expect("localhost origin parses");
     let ok = FakeResolver::new(&[("localhost", &[loopback()][..])]);
-    let addrs = resolve_and_validate("localhost", 3000, "http", false, &list, &ok)
+    let addrs = resolve_and_validate("localhost", 3000, "http", &no_flag(), &list, &ok)
         .await
         .expect("loopback answer passes for a localhost entry");
     assert_eq!(addrs, vec![SocketAddr::new(loopback(), 3000)]);
 
     let sneaky = FakeResolver::new(&[("localhost", &[IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))][..])]);
-    let err = resolve_and_validate("localhost", 3000, "http", false, &list, &sneaky)
+    let err = resolve_and_validate("localhost", 3000, "http", &no_flag(), &list, &sneaky)
         .await
         .expect_err("non-loopback answer must be refused even when allowlisted");
     assert!(

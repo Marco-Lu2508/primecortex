@@ -1,11 +1,12 @@
 //! Proxy policy core: request-form decisions and DNS
 //! resolve+validate (no sockets dialled here until validated).
-use crate::builtins::browser_allowlist::PrivateOriginAllowlist;
+use crate::builtins::browser_allowlist::{AllowPrivateFetch, PrivateOriginAllowlist};
 use crate::builtins::web_http::{
     DnsResolver, guard_url_with_allowlist, is_global_ip, parse_http_url, validate_resolved,
 };
 use primecortex_types::{PrimeCortexError, Result};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::Ordering;
 
 /// What the proxy decided to do with one request head.
 #[derive(Debug, PartialEq)]
@@ -57,9 +58,12 @@ fn parse_authority(authority: &str) -> Option<(String, u16)> {
 pub(super) fn decide(
     method: &str,
     target: &str,
-    allow_private: bool,
+    allow_private: &AllowPrivateFetch,
     allowlist: &PrivateOriginAllowlist,
 ) -> std::result::Result<Decision, u16> {
+    // Live shared flag, loaded for this decision: flipping the
+    // session flag after proxy start applies to the next request.
+    let allow_private = allow_private.load(Ordering::Acquire);
     if method == "CONNECT" {
         let (host, port) = parse_authority(target).ok_or(400u16)?;
         // Reuse the web_http guard verbatim: synthetic URL on the
@@ -122,10 +126,12 @@ pub(super) async fn resolve_and_validate(
     host: &str,
     port: u16,
     scheme: &str,
-    allow_private: bool,
+    allow_private: &AllowPrivateFetch,
     allowlist: &PrivateOriginAllowlist,
     resolver: &dyn DnsResolver,
 ) -> Result<Vec<SocketAddr>> {
+    // Live shared flag, loaded for this decision (see `decide`).
+    let allow_private = allow_private.load(Ordering::Acquire);
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = bare.parse::<IpAddr>() {
         if !allow_private && !is_global_ip(ip) && !allowlist.allows_host_port(scheme, host, port) {

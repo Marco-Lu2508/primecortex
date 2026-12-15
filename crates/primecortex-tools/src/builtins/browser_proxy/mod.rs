@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 mod policy;
 mod transport;
 
-use crate::builtins::browser_allowlist::PrivateOriginAllowlist;
+use crate::builtins::browser_allowlist::{AllowPrivateFetch, PrivateOriginAllowlist};
 use crate::builtins::web_http::{DnsResolver, SystemResolver};
 use policy::{Decision, decide, resolve_and_validate};
 use transport::{connect_validated, forward_head, read_head};
@@ -66,12 +66,14 @@ impl Drop for ProxyHandle {
 
 impl BrowserProxy {
     /// Start a proxy on `127.0.0.1:0` with the system resolver.
-    /// `allow_private = false` is the production SSRF policy;
-    /// `true` is the loopback-fixture test seam only. The
-    /// exact-origin allowlist additionally lets listed private
-    /// origins through (see `browser_allowlist`).
+    /// `allow_private` is the session's shared SSRF flag
+    /// ([`AllowPrivateFetch`]), loaded per decision so flips after
+    /// start apply to the next request — the same source of truth
+    /// the CDP Fetch reader consults. The exact-origin allowlist
+    /// additionally lets listed private origins through (see
+    /// `browser_allowlist`).
     pub(crate) fn start(
-        allow_private: bool,
+        allow_private: AllowPrivateFetch,
         allowlist: Arc<PrivateOriginAllowlist>,
     ) -> Result<(SocketAddr, ProxyHandle)> {
         Self::start_with_resolver(allow_private, Arc::new(SystemResolver), allowlist)
@@ -80,7 +82,7 @@ impl BrowserProxy {
     /// Start with an injected resolver (tests map names to fixture
     /// addresses without touching public DNS).
     pub(crate) fn start_with_resolver(
-        allow_private: bool,
+        allow_private: AllowPrivateFetch,
         resolver: Arc<dyn DnsResolver>,
         allowlist: Arc<PrivateOriginAllowlist>,
     ) -> Result<(SocketAddr, ProxyHandle)> {
@@ -108,6 +110,7 @@ impl BrowserProxy {
                             Ok((stream, _)) => {
                                 let resolver = Arc::clone(&resolver);
                                 let allowlist = Arc::clone(&allowlist);
+                                let allow_private = Arc::clone(&allow_private);
                                 let conn_cancel = cancel.clone();
                                 tokio::spawn(async move {
                                     handle_connection(
@@ -165,7 +168,7 @@ fn status_for(err: &PrimeCortexError) -> u16 {
 /// proxy handle's cancellation token ends them on session drop.
 async fn handle_connection(
     mut client: TcpStream,
-    allow_private: bool,
+    allow_private: AllowPrivateFetch,
     resolver: Arc<dyn DnsResolver>,
     allowlist: Arc<PrivateOriginAllowlist>,
     cancel: CancellationToken,
@@ -177,7 +180,7 @@ async fn handle_connection(
             return;
         }
     };
-    let decision = match decide(&parsed.method, &parsed.target, allow_private, &allowlist) {
+    let decision = match decide(&parsed.method, &parsed.target, &allow_private, &allowlist) {
         Ok(d) => d,
         Err(status) => {
             respond(&mut client, status).await;
@@ -194,7 +197,7 @@ async fn handle_connection(
         &host,
         port,
         &scheme,
-        allow_private,
+        &allow_private,
         &allowlist,
         resolver.as_ref(),
     )
@@ -251,3 +254,7 @@ mod tests;
 #[cfg(test)]
 #[path = "../browser_proxy_integration_tests.rs"]
 mod integration_tests;
+
+#[cfg(test)]
+#[path = "../browser_proxy_flag_tests.rs"]
+mod flag_tests;

@@ -162,7 +162,11 @@ pub(crate) async fn launch_isolated_session(
     let chromium = find_chromium_binary()?;
     let profile_path = std::fs::canonicalize(&profile_path).unwrap_or(profile_path);
     let chromium_str = chromium.to_string_lossy().into_owned();
-    let (proxy_addr, proxy_handle) = BrowserProxy::start(false, Arc::clone(&private_allowlist))?;
+    let allow_private_fetch = allow_private_fetch_flag(false);
+    let (proxy_addr, proxy_handle) = BrowserProxy::start(
+        Arc::clone(&allow_private_fetch),
+        Arc::clone(&private_allowlist),
+    )?;
     let mut argv = chromium_argv(&chromium_str, port, &profile_path, Some(proxy_addr));
     let tail_url = argv.pop();
     if stealth {
@@ -214,7 +218,6 @@ pub(crate) async fn launch_isolated_session(
         height: 800,
     });
     let diagnostics = Arc::new(Mutex::new(std::collections::VecDeque::new()));
-    let allow_private_fetch = allow_private_fetch_flag(false);
     let conn = CdpConn::spawn(
         ws,
         frame_tx.clone(),

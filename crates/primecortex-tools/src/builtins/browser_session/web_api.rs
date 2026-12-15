@@ -122,7 +122,11 @@ pub(crate) async fn web_browser_open_with(
         reclaim_stale_profile_locks(&profile_path).await;
     }
     let chromium_str = chromium.to_string_lossy().into_owned();
-    let (proxy_addr, proxy_handle) = BrowserProxy::start(false, Arc::clone(&private_allowlist))?;
+    let allow_private_fetch = allow_private_fetch_flag(false);
+    let (proxy_addr, proxy_handle) = BrowserProxy::start(
+        Arc::clone(&allow_private_fetch),
+        Arc::clone(&private_allowlist),
+    )?;
     let mut argv = chromium_argv(&chromium_str, port, &profile_path, Some(proxy_addr));
     let tail_url = argv.pop();
     if x11_display.is_some() {
@@ -192,7 +196,6 @@ pub(crate) async fn web_browser_open_with(
         height: h,
     });
     let diagnostics = Arc::new(Mutex::new(std::collections::VecDeque::new()));
-    let allow_private_fetch = allow_private_fetch_flag(false);
     let conn = CdpConn::spawn(
         ws,
         frame_tx.clone(),
