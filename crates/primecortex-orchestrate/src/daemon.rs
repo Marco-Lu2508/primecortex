@@ -343,9 +343,7 @@ pub fn load_heartbeat_state(
                 paths.heartbeat_state_file().display()
             )
         }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Ok(std::collections::HashMap::new())
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(std::collections::HashMap::new()),
         Err(e) => Err(format!(
             "read {}: {e}",
             paths.heartbeat_state_file().display()
@@ -370,8 +368,7 @@ fn heartbeat_due(last_fired_unix: Option<i64>, interval_seconds: u64, now_unix: 
     match last_fired_unix {
         None => true,
         Some(at) => {
-            now_unix.saturating_sub(at)
-                >= i64::try_from(interval_seconds).unwrap_or(i64::MAX)
+            now_unix.saturating_sub(at) >= i64::try_from(interval_seconds).unwrap_or(i64::MAX)
         }
     }
 }
@@ -558,14 +555,14 @@ pub async fn run_daemon_loop(
     // CLI-28: last-fired instants persist across restarts (unix
     // seconds per heartbeat id); a corrupt state file logs and
     // starts fresh instead of preventing the daemon from running.
-    let mut last_fired: std::collections::HashMap<String, i64> =
-        match load_heartbeat_state(&paths) {
-            Ok(state) => state,
-            Err(e) => {
-                println!("daemon heartbeat state error: {e} (starting fresh)");
-                std::collections::HashMap::new()
-            }
-        };
+    let mut last_fired: std::collections::HashMap<String, i64> = match load_heartbeat_state(&paths)
+    {
+        Ok(state) => state,
+        Err(e) => {
+            println!("daemon heartbeat state error: {e} (starting fresh)");
+            std::collections::HashMap::new()
+        }
+    };
     println!(
         "primecortex daemon {my_pid} started (data={}, interval={}s)",
         paths.data_dir.display(),
@@ -888,8 +885,7 @@ mod tests {
                 >,
             >,
         > {
-            self.calls
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(Box::pin(futures::stream::pending()))
         }
     }
@@ -949,7 +945,10 @@ mod tests {
         state.insert("hb1".to_owned(), 1000_i64);
         save_heartbeat_state(&paths, &state).expect("save state");
         assert_eq!(load_heartbeat_state(&paths).expect("load"), state);
-        assert!(!heartbeat_due(Some(1000), 300, 1200), "200s < 300s interval");
+        assert!(
+            !heartbeat_due(Some(1000), 300, 1200),
+            "200s < 300s interval"
+        );
         assert!(heartbeat_due(Some(1000), 300, 1300), "300s >= interval");
         assert!(heartbeat_due(None, 300, 1300), "never fired is due");
         // Corrupt state is reported, not silently emptied.
@@ -990,14 +989,8 @@ mod tests {
             Arc::new(primecortex_provider::fake::FakeProvider::text_only("awake"));
         let agent = Agent::new(awake, Arc::new(ToolRegistry::new()), AgentConfig::default());
         let mut history: Vec<Message> = Vec::new();
-        let outcome = run_heartbeat_turn(
-            &agent,
-            &mut history,
-            "wake",
-            &ctx,
-            Duration::from_secs(5),
-        )
-        .await;
+        let outcome =
+            run_heartbeat_turn(&agent, &mut history, "wake", &ctx, Duration::from_secs(5)).await;
         assert!(
             matches!(outcome, HeartbeatTurnOutcome::Completed { .. }),
             "healthy turn completes, got {outcome:?}"

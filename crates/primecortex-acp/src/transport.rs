@@ -1125,7 +1125,10 @@ mod host_fs_transport_tests {
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"sessionId\":\"s1\",\"cwd\":\"/tmp\"}}\n",
             "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"pc-s1\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}}\n",
         ] {
-            client_write_end.write_all(line.as_bytes()).await.expect("write");
+            client_write_end
+                .write_all(line.as_bytes())
+                .await
+                .expect("write");
             client_write_end.flush().await.expect("flush");
             // Let each request task finish and queue its frame while
             // the writer is still gated (sequential like a real client).

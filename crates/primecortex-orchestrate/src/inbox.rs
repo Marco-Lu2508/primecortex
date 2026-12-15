@@ -58,10 +58,7 @@ impl InboxStore {
         // the only empty case.
         let items: Vec<InboxMessage> = match std::fs::read_to_string(&path) {
             Ok(text) => serde_json::from_str(&text).map_err(|e| {
-                PrimeCortexError::Storage(format!(
-                    "parse inbox {}: {e}",
-                    path.display()
-                ))
+                PrimeCortexError::Storage(format!("parse inbox {}: {e}", path.display()))
             })?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => {

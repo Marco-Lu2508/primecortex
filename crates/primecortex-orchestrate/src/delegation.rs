@@ -192,9 +192,7 @@ impl DelegationHub {
                 _ => false,
             }
         };
-        if cancelled
-            && let Some(token) = self.cancels.lock().await.remove(id)
-        {
+        if cancelled && let Some(token) = self.cancels.lock().await.remove(id) {
             token.cancel();
         }
         cancelled
@@ -499,7 +497,11 @@ async fn run_delegation(
 /// no-approver posture), every other request gets `-32601`.
 /// CLI-10: `cancel` races the whole round-trip; on cancel the
 /// child process tree is killed exactly as on timeout.
-async fn run_foreign_acp(entry: &AgentEntry, task: &str, cancel: CancellationToken) -> Result<String> {
+async fn run_foreign_acp(
+    entry: &AgentEntry,
+    task: &str,
+    cancel: CancellationToken,
+) -> Result<String> {
     use tokio::io::BufReader;
     let Some(path) = entry.found_path.clone() else {
         return Err(not_installed_error(entry));
@@ -739,7 +741,10 @@ async fn answer_agent_request<W>(
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let id = request.get("id").cloned().unwrap_or(serde_json::Value::Null);
+    let id = request
+        .get("id")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
     if method == "session/request_permission" {
         let reject = request
             .pointer("/params/options")
@@ -996,7 +1001,8 @@ mod tests {
                 >,
             >,
         > {
-            self.started.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.started
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(Box::pin(HangingStream {
                 dropped: Arc::clone(&self.dropped),
             }))
@@ -1027,7 +1033,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(started.load(std::sync::atomic::Ordering::SeqCst), "worker started");
+        assert!(
+            started.load(std::sync::atomic::Ordering::SeqCst),
+            "worker started"
+        );
         assert!(ctx.hub.cancel(&d.id).await, "running delegation cancels");
         let mut stopped = false;
         for _ in 0..200 {
@@ -1074,15 +1083,9 @@ mod tests {
         // are what the foreign agent would read back.
         let (mut stdin, mut client_read) = tokio::io::duplex(64 * 1024);
         let mut streamed = String::new();
-        let prompted = read_rpc_responding(
-            &mut reader,
-            &mut stdin,
-            3,
-            &entry,
-            Some(&mut streamed),
-        )
-        .await
-        .expect("prompt response frame");
+        let prompted = read_rpc_responding(&mut reader, &mut stdin, 3, &entry, Some(&mut streamed))
+            .await
+            .expect("prompt response frame");
         assert_eq!(streamed, "Hello world", "chunks accumulate in order");
         let reply = extract_acp_reply(&prompted, &streamed)
             .expect("streamed agent_message_chunk text must be the reply");

@@ -485,7 +485,9 @@ async fn run_child(
                 reasons.push("ignored files present");
             }
             if !reasons.is_empty() {
-                outcome.summary.push_str(&format!(" (worktree kept: {})", reasons.join("; ")));
+                outcome
+                    .summary
+                    .push_str(&format!(" (worktree kept: {})", reasons.join("; ")));
             }
         }
     }

@@ -250,9 +250,7 @@ impl BridgeState {
         }
     }
 
-    fn lock_tool_calls(
-        &self,
-    ) -> std::sync::MutexGuard<'_, VecDeque<TrackedToolCall>> {
+    fn lock_tool_calls(&self) -> std::sync::MutexGuard<'_, VecDeque<TrackedToolCall>> {
         match self.tool_calls.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -5628,7 +5626,10 @@ mod tests {
                 serde_json::json!({"sessionId": "good-cwd", "cwd": "/tmp"}),
             ))
             .await;
-        assert!(ok.pointer("/error").is_none(), "absolute cwd accepted: {ok}");
+        assert!(
+            ok.pointer("/error").is_none(),
+            "absolute cwd accepted: {ok}"
+        );
     }
 
     /// Read-only probe tool that sleeps so parallel dispatch really
@@ -5669,11 +5670,13 @@ mod tests {
         use primecortex_provider::fake::ScriptedToolProvider;
         let mut scripted =
             ScriptedToolProvider::one_call("slow.probe", serde_json::json!({"probe": "a"}));
-        scripted.tool_calls.push(primecortex_provider::ToolCallRequest {
-            id: "scripted-2".to_owned(),
-            name: "slow.probe".to_owned(),
-            arguments: serde_json::json!({"probe": "b"}),
-        });
+        scripted
+            .tool_calls
+            .push(primecortex_provider::ToolCallRequest {
+                id: "scripted-2".to_owned(),
+                name: "slow.probe".to_owned(),
+                arguments: serde_json::json!({"probe": "b"}),
+            });
         let mut reg = ToolRegistry::new();
         reg.register(Arc::new(SlowProbeTool));
         let server = AcpServer::new(
@@ -5776,8 +5779,7 @@ mod tests {
             {
                 let guard = frames.lock().expect("frames");
                 if let Some(frame) = guard.iter().find(|f| {
-                    f.get("method").and_then(|m| m.as_str())
-                        == Some("session/request_permission")
+                    f.get("method").and_then(|m| m.as_str()) == Some("session/request_permission")
                 }) {
                     let req_id = frame
                         .get("id")
@@ -5804,13 +5806,10 @@ mod tests {
             "id": request_id,
             "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}},
         })));
-        let out = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            prompt_task,
-        )
-        .await
-        .expect("prompt must finish")
-        .expect("prompt task");
+        let out = tokio::time::timeout(std::time::Duration::from_secs(10), prompt_task)
+            .await
+            .expect("prompt must finish")
+            .expect("prompt task");
         assert!(out.pointer("/error").is_none(), "{out}");
         let guard = frames.lock().expect("frames");
         let announced = guard
