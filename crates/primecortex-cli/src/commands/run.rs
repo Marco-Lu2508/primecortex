@@ -178,7 +178,7 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
     let profile = profile_or_exit2(&flags);
     if flags.positional.is_empty() {
         eprintln!(
-            "usage: primecortex run [--cwd DIR] [--model M] [--reasoning E] [--profile rich|minimal|bash-only] [--approve-all|--deny-gated] [--data-dir DIR] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD] \"<prompt>\""
+            "usage: primecortex run [--cwd DIR] [--model M] [--reasoning E] [--profile rich|smart|minimal|bash-only|plan] [--mode text|json] [--approve-all|--deny-gated] [--data-dir DIR] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD] \"<prompt>\""
         );
         std::process::exit(2);
     }
