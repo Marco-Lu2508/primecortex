@@ -228,6 +228,7 @@ mod lessons;
 mod observer;
 mod outcome;
 mod turn;
+mod turn_setup;
 mod vision;
 
 use approval::dispatch_tool_speculative;
