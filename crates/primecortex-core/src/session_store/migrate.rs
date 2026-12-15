@@ -18,7 +18,6 @@ use primecortex_types::PrimeCortexError;
 use primecortex_types::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use super::api::{COUNTERS_KEY, T_COUNTERS, db_err, define_tables, message_key, meta_key};
@@ -82,7 +81,7 @@ fn copy_and_sync(src: &Path, dst: &Path) -> Result<()> {
             dst.display()
         ))
     })?;
-    let mut file = std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .write(true)
         .open(dst)
         .map_err(|e| PrimeCortexError::Storage(format!("open backup {}: {e}", dst.display())))?;

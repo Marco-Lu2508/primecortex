@@ -1409,3 +1409,455 @@ mod persistence_repair_tests {
         assert_eq!(HOLDOUT_EXTENSION_TOTAL_SESSIONS, 400);
     }
 }
+
+#[cfg(test)]
+mod migration_tests {
+    use super::super::*;
+    use primecortex_types::{ContentPart as CP, Message, Role, Session, SessionId};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn sess(title: &str, created: i64, updated: i64) -> Session {
+        let mut s = Session::new_draft("fake", "fake-model", "/tmp");
+        s.title = Some(title.to_owned());
+        s.created_at = created;
+        s.updated_at = updated;
+        s
+    }
+
+    fn assistant(text: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![CP::Text {
+                text: text.to_owned(),
+            }],
+        }
+    }
+
+    fn legacy_fixture() -> Vec<u8> {
+        use super::super::legacy::{SessionDbState, StoredSession};
+        use super::super::state::StoredReflection;
+        let a = sess("alpha", 100, 200);
+        let b = sess("beta", 150, 300);
+        let mut ledger1 = LedgerEntry {
+            seq: 1,
+            session_id: a.id.to_string(),
+            turn_index: 1,
+            effect_key: format!("{}:1:0", a.id),
+            tool: "fs.write".to_owned(),
+            args_hash: ledger_text_hash("{}"),
+            status: TOOL_EFFECT_PENDING.to_owned(),
+            result_hash: None,
+            prev_hash: LEDGER_GENESIS_HASH.to_owned(),
+            hash: String::new(),
+            created_at: 210,
+        };
+        ledger1.hash = super::super::state::ledger_entry_hash(&ledger1);
+        let mut ledger2 = LedgerEntry {
+            seq: 2,
+            session_id: a.id.to_string(),
+            turn_index: 1,
+            effect_key: format!("{}:1:1", a.id),
+            tool: "fs.edit".to_owned(),
+            args_hash: ledger_text_hash("{}"),
+            status: TOOL_EFFECT_COMPLETED.to_owned(),
+            result_hash: Some(ledger_text_hash("ok")),
+            prev_hash: ledger1.hash.clone(),
+            hash: String::new(),
+            created_at: 220,
+        };
+        ledger2.hash = super::super::state::ledger_entry_hash(&ledger2);
+        let mut a_stored = StoredSession {
+            session: a.clone(),
+            parent_id: None,
+            messages: vec![
+                Message::user("alpha lantern"),
+                assistant("beta zenith zenith"),
+                assistant("zenith noted"),
+                Message::user("plain closing"),
+            ],
+            holdout_arm: Some("holdout".to_owned()),
+        };
+        let _ = &mut a_stored;
+        let mut state = SessionDbState {
+            schema_version: 3,
+            sessions: [
+                (
+                    a.id.to_string(),
+                    StoredSession {
+                        session: a.clone(),
+                        parent_id: None,
+                        messages: vec![
+                            Message::user("alpha lantern"),
+                            assistant("beta zenith zenith"),
+                            assistant("zenith noted"),
+                            Message::user("plain closing"),
+                        ],
+                        holdout_arm: Some("holdout".to_owned()),
+                    },
+                ),
+                (
+                    b.id.to_string(),
+                    StoredSession {
+                        session: b.clone(),
+                        parent_id: Some(a.id),
+                        messages: vec![Message::user("follow the zenith lantern")],
+                        holdout_arm: None,
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            wire_sessions: [("wire-1".to_owned(), a.id.to_string())]
+                .into_iter()
+                .collect(),
+            reflections: vec![StoredReflection {
+                id: 1,
+                session_id: a.id.to_string(),
+                trigger: "manual".to_owned(),
+                trigger_json: "{}".to_owned(),
+                text: "a reflection".to_owned(),
+                evidence_ids: vec!["ev-1".to_owned()],
+                created_at: 230,
+            }],
+            next_reflection_id: 2,
+            turn_injections: vec![
+                TurnInjection {
+                    seq: 1,
+                    session_id: a.id.to_string(),
+                    turn_index: 1,
+                    step: 0,
+                    kind: "recall".to_owned(),
+                    item_id: "item-1".to_owned(),
+                    chars: 10,
+                    provenance: INJECTION_PROVENANCE_STORE.to_owned(),
+                    included: true,
+                    created_at: 240,
+                },
+                TurnInjection {
+                    seq: 2,
+                    session_id: a.id.to_string(),
+                    turn_index: 2,
+                    step: 0,
+                    kind: "lesson".to_owned(),
+                    item_id: "item-2".to_owned(),
+                    chars: 5,
+                    provenance: INJECTION_PROVENANCE_STORE_SHADOW.to_owned(),
+                    included: false,
+                    created_at: 250,
+                },
+            ],
+            next_injection_seq: 3,
+            ledger: vec![ledger1, ledger2],
+            next_ledger_seq: 3,
+        };
+        state.schema_version = SCHEMA_VERSION;
+        let mut bytes = b"PCSES01\n".to_vec();
+        bytes.extend_from_slice(&serde_json::to_vec(&state).expect("fixture json"));
+        bytes
+    }
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "pc-{tag}-{}-{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ))
+    }
+
+    #[test]
+    fn legacy_pcse01_migrates_with_full_parity() {
+        let path = temp_path("mig-parity");
+        let fixture = legacy_fixture();
+        std::fs::write(&path, &fixture).expect("write fixture");
+        let a_id;
+        let b_id;
+        {
+            let store = SessionStore::open(&path).expect("migrating open");
+            let listed = store.list().expect("list");
+            assert_eq!(listed.len(), 2);
+            // updated_at desc: b (300) before a (200).
+            b_id = listed[0].id;
+            a_id = listed[1].id;
+            assert_eq!(listed[0].title.as_deref(), Some("beta"));
+            let with_parent = store.list_with_parent().expect("list_with_parent");
+            assert_eq!(with_parent[0].1, Some(a_id));
+            let (loaded, msgs) = store.load(a_id).expect("load a");
+            assert_eq!(loaded.title.as_deref(), Some("alpha"));
+            assert_eq!(msgs.len(), 4);
+            assert_eq!(msgs[1].plain_text(), "beta zenith zenith");
+            let (found, found_msgs) = store
+                .find_by_wire_id("wire-1")
+                .expect("wire")
+                .expect("mapped");
+            assert_eq!(found.id, a_id);
+            assert_eq!(found_msgs.len(), 4);
+            assert_eq!(
+                store.holdout_arm(&a_id.to_string()).expect("arm"),
+                Some(HoldoutArm::Holdout)
+            );
+            let reflections = store
+                .list_reflections(&a_id.to_string(), 10)
+                .expect("reflections");
+            assert_eq!(reflections.len(), 1);
+            assert_eq!(reflections[0].text, "a reflection");
+            let injections = store
+                .turn_injections(&a_id.to_string())
+                .expect("injections");
+            assert_eq!(injections.len(), 2);
+            assert_eq!(injections[0].seq, 1);
+            assert_eq!(injections[1].seq, 2);
+            let report = store.ledger_verify(a_id).expect("verify");
+            assert!(report.chain_ok && report.checked == 2);
+            // Search fixture parity (exact legacy TF order):
+            // a-msg1 "zenith"x2 scores 2; a-msg2 x1 and b-msg0 x1 tie
+            // broken by session id asc then message id asc.
+            let hits = store.search_messages("zenith", 10, None).expect("search");
+            assert_eq!(hits.len(), 3, "{hits:?}");
+            assert_eq!(hits[0].session_id, a_id);
+            assert_eq!(hits[0].message_id, 1);
+            assert!(hits[0].snippet.contains("[zenith]"));
+            let tail: Vec<(SessionId, i64)> = hits[1..]
+                .iter()
+                .map(|h| (h.session_id, h.message_id))
+                .collect();
+            let mut expected_tail = vec![(a_id, 2), (b_id, 0)];
+            expected_tail.sort();
+            assert_eq!(tail, expected_tail);
+            // Counters resumed past fixture maxima.
+            let new_id = store
+                .add_reflection(&crate::reflect::Reflection {
+                    session_id: a_id.to_string(),
+                    trigger: crate::reflect::ReflectionTrigger::Manual,
+                    text: "post".to_owned(),
+                    evidence_ids: vec![],
+                    created_at: 999,
+                })
+                .expect("add reflection after migration");
+            assert_eq!(new_id, 2);
+        }
+        // Legacy renamed onto backup; bytes preserved; original freed.
+        assert!(!path.exists(), "legacy path freed by migration rename");
+        let bak = std::path::PathBuf::from(format!("{}.pre-cortexdb.bak", path.display()));
+        assert_eq!(std::fs::read(&bak).expect("read bak"), fixture);
+        // Idempotent: second open, same state.
+        let store = SessionStore::open(&path).expect("second open");
+        assert_eq!(store.list().expect("list").len(), 2);
+        assert!(store.ledger_verify(a_id).expect("verify").chain_ok);
+        drop(store);
+        let _ = std::fs::remove_file(&bak);
+        let _ = std::fs::remove_dir_all(format!("{}.cdb", path.display()));
+    }
+
+    #[test]
+    fn corrupt_legacy_json_fails_closed_with_backup() {
+        let path = temp_path("mig-corrupt");
+        let bytes = b"PCSES01\n{not json";
+        std::fs::write(&path, bytes).expect("write corrupt");
+        match SessionStore::open(&path) {
+            Ok(_) => panic!("corrupt legacy must error, not start fresh"),
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(msg.contains("backup preserved at"), "names backup: {msg}");
+            }
+        }
+        assert_eq!(std::fs::read(&path).expect("read back"), bytes.to_vec());
+        let bak = std::path::PathBuf::from(format!("{}.pre-cortexdb.bak", path.display()));
+        assert_eq!(std::fs::read(&bak).expect("read bak"), bytes.to_vec());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&bak);
+        let _ = std::fs::remove_dir_all(format!("{}.cdb", path.display()));
+    }
+
+    #[test]
+    fn garbage_legacy_file_fails_closed_not_fresh_empty() {
+        let path = temp_path("mig-garbage");
+        let bytes = b"hello world, no magic here";
+        std::fs::write(&path, bytes).expect("write garbage");
+        assert!(SessionStore::open(&path).is_err(), "garbage must error");
+        assert_eq!(std::fs::read(&path).expect("read back"), bytes.to_vec());
+        let bak = std::path::PathBuf::from(format!("{}.pre-cortexdb.bak", path.display()));
+        assert_eq!(std::fs::read(&bak).expect("read bak"), bytes.to_vec());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&bak);
+        let _ = std::fs::remove_dir_all(format!("{}.cdb", path.display()));
+    }
+
+    struct FailAfterMarker(Arc<AtomicBool>);
+    impl primecortex_db::IoHook for FailAfterMarker {
+        fn on_write(
+            &self,
+            _segment: &std::path::Path,
+            _offset: u64,
+            data: &[u8],
+        ) -> Option<std::io::Result<()>> {
+            if self.0.load(Ordering::SeqCst) {
+                return Some(Err(std::io::Error::other("injected failure")));
+            }
+            if data.windows(7).any(|w| w == b"copying") {
+                self.0.store(true, Ordering::SeqCst);
+            }
+            None
+        }
+    }
+
+    #[test]
+    fn migration_resumes_after_mid_copy_failure() {
+        let path = temp_path("mig-resume");
+        let fixture = legacy_fixture();
+        std::fs::write(&path, &fixture).expect("write fixture");
+        let armed = Arc::new(AtomicBool::new(false));
+        let options =
+            primecortex_db::Options::default().io_hook(Arc::new(FailAfterMarker(armed.clone())));
+        let first = SessionStore::open_with_options(&path, options);
+        assert!(first.is_err(), "injected mid-copy failure must surface");
+        assert_eq!(
+            std::fs::read(&path).expect("legacy still present"),
+            fixture,
+            "legacy bytes untouched until verify passes"
+        );
+        // Reopen without the hook: resumable copy completes.
+        let store = SessionStore::open(&path).expect("resuming open");
+        assert_eq!(store.list().expect("list").len(), 2);
+        assert!(!path.exists(), "legacy renamed after successful verify");
+        drop(store);
+        let bak = std::path::PathBuf::from(format!("{}.pre-cortexdb.bak", path.display()));
+        assert!(bak.exists(), "first-attempt backup preserved");
+        for suffix in ["", ".1"] {
+            let candidate =
+                std::path::PathBuf::from(format!("{}.pre-cortexdb.bak{suffix}", path.display()));
+            let _ = std::fs::remove_file(candidate);
+        }
+        let _ = std::fs::remove_dir_all(format!("{}.cdb", path.display()));
+    }
+
+    #[test]
+    fn two_handles_two_threads_lose_nothing() {
+        let path = temp_path("mp-threads");
+        let h1 = Arc::new(SessionStore::open(&path).expect("handle1"));
+        let h2 = Arc::new(SessionStore::open(&path).expect("handle2"));
+        let shared = h1.list().expect("empty").len();
+        assert_eq!(shared, 0);
+        let (s1, s2) = (h1.clone(), h2.clone());
+        let joined = std::thread::scope(|scope| {
+            let t1 = scope.spawn(move || {
+                let mut ids = Vec::new();
+                let shared_s = Session::new_draft("fake", "m", "/tmp");
+                for i in 0..20 {
+                    let s = Session::new_draft("fake", "m", "/tmp");
+                    s1.save(&s, &[Message::user(format!("one-{i}"))])
+                        .expect("save1");
+                    ids.push(s.id);
+                }
+                s1.save(&shared_s, &[Message::user("from-one")])
+                    .expect("shared1");
+                ids.push(shared_s.id);
+                ids
+            });
+            let t2 = scope.spawn(move || {
+                let mut ids = Vec::new();
+                for i in 0..20 {
+                    let s = Session::new_draft("fake", "m", "/tmp");
+                    s2.save(&s, &[Message::user(format!("two-{i}"))])
+                        .expect("save2");
+                    ids.push(s.id);
+                }
+                ids
+            });
+            (t1.join().expect("t1"), t2.join().expect("t2"))
+        });
+        let mut want: Vec<SessionId> = joined.0.iter().chain(&joined.1).copied().collect();
+        want.sort();
+        let fresh = SessionStore::open(&path).expect("fresh reopen");
+        let mut got: Vec<SessionId> = fresh
+            .list()
+            .expect("list")
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        got.sort();
+        // t1's shared-id save raced only with itself (single writer
+        // per id); every distinct session from both handles survives.
+        assert_eq!(got, want);
+        let _ = std::fs::remove_dir_all(format!("{}.cdb", path.display()));
+    }
+
+    /// Child entry for the multi-process test (no-op without env).
+    #[test]
+    fn mp_child_entry() {
+        let Ok(role) = std::env::var("PCX3_SESS_ROLE") else {
+            return;
+        };
+        let path = std::env::var("PCX3_SESS_PATH").expect("path env");
+        let tag = std::env::var("PCX3_SESS_TAG").unwrap_or_default();
+        let store = SessionStore::open(&path).expect("child open");
+        if role == "save" {
+            for i in 0..15 {
+                let mut s = Session::new_draft("fake", "m", "/tmp");
+                s.title = Some(format!("child-{tag}-{i}"));
+                store
+                    .save(&s, &[Message::user(format!("child msg {tag} {i}"))])
+                    .expect("child save");
+            }
+        }
+    }
+
+    #[test]
+    fn multi_process_children_lose_nothing() {
+        if std::env::var_os("PCX3_SESS_ROLE").is_some() {
+            return;
+        }
+        let path = temp_path("mp-proc");
+        // Parent handle opened BEFORE the children write: with the
+        // old whole-file store its later save would erase the
+        // children's sessions.
+        let parent = SessionStore::open(&path).expect("parent open");
+        let exe = std::env::current_exe().expect("exe");
+        let mut children = Vec::new();
+        for tag in ["a", "b"] {
+            children.push(
+                std::process::Command::new(&exe)
+                    .args([
+                        "--exact",
+                        "session_store::tests::migration_tests::mp_child_entry",
+                        "--nocapture",
+                    ])
+                    .env("PCX3_SESS_ROLE", "save")
+                    .env("PCX3_SESS_PATH", &path)
+                    .env("PCX3_SESS_TAG", tag)
+                    .spawn()
+                    .expect("spawn child"),
+            );
+        }
+        for child in children {
+            let out = child.wait_with_output().expect("wait child");
+            assert!(
+                out.status.success(),
+                "child failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let own = Session::new_draft("fake", "m", "/tmp");
+        parent
+            .save(&own, &[Message::user("parent own")])
+            .expect("parent save after children");
+        drop(parent);
+        let fresh = SessionStore::open(&path).expect("fresh reopen");
+        let listed = fresh.list().expect("list");
+        assert_eq!(listed.len(), 31, "2x15 child sessions + parent session");
+        for tag in ["a", "b"] {
+            for i in 0..15 {
+                let title = format!("child-{tag}-{i}");
+                assert!(
+                    listed
+                        .iter()
+                        .any(|s| s.title.as_deref() == Some(title.as_str())),
+                    "missing {title}"
+                );
+            }
+        }
+        assert!(listed.iter().any(|s| s.id == own.id));
+        drop(fresh);
+        let _ = std::fs::remove_dir_all(format!("{}.cdb", path.display()));
+    }
+}
