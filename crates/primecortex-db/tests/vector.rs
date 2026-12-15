@@ -238,8 +238,7 @@ fn vector_restored_from_snapshot_equals_rebuilt_property() {
             }
         }
     };
-    let mut want_wrong = 0u64;
-    let mut want_zero = 0u64;
+    let (want_wrong, want_zero);
     {
         let db = Db::open(&dir, Options::default()).unwrap();
         define_vecs(&db);
