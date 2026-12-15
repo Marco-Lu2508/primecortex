@@ -146,6 +146,7 @@ pub(crate) async fn save_rules(
     } else {
         primecortex_core::rules::PolicyRuleSet {
             rules: req.rules.unwrap_or_default(),
+            ..primecortex_core::rules::PolicyRuleSet::default()
         }
     };
     std::fs::create_dir_all(dir)

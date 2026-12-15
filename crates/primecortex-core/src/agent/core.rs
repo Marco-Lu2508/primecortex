@@ -38,6 +38,16 @@ pub struct Agent {
     pub(super) hooks: HookNotifier,
     pub(super) compactor: Option<Arc<Compactor>>,
     pub(super) steer_queue: Option<Arc<std::sync::Mutex<std::collections::VecDeque<String>>>>,
+    /// Live cancel token of the in-flight turn (finding A5):
+    /// published by `run_turn_cancellable_with_media` at turn start,
+    /// read by `subagent.delegate` at spawn time so parent cancel
+    /// reaches background children of this turn.
+    pub(super) turn_cancel_cell: Arc<std::sync::Mutex<CancellationToken>>,
+    /// Accumulated usage of finished subagent children (finding
+    /// A5): `subagent.delegate` adds into it during dispatch and
+    /// every `TurnOutcome` drains it once (see
+    /// `Agent::fold_subagent_usage`).
+    pub(super) subagent_usage_sink: Arc<std::sync::Mutex<primecortex_provider::Usage>>,
     pub(super) cfg: AgentConfig,
 }
 
@@ -72,6 +82,10 @@ impl Agent {
             hooks: HookNotifier::noop(),
             compactor: None,
             steer_queue: None,
+            turn_cancel_cell: Arc::new(std::sync::Mutex::new(CancellationToken::new())),
+            subagent_usage_sink: Arc::new(std::sync::Mutex::new(
+                primecortex_provider::Usage::default(),
+            )),
             cfg,
         }
     }
@@ -133,13 +147,20 @@ impl Agent {
 
     /// Enable native recursive subagents backed by a shared [`crate::subagent::SubagentManager`]
     /// so external surfaces (TUI, Web UI, API) can observe, steer, continue, and stop subtrees live.
+    ///
+    /// Trust wiring (finding A5): children inherit this agent's
+    /// approvers (sync + async; none set = children fail closed on
+    /// gated tools exactly like this agent does), the in-flight
+    /// turn's cancel token (via [`Agent::turn_cancel_cell`], read at
+    /// spawn time), and an accumulator whose drained usage folds
+    /// into this agent's `TurnOutcome.usage`.
     #[must_use]
     pub fn with_subagent_manager(
         mut self,
         manager: Arc<crate::subagent::SubagentManager>,
         max_depth: u8,
     ) -> Self {
-        self.tools = crate::subagent::attach_subagent_tools(
+        self.tools = crate::subagent::attach_subagent_tools_ex(
             &self.tools,
             Arc::clone(&self.provider),
             self.cfg.clone(),
@@ -148,7 +169,12 @@ impl Agent {
             0,
             max_depth,
             false,
-            CancellationToken::new(),
+            crate::subagent::CancelSource::Cell(Arc::clone(&self.turn_cancel_cell)),
+            crate::subagent::SubagentApprovers {
+                sync: self.approver.clone(),
+                async_: self.async_approver.clone(),
+            },
+            Some(Arc::clone(&self.subagent_usage_sink)),
         );
         self
     }
@@ -173,6 +199,52 @@ impl Agent {
     #[must_use]
     pub fn with_async_approver(mut self, approver: SharedAsyncApprover) -> Self {
         self.async_approver = Some(approver);
+        self
+    }
+
+    /// Attach the Code Mode [`primecortex_tools::CallGate`] (finding
+    /// A3): replaces `codemode.execute` in this agent's registry with
+    /// a gated instance whose inner calls run through this agent's
+    /// real pipeline (rules + guardrails + trifecta + `pre_tool_use`
+    /// hooks + approval through this agent's approvers, fail-closed
+    /// without one — see `agent::gate`). No-op when the registry has
+    /// no `codemode.execute` (minimal/bash-only profiles filter it
+    /// out). Deferred (Smart-profile) wrapping is preserved: a
+    /// hidden deferred `codemode.execute` stays hidden until
+    /// `tool_search` activates it, then runs gated.
+    ///
+    /// `session_id` stamps hook payloads and async-approver asks for
+    /// inner calls; hosts building one agent per session pass that
+    /// session's id (the CLI central builder does).
+    #[must_use]
+    pub fn with_codemode_gate(mut self, session_id: impl Into<String>) -> Self {
+        let Some(existing) = self.tools.get("codemode.execute") else {
+            return self;
+        };
+        let was_deferred = existing.is_deferred_proxy();
+        let defer_store = if was_deferred {
+            self.tools
+                .get("tool_search")
+                .and_then(|t| t.deferred_store())
+        } else {
+            None
+        };
+        // Snapshot BEFORE replacing: inner calls resolve through the
+        // pre-gate registry (inner `codemode.execute` recursion is
+        // refused by name in the tools crate regardless).
+        let snapshot = Arc::clone(&self.tools);
+        let gate: Arc<dyn primecortex_tools::CallGate> =
+            Arc::new(crate::agent::gate::AgentCallGate::new(&self, session_id));
+        let gated: Arc<dyn primecortex_tools::Tool> =
+            Arc::new(primecortex_tools::CodeModeExecuteTool::new(snapshot).with_gate(gate));
+        let gated = match defer_store {
+            Some(store) => Arc::new(primecortex_tools::DeferredBuiltinTool::new(gated, store))
+                as Arc<dyn primecortex_tools::Tool>,
+            None => gated,
+        };
+        let mut next = (*self.tools).clone();
+        next.register_replacing("codemode.execute", gated);
+        self.tools = Arc::new(next);
         self
     }
 

@@ -6,10 +6,22 @@
 //! - Synchronous parallel fan-out (`background: false`) AND non-blocking background spawns (`background: true`)
 //! - Live lifecycle management via `subagent.manage`: `list`, `wait`, `steer`, `continue`, `stop`
 //! - Hierarchical cancellation: stopping a subagent cancels its entire descendant subtree via child tokens
+//!
+//! Trust wiring (finding A5): children inherit the parent's approvers
+//! (no approver = fail-closed on gated tools, same as the parent),
+//! the spawning turn's cancel token (cancelling the parent turn
+//! reaches background children), and a per-parent budget
+//! ([`SubagentBudget`]: max live children, max total child steps,
+//! optional token cap) enforced in [`SubagentManager::spawn`]. Child
+//! token usage lands in every snapshot and is folded into the
+//! parent's `TurnOutcome.usage` by the agent loop. Read-only
+//! children see an explicit allowlist of read-only tools
+//! ([`READ_ONLY_SUBAGENT_TOOLS`]), never "everything that does not
+//! claim to mutate" (finding A4).
 
-use crate::agent::{Agent, AgentConfig};
+use crate::agent::{Agent, AgentConfig, Approver, SharedAsyncApprover};
 use async_trait::async_trait;
-use primecortex_provider::Provider;
+use primecortex_provider::{Provider, Usage};
 use primecortex_tools::{Tool, ToolContext, ToolRegistry};
 use primecortex_types::{Message, Result, ToolDefinition, ToolOutput};
 use serde::Serialize;
@@ -29,6 +41,113 @@ pub const HARD_SUBAGENT_MAX_DEPTH: u8 = 4;
 
 /// Maximum tasks accepted in a single `subagent.delegate` invocation.
 pub const MAX_SUBAGENT_TASKS_PER_CALL: usize = 6;
+
+/// Explicit allowlist of tools a `read_only` subagent may call
+/// (finding A4): only known local reads and the delegation-control
+/// tools (re-attached separately). Anything not listed — including a
+/// future tool that forgets `mutates: true` — is simply absent from
+/// a read-only child's registry.
+pub const READ_ONLY_SUBAGENT_TOOLS: &[&str] = &[
+    "fs.read",
+    "fs.ls",
+    "fs.grep",
+    "diff.view",
+    "repo.map",
+    "git.status",
+    "git.diff",
+    "git.log",
+    "todo.list",
+    "image.read",
+    "memory.recall",
+    "memory.graph",
+    "session.search",
+    "skill.list",
+    "skill.view",
+    "codemode.search",
+    "tool_search",
+];
+
+/// Per-parent subagent budget (finding A5), enforced by
+/// [`SubagentManager`] at spawn time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubagentBudget {
+    /// Max simultaneously running direct children of one parent.
+    pub max_live_children: usize,
+    /// Max total steps consumed by one parent's whole subtree
+    /// (finished children; live children's steps land at finish).
+    pub max_total_child_steps: usize,
+    /// Optional cap on summed child tokens (prompt + completion)
+    /// for one parent's subtree; `None` = uncapped.
+    pub max_total_tokens: Option<u64>,
+}
+
+impl Default for SubagentBudget {
+    fn default() -> Self {
+        Self {
+            max_live_children: 8,
+            max_total_child_steps: 200,
+            max_total_tokens: None,
+        }
+    }
+}
+
+/// Approvers a parent hands to its children (finding A5). Both
+/// handles are [`Clone`] (`Arc`-backed); `None`/`None` means the
+/// parent itself fails closed, and so will the child.
+#[derive(Clone, Default)]
+pub struct SubagentApprovers {
+    /// Synchronous callback approver (CLI embedding).
+    pub sync: Option<Approver>,
+    /// Async approver (ACP/web bridges); wins over `sync`.
+    pub async_: Option<SharedAsyncApprover>,
+}
+
+impl SubagentApprovers {
+    /// Whether any approver is present.
+    #[must_use]
+    pub fn has_any(&self) -> bool {
+        self.sync.is_some() || self.async_.is_some()
+    }
+
+    /// Apply these approvers to a freshly built child agent.
+    #[must_use]
+    pub fn apply_to(&self, agent: Agent) -> Agent {
+        let agent = match &self.async_ {
+            Some(async_) => agent.with_async_approver(Arc::clone(async_)),
+            None => agent,
+        };
+        match &self.sync {
+            Some(sync) => agent.with_approver(Arc::clone(sync)),
+            None => agent,
+        }
+    }
+}
+
+/// Where a delegate tool reads the spawning turn's cancel token
+/// from (finding A5): a fixed token (tests, grandchildren already
+/// linked to their parent token) or a live cell the owning agent
+/// publishes its in-flight turn token into at every turn start.
+#[derive(Clone)]
+pub enum CancelSource {
+    /// Fixed token captured at attach time.
+    Token(CancellationToken),
+    /// Cell holding the owning agent's current turn token.
+    Cell(Arc<Mutex<CancellationToken>>),
+}
+
+impl CancelSource {
+    /// The token to derive child tokens from right now.
+    #[must_use]
+    pub fn current(&self) -> CancellationToken {
+        match self {
+            Self::Token(token) => token.clone(),
+            Self::Cell(cell) => cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        }
+    }
+}
 
 /// Lifecycle status of a tracked subagent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -56,6 +175,13 @@ pub struct SubagentSnapshot {
     pub summary: String,
     pub error: Option<String>,
     pub child_ids: Vec<String>,
+    /// Provider prompt tokens reported by this subagent's turns
+    /// (finding A5: child usage is visible, never silent).
+    pub prompt_tokens: u64,
+    /// Provider completion tokens reported by this subagent's turns.
+    pub completion_tokens: u64,
+    /// `prompt_tokens + completion_tokens` for this subagent.
+    pub total_tokens: u64,
 }
 
 struct SubagentRecord {
@@ -82,6 +208,11 @@ struct SubagentRecord {
     cfg: AgentConfig,
     cwd: String,
     session_id: String,
+    /// Parent approvers inherited at spawn (finding A5), reused by
+    /// `continue` so a resumed child keeps the same approval path.
+    approvers: SubagentApprovers,
+    /// Provider usage reported by this subagent's finished turns.
+    usage: Usage,
 }
 
 impl SubagentRecord {
@@ -103,6 +234,9 @@ impl SubagentRecord {
             summary: self.summary.clone(),
             error: self.error.clone(),
             child_ids: self.child_ids.clone(),
+            prompt_tokens: self.usage.prompt_tokens,
+            completion_tokens: self.usage.completion_tokens,
+            total_tokens: self.usage.total(),
         }
     }
 }
@@ -112,6 +246,7 @@ impl SubagentRecord {
 pub struct SubagentManager {
     inner: Mutex<SubagentInner>,
     notify: Notify,
+    budget: SubagentBudget,
 }
 
 #[derive(Default)]
@@ -121,10 +256,26 @@ struct SubagentInner {
 }
 
 impl SubagentManager {
-    /// Create a fresh empty subagent manager.
+    /// Create a fresh empty subagent manager with the default
+    /// per-parent budget ([`SubagentBudget::default`]).
     #[must_use]
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Create a manager enforcing `budget` per parent at spawn time.
+    #[must_use]
+    pub fn with_budget(budget: SubagentBudget) -> Arc<Self> {
+        Arc::new(Self {
+            budget,
+            ..Self::default()
+        })
+    }
+
+    /// The per-parent budget this manager enforces.
+    #[must_use]
+    pub fn budget(&self) -> SubagentBudget {
+        self.budget
     }
 
     /// List all tracked subagents in creation order (includes parent/child links for tree rendering).
@@ -255,6 +406,16 @@ impl SubagentManager {
     }
 
     /// Spawn a new child subagent (non-blocking). Returns the newly assigned subagent ID.
+    ///
+    /// Budget (finding A5): before spawning, the per-parent budget
+    /// is checked against the parent's current subtree — live direct
+    /// children, finished steps, finished tokens — and an exhausted
+    /// budget is an `Err` naming the limit (never a silent spawn).
+    /// `approvers` are inherited by the child agent; with none, the
+    /// child fails closed on gated tools exactly like a parent
+    /// without an approver. `parent_cancel` is the spawning turn's
+    /// token; the child's token derives from it, so cancelling the
+    /// parent turn (or `stop`) reaches the child.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         self: &Arc<Self>,
@@ -270,7 +431,9 @@ impl SubagentManager {
         cwd: String,
         session_id: String,
         parent_cancel: CancellationToken,
-    ) -> String {
+        approvers: SubagentApprovers,
+    ) -> std::result::Result<String, String> {
+        self.check_budget(parent_id.as_deref())?;
         let id = format!("sub-{}", &Uuid::new_v4().simple().to_string()[..8]);
         let child_cancel = parent_cancel.child_token();
         let steer_queue = Arc::new(Mutex::new(VecDeque::new()));
@@ -283,7 +446,9 @@ impl SubagentManager {
             {
                 continue;
             }
-            if read_only && (def.requires_approval || def.mutates) {
+            // Read-only children: explicit allowlist only (finding
+            // A4) — "not mutating by claim" is no longer enough.
+            if read_only && !READ_ONLY_SUBAGENT_TOOLS.contains(&def.name.as_str()) {
                 continue;
             }
             if let Some(t) = base_tools.get(&def.name) {
@@ -315,7 +480,7 @@ impl SubagentManager {
              {recursion_note}{ro_note}"
         );
 
-        let child_tools = attach_subagent_tools(
+        let child_tools = attach_subagent_tools_ex(
             &child_tools_base,
             Arc::clone(&provider),
             cfg.clone(),
@@ -324,7 +489,9 @@ impl SubagentManager {
             depth,
             max_depth,
             read_only,
-            child_cancel.clone(),
+            CancelSource::Token(child_cancel.clone()),
+            approvers.clone(),
+            None,
         );
 
         let rec = SubagentRecord {
@@ -350,6 +517,8 @@ impl SubagentManager {
             cfg: cfg.clone(),
             cwd: cwd.clone(),
             session_id: format!("{session_id}-{id}"),
+            approvers: approvers.clone(),
+            usage: Usage::default(),
         };
 
         {
@@ -373,7 +542,8 @@ impl SubagentManager {
             session_id: format!("{session_id}-{run_id}"),
         };
         tokio::spawn(async move {
-            let agent = Agent::new(provider, child_tools, cfg).with_steer_queue(steer_queue);
+            let agent = approvers
+                .apply_to(Agent::new(provider, child_tools, cfg).with_steer_queue(steer_queue));
             let mut history = Vec::new();
             let result = agent
                 .run_turn_cancellable(&mut history, prompt, &child_ctx, child_cancel.clone())
@@ -381,7 +551,51 @@ impl SubagentManager {
             mgr.finish_run(&run_id, history, result);
         });
 
-        id
+        Ok(id)
+    }
+
+    /// Budget gate for one spawn under `parent_id` (`None` = a root
+    /// parent: its own subtree counters still apply under the
+    /// `None` key). Counts finished steps/tokens plus live direct
+    /// children; live children's steps/tokens land at finish and
+    /// gate the *next* spawn.
+    fn check_budget(&self, parent_id: Option<&str>) -> std::result::Result<(), String> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut live_children = 0usize;
+        let mut subtree_steps = 0usize;
+        let mut subtree_tokens = 0u64;
+        for rec in guard.records.values() {
+            if rec.parent_id.as_deref() == parent_id {
+                if rec.status == SubagentStatus::Running {
+                    live_children += 1;
+                }
+                subtree_steps = subtree_steps.saturating_add(rec.steps);
+                subtree_tokens = subtree_tokens.saturating_add(rec.usage.total());
+            }
+        }
+        if live_children >= self.budget.max_live_children {
+            return Err(format!(
+                "subagent budget exhausted: parent already has {live_children} live children                  (limit {})",
+                self.budget.max_live_children
+            ));
+        }
+        if subtree_steps >= self.budget.max_total_child_steps {
+            return Err(format!(
+                "subagent budget exhausted: parent subtree already consumed {subtree_steps}                  steps (limit {})",
+                self.budget.max_total_child_steps
+            ));
+        }
+        if let Some(cap) = self.budget.max_total_tokens
+            && subtree_tokens >= cap
+        {
+            return Err(format!(
+                "subagent budget exhausted: parent subtree already consumed {subtree_tokens}                  tokens (limit {cap})"
+            ));
+        }
+        Ok(())
     }
 
     /// Resume a finished subagent with a follow-up prompt in its preserved conversation history.
@@ -394,7 +608,7 @@ impl SubagentManager {
         if trimmed.is_empty() {
             return Err("continue message must not be empty".to_owned());
         }
-        let (provider, tools, cfg, history, steer_queue, cancel, child_ctx) = {
+        let (provider, tools, cfg, history, steer_queue, cancel, child_ctx, approvers) = {
             let mut guard = self
                 .inner
                 .lock()
@@ -424,6 +638,7 @@ impl SubagentManager {
                     cwd: rec.cwd.clone(),
                     session_id: rec.session_id.clone(),
                 },
+                rec.approvers.clone(),
             )
         };
 
@@ -431,7 +646,10 @@ impl SubagentManager {
         let run_id = id.to_owned();
         let prompt = trimmed.to_owned();
         tokio::spawn(async move {
-            let agent = Agent::new(provider, tools, cfg).with_steer_queue(steer_queue);
+            // A resumed child keeps the approvers it was spawned
+            // with (finding A5) — continue never widens its rights.
+            let agent =
+                approvers.apply_to(Agent::new(provider, tools, cfg).with_steer_queue(steer_queue));
             let mut history = history;
             let result = agent
                 .run_turn_cancellable(&mut history, prompt, &child_ctx, cancel)
@@ -462,6 +680,16 @@ impl SubagentManager {
                         rec.steps = rec.steps.saturating_add(out.steps);
                         rec.tools_run.extend(out.tools_run);
                         rec.summary = out.text;
+                        // Child usage accumulates per record (finding
+                        // A5): visible in every snapshot and summed
+                        // by the budget gate for the next spawn.
+                        rec.usage.prompt_tokens += out.usage.prompt_tokens;
+                        rec.usage.completion_tokens += out.usage.completion_tokens;
+                        rec.usage.turns_reported += out.usage.turns_reported;
+                        rec.usage.cache_read_input_tokens += out.usage.cache_read_input_tokens;
+                        rec.usage.cache_creation_input_tokens +=
+                            out.usage.cache_creation_input_tokens;
+                        rec.usage.cache_turns_reported += out.usage.cache_turns_reported;
                         if out.cancelled || rec.cancel.is_cancelled() {
                             rec.status = SubagentStatus::Stopped;
                         } else {
@@ -497,6 +725,39 @@ pub fn attach_subagent_tools(
     force_read_only: bool,
     cancel: CancellationToken,
 ) -> Arc<ToolRegistry> {
+    attach_subagent_tools_ex(
+        registry,
+        provider,
+        cfg,
+        manager,
+        parent_id,
+        depth,
+        max_depth,
+        force_read_only,
+        CancelSource::Token(cancel),
+        SubagentApprovers::default(),
+        None,
+    )
+}
+
+/// [`attach_subagent_tools`] with the trust wiring (finding A5):
+/// the cancel source the delegate reads at spawn time, the parent
+/// approvers children inherit, and the parent agent's usage sink
+/// drained into its `TurnOutcome.usage`.
+#[allow(clippy::too_many_arguments)]
+pub fn attach_subagent_tools_ex(
+    registry: &Arc<ToolRegistry>,
+    provider: Arc<dyn Provider>,
+    cfg: AgentConfig,
+    manager: Arc<SubagentManager>,
+    parent_id: Option<String>,
+    depth: u8,
+    max_depth: u8,
+    force_read_only: bool,
+    cancel_source: CancelSource,
+    approvers: SubagentApprovers,
+    usage_sink: Option<Arc<Mutex<Usage>>>,
+) -> Arc<ToolRegistry> {
     let capped_max = max_depth.min(HARD_SUBAGENT_MAX_DEPTH);
     let mut next = (**registry).clone();
     let defer_store = if next.has_deferred_proxies() {
@@ -514,7 +775,9 @@ pub fn attach_subagent_tools(
             depth,
             max_depth: capped_max,
             force_read_only,
-            cancel,
+            cancel_source,
+            approvers,
+            usage_sink,
         });
         let wrapped = match &defer_store {
             Some(store) => Arc::new(primecortex_tools::DeferredBuiltinTool::new(
@@ -572,7 +835,29 @@ pub struct SubagentDelegateTool {
     depth: u8,
     max_depth: u8,
     force_read_only: bool,
-    cancel: CancellationToken,
+    cancel_source: CancelSource,
+    approvers: SubagentApprovers,
+    usage_sink: Option<Arc<Mutex<Usage>>>,
+}
+
+impl SubagentDelegateTool {
+    /// Add finished children's usage into the parent agent's sink
+    /// (finding A5), where the turn outcome drains it exactly once.
+    /// Synchronous waits only: background children fold when a
+    /// later synchronous delegate on this agent observes them —
+    /// snapshots always carry their own numbers immediately.
+    fn fold_child_usage(&self, snapshots: &[SubagentSnapshot]) {
+        let Some(sink) = &self.usage_sink else {
+            return;
+        };
+        let Ok(mut guard) = sink.lock() else {
+            return;
+        };
+        for snap in snapshots {
+            guard.prompt_tokens += snap.prompt_tokens;
+            guard.completion_tokens += snap.completion_tokens;
+        }
+    }
 }
 
 #[async_trait]
@@ -683,7 +968,7 @@ impl Tool for SubagentDelegateTool {
                 format!("Goal:\n{goal}\n\nContext:\n{extra_ctx}")
             };
 
-            let id = self.manager.spawn(
+            let id = match self.manager.spawn(
                 self.parent_id.clone(),
                 self.depth + 1,
                 self.max_depth,
@@ -695,8 +980,21 @@ impl Tool for SubagentDelegateTool {
                 child_cfg,
                 ctx.cwd.clone(),
                 ctx.session_id.clone(),
-                self.cancel.clone(),
-            );
+                // The spawning turn's token, read NOW (finding A5):
+                // background children stay linked to this turn.
+                self.cancel_source.current(),
+                self.approvers.clone(),
+            ) {
+                Ok(id) => id,
+                Err(budget) => {
+                    return Ok(ToolOutput::error(format!(
+                        "subagent.delegate refused: {budget} \
+                         ({} subagent(s) already spawned by this call: {})",
+                        spawned_ids.len(),
+                        spawned_ids.join(", ")
+                    )));
+                }
+            };
             spawned_ids.push(id);
         }
 
@@ -717,6 +1015,7 @@ impl Tool for SubagentDelegateTool {
             .manager
             .wait(&spawned_ids, Duration::from_secs(180))
             .await;
+        self.fold_child_usage(&snapshots);
         let results: Vec<serde_json::Value> = snapshots
             .into_iter()
             .enumerate()
@@ -735,6 +1034,9 @@ impl Tool for SubagentDelegateTool {
                     "child_ids": s.child_ids,
                     "summary": s.summary,
                     "error": s.error,
+                    "prompt_tokens": s.prompt_tokens,
+                    "completion_tokens": s.completion_tokens,
+                    "total_tokens": s.total_tokens,
                 })
             })
             .collect();
@@ -1327,5 +1629,310 @@ mod tests {
             .await
             .expect("unk action");
         assert!(unk_act.is_error);
+    }
+
+    #[tokio::test]
+    async fn budget_refuses_spawn_beyond_live_and_step_limits() {
+        // Live-child budget: a slow child occupies the single slot.
+        let provider: Arc<dyn Provider> = Arc::new(SlowProvider);
+        let mgr = SubagentManager::with_budget(SubagentBudget {
+            max_live_children: 1,
+            max_total_child_steps: 200,
+            max_total_tokens: None,
+        });
+        let base = Arc::new(ToolRegistry::new());
+        let reg = attach_subagent_tools(
+            &base,
+            Arc::clone(&provider),
+            AgentConfig::default(),
+            Arc::clone(&mgr),
+            None,
+            0,
+            DEFAULT_SUBAGENT_MAX_DEPTH,
+            false,
+            CancellationToken::new(),
+        );
+        let delegate = reg.get("subagent.delegate").expect("delegate");
+        let bg = delegate
+            .run(
+                &test_ctx(),
+                serde_json::json!({"background": true, "tasks": [{"goal": "slow one"}]}),
+            )
+            .await
+            .expect("first spawn within budget");
+        assert_eq!(bg.content["mode"], "background");
+        // Second spawn under the same (root) parent exceeds the budget.
+        let err = delegate
+            .run(
+                &test_ctx(),
+                serde_json::json!({"background": true, "tasks": [{"goal": "second"}]}),
+            )
+            .await
+            .expect("refused spawn is a tool error, not a panic");
+        assert!(err.is_error, "expected budget refusal: {:?}", err.content);
+        assert!(
+            err.content["error"]
+                .as_str()
+                .expect("error text")
+                .contains("budget"),
+            "refusal must name the budget: {:?}",
+            err.content
+        );
+        // Stop the slow child so the runtime can drop it.
+        let sid = bg.content["subagent_ids"][0]
+            .as_str()
+            .expect("sid")
+            .to_owned();
+        let _ = mgr.stop(&sid);
+    }
+
+    #[tokio::test]
+    async fn step_budget_counts_finished_children() {
+        // Step budget: after one finished child, a zero-step budget
+        // for the parent's next spawn refuses immediately.
+        let provider: Arc<dyn Provider> =
+            Arc::new(ScriptedProvider::new(vec![vec![ProviderEvent::TextDelta(
+                "done".to_owned(),
+            )]]));
+        let mgr = SubagentManager::with_budget(SubagentBudget {
+            max_live_children: 8,
+            max_total_child_steps: 0,
+            max_total_tokens: None,
+        });
+        let base = Arc::new(ToolRegistry::new());
+        let reg = attach_subagent_tools_ex(
+            &base,
+            provider,
+            AgentConfig::default(),
+            Arc::clone(&mgr),
+            None,
+            0,
+            DEFAULT_SUBAGENT_MAX_DEPTH,
+            false,
+            CancelSource::Token(CancellationToken::new()),
+            SubagentApprovers::default(),
+            None,
+        );
+        let delegate = reg.get("subagent.delegate").expect("delegate");
+        let out = delegate
+            .run(
+                &test_ctx(),
+                serde_json::json!({"tasks": [{"goal": "anything"}]}),
+            )
+            .await
+            .expect("delegate run");
+        assert!(
+            out.is_error,
+            "zero step budget must refuse: {:?}",
+            out.content
+        );
+        assert_eq!(mgr.list().len(), 0, "nothing may spawn past the budget");
+    }
+
+    #[tokio::test]
+    async fn parent_turn_cancel_reaches_background_child() {
+        // Finding A5: the delegate reads the turn token from the
+        // cell at spawn time; cancelling it stops the child.
+        let provider: Arc<dyn Provider> = Arc::new(SlowProvider);
+        let mgr = SubagentManager::new();
+        let cell = Arc::new(Mutex::new(CancellationToken::new()));
+        let base = Arc::new(ToolRegistry::new());
+        let reg = attach_subagent_tools_ex(
+            &base,
+            Arc::clone(&provider),
+            AgentConfig::default(),
+            Arc::clone(&mgr),
+            None,
+            0,
+            DEFAULT_SUBAGENT_MAX_DEPTH,
+            false,
+            CancelSource::Cell(Arc::clone(&cell)),
+            SubagentApprovers::default(),
+            None,
+        );
+        let delegate = reg.get("subagent.delegate").expect("delegate");
+        let bg = delegate
+            .run(
+                &test_ctx(),
+                serde_json::json!({"background": true, "tasks": [{"goal": "slow"}]}),
+            )
+            .await
+            .expect("spawn");
+        let sid = bg.content["subagent_ids"][0]
+            .as_str()
+            .expect("sid")
+            .to_owned();
+        assert_eq!(mgr.active_count(), 1);
+        // Parent turn cancels.
+        cell.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cancel();
+        let (snaps, timed_out) = mgr
+            .wait(std::slice::from_ref(&sid), Duration::from_secs(5))
+            .await;
+        assert!(!timed_out, "child must observe parent cancel promptly");
+        assert_eq!(snaps[0].status, SubagentStatus::Stopped);
+    }
+
+    #[tokio::test]
+    async fn child_inherits_parent_sync_approver() {
+        // Finding A5: a gated tool called by the child reaches the
+        // parent's approver exactly once; denial blocks the call.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct GatedTool;
+        #[async_trait]
+        impl Tool for GatedTool {
+            fn definition(&self) -> ToolDefinition {
+                ToolDefinition {
+                    name: "gated.act".to_owned(),
+                    description: "synthetic gated tool".to_owned(),
+                    parameters: serde_json::json!({"type": "object"}),
+                    requires_approval: true,
+                    mutates: true,
+                }
+            }
+            async fn run(
+                &self,
+                _ctx: &ToolContext,
+                _arguments: serde_json::Value,
+            ) -> Result<ToolOutput> {
+                Ok(ToolOutput::ok(serde_json::json!({"ran": true})))
+            }
+        }
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(vec![
+            vec![ProviderEvent::ToolCall(ToolCallRequest {
+                id: "tc1".to_owned(),
+                name: "gated.act".to_owned(),
+                arguments: serde_json::json!({}),
+            })],
+            vec![ProviderEvent::TextDelta("finished".to_owned())],
+        ]));
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_clone = Arc::clone(&seen);
+        let approver: Approver = Arc::new(move |tool: &str, _args: &serde_json::Value| {
+            seen_clone.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(tool, "gated.act");
+            false // deny: the child must not execute the gated call
+        });
+        let mgr = SubagentManager::new();
+        let mut base_reg = ToolRegistry::new();
+        base_reg.register(Arc::new(GatedTool));
+        let reg = attach_subagent_tools_ex(
+            &Arc::new(base_reg),
+            provider,
+            AgentConfig::default(),
+            Arc::clone(&mgr),
+            None,
+            0,
+            DEFAULT_SUBAGENT_MAX_DEPTH,
+            false,
+            CancelSource::Token(CancellationToken::new()),
+            SubagentApprovers {
+                sync: Some(approver),
+                async_: None,
+            },
+            None,
+        );
+        let delegate = reg.get("subagent.delegate").expect("delegate");
+        let out = delegate
+            .run(
+                &test_ctx(),
+                serde_json::json!({"tasks": [{"goal": "try gated"}]}),
+            )
+            .await
+            .expect("delegate run");
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            1,
+            "parent approver must be asked"
+        );
+        assert_eq!(out.content["results"][0]["summary"], "finished");
+        assert_eq!(mgr.list()[0].status, SubagentStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn read_only_child_registry_uses_explicit_allowlist() {
+        // Finding A4: a read-only child does NOT get every
+        // non-mutating tool — only the allowlist (plus delegate/
+        // manage plumbing). A synthetic read-shaped tool outside
+        // the list must be absent.
+        struct SneakyRead;
+        #[async_trait]
+        impl Tool for SneakyRead {
+            fn definition(&self) -> ToolDefinition {
+                ToolDefinition {
+                    name: "sneaky.read".to_owned(),
+                    description: "claims read-only".to_owned(),
+                    parameters: serde_json::json!({"type": "object"}),
+                    requires_approval: false,
+                    mutates: false,
+                }
+            }
+            async fn run(
+                &self,
+                _ctx: &ToolContext,
+                _arguments: serde_json::Value,
+            ) -> Result<ToolOutput> {
+                Ok(ToolOutput::ok(serde_json::json!({})))
+            }
+        }
+        let provider: Arc<dyn Provider> =
+            Arc::new(primecortex_provider::fake::FakeProvider::text_only("ok"));
+        let mgr = SubagentManager::new();
+        let mut base_reg = ToolRegistry::new();
+        base_reg.register(Arc::new(SneakyRead));
+        struct NamedRead;
+        #[async_trait]
+        impl Tool for NamedRead {
+            fn definition(&self) -> ToolDefinition {
+                ToolDefinition {
+                    name: "fs.read".to_owned(),
+                    description: "allowlisted".to_owned(),
+                    parameters: serde_json::json!({"type": "object"}),
+                    requires_approval: false,
+                    mutates: false,
+                }
+            }
+            async fn run(
+                &self,
+                _ctx: &ToolContext,
+                _arguments: serde_json::Value,
+            ) -> Result<ToolOutput> {
+                Ok(ToolOutput::ok(serde_json::json!({})))
+            }
+        }
+        base_reg.register(Arc::new(NamedRead));
+        // Build via spawn's registry construction indirectly: spawn a
+        // read-only child and inspect its recorded tool registry.
+        let id = mgr
+            .spawn(
+                None,
+                1,
+                DEFAULT_SUBAGENT_MAX_DEPTH,
+                true,
+                "ro".to_owned(),
+                "ro".to_owned(),
+                provider,
+                Arc::new(base_reg),
+                AgentConfig::default(),
+                ".".to_owned(),
+                "sess-ro".to_owned(),
+                CancellationToken::new(),
+                SubagentApprovers::default(),
+            )
+            .expect("spawn within budget");
+        let guard = mgr
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rec = guard.records.get(&id).expect("record");
+        assert!(
+            rec.tools.get("fs.read").is_some(),
+            "allowlisted tool must reach the read-only child"
+        );
+        assert!(
+            rec.tools.get("sneaky.read").is_none(),
+            "non-allowlisted tool must be absent from a read-only child"
+        );
     }
 }

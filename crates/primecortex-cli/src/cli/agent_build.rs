@@ -421,6 +421,23 @@ pub(crate) fn approver_for(
     }
 }
 
+/// Trust/gate wiring for one built agent (findings A1/A3): install
+/// the Code Mode [`primecortex_tools::CallGate`] so inner
+/// `codemode.execute` calls run through this agent's real pipeline
+/// (rules + guardrails + trifecta + hooks + approval). Call AFTER
+/// hooks and approvers are attached — the gate captures them.
+/// Workspace trust itself is enforced at load time by
+/// `PolicyRuleSet::load_default` / `HooksConfig::load_default`
+/// (both take the data dir and consult the trust store); this
+/// helper is the single place the gate gets attached for the
+/// central builder surfaces (run/repl/gateways).
+pub(crate) fn attach_codemode_gate(
+    agent: primecortex_core::Agent,
+    session_id: &str,
+) -> primecortex_core::Agent {
+    agent.with_codemode_gate(session_id.to_owned())
+}
+
 pub(crate) fn load_skills(dir: &Path) -> anyhow::Result<SkillRegistry> {
     let root = skills_dir(dir);
     let team_dir = std::env::var("PRIMECORTEX_TEAM_SKILLS_DIR")

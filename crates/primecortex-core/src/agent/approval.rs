@@ -356,14 +356,27 @@ impl Agent {
             // untrusted-class tools (web/browser/MCP, reads outside
             // the workspace) are labelled as data-not-instructions
             // and poison the trifecta context for later egress.
+            // Classification is capability-based (finding A6): the
+            // registry resolves the tool's own capabilities, with the
+            // definition-derived class as fallback.
             if dispatched
-                && crate::guardrails::is_untrusted_result_tool(
+                && crate::guardrails::is_untrusted_result_with_caps(
                     &call.name,
                     Some(&call.arguments),
                     &ctx.cwd,
+                    self.tools.capabilities(&call.name).unwrap_or_else(|| {
+                        crate::guardrails::capabilities_for_name(&call.name, None)
+                    }),
                 )
             {
-                provenance.note_tool_result(&call.name, Some(&call.arguments), &ctx.cwd);
+                provenance.note_tool_result_with_caps(
+                    &call.name,
+                    Some(&call.arguments),
+                    &ctx.cwd,
+                    self.tools.capabilities(&call.name).unwrap_or_else(|| {
+                        crate::guardrails::capabilities_for_name(&call.name, None)
+                    }),
+                );
                 crate::guardrails::mark_untrusted_content(final_content)
             } else {
                 final_content
@@ -491,14 +504,20 @@ impl Agent {
     }
 
     /// Ask for approval: async approver first, then the synchronous
-    /// callback, then deny. The async future is dropped on cancel.
+    /// callback, then deny. The async future is dropped on cancel;
+    /// the synchronous callback runs on a blocking thread raced
+    /// against cancel (finding A20) so a slow terminal prompt can
+    /// never pin a runtime worker or ignore cancellation.
     ///
     /// Bound approvals (pc9): a still-valid pre-grant for exactly
     /// `hash(tool + canonical args)` is consumed (single-use) and
     /// covers this call without asking. Otherwise the approver is
-    /// asked; a "yes" is recorded against that exact key and burned
-    /// immediately, so it can never be replayed for a second dispatch
-    /// — changed args miss the ledger and trigger a fresh ask.
+    /// asked; a "yes" covers exactly this dispatch — it is NOT
+    /// written to the ledger and burned in the same moment (the old
+    /// grant+consume roundtrip had no function: the grant could
+    /// never be observed by anyone else before being consumed).
+    /// Pre-grants ([`Agent::grant_bound_approval`]) remain the one
+    /// ledger path: a host grants ahead of time, the loop consumes.
     pub(super) async fn ask_approval(
         &self,
         ctx: &ToolContext,
@@ -509,29 +528,25 @@ impl Agent {
         if ledger.consume_now(&call.name, &call.arguments) {
             return true;
         }
-        let verdict = if let Some(approver) = &self.async_approver {
-            tokio::select! {
+        if let Some(approver) = &self.async_approver {
+            return tokio::select! {
                 biased;
                 _ = cancel.cancelled() => false,
                 verdict = approver.approve(&ctx.session_id, &call.name, &call.arguments) => verdict,
-            }
-        } else {
-            self.approver
-                .as_ref()
-                .map(|a| a(&call.name, &call.arguments))
-                .unwrap_or(false)
-        };
-        if verdict {
-            let now = std::time::Instant::now();
-            ledger.grant(
-                &call.name,
-                &call.arguments,
-                crate::guardrails::DEFAULT_APPROVAL_TTL,
-                now,
-            );
-            let _ = ledger.consume(&call.name, &call.arguments, now);
+            };
         }
-        verdict
+        let Some(approver) = &self.approver else {
+            return false;
+        };
+        let approver = Arc::clone(approver);
+        let tool = call.name.clone();
+        let args = call.arguments.clone();
+        let joined = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return false,
+            joined = tokio::task::spawn_blocking(move || approver(&tool, &args)) => joined,
+        };
+        joined.unwrap_or_default()
     }
 
     pub(super) fn notify_sink(
@@ -548,5 +563,32 @@ impl Agent {
             sink.on_turn(session_id, history, steps)?;
         }
         Ok(())
+    }
+
+    /// Fold drained subagent usage (finding A5) into a turn's own
+    /// usage: `subagent.delegate` accumulates finished children's
+    /// provider usage into the agent's sink during dispatch, and
+    /// every `TurnOutcome` construction drains it exactly once —
+    /// child tokens are never invisible, and never double-counted.
+    /// Background children that finish after their parent turn has
+    /// already returned land in the NEXT turn's outcome on the same
+    /// agent (documented attribution limit; the snapshot always
+    /// carries the child's own numbers immediately).
+    pub(super) fn fold_subagent_usage(
+        &self,
+        base: primecortex_provider::Usage,
+    ) -> primecortex_provider::Usage {
+        let mut usage = base;
+        let Ok(mut sink) = self.subagent_usage_sink.lock() else {
+            return usage;
+        };
+        let drained = std::mem::take(&mut *sink);
+        usage.prompt_tokens += drained.prompt_tokens;
+        usage.completion_tokens += drained.completion_tokens;
+        usage.turns_reported += drained.turns_reported;
+        usage.cache_read_input_tokens += drained.cache_read_input_tokens;
+        usage.cache_creation_input_tokens += drained.cache_creation_input_tokens;
+        usage.cache_turns_reported += drained.cache_turns_reported;
+        usage
     }
 }

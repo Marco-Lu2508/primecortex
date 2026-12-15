@@ -22,14 +22,15 @@ pub mod rules;
 pub mod session_store;
 pub mod sink;
 pub mod subagent;
+pub mod trust;
 
 pub use agent::{
-    Agent, AgentConfig, Approver, AsyncApprover, DEFAULT_HOLDOUT_PCT, DEFAULT_HOLDOUT_SALT,
-    LEARNED_CONTEXT_CHARS_PER_TOKEN_ESTIMATE, MAX_DYNAMIC_CONTEXT_CHARS, MAX_LEARNED_CONTEXT_CHARS,
-    MAX_LEARNED_CONTEXT_TOKEN_ESTIMATE, MAX_SELF_REFINE_ROUNDS, SharedAsyncApprover,
-    SharedTurnObserver, TurnObserver, TurnOutcome, apply_holdout_assignment, assign_holdout_arm,
-    build_lesson_signature_map, estimate_learned_context_tokens, lesson_mistake_signature,
-    parse_holdout_pct, self_refine_continues,
+    Agent, AgentCallGate, AgentConfig, Approver, AsyncApprover, DEFAULT_HOLDOUT_PCT,
+    DEFAULT_HOLDOUT_SALT, LEARNED_CONTEXT_CHARS_PER_TOKEN_ESTIMATE, MAX_DYNAMIC_CONTEXT_CHARS,
+    MAX_LEARNED_CONTEXT_CHARS, MAX_LEARNED_CONTEXT_TOKEN_ESTIMATE, MAX_SELF_REFINE_ROUNDS,
+    SharedAsyncApprover, SharedTurnObserver, TurnObserver, TurnOutcome, apply_holdout_assignment,
+    assign_holdout_arm, build_lesson_signature_map, estimate_learned_context_tokens,
+    lesson_mistake_signature, parse_holdout_pct, self_refine_continues,
 };
 pub use agent_tools::{
     ClarifyTool, CoreToolDeps, MemoryAddTool, MemoryForgetTool, MemoryRecallTool,
@@ -78,7 +79,7 @@ pub use reflect::{
     ReflectionTrigger, Reflector, importance_sum_recent, recent_reflections_for_prompt,
     reflection_due, render_reflections, turn_outcome_label,
 };
-pub use rules::{PolicyRule, PolicyRuleSet, RuleAction};
+pub use rules::{PolicyRule, PolicyRuleSet, RuleAction, RuleSource, SourcedRule};
 pub use session_store::{
     HoldoutArm, HoldoutArmMetrics, HoldoutReport, HoldoutSessionInput,
     INJECTION_PROVENANCE_HEURISTIC, INJECTION_PROVENANCE_MODEL, INJECTION_PROVENANCE_STORE,
@@ -87,7 +88,12 @@ pub use session_store::{
 };
 pub use sink::{SessionSink, StoreSink};
 pub use subagent::{
-    DEFAULT_SUBAGENT_MAX_DEPTH, HARD_SUBAGENT_MAX_DEPTH, MAX_SUBAGENT_TASKS_PER_CALL,
-    SubagentDelegateTool, SubagentManageTool, SubagentManager, SubagentSnapshot, SubagentStatus,
-    attach_subagent_tools, with_subagent_tool,
+    CancelSource, DEFAULT_SUBAGENT_MAX_DEPTH, HARD_SUBAGENT_MAX_DEPTH, MAX_SUBAGENT_TASKS_PER_CALL,
+    READ_ONLY_SUBAGENT_TOOLS, SubagentApprovers, SubagentBudget, SubagentDelegateTool,
+    SubagentManageTool, SubagentManager, SubagentSnapshot, SubagentStatus, attach_subagent_tools,
+    attach_subagent_tools_ex, with_subagent_tool,
+};
+pub use trust::{
+    TRUST_STORE_FILE_NAME, canonical_workspace_key, is_trusted_workspace, list_trusted_workspaces,
+    trust_store_path, trust_workspace, untrust_workspace,
 };

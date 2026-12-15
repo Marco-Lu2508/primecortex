@@ -217,6 +217,7 @@ mod approval;
 mod config;
 mod core;
 mod dynamic_context;
+pub mod gate;
 mod guards;
 mod learning;
 mod lessons;
@@ -236,6 +237,7 @@ pub use dynamic_context::{
     MAX_DYNAMIC_CONTEXT_CHARS, MAX_LEARNED_CONTEXT_CHARS, MAX_LEARNED_CONTEXT_TOKEN_ESTIMATE,
     estimate_learned_context_tokens,
 };
+pub use gate::AgentCallGate;
 use guards::*;
 pub use guards::{
     CACHE_KEEPALIVE_THRESHOLD, LOOP_GUARD_ABORT_AT, LOOP_GUARD_NUDGE_AT,
