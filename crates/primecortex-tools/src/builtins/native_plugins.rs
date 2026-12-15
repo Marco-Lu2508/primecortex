@@ -813,6 +813,71 @@ struct GithubApiTool {
     op: GithubOp,
 }
 
+/// Percent-encode one URL path segment (unreserved bytes pass through).
+fn pct_encode_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Validate a model-supplied `owner/repo` slug: exactly one `/`, no
+/// traversal/whitespace/query/percent tricks in either segment.
+/// Returns the percent-encoded `/repos/<owner>/<repo>` path prefix
+/// plus `suffix` (a caller-built `/issues?...` tail whose own values
+/// have been validated separately).
+fn github_repo_path(repo: &str, suffix: &str) -> Result<String> {
+    let repo = repo.trim();
+    let invalid = || {
+        PrimeCortexError::InvalidInput(format!(
+            "github: `repo` must be an owner/repo slug (got {repo:?})"
+        ))
+    };
+    let (owner, name) = repo.split_once('/').ok_or_else(invalid)?;
+    if name.contains('/')
+        || owner.is_empty()
+        || name.is_empty()
+        || owner == "."
+        || owner == ".."
+        || name == "."
+        || name == ".."
+    {
+        return Err(invalid());
+    }
+    let bad = |s: &str| {
+        s.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '?' | '#' | '%')
+        })
+    };
+    if bad(owner) || bad(name) {
+        return Err(invalid());
+    }
+    Ok(format!(
+        "/repos/{}/{}{suffix}",
+        pct_encode_segment(owner),
+        pct_encode_segment(name)
+    ))
+}
+
+/// Allowlist the GitHub `state` filter (`open` | `closed` | `all`) so a
+/// model-supplied value can never inject extra query parameters.
+fn validate_github_state(state: &str) -> Result<&'static str> {
+    match state.trim().to_ascii_lowercase().as_str() {
+        "open" => Ok("open"),
+        "closed" => Ok("closed"),
+        "all" => Ok("all"),
+        _ => Err(PrimeCortexError::InvalidInput(format!(
+            "github: invalid `state` {state:?} (expected open, closed, or all)"
+        ))),
+    }
+}
+
 impl GithubApiTool {
     fn load_token(&self) -> Result<String> {
         let cfg = NativePluginsConfig::load(&self.data_dir);
@@ -824,13 +889,26 @@ impl GithubApiTool {
         })
     }
 
+    /// Token for API calls, routed through the OAuth refresh path so an
+    /// OAuth-connected GitHub account does not die at first expiry
+    /// (EXT-13). Falls back to the stored token when no refresh applies
+    /// (PAT mode, or OAuth without a refresh token).
+    async fn resolved_token(&self) -> Result<String> {
+        if let Some(fresh) =
+            super::plugin_oauth::ensure_fresh_oauth_token(&self.data_dir, "github").await
+        {
+            return Ok(fresh);
+        }
+        self.load_token()
+    }
+
     async fn api_request(
         &self,
         method: reqwest::Method,
         path: &str,
         body: Option<serde_json::Value>,
     ) -> Result<serde_json::Value> {
-        let token = self.load_token()?;
+        let token = self.resolved_token().await?;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
             .user_agent("primecortex-native-github/0.1")
@@ -1041,14 +1119,11 @@ impl Tool for GithubApiTool {
             }
             GithubOp::Issues => {
                 let repo = required_string(&arguments, "repo")?;
-                let state = optional_string(&arguments, "state")?.unwrap_or_else(|| "open".into());
-                let arr = self
-                    .api_request(
-                        reqwest::Method::GET,
-                        &format!("/repos/{repo}/issues?state={state}&per_page=25"),
-                        None,
-                    )
-                    .await?;
+                let state_raw =
+                    optional_string(&arguments, "state")?.unwrap_or_else(|| "open".into());
+                let state = validate_github_state(&state_raw)?;
+                let path = github_repo_path(&repo, &format!("/issues?state={state}&per_page=25"))?;
+                let arr = self.api_request(reqwest::Method::GET, &path, None).await?;
                 let items: Vec<serde_json::Value> = arr
                     .as_array()
                     .into_iter()
@@ -1069,10 +1144,11 @@ impl Tool for GithubApiTool {
                 let repo = required_string(&arguments, "repo")?;
                 let title = required_string(&arguments, "title")?;
                 let body = optional_string(&arguments, "body")?.unwrap_or_default();
+                let path = github_repo_path(&repo, "/issues")?;
                 let res = self
                     .api_request(
                         reqwest::Method::POST,
-                        &format!("/repos/{repo}/issues"),
+                        &path,
                         Some(serde_json::json!({"title": title, "body": body})),
                     )
                     .await?;
@@ -1083,14 +1159,11 @@ impl Tool for GithubApiTool {
             }
             GithubOp::Prs => {
                 let repo = required_string(&arguments, "repo")?;
-                let state = optional_string(&arguments, "state")?.unwrap_or_else(|| "open".into());
-                let arr = self
-                    .api_request(
-                        reqwest::Method::GET,
-                        &format!("/repos/{repo}/pulls?state={state}&per_page=25"),
-                        None,
-                    )
-                    .await?;
+                let state_raw =
+                    optional_string(&arguments, "state")?.unwrap_or_else(|| "open".into());
+                let state = validate_github_state(&state_raw)?;
+                let path = github_repo_path(&repo, &format!("/pulls?state={state}&per_page=25"))?;
+                let arr = self.api_request(reqwest::Method::GET, &path, None).await?;
                 let prs: Vec<serde_json::Value> = arr
                     .as_array()
                     .into_iter()
@@ -1114,10 +1187,11 @@ impl Tool for GithubApiTool {
                 let head = required_string(&arguments, "head")?;
                 let base = required_string(&arguments, "base")?;
                 let body = optional_string(&arguments, "body")?.unwrap_or_default();
+                let path = github_repo_path(&repo, "/pulls")?;
                 let res = self
                     .api_request(
                         reqwest::Method::POST,
-                        &format!("/repos/{repo}/pulls"),
+                        &path,
                         Some(serde_json::json!({"title": title, "head": head, "base": base, "body": body})),
                     )
                     .await?;
@@ -1133,10 +1207,11 @@ impl Tool for GithubApiTool {
                     .and_then(|v| v.as_u64())
                     .ok_or_else(|| PrimeCortexError::InvalidInput("missing number".into()))?;
                 let body = required_string(&arguments, "body")?;
+                let path = github_repo_path(&repo, &format!("/issues/{number}/comments"))?;
                 let res = self
                     .api_request(
                         reqwest::Method::POST,
-                        &format!("/repos/{repo}/issues/{number}/comments"),
+                        &path,
                         Some(serde_json::json!({"body": body})),
                     )
                     .await?;
@@ -1191,6 +1266,111 @@ impl Tool for GitInitProjectTool {
     }
 }
 
+/// Run `git <args>` in `dir`, returning stdout; a non-zero exit is an error
+/// carrying git's stderr (trimmed).
+fn git_stdout(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .map_err(|e| PrimeCortexError::Tool(format!("git {args:?} spawn: {e}")))?;
+    if !out.status.success() {
+        return Err(PrimeCortexError::Tool(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// File-name shapes that must never enter git history via `git.commit`.
+fn staged_filename_looks_secret(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    name.starts_with(".env")
+        || matches!(
+            name.as_str(),
+            "id_rsa" | "id_ed25519" | "id_dsa" | "id_ecdsa" | ".netrc" | ".npmrc"
+        )
+        || name.ends_with(".pem")
+        || name.ends_with(".key")
+        || name.ends_with(".p12")
+        || name.ends_with(".pfx")
+        || name.contains("credential")
+        || name.contains("secret")
+        || name.starts_with("credentials")
+}
+
+/// Content shapes that look like a credential assignment or a raw token
+/// on an added (`+`) diff line. Deliberately narrow (assignment-shaped)
+/// so ordinary prose/code mentioning these words is not refused.
+fn added_line_looks_secret(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("begin ") && lower.contains("private key") {
+        return true;
+    }
+    for shape in ["ghp_", "github_pat_", "sk-ant-", "xoxb-", "xoxp-"] {
+        if lower.contains(shape) {
+            return true;
+        }
+    }
+    for keyword in [
+        "api_key",
+        "apikey",
+        "api_secret",
+        "client_secret",
+        "access_token",
+        "refresh_token",
+        "password",
+        "passwd",
+        "secret_key",
+    ] {
+        if let Some(pos) = lower.find(keyword) {
+            let rest = &lower[pos + keyword.len()..];
+            if let Some(eq) = rest.find(['=', ':']) {
+                let value = rest[eq + 1..]
+                    .trim()
+                    .trim_matches(|c| c == '"' || c == '\'' || c == '`')
+                    .trim();
+                if value.len() >= 8
+                    && !value.starts_with('<')
+                    && !value.starts_with("your_")
+                    && !value.starts_with("xxx")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Inspect the index: secret-shaped file names plus credential-shaped
+/// added lines in the staged diff. Returns human-readable offenders.
+fn staged_secret_offenders(dir: &Path) -> Result<Vec<String>> {
+    let mut offenders = Vec::new();
+    let names = git_stdout(dir, &["diff", "--cached", "--name-only"])?;
+    for path in names.lines().filter(|l| !l.trim().is_empty()) {
+        if staged_filename_looks_secret(path) {
+            offenders.push(format!("{path} (secret-shaped file name)"));
+        }
+    }
+    let diff = git_stdout(dir, &["diff", "--cached", "--unified=0"])?;
+    let mut current_file = String::new();
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("+++ b/") {
+            current_file = rest.trim().to_owned();
+        } else if line.starts_with('+') && !line.starts_with("+++") {
+            if added_line_looks_secret(&line[1..])
+                && !offenders.iter().any(|o| o.starts_with(&current_file))
+            {
+                offenders.push(format!("{current_file} (credential-shaped added line)"));
+            }
+        }
+    }
+    Ok(offenders)
+}
+
 /// `git.commit` — Stage & commit locally without requiring GitHub.
 struct GitCommitTool;
 
@@ -1199,12 +1379,14 @@ impl Tool for GitCommitTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "git.commit".into(),
-            description: "Stage changes and create a local Git commit in the workspace.".into(),
+            description: "Stage tracked changes (or an explicit file list) and create a local Git commit. New untracked files are never staged implicitly, and staged diffs that look like secrets are refused."
+                .into(),
             parameters: serde_json::json!({
                 "type":"object",
                 "properties":{
                     "message":{"type":"string"},
-                    "path":{"type":"string","description":"Optional subdir (default '.')"}
+                    "path":{"type":"string","description":"Optional subdir (default '.')"},
+                    "files":{"type":"array","items":{"type":"string"},"description":"Optional explicit repo-relative files to stage; default stages tracked modifications only"}
                 },
                 "required":["message"],
                 "additionalProperties":false
@@ -1218,15 +1400,45 @@ impl Tool for GitCommitTool {
         let msg = required_string(&arguments, "message")?;
         let rel = optional_string(&arguments, "path")?.unwrap_or_else(|| ".".into());
         let dir = resolve_confined(&ctx.cwd, &rel)?;
-        let add = Command::new("git")
-            .args(["add", "-A"])
-            .current_dir(&dir)
-            .output()
-            .map_err(|e| PrimeCortexError::Tool(format!("git add: {e}")))?;
-        if !add.status.success() {
-            return Err(PrimeCortexError::Tool(
-                String::from_utf8_lossy(&add.stderr).trim().to_owned(),
-            ));
+        // Stage tracked modifications only (`git add -u`) unless the caller
+        // named explicit files — never `add -A`, which sweeps untracked
+        // secret files (`.env.local`, credential JSONs) into history.
+        let mut files: Vec<String> = Vec::new();
+        if let Some(arr) = arguments.get("files").and_then(|v| v.as_array()) {
+            for item in arr {
+                let f = item.as_str().ok_or_else(|| {
+                    PrimeCortexError::InvalidInput("git.commit: `files` must be strings".into())
+                })?;
+                // Validate confinement; the staged pathspec stays repo-relative.
+                let dir_str = dir.to_string_lossy().into_owned();
+                resolve_confined(&dir_str, f)?;
+                if Path::new(f).is_absolute() {
+                    return Err(PrimeCortexError::InvalidInput(format!(
+                        "git.commit: `files` entries must be repo-relative (got {f:?})"
+                    )));
+                }
+                files.push(f.to_owned());
+            }
+        }
+        if files.is_empty() {
+            git_stdout(&dir, &["add", "-u"])?;
+        } else {
+            let mut args: Vec<&str> = vec!["add", "--"];
+            args.extend(files.iter().map(String::as_str));
+            git_stdout(&dir, &args)?;
+        }
+        // Refuse credential-shaped staged content (including anything
+        // staged earlier by other means) before it can enter history.
+        let offenders = staged_secret_offenders(&dir)?;
+        if !offenders.is_empty() {
+            // Unstage everything so a later plain commit cannot pick the
+            // secret up by accident; working-tree files are untouched.
+            let _ = Command::new("git").arg("reset").current_dir(&dir).output();
+            return Err(PrimeCortexError::Tool(format!(
+                "git.commit refused: staged changes look like secrets ({}); \
+                 nothing was committed and the index was unstaged",
+                offenders.join("; ")
+            )));
         }
         let commit = Command::new("git")
             .args([
@@ -1335,6 +1547,69 @@ impl Tool for PluginWebSearchTool {
             .user_agent("primecortex-search/0.1")
             .build()
             .map_err(|e| PrimeCortexError::Tool(format!("search client: {e}")))?;
+
+        let endpoint = cfg.get_setting("web-search", "endpoint");
+
+        if provider == "searxng" {
+            let Some(ep) = endpoint.filter(|s| !s.trim().is_empty()) else {
+                return Err(PrimeCortexError::Unsupported(
+                    "Web Search provider is SearXNG but no SearXNG endpoint is configured; \
+                     set the endpoint under Plugins -> Web Search."
+                        .into(),
+                ));
+            };
+            let root = ep.trim().trim_end_matches('/');
+            let url = if root.ends_with("/search") {
+                root.to_owned()
+            } else {
+                format!("{root}/search")
+            };
+            let resp = client
+                .get(&url)
+                .query(&[("q", query.as_str()), ("format", "json")])
+                .send()
+                .await
+                .map_err(|e| PrimeCortexError::Tool(format!("searxng search: {e}")))?;
+            let status = resp.status().as_u16();
+            if !(200..300).contains(&status) {
+                return Err(PrimeCortexError::Tool(format!(
+                    "searxng search HTTP {status}"
+                )));
+            }
+            let val: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| PrimeCortexError::Tool(format!("searxng json: {e}")))?;
+            let results: Vec<serde_json::Value> = val
+                .get("results")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .take(limit)
+                .map(|r| {
+                    serde_json::json!({
+                        "title": r["title"],
+                        "url": r["url"],
+                        "snippet": r["content"],
+                    })
+                })
+                .collect();
+            return Ok(ToolOutput::ok(
+                serde_json::json!({ "provider": "searxng", "results": results }),
+            ));
+        }
+
+        if (provider == "brave" || provider == "tavily") && api_key.is_none() {
+            return Err(PrimeCortexError::Unsupported(format!(
+                "Web Search provider `{provider}` requires an API key; \
+                 configure one under Plugins -> Web Search (not falling back to another backend)"
+            )));
+        }
+        if !matches!(provider.as_str(), "brave" | "tavily" | "ddg" | "duckduckgo") {
+            return Err(PrimeCortexError::Unsupported(format!(
+                "unknown Web Search provider `{provider}` (expected brave, tavily, searxng, or ddg)"
+            )));
+        }
 
         if provider == "brave"
             && let Some(key) = api_key
@@ -1519,6 +1794,70 @@ pub fn parse_ics_events(ics: &str, limit: usize) -> Vec<serde_json::Value> {
     out
 }
 
+/// Shared timeout for native-plugin HTTP clients (EXT-17): every outbound
+/// call is time-bounded so a stalled endpoint cannot hang the agent turn.
+const NATIVE_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn native_http_client(timeout: Duration) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| PrimeCortexError::Tool(format!("native plugin http client: {e}")))
+}
+
+fn native_http_client_default() -> Result<reqwest::Client> {
+    native_http_client(NATIVE_HTTP_TIMEOUT)
+}
+
+/// Short provider-error summary from an error body: `error` /
+/// `error_description` / `message` fields only, capped — never a raw dump.
+fn provider_error_summary(val: &serde_json::Value) -> String {
+    for key in ["error", "description", "message"] {
+        if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
+            return s.chars().take(200).collect();
+        }
+    }
+    String::new()
+}
+
+/// Fail on non-2xx statuses and on provider-level error shapes
+/// (`{"ok": false, ...}` Slack/Telegram, GraphQL `errors: [...]` Linear)
+/// instead of returning the error body as a success (EXT-18).
+fn check_provider_response(tool: &str, status: u16, val: &serde_json::Value) -> Result<()> {
+    if !(200..300).contains(&status) {
+        let summary = provider_error_summary(val);
+        return Err(PrimeCortexError::Tool(if summary.is_empty() {
+            format!("{tool} HTTP {status}")
+        } else {
+            format!("{tool} HTTP {status}: {summary}")
+        }));
+    }
+    if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        let summary = provider_error_summary(val);
+        return Err(PrimeCortexError::Tool(format!(
+            "{tool} reported failure: {}",
+            if summary.is_empty() {
+                "ok=false".to_owned()
+            } else {
+                summary
+            }
+        )));
+    }
+    if let Some(errors) = val.get("errors").and_then(|v| v.as_array())
+        && !errors.is_empty()
+    {
+        let first = errors
+            .first()
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+            .unwrap_or("graphql error");
+        return Err(PrimeCortexError::Tool(format!(
+            "{tool} reported failure: {first}"
+        )));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Communication & Productivity Plugins (Email, Slack, Discord, Telegram, Notion, Linear)
 // ---------------------------------------------------------------------------
@@ -1556,7 +1895,7 @@ impl Tool for EmailSendTool {
         let to = required_string(&arguments, "to")?;
         let subject = required_string(&arguments, "subject")?;
         let text = required_string(&arguments, "text")?;
-        let resp = reqwest::Client::new()
+        let resp = native_http_client_default()?
             .post("https://api.resend.com/emails")
             .header("Authorization", format!("Bearer {key}"))
             .json(&serde_json::json!({"from": from, "to": [to], "subject": subject, "text": text}))
@@ -1600,15 +1939,19 @@ impl Tool for SlackPostTool {
         let text = required_string(&arguments, "text")?;
         let cfg = NativePluginsConfig::load(&self.data_dir);
         if let Some(webhook) = cfg.get_setting("slack", "webhook_url") {
-            let resp = reqwest::Client::new()
+            let resp = native_http_client_default()?
                 .post(webhook)
                 .json(&serde_json::json!({"text": text}))
                 .send()
                 .await
                 .map_err(|e| PrimeCortexError::Tool(format!("slack webhook: {e}")))?;
-            return Ok(ToolOutput::ok(
-                serde_json::json!({"ok": resp.status().is_success()}),
-            ));
+            let status = resp.status().as_u16();
+            if !(200..300).contains(&status) {
+                return Err(PrimeCortexError::Tool(format!(
+                    "slack webhook HTTP {status}"
+                )));
+            }
+            return Ok(ToolOutput::ok(serde_json::json!({"ok": true})));
         }
         let token = cfg.get_setting("slack", "bot_token").ok_or_else(|| {
             PrimeCortexError::Unsupported(
@@ -1618,16 +1961,16 @@ impl Tool for SlackPostTool {
         let channel = optional_string(&arguments, "channel")?
             .or_else(|| cfg.get_setting("slack", "default_channel"))
             .ok_or_else(|| PrimeCortexError::InvalidInput("missing Slack channel".into()))?;
-        let val: serde_json::Value = reqwest::Client::new()
+        let resp = native_http_client_default()?
             .post("https://slack.com/api/chat.postMessage")
             .header("Authorization", format!("Bearer {token}"))
             .json(&serde_json::json!({"channel": channel, "text": text}))
             .send()
             .await
-            .map_err(|e| PrimeCortexError::Tool(format!("slack api: {e}")))?
-            .json()
-            .await
-            .unwrap_or_default();
+            .map_err(|e| PrimeCortexError::Tool(format!("slack api: {e}")))?;
+        let status = resp.status().as_u16();
+        let val: serde_json::Value = resp.json().await.unwrap_or_default();
+        check_provider_response("slack.post", status, &val)?;
         Ok(ToolOutput::ok(val))
     }
 }
@@ -1661,15 +2004,19 @@ impl Tool for DiscordSendTool {
                 "Configure a Discord Webhook URL under Plugins -> Discord.".into(),
             )
         })?;
-        let resp = reqwest::Client::new()
+        let resp = native_http_client_default()?
             .post(webhook)
             .json(&serde_json::json!({"content": content}))
             .send()
             .await
             .map_err(|e| PrimeCortexError::Tool(format!("discord webhook: {e}")))?;
-        Ok(ToolOutput::ok(
-            serde_json::json!({"ok": resp.status().is_success()}),
-        ))
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(PrimeCortexError::Tool(format!(
+                "discord webhook HTTP {status}"
+            )));
+        }
+        Ok(ToolOutput::ok(serde_json::json!({"ok": true})))
     }
 }
 
@@ -1705,15 +2052,15 @@ impl Tool for TelegramSendTool {
         let chat_id = optional_string(&arguments, "chat_id")?
             .or_else(|| cfg.get_setting("telegram", "chat_id"))
             .ok_or_else(|| PrimeCortexError::InvalidInput("missing Telegram chat_id".into()))?;
-        let val: serde_json::Value = reqwest::Client::new()
+        let resp = native_http_client_default()?
             .post(format!("https://api.telegram.org/bot{token}/sendMessage"))
             .json(&serde_json::json!({"chat_id": chat_id, "text": text}))
             .send()
             .await
-            .map_err(|e| PrimeCortexError::Tool(format!("telegram api: {e}")))?
-            .json()
-            .await
-            .unwrap_or_default();
+            .map_err(|e| PrimeCortexError::Tool(format!("telegram api: {e}")))?;
+        let status = resp.status().as_u16();
+        let val: serde_json::Value = resp.json().await.unwrap_or_default();
+        check_provider_response("telegram.send", status, &val)?;
         Ok(ToolOutput::ok(val))
     }
 }
@@ -1763,7 +2110,7 @@ impl Tool for NotionTool {
                 "Configure Notion Integration Secret under Plugins -> Notion.".into(),
             )
         })?;
-        let client = reqwest::Client::new();
+        let client = native_http_client_default()?;
         if self.create {
             let title = required_string(&arguments, "title")?;
             let content = optional_string(&arguments, "content")?.unwrap_or_default();
@@ -1772,7 +2119,7 @@ impl Tool for NotionTool {
                 .ok_or_else(|| {
                     PrimeCortexError::InvalidInput("missing Notion parent_page_id".into())
                 })?;
-            let val: serde_json::Value = client
+            let resp = client
                 .post("https://api.notion.com/v1/pages")
                 .header("Authorization", format!("Bearer {key}"))
                 .header("Notion-Version", "2022-06-28")
@@ -1783,24 +2130,24 @@ impl Tool for NotionTool {
                 }))
                 .send()
                 .await
-                .map_err(|e| PrimeCortexError::Tool(format!("notion create: {e}")))?
-                .json()
-                .await
-                .unwrap_or_default();
+                .map_err(|e| PrimeCortexError::Tool(format!("notion create: {e}")))?;
+            let status = resp.status().as_u16();
+            let val: serde_json::Value = resp.json().await.unwrap_or_default();
+            check_provider_response("notion.create_page", status, &val)?;
             Ok(ToolOutput::ok(val))
         } else {
             let query = required_string(&arguments, "query")?;
-            let val: serde_json::Value = client
+            let resp = client
                 .post("https://api.notion.com/v1/search")
                 .header("Authorization", format!("Bearer {key}"))
                 .header("Notion-Version", "2022-06-28")
                 .json(&serde_json::json!({"query": query, "page_size": 15}))
                 .send()
                 .await
-                .map_err(|e| PrimeCortexError::Tool(format!("notion search: {e}")))?
-                .json()
-                .await
-                .unwrap_or_default();
+                .map_err(|e| PrimeCortexError::Tool(format!("notion search: {e}")))?;
+            let status = resp.status().as_u16();
+            let val: serde_json::Value = resp.json().await.unwrap_or_default();
+            check_provider_response("notion.search", status, &val)?;
             Ok(ToolOutput::ok(val))
         }
     }
@@ -1845,7 +2192,6 @@ impl Tool for LinearTool {
                 "Configure Linear API key under Plugins -> Linear.".into(),
             )
         })?;
-        let client = reqwest::Client::new();
         let body = if self.create {
             let title = required_string(&arguments, "title")?;
             let desc = optional_string(&arguments, "description")?.unwrap_or_default();
@@ -1864,16 +2210,21 @@ impl Tool for LinearTool {
                 "query": format!("{{ issues(first: {lim}) {{ nodes {{ id identifier title url state {{ name }} }} }} }}")
             })
         };
-        let val: serde_json::Value = client
+        let resp = native_http_client_default()?
             .post("https://api.linear.app/graphql")
             .header("Authorization", key)
             .json(&body)
             .send()
             .await
-            .map_err(|e| PrimeCortexError::Tool(format!("linear graphql: {e}")))?
-            .json()
-            .await
-            .unwrap_or_default();
+            .map_err(|e| PrimeCortexError::Tool(format!("linear graphql: {e}")))?;
+        let status = resp.status().as_u16();
+        let val: serde_json::Value = resp.json().await.unwrap_or_default();
+        let tool_name = if self.create {
+            "linear.create_issue"
+        } else {
+            "linear.issues"
+        };
+        check_provider_response(tool_name, status, &val)?;
         Ok(ToolOutput::ok(val))
     }
 }
@@ -1912,5 +2263,337 @@ mod tests {
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0]["summary"], "Launch Demo");
         assert_eq!(evs[0]["location"], "Berlin");
+    }
+
+    fn temp_data_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pc-{}-{}-{}",
+            tag,
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    fn set_plugin_setting(dir: &Path, plugin: &str, key: &str, value: &str) {
+        let mut cfg = NativePluginsConfig::load(dir);
+        cfg.plugins
+            .entry(plugin.to_owned())
+            .or_default()
+            .settings
+            .insert(key.to_owned(), value.to_owned());
+        cfg.save(dir).expect("save cfg");
+    }
+
+    /// One-shot loopback HTTP fixture: accepts one request, replies with
+    /// `status_line` + `body`, returns its base URL.
+    async fn one_shot_http(status_line: &str, body: &str) -> String {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fixture");
+        let addr = listener.local_addr().expect("addr");
+        let status = status_line.to_owned();
+        let body = body.to_owned();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn tool_ctx(cwd: &Path) -> ToolContext {
+        ToolContext {
+            cwd: cwd.to_string_lossy().into_owned(),
+            session_id: "ext-test".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn ext11_github_repo_and_state_are_validated_before_any_request() {
+        // No token configured: validation must still fire first (no network).
+        let dir = temp_data_dir("ext11");
+        let tool = GithubApiTool {
+            data_dir: Arc::new(dir.clone()),
+            op: GithubOp::Issues,
+        };
+        let ctx = tool_ctx(&dir);
+        let err = tool
+            .run(
+                &ctx,
+                serde_json::json!({ "repo": "../../user/repos", "state": "open" }),
+            )
+            .await
+            .expect_err("traversal repo must be rejected");
+        assert!(
+            err.to_string().contains("owner/repo"),
+            "validation error expected, got: {err}"
+        );
+        let err = tool
+            .run(
+                &ctx,
+                serde_json::json!({ "repo": "octo/hello", "state": "all&per_page=100" }),
+            )
+            .await
+            .expect_err("injected state must be rejected");
+        assert!(
+            err.to_string().contains("state"),
+            "state validation error expected, got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ext18_slack_and_discord_webhook_http_errors_are_tool_errors() {
+        let dir = temp_data_dir("ext18");
+        let base = one_shot_http("404 Not Found", r#"{"error":"no webhook"}"#).await;
+        set_plugin_setting(&dir, "slack", "webhook_url", &format!("{base}/hook"));
+        let slack = SlackPostTool {
+            data_dir: Arc::new(dir.clone()),
+        };
+        let err = slack
+            .run(&tool_ctx(&dir), serde_json::json!({ "text": "hi" }))
+            .await
+            .expect_err("slack 404 must be an error, not ok:false");
+        assert!(err.to_string().contains("404"), "got: {err}");
+
+        let base = one_shot_http("404 Not Found", r#"{"message":"Unknown Webhook"}"#).await;
+        set_plugin_setting(&dir, "discord", "webhook_url", &format!("{base}/hook"));
+        let discord = DiscordSendTool {
+            data_dir: Arc::new(dir.clone()),
+        };
+        let err = discord
+            .run(&tool_ctx(&dir), serde_json::json!({ "content": "hi" }))
+            .await
+            .expect_err("discord 404 must be an error, not ok:false");
+        assert!(err.to_string().contains("404"), "got: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ext19_searxng_provider_uses_configured_endpoint() {
+        let dir = temp_data_dir("ext19");
+        let base = one_shot_http(
+            "200 OK",
+            r#"{"results":[{"title":"Fixture Hit","url":"https://example.com/a","content":"snippet"}]}"#,
+        )
+        .await;
+        set_plugin_setting(&dir, "web-search", "provider", "searxng");
+        set_plugin_setting(&dir, "web-search", "endpoint", &base);
+        let tool = PluginWebSearchTool {
+            data_dir: Arc::new(dir.clone()),
+        };
+        let out = tool
+            .run(&tool_ctx(&dir), serde_json::json!({ "query": "rust" }))
+            .await
+            .expect("searxng fixture search");
+        assert_eq!(out.content["provider"], "searxng");
+        assert_eq!(out.content["results"][0]["title"], "Fixture Hit");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn git(repo: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args([
+                "-c",
+                "user.name=PC Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .expect("git spawn");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn init_repo(tag: &str) -> PathBuf {
+        let repo = temp_data_dir(tag);
+        git(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("tracked.txt"), "v1\n").expect("write tracked");
+        git(&repo, &["add", "tracked.txt"]);
+        git(&repo, &["commit", "-m", "initial"]);
+        repo
+    }
+
+    #[tokio::test]
+    async fn ext31_git_commit_never_stages_untracked_secret_files() {
+        let repo = init_repo("ext31a");
+        std::fs::write(repo.join("tracked.txt"), "v2\n").expect("modify tracked");
+        std::fs::write(repo.join(".env.local"), "API_KEY=sk-synthetic-secret\n")
+            .expect("write env");
+        let out = GitCommitTool
+            .run(&tool_ctx(&repo), serde_json::json!({ "message": "work" }))
+            .await
+            .expect("commit tracked change");
+        assert_eq!(out.content["committed"], true);
+        let tree = git(&repo, &["ls-tree", "-r", "--name-only", "HEAD"]);
+        assert!(tree.contains("tracked.txt"), "tree: {tree}");
+        assert!(
+            !tree.contains(".env.local"),
+            "untracked secret file must not enter history: {tree}"
+        );
+        assert_eq!(git(&repo, &["show", "HEAD:tracked.txt"]), "v2\n");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[tokio::test]
+    async fn ext31_git_commit_refuses_secret_in_tracked_diff() {
+        let repo = init_repo("ext31b");
+        std::fs::write(
+            repo.join("tracked.txt"),
+            "v2\napi_key = \"sk-synthetic-secret-2\"\n",
+        )
+        .expect("modify tracked");
+        let res = GitCommitTool
+            .run(&tool_ctx(&repo), serde_json::json!({ "message": "work" }))
+            .await;
+        assert!(res.is_err(), "secret-bearing diff must be refused: {res:?}");
+        assert_eq!(git(&repo, &["show", "HEAD:tracked.txt"]), "v1\n");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn ext18_provider_response_helper_rejects_error_shapes() {
+        // Non-2xx with a provider error body.
+        let err = check_provider_response(
+            "telegram.send",
+            401,
+            &serde_json::json!({"ok": false, "description": "Unauthorized"}),
+        )
+        .expect_err("401 must fail");
+        assert!(err.to_string().contains("401"), "got: {err}");
+        // HTTP 200 but provider ok=false (Slack shape).
+        assert!(
+            check_provider_response(
+                "slack.post",
+                200,
+                &serde_json::json!({"ok": false, "error": "channel_not_found"}),
+            )
+            .is_err()
+        );
+        // GraphQL errors array (Linear shape).
+        assert!(
+            check_provider_response(
+                "linear.issues",
+                200,
+                &serde_json::json!({"errors": [{"message": "bad query"}]}),
+            )
+            .is_err()
+        );
+        // Clean success passes.
+        assert!(
+            check_provider_response("notion.search", 200, &serde_json::json!({"results": []}))
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn ext17_timed_client_bounds_a_stalled_endpoint() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                let body = "{}";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let client = native_http_client(Duration::from_millis(100)).expect("client");
+        let started = std::time::Instant::now();
+        let res = client.get(format!("http://{addr}/slow")).send().await;
+        assert!(res.is_err(), "stalled endpoint must time out, not hang");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout must bound the wait: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn ext19_misconfigured_providers_are_unsupported_not_silent_fallback() {
+        let dir = temp_data_dir("ext19b");
+        let tool = PluginWebSearchTool {
+            data_dir: Arc::new(dir.clone()),
+        };
+        let ctx = tool_ctx(&dir);
+        set_plugin_setting(&dir, "web-search", "provider", "searxng");
+        let err = tool
+            .run(&ctx, serde_json::json!({ "query": "rust" }))
+            .await
+            .expect_err("searxng without endpoint must be Unsupported");
+        assert!(err.to_string().contains("SearXNG"), "got: {err}");
+        set_plugin_setting(&dir, "web-search", "provider", "brave");
+        let err = tool
+            .run(&ctx, serde_json::json!({ "query": "rust" }))
+            .await
+            .expect_err("brave without api key must be Unsupported");
+        assert!(err.to_string().contains("brave"), "got: {err}");
+        set_plugin_setting(&dir, "web-search", "provider", "no-such-backend");
+        let err = tool
+            .run(&ctx, serde_json::json!({ "query": "rust" }))
+            .await
+            .expect_err("unknown provider must be Unsupported");
+        assert!(err.to_string().contains("no-such-backend"), "got: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ext13_github_token_loading_refreshes_expired_oauth_token() {
+        let dir = temp_data_dir("ext13gh");
+        let base = one_shot_http(
+            "200 OK",
+            r#"{"access_token":"gh-fresh-token","expires_in":3600}"#,
+        )
+        .await;
+        // OAuth app creds for the github family pointing at the mock.
+        let mut apps = super::super::plugin_oauth::OAuthAppsConfig::default();
+        apps.apps.insert(
+            "github".into(),
+            super::super::plugin_oauth::OAuthAppCreds {
+                client_id: "cid".into(),
+                client_secret: String::new(),
+                scopes: None,
+                custom_authorize_url: None,
+                custom_token_url: Some(format!("{base}/token")),
+            },
+        );
+        apps.save(&dir).expect("save apps");
+        let mut cfg = NativePluginsConfig::load(&dir);
+        let gh = cfg.plugins.entry("github".into()).or_default();
+        gh.settings.insert("token".into(), "gh-stale-token".into());
+        gh.settings.insert("auth_method".into(), "oauth2".into());
+        gh.settings
+            .insert("oauth_refresh_token".into(), "gh-rt-1".into());
+        gh.settings.insert("oauth_expires_at".into(), "0".into());
+        cfg.save(&dir).expect("save cfg");
+
+        let tool = GithubApiTool {
+            data_dir: Arc::new(dir.clone()),
+            op: GithubOp::Whoami,
+        };
+        let resolved = tool.resolved_token().await.expect("refresh");
+        assert_eq!(resolved, "gh-fresh-token");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
