@@ -55,6 +55,17 @@ pub struct TurnOutcome {
     /// ≤2%-false-abort proof gate. Always `false` in active mode
     /// (see `stall_aborted`).
     pub stall_would_abort: bool,
+    /// Whether the turn stopped because a configured token budget
+    /// ([`AgentConfig::budget`]) was exceeded after a model call.
+    /// `finished_cleanly` is `false` whenever this is `true` — a
+    /// budget stop is never reported as success.
+    pub budget_exhausted: bool,
+    /// Whether persisting the turn through the session sink failed
+    /// AFTER the turn itself succeeded (spec T7B item 10). The turn
+    /// result stands either way — hosts surface this flag instead
+    /// of losing a successful turn to a sink error. `false` when no
+    /// sink is attached or the sink accepted the turn.
+    pub persist_error: bool,
 }
 
 impl TurnOutcome {
@@ -63,6 +74,8 @@ impl TurnOutcome {
     pub fn stop_reason(&self) -> &'static str {
         if self.cancelled {
             "cancelled"
+        } else if self.budget_exhausted {
+            "budget_exhausted"
         } else if self.loop_guard_stopped {
             "loop_guard"
         } else if self.stall_aborted {

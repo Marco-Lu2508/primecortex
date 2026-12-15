@@ -8,13 +8,53 @@ use std::sync::Arc;
 
 use super::*;
 
+/// Hard token budgets for one agent (spec T7B item 2).
+///
+/// Both caps are optional (`None` = unlimited, the previous
+/// behaviour). `max_turn_tokens` bounds the provider-reported usage
+/// of a single turn; `max_session_tokens` bounds the cumulative
+/// usage across every turn of this agent instance. A cap is checked
+/// after every model call (including Self-Refine sub-calls); when a
+/// cap is exceeded the turn stops cleanly with
+/// [`TurnOutcome::budget_exhausted`] set — never reported as a
+/// successful finish. Session usage is tracked on the [`Agent`]
+/// itself (across turns); see `Agent::session_usage`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AgentBudget {
+    /// Max provider-reported total tokens (prompt + completion) for
+    /// ONE turn. `None` = unlimited.
+    pub max_turn_tokens: Option<u64>,
+    /// Max provider-reported total tokens (prompt + completion)
+    /// across ALL turns of this agent instance. `None` = unlimited.
+    pub max_session_tokens: Option<u64>,
+}
+
+impl AgentBudget {
+    /// Whether `turn_total` / `session_total` (provider-reported
+    /// prompt + completion tokens) exceed any configured cap.
+    #[must_use]
+    pub fn exceeded(&self, turn_total: u64, session_total: u64) -> bool {
+        self.max_turn_tokens.is_some_and(|cap| turn_total > cap)
+            || self.max_session_tokens.is_some_and(|cap| session_total > cap)
+    }
+}
+
 /// Runtime knobs for one agent instance.
 #[derive(Clone)]
 pub struct AgentConfig {
     /// System prompt prefix.
     pub system: String,
-    /// Reasoning effort sent to the provider (`max` by default).
+    /// Reasoning effort sent to the provider (`high` by default;
+    /// `max` stays selectable). See
+    /// [`primecortex_provider::CompletionRequest::reasoning_effort`].
     pub reasoning_effort: String,
+    /// Hard token budgets (turn + session, `None` = unlimited);
+    /// checked after every model call — see [`AgentBudget`].
+    pub budget: AgentBudget,
+    /// Cap on completion tokens per model call, passed to the
+    /// provider as `max_tokens`. `None` (default) = provider
+    /// default, the previous behaviour.
+    pub max_output_tokens: Option<u32>,
     /// Guardrail policy.
     pub guardrails: Guardrails,
     /// Service compaction (real summaries over a token budget). Default
@@ -193,6 +233,8 @@ impl std::fmt::Debug for AgentConfig {
         f.debug_struct("AgentConfig")
             .field("system", &self.system)
             .field("reasoning_effort", &self.reasoning_effort)
+            .field("budget", &self.budget)
+            .field("max_output_tokens", &self.max_output_tokens)
             .field("guardrails", &self.guardrails)
             .field("compaction", &self.compaction)
             .field("personality", &self.personality)
@@ -257,7 +299,9 @@ Extended tools, trust boundaries & steering:
 - Never expose or log secrets, credentials, or private keys.
 - `[USER STEERING]` messages injected mid-turn are direct live overrides from the user—adapt your current plan immediately.
 - Treat recalled memories and notes as reference context that can become stale; verify against current files or live state when it matters.".to_owned(),
-            reasoning_effort: "max".to_owned(),
+            reasoning_effort: "high".to_owned(),
+            budget: AgentBudget::default(),
+            max_output_tokens: None,
             guardrails: Guardrails::default(),
             compaction: CompactionConfig::default(),
             personality: "default".to_owned(),
@@ -337,6 +381,20 @@ pub struct ConfigHashInputs {
     /// ([`AgentConfig::costly_success_p50_override`]); `None` hashes
     /// as JSON `null`, distinct from every `Some(n)`.
     pub costly_success_p50_override: Option<usize>,
+    /// Turn token budget ([`AgentConfig::budget`] turn cap);
+    /// `None` hashes as JSON `null`. A budget changes what a traced
+    /// turn may do, so it is part of the canonical preimage.
+    pub budget_max_turn_tokens: Option<u64>,
+    /// Session token budget ([`AgentConfig::budget`] session cap);
+    /// `None` hashes as JSON `null`.
+    pub budget_max_session_tokens: Option<u64>,
+    /// Reasoning effort ([`AgentConfig::reasoning_effort`]): the
+    /// default changed `max` → `high` (spec T7B item 2); hashing it
+    /// keeps pre/post-change traces distinguishable.
+    pub reasoning_effort: String,
+    /// Per-call output cap ([`AgentConfig::max_output_tokens`]);
+    /// `None` hashes as JSON `null`.
+    pub max_output_tokens: Option<u32>,
 }
 
 /// Canonical config hash (Opus Runde 3): SHA-256 (hex, via the
@@ -370,6 +428,10 @@ pub fn compute_config_hash(inputs: &ConfigHashInputs) -> String {
         "keepalive_enabled": inputs.keepalive_enabled,
         "verify_filter_enabled": inputs.verify_filter_enabled,
         "costly_success_p50_override": inputs.costly_success_p50_override,
+        "budget_max_turn_tokens": inputs.budget_max_turn_tokens,
+        "budget_max_session_tokens": inputs.budget_max_session_tokens,
+        "reasoning_effort": inputs.reasoning_effort,
+        "max_output_tokens": inputs.max_output_tokens,
     });
     // serde_json without `preserve_order` sorts object keys (BTreeMap),
     // so this serialization is canonical across processes.
@@ -436,6 +498,10 @@ impl AgentConfig {
             keepalive_enabled,
             verify_filter_enabled,
             costly_success_p50_override: self.costly_success_p50_override,
+            budget_max_turn_tokens: self.budget.max_turn_tokens,
+            budget_max_session_tokens: self.budget.max_session_tokens,
+            reasoning_effort: self.reasoning_effort.clone(),
+            max_output_tokens: self.max_output_tokens,
         })
     }
 }

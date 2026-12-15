@@ -24,7 +24,7 @@ pub mod sink;
 pub mod subagent;
 
 pub use agent::{
-    Agent, AgentConfig, Approver, AsyncApprover, DEFAULT_HOLDOUT_PCT, DEFAULT_HOLDOUT_SALT,
+    Agent, AgentBudget, AgentConfig, Approver, AsyncApprover, DEFAULT_HOLDOUT_PCT, DEFAULT_HOLDOUT_SALT,
     LEARNED_CONTEXT_CHARS_PER_TOKEN_ESTIMATE, MAX_DYNAMIC_CONTEXT_CHARS, MAX_LEARNED_CONTEXT_CHARS,
     MAX_LEARNED_CONTEXT_TOKEN_ESTIMATE, MAX_SELF_REFINE_ROUNDS, SharedAsyncApprover,
     SharedTurnObserver, TurnObserver, TurnOutcome, apply_holdout_assignment, assign_holdout_arm,

@@ -24,6 +24,10 @@ fn config_hash_stable_and_sensitive_to_mode_store_and_knobs() {
             keepalive_enabled: false,
             verify_filter_enabled: false,
             costly_success_p50_override: None,
+            budget_max_turn_tokens: None,
+            budget_max_session_tokens: None,
+            reasoning_effort: "high".to_owned(),
+            max_output_tokens: None,
         }
     }
     let base = compute_config_hash(&inputs());
@@ -87,6 +91,24 @@ fn config_hash_stable_and_sensitive_to_mode_store_and_knobs() {
     let default = AgentConfig::default();
     assert_eq!(default.lesson_store_mode, LessonStoreMode::ReadWrite);
     assert_eq!(default.costly_success_p50_override, None);
+    // T7B item 2 defaults: effort `high` (was `max`), budgets unlimited.
+    assert_eq!(default.reasoning_effort, "high");
+    assert_eq!(default.budget.max_turn_tokens, None);
+    assert_eq!(default.budget.max_session_tokens, None);
+    assert_eq!(default.max_output_tokens, None);
+    // Budget/effort/output-cap knobs flip the hash too.
+    let mut m = inputs();
+    m.budget_max_turn_tokens = Some(1_000);
+    assert_ne!(compute_config_hash(&m), base, "turn budget");
+    let mut m = inputs();
+    m.budget_max_session_tokens = Some(1_000);
+    assert_ne!(compute_config_hash(&m), base, "session budget");
+    let mut m = inputs();
+    m.reasoning_effort = "max".to_owned();
+    assert_ne!(compute_config_hash(&m), base, "reasoning effort");
+    let mut m = inputs();
+    m.max_output_tokens = Some(512);
+    assert_ne!(compute_config_hash(&m), base, "max_output_tokens");
 }
 
 #[test]

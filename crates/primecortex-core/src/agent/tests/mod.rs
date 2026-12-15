@@ -2,6 +2,7 @@
 
 mod approval_hooks;
 mod basic;
+mod budget_sink;
 mod common;
 mod config;
 mod context_injection;

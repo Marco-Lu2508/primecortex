@@ -43,6 +43,11 @@ pub(super) struct TurnSetup {
     pub(super) usage: UsageAccounting,
     pub(super) last_provider_touch: std::time::Instant,
     pub(super) turn_config_hash: String,
+    /// Tool definitions cached at turn start (spec T7B item 8): the
+    /// registry rebuild + sort happens once per turn, not per step;
+    /// the loop refreshes this only when the deferred-activation
+    /// fingerprint changes mid-turn (`tool_search` activations).
+    pub(super) tool_defs: Arc<Vec<primecortex_types::ToolDefinition>>,
 }
 
 impl Agent {
@@ -681,7 +686,25 @@ impl Agent {
         // hash + toolset + mode/budgets as of NOW, stamped into
         // every step fact of this turn. Under ReadWrite the store
         // may move during the turn; the trace asserts the start.
-        let turn_config_hash = self.config_hash();
+        // The toolset names come from the cached definitions built
+        // below (one registry snapshot per turn, spec T7B item 8) —
+        // identical input to `Agent::config_hash` at this instant.
+        let mut defs = self.tools.definitions();
+        if paging_budget.is_some() {
+            defs.extend(crate::paging::page_tool_definitions());
+        }
+        let tool_defs = Arc::new(defs);
+        let store_snapshot_hash = self
+            .cfg
+            .lesson_store_snapshot_hash()
+            .unwrap_or_else(|| primecortex_memory::lessons::lesson_store_snapshot_hash(&[]));
+        let tool_names: Vec<String> = tool_defs.iter().map(|d| d.name.clone()).collect();
+        let turn_config_hash = self.cfg.config_hash_for(
+            &tool_names,
+            &store_snapshot_hash,
+            self.cache_keepalive_enabled,
+            verify_filter_enabled_from_env(),
+        );
         TurnSetup {
             system,
             turn_user_text,
@@ -715,6 +738,7 @@ impl Agent {
             usage,
             last_provider_touch,
             turn_config_hash,
+            tool_defs,
         }
     }
 }

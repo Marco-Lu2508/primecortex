@@ -101,12 +101,24 @@ impl Agent {
             mut usage,
             mut last_provider_touch,
             turn_config_hash,
+            tool_defs,
         } = setup;
+        // Sink failures accumulate here and flag the outcome
+        // (`persist_error`) instead of discarding the turn (item 10).
+        let mut persist_error = false;
+        // Session-budget ledger delta tracking (item 2): usage
+        // already folded into `Agent::session_usage` for this turn.
+        let mut folded_usage = Usage::default();
+        // Cached tool definitions (item 8): built once per turn in
+        // setup; refreshed only when deferred activations change
+        // the hidden-deferred fingerprint mid-turn.
+        let mut defs = tool_defs;
+        let mut defs_fingerprint = self.tools.hidden_deferred_count();
 
         for step in 0..self.cfg.guardrails.max_steps {
             if cancel.is_cancelled() {
                 let steps = step;
-                self.notify_sink(history, ctx, steps)?;
+                persist_error |= self.notify_sink(history, ctx, steps);
                 return Ok(TurnOutcome {
                     text: all_text,
                     tools_run,
@@ -120,6 +132,8 @@ impl Agent {
                     stall_aborted: false,
                     stall_would_nudge,
                     stall_would_abort,
+                    budget_exhausted: false,
+                    persist_error,
                 });
             }
             // Live mid-turn user steering: drain any messages queued while
@@ -205,37 +219,23 @@ impl Agent {
                 self.hooks.on_error(&err);
                 return Err(err);
             }
-            let mut request_messages = paged_request_history
-                .clone()
-                .unwrap_or_else(|| history.clone());
-            inject_dynamic_context(
-                &mut request_messages,
-                &dynamic_context[..turn_start_dynamic_len],
-                &turn_user_text,
-            );
-            inject_mid_turn_annexes(
-                &mut request_messages,
-                &mid_turn_annexes,
-                paged_request_history.is_some(),
-            );
             // Keep only the single latest browser screenshot in memory/context and promote it
             // to native `ContentPart::Media` so EVERY provider wire (OpenAI Chat/Responses,
             // Anthropic, Gemini, Vertex AI, Azure AI Foundry, Bedrock) renders crisp vision
             // without sending ~100KB of raw base64 text or accumulating old frames.
             prune_old_tool_vision_urls(history);
-            promote_latest_tool_vision_to_media(&mut request_messages);
-            let mut defs = self.tools.definitions();
-            if paging_budget.is_some() {
-                defs.extend(crate::paging::page_tool_definitions());
+            // Cached tool definitions (item 8): refreshed only when a
+            // deferred activation changed the hidden-deferred count
+            // since the cache was built (`tool_search` mid-turn).
+            let fingerprint = self.tools.hidden_deferred_count();
+            if fingerprint != defs_fingerprint {
+                let mut fresh = self.tools.definitions();
+                if paging_budget.is_some() {
+                    fresh.extend(crate::paging::page_tool_definitions());
+                }
+                defs = Arc::new(fresh);
+                defs_fingerprint = fingerprint;
             }
-            let req = CompletionRequest {
-                system: system.clone(),
-                messages: request_messages,
-                tools: defs.clone(),
-                reasoning_effort: self.cfg.reasoning_effort.clone(),
-                max_tokens: None,
-                response_format: None,
-            };
             // Per-call injection log: one transaction BEFORE the
             // provider dispatch below (skipped when this turn has
             // no learned-context candidates). A cancel that wins
@@ -269,7 +269,21 @@ impl Agent {
                 // No touch reset needed here: the real model stream
                 // below resets the clock when it finishes (and every
                 // early-return path ends the turn anyway).
-                self.send_cache_keepalive(&req, &cancel).await;
+                let keepalive_req = CompletionRequest {
+                    system: system.clone(),
+                    messages: build_request_messages(
+                        history,
+                        paged_request_history.as_ref(),
+                        &dynamic_context[..turn_start_dynamic_len],
+                        &turn_user_text,
+                        &mid_turn_annexes,
+                    ),
+                    tools: defs.to_vec(),
+                    reasoning_effort: self.cfg.reasoning_effort.clone(),
+                    max_tokens: self.cfg.max_output_tokens,
+                    response_format: None,
+                };
+                self.send_cache_keepalive(&keepalive_req, &cancel).await;
             }
             let model_call_started = std::time::Instant::now();
             type SpeculativeHandle =
@@ -290,10 +304,29 @@ impl Agent {
                 speculative_handles,
                 pre_hook_verdicts,
             ) = loop {
+                // Build the request fresh per attempt and MOVE it into
+                // the provider call (item 8): the previous shape cloned
+                // the full history + definitions into every attempt.
+                // Retries are rare, so rebuilding there is cheaper than
+                // cloning on the common path.
+                let req = CompletionRequest {
+                    system: system.clone(),
+                    messages: build_request_messages(
+                        history,
+                        paged_request_history.as_ref(),
+                        &dynamic_context[..turn_start_dynamic_len],
+                        &turn_user_text,
+                        &mid_turn_annexes,
+                    ),
+                    tools: defs.to_vec(),
+                    reasoning_effort: self.cfg.reasoning_effort.clone(),
+                    max_tokens: self.cfg.max_output_tokens,
+                    response_format: None,
+                };
                 let mut stream = match tokio::select! {
                     biased;
                     _ = cancel.cancelled() => None,
-                    opened = self.provider.stream(req.clone()) => Some(opened),
+                    opened = self.provider.stream(req) => Some(opened),
                 } {
                     Some(Ok(stream)) => stream,
                     Some(Err(e)) => {
@@ -314,12 +347,14 @@ impl Agent {
                         }
                         // Persist all prior completed steps before returning the error so
                         // long multi-step turns (e.g. 70+ steps) are never lost on a provider outage.
+                        // (The persist flag itself is moot on this error return;
+                        // `notify_sink` still logs a sink failure loudly.)
                         let _ = self.notify_sink(history, ctx, step);
                         self.hooks.on_error(&e);
                         return Err(e);
                     }
                     None => {
-                        self.notify_sink(history, ctx, step)?;
+                        persist_error |= self.notify_sink(history, ctx, step);
                         return Ok(TurnOutcome {
                             text: all_text,
                             tools_run,
@@ -333,6 +368,8 @@ impl Agent {
                             stall_aborted: false,
                             stall_would_nudge,
                             stall_would_abort,
+                            budget_exhausted: false,
+                            persist_error,
                         });
                     }
                 };
@@ -554,6 +591,10 @@ impl Agent {
             // keepalive clock restarts here, so only the following
             // tool execution (plus overhead) counts toward the TTL.
             last_provider_touch = std::time::Instant::now();
+            // Token budget (item 2): fold this model call's usage
+            // into the session ledger and check the caps NOW — after
+            // every model call, before any tool of this step runs.
+            let budget_hit = self.record_turn_usage(&usage.usage(), &mut folded_usage);
 
             // Model call finished: hand over to hooks before any tool runs.
             self.hooks
@@ -621,7 +662,7 @@ impl Agent {
                         }],
                     });
                 }
-                self.notify_sink(history, ctx, step)?;
+                persist_error |= self.notify_sink(history, ctx, step);
                 return Ok(TurnOutcome {
                     text: all_text,
                     tools_run,
@@ -635,6 +676,76 @@ impl Agent {
                     stall_aborted: false,
                     stall_would_nudge,
                     stall_would_abort,
+                    budget_exhausted: false,
+                    persist_error,
+                });
+            }
+
+            if budget_hit {
+                // Token budget exceeded after this model call (item 2):
+                // stop the turn cleanly — close any tool calls of this
+                // step with an honest not-executed result (no dangling
+                // calls, nothing dispatched) and report
+                // `budget_exhausted`, never a success.
+                for h in speculative_handles.into_iter().flatten() {
+                    h.abort();
+                }
+                for call in &calls {
+                    history.push(Message {
+                        role: Role::Tool,
+                        content: vec![ContentPart::ToolResult {
+                            tool_call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            content: serde_json::json!({
+                                "error": format!(
+                                    "tool {} not executed: turn token budget exhausted",
+                                    call.name
+                                )
+                            }),
+                            is_error: true,
+                        }],
+                    });
+                }
+                persist_error |= self.notify_sink(history, ctx, step + 1);
+                self.reflect_after_turn(
+                    history,
+                    ctx,
+                    crate::reflect::TurnSignal {
+                        finished_cleanly: false,
+                        cancelled: false,
+                        steps_exhausted: false,
+                        tool_errors: turn_tool_error,
+                        tools_executed: tools_run.len(),
+                        loop_guard_stopped: false,
+                        quiet_stop: false,
+                        explicit_outcome: self.cfg.explicit_outcome_signal,
+                        user_correction,
+                        steps: step + 1,
+                        loop_guard_nudged,
+                        recovered_tool_error,
+                        task_p50_steps: None,
+                    },
+                    &injected_memory_ids,
+                    &active_playbook_ids,
+                    &lesson_state.rendered,
+                    &lesson_call_log,
+                )
+                .await;
+                return Ok(TurnOutcome {
+                    text: all_text,
+                    tools_run,
+                    steps: step + 1,
+                    finished_cleanly: false,
+                    usage: usage.usage(),
+                    cancelled: false,
+                    self_refine_rounds: 0,
+                    quiet_stop: false,
+                    loop_guard_stopped: false,
+                    stall_aborted: false,
+                    stall_would_nudge,
+                    stall_would_abort,
+                    budget_exhausted: true,
+                    persist_error,
                 });
             }
 
@@ -732,7 +843,7 @@ impl Agent {
                 if quiet_stop && let Some(observer) = &self.observer {
                     observer.on_quiet_stop();
                 }
-                self.notify_sink(history, ctx, steps)?;
+                persist_error |= self.notify_sink(history, ctx, steps);
                 self.reflect_after_turn(
                     history,
                     ctx,
@@ -770,6 +881,8 @@ impl Agent {
                     stall_aborted: false,
                     stall_would_nudge,
                     stall_would_abort,
+                    budget_exhausted: false,
+                    persist_error,
                 });
             }
 
@@ -1150,7 +1263,7 @@ impl Agent {
                             }],
                         });
                     }
-                    self.notify_sink(history, ctx, step)?;
+                    persist_error |= self.notify_sink(history, ctx, step);
                     return Ok(TurnOutcome {
                         text: all_text,
                         tools_run,
@@ -1164,6 +1277,8 @@ impl Agent {
                         stall_aborted: false,
                         stall_would_nudge,
                         stall_would_abort,
+                        budget_exhausted: false,
+                        persist_error,
                     });
                 }
                 match &prepared[idx] {
@@ -1333,7 +1448,7 @@ impl Agent {
                                     }],
                                 });
                             }
-                            self.notify_sink(history, ctx, step)?;
+                            persist_error |= self.notify_sink(history, ctx, step);
                             return Ok(TurnOutcome {
                                 text: all_text,
                                 tools_run,
@@ -1347,6 +1462,8 @@ impl Agent {
                                 stall_aborted: false,
                                 stall_would_nudge,
                                 stall_would_abort,
+                                budget_exhausted: false,
+                                persist_error,
                             });
                         }
                         for (item, (output, executed, tool_latency)) in run.iter().zip(outputs) {
@@ -1445,7 +1562,7 @@ impl Agent {
                                             is_error: true,
                                         }],
                                     });
-                                    self.notify_sink(history, ctx, step)?;
+                                    persist_error |= self.notify_sink(history, ctx, step);
                                     return Ok(TurnOutcome {
                                         text: all_text,
                                         tools_run,
@@ -1459,6 +1576,8 @@ impl Agent {
                                         stall_aborted: false,
                                         stall_would_nudge,
                                         stall_would_abort,
+                                        budget_exhausted: false,
+                                        persist_error,
                                     });
                                 }
                                 if approved {
@@ -1526,7 +1645,7 @@ impl Agent {
                                     }],
                                 });
                             }
-                            self.notify_sink(history, ctx, step)?;
+                            persist_error |= self.notify_sink(history, ctx, step);
                             return Ok(TurnOutcome {
                                 text: all_text,
                                 tools_run,
@@ -1540,6 +1659,8 @@ impl Agent {
                                 stall_aborted: false,
                                 stall_would_nudge,
                                 stall_would_abort,
+                                budget_exhausted: false,
+                                persist_error,
                             });
                         }
                         self.finish_tool_result(
@@ -1604,7 +1725,7 @@ impl Agent {
                             all_text.push('\n');
                         }
                         all_text.push_str(&abort_text);
-                        self.notify_sink(history, ctx, step + 1)?;
+                        persist_error |= self.notify_sink(history, ctx, step + 1);
                         self.reflect_after_turn(
                             history,
                             ctx,
@@ -1642,6 +1763,8 @@ impl Agent {
                             stall_aborted: false,
                             stall_would_nudge,
                             stall_would_abort,
+                            budget_exhausted: false,
+                            persist_error,
                         });
                     }
                     Prepared::CancelFrom { call_idx } => {
@@ -1664,7 +1787,7 @@ impl Agent {
                                 }],
                             });
                         }
-                        self.notify_sink(history, ctx, step)?;
+                        persist_error |= self.notify_sink(history, ctx, step);
                         return Ok(TurnOutcome {
                             text: all_text,
                             tools_run,
@@ -1678,6 +1801,8 @@ impl Agent {
                             stall_aborted: false,
                             stall_would_nudge,
                             stall_would_abort,
+                            budget_exhausted: false,
+                            persist_error,
                         });
                     }
                 }
@@ -1735,7 +1860,7 @@ impl Agent {
                             all_text.push('\n');
                         }
                         all_text.push_str(&abort_text);
-                        self.notify_sink(history, ctx, step + 1)?;
+                        persist_error |= self.notify_sink(history, ctx, step + 1);
                         // NOTE: `TurnSignal` (reflect.rs, outside this
                         // change's file scope) has no stall flag yet;
                         // `finished_cleanly: false` + tool errors already
@@ -1778,6 +1903,8 @@ impl Agent {
                             stall_aborted: true,
                             stall_would_nudge,
                             stall_would_abort,
+                            budget_exhausted: false,
+                            persist_error,
                         });
                     }
                 }
@@ -1785,7 +1912,7 @@ impl Agent {
         }
 
         let steps = self.cfg.guardrails.max_steps;
-        self.notify_sink(history, ctx, steps)?;
+        persist_error |= self.notify_sink(history, ctx, steps);
         if !cancel.is_cancelled() {
             self.reflect_after_turn(
                 history,
@@ -1825,6 +1952,33 @@ impl Agent {
             stall_aborted: false,
             stall_would_nudge,
             stall_would_abort,
+            budget_exhausted: false,
+            persist_error,
         })
     }
+}
+
+/// Build the per-step request messages (spec T7B item 8): clone the
+/// (possibly paged) history ONCE, then apply the transient request
+/// decorations — turn-start dynamic context onto the user message,
+/// mid-turn annexes onto their tool messages, and latest-screenshot
+/// vision promotion — to that copy only. The durable `history` is
+/// never mutated here. Called per provider attempt; the common
+/// (first-attempt) path moves the result straight into the request
+/// instead of cloning it again.
+fn build_request_messages(
+    history: &[Message],
+    paged: Option<&Vec<Message>>,
+    dynamic: &str,
+    turn_user_text: &str,
+    mid_turn_annexes: &[(usize, String)],
+) -> Vec<Message> {
+    let mut messages = match paged {
+        Some(paged) => paged.clone(),
+        None => history.to_vec(),
+    };
+    inject_dynamic_context(&mut messages, dynamic, turn_user_text);
+    inject_mid_turn_annexes(&mut messages, mid_turn_annexes, paged.is_some());
+    promote_latest_tool_vision_to_media(&mut messages);
+    messages
 }

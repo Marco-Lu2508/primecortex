@@ -534,19 +534,31 @@ impl Agent {
         verdict
     }
 
+    /// Notify the session sink, if any. A sink error after a turn is
+    /// logged and reported (returns `true`), never propagated: the
+    /// turn already happened and its outcome must stand — callers
+    /// flag it on `TurnOutcome::persist_error` instead of discarding
+    /// a successful turn (spec T7B item 10). Returns `false` when no
+    /// sink is attached or the sink accepted the turn.
     pub(super) fn notify_sink(
         &self,
         history: &[Message],
         ctx: &ToolContext,
         steps: usize,
-    ) -> Result<()> {
+    ) -> bool {
         let session_id = ctx
             .session_id
             .parse::<SessionId>()
             .unwrap_or_else(|_| SessionId::default());
-        if let Some(sink) = &self.sink {
-            sink.on_turn(session_id, history, steps)?;
+        if let Some(sink) = &self.sink
+            && let Err(e) = sink.on_turn(session_id, history, steps)
+        {
+            eprintln!(
+                "primecortex: session sink failed after turn (steps={steps}); \
+                 the turn outcome stands and is flagged persist_error: {e}"
+            );
+            return true;
         }
-        Ok(())
+        false
     }
 }
