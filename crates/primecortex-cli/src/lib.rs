@@ -559,17 +559,40 @@ fn free_schedule_backup_path(path: &Path) -> PathBuf {
     first
 }
 
-/// Copy `src` to `dst` and `sync_all` the backup file.
+/// Copy `src` to `dst` and `sync_all` the backup file. On Unix the
+/// new file is created with mode `0600` before any byte is written
+/// (the backup holds the full schedule; no window at legacy mode).
 fn copy_and_sync_schedule(src: &Path, dst: &Path) -> anyhow::Result<()> {
-    std::fs::copy(src, dst)
+    use std::io::Write as _;
+    let bytes = std::fs::read(src)
         .map_err(|e| anyhow::anyhow!("back up {} to {}: {e}", src.display(), dst.display()))?;
-    let file = std::fs::OpenOptions::new()
-        .write(true)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options
         .open(dst)
-        .map_err(|e| anyhow::anyhow!("open backup {}: {e}", dst.display()))?;
+        .map_err(|e| anyhow::anyhow!("create backup {}: {e}", dst.display()))?;
+    file.write_all(&bytes)
+        .map_err(|e| anyhow::anyhow!("write backup {}: {e}", dst.display()))?;
     file.sync_all()
         .map_err(|e| anyhow::anyhow!("sync backup {}: {e}", dst.display()))?;
     Ok(())
+}
+
+/// Rename the legacy file onto its backup path, tightening the
+/// legacy file's mode to `0600` (Unix) first so the resulting
+/// backup never sits at the legacy mode.
+fn finish_schedule_rename(legacy_path: &Path, backup: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(legacy_path, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(legacy_path, backup)
 }
 
 /// Migration marker row (`__migration` table of the schedule db).
@@ -664,7 +687,7 @@ fn migrate_schedule_json(db: &Db, path: &Path) -> anyhow::Result<()> {
                 counts: std::collections::BTreeMap::new(),
             },
         )?;
-        let _ = std::fs::rename(path, &backup);
+        let _ = finish_schedule_rename(path, &backup);
         return Ok(());
     }
     if bytes.starts_with(b"SQLite format 3\0") {
@@ -681,7 +704,7 @@ fn migrate_schedule_json(db: &Db, path: &Path) -> anyhow::Result<()> {
                 counts: std::collections::BTreeMap::new(),
             },
         )?;
-        let _ = std::fs::rename(path, &backup);
+        let _ = finish_schedule_rename(path, &backup);
         return Ok(());
     }
     let text = String::from_utf8(bytes.clone()).map_err(|e| {
@@ -772,7 +795,7 @@ fn migrate_schedule_json(db: &Db, path: &Path) -> anyhow::Result<()> {
             counts,
         },
     )?;
-    if let Err(e) = std::fs::rename(path, &backup) {
+    if let Err(e) = finish_schedule_rename(path, &backup) {
         eprintln!(
             "schedule: migration done but renaming {} onto {} failed: {e}",
             path.display(),
@@ -2130,6 +2153,15 @@ mod schedule_store_tests {
         assert!(!path.exists(), "legacy schedule.json renamed onto backup");
         let bak = PathBuf::from(format!("{}.pre-cortexdb.bak", path.display()));
         assert_eq!(std::fs::read_to_string(&bak).expect("bak"), fixture);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&bak)
+                .expect("bak meta")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "backup must be created 0600");
+        }
         assert!(dir.join(SCHEDULE_DB_NAME).is_dir());
         // Idempotent second load.
         let store2 = FileJobStore::load(&path).expect("second load");

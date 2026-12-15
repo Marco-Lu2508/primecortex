@@ -1552,6 +1552,15 @@ mod migration_tests {
         assert!(!path.exists(), "legacy path freed by rename");
         let bak = std::path::PathBuf::from(format!("{}.pre-cortexdb.bak", path.display()));
         assert_eq!(std::fs::read(&bak).expect("bak"), bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&bak)
+                .expect("bak meta")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "backup must be created 0600");
+        }
         let store = MemoryStore::open(&path).expect("second open");
         assert_eq!(store.len().expect("len"), 9);
         assert!(store.get_lesson("lesson-stale").expect("stale").is_none());
