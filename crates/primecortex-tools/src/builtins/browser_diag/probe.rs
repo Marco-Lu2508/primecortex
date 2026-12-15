@@ -30,14 +30,26 @@ pub(crate) async fn probe_chromium_binary(binary: &Path, budget: Duration) -> Re
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&profile);
-            return Err(PrimeCortexError::Tool(format!(
-                "doctor: cannot launch {}: {e}",
-                binary.display()
-            )));
+    let mut child = {
+        // A binary replaced moments ago can briefly report
+        // `ExecutableFileBusy` on some filesystems; retry briefly
+        // instead of failing the probe on a transient.
+        let mut attempt = 0;
+        loop {
+            match cmd.spawn() {
+                Ok(child) => break child,
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 20 => {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&profile);
+                    return Err(PrimeCortexError::Tool(format!(
+                        "doctor: cannot launch {}: {e}",
+                        binary.display()
+                    )));
+                }
+            }
         }
     };
     let capture = StderrCapture::attach(&mut child);
