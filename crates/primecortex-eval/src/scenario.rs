@@ -238,6 +238,14 @@ pub enum ArtifactCheck {
     /// (the run's `max_repeats` guard budget) consecutively, i.e. the
     /// model looped until the guardrail stepped in.
     TraceLoopDetected,
+    /// Trace check: at least one executed tool name starts with
+    /// `prefix` (e.g. `browser.` for browser tasks, T25 add-on).
+    /// A task solved without the required tool class fails this
+    /// even when every artifact check passes.
+    ToolUsed {
+        /// Tool-name prefix that must appear in `tools_run`.
+        prefix: String,
+    },
 }
 
 impl ArtifactCheck {
@@ -266,6 +274,7 @@ impl ArtifactCheck {
             }
             ArtifactCheck::TraceToolErrorSeen => "trace_tool_error_seen".to_owned(),
             ArtifactCheck::TraceLoopDetected => "trace_loop_detected".to_owned(),
+            ArtifactCheck::ToolUsed { prefix } => format!("tool_used:{prefix}"),
         }
     }
 }
@@ -748,6 +757,19 @@ pub fn evaluate_check(check: &ArtifactCheck, root: &Path, trace: &TraceInfo) -> 
                 ))
             }
         }
+        ArtifactCheck::ToolUsed { prefix } => {
+            match trace
+                .tools_run
+                .iter()
+                .find(|t| t.starts_with(prefix.as_str()))
+            {
+                Some(tool) => ok(format!("tool_used: {tool} starts with {prefix}")),
+                None => fail(format!(
+                    "tool_used: no executed tool starts with {prefix} (ran: {:?})",
+                    trace.tools_run
+                )),
+            }
+        }
     }
 }
 
@@ -803,11 +825,14 @@ pub fn walk_relative_files(root: &Path) -> Vec<String> {
 }
 
 /// Files under `root` whose relative path matches `pattern`.
+/// Paths under `.primecortex/` never count (T25 item 6): the
+/// harness's own checkpoint/worktree tree is not task output, so
+/// bench glob counts must ignore it.
 #[must_use]
 pub fn collect_glob_matches(root: &Path, pattern: &str) -> Vec<String> {
     walk_relative_files(root)
         .into_iter()
-        .filter(|p| glob_match(pattern, p))
+        .filter(|p| glob_match(pattern, p) && !p.starts_with(".primecortex/"))
         .collect()
 }
 

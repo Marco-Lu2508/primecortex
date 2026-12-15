@@ -112,12 +112,22 @@ pub(crate) fn build_agent(
     };
     let sync_approver =
         approver_for_with_remember(flags.approve_all, flags.deny_gated, Some(data.clone()));
+    // Headless approvals (T25 item 2): when no interactive approver
+    // can ask (explicit `--deny-gated`, or stdin is not a terminal),
+    // attach no approver at all. The approval outcome is unchanged
+    // (still denied), but the turn loop now returns the headless
+    // denial text that tells the model not to retry, instead of a
+    // generic not-approved error it can loop on.
+    let headless_approvals =
+        !flags.approve_all && (flags.deny_gated || !primecortex_cli::stdin_is_terminal());
     let registry_for_auto = Arc::clone(&tools);
     let fallback_sync = Arc::clone(&sync_approver);
     let mut agent = Agent::new(provider, tools, agent_cfg)
         .with_subagents()
-        .with_sink(sink)
-        .with_approver(sync_approver);
+        .with_sink(sink);
+    if !headless_approvals {
+        agent = agent.with_approver(sync_approver);
+    }
     // Conservative auto-review (T17A-9, opt-in): model verdicts
     // may auto-allow confirmed non-mutating tools only; mutating
     // tools / errors / timeouts / garbage escalate to the sync
@@ -153,6 +163,30 @@ pub(crate) fn build_agent(
     match build_compactor(flags) {
         Some(compactor) => agent.with_compactor(compactor),
         None => agent,
+    }
+}
+
+/// One stderr hint when a headless approval denial happened this
+/// run (T25 item 2): the marker is the core loop's headless denial
+/// text in a tool result. Returns the hint line when present, so
+/// `run` prints it exactly once per invocation.
+pub(crate) fn headless_denial_hint(history: &[Message]) -> Option<String> {
+    let denied = history.iter().any(|m| {
+        m.content.iter().any(|p| {
+            matches!(p, ContentPart::ToolResult { content, .. }
+                if content.to_string().contains("no interactive approver in this run (headless)"))
+        })
+    });
+    denied.then(|| {
+        "hint: a tool was denied because no interactive approver can ask in this run; \
+         re-run with --approve-all to allow approval-gated tools"
+            .to_owned()
+    })
+}
+
+pub(crate) fn print_headless_denial_hint(history: &[Message]) {
+    if let Some(hint) = headless_denial_hint(history) {
+        eprintln!("primecortex: {hint}");
     }
 }
 
@@ -257,6 +291,7 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
             flags.gate_cmd.clone(),
         )
         .await;
+        print_headless_denial_hint(&history);
         // Exit codes stay honest: budget stop / failed gate are not
         // success. Completed without a gate still exits 0 (the run
         // itself finished cleanly; the gate line above says so).
@@ -280,6 +315,7 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
     }
     match agent.run_turn(&mut history, prompt, &ctx).await {
         Ok(out) => {
+            print_headless_denial_hint(&history);
             if json_mode {
                 print_json_done(&out, &session.id.to_string());
             } else {
@@ -298,5 +334,40 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
             eprintln!("error: {e}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod headless_hint_tests {
+    use super::*;
+
+    fn tool_history(content: serde_json::Value) -> Vec<Message> {
+        vec![
+            Message::user("run it"),
+            Message {
+                role: Role::Tool,
+                content: vec![ContentPart::ToolResult {
+                    tool_call_id: "c1".into(),
+                    name: "shell.run".into(),
+                    content,
+                    is_error: true,
+                }],
+            },
+        ]
+    }
+
+    #[test]
+    fn hint_names_approve_all_once_for_headless_denial() {
+        // The core loop's headless denial text in a tool result
+        // yields exactly one hint naming --approve-all.
+        let history = tool_history(serde_json::json!({
+            "error": "denied: no interactive approver in this run (headless); \
+                      do not retry this tool"
+        }));
+        let hint = headless_denial_hint(&history).expect("hint for headless denial");
+        assert!(hint.contains("--approve-all"), "{hint}");
+        // Clean / unrelated histories stay silent.
+        assert!(headless_denial_hint(&tool_history(serde_json::json!({"ok": true}))).is_none());
+        assert!(headless_denial_hint(&[Message::user("hi")]).is_none());
     }
 }

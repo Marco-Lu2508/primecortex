@@ -36,6 +36,10 @@ pub(super) struct TurnSetup {
     pub(super) last_call_sig: Option<(String, String)>,
     pub(super) repeats: usize,
     pub(super) loop_counts: std::collections::HashMap<(String, u64), usize>,
+    /// Tools already denied headless this turn (no approver
+    /// wired); a repeat of the same tool replays the headless
+    /// denial text without asking again (T25 item 2).
+    pub(super) headless_denied_tools: std::collections::HashSet<String>,
     pub(super) stall_tracker: StallTracker,
     pub(super) stall_would_nudge: bool,
     pub(super) stall_would_abort: bool,
@@ -720,6 +724,10 @@ impl Agent {
         // of this turn (not only consecutive ones like `repeats`).
         let loop_counts: std::collections::HashMap<(String, u64), usize> =
             std::collections::HashMap::new();
+        // Tools denied headless this turn (no approver wired): a repeat
+        // call replays the same denial text without re-asking.
+        let headless_denied_tools: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         // Stall detection (Masterplan 2.6): progress tracker fed by
         // `finish_tool_result` for every result of every step and
         // judged at each step end. Runs AFTER the unchanged
@@ -798,6 +806,7 @@ impl Agent {
             last_call_sig,
             repeats,
             loop_counts,
+            headless_denied_tools,
             stall_tracker,
             stall_would_nudge,
             stall_would_abort,

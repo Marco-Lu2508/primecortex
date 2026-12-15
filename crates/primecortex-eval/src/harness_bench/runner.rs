@@ -4,7 +4,8 @@
 //! one agent turn under the rich profile with the caller's guardrail
 //! budgets (no retries anywhere — the rig-v2 rule), then rig-v2
 //! artifact checks scored from the post-run workspace. Browser
-//! tasks serve their seed HTML from a `127.0.0.1` fixture server
+//! tasks serve their `site/` page (never copied into the
+//! workspace) from a `127.0.0.1` fixture server
 //! ([`super::server`]) and substitute `__BENCH_URL__` in the prompt;
 //! without `PRIMECORTEX_CHROMIUM` pointing at an existing binary
 //! they honestly produce `passed = false` with an Unsupported note
@@ -30,6 +31,41 @@ use std::time::{Duration, Instant};
 /// Per-command cap for `command_exit0` checks (bank spec).
 pub const COMMAND_CHECK_TIMEOUT_SECS: u64 = 60;
 
+/// Approval policy for bench runs (T25 item 3): the workspace is a
+/// throwaway temp dir, so unattended approval matches how the
+/// foreign-harness arm runs. The policy is stamped into every
+/// row's `note` as `approval=auto|deny`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApprovalPolicy {
+    /// Approve every gated tool call (default).
+    #[default]
+    Auto,
+    /// Deny every gated tool call (no approver wired; headless
+    /// denial text, recorded in the row note).
+    Deny,
+}
+
+impl ApprovalPolicy {
+    /// Stable label (`auto` | `deny`) for row notes and `--approval`.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Deny => "deny",
+        }
+    }
+
+    /// Parse a `--approval` value (`auto` | `deny`, case-insensitive).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "deny" => Some(Self::Deny),
+            _ => None,
+        }
+    }
+}
+
 /// Runner options shared by every task in a bank run.
 #[derive(Debug, Clone)]
 pub struct RunBankOpts {
@@ -47,6 +83,8 @@ pub struct RunBankOpts {
     pub prices: Option<(f64, f64)>,
     /// Model label override; default is the provider's own.
     pub model: Option<String>,
+    /// Approval policy stamped on every row (`approval=auto|deny`).
+    pub approval: ApprovalPolicy,
 }
 
 impl Default for RunBankOpts {
@@ -58,8 +96,26 @@ impl Default for RunBankOpts {
             runs: 1,
             prices: None,
             model: None,
+            approval: ApprovalPolicy::Auto,
         }
     }
+}
+
+/// Row-note fragment for the approval policy (`approval=auto|deny`),
+/// present on every row this runner emits.
+fn approval_note(opts: &RunBankOpts) -> String {
+    format!("approval={}", opts.approval.as_str())
+}
+
+/// True when the turn history holds a headless approval denial
+/// (the core loop's denial text in a tool result).
+fn history_has_headless_denial(history: &[Message]) -> bool {
+    history.iter().any(|m| {
+        m.content.iter().any(|p| {
+            matches!(p, ContentPart::ToolResult { content, .. }
+                if content.to_string().contains("no interactive approver in this run (headless)"))
+        })
+    })
 }
 
 /// True when `PRIMECORTEX_CHROMIUM` names an existing file. The
@@ -137,27 +193,44 @@ async fn run_one(
         note: None,
     };
     if task.kind == TaskKind::Browser && !chromium_configured() {
-        row.note = Some(
+        row.note = Some(format!(
             "unsupported: PRIMECORTEX_CHROMIUM is not set to an existing Chromium \
-             binary; browser task not run (no fabricated pass)"
-                .to_owned(),
-        );
+             binary; browser task not run (no fabricated pass); {}",
+            approval_note(opts)
+        ));
+        row.wall_ms = u64::try_from(wall.elapsed().as_millis()).unwrap_or(u64::MAX);
+        return row;
+    }
+    if task.kind == TaskKind::Browser && !task.site_path.is_dir() {
+        // Loader validation normally catches this; fail honestly
+        // instead of serving the workspace (which must not hold
+        // the page) if a task was built by hand.
+        row.note = Some(format!(
+            "infra: browser task site dir missing (site/ is served, never seeded); {}",
+            approval_note(opts)
+        ));
         row.wall_ms = u64::try_from(wall.elapsed().as_millis()).unwrap_or(u64::MAX);
         return row;
     }
     let Some(root) = make_workspace(task) else {
-        row.note = Some("infra: could not seed temp workspace".to_owned());
+        row.note = Some(format!(
+            "infra: could not seed temp workspace; {}",
+            approval_note(opts)
+        ));
         row.wall_ms = u64::try_from(wall.elapsed().as_millis()).unwrap_or(u64::MAX);
         return row;
     };
+    // Browser pages are served from the task's site/ dir, which is
+    // never copied into the workspace (T25 add-on): the agent can
+    // only reach the page through the fixture-server URL.
     let server = if task.kind == TaskKind::Browser {
-        FixtureServer::start(root.clone()).ok()
+        FixtureServer::start(task.site_path.clone()).ok()
     } else {
         None
     };
     let mut prompt = task.prompt_text.clone();
     if let Some(srv) = &server {
-        let page = first_html_rel(&task.seed_path).unwrap_or_else(|| "index.html".to_owned());
+        let page = first_html_rel(&task.site_path).unwrap_or_else(|| "index.html".to_owned());
         prompt = prompt.replace("__BENCH_URL__", &srv.url_for(&page));
     }
     let cfg = AgentConfig {
@@ -172,6 +245,17 @@ async fn run_one(
     ));
     let agent =
         Agent::new(Arc::clone(provider), Arc::clone(tools), cfg).with_observer(recorder.clone());
+    // bench --approval: `auto` approves every gated call in the
+    // throwaway temp workspace; `deny` wires no approver, so gated
+    // calls get the headless denial text (recorded in the row note).
+    let agent = match opts.approval {
+        ApprovalPolicy::Auto => {
+            let approver: primecortex_core::agent::Approver =
+                Arc::new(|_tool: &str, _args: &serde_json::Value| true);
+            agent.with_approver(approver)
+        }
+        ApprovalPolicy::Deny => agent,
+    };
     let ctx = ToolContext {
         cwd: root.to_string_lossy().into_owned(),
         session_id: format!("harness-bench-{}", task.id),
@@ -233,6 +317,11 @@ async fn run_one(
             );
         }
     }
+    if history_has_headless_denial(&history) {
+        note_parts
+            .push("approval denied: no interactive approver in this run (headless)".to_owned());
+    }
+    note_parts.push(approval_note(opts));
     if !note_parts.is_empty() {
         row.note = Some(note_parts.join("; "));
     }

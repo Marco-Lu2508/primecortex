@@ -29,7 +29,7 @@
 //!
 //! The agent loop calls [`CheckpointStore::snapshot`] before dispatch
 //! of tools whose definition sets `mutates == true` (`fs.write`,
-//! `fs.edit`, `git.commit`) — in `spawn_blocking`, fail-closed: a
+//! `fs.edit`, `fs.delete`, `fs.move`, `git.commit`) — in `spawn_blocking`, fail-closed: a
 //! snapshot failure blocks the mutating call unless the operator
 //! disabled checkpoints (spec T7B item 3). Honest scope: shell,
 //! code-exec and MCP mutations are NOT snapshotted — `affected_paths`
@@ -129,6 +129,11 @@ impl CheckpointStore {
     ) -> Result<CheckpointManifest> {
         let created_at = chrono::Utc::now().timestamp();
         let id = format!("{created_at}-{}", random_suffix());
+        // Workspace hygiene (T25 item 6): creating the checkpoint
+        // tree must not dirty the user's git status — exclude
+        // `.primecortex/` in the repo's info/exclude once. Best
+        // effort: an exclude failure never blocks a checkpoint.
+        let _ = ensure_primecortex_excluded(&self.cwd);
         let dir = self.root(session).join(&id);
         std::fs::create_dir_all(&dir).map_err(|e| {
             PrimeCortexError::Storage(format!("checkpoint create {}: {e}", dir.display()))
@@ -928,6 +933,95 @@ pub fn resolve_inside(cwd: &Path, raw: &str) -> Result<PathBuf> {
     )))
 }
 
+/// Workspace hygiene (T25 item 6): when PrimeCortex is about to
+/// create `<workspace>/.primecortex/` (checkpoints, worktrees)
+/// inside a git repository, add the workspace-relative
+/// `.primecortex/` pattern to that repo's `.git/info/exclude`
+/// exactly once. The tracked `.gitignore` is never edited, linked
+/// worktrees resolve through the gitfile + `commondir`, and a
+/// workspace outside any repository writes nothing. Returns
+/// `true` when a line was added.
+pub fn ensure_primecortex_excluded(workspace: &Path) -> Result<bool> {
+    let storage = |what: &str, e: std::io::Error| {
+        PrimeCortexError::Storage(format!("primecortex exclude {what}: {e}"))
+    };
+    let start = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    for ancestor in start.ancestors() {
+        let marker = ancestor.join(".git");
+        let Ok(meta) = std::fs::symlink_metadata(&marker) else {
+            continue;
+        };
+        let git_dir = if meta.is_dir() {
+            marker.clone()
+        } else {
+            // Linked worktree / submodule gitfile: `gitdir: <path>`.
+            let text = std::fs::read_to_string(&marker).map_err(|e| storage("read gitfile", e))?;
+            let Some(raw) = text
+                .lines()
+                .next()
+                .and_then(|l| l.strip_prefix("gitdir:"))
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+            else {
+                return Ok(false);
+            };
+            let target = PathBuf::from(raw);
+            if target.is_absolute() {
+                target
+            } else {
+                ancestor.join(target)
+            }
+        };
+        // Linked worktrees keep shared state in the common dir.
+        let common = match std::fs::read_to_string(git_dir.join("commondir")) {
+            Ok(raw) => {
+                let rel = PathBuf::from(raw.trim());
+                let joined = if rel.is_absolute() {
+                    rel
+                } else {
+                    git_dir.join(rel)
+                };
+                joined.canonicalize().unwrap_or(joined)
+            }
+            Err(_) => git_dir.clone(),
+        };
+        let rel = start.strip_prefix(ancestor).unwrap_or(Path::new(""));
+        let pattern = if rel.as_os_str().is_empty() {
+            ".primecortex/".to_owned()
+        } else {
+            let rel_slash = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            format!("{rel_slash}/.primecortex/")
+        };
+        let exclude = common.join("info").join("exclude");
+        let existing = std::fs::read_to_string(&exclude).unwrap_or_default();
+        let bare = pattern.trim_end_matches('/');
+        if existing
+            .lines()
+            .any(|l| l.trim() == pattern || l.trim() == bare)
+        {
+            return Ok(false);
+        }
+        if let Some(parent) = exclude.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| storage("create info dir", e))?;
+        }
+        let mut content = existing.clone();
+        if !content.is_empty() && !content.ends_with('\n') {
+            content.push('\n');
+        }
+        content.push_str(&pattern);
+        content.push('\n');
+        std::fs::write(&exclude, content).map_err(|e| storage("write exclude", e))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn relative_slash(base: &Path, path: &Path) -> String {
     let base_canon = base.canonicalize().unwrap_or_else(|_| base.to_path_buf());
     match path.strip_prefix(&base_canon) {
@@ -971,17 +1065,36 @@ fn random_suffix() -> u32 {
 }
 
 /// Affected workspace paths for one mutating tool call, extracted from
-/// its JSON arguments: `fs.write`/`fs.edit` → `path`; `git.commit` →
+/// its JSON arguments: `fs.write`/`fs.edit`/`fs.delete` → `path`;
+/// `fs.move` → source + destination (`from`/`source`/`path` and
+/// `to`/`destination`/`new_path`/`target`, whichever present);
+/// `git.commit` →
 /// `paths[]` (empty when committing staged changes — the whole
 /// workspace root is snapshotted then, bounded by the copy caps).
 #[must_use]
 pub fn affected_paths(tool: &str, arguments: &serde_json::Value) -> Vec<String> {
     match tool {
-        "fs.write" | "fs.edit" => arguments
+        "fs.write" | "fs.edit" | "fs.delete" => arguments
             .get("path")
             .and_then(|v| v.as_str())
             .map(|p| vec![p.to_owned()])
             .unwrap_or_default(),
+        "fs.move" => {
+            let mut paths = Vec::new();
+            for name in ["from", "source", "path"] {
+                if let Some(p) = arguments.get(name).and_then(|v| v.as_str()) {
+                    paths.push(p.to_owned());
+                    break;
+                }
+            }
+            for name in ["to", "destination", "new_path", "target"] {
+                if let Some(p) = arguments.get(name).and_then(|v| v.as_str()) {
+                    paths.push(p.to_owned());
+                    break;
+                }
+            }
+            paths
+        }
         "git.commit" => {
             let mut paths: Vec<String> = arguments
                 .get("paths")
@@ -1075,6 +1188,43 @@ mod tests {
     }
 
     #[test]
+    fn delete_then_rollback_restores_file_and_move_round_trips() {
+        let ws = temp_workspace("restore-delete-move");
+        std::fs::write(ws.join("gone.txt"), "precious").expect("seed gone");
+        std::fs::write(ws.join("a.txt"), "A").expect("seed a");
+        let store = CheckpointStore::new(&ws);
+        // fs.delete: snapshot via affected_paths, delete, restore.
+        let del_paths = affected_paths("fs.delete", &serde_json::json!({"path": "gone.txt"}));
+        let manifest = store
+            .snapshot("sdel", "fs.delete", &del_paths)
+            .expect("snapshot delete");
+        std::fs::remove_file(ws.join("gone.txt")).expect("delete");
+        store.restore("sdel", &manifest.id).expect("restore delete");
+        assert_eq!(
+            std::fs::read_to_string(ws.join("gone.txt")).expect("restored"),
+            "precious",
+            "checkpoint restore after delete must bring the file back"
+        );
+        // fs.move: snapshot source+destination, rename, restore.
+        let mv_paths = affected_paths(
+            "fs.move",
+            &serde_json::json!({"from": "a.txt", "to": "b.txt"}),
+        );
+        assert_eq!(mv_paths, vec!["a.txt".to_owned(), "b.txt".to_owned()]);
+        let manifest = store
+            .snapshot("smv", "fs.move", &mv_paths)
+            .expect("snapshot move");
+        std::fs::rename(ws.join("a.txt"), ws.join("b.txt")).expect("move");
+        store.restore("smv", &manifest.id).expect("restore move");
+        assert_eq!(std::fs::read_to_string(ws.join("a.txt")).expect("a"), "A");
+        assert!(
+            !ws.join("b.txt").exists(),
+            "moved-away destination must be rolled back"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
     fn escaping_paths_are_rejected() {
         let ws = temp_workspace("escape");
         let store = CheckpointStore::new(&ws);
@@ -1095,6 +1245,17 @@ mod tests {
         assert_eq!(
             affected_paths("fs.edit", &serde_json::json!({"path": "x.rs"})),
             vec!["x.rs".to_owned()]
+        );
+        assert_eq!(
+            affected_paths("fs.delete", &serde_json::json!({"path": "gone.txt"})),
+            vec!["gone.txt".to_owned()]
+        );
+        assert_eq!(
+            affected_paths(
+                "fs.move",
+                &serde_json::json!({"from": "a.txt", "to": "b.txt"})
+            ),
+            vec!["a.txt".to_owned(), "b.txt".to_owned()]
         );
         assert_eq!(
             affected_paths("git.commit", &serde_json::json!({"paths": ["a.rs"]})),
@@ -1285,6 +1446,59 @@ mod tests {
             std::fs::read_to_string(&target).expect("target untouched"),
             "v2 mutated"
         );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn exclude_line_added_exactly_once_in_git_repo() {
+        let ws = temp_workspace("exclude-repo");
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&ws)
+            .args(["init", "-q"])
+            .status()
+            .expect("git init");
+        assert!(status.success(), "git init must succeed");
+        // Direct helper: first call adds, second is a no-op.
+        assert!(
+            ensure_primecortex_excluded(&ws).expect("exclude"),
+            "first call adds the line"
+        );
+        assert!(
+            !ensure_primecortex_excluded(&ws).expect("exclude again"),
+            "second call adds nothing"
+        );
+        // A snapshot (the real .primecortex creator) also stays at
+        // exactly one line and never edits a tracked .gitignore.
+        let store = CheckpointStore::new(&ws);
+        std::fs::write(ws.join("a.txt"), "v1").expect("seed");
+        store
+            .snapshot("sexcl", "fs.write", &["a.txt".to_owned()])
+            .expect("snapshot");
+        let exclude = std::fs::read_to_string(ws.join(".git/info/exclude")).expect("exclude file");
+        assert_eq!(
+            exclude
+                .lines()
+                .filter(|l| l.trim() == ".primecortex/")
+                .count(),
+            1,
+            "exactly one exclude line: {exclude:?}"
+        );
+        assert!(
+            !ws.join(".gitignore").exists(),
+            "tracked .gitignore must never be created/edited"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn exclude_helper_writes_nothing_outside_a_repo() {
+        let ws = temp_workspace("exclude-nonrepo");
+        assert!(
+            !ensure_primecortex_excluded(&ws).expect("exclude"),
+            "non-repo workspace adds nothing"
+        );
+        assert!(!ws.join(".git").exists(), "no .git may be fabricated");
         let _ = std::fs::remove_dir_all(&ws);
     }
 

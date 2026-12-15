@@ -1449,10 +1449,18 @@ mod tests {
             &first.system[..60]
         );
         assert!(
-            first
-                .system
-                .contains("Reply in the user's language unless asked otherwise."),
+            first.system.contains(
+                "Answer in the language of the user's latest message unless the user or a \
+                 profile fact explicitly asks for another language."
+            ),
             "language rule present"
+        );
+        // No German instruction ships in a fresh default prompt
+        // (T25 item 4): language follows the latest user message.
+        let lowered = first.system.to_ascii_lowercase();
+        assert!(
+            !lowered.contains("deutsch") && !lowered.contains("german"),
+            "{lowered}"
         );
         assert!(first.system.contains("Never expose or log secrets"));
         assert!(first.system.contains("output—not a plan or stub"));

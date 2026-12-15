@@ -10,7 +10,7 @@ Vorgang mit Eval-Beleg.
 
 ## 1. Methode (reproduzierbar)
 
-- **Tool-Liste:** die 49 in `builtin_registry()`
+- **Tool-Liste:** die 51 in `builtin_registry()`
   (`crates/primecortex-tools/src/lib.rs`) registrierten Namen;
   `mutates` / `requires_approval` / Definition-Größe kommen aus einem
   Runtime-Snapshot der `ToolDefinition`s (Test
@@ -42,7 +42,7 @@ Vorgang mit Eval-Beleg.
 
 - **Produktionspfad:** ein Tool hat einen Produktionspfad, wenn es in
   `builtin_registry()` registriert ist — das Default-Profil `Rich`
-  bietet alle 49 bei jedem Modellaufruf an
+  bietet alle 51 bei jedem Modellaufruf an
   (`tools.definitions()`, `agent.rs` Request-Bau; Registry-Verdrahtung
   u. a. CLI-`main`, Orchestrate-Delegation). `Minimal` bietet nur die
   10 Coding-Core-Builtins an (siehe †), `BashOnly` nur `shell.run`.
@@ -69,11 +69,11 @@ Grenzen dieser Heuristik, ehrlich benannt:
    operationalisiert. Ein registriertes, aber nie vom Modell
    gewähltes Tool fällt nicht durch diese Regel.
 
-## 2. Tool-Tabelle (49 Builtins; 36 Zeilen pc14-Snapshot + T12-Browser-Zeilen)
+## 2. Tool-Tabelle (51 Builtins; 36 Zeilen pc14-Snapshot + T12-Browser-Zeilen)
 
 Definition = `ToolDefinition`-Literale in der genannten Datei.
 Test-Treffer = Methode oben (Stand dieser Revision; der Audit-Test
-pinnt Anzahl 49 und Eindeutigkeit). 13 seither registrierte Builtins
+pinnt Anzahl 51 und Eindeutigkeit). 13 seither registrierte Builtins
 haben keine eigene Tabellenzeile (`repo.map`, `shell.list`, `shell.wait`,
 `todo.list`, `lsp.diagnostics`, `codemode.search`, `codemode.execute`,
 `image.edit`, `music.generate`, `video.generate`, `video.edit`,
@@ -95,9 +95,11 @@ Summen unten (AUDIT-Snapshot 2026-12-15).
 | computer.screenshot | computer.rs:478 | ja | ja | 1 | ja (Rich) | 852 (≈213) | 🟢 keep |
 | computer.type | computer.rs:784 | ja | ja | 1 | ja (Rich) | 616 (≈154) | 🟢 keep |
 | diff.view | diff_view.rs:26 | nein | nein | 4 | ja (Rich) | 539 (≈135) | 🟢 keep |
+| fs.delete | fs_manage.rs:78 | ja | nein | 11 | ja (Rich+Smart) | 417 (≈104) | 🟢 keep |
 | fs.edit † | edit.rs:20 | ja | nein | 8 | ja (Rich+Minimal) | 487 (≈122) | 🟢 keep |
 | fs.grep | fs.rs:182 | nein | nein | 3 | ja (Rich) | 839 (≈210) | 🟢 keep |
 | fs.ls † | fs.rs:73 | nein | nein | 5 | ja (Rich+Minimal) | 442 (≈111) | 🟢 keep |
+| fs.move | fs_manage.rs:126 | ja | nein | 11 | ja (Rich+Smart) | 537 (≈134) | 🟢 keep |
 | fs.read † | fs.rs:41 | nein | nein | 118 | ja (Rich+Minimal) | 150 (≈38) | 🟢 keep |
 | fs.write † | write.rs:21 | ja | nein | 53 | ja (Rich+Minimal) | 364 (≈91) | 🟢 keep |
 | git.commit † | git.rs:450 | ja | ja | 9 | ja (Rich+Minimal) | 836 (≈209) | 🟢 keep |
@@ -123,9 +125,9 @@ Summen unten (AUDIT-Snapshot 2026-12-15).
 zusätzlich in `MINIMAL_PROFILE_TOOLS`, ist aber kein Builtin und wird
 aus der Builtin-Registry herausgefiltert).
 
-Summen (AUDIT-Snapshot 2026-12-15, alle 49 Builtins): 49 Tools,
-Definitionen zusammen 38.911 Zeichen
-(Beschreibungen 16.241 + Parameter 22.670) ≈ 9.728 Tokens (Zeichen/4,
+Summen (AUDIT-Snapshot 2026-12-15, alle 51 Builtins): 51 Tools,
+Definitionen zusammen 39.865 Zeichen
+(Beschreibungen 16.601 + Parameter 23.264) ≈ 9.966 Tokens (Zeichen/4,
 ohne Namen/Flags-Overhead) im stabilen Tool-Prefix des `Rich`-Profils;
 das `Minimal`-10er-Subset kostet 6.653 Zeichen ≈ 1.663 Tokens. (Die
 pc14-Summen 18.010 / 4.185 Zeichen oben im Snapshot-Text sind durch
@@ -140,8 +142,8 @@ diese Nachzählung ersetzt.)
   `shell.read`, `shell.write`) sind darüber hinaus per Struct direkt
   in ihren `*_tests.rs` ausgeführt (siehe Grenze 2) — auch unter der
   weiteren Lesart „Aufrufe" kein Kandidat.
-- **Keine Duplikat-Registrierung:** 49 `registry.register(…)`-Aufrufe
-  in `builtin_registry()`, 49 eindeutige Namen (runtime-gepinnt durch
+- **Keine Duplikat-Registrierung:** 51 `registry.register(…)`-Aufrufe
+  in `builtin_registry()`, 51 eindeutige Namen (runtime-gepinnt durch
   `builtin_registry_names_are_unique`; die Registry ist eine
   `HashMap<Name, Tool>`, ein Duplikat würde still überschreiben statt
   zu fehlschlagen). Die zwei weiteren `ToolDefinition`-Literale mit
@@ -224,7 +226,7 @@ Meinung ohne Messung (die Eval-Ablation dazu ist Phase 3.5).
 ## 5. Verifikation
 
 - `cargo test -p primecortex-tools --lib builtin_registry_names_are_unique -- --nocapture`
-  (49 eindeutige Namen; `AUDIT`-Snapshot oben — pc14 pinnt 29).
+  (51 eindeutige Namen; `AUDIT`-Snapshot oben — pc14 pinnt 29).
 - `cargo test -p primecortex-tools`, `cargo clippy -p primecortex-tools -p primecortex-core`,
   `cargo fmt --check` (Ergebnisse im Commit-Bericht).
 
@@ -235,6 +237,9 @@ Meinung ohne Messung (die Eval-Ablation dazu ist Phase 3.5).
 > `browser.switch_tab` and `browser.close_tab` were removed (folded into
 > `browser.cua` / internal `web_browser_*`). Row values measured with this doc's
 > method (AUDIT snapshot + literal count) at T12; the total recount is T15's.
+> Sync note (T25, 2026-12-15): `fs.delete`/`fs.move` added (51 builtins);
+> sums above updated (desc 16.601 + params 23.264 = 39.865 chars ≈ 9.966
+> tokens). The W3 T15 note below is the previous recount.
 > Sync note (W3 T15, 2026-12-15): total recount done — 49 builtins, sums above
 > (desc 16.241 + params 22.670 = 38.911 chars ≈ 9.728 tokens; Minimal-10 subset
 > 6.653 chars), AUDIT snapshot at `d0491b1`. The pc16 30-count note above is

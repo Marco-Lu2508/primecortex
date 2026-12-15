@@ -100,7 +100,7 @@ pub(crate) async fn cmd_bench_harness(args: &[String]) -> anyhow::Result<()> {
     }
     if !flags.positional.is_empty() {
         exit2(&format!(
-            "bench harness: unexpected positional {:?} (usage: bench harness [report] [--bank DIR] [--out DIR] [--fake|--live --i-understand-cost --runs N [--budget-usd USD] [--spend-file PATH]] [--model M] [--provider P])",
+            "bench harness: unexpected positional {:?} (usage: bench harness [report] [--bank DIR] [--out DIR] [--fake|--live --i-understand-cost --runs N [--budget-usd USD] [--spend-file PATH]] [--approval auto|deny] [--model M] [--provider P])",
             flags.positional
         ));
     }
@@ -112,6 +112,16 @@ pub(crate) async fn cmd_bench_harness(args: &[String]) -> anyhow::Result<()> {
     if runs == 0 {
         exit2("--runs must be at least 1");
     }
+    // --approval auto|deny (default auto): validated before any run.
+    let approval = match flags.approval.as_deref() {
+        None => primecortex_eval::ApprovalPolicy::Auto,
+        Some(raw) => match primecortex_eval::ApprovalPolicy::parse(raw) {
+            Some(policy) => policy,
+            None => exit2(&format!(
+                "--approval {raw:?} is invalid (expected auto|deny)"
+            )),
+        },
+    };
     let spend_file: PathBuf = flags
         .spend_file
         .as_ref()
@@ -193,6 +203,7 @@ pub(crate) async fn cmd_bench_harness(args: &[String]) -> anyhow::Result<()> {
         runs,
         prices,
         model: flags.model.clone(),
+        approval,
     };
     let rows = primecortex_eval::run_bank(&bank, provider, &opts).await;
     std::fs::create_dir_all(&out_dir)?;

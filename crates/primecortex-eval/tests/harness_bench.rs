@@ -5,12 +5,12 @@
 //! the repository checkout (results go to temp dirs).
 
 use primecortex_eval::harness_bench::{
-    BenchRow, SCHEMA_VERSION, TaskKind, estimate_cost_usd, load_bank, pilot_record_to_row,
-    render_report, resolve_mode, run_bank, summarise_spend,
+    ApprovalPolicy, BenchRow, FixtureServer, SCHEMA_VERSION, TaskKind, estimate_cost_usd,
+    load_bank, pilot_record_to_row, render_report, resolve_mode, run_bank, summarise_spend,
 };
 use primecortex_eval::suite::{PilotArm, PilotRecord, PilotReport, PilotValidity};
 use primecortex_provider::Provider;
-use primecortex_provider::fake::FakeProvider;
+use primecortex_provider::fake::{FakeProvider, ScriptedToolProvider};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -49,7 +49,7 @@ fn sample_row(harness: &str, arm: &str, passed: bool, score: f64) -> BenchRow {
 #[test]
 fn committed_bank_loads_and_validates() {
     let bank = load_bank(&committed_bank()).expect("committed bank must load");
-    assert_eq!(bank.version, 1);
+    assert_eq!(bank.version, 2);
     assert_eq!(
         bank.tasks.len(),
         12,
@@ -69,6 +69,18 @@ fn committed_bank_loads_and_validates() {
             task.id
         );
     }
+    // v2 fix (T25 item 5): the multi-file-output b.txt check asks
+    // for exactly "B" — the prompt never demands a trailing newline.
+    let multi = bank
+        .tasks
+        .iter()
+        .find(|t| t.id == "multi-file-output")
+        .expect("multi-file-output task");
+    assert!(multi.checks.iter().any(|c| matches!(
+        c,
+        primecortex_eval::ArtifactCheck::FileContains { path, needle }
+            if path == "out/b.txt" && needle == "B"
+    )));
 }
 
 #[test]
@@ -440,4 +452,341 @@ async fn fake_dry_run_over_committed_bank() {
         .collect();
     assert_eq!(parsed.len(), 12);
     let _ = std::fs::remove_dir_all(&out);
+}
+
+/// One-task bank whose only solution is a gated `shell.run` call
+/// (T25 item 3): seeded into a fresh temp dir per run.
+fn shell_bank_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "pc-harness-approval-{}-{uuid_like}",
+        std::process::id(),
+        uuid_like = uuid_like()
+    ));
+    std::fs::create_dir_all(dir.join("seed")).expect("mkdir seed");
+    std::fs::write(
+        dir.join("prompt.txt"),
+        "Create count.txt containing the digit 2.\n",
+    )
+    .expect("prompt");
+    std::fs::write(
+        dir.join("bank.toml"),
+        "version = 1\nname = \"approval-test\"\n\n[[tasks]]\nid = \"shell-write\"\n\
+         kind = \"artifact\"\nprompt = \"prompt.txt\"\nseed = \"seed\"\ntimeout_secs = 60\n\n\
+         [[tasks.checks]]\ntype = \"file_exists\"\npath = \"count.txt\"\n\n\
+         [[tasks.checks]]\ntype = \"file_contains\"\npath = \"count.txt\"\ntext = \"2\"\n",
+    )
+    .expect("toml");
+    dir
+}
+
+#[tokio::test]
+async fn approval_auto_runs_gated_shell_and_deny_records_denial() {
+    let dir = shell_bank_dir();
+    let bank = load_bank(&dir).expect("temp bank loads");
+    let scripted = || -> Arc<dyn Provider> {
+        Arc::new(ScriptedToolProvider::one_call(
+            "shell.run",
+            serde_json::json!({"command": "printf 2 > count.txt"}),
+        ))
+    };
+    // auto: the gated call runs in the throwaway workspace, the
+    // checks pass, and the row note carries approval=auto.
+    let opts = primecortex_eval::RunBankOpts {
+        approval: ApprovalPolicy::Auto,
+        ..Default::default()
+    };
+    let rows = run_bank(&bank, scripted(), &opts).await;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].passed, "auto must pass: {rows:?}");
+    let note = rows[0].note.clone().unwrap_or_default();
+    assert!(note.contains("approval=auto"), "note: {note}");
+    // deny: the gated call is denied headless, the file never
+    // lands, the row fails and records the denial in its note.
+    let opts = primecortex_eval::RunBankOpts {
+        approval: ApprovalPolicy::Deny,
+        ..Default::default()
+    };
+    let rows = run_bank(&bank, scripted(), &opts).await;
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].passed, "deny must fail the shell task: {rows:?}");
+    let note = rows[0].note.clone().unwrap_or_default();
+    assert!(
+        note.contains("approval=deny") && note.contains("approval denied"),
+        "denial must be recorded in the note: {note}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bench_glob_counts_ignore_primecortex_tree() {
+    // T25 item 6: harness-internal .primecortex/ files must not
+    // inflate bench glob counts.
+    let dir = std::env::temp_dir().join(format!(
+        "pc-glob-ignore-{}-{uuid_like}",
+        std::process::id(),
+        uuid_like = uuid_like()
+    ));
+    std::fs::create_dir_all(dir.join(".primecortex/checkpoints/s1")).expect("mkdir pc");
+    std::fs::write(dir.join("keep.txt"), "keep").expect("keep");
+    std::fs::write(dir.join(".primecortex/state.txt"), "internal").expect("state");
+    std::fs::write(dir.join(".primecortex/checkpoints/s1/snap.txt"), "snap").expect("snap");
+    let hits = primecortex_eval::collect_glob_matches(&dir, "**/*.txt");
+    assert_eq!(hits, vec!["keep.txt".to_owned()], "hits: {hits:?}");
+    assert!(
+        primecortex_eval::collect_glob_matches(&dir, ".primecortex/**/*.txt").is_empty(),
+        "explicit .primecortex patterns count nothing"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Raw HTTP GET against a started fixture server (loopback only).
+fn http_get(url: &str) -> String {
+    use std::io::{Read as _, Write as _};
+    let rest = url.strip_prefix("http://").expect("http url");
+    let (host_port, path) = rest.split_once('/').expect("url path");
+    let mut stream = std::net::TcpStream::connect(host_port).expect("connect fixture");
+    write!(stream, "GET /{path} HTTP/1.0\r\nHost: {host_port}\r\n\r\n").expect("write request");
+    let mut body = String::new();
+    stream.read_to_string(&mut body).expect("read response");
+    body
+}
+
+#[test]
+fn browser_tasks_serve_js_rendered_answers_outside_the_seed() {
+    // T25 add-on: site/ is served (never seeded), the seed holds
+    // no .html, each browser task carries tool_used(browser.),
+    // and the raw served bytes contain none of the answers.
+    let bank = load_bank(&committed_bank()).expect("committed bank loads");
+    let answers: [(&str, &[&str]); 3] = [
+        ("browser-festival-headline", &["Harbour Lights Festival"]),
+        ("browser-city-population", &["Kiel", "214000"]),
+        ("browser-ticket-office", &["Ticket Office Opens At Noon"]),
+    ];
+    for (task_id, needles) in answers {
+        let task = bank
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .expect("browser task");
+        assert_eq!(task.kind, TaskKind::Browser);
+        assert!(
+            task.site_path.is_dir(),
+            "{task_id}: site/ must exist at {:?}",
+            task.site_path
+        );
+        assert!(
+            task.site_rel.ends_with("/site"),
+            "{task_id}: site_rel {:?}",
+            task.site_rel
+        );
+        // Seed holds no html anywhere below it.
+        fn walk_has_html(dir: &std::path::Path) -> bool {
+            std::fs::read_dir(dir)
+                .map(|rd| {
+                    rd.flatten().any(|e| {
+                        let p = e.path();
+                        (p.is_dir() && walk_has_html(&p))
+                            || p.extension()
+                                .and_then(|x| x.to_str())
+                                .is_some_and(|x| x == "html" || x == "htm")
+                    })
+                })
+                .unwrap_or(false)
+        }
+        assert!(
+            !walk_has_html(&task.seed_path),
+            "{task_id}: seed must contain no .html"
+        );
+        // tool_used(browser.) check present on every browser task.
+        assert!(
+            task.checks.iter().any(|c| matches!(
+                c,
+                primecortex_eval::ArtifactCheck::ToolUsed { prefix } if prefix == "browser."
+            )),
+            "{task_id}: tool_used(browser.) check required: {:?}",
+            task.checks
+        );
+        // Served bytes: 200, and no literal answer anywhere.
+        let page = std::fs::read_dir(&task.site_path)
+            .expect("site dir")
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|x| x.to_str()) == Some("html"))
+            .expect("site page");
+        let server = FixtureServer::start(task.site_path.clone()).expect("fixture server");
+        let body =
+            http_get(&server.url_for(page.file_name().expect("name").to_str().expect("utf8")));
+        assert!(body.contains("200"), "{task_id}: GET must succeed: {body}");
+        for needle in needles {
+            assert!(
+                !body.contains(needle),
+                "{task_id}: served bytes must not contain the literal answer {needle:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn loader_rejects_browser_seed_with_html_and_missing_site() {
+    // Browser task whose seed contains a page: the page would be
+    // copied into the workspace and the task could be solved by
+    // reading it — validation must fail closed.
+    let make = |with_site: bool, seed_html: bool| -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pc-browser-bank-{}-{uuid_like}",
+            std::process::id(),
+            uuid_like = uuid_like()
+        ));
+        std::fs::create_dir_all(dir.join("seed")).expect("seed");
+        std::fs::create_dir_all(dir.join("site")).expect("site");
+        if seed_html {
+            std::fs::write(dir.join("seed/page.html"), "<html>secret</html>").expect("page");
+        }
+        std::fs::write(dir.join("site/page.html"), "<html>served</html>").expect("site page");
+        std::fs::write(dir.join("prompt.txt"), "open __BENCH_URL__\n").expect("prompt");
+        let site_line = if with_site { "site = \"site\"\n" } else { "" };
+        std::fs::write(
+            dir.join("bank.toml"),
+            format!(
+                "version = 2\nname = \"bad-browser\"\n\n[[tasks]]\nid = \"b1\"\n\
+                 kind = \"browser\"\nprompt = \"prompt.txt\"\nseed = \"seed\"\n{site_line}\
+                 timeout_secs = 10\n\n[[tasks.checks]]\ntype = \"file_exists\"\npath = \"answer.txt\"\n"
+            ),
+        )
+        .expect("toml");
+        dir
+    };
+    let dir = make(true, true);
+    let err = load_bank(&dir).expect_err("html in browser seed must fail");
+    assert!(err.contains(".html"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let dir = make(false, false);
+    let err = load_bank(&dir).expect_err("browser task without site must fail");
+    assert!(err.contains("site"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tool_used_check_passes_and_fails_on_synthetic_traces() {
+    use primecortex_eval::{ArtifactCheck, TraceInfo, evaluate_check};
+    let check = ArtifactCheck::ToolUsed {
+        prefix: "browser.".to_owned(),
+    };
+    let root = std::env::temp_dir();
+    let with_browser = TraceInfo {
+        tools_run: vec!["fs.read".to_owned(), "browser.open".to_owned()],
+        ..Default::default()
+    };
+    let result = evaluate_check(&check, &root, &with_browser);
+    assert!(
+        result.passed,
+        "browser.open satisfies tool_used: {result:?}"
+    );
+    assert_eq!(result.label, "tool_used:browser.");
+    let without = TraceInfo {
+        tools_run: vec!["fs.read".to_owned(), "web.fetch".to_owned()],
+        ..Default::default()
+    };
+    let result = evaluate_check(&check, &root, &without);
+    assert!(!result.passed, "no browser tool ran: {result:?}");
+    let empty = TraceInfo::default();
+    assert!(
+        !evaluate_check(&check, &root, &empty).passed,
+        "empty trace fails tool_used"
+    );
+}
+
+/// One-task browser bank for the answer-leak validation tests
+/// (F1): checks demand `Kiel` + `214000` in answer.txt; the
+/// caller controls what the prompt and seed say.
+fn browser_answer_bank(prompt: &str, seed_readme: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "pc-browser-leak-{}-{uuid_like}",
+        std::process::id(),
+        uuid_like = uuid_like()
+    ));
+    std::fs::create_dir_all(dir.join("seed")).expect("seed");
+    std::fs::create_dir_all(dir.join("site")).expect("site");
+    std::fs::write(dir.join("seed/README.txt"), seed_readme).expect("seed readme");
+    std::fs::write(dir.join("site/page.html"), "<html>served</html>").expect("site page");
+    std::fs::write(dir.join("prompt.txt"), prompt).expect("prompt");
+    std::fs::write(
+        dir.join("bank.toml"),
+        "version = 2\nname = \"leak-test\"\n\n[[tasks]]\nid = \"b1\"\n\
+         kind = \"browser\"\nprompt = \"prompt.txt\"\nseed = \"seed\"\nsite = \"site\"\n\
+         timeout_secs = 10\n\n[[tasks.checks]]\ntype = \"file_contains\"\npath = \"answer.txt\"\n\
+         text = \"Kiel\"\n\n[[tasks.checks]]\ntype = \"file_contains\"\npath = \"answer.txt\"\n\
+         text = \"214000\"\n\n[[tasks.checks]]\ntype = \"tool_used\"\nprefix = \"browser.\"\n",
+    )
+    .expect("toml");
+    dir
+}
+
+#[test]
+fn loader_rejects_browser_answer_leaked_in_prompt_or_seed() {
+    // The pre-fix shipped city prompt named both answers
+    // verbatim — a model could pass by echoing the prompt.
+    let old_city_prompt = "Open the page at __BENCH_URL__ in the browser. Write `answer.txt` \
+                           in the workspace containing the city name `Kiel` and its population \
+                           figure `214000`, each on its own line.\n";
+    let dir = browser_answer_bank(old_city_prompt, "clean seed\n");
+    let err = load_bank(&dir).expect_err("prompt leak must fail validation");
+    assert!(err.contains("answer leak"), "{err}");
+    assert!(err.contains("prompt"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Grouped-digit variant of the population figure also leaks.
+    let dir = browser_answer_bank(
+        "Open __BENCH_URL__, read the city and population (about 214,000 people), \
+         write answer.txt.\n",
+        "clean seed\n",
+    );
+    let err = load_bank(&dir).expect_err("grouped digit leak must fail validation");
+    assert!(err.contains("answer leak"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Clean prompt but the answer sits in a seed file.
+    let dir = browser_answer_bank(
+        "Open __BENCH_URL__ and write answer.txt from the page.\n",
+        "hint: the city is Kiel\n",
+    );
+    let err = load_bank(&dir).expect_err("seed leak must fail validation");
+    assert!(err.contains("answer leak") && err.contains("seed"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Clean prompt + clean seed loads fine.
+    let dir = browser_answer_bank(
+        "Open __BENCH_URL__ and write answer.txt from the page.\n",
+        "clean seed\n",
+    );
+    assert!(load_bank(&dir).is_ok(), "clean browser bank must load");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shipped_bank_browser_prompts_do_not_leak_answers() {
+    // The whole shipped bank passes loader validation (which now
+    // includes the browser answer-leak check), and no browser
+    // prompt names a checked answer in any digit grouping.
+    let bank = load_bank(&committed_bank()).expect("shipped bank must load");
+    for task in &bank.tasks {
+        if task.kind != TaskKind::Browser {
+            continue;
+        }
+        let prompt_lower = task.prompt_text.to_lowercase();
+        for check in &task.checks {
+            if let primecortex_eval::ArtifactCheck::FileContains { needle, .. } = check {
+                assert!(
+                    !prompt_lower.contains(&needle.to_lowercase()),
+                    "{}: prompt leaks answer {needle:?}",
+                    task.id
+                );
+            }
+        }
+        assert!(
+            !prompt_lower.contains("214,000") && !prompt_lower.contains("214.000"),
+            "{}: prompt leaks grouped population figure",
+            task.id
+        );
+    }
 }

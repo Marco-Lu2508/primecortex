@@ -5,7 +5,9 @@
 //! safety via [`safe_join`]) — there is no second check language.
 //! Validation fails closed: every task's prompt file and seed must
 //! exist, ids must be unique `[a-z0-9-]`, and every check path must
-//! be workspace-relative with no `..` escape.
+//! be workspace-relative with no `..` escape. Browser-task
+//! validity (site/ serving, no answer leak in prompt/seed) lives
+//! in [`super::bank_validate`].
 
 use crate::scenario::{ArtifactCheck, safe_join};
 use serde::Deserialize;
@@ -16,7 +18,8 @@ use std::path::{Path, PathBuf};
 pub enum TaskKind {
     /// File-artifact task scored from the post-run workspace.
     Artifact,
-    /// Browser task over a loopback fixture server (`seed/` HTML).
+    /// Browser task over a loopback fixture server (`site/` HTML,
+    /// served outside the workspace).
     Browser,
     /// Shell/research task (seed + artifact/`command_exit0` checks).
     Shell,
@@ -56,6 +59,12 @@ pub struct HarnessTask {
     pub prompt_rel: String,
     /// Seed path relative to the bank directory (dir or file).
     pub seed_rel: String,
+    /// Site path relative to the bank directory (browser tasks:
+    /// served by the fixture server, never copied into the
+    /// workspace). Empty for non-browser tasks without `site`.
+    pub site_rel: String,
+    /// Absolute site path inside the bank (empty when unset).
+    pub site_path: PathBuf,
     /// Absolute seed path inside the bank.
     pub seed_path: PathBuf,
     /// Loaded prompt text (browser prompts carry `__BENCH_URL__`,
@@ -70,7 +79,8 @@ pub struct HarnessTask {
 /// A validated task bank.
 #[derive(Debug, Clone)]
 pub struct HarnessBank {
-    /// Bank format version (must be 1).
+    /// Bank format version (supported: 1 and 2; the committed bank
+    /// is version 2 since the `multi-file-output` check fix).
     pub version: u64,
     /// Bank name from `bank.toml`.
     pub name: String,
@@ -93,6 +103,8 @@ struct TaskToml {
     kind: String,
     prompt: String,
     seed: String,
+    #[serde(default)]
+    site: Option<String>,
     #[serde(default = "default_timeout")]
     timeout_secs: u64,
     #[serde(default)]
@@ -115,6 +127,7 @@ struct CheckToml {
     max_count: Option<usize>,
     command: Option<String>,
     args: Option<Vec<String>>,
+    prefix: Option<String>,
 }
 
 fn need_str(task: &str, idx: usize, field: &str, v: &Option<String>) -> Result<String, String> {
@@ -192,6 +205,13 @@ fn convert_check(task: &str, idx: usize, c: &CheckToml) -> Result<ArtifactCheck,
         }
         "trace_tool_error_seen" => Ok(ArtifactCheck::TraceToolErrorSeen),
         "trace_loop_detected" => Ok(ArtifactCheck::TraceLoopDetected),
+        "tool_used" => {
+            let prefix = need_str(task, idx, "prefix", &c.prefix)?;
+            if prefix.is_empty() {
+                return Err(format!("task {task:?} check {idx}: empty tool_used prefix"));
+            }
+            Ok(ArtifactCheck::ToolUsed { prefix })
+        }
         other => Err(format!(
             "task {task:?} check {idx}: unknown check type {other:?}"
         )),
@@ -210,9 +230,9 @@ pub fn load_bank(dir: &Path) -> Result<HarnessBank, String> {
         .map_err(|e| format!("bank.toml unreadable at {}: {e}", toml_path.display()))?;
     let parsed: BankToml = toml::from_str(&text)
         .map_err(|e| format!("bank.toml at {} is invalid: {e}", toml_path.display()))?;
-    if parsed.version != 1 {
+    if parsed.version != 1 && parsed.version != 2 {
         return Err(format!(
-            "bank.toml: unsupported version {} (expected 1)",
+            "bank.toml: unsupported version {} (expected 1 or 2)",
             parsed.version
         ));
     }
@@ -256,15 +276,62 @@ pub fn load_bank(dir: &Path) -> Result<HarnessBank, String> {
         if !seed_path.exists() {
             return Err(format!("task {:?}: seed {:?} does not exist", t.id, t.seed));
         }
+        let site_path = match &t.site {
+            Some(site) => {
+                let p = safe_join(dir, site).ok_or_else(|| {
+                    format!("task {:?}: site path {site:?} escapes the bank", t.id)
+                })?;
+                if !p.is_dir() {
+                    return Err(format!(
+                        "task {:?}: site {:?} does not exist or is not a directory",
+                        t.id, site
+                    ));
+                }
+                p
+            }
+            None => PathBuf::new(),
+        };
+        if kind == TaskKind::Browser {
+            // Browser tasks must actually require a browser (T25
+            // add-on): the page is served from site/ and never
+            // copied into the workspace, so the seed must not
+            // contain the page (or any .html) at all.
+            if t.site.is_none() {
+                return Err(format!(
+                    "task {:?}: browser task requires a `site` dir (served, never seeded)",
+                    t.id
+                ));
+            }
+            if super::bank_validate::seed_contains_html(&seed_path) {
+                return Err(format!(
+                    "task {:?}: browser task seed must contain no .html \
+                     (the page lives in site/ and is served, never copied)",
+                    t.id
+                ));
+            }
+        }
         let mut checks = Vec::new();
         for (idx, c) in t.checks.iter().enumerate() {
             checks.push(convert_check(&t.id, idx, c)?);
+        }
+        if kind == TaskKind::Browser {
+            // F1 validity: the prompt/seed must not give away any
+            // checked answer, or the task measures prompt echoing
+            // instead of reading the served page.
+            super::bank_validate::validate_browser_answers(
+                &t.id,
+                &prompt_text,
+                &seed_path,
+                &checks,
+            )?;
         }
         tasks.push(HarnessTask {
             id: t.id.clone(),
             kind,
             prompt_rel: t.prompt.clone(),
             seed_rel: t.seed.clone(),
+            site_rel: t.site.clone().unwrap_or_default(),
+            site_path: site_path.clone(),
             seed_path,
             prompt_text,
             timeout_secs: t.timeout_secs,
