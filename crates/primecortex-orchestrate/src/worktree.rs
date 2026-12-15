@@ -7,7 +7,12 @@
 //! detached `HEAD`. The parent tree is untouched by the child's
 //! writes; a clean, completed child has its worktree removed again,
 //! a dirty or failed child keeps it and reports the path (see
-//! `wave.rs`).
+//! `wave.rs`). "Clean" for removal (`remove_worktree` without
+//! force) means porcelain-clean AND the detached `HEAD` unmoved
+//! AND no ignored files present (CLI-27): a child that commits on
+//! the detached HEAD is porcelain-clean but its commits would be
+//! orphaned by removal, and ignored files (its own `.env`, say)
+//! would be deleted with the tree.
 //!
 //! The label is reduced to `[a-z0-9-]` by [`sanitize_label`]: a
 //! label comes from task definitions, and it must never be able to
@@ -111,12 +116,73 @@ pub fn is_clean(path: &Path) -> Result<bool> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().is_empty())
 }
 
+/// Current `HEAD` sha at `path`, or `None` when it cannot be
+/// resolved (e.g. an unborn branch in a fresh repo).
+fn head_sha(path: &Path) -> Result<Option<String>> {
+    let output = run_git(path, &["rev-parse", "--verify", "HEAD"])?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    Ok(if sha.is_empty() { None } else { Some(sha) })
+}
+
+/// Whether the worktree's `HEAD` moved away from where `create`
+/// left it (CLI-27): the child committed on the detached `HEAD`.
+/// Detected without recorded state: the worktree `HEAD` counts as
+/// moved unless it is the repo `HEAD` or an ancestor of it (the
+/// repo simply advanced past the worktree's base without the
+/// child committing). Commits made by the child — on top of the
+/// base, or diverged from a repo that also advanced — are never
+/// an ancestor of the repo `HEAD`, so they read as moved.
+pub fn head_moved(repo: &Path, worktree: &Path) -> Result<bool> {
+    let (Some(wt_head), Some(repo_head)) = (head_sha(worktree)?, head_sha(repo)?) else {
+        return Ok(false);
+    };
+    if wt_head == repo_head {
+        return Ok(false);
+    }
+    let output = run_git(repo, &["merge-base", "--is-ancestor", &wt_head, &repo_head])?;
+    Ok(!output.status.success())
+}
+
+/// Whether ignored files are present in the worktree (CLI-27).
+/// `git status --porcelain` alone never shows them, so a plain
+/// "clean" tree can still hold child-created files (e.g. its own
+/// `.env`) that removal would delete. A fresh linked worktree
+/// starts without ignored files, so any present were the child's.
+pub fn has_ignored_files(path: &Path) -> Result<bool> {
+    let output = run_git(path, &["status", "--porcelain", "--ignored=traditional"])?;
+    if !output.status.success() {
+        return Err(git_err("git status --ignored", &output));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| line.starts_with("!!")))
+}
+
 /// Remove the worktree at `path`. Refuses a dirty worktree unless
-/// `force` is set (then `git worktree remove --force` decides).
+/// `force` is set (then `git worktree remove --force` decides);
+/// without force it also refuses a moved detached `HEAD`
+/// (CLI-27: removal would orphan the child's commits) and a tree
+/// holding ignored files (removal would delete them).
 pub fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
     if !force && !is_clean(path)? {
         return Err(PrimeCortexError::InvalidInput(format!(
             "worktree {} is dirty; refusing to remove without force",
+            path.display()
+        )));
+    }
+    if !force && head_moved(repo, path)? {
+        return Err(PrimeCortexError::InvalidInput(format!(
+            "worktree {} HEAD moved (commits on the detached HEAD would be \
+             orphaned by removal); refusing to remove without force",
+            path.display()
+        )));
+    }
+    if !force && has_ignored_files(path)? {
+        return Err(PrimeCortexError::InvalidInput(format!(
+            "worktree {} contains ignored files; refusing to remove without force",
             path.display()
         )));
     }
@@ -250,6 +316,65 @@ mod tests {
         );
         assert!(!repo.join(".gitignore").exists());
         remove_worktree(&repo, &wt, false).expect("clean remove");
+        assert!(!wt.exists());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// CLI-27: a child that *commits* on the detached HEAD leaves a
+    /// clean tree (`git status --porcelain` empty) but moving HEAD:
+    /// removing the worktree would orphan that commit. Removal
+    /// without force must refuse (same for ignored files).
+    #[test]
+    fn committed_detached_head_worktree_refuses_removal() {
+        let repo = temp_repo("committed");
+        let wt = create_worktree(&repo, "committer").expect("create");
+        std::fs::write(wt.join("child.txt"), "committed work\n").expect("child write");
+        git(&wt, &["add", "."]);
+        git(&wt, &["commit", "-q", "-m", "child work"]);
+        assert!(
+            is_clean(&wt).expect("clean check"),
+            "precondition: committed child work leaves a clean tree"
+        );
+        assert!(
+            head_moved(&repo, &wt).expect("head check"),
+            "the child's commit moved the detached HEAD"
+        );
+        assert!(
+            remove_worktree(&repo, &wt, false).is_err(),
+            "moved detached HEAD must refuse removal without force"
+        );
+        assert!(wt.exists(), "refused removal keeps the committed work");
+        // Forced removal still works (the caller owns that decision).
+        remove_worktree(&repo, &wt, true).expect("forced remove");
+        assert!(!wt.exists());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// CLI-27 (ignored half): ignored files the child created are
+    /// invisible to `git status --porcelain`, so their presence must
+    /// also refuse a non-forced removal.
+    #[test]
+    fn worktree_with_ignored_files_refuses_removal() {
+        let repo = temp_repo("ignored");
+        // Exclude `secret.env` in the shared info/exclude so the
+        // child's file is ignored (never a porcelain line).
+        let wt = create_worktree(&repo, "ignorer").expect("create");
+        let common = repo.join(".git/info/exclude");
+        let mut exclude = std::fs::read_to_string(&common).expect("exclude");
+        exclude.push_str("secret.env\n");
+        std::fs::write(&common, exclude).expect("write exclude");
+        std::fs::write(wt.join("secret.env"), "child-local\n").expect("ignored write");
+        assert!(is_clean(&wt).expect("clean check"));
+        assert!(
+            has_ignored_files(&wt).expect("ignored check"),
+            "the child's ignored file is present"
+        );
+        assert!(
+            remove_worktree(&repo, &wt, false).is_err(),
+            "ignored files present must refuse removal without force"
+        );
+        assert!(wt.exists());
+        remove_worktree(&repo, &wt, true).expect("forced remove");
         assert!(!wt.exists());
         let _ = std::fs::remove_dir_all(&repo);
     }
