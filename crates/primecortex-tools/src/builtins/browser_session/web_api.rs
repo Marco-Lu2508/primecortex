@@ -110,7 +110,7 @@ pub async fn web_browser_open(
     argv.push("--no-first-run".to_owned());
     argv.push("--no-default-browser-check".to_owned());
     argv.push("--disable-infobars".to_owned());
-    argv.push("--lang=de-DE".to_owned());
+    argv.push(browser_language().lang_arg());
     argv.push(format!("--window-size={w},{h}"));
     if let Some(u) = tail_url {
         argv.push(u);
@@ -126,21 +126,36 @@ pub async fn web_browser_open(
         .envs(chromium_env(&profile_path))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     if let Some(ref disp) = x11_display {
         cmd.env("DISPLAY", disp);
     }
-    let child = cmd.spawn().map_err(|e| {
+    let mut child = cmd.spawn().map_err(|e| {
         PrimeCortexError::Tool(format!(
             "live browser failed to spawn {}: {e}",
             chromium.display()
         ))
     })?;
+    let capture = StderrCapture::attach(&mut child);
 
-    let ws_url = discover_page(port, Duration::from_secs(12)).await?;
-    let (ws, _) = tokio_tungstenite::connect_async(&ws_url)
-        .await
-        .map_err(|e| PrimeCortexError::Tool(format!("live browser ws connect: {e}")))?;
+    let ws_url = discover_page_diag(
+        &mut child,
+        &capture,
+        port,
+        Duration::from_secs(12),
+        "live browser",
+    )
+    .await?;
+    let (ws, _) = match tokio_tungstenite::connect_async(&ws_url).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(PrimeCortexError::Tool(format!(
+                "live browser ws connect: {e}"
+            )));
+        }
+    };
 
     let initial_target_id = ws_url.rsplit('/').next().unwrap_or_default().to_owned();
     let (cursor_tx, _) = tokio::sync::broadcast::channel(256);

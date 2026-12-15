@@ -25,13 +25,18 @@ pub(crate) async fn fetch_rendered_via_session(
         .envs(chromium_env(&profile_dir))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| {
         PrimeCortexError::Tool(format!("browser.fetch: cannot spawn {binary:?}: {e}"))
     })?;
+    // Bounded stderr capture + exit-aware discovery: a Chromium
+    // that dies at launch (for example no usable sandbox) fails
+    // fast with a classified hint instead of after the full budget.
+    let capture = StderrCapture::attach(&mut child);
     // Reap helper for the pre-session attach steps (no session yet to
     // drop): kill + wait + remove profile before returning the error.
-    let ws_url = match discover_page(port, budget).await {
+    let ws_url = match discover_page_diag(&mut child, &capture, port, budget, "browser.fetch").await
+    {
         Ok(w) => w,
         Err(e) => {
             let _ = child.kill();

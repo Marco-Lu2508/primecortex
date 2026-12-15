@@ -176,17 +176,32 @@ pub(crate) async fn launch_isolated_session(
         .envs(chromium_env(&profile_path))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let child = cmd.spawn().map_err(|e| {
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| {
         PrimeCortexError::Tool(format!(
             "browser session failed to spawn {}: {e}",
             chromium.display()
         ))
     })?;
-    let ws_url = discover_page(port, Duration::from_secs(12)).await?;
-    let (ws, _) = tokio_tungstenite::connect_async(&ws_url)
-        .await
-        .map_err(|e| PrimeCortexError::Tool(format!("browser session ws connect: {e}")))?;
+    let capture = StderrCapture::attach(&mut child);
+    let ws_url = discover_page_diag(
+        &mut child,
+        &capture,
+        port,
+        Duration::from_secs(12),
+        "browser session",
+    )
+    .await?;
+    let (ws, _) = match tokio_tungstenite::connect_async(&ws_url).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(PrimeCortexError::Tool(format!(
+                "browser session ws connect: {e}"
+            )));
+        }
+    };
     let initial_target_id = ws_url.rsplit('/').next().unwrap_or_default().to_owned();
     let (cursor_tx, _) = tokio::sync::broadcast::channel(256);
     let (frame_tx, _) = watch::channel(None);

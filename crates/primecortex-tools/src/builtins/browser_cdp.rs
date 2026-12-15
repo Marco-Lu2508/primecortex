@@ -389,35 +389,6 @@ pub(crate) async fn free_port() -> Result<u16> {
     Ok(port)
 }
 
-/// Poll `http://127.0.0.1:<port>/json/list` until the page target appears.
-pub(crate) async fn discover_page(port: u16, budget: Duration) -> Result<String> {
-    let deadline = std::time::Instant::now() + budget;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .map_err(|e| PrimeCortexError::Tool(format!("browser.fetch: http client: {e}")))?;
-    loop {
-        let url = format!("http://127.0.0.1:{port}/json/list");
-        if let Ok(resp) = client.get(&url).send().await
-            && resp.status().is_success()
-            && let Ok(list) = resp.json::<serde_json::Value>().await
-            && let Some(ws) = page_ws_url(&list)
-            // Only trust a debugger URL on the exact loopback port we
-            // launched Chromium on (guards the free-port race where a
-            // co-tenant binds the freed port first).
-            && ws.starts_with(&format!("ws://127.0.0.1:{port}/"))
-        {
-            return Ok(ws);
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err(PrimeCortexError::Tool(
-                "browser.fetch: Chromium debugging endpoint never answered".to_owned(),
-            ));
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
 /// Strict base64 decode (length must be a multiple of 4; moved here
 /// from the deleted `browser_dom` stateless tools — `media.rs` is the
 /// remaining caller).
