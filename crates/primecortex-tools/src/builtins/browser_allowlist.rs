@@ -33,9 +33,7 @@
 
 use crate::builtins::web_http::is_global_ip;
 use primecortex_types::{PrimeCortexError, Result};
-use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, OnceLock};
 
 /// Env var with comma-separated exact origins (`scheme://host:port`)
 /// the browser may reach despite the private-target SSRF guards,
@@ -264,56 +262,10 @@ fn parse_single_origin(raw: &str) -> Result<PrivateOrigin> {
     })
 }
 
-fn registry() -> &'static Mutex<HashMap<String, Arc<PrivateOriginAllowlist>>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<String, Arc<PrivateOriginAllowlist>>>> =
-        OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Register the private-origin allowlist for one tool session id
-/// (explicit in-process API). Browser sessions launched for that
-/// session id — including the shared live browser a tool call
-/// inherits from it — resolve this list ahead of the env var.
-/// Registration is keyed by session id, so parallel runs with
-/// distinct ids never share state; call
-/// [`clear_browser_private_allowlist`] when the run ends.
-pub fn set_browser_private_allowlist(session_id: &str, allowlist: Arc<PrivateOriginAllowlist>) {
-    let mut map = registry()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    map.insert(session_id.to_owned(), allowlist);
-}
-
-/// Drop the registration made by [`set_browser_private_allowlist`].
-pub fn clear_browser_private_allowlist(session_id: &str) {
-    let mut map = registry()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    map.remove(session_id);
-}
-
-/// The registered allowlist for `session_id`, if any.
-#[must_use]
-pub fn browser_private_allowlist_for(session_id: &str) -> Option<Arc<PrivateOriginAllowlist>> {
-    let map = registry()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    map.get(session_id).cloned()
-}
-
-/// Resolve the allowlist for a browser session/tool context:
-/// the first registration matching any of `session_ids` (in
-/// order), else [`PrivateOriginAllowlist::from_env`].
-pub(crate) fn resolve_browser_allowlist(
-    session_ids: &[&str],
-) -> Result<Arc<PrivateOriginAllowlist>> {
-    for id in session_ids {
-        if let Some(found) = browser_private_allowlist_for(id) {
-            return Ok(found);
-        }
-    }
-    Ok(Arc::new(PrivateOriginAllowlist::from_env()?))
-}
+pub(crate) use super::browser_allowlist_registry::resolve_browser_allowlist;
+pub use super::browser_allowlist_registry::{
+    browser_private_allowlist_for, clear_browser_private_allowlist, set_browser_private_allowlist,
+};
 
 #[cfg(test)]
 #[path = "browser_allowlist_tests.rs"]

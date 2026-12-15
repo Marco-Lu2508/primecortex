@@ -23,6 +23,7 @@
 
 pub mod attachments;
 pub(crate) mod browser_allowlist;
+pub(crate) mod browser_allowlist_registry;
 pub(crate) mod browser_cdp;
 pub(crate) mod browser_cua;
 pub(crate) mod browser_diag;
