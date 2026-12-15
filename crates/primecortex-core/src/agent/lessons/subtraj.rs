@@ -611,13 +611,22 @@ pub(in crate::agent) fn attribute_rendered_lessons(
         }
         return;
     }
-    let task_passed = signal.verified_success();
+    let outcome = if signal.verified_success() {
+        primecortex_memory::InjectionOutcome::Passed
+    } else if signal.explicit_outcome == Some(false) {
+        // LEARN-3: only an explicit checker/eval failure is a
+        // verified failure; a merely unverified turn is neutral and
+        // must never accrue harmful or quarantine the lesson.
+        primecortex_memory::InjectionOutcome::Failed
+    } else {
+        primecortex_memory::InjectionOutcome::Unknown
+    };
     for lesson in rendered {
         let Some(idx) = lesson.sent_at_call else {
             continue;
         };
         let later = &call_log[idx.min(call_log.len())..];
         let followed = lesson_followed(&lesson.text, &lesson.exclude, later);
-        let _ = guard.record_injection(&lesson.id, followed, task_passed);
+        let _ = guard.record_injection_outcome(&lesson.id, followed, outcome);
     }
 }

@@ -217,15 +217,40 @@ pub(in crate::agent) fn lesson_exclude_tokens(primary: &str, scope_glob: &str) -
     out
 }
 
-/// Staleness gate (pc16, Opus Runde 3): true when the path literally
-/// referenced by the lesson's scope glob no longer exists under
-/// `cwd`. The referenced path is the glob's literal prefix before the
-/// first wildcard (`crates/foo/**` → `crates/foo`, an exact file glob
-/// → the file); a global scope (`""`, `"**"`, `"*.rs"`) references no
-/// concrete path and is never stale. Stale lessons are logged
-/// `included = false` and never rendered. Callers skip this check
-/// for `force` lessons (pc25): explicitly forced placebo content
-/// renders even when its literal scope prefix does not exist.
+/// Staleness gate (pc16, Opus Runde 3; LEARN-2 trigger-aware): true
+/// when the path literally referenced by the lesson's scope glob no
+/// longer exists under `cwd` AND the current triggering path does
+/// not itself match the scope. The referenced path is the glob's
+/// literal prefix before the first wildcard (`crates/foo/**` →
+/// `crates/foo`, an exact file glob → the file); a global scope
+/// (`""`, `"**"`, `"*.rs"`) references no concrete path and is never
+/// stale.
+///
+/// LEARN-2: a scope that matches the triggering path (prompt-named
+/// target or first-touch path) is by definition not stale for that
+/// touch — in a fresh workspace the target is precisely what the
+/// task is about to create, so its parent/`output/` dir routinely
+/// does not exist yet. Staleness therefore means "the scope does
+/// not match this touch AND its existing files have gone away",
+/// not "the not-yet-created target doesn't exist". Without a
+/// triggering path (on-failure injection) the plain existence rule
+/// stands. Callers skip this check for `force` lessons (pc25).
+pub(in crate::agent) fn lesson_scope_is_stale_for_trigger(
+    scope_glob: &str,
+    cwd: &str,
+    trigger: Option<&str>,
+) -> bool {
+    if let Some(trigger) = trigger
+        && primecortex_memory::lessons::scope_matches(scope_glob, trigger)
+    {
+        return false;
+    }
+    lesson_scope_is_stale(scope_glob, cwd)
+}
+
+/// [`lesson_scope_is_stale_for_trigger`] without a triggering path:
+/// the plain literal-prefix existence rule (on-failure injection
+/// and other path-less checks).
 pub(in crate::agent) fn lesson_scope_is_stale(scope_glob: &str, cwd: &str) -> bool {
     let glob = scope_glob.trim().replace('\\', "/");
     if glob.is_empty() {
@@ -540,7 +565,9 @@ pub(in crate::agent) fn append_lesson_injections(
             "store:stale".to_owned(),
             false,
         ));
-        state.served_scope_globs.insert(lesson.scope_glob.clone());
+        // LEARN-2: a stale row does NOT mark its scope served — if
+        // the target appears later in the same turn, a subsequent
+        // touch must still be able to render the lesson.
     }
     for lesson in &shadow {
         injection_plan.push((
@@ -655,5 +682,102 @@ pub(in crate::agent) fn append_lesson_injections(
     }
     if !block.is_empty() {
         dynamic_context.push_str(&block);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fresh_cwd(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("pc-learn2-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("fixture cwd");
+        dir
+    }
+
+    // LEARN-2 (transfer): a lesson scoped to `output/**` learned in
+    // an earlier session must NOT be stale-blocked in a fresh
+    // workspace where `output/` does not exist yet, when the
+    // current touch/prompt path is the very target it scopes.
+    #[test]
+    fn fresh_workspace_scope_matching_trigger_is_not_stale() {
+        let dir = fresh_cwd("transfer");
+        let cwd = dir.to_string_lossy().into_owned();
+        assert!(
+            !lesson_scope_is_stale_for_trigger("output/**", &cwd, Some("output/result.txt")),
+            "dir-scoped lesson transfers to the not-yet-created target"
+        );
+        assert!(
+            !lesson_scope_is_stale_for_trigger(
+                "output/result.txt",
+                &cwd,
+                Some("output/result.txt")
+            ),
+            "exact-file lesson transfers to its own file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // LEARN-2 (really stale): when the triggering path does not
+    // match the scope and the scope's literal prefix is gone from
+    // this workspace, the lesson IS stale — with no triggering
+    // path at all (on-failure injection) the existence rule stands.
+    #[test]
+    fn scope_missing_and_unmatched_trigger_is_stale() {
+        let dir = fresh_cwd("stale");
+        let cwd = dir.to_string_lossy().into_owned();
+        assert!(
+            lesson_scope_is_stale_for_trigger("legacy/**", &cwd, Some("src/main.rs")),
+            "unmatched trigger + missing prefix = stale"
+        );
+        assert!(
+            lesson_scope_is_stale_for_trigger("legacy/**", &cwd, None),
+            "no trigger + missing prefix = stale"
+        );
+        // Prefix present again -> not stale even for unmatched paths.
+        std::fs::create_dir_all(dir.join("legacy")).expect("fixture prefix");
+        assert!(
+            !lesson_scope_is_stale_for_trigger("legacy/**", &cwd, Some("src/main.rs")),
+            "existing prefix is not stale"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // LEARN-2: a stale row must not mark its scope served for the
+    // turn — if the file appears mid-turn, a later touch in the
+    // same turn can still render the lesson.
+    #[test]
+    fn stale_row_does_not_mark_scope_served() {
+        let mut lesson = primecortex_memory::Lesson::new(
+            "stale scope advice for widget_check_symbol",
+            primecortex_memory::LessonProvenance::verified("s1".to_owned(), "s1".to_owned(), 1),
+        );
+        lesson.id = "lesson-stale-1".to_owned();
+        lesson.scope_glob = "output/**".to_owned();
+        lesson.probation = false;
+        let mut state = LessonTurnState::default();
+        let mut dynamic = String::new();
+        let mut plan: Vec<InjectionPlanRow> = Vec::new();
+        append_lesson_injections(
+            Vec::new(),
+            Vec::new(),
+            vec![lesson],
+            false,
+            LESSON_SCOPE_HEADER,
+            &mut dynamic,
+            &mut plan,
+            &mut state,
+            None,
+        );
+        assert!(
+            state.served_scope_globs.is_empty(),
+            "stale rows never mark a scope served"
+        );
+        assert!(dynamic.is_empty(), "stale lessons never render");
+        assert!(
+            plan.iter().any(|r| r.3 == "store:stale" && !r.4),
+            "stale row still logged: {plan:?}"
+        );
     }
 }

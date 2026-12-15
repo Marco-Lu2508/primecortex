@@ -724,6 +724,22 @@ fn jaccard(a: &[String], b: &[String]) -> f64 {
     intersection as f64 / union as f64
 }
 
+/// Three-valued turn outcome for injection attribution (LEARN-3):
+/// most turns carry NO verification evidence either way, and an
+/// unverified turn must be neutral — only a verified pass helps and
+/// only a verified failure (explicit checker/eval failure) harms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InjectionOutcome {
+    /// The turn was verified successful (real evidence).
+    Passed,
+    /// The turn was verified failed (explicit checker failure).
+    Failed,
+    /// No verification evidence either way: neutral. Touches only
+    /// `injections`/`last_used_at` — never `helpful`/`harmful`, never
+    /// quarantine.
+    Unknown,
+}
+
 impl MemoryStore {
     /// Insert or replace a lesson. Returns the id of the stored row
     /// (generated when the caller left it empty).
@@ -1001,11 +1017,50 @@ impl MemoryStore {
     ///
     /// Returns the updated lesson. Unknown ids are an honest
     /// [`PrimeCortexError::NotFound`] and change nothing.
+    ///
+    /// LEARN-3: this boolean form is kept for existing callers and
+    /// maps `false` to [`InjectionOutcome::Failed`] (a VERIFIED
+    /// failure). Callers that merely lack verification evidence
+    /// must use [`Self::record_injection_outcome`] with
+    /// [`InjectionOutcome::Unknown`] so an unverified turn never
+    /// reads as harmful.
     pub fn record_injection(
         &self,
         lesson_id: &str,
         followed: bool,
         task_passed: bool,
+    ) -> Result<Lesson> {
+        self.record_injection_outcome(
+            lesson_id,
+            followed,
+            if task_passed {
+                InjectionOutcome::Passed
+            } else {
+                InjectionOutcome::Failed
+            },
+        )
+    }
+
+    /// Record one injection outcome with a three-valued verdict
+    /// (LEARN-3), in a single transaction:
+    ///
+    /// - `injections += 1`, `last_used_at = now` always;
+    /// - `helpful += 1` iff `followed && outcome == Passed`;
+    /// - `harmful += 1` (and quarantine on `verified_outcome`
+    ///   lessons) iff `followed && outcome == Failed` — a verified
+    ///   failure only;
+    /// - `Unknown` (no verification evidence either way) touches
+    ///   ONLY `injections`/`last_used_at`: no helpful, no harmful,
+    ///   no quarantine;
+    /// - probation graduation rule unchanged.
+    ///
+    /// Returns the updated lesson. Unknown ids are an honest
+    /// [`PrimeCortexError::NotFound`] and change nothing.
+    pub fn record_injection_outcome(
+        &self,
+        lesson_id: &str,
+        followed: bool,
+        outcome: InjectionOutcome,
     ) -> Result<Lesson> {
         let now = chrono::Utc::now().timestamp();
         write_tx(self.db_handle(), |tx| {
@@ -1016,9 +1071,12 @@ impl MemoryStore {
             };
             let mut current: Lesson = serde_json::from_slice(&bytes)
                 .map_err(|e| PrimeCortexError::Storage(format!("lesson decode: {e}")))?;
-            current.helpful += i64::from(followed && task_passed);
-            current.harmful += i64::from(followed && !task_passed);
-            if followed && !task_passed && current.provenance.verified_outcome {
+            current.helpful += i64::from(followed && outcome == InjectionOutcome::Passed);
+            current.harmful += i64::from(followed && outcome == InjectionOutcome::Failed);
+            if followed
+                && outcome == InjectionOutcome::Failed
+                && current.provenance.verified_outcome
+            {
                 current.quarantined = true;
             }
             current.injections += 1;
@@ -2155,6 +2213,51 @@ mod tests {
             !sub_after.quarantined,
             "sub_trajectory provenance does not quarantine"
         );
+    }
+
+    // LEARN-3: an UNVERIFIED turn outcome is neutral evidence — a
+    // followed lesson on a turn with no verification signal at all
+    // must not accrue `harmful` and must never quarantine. Only a
+    // verified failure (explicit checker failure) harms.
+    #[test]
+    fn unknown_outcome_is_neutral_never_harmful_or_quarantine() {
+        let store = MemoryStore::in_memory().expect("store");
+        let id = store
+            .upsert_lesson(&lesson("neutral outcome advice", ""))
+            .expect("insert");
+        for _ in 0..3 {
+            let row = store
+                .record_injection_outcome(&id, true, InjectionOutcome::Unknown)
+                .expect("unknown attribution");
+            assert_eq!(row.harmful, 0, "unknown outcome never counts harmful");
+            assert_eq!(row.helpful, 0, "unknown outcome never counts helpful");
+            assert!(!row.quarantined, "unknown outcome never quarantines");
+        }
+        let row = store.get_lesson(&id).expect("get").expect("row");
+        assert_eq!(row.injections, 3, "unknown still records the injection");
+        assert!(
+            store
+                .lessons_for_scope("anything.rs")
+                .expect("scope")
+                .iter()
+                .any(|l| l.id == id),
+            "lesson stays retrievable after unverified turns"
+        );
+        // Verified failure still harms + quarantines (pin via new API).
+        let failed = store
+            .record_injection_outcome(&id, true, InjectionOutcome::Failed)
+            .expect("verified failure attribution");
+        assert_eq!(failed.harmful, 1);
+        assert!(failed.quarantined, "verified failure quarantines");
+        // Verified pass still helps (fresh lesson, no quarantine).
+        let id2 = store
+            .upsert_lesson(&lesson("verified pass advice", ""))
+            .expect("insert 2");
+        let passed = store
+            .record_injection_outcome(&id2, true, InjectionOutcome::Passed)
+            .expect("verified pass attribution");
+        assert_eq!(passed.helpful, 1);
+        assert!(!passed.quarantined);
     }
 
     #[test]

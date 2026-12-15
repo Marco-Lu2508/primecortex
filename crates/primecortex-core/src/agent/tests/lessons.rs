@@ -680,7 +680,12 @@ async fn lesson_on_failure_ignores_read_errors() {
 }
 
 #[tokio::test]
-async fn lesson_stale_scope_logged_not_rendered() {
+async fn lesson_fresh_workspace_matching_touch_renders_despite_missing_prefix() {
+    // LEARN-2 (transfer, was the stale-block test): the touch path
+    // `crates/gone/deep.rs` matches the lesson scope, so the lesson
+    // renders in a fresh workspace even though `crates/gone/` does
+    // not exist yet — the target may be exactly what the task is
+    // about to create.
     let store = Arc::new(crate::session_store::SessionStore::in_memory().expect("session store"));
     let memory = Arc::new(Mutex::new(
         primecortex_memory::MemoryStore::in_memory().expect("memory"),
@@ -725,9 +730,78 @@ async fn lesson_stale_scope_logged_not_rendered() {
         .filter(|r| r.item_id == lesson_id)
         .collect();
     assert!(
+        rows.iter().any(|r| r.included),
+        "scope-matching touch renders despite the missing prefix: {rows:?}"
+    );
+    assert!(
+        !rows.iter().any(|r| r.provenance == "store:stale"),
+        "matching trigger is never stale-logged: {rows:?}"
+    );
+    assert_eq!(
+        stored_lesson(&memory, &lesson_id).injections,
+        21,
+        "rendered lesson is attributed (20 seed + 1)"
+    );
+}
+
+#[tokio::test]
+async fn lesson_genuinely_stale_scope_on_failure_logged_not_rendered() {
+    // LEARN-2 (really stale): on-failure injection has no matching
+    // triggering path, so a lesson whose scope prefix is gone from
+    // this workspace still logs store:stale and never renders.
+    let store = Arc::new(crate::session_store::SessionStore::in_memory().expect("session store"));
+    let memory = Arc::new(Mutex::new(
+        primecortex_memory::MemoryStore::in_memory().expect("memory"),
+    ));
+    let dir = temp_dir("lesson-stale-on-failure");
+    std::fs::create_dir_all(dir.join("crates/foo")).expect("fixture dirs");
+    std::fs::write(dir.join("crates/foo/widget.rs"), "hello widget body").expect("fixture");
+    let lesson_id = seed_lesson(
+        &memory,
+        "STALEERRMARKER widen the unique context when old_string is absent",
+        "crates/gone/**",
+        primecortex_memory::LessonTrigger::OnFailure,
+        Some("old_string not found in crates/foo/widget.rs"),
+        true,
+    );
+    let cfg = AgentConfig {
+        reflections: Some(Arc::clone(&store)),
+        profile_store: Some(Arc::clone(&memory)),
+        ..AgentConfig::default()
+    };
+    let agent = Agent::new(
+        Arc::new(round_scripted(vec![
+            Some(call_req(
+                "c1",
+                "fs.edit",
+                serde_json::json!({
+                    "path": "crates/foo/widget.rs",
+                    "old_string": "ABSENT",
+                    "new_string": "replacement",
+                }),
+            )),
+            None,
+        ])),
+        lesson_registry(),
+        cfg,
+    );
+    let ctx = ToolContext {
+        cwd: dir.to_string_lossy().into_owned(),
+        session_id: "s-lesson-stale-on-failure".into(),
+    };
+    let mut history = Vec::new();
+    agent
+        .run_turn(&mut history, "patch the widget", &ctx)
+        .await
+        .expect("turn");
+    let rows: Vec<_> = lesson_rows(&store, "s-lesson-stale-on-failure")
+        .into_iter()
+        .filter(|r| r.item_id == lesson_id)
+        .collect();
+    assert!(
         rows.iter()
             .any(|r| !r.included && r.provenance == "store:stale"),
-        "stale scope logs included=false reason=stale: {rows:?}"
+        "genuinely stale scope logs included=false reason=stale: {rows:?}"
     );
     assert!(!rows.iter().any(|r| r.included), "stale never renders");
     assert_eq!(
@@ -887,16 +961,18 @@ async fn lesson_force_scope_mismatch_injects_despite_probation_withhold() {
 }
 
 #[tokio::test]
-async fn lesson_force_stale_scope_now_injects_plain_twin_still_stale() {
+async fn lesson_force_and_plain_twins_skip_stale_on_matching_touch() {
     let store = Arc::new(crate::session_store::SessionStore::in_memory().expect("session store"));
     let memory = Arc::new(Mutex::new(
         primecortex_memory::MemoryStore::in_memory().expect("memory"),
     ));
     let dir = temp_dir("lesson-force-stale");
-    // Both lessons scope to the non-existent `crates/gone/**`
-    // (stale prefix) and are graduated, so only the pc25 stale
-    // bypass separates them: force renders, plain logs
-    // `store:stale` and never renders (pilot2: 0 inclusions).
+    // Both lessons scope to the non-existent `crates/gone/**` and
+    // are graduated. LEARN-2: the touch path matches the scope, so
+    // NEITHER twin is stale-blocked in this fresh workspace (the
+    // plain twin transfers now; force semantics are proven
+    // separately on the on-failure path). One renders per scope
+    // event (top-k = 1), so assert the pair-level outcome.
     let force_id = seed_lesson(
         &memory,
         "FORCESTALEMARKER verify widget_check_symbol",
@@ -945,34 +1021,20 @@ async fn lesson_force_stale_scope_now_injects_plain_twin_still_stale() {
         .expect("turn");
     let rows = lesson_rows(&store, "s-lesson-force-stale");
     assert!(
-        rows.iter()
-            .any(|r| { r.item_id == force_id && r.included && r.provenance == "store" }),
-        "force bypasses stale check and logs included provenance store: {rows:?}"
-    );
-    assert!(
-        !rows
-            .iter()
-            .any(|r| r.item_id == force_id && r.provenance == "store:stale"),
-        "force lesson must not log a stale row: {rows:?}"
+        !rows.iter().any(|r| r.provenance == "store:stale"),
+        "matching touch is never stale-blocked in a fresh workspace: {rows:?}"
     );
     assert!(
         rows.iter()
-            .any(|r| { r.item_id == plain_id && !r.included && r.provenance == "store:stale" }),
-        "non-force twin stays stale-blocked: {rows:?}"
+            .any(|r| (r.item_id == force_id || r.item_id == plain_id) && r.included),
+        "one twin renders on the matching touch: {rows:?}"
     );
-    assert!(
-        !rows.iter().any(|r| r.item_id == plain_id && r.included),
-        "stale plain lesson never renders"
-    );
+    let force_injections = stored_lesson(&memory, &force_id).injections;
+    let plain_injections = stored_lesson(&memory, &plain_id).injections;
     assert_eq!(
-        stored_lesson(&memory, &force_id).injections,
-        21,
-        "rendered force lesson earns attribution (20 seed + 1, Wave 4 threshold)"
-    );
-    assert_eq!(
-        stored_lesson(&memory, &plain_id).injections,
-        20,
-        "stale plain lesson is not attributed (seed graduated at 20, Wave 4)"
+        force_injections + plain_injections,
+        41,
+        "exactly one twin attributed (20 seed each + 1 rendered): force={force_injections} plain={plain_injections}"
     );
 }
 
