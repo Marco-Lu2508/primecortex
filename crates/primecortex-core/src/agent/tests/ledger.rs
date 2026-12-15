@@ -675,9 +675,9 @@ async fn streaming_readonly_tool_predispatch_starts_before_stream_done() {
     impl primecortex_tools::Tool for SlowReadTool {
         fn definition(&self) -> primecortex_types::ToolDefinition {
             primecortex_types::ToolDefinition {
-                // Allowlisted speculative name (T7B item 4): the
+                // Idempotent-read speculative name: the
                 // pre-dispatch timing assertion needs a tool the
-                // allowlist admits.
+                // capability gate admits.
                 name: "fs.read".into(),
                 description: "read-only test tool".into(),
                 parameters: serde_json::json!({"type": "object"}),

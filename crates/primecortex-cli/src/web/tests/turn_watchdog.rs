@@ -88,7 +88,7 @@ struct ApprovalWaitRunner;
 impl TurnRunner for ApprovalWaitRunner {
     fn run_turn<'a>(
         &'a self,
-        _session_id: SessionId,
+        session_id: SessionId,
         _history: &'a mut Vec<Message>,
         _text: String,
         events: mpsc::Sender<TurnUiEvent>,
@@ -97,7 +97,7 @@ impl TurnRunner for ApprovalWaitRunner {
         _persist: bool,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<TurnOutcome, String>> + Send + 'a>> {
         Box::pin(async move {
-            let (id, rx) = approvals.register("shell.run");
+            let (id, rx) = approvals.register(&session_id.to_string(), "shell.run");
             let _ = events
                 .send(TurnUiEvent::ApprovalRequested {
                     approval_id: id.clone(),
@@ -107,6 +107,46 @@ impl TurnRunner for ApprovalWaitRunner {
                 .await;
             let _ = rx.await;
             Ok(outcome("after-approval"))
+        })
+    }
+}
+
+/// Two-session runner (W2 item 7): `approval_session` waits for an
+/// approval answer; every other session is silent for 10 s. Used to
+/// prove one session's pending approval does not pause another
+/// session's idle watchdog.
+struct TwoSessionRunner {
+    approval_session: SessionId,
+}
+
+impl TurnRunner for TwoSessionRunner {
+    fn run_turn<'a>(
+        &'a self,
+        session_id: SessionId,
+        _history: &'a mut Vec<Message>,
+        _text: String,
+        events: mpsc::Sender<TurnUiEvent>,
+        approvals: Arc<ApprovalHub>,
+        _cwd: &'a str,
+        _persist: bool,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<TurnOutcome, String>> + Send + 'a>> {
+        let approval_session = self.approval_session;
+        Box::pin(async move {
+            if session_id == approval_session {
+                let (id, rx) = approvals.register(&session_id.to_string(), "shell.run");
+                let _ = events
+                    .send(TurnUiEvent::ApprovalRequested {
+                        approval_id: id.clone(),
+                        tool: "shell.run".to_owned(),
+                        arguments: serde_json::json!({}),
+                    })
+                    .await;
+                let _ = rx.await;
+                Ok(outcome("after-approval"))
+            } else {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok(outcome("late"))
+            }
         })
     }
 }
@@ -274,6 +314,89 @@ async fn turn_watchdog_scenarios() {
         assert!(
             !body.contains("idle"),
             "approval wait must not trip the idle watchdog:\n{body}"
+        );
+        abort.abort();
+    }
+
+    // 4. Two sessions (W2 item 7): session B's pending approval
+    // must NOT pause session A's idle watchdog — A (silent 10 s)
+    // still stops at the 1 s idle window while B waits.
+    {
+        use futures::StreamExt;
+        use std::sync::{Arc as StdArc, Mutex};
+        // Pre-create both session drafts so the runner knows which
+        // id waits for approval; then persist them in the state.
+        let draft_b = Session::new_draft("fake", "m", "/tmp");
+        let draft_a = Session::new_draft("fake", "m", "/tmp");
+        let approval_id_session = draft_b.id;
+        let silent_session = draft_a.id;
+        let state = state_with(Arc::new(TwoSessionRunner {
+            approval_session: approval_id_session,
+        }));
+        state.store.save(&draft_b, &[]).expect("save B");
+        state.store.save(&draft_a, &[]).expect("save A");
+        let (base, abort) = serve(Arc::clone(&state)).await;
+        set_watchdog_envs();
+        // Start B's approval-waiting turn in the background.
+        let b_body = StdArc::new(Mutex::new(String::new()));
+        let b_collected = StdArc::clone(&b_body);
+        let b_client = client.clone();
+        let b_base = base.clone();
+        let b_task = tokio::spawn(async move {
+            let resp = b_client
+                .post(format!("{b_base}/api/sessions/{approval_id_session}/chat"))
+                .json(&serde_json::json!({"text": "go"}))
+                .send()
+                .await
+                .expect("chat B");
+            assert_eq!(resp.status(), 200);
+            let mut stream = resp.bytes_stream();
+            while let Some(Ok(chunk)) = stream.next().await {
+                b_collected
+                    .lock()
+                    .expect("mutex")
+                    .push_str(&String::from_utf8_lossy(&chunk));
+            }
+        });
+        // Wait until B's approval is pending (its SSE approval frame).
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let seen = b_body.lock().expect("mutex").contains("\"approval_id\":\"");
+            if seen || std::time::Instant::now() >= deadline {
+                assert!(seen, "B approval must become pending");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // A's silent turn must idle-stop at ~1 s despite B's wait.
+        let started = std::time::Instant::now();
+        let body_a = chat_and_collect(&client, &base, silent_session).await;
+        clear_watchdog_envs();
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "A must idle-stop early"
+        );
+        assert!(
+            body_a.contains("idle") || body_a.contains("stopped"),
+            "A idle stop expected:\n{body_a}"
+        );
+        // Answer B; its turn finishes cleanly.
+        let aid = {
+            let text = b_body.lock().expect("mutex").clone();
+            let pos = text.find("\"approval_id\":\"").expect("approval id");
+            let rest = &text[pos + "\"approval_id\":\"".len()..];
+            rest.split('"').next().unwrap_or_default().to_owned()
+        };
+        let _ = client
+            .post(format!("{base}/api/sessions/{approval_id_session}/approve"))
+            .json(&serde_json::json!({"approval_id": aid, "approved": true}))
+            .send()
+            .await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), b_task).await;
+        let text_b = b_body.lock().expect("mutex").clone();
+        assert!(
+            text_b.contains("after-approval"),
+            "B must finish after its own approval:\n{text_b}"
         );
         abort.abort();
     }

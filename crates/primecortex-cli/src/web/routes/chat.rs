@@ -220,7 +220,7 @@ pub(crate) async fn chat(
             &cwd,
             true,
         );
-        let result = match run_turn_watched(turn_fut, tap_rx, &approvals).await {
+        let result = match run_turn_watched(turn_fut, tap_rx, &approvals, id).await {
             Ok(outcome) => Ok(outcome),
             Err(TurnWatchdogError::Turn(e)) => Err(e),
             Err(TurnWatchdogError::Stopped(s)) => Err(s.message()),

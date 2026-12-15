@@ -491,7 +491,11 @@ pub(crate) async fn cmd_eval_bench_pilot(
             train_cfg.profile_store = Some(Arc::clone(&memory_store));
             train_cfg.reflections = Some(Arc::clone(&session_store));
             let agent = Agent::new(Arc::clone(&provider), Arc::clone(&tools), train_cfg)
-                .with_observer(recorder.clone());
+                .with_observer(recorder.clone())
+                // Code Mode gate (A3): pilot train turns run inner
+                // codemode calls through guardrails like every
+                // other surface.
+                .with_codemode_gate(session_id.clone());
             let ctx = ToolContext {
                 cwd: root.to_string_lossy().into_owned(),
                 session_id: session_id.clone(),

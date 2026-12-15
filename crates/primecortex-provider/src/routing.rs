@@ -106,8 +106,8 @@ fn default_api_key_env() -> String {
 }
 
 impl ProviderRoute {
-    /// The built-in live worker route: `anthropic/claude-sonnet-4`, reasoning `max`,
-    /// chat-completions wire. The base URL/key come from env at build time
+    /// The built-in live worker route: `anthropic/claude-sonnet-4`, reasoning `high`
+    /// (the AgentConfig effort default), chat-completions wire. The base URL/key come from env at build time
     /// (see [`ProviderRegistry`]); this keeps secrets out of the config file.
     #[must_use]
     pub fn default_worker() -> Self {
@@ -118,7 +118,7 @@ impl ProviderRoute {
             model: "anthropic/claude-sonnet-4".to_owned(),
             api_key_env: default_api_key_env(),
             region: String::new(),
-            reasoning_effort: Some("max".to_owned()),
+            reasoning_effort: Some("high".to_owned()),
         }
     }
 
@@ -236,7 +236,7 @@ impl Default for RoutingConfig {
                 provider: "openai-compatible".to_owned(),
                 model: String::new(),
                 fallbacks: Vec::new(),
-                reasoning_effort: Some("max".to_owned()),
+                reasoning_effort: Some("high".to_owned()),
             },
         );
         Self { providers, roles }
@@ -635,12 +635,12 @@ reasoning_effort = "low"
 "#;
 
     #[test]
-    fn defaults_worker_is_max_and_rest_fall_back_to_it() {
+    fn defaults_worker_is_high_and_rest_fall_back_to_it() {
         let cfg = RoutingConfig::default();
         let worker = cfg.resolve(ModelRole::Worker).expect("worker");
         assert_eq!(worker.model, "anthropic/claude-sonnet-4");
         assert_eq!(worker.wire, WireKind::ChatCompletions);
-        assert_eq!(worker.reasoning_effort.as_deref(), Some("max"));
+        assert_eq!(worker.reasoning_effort.as_deref(), Some("high"));
         for role in [
             ModelRole::Planner,
             ModelRole::Reviewer,

@@ -88,7 +88,7 @@ pub(crate) async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
     // expose the agent (PTY terminal, provider keys, MCP installs)
     // to the network. Refuse to start (exit 2) unless the operator
     // passes the explicit --insecure-no-auth override.
-    let insecure_no_auth = args.iter().any(|a| a == "--insecure-no-auth");
+    let insecure_no_auth = flags.insecure_no_auth;
     if !addr.ip().is_loopback() && !has_auth && !insecure_no_auth {
         eprintln!(
             "REFUSED: primecortex web would bind {addr} (not loopback) with no authentication \

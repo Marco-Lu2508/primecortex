@@ -17,7 +17,7 @@ async function loadSplitCanvas() {
     if (canvasArtifactsCache.length) {
       const latest = canvasArtifactsCache[canvasArtifactsCache.length - 1];
       sel.value = latest.id;
-      if (frame) { frame.srcdoc = latest.html; frame.style.display = "block"; }
+      if (frame) { frame.removeAttribute("srcdoc"); frame.src = `/ui/canvas/${encodeURIComponent(latest.id)}`; frame.style.display = "block"; }
       if (empty) empty.style.display = "none";
     } else {
       if (frame) frame.style.display = "none";
@@ -28,7 +28,8 @@ async function loadSplitCanvas() {
 $("split-canvas-select")?.addEventListener("change", () => {
   const id = $("split-canvas-select")?.value;
   const art = canvasArtifactsCache.find((a) => a.id === id);
-  if (art && $("split-canvas-frame")) $("split-canvas-frame").srcdoc = art.html;
+  const frame = $("split-canvas-frame");
+  if (art && frame) { frame.removeAttribute("srcdoc"); frame.src = `/ui/canvas/${encodeURIComponent(art.id)}`; }
 });
 $("split-canvas-refresh")?.addEventListener("click", loadSplitCanvas);
 

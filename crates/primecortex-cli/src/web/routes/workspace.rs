@@ -28,6 +28,36 @@ pub(crate) async fn upsert_canvas_handler(
     Json(serde_json::json!({ "ok": true, "artifact": art }))
 }
 
+/// Serve one canvas artifact as a standalone document
+/// (`GET /ui/canvas/{id}`) under [`ARTIFACT_CSP`]: the artifact's
+/// inline script/style is allowed only on this route, `sandbox
+/// allow-scripts` keeps it in an opaque origin (no same-origin
+/// access, `connect-src 'none'` blocks `/api`), and the parent
+/// page embeds it with an iframe `sandbox="allow-scripts"` attr.
+/// Served ungated like the other `/ui/*` shell assets (the API
+/// behind the UI stays token-gated); an unknown id is a 404.
+pub(crate) async fn get_canvas_artifact_handler(AxPath(id): AxPath<String>) -> Response {
+    match primecortex_tools::list_canvas_artifacts()
+        .iter()
+        .find(|art| art.id == id)
+    {
+        Some(art) => (
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CONTENT_SECURITY_POLICY, ARTIFACT_CSP),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            art.html.clone(),
+        )
+            .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "unknown canvas artifact"})),
+        )
+            .into_response(),
+    }
+}
+
 pub(crate) async fn workspace_files_handler(
     State(state): State<Arc<WebState>>,
 ) -> Json<serde_json::Value> {

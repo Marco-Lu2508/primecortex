@@ -1,5 +1,6 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { escapeHtml } from "./markdown.js";
+import { ticketedWsUrl } from "./api.js";
 import { $, activeBrowserId, browserWs, setActiveBrowserId, setBrowserWs } from "./state.js";
 
 // ---- Shared Human + Agent Live Browser Controller ----
@@ -28,12 +29,13 @@ function applyBrowserFrame(frame) {
   }
 }
 let browserBlobUrl = null;
-function connectBrowserWs(id) {
+async function connectBrowserWs(id) {
   stopBrowserWs();
   if (!id) return;
   try {
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${proto}//${location.host}/api/browser/ws/${encodeURIComponent(id)}`);
+    // Fresh single-use ticket per (re)connect (api.js helper).
+    const url = await ticketedWsUrl("browser", `/api/browser/ws/${encodeURIComponent(id)}`);
+    const ws = new WebSocket(url);
     ws.binaryType = "arraybuffer";
     setBrowserWs(ws);
     ws.onmessage = (ev) => {

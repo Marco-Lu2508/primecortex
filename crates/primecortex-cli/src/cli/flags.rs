@@ -129,6 +129,10 @@ pub(crate) struct Flags {
     /// `--approve-all` so chat senders cannot silently get tool
     /// execution.
     pub(crate) i_understand_remote_exec: bool,
+    /// Explicit no-auth override for a non-loopback `web` bind
+    /// (`--insecure-no-auth`): the bind guard refuses to start
+    /// without some auth method unless this is set.
+    pub(crate) insecure_no_auth: bool,
 }
 
 pub(crate) fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
@@ -209,6 +213,7 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
             "--help" | "-h" => flags.help = true,
             "--allow-any-sender" => flags.allow_any_sender = true,
             "--i-understand-remote-exec" => flags.i_understand_remote_exec = true,
+            "--insecure-no-auth" => flags.insecure_no_auth = true,
             "--interval" => {
                 i += 1;
                 flags.interval = args.get(i).and_then(|v| v.parse().ok());
@@ -462,6 +467,44 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
         );
     }
     Ok(flags)
+}
+
+/// Remove handler-local flags (and their values) from `args`, for
+/// handing the remainder to [`parse_flags`]. Subcommands that parse
+/// their own extra flags by scanning the raw args (the `sessions`
+/// `--max-depth` precedent) use this so the strict shared parser
+/// never sees flags it does not own — including the `--name=value`
+/// forms. The caller keeps scanning the original slice.
+pub(crate) fn peel_local_flags(
+    args: &[String],
+    value_flags: &[&str],
+    bool_flags: &[&str],
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let bare = arg.strip_prefix("--").unwrap_or(arg.as_str());
+        if bool_flags.contains(&bare) {
+            i += 1;
+            continue;
+        }
+        if value_flags.contains(&bare) {
+            i += 2;
+            continue;
+        }
+        if let Some(name) = arg
+            .strip_prefix("--")
+            .and_then(|rest| rest.split_once('=').map(|(name, _)| name))
+            && (value_flags.contains(&name) || bool_flags.contains(&name))
+        {
+            i += 1;
+            continue;
+        }
+        out.push(arg.clone());
+        i += 1;
+    }
+    out
 }
 
 /// Resolved routing role for this invocation (`--role`, else

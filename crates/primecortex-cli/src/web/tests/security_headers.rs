@@ -55,19 +55,26 @@ async fn security_headers_present_on_responses() {
         .and_then(|v| v.to_str().ok())
         .expect("csp");
     assert!(csp.contains("default-src 'self'"), "csp: {csp}");
+    // Strict global CSP (W2 item 6): no inline scripts, no Google
+    // Fonts origins anywhere in the policy.
+    assert!(csp.contains("script-src 'self';"), "csp: {csp}");
+    let script_src = csp
+        .split("script-src")
+        .nth(1)
+        .and_then(|rest| rest.split(';').next())
+        .expect("script-src directive");
     assert!(
-        csp.contains("script-src 'self' 'unsafe-inline'"),
-        "csp: {csp}"
+        !script_src.contains("unsafe-inline"),
+        "script-src must not allow inline scripts: {csp}"
     );
+    assert!(!csp.contains("fonts.googleapis.com"), "csp: {csp}");
+    assert!(!csp.contains("fonts.gstatic.com"), "csp: {csp}");
     assert!(
         csp.contains("style-src 'self' 'unsafe-inline'"),
         "csp: {csp}"
     );
     assert!(csp.contains("img-src 'self' data: blob:"), "csp: {csp}");
-    assert!(
-        csp.contains("font-src 'self' data: https://fonts.gstatic.com"),
-        "csp: {csp}"
-    );
+    assert!(csp.contains("font-src 'self' data:;"), "csp: {csp}");
     assert!(csp.contains("style-src-elem"), "csp: {csp}");
     assert_eq!(
         h.get("x-content-type-options")
@@ -181,5 +188,117 @@ async fn ws_without_origin_rejected_when_cookie_authenticated() {
         .await
         .expect("ws");
     assert_eq!(resp.status(), 403, "cookie WS without Origin must be 403");
+    abort.abort();
+}
+
+/// W2 item 6: the global CSP is exactly the strict form (host
+/// pinned in connect-src, no inline script, no Google origins).
+#[test]
+fn global_csp_exact_form() {
+    assert_eq!(
+        global_csp("127.0.0.1:8765"),
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+         style-src-elem 'self' 'unsafe-inline'; img-src 'self' data: blob:; \
+         media-src 'self' data: blob:; font-src 'self' data:; \
+         connect-src 'self' ws://127.0.0.1:8765 wss://127.0.0.1:8765; \
+         frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    );
+    assert!(ARTIFACT_CSP.contains("script-src 'unsafe-inline'"));
+    assert!(ARTIFACT_CSP.contains("connect-src 'none'"));
+    assert!(ARTIFACT_CSP.contains("sandbox allow-scripts"));
+    assert!(!ARTIFACT_CSP.contains("allow-same-origin"));
+}
+
+/// W2 item 6: canvas artifacts are served on their own route under
+/// the artifact CSP (not the global one), unknown ids 404, and
+/// the shell carries the global CSP.
+#[tokio::test]
+async fn canvas_artifact_route_serves_artifact_csp() {
+    let (base, abort) = serve(fake_state(None)).await;
+    let client = reqwest::Client::new();
+    let art = primecortex_tools::upsert_canvas_artifact(
+        "CSP Route Probe",
+        "page",
+        "<html><body><script>1</script>probe</body></html>",
+    );
+    let resp = client
+        .get(format!("{base}/ui/canvas/{}", art.id))
+        .send()
+        .await
+        .expect("canvas");
+    assert_eq!(resp.status(), 200);
+    let csp = resp
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .expect("artifact csp")
+        .to_owned();
+    assert_eq!(csp, ARTIFACT_CSP, "handler CSP must survive the middleware");
+    let body = resp.text().await.expect("body");
+    assert!(body.contains("probe"), "artifact html served: {body}");
+
+    let missing = client
+        .get(format!("{base}/ui/canvas/no-such-artifact"))
+        .send()
+        .await
+        .expect("missing");
+    assert_eq!(missing.status(), 404);
+    abort.abort();
+}
+
+/// W2 item 6: self-hosted fonts are served with the woff2 content
+/// type and a long cache; fonts.css + OFL license are served too;
+/// the shell HTML references no Google Fonts origin.
+#[tokio::test]
+async fn self_hosted_fonts_served_with_long_cache() {
+    let (base, abort) = serve(fake_state(None)).await;
+    let client = reqwest::Client::new();
+
+    let font = client
+        .get(format!("{base}/ui/fonts/inter-latin.woff2"))
+        .send()
+        .await
+        .expect("font");
+    assert_eq!(font.status(), 200);
+    assert_eq!(
+        font.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("font/woff2")
+    );
+    assert_eq!(
+        font.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("public, max-age=31536000, immutable")
+    );
+    let bytes = font.bytes().await.expect("font bytes");
+    assert!(bytes.starts_with(b"wOF2"), "woff2 magic");
+
+    let css = client
+        .get(format!("{base}/ui/css/fonts.css"))
+        .send()
+        .await
+        .expect("fonts.css");
+    assert_eq!(css.status(), 200);
+    let css_text = css.text().await.expect("css");
+    assert!(css_text.contains("/ui/fonts/inter-latin.woff2"));
+    assert!(css_text.contains("/ui/fonts/jetbrains-mono-latin.woff2"));
+    assert!(css_text.contains("/ui/fonts/newsreader-latin.woff2"));
+
+    let ofl = client
+        .get(format!("{base}/ui/fonts/OFL.txt"))
+        .send()
+        .await
+        .expect("ofl");
+    assert_eq!(ofl.status(), 200);
+    let ofl_text = ofl.text().await.expect("ofl");
+    assert!(ofl_text.contains("SIL Open Font License"));
+
+    let shell = client.get(format!("{base}/")).send().await.expect("shell");
+    let html = shell.text().await.expect("html");
+    assert!(!html.contains("fonts.googleapis.com"));
+    assert!(!html.contains("fonts.gstatic.com"));
+    assert!(html.contains(r#"href="/ui/css/fonts.css""#));
     abort.abort();
 }

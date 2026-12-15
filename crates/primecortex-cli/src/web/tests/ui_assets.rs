@@ -176,4 +176,25 @@ fn ui_asset_table_matches_ui_tree() {
     for entry in UI_ASSETS {
         assert!(!entry.2.is_empty(), "{} body non-empty", entry.0);
     }
+
+    // Font table (W2 item 6): every file under ui/fonts/ is
+    // served, and every font-table entry has its file.
+    use crate::web::routes::assets::UI_FONT_ASSETS;
+    let fonts_dir = ui_root.join("fonts");
+    let mut font_files: BTreeSet<String> = BTreeSet::new();
+    for entry in std::fs::read_dir(&fonts_dir).unwrap() {
+        let entry = entry.unwrap();
+        font_files.insert(format!(
+            "fonts/{}",
+            entry.file_name().to_string_lossy().into_owned()
+        ));
+    }
+    let font_refs: BTreeSet<String> = UI_FONT_ASSETS.iter().map(|a| a.0.to_owned()).collect();
+    assert_eq!(
+        font_files, font_refs,
+        "font files on disk must match UI_FONT_ASSETS"
+    );
+    for entry in UI_FONT_ASSETS {
+        assert!(!entry.2.is_empty(), "{} body non-empty", entry.0);
+    }
 }

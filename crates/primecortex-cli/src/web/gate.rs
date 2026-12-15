@@ -59,10 +59,12 @@ impl ApprovalMode {
 }
 
 /// Approval hub: gated-tool asks park here until the browser (or a
-/// test) answers via `POST /api/sessions/:id/approve`.
+/// test) answers via `POST /api/sessions/:id/approve`. Each pending
+/// entry remembers its owning session so per-session consumers
+/// (the idle watchdog) do not count other sessions' approvals.
 #[derive(Default)]
 pub struct ApprovalHub {
-    pub(crate) pending: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    pub(crate) pending: Mutex<HashMap<String, (String, oneshot::Sender<bool>)>>,
     pub(crate) mode: std::sync::atomic::AtomicU8,
 }
 
@@ -79,16 +81,21 @@ impl ApprovalHub {
             .store(mode as u8, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Register a pending approval and return its id + receiver.
-    /// The responder is dropped (deny) when nobody answers.
-    pub(crate) fn register(&self, tool: &str) -> (String, oneshot::Receiver<bool>) {
+    /// Register a pending approval for `session_id` and return its
+    /// id + receiver. The responder is dropped (deny) when nobody
+    /// answers.
+    pub(crate) fn register(
+        &self,
+        session_id: &str,
+        tool: &str,
+    ) -> (String, oneshot::Receiver<bool>) {
         let id = format!("{}-{}", tool, uuid::Uuid::new_v4());
         let (tx, rx) = oneshot::channel();
         // try_lock-free path: register() is called from the approver
         // future which already holds no lock; blocking is fine here
         // because the map is only ever held for insert/remove.
         if let Ok(mut map) = self.pending.try_lock() {
-            map.insert(id.clone(), tx);
+            map.insert(id.clone(), (session_id.to_owned(), tx));
         }
         (id, rx)
     }
@@ -99,10 +106,19 @@ impl ApprovalHub {
         self.pending.try_lock().map_or(0, |m| m.len())
     }
 
+    /// Number of approvals waiting for `session_id` specifically:
+    /// other sessions' pending approvals never count here.
+    #[must_use]
+    pub fn pending_count_for_session(&self, session_id: &str) -> usize {
+        self.pending.try_lock().map_or(0, |m| {
+            m.values().filter(|(sid, _)| sid == session_id).count()
+        })
+    }
+
     /// Answer a pending approval. `false` when unknown/expired.
     pub fn answer(&self, approval_id: &str, approved: bool) -> bool {
         let sender = match self.pending.try_lock() {
-            Ok(mut map) => map.remove(approval_id),
+            Ok(mut map) => map.remove(approval_id).map(|(_sid, tx)| tx),
             Err(_) => None,
         };
         match sender {
@@ -119,11 +135,11 @@ pub(crate) struct HubApprover {
 
 #[async_trait::async_trait]
 impl AsyncApprover for HubApprover {
-    async fn approve(&self, _session_id: &str, tool: &str, arguments: &serde_json::Value) -> bool {
+    async fn approve(&self, session_id: &str, tool: &str, arguments: &serde_json::Value) -> bool {
         if self.hub.mode().auto_approves(tool) {
             return true;
         }
-        let (id, rx) = self.hub.register(tool);
+        let (id, rx) = self.hub.register(session_id, tool);
         let _ = self
             .events
             .send(TurnUiEvent::ApprovalRequested {
@@ -168,7 +184,7 @@ pub(crate) async fn token_gate(
     // 1. Single-use scoped WebSocket ticket (minted from an already
     //    authenticated session via POST /api/ws-ticket or /api/live/ticket).
     //    The legacy global `?token=` query credential is gone.
-    if super::ratelimit::consume_ws_ticket(&state, req.uri()) {
+    if super::ratelimit::consume_ws_ticket(&state, req.uri()).await {
         return next.run(req).await;
     }
     // 2. Bearer / X-PrimeCortex-Token header (if PRIMECORTEX_WEB_TOKEN is configured)

@@ -1,5 +1,6 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { escapeHtml } from "./markdown.js";
+import { ticketedWsUrl } from "./api.js";
 import { $, activeTermId, setActiveTermId, setTermHistoryIdx, setTermPollTimer, setTermWs, termHistory, termHistoryIdx, termPollTimer, termWs } from "./state.js";
 import { VT100Screen, appendTermChunk, renderTermOutput, termBuffers, termScreens } from "./terminal-core.js";
 
@@ -17,12 +18,13 @@ function computeTermGridSize() {
 function closeTermWs() {
   if (termWs) { try { termWs.close(); } catch (e) {} setTermWs(null); }
 }
-function connectTermWs(id) {
+async function connectTermWs(id) {
   closeTermWs();
   if (!id) return;
   try {
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${proto}//${location.host}/api/terminal/ws/${encodeURIComponent(id)}`);
+    // Fresh single-use ticket per (re)connect (api.js helper).
+    const url = await ticketedWsUrl("terminal", `/api/terminal/ws/${encodeURIComponent(id)}`);
+    const ws = new WebSocket(url);
     setTermWs(ws);
     ws.onopen = () => {
       const sz = computeTermGridSize();

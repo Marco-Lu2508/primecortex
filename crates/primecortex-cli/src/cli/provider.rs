@@ -222,7 +222,9 @@ pub(crate) fn apply_env_overrides(cfg: &mut RoutingConfig) {
             provider: "openai-compatible".to_owned(),
             model: String::new(),
             fallbacks: Vec::new(),
-            reasoning_effort: Some("max".to_owned()),
+            // Same default as AgentConfig (T7B: "high"), so a
+            // config-seeded worker route and a direct agent agree.
+            reasoning_effort: Some(primecortex_core::AgentConfig::default().reasoning_effort),
         });
     if let Some(model) = env_nonempty("PRIMECORTEX_MODEL") {
         worker.model = model;
@@ -319,4 +321,50 @@ pub(crate) fn pick_side_provider(flags: &Flags) -> Option<Arc<dyn Provider>> {
         return Some(live_provider(&cfg));
     }
     Some(Arc::new(FakeProvider::text_only("ready")))
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use super::apply_env_overrides;
+    use primecortex_provider::routing::RoutingConfig;
+
+    /// The worker route seeded by `apply_env_overrides` carries
+    /// the AgentConfig effort default (`high`), not the old `max`
+    /// seed — route-seeded and direct agents agree.
+    #[test]
+    fn seeded_worker_route_uses_the_agent_config_effort_default() {
+        // Env-isolate the four vars the override reads (save/restore).
+        let keys = [
+            "PRIMECORTEX_MODEL",
+            "PRIMECORTEX_REASONING",
+            "PRIMECORTEX_BASE_URL",
+            "PRIMECORTEX_PROVIDER",
+        ];
+        let saved: Vec<Option<String>> = keys.iter().map(|k| std::env::var(k).ok()).collect();
+        for k in keys {
+            unsafe { std::env::remove_var(k) };
+        }
+        let mut cfg = RoutingConfig::default();
+        // Exercise the seeding branch (no worker route present).
+        cfg.roles.clear();
+        apply_env_overrides(&mut cfg);
+        for (k, v) in keys.iter().zip(saved) {
+            unsafe {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        let worker = cfg.roles.get("worker").expect("seeded worker route");
+        assert_eq!(
+            worker.reasoning_effort.as_deref(),
+            Some(
+                primecortex_core::AgentConfig::default()
+                    .reasoning_effort
+                    .as_str()
+            )
+        );
+        assert_eq!(worker.reasoning_effort.as_deref(), Some("high"));
+    }
 }

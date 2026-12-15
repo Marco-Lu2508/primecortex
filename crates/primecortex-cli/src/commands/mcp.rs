@@ -15,7 +15,11 @@ use super::*;
 pub(crate) async fn cmd_mcp(args: &[String]) -> anyhow::Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("");
     let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
-    let flags = parse_flags(rest)?;
+    // `--direct`/`--deferred` (bool) and `--token`/`--auth` (value)
+    // are mcp-local (scanned from the raw `rest` below); peel them
+    // so the strict shared parser never sees them.
+    let parser_args = peel_local_flags(rest, &["token", "auth"], &["direct", "deferred"]);
+    let flags = parse_flags(&parser_args)?;
     let dir = data_dir(&flags);
 
     match sub {
@@ -197,7 +201,10 @@ pub(crate) async fn cmd_mcp(args: &[String]) -> anyhow::Result<()> {
 pub(crate) fn cmd_github(args: &[String]) -> anyhow::Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("status");
     let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
-    let flags = parse_flags(rest)?;
+    // `--direct` is github-connect-local (scanned from the raw
+    // `rest` below); peel it for the strict shared parser.
+    let parser_args = peel_local_flags(rest, &[], &["direct"]);
+    let flags = parse_flags(&parser_args)?;
     let dir = data_dir(&flags);
     match sub {
         "status" => {

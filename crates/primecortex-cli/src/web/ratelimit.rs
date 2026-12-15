@@ -107,8 +107,10 @@ pub fn ws_ticket_scope_for_path(path: &str) -> Option<&'static str> {
 
 /// Consume (remove) a single-use ticket from a WS upgrade URI.
 /// Returns true only when the ticket exists, is unexpired, and its
-/// scope matches the request path.
-pub(crate) fn consume_ws_ticket(state: &WebState, uri: &axum::http::Uri) -> bool {
+/// scope matches the request path. Awaits the ticket lock: a
+/// `try_lock` failure under contention must never refuse a valid
+/// ticket (single-use and scope checks are unchanged).
+pub(crate) async fn consume_ws_ticket(state: &WebState, uri: &axum::http::Uri) -> bool {
     let Some(scope) = ws_ticket_scope_for_path(uri.path()) else {
         return false;
     };
@@ -120,9 +122,7 @@ pub(crate) fn consume_ws_ticket(state: &WebState, uri: &axum::http::Uri) -> bool
     }) else {
         return false;
     };
-    let Ok(mut guard) = state.ws_tickets.try_lock() else {
-        return false;
-    };
+    let mut guard = state.ws_tickets.lock().await;
     let now = Instant::now();
     guard.retain(|_, t| t.expires_at > now);
     match guard.remove(ticket) {

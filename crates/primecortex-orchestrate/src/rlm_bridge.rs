@@ -89,12 +89,15 @@ impl OrchestratedRlmBridge {
         cfg
     }
 
-    fn new_agent(&self) -> Agent {
+    fn new_agent(&self, session_id: &str) -> Agent {
+        // Code Mode gate (A3): spawned turns run inner
+        // codemode.execute calls through guardrails.
         Agent::new(
             Arc::clone(&self.provider),
             Arc::clone(&self.tools),
             self.turn_cfg(),
         )
+        .with_codemode_gate(session_id.to_owned())
     }
 }
 
@@ -125,7 +128,7 @@ impl RlmSpawnBridge for OrchestratedRlmBridge {
             format!("[Role: {}]\n{}", kind.trim(), task)
         };
         let mut history = Vec::new();
-        let agent = self.new_agent();
+        let agent = self.new_agent(&child_session);
         let out = tokio::time::timeout(
             self.spawn_timeout,
             agent.run_turn(&mut history, prompt, &child_ctx),
@@ -188,7 +191,7 @@ impl RlmSpawnBridge for OrchestratedRlmBridge {
             cwd: ctx.cwd.clone(),
             session_id: state.session_id.clone(),
         };
-        let agent = self.new_agent();
+        let agent = self.new_agent(&state.session_id);
         let out = tokio::time::timeout(
             self.spawn_timeout,
             agent.run_turn(&mut state.history, message.to_owned(), &child_ctx),

@@ -4,7 +4,7 @@ use futures::StreamExt;
 use primecortex_provider::{
     CompletionRequest, ProviderEvent, canonical_finish_reason, malformed_arguments_detail,
 };
-use primecortex_tools::ToolContext;
+use primecortex_tools::{ToolCapabilities, ToolContext};
 use primecortex_types::{ContentPart, Message};
 use tokio_util::sync::CancellationToken;
 
@@ -14,29 +14,23 @@ use std::sync::Arc;
 
 use super::*;
 
-/// Speculative pre-dispatch allowlist (spec T7B item 4): only tools
-/// with a purely local, side-effect-free read may run while the
-/// model is still streaming. Until the capability-based gate from
-/// the trust wave lands, this explicit name list is the boundary —
-/// anything else (browser actions, shell, web egress, MCP,
-/// mutating or approval-gated tools) waits for the full Phase-1
-/// gate evaluation after the stream ends.
-const SPECULATIVE_ALLOWLIST: &[&str] = &[
-    "fs.read",
-    "fs.grep",
-    "fs.ls",
-    "repo.map",
-    "git.status",
-    "git.diff",
-    "git.log",
-    "diff.view",
-    "todo.list",
-];
-
 /// Whether `def` may be speculatively pre-dispatched during
-/// streaming: allowlisted name AND non-mutating AND no approval.
-pub(super) fn speculative_allowed(name: &str, def: &primecortex_types::ToolDefinition) -> bool {
-    !def.mutates && !def.requires_approval && SPECULATIVE_ALLOWLIST.contains(&name)
+/// streaming: the tool's capabilities mark it a local idempotent
+/// read (no egress, not interactive), AND the definition itself
+/// is non-mutating and needs no approval. The capability comes
+/// from the registry (the tool's own override when present, else
+/// derived from the definition), so a new read tool is eligible
+/// by marking its capability — no name list to maintain here.
+/// Hooks/guardrails/trifecta still gate the actual dispatch.
+pub(super) fn speculative_allowed(
+    def: &primecortex_types::ToolDefinition,
+    caps: ToolCapabilities,
+) -> bool {
+    !def.mutates
+        && !def.requires_approval
+        && caps.idempotent_read
+        && !caps.egress
+        && !caps.interactive
 }
 
 impl Agent {
@@ -517,9 +511,18 @@ impl Agent {
                                     *entry
                                 };
                                 let def = defs.iter().find(|d| d.name == call.name);
+                                // Capability (registry override, else
+                                // derived from the definition) decides
+                                // speculative eligibility — no name list.
+                                let caps = def.as_ref().map(|d| {
+                                    self.tools.capabilities(&call.name).unwrap_or_else(|| {
+                                        ToolCapabilities::derive_from_definition(d)
+                                    })
+                                });
                                 if lc < LOOP_GUARD_NUDGE_AT
                                     && let Some(d) = def
-                                    && speculative_allowed(&call.name, d)
+                                    && let Some(caps) = caps
+                                    && speculative_allowed(d, caps)
                                 {
                                     let hv = self
                                         .hooks

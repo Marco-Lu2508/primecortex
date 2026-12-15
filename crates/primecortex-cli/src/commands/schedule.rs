@@ -254,7 +254,10 @@ pub(crate) async fn cmd_goal(args: &[String]) -> anyhow::Result<()> {
             });
             let agent = Agent::new(provider, tools, cfg)
                 .with_sink(sink)
-                .with_approver(approver_for(flags.approve_all, flags.deny_gated));
+                .with_approver(approver_for(flags.approve_all, flags.deny_gated))
+                // Code Mode gate (A3): attached after the approver so
+                // inner codemode.execute calls run through it.
+                .with_codemode_gate(session.id.to_string());
             let ctx = ToolContext {
                 cwd: cwd.clone(),
                 session_id: session.id.to_string(),
