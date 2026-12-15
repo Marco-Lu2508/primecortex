@@ -895,7 +895,6 @@ fn token_overlap(a: &str, b: &str) -> usize {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use primecortex_provider::fake::FakeProvider;
     use primecortex_provider::{CompletionRequest, Provider, ProviderEvent};
     use primecortex_types::Result as ProviderResult;
     use std::sync::Mutex;
