@@ -473,15 +473,33 @@ pub(super) async fn set_theme_handler(
     })))
 }
 
-/// `POST /api/settings/reset` — restore factory defaults cleanly.
+/// `POST /api/settings/reset` — restore factory defaults cleanly,
+/// live and persisted (WEB-12): the approval mode returns to
+/// `ask` in the hub AND in `approval-mode.txt`, and the proactive
+/// config returns to its defaults, matching `set_settings_handler`.
 pub(super) async fn reset_settings_handler(
     State(state): State<Arc<WebState>>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let def = AppSettings::default();
+    let mode = ApprovalMode::from_str_lossy(&def.approval_mode);
+    state.approvals.set_mode(mode);
+    let _ = state.proactive.update_config(
+        Some(def.proactive_enabled),
+        Some(def.proactive_interval_secs),
+        Some(def.proactive_daily_token_budget),
+        None,
+    );
+    super::security::audit_web_event(
+        &state,
+        "settings_reset",
+        "-",
+        "factory defaults restored via settings reset",
+    );
     if let Some(dir) = state.data_dir.as_deref() {
         def.save(dir)
             .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
         let _ = def.to_media_config().save(dir);
+        let _ = std::fs::write(dir.join("approval-mode.txt"), mode.as_str());
     }
     Ok(Json(serde_json::json!({
         "ok": true,

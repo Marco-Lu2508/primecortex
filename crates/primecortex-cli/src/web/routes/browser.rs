@@ -33,6 +33,18 @@ pub(crate) const fn default_bh() -> u32 {
     800
 }
 
+/// A browser session id is a single safe path segment (WEB-8):
+/// 1–64 chars of `[A-Za-z0-9_-]`. Anything else (dots, slashes,
+/// spaces) could aim the Chromium profile dir outside
+/// `<data_dir>/browser-profile/`.
+pub(crate) fn valid_browser_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 pub(crate) async fn open_browser_session_handler(
     State(state): State<Arc<WebState>>,
     Json(body): Json<OpenBrowserBody>,
@@ -41,7 +53,23 @@ pub(crate) async fn open_browser_session_handler(
         .id
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "shared".to_owned());
-    let profile_dir = web_data_dir(&state).join("browser-profile").join(&id);
+    if !valid_browser_session_id(&id) {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            "invalid browser session id (use 1-64 letters, digits, '_' or '-')",
+        ));
+    }
+    let profile_base = web_data_dir(&state).join("browser-profile");
+    let profile_dir = profile_base.join(&id);
+    // Defence in depth: the validated single segment already
+    // guarantees this, but never hand Chromium a profile path
+    // outside the profile base.
+    if profile_dir.parent() != Some(profile_base.as_path()) {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            "invalid browser session id (profile path escapes the browser-profile dir)",
+        ));
+    }
     let info = primecortex_tools::web_browser_open(
         &id,
         body.url.as_deref(),
@@ -411,4 +439,23 @@ pub(crate) async fn close_browser_tab_handler(
         .await
         .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
     Ok(Json(serde_json::json!({ "ok": true, "tabs": tabs })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WEB-8: only single-segment ids may name a profile dir.
+    #[test]
+    fn browser_session_id_validation() {
+        assert!(valid_browser_session_id("shared"));
+        assert!(valid_browser_session_id("session-1_a"));
+        assert!(valid_browser_session_id(&"x".repeat(64)));
+        assert!(!valid_browser_session_id(""));
+        assert!(!valid_browser_session_id("../../x"));
+        assert!(!valid_browser_session_id("a/b"));
+        assert!(!valid_browser_session_id(".."));
+        assert!(!valid_browser_session_id("with space"));
+        assert!(!valid_browser_session_id(&"x".repeat(65)));
+    }
 }

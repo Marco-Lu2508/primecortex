@@ -89,6 +89,20 @@ pub(crate) async fn discover_provider_models_handler(
             ));
         };
 
+    // WEB-10 (connect time): never send the stored API key to a
+    // base_url whose host resolves to a non-public address.
+    if !base_url.trim().is_empty() {
+        let candidate =
+            if base_url.trim().starts_with("http://") || base_url.trim().starts_with("https://") {
+                base_url.trim().to_owned()
+            } else {
+                format!("https://{}", base_url.trim())
+            };
+        super::security::validate_provider_base_url_resolved(&candidate)
+            .await
+            .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e))?;
+    }
+
     let discovered_infos = match wire {
         WireKind::AzureFoundry => {
             let prov = primecortex_provider::azure_foundry::AzureFoundryProvider::new(

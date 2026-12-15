@@ -6,6 +6,12 @@ use serde::Deserialize;
 
 /// Env var with the comma-separated numeric chat-id allowlist.
 pub const ALLOWED_CHAT_IDS_ENV: &str = "PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS";
+/// Env var with the optional comma-separated numeric user-id
+/// allowlist (WEB-3). When set, every message's sender (`from_id`)
+/// must be listed — in addition to the chat allowlist. When unset,
+/// only private (1:1) chats are authorized by chat id alone;
+/// group/channel chats are refused.
+pub const ALLOWED_USER_IDS_ENV: &str = "PRIMECORTEX_TELEGRAM_ALLOWED_USER_IDS";
 /// Env var with the bot token (never a CLI arg, file or log line).
 pub const BOT_TOKEN_ENV: &str = "PRIMECORTEX_TELEGRAM_BOT_TOKEN";
 /// Env var with the Telegram Bot API base URL.
@@ -84,6 +90,55 @@ pub fn parse_allowlist_entries(raw: &str) -> Result<Vec<i64>, String> {
 #[must_use]
 pub fn is_allowed(allowlist: &[i64], chat_id: i64) -> bool {
     allowlist.contains(&chat_id)
+}
+
+/// Parse the optional user-id allowlist from its raw env value.
+/// Unset/empty means "no user allowlist" (see [`user_allowed`]);
+/// a `*` entry or a non-numeric entry is an error naming the
+/// variable (there is no any-sender mode for Telegram users).
+pub fn parse_user_allowlist(raw: Option<&str>) -> Result<Vec<i64>, String> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    if raw.split(',').any(|p| p.trim() == "*") {
+        return Err(format!(
+            "{ALLOWED_USER_IDS_ENV}: '*' rejected — Telegram requires explicit numeric user ids (no any-sender mode)"
+        ));
+    }
+    let mut ids = Vec::new();
+    for part in raw.split(',') {
+        let entry = part.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let id: i64 = entry
+            .parse()
+            .map_err(|_| format!("{ALLOWED_USER_IDS_ENV}: {entry:?} is not a numeric user id"))?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+/// User-level authorization for one message (WEB-3), in addition
+/// to the chat allowlist check:
+///
+/// - user allowlist set: `from_id` must be listed (a missing
+///   sender id is refused);
+/// - user allowlist empty: private chats (positive chat id — the
+///   chat id IS the user's) keep chat-id authorization, while
+///   group/channel chats (negative chat id) are refused: a chat
+///   entry there would otherwise authorize every group member.
+#[must_use]
+pub fn user_allowed(user_allowlist: &[i64], chat_id: i64, from_id: Option<i64>) -> bool {
+    if !user_allowlist.is_empty() {
+        return from_id.is_some_and(|id| user_allowlist.contains(&id));
+    }
+    chat_id > 0
 }
 
 /// Read the bot token from the environment. The token is never
@@ -412,6 +467,38 @@ mod tests {
         assert_eq!(msgs[0].text, "hi");
         assert_eq!(msgs[1].chat_id, -456);
         assert!(parse_updates("not json").is_err());
+    }
+
+    #[test]
+    fn user_allowlist_parsing_and_authorization() {
+        // Unset/empty = no user allowlist (not an error).
+        assert_eq!(
+            parse_user_allowlist(None).expect("unset"),
+            Vec::<i64>::new()
+        );
+        assert_eq!(
+            parse_user_allowlist(Some("  ")).expect("empty"),
+            Vec::<i64>::new()
+        );
+        assert_eq!(
+            parse_user_allowlist(Some("42, 7,42")).expect("parse"),
+            vec![42, 7]
+        );
+        assert!(parse_user_allowlist(Some("*")).is_err());
+        assert!(parse_user_allowlist(Some("42,abc")).is_err());
+        let err = parse_user_allowlist(Some("abc")).expect_err("garbage must fail");
+        assert!(err.contains(ALLOWED_USER_IDS_ENV), "{err}");
+
+        // User list set: from_id must be listed (missing = refused).
+        assert!(user_allowed(&[42], -100, Some(42)));
+        assert!(!user_allowed(&[42], -100, Some(999)));
+        assert!(!user_allowed(&[42], -100, None));
+        assert!(user_allowed(&[42], 42, Some(42)));
+        assert!(!user_allowed(&[42], 42, Some(999)));
+        // No user list: private chats pass on chat id, groups refused.
+        assert!(user_allowed(&[], 42, Some(42)));
+        assert!(user_allowed(&[], 42, None));
+        assert!(!user_allowed(&[], -100, Some(42)));
     }
 
     #[test]

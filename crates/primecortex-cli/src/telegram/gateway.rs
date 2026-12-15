@@ -9,8 +9,8 @@
 
 use super::client::{TelegramClient, backoff_for, is_retryable};
 use super::types::{
-    Command, HELP_TEXT, IncomingMessage, NOT_AUTHORIZED_TEXT, OFFSET_FILE_NAME, chunk_for_telegram,
-    classify_message, is_allowed, load_offset, store_offset,
+    Command, HELP_TEXT, IncomingMessage, OFFSET_FILE_NAME, chunk_for_telegram, classify_message,
+    is_allowed, load_offset, store_offset, user_allowed,
 };
 use crate::gateways::GatewayLimits;
 use primecortex_types::{Message, Session};
@@ -34,6 +34,24 @@ pub trait TurnDriver: Send + Sync {
     /// Drop the chat's session/history (`/new`). Production rebuilds
     /// the agent against a fresh session on the next turn.
     async fn reset_session(&self, chat_id: i64);
+
+    /// Per-user variant for group chats (WEB-3): `user_id` is the
+    /// sender in a group/channel chat (`None` in private chats).
+    /// Defaults to the per-chat methods for drivers without
+    /// per-user sessions.
+    async fn run_turn_for(
+        &self,
+        chat_id: i64,
+        _user_id: Option<i64>,
+        prompt: &str,
+    ) -> Result<String, String> {
+        self.run_turn(chat_id, prompt).await
+    }
+
+    /// Per-user `/new` (WEB-3). Defaults to [`Self::reset_session`].
+    async fn reset_session_for(&self, chat_id: i64, _user_id: Option<i64>) {
+        self.reset_session(chat_id).await
+    }
 }
 
 /// Static gateway configuration (token-free: the client owns it).
@@ -41,6 +59,10 @@ pub trait TurnDriver: Send + Sync {
 pub struct GatewayConfig {
     /// Numeric chat ids allowed to run turns.
     pub allowlist: Vec<i64>,
+    /// Numeric user ids allowed to send (WEB-3; empty = see
+    /// [`user_allowed`] — private chats pass on chat id alone,
+    /// groups are refused).
+    pub user_allowlist: Vec<i64>,
     /// Data dir holding the offset file (and, in production, the
     /// session store).
     pub data_dir: PathBuf,
@@ -65,6 +87,7 @@ impl GatewayConfig {
     pub fn new(allowlist: Vec<i64>, data_dir: PathBuf) -> Self {
         Self {
             allowlist,
+            user_allowlist: Vec::new(),
             data_dir,
             poll_timeout_secs: super::types::POLL_TIMEOUT_SECS,
             idle_pause: Duration::from_millis(200),
@@ -82,26 +105,41 @@ impl GatewayConfig {
 }
 
 /// Per-chat conversation state kept by the gateway loop: the agent
-/// history handed to the driver on every turn.
+/// history handed to the driver on every turn. Keyed by
+/// `(chat_id, user_id)` — the user component is `Some` only in
+/// group/channel chats, so allowlisted group members each get
+/// their own session/history (WEB-3); private chats key on the
+/// chat alone.
 #[derive(Debug, Default)]
 pub struct GatewayState {
-    histories: HashMap<i64, Vec<Message>>,
+    histories: HashMap<(i64, Option<i64>), Vec<Message>>,
 }
 
 impl GatewayState {
     /// History for `chat_id` (created empty on first use).
     #[must_use]
     pub fn history_mut(&mut self, chat_id: i64) -> &mut Vec<Message> {
-        self.histories.entry(chat_id).or_default()
+        self.history_mut_for((chat_id, None))
+    }
+
+    /// History for a `(chat, user)` session key.
+    #[must_use]
+    pub fn history_mut_for(&mut self, key: (i64, Option<i64>)) -> &mut Vec<Message> {
+        self.histories.entry(key).or_default()
     }
 
     /// Trim one chat's history to `max_messages` (0 = unbounded),
     /// dropping the oldest messages from the front.
     pub fn trim_history(&mut self, chat_id: i64, max_messages: usize) {
+        self.trim_history_for((chat_id, None), max_messages);
+    }
+
+    /// Trim one `(chat, user)` history to `max_messages`.
+    pub fn trim_history_for(&mut self, key: (i64, Option<i64>), max_messages: usize) {
         if max_messages == 0 {
             return;
         }
-        if let Some(history) = self.histories.get_mut(&chat_id)
+        if let Some(history) = self.histories.get_mut(&key)
             && history.len() > max_messages
         {
             let drop = history.len() - max_messages;
@@ -111,13 +149,24 @@ impl GatewayState {
 
     /// Drop one chat's history (`/new`); other chats keep theirs.
     pub fn reset(&mut self, chat_id: i64) {
-        self.histories.remove(&chat_id);
+        self.histories.remove(&(chat_id, None));
+    }
+
+    /// Drop one `(chat, user)` history (`/new` in a group).
+    pub fn reset_for(&mut self, key: (i64, Option<i64>)) {
+        self.histories.remove(&key);
     }
 
     /// Whether a history exists for `chat_id` (test observability).
     #[must_use]
     pub fn has_history(&self, chat_id: i64) -> bool {
-        self.histories.contains_key(&chat_id)
+        self.histories.contains_key(&(chat_id, None))
+    }
+
+    /// Whether a history exists for a `(chat, user)` key.
+    #[must_use]
+    pub fn has_history_for(&self, key: (i64, Option<i64>)) -> bool {
+        self.histories.contains_key(&key)
     }
 }
 
@@ -127,8 +176,8 @@ impl GatewayState {
 pub enum Handled {
     /// Message had no usable text: offset advanced, nothing sent.
     Ignored,
-    /// Chat not on the allowlist: at most the short refusal was sent,
-    /// **no turn was started**.
+    /// Chat not on the allowlist (or sender not authorized,
+    /// WEB-3): silently dropped (WEB-15), **no turn was started**.
     Unauthorized,
     /// `/help` or `/start`: help text sent, no turn.
     Help,
@@ -155,9 +204,13 @@ pub async fn handle_message(
     driver: &Arc<dyn TurnDriver>,
     state: &mut GatewayState,
 ) -> Handled {
-    if !is_allowed(&cfg.allowlist, msg.chat_id) {
-        // No turn, ever. One short refusal is the most we ever send.
-        let _ = client.send_message(msg.chat_id, NOT_AUTHORIZED_TEXT).await;
+    // WEB-3 + WEB-15: chat allowlist AND user authorization must
+    // pass; unauthorized messages are dropped silently (no reply —
+    // strangers must not burn send quota or learn the bot lives).
+    let user_key = if msg.chat_id < 0 { msg.from_id } else { None };
+    if !is_allowed(&cfg.allowlist, msg.chat_id)
+        || !user_allowed(&cfg.user_allowlist, msg.chat_id, msg.from_id)
+    {
         return Handled::Unauthorized;
     }
     match classify_message(&msg.text) {
@@ -167,20 +220,24 @@ pub async fn handle_message(
             Handled::Help
         }
         Command::New => {
-            state.reset(msg.chat_id);
-            driver.reset_session(msg.chat_id).await;
+            state.reset_for((msg.chat_id, user_key));
+            driver.reset_session_for(msg.chat_id, user_key).await;
             send_text(client, msg.chat_id, "New session started.").await;
             Handled::NewSession
         }
         Command::Turn(prompt) => {
-            state.trim_history(msg.chat_id, cfg.max_history_messages);
-            let Some(_permit) = cfg.limits.try_admit(&msg.chat_id.to_string()).await else {
+            state.trim_history_for((msg.chat_id, user_key), cfg.max_history_messages);
+            let rate_key = match user_key {
+                Some(uid) => format!("{}:{uid}", msg.chat_id),
+                None => msg.chat_id.to_string(),
+            };
+            let Some(_permit) = cfg.limits.try_admit(&rate_key).await else {
                 send_text(client, msg.chat_id, "rate limited — try again shortly.").await;
                 return Handled::Failed {
                     message: "rate limited".to_owned(),
                 };
             };
-            match driver.run_turn(msg.chat_id, &prompt).await {
+            match driver.run_turn_for(msg.chat_id, user_key, &prompt).await {
                 Ok(text) => {
                     let reply = if text.trim().is_empty() {
                         "(the turn produced no text)".to_owned()
@@ -309,9 +366,11 @@ pub async fn run_gateway(
 /// binary's `build_agent` does exactly that, like `run`/`repl`).
 pub struct AgentDriver {
     build: Box<dyn Fn(Session) -> primecortex_core::Agent + Send + Sync>,
-    new_session: Box<dyn Fn() -> Session + Send + Sync>,
+    new_session: Box<dyn Fn() -> Session + Send + Sync + 'static>,
     cwd: String,
-    chats: Mutex<HashMap<i64, ChatSlot>>,
+    /// Per-(chat, user) slots (WEB-3): group members each get their
+    /// own agent/session/history; private chats key on `(chat, None)`.
+    chats: Mutex<HashMap<(i64, Option<i64>), ChatSlot>>,
     max_history_messages: usize,
 }
 
@@ -359,8 +418,17 @@ impl AgentDriver {
 #[async_trait::async_trait]
 impl TurnDriver for AgentDriver {
     async fn run_turn(&self, chat_id: i64, prompt: &str) -> Result<String, String> {
+        self.run_turn_for(chat_id, None, prompt).await
+    }
+
+    async fn run_turn_for(
+        &self,
+        chat_id: i64,
+        user_id: Option<i64>,
+        prompt: &str,
+    ) -> Result<String, String> {
         let mut chats = self.chats.lock().await;
-        let slot = match chats.entry(chat_id) {
+        let slot = match chats.entry((chat_id, user_id)) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let session = (self.new_session)();
@@ -393,10 +461,16 @@ impl TurnDriver for AgentDriver {
     }
 
     async fn reset_session(&self, chat_id: i64) {
-        // Drop the slot: the next turn builds a fresh session/agent
-        // (and the old session row stays persisted in the store,
-        // exactly like repl's `/new` semantics).
-        self.chats.lock().await.remove(&chat_id);
+        self.reset_session_for(chat_id, None).await
+    }
+
+    async fn reset_session_for(&self, chat_id: i64, user_id: Option<i64>) {
+        // Drop only this (chat, user) slot: the next turn builds a
+        // fresh session/agent (and the old session row stays
+        // persisted in the store, exactly like repl's `/new`
+        // semantics). In a group this no longer drops other
+        // members' sessions (WEB-3).
+        self.chats.lock().await.remove(&(chat_id, user_id));
     }
 }
 

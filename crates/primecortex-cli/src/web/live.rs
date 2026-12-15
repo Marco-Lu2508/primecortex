@@ -190,6 +190,58 @@ enum BrowserLiveCommand {
     Stop,
 }
 
+/// Return `raw` only when it is a loopback-only WebSocket URL with
+/// no userinfo (WEB-2): the authority is parsed and its host must
+/// be exactly `127.0.0.1`, `localhost`, or `[::1]` (with an
+/// optional numeric port). A prefix check is not enough —
+/// `ws://127.0.0.1:9@attacker.example/` *starts* like loopback but
+/// its host is the attacker's, and the connector would send the
+/// server's Authorization header there.
+fn safe_loopback_ws_override(raw: &str) -> Option<String> {
+    let url = raw.trim();
+    let authority = url.strip_prefix("ws://")?.split('/').next()?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let after = &rest[end + 1..];
+        let port = match after.strip_prefix(':') {
+            Some(p) => Some(p),
+            None if after.is_empty() => None,
+            None => return None,
+        };
+        (&rest[..end], port)
+    } else {
+        if authority.matches(':').count() > 1 {
+            return None;
+        }
+        match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+    if let Some(port) = port
+        && port.parse::<u16>().is_err()
+    {
+        return None;
+    }
+    if ["127.0.0.1", "localhost", "::1"]
+        .iter()
+        .any(|allowed| host.eq_ignore_ascii_case(allowed))
+    {
+        Some(url.to_owned())
+    } else {
+        None
+    }
+}
+
 async fn handle_live_ws(
     state: Arc<WebState>,
     socket: WebSocket,
@@ -304,9 +356,10 @@ async fn handle_live_ws(
         )
         .to_owned();
 
-    // Only allow loopback ws_url_override in debug/tests (never let untrusted clients redirect auth headers).
-    let safe_override = ws_url_override
-        .filter(|u| u.starts_with("ws://127.0.0.1:") || u.starts_with("ws://localhost:"));
+    // Only allow a parsed loopback ws_url_override in debug/tests
+    // (never let untrusted clients redirect auth headers — the
+    // authority must parse to a loopback host with no userinfo).
+    let safe_override = ws_url_override.and_then(|u| safe_loopback_ws_override(&u));
 
     let cfg = GeminiLiveConfig {
         backend: live_backend,
@@ -931,5 +984,33 @@ mod tests {
         assert!(cfg["voices"].as_array().is_some_and(|a| !a.is_empty()));
 
         srv.abort();
+    }
+
+    /// WEB-2: the loopback `ws_url_override` guard must parse the
+    /// authority, not prefix-match: userinfo smuggling
+    /// (`ws://127.0.0.1:9@evil.example/`) must be refused.
+    #[test]
+    fn loopback_ws_override_rejects_userinfo_smuggling() {
+        for bad in [
+            "ws://127.0.0.1:9000@evil.example/x",
+            "ws://localhost:9000@evil.example/x",
+            "ws://127.0.0.1.evil.example/x",
+            "wss://127.0.0.1:9000/x",
+            "ws://evil.example:9000/x",
+            "ws://[::1]@evil.example/x",
+        ] {
+            assert_eq!(safe_loopback_ws_override(bad), None, "{bad}");
+        }
+        for good in [
+            "ws://127.0.0.1:9000/x",
+            "ws://localhost:9000/x",
+            "ws://[::1]:9000/x",
+        ] {
+            assert_eq!(
+                safe_loopback_ws_override(good),
+                Some(good.to_owned()),
+                "{good}"
+            );
+        }
     }
 }

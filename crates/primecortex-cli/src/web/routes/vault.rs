@@ -17,29 +17,59 @@ pub(crate) struct WebA2aExecutor {
 #[async_trait::async_trait]
 impl primecortex_a2a::A2aTaskExecutor for WebA2aExecutor {
     async fn execute(&self, _task_id: &str, prompt: &str) -> primecortex_types::Result<String> {
+        // WEB-6: same bounds as the OpenAI-compat surface —
+        // concurrency cap, timed approval deny, watchdog.
+        let _permit = self
+            .state
+            .stateless_turn_semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                primecortex_types::PrimeCortexError::Tool(
+                    "too many concurrent stateless turns".into(),
+                )
+            })?;
         let mut history = Vec::new();
-        let (tx, mut rx) = mpsc::channel(64);
+        let approvals = ephemeral_approvals(&self.state);
+        let (tx, mut rx) = mpsc::channel::<TurnUiEvent>(64);
+        let (collect_tx, mut collect_rx) = mpsc::channel::<TurnUiEvent>(64);
+        let (tap_tx, tap_rx) = mpsc::channel::<TurnUiEvent>(64);
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                let _ = tap_tx.try_send(ev.clone());
+                let _ = collect_tx.send(ev).await;
+            }
+        });
         let sid = SessionId::new_v4();
         let runner = Arc::clone(&self.state.runner);
-        let approvals = Arc::clone(&self.state.approvals);
         let cwd = self.state.cwd.clone();
         let prompt_s = prompt.to_owned();
         let collect_handle = tokio::spawn(async move {
             let mut text = String::new();
-            while let Some(ev) = rx.recv().await {
+            while let Some(ev) = collect_rx.recv().await {
                 if let TurnUiEvent::TextDelta(t) = ev {
                     text.push_str(&t);
                 }
             }
             text
         });
-        let res = runner
-            .run_turn(sid, &mut history, prompt_s, tx, approvals, &cwd, false)
-            .await;
+        let turn_fut = runner.run_turn(
+            sid,
+            &mut history,
+            prompt_s,
+            tx,
+            Arc::clone(&approvals),
+            &cwd,
+            false,
+        );
+        let res = run_turn_watched(turn_fut, tap_rx, &approvals, sid).await;
         let streamed = collect_handle.await.unwrap_or_default();
         match res {
             Ok(_) => Ok(streamed),
-            Err(e) => Err(primecortex_types::PrimeCortexError::Tool(e)),
+            Err(TurnWatchdogError::Turn(e)) => Err(primecortex_types::PrimeCortexError::Tool(e)),
+            Err(TurnWatchdogError::Stopped(s)) => {
+                Err(primecortex_types::PrimeCortexError::Tool(s.message()))
+            }
         }
     }
 }

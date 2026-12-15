@@ -134,31 +134,74 @@ pub(crate) struct TeamKnowledgePostBody {
 
 pub(crate) async fn team_knowledge_post_handler(
     State(state): State<Arc<WebState>>,
+    peer: PeerAddr,
     headers: axum::http::HeaderMap,
     Json(req): Json<TeamKnowledgePostBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let ts = get_team_store(&state)?;
-    let identity = check_team_auth(&ts, &headers)?;
+    // Bearer identity first (peer ingest + bound-author forcing);
+    // the single-entry local publish additionally accepts an
+    // already-authenticated web session (WEB-14) below.
+    let bearer = check_team_auth(&ts, &headers);
     let my_node = ts.status().node_id;
     let accepted = if let Some(batch) = req.entries {
         // Authenticated ingest: a bound per-peer identity rejects
         // entries authored by anyone else (hash recomputed inside).
+        // The batch path always requires the team bearer (never a
+        // web session): it is the peer-sync surface.
+        let identity = bearer?;
         ts.ingest_entries_as(&batch, Some(&identity))
             .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?
     } else if let (Some(title), Some(body)) = (req.title, req.body) {
-        // Title/body ingress is bound to the authenticated peer
-        // identity: a caller-supplied `author` cannot spoof another
-        // teammate (bound identities pin author/node).
-        let entry = ts
-            .publish_local_as(
-                &title,
-                req.topic.as_deref().unwrap_or("infra"),
-                &body,
-                req.tags.unwrap_or_default(),
-                req.author.as_deref(),
-                Some(&identity),
-            )
-            .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+        let topic = req.topic.as_deref().unwrap_or("infra").to_owned();
+        let tags = req.tags.unwrap_or_default();
+        // Vault-side binding (EXT-3): every publish goes through
+        // `publish_local_as`, so a bound per-peer identity pins
+        // author/node in the vault layer itself. `None` identity
+        // (shared token / local web session) leaves the author to
+        // the caller-supplied value or the configured author.
+        let publish = |author: Option<&str>, identity: Option<&primecortex_vault::PeerIdentity>| {
+            ts.publish_local_as(&title, &topic, &body, tags.clone(), author, identity)
+                .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))
+        };
+        let entry = match &bearer {
+            Ok(identity) if identity.is_bound() => {
+                // WEB-13: a bound per-peer identity may only publish
+                // under its own author; a caller-supplied mismatching
+                // author is refused (403) and a missing one is forced
+                // by `publish_local_as` below.
+                if let Some(bound_author) = identity.author.as_deref()
+                    && let Some(given) = req.author.as_deref().filter(|s| !s.trim().is_empty())
+                    && given.trim() != bound_author
+                {
+                    return Err(err_json(
+                        StatusCode::FORBIDDEN,
+                        "author does not match the authenticated peer identity",
+                    ));
+                }
+                publish(identity.author.as_deref(), Some(identity))?
+            }
+            Ok(identity) => publish(req.author.as_deref(), Some(identity))?,
+            Err(peer_err) => {
+                // WEB-14: the browser UI share flow carries only the
+                // web session (the token gate already authenticated
+                // it) — accept that local identity for the
+                // title/body publish; peer ingest above stays
+                // bearer-only.
+                let peer_ip = peer.0;
+                let local_session = current_user_id(&state, &headers, peer_ip).await.is_some()
+                    || !state.auth.is_auth_required(state.token.as_deref());
+                if !local_session {
+                    return Err((
+                        peer_err.0,
+                        Json(serde_json::json!({
+                            "error": "invalid or missing team sync bearer token"
+                        })),
+                    ));
+                }
+                publish(req.author.as_deref(), None)?
+            }
+        };
         vec![entry]
     } else {
         return Err(err_json(

@@ -37,8 +37,9 @@ pub use gateway::{
     run_gateway,
 };
 pub use types::{
-    ALLOWED_CHAT_IDS_ENV, API_BASE_ENV, BOT_TOKEN_ENV, Command, HELP_TEXT, IncomingMessage,
-    MAX_MESSAGE_CHARS, NOT_AUTHORIZED_TEXT, OFFSET_FILE_NAME, api_base_from_env,
+    ALLOWED_CHAT_IDS_ENV, ALLOWED_USER_IDS_ENV, API_BASE_ENV, BOT_TOKEN_ENV, Command, HELP_TEXT,
+    IncomingMessage, MAX_MESSAGE_CHARS, NOT_AUTHORIZED_TEXT, OFFSET_FILE_NAME, api_base_from_env,
     bot_token_from_env, chunk_for_telegram, chunk_text, classify, classify_message, is_allowed,
-    load_offset, parse_allowlist, parse_updates, store_offset, strip_bot_mention,
+    load_offset, parse_allowlist, parse_updates, parse_user_allowlist, store_offset,
+    strip_bot_mention, user_allowed,
 };

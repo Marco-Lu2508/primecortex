@@ -111,31 +111,49 @@ pub(crate) async fn openai_chat_completions(
         .pop()
         .map(|m| m.plain_text())
         .unwrap_or_else(|| last_user.clone());
-    let session_id = SessionId::default();
-    // Note: SessionId::default() is the nil UUID — used only as a
-    // correlation label here; nothing persists under it because the
-    // runner's sink is store-bound only for real web sessions. To
-    // keep the OpenAI surface strictly stateless the runner runs
-    // without a sink for these turns (see below).
-    let (tx, rx) = mpsc::channel::<TurnUiEvent>(64);
+    // WEB-6: per-request ephemeral session (the nil id conflated
+    // concurrent turns), bounded concurrency, an approval hub
+    // whose unanswerable asks time out (deny), and the same
+    // idle/absolute watchdog as the chat surface.
+    let session_id = SessionId::new_v4();
+    let permit = state
+        .stateless_turn_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            err_json(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many concurrent stateless turns — retry shortly",
+            )
+        })?;
+    let approvals = ephemeral_approvals(&state);
+    let approvals_watch = Arc::clone(&approvals);
+    let (tx, mut rx) = mpsc::channel::<TurnUiEvent>(64);
+    let (out_tx, out_rx) = mpsc::channel::<TurnUiEvent>(64);
+    let (tap_tx, tap_rx) = mpsc::channel::<TurnUiEvent>(64);
+    tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            let _ = tap_tx.try_send(ev.clone());
+            let _ = out_tx.send(ev).await;
+        }
+    });
     let runner = state.runner.clone();
-    let approvals = state.approvals.clone();
     let cwd = state.cwd.clone();
     let stream_flag = body.stream.unwrap_or(false);
     let model_for_stream = model.clone();
     tokio::spawn(async move {
+        let _permit = permit;
         let mut hist = history;
-        let result = runner
-            .run_turn(
-                session_id,
-                &mut hist,
-                prompt,
-                tx.clone(),
-                approvals,
-                &cwd,
-                false,
-            )
-            .await;
+        let turn_fut = runner.run_turn(
+            session_id,
+            &mut hist,
+            prompt,
+            tx.clone(),
+            approvals,
+            &cwd,
+            false,
+        );
+        let result = run_turn_watched(turn_fut, tap_rx, &approvals_watch, session_id).await;
         match result {
             Ok(outcome) => {
                 let stop_reason = outcome.stop_reason().to_owned();
@@ -152,14 +170,21 @@ pub(crate) async fn openai_chat_completions(
                     })
                     .await;
             }
-            Err(e) => {
+            Err(TurnWatchdogError::Turn(e)) => {
                 let _ = tx.send(TurnUiEvent::Error { message: e }).await;
+            }
+            Err(TurnWatchdogError::Stopped(s)) => {
+                let _ = tx
+                    .send(TurnUiEvent::Error {
+                        message: s.message(),
+                    })
+                    .await;
             }
         }
     });
     if stream_flag {
         let stream = futures::stream::unfold(
-            (rx, model_for_stream),
+            (out_rx, model_for_stream),
             |(mut rx, model)| async move {
                 let event = rx.recv().await?;
                 let frame = match &event {
@@ -233,10 +258,11 @@ pub(crate) async fn openai_chat_completions(
                         format!("data: {c}\n\n")
                     }
                     TurnUiEvent::ApprovalRequested { tool, .. } => {
-                        // OpenAI clients cannot answer approvals; deny is
-                        // impossible here (the turn already parked) — the
-                        // frame is informational; the approver times out
-                        // via client disconnect. Honest note in content.
+                        // OpenAI clients cannot answer approvals: the
+                        // ephemeral hub denies after the approval
+                        // wait bound (WEB-6) and the watchdog caps
+                        // the turn regardless. This frame is
+                        // informational.
                         let c = chunk_json(
                             &model,
                             serde_json::json!({"content": format!("[approval requested for {tool}; use the web UI to answer]")}),
@@ -266,7 +292,7 @@ pub(crate) async fn openai_chat_completions(
         let mut full = String::new();
         let mut usage =
             serde_json::json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0});
-        let mut rx = rx;
+        let mut rx = out_rx;
         while let Some(event) = rx.recv().await {
             match event {
                 TurnUiEvent::TextDelta(t) => {

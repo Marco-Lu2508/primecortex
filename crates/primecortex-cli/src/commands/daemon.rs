@@ -2,6 +2,30 @@
 
 use super::*;
 
+/// Resolve when a stop signal arrives (Ctrl-C, plus SIGTERM on
+/// Unix so service stops also run the cleanup path instead of
+/// killing the process mid-turn — F15 residual).
+async fn daemon_stop_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 /// `primecortex daemon start|status|stop|attach [--data-dir DIR] [--interval SECONDS] [--heartbeat \"id|prompt|seconds\"]`
 ///
 /// - `start`: detach a `daemon run` child (own log + PID file in the
@@ -129,19 +153,28 @@ pub(crate) async fn cmd_daemon(args: &[String]) -> anyhow::Result<()> {
             let interval_secs = flags.interval.unwrap_or(5).max(1);
             let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
             let (tools, _mcp) = registry_with_mcp(&dir).await?;
-            primecortex_orchestrate::run_daemon_loop(
-                paths,
-                std::time::Duration::from_secs(interval_secs),
-                provider,
-                tools,
-                agent_config(flags.reasoning.as_deref()),
-                cwd(&flags),
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("daemon run: {e}"))?;
-            // Normal loop end: close explicitly (the guard above
-            // sync-closes whatever remains on error/panic paths).
+            // F15 residual: a stop signal drops the loop future
+            // (cancelling any in-flight heartbeat turn) and runs
+            // the same browser cleanup as a normal loop end.
+            let loop_result = tokio::select! {
+                res = primecortex_orchestrate::run_daemon_loop(
+                    paths,
+                    std::time::Duration::from_secs(interval_secs),
+                    provider,
+                    tools,
+                    agent_config(flags.reasoning.as_deref()),
+                    cwd(&flags),
+                ) => res,
+                _ = daemon_stop_signal() => {
+                    eprintln!("primecortex daemon: stop signal received");
+                    Ok(())
+                }
+            };
+            // Normal loop end (or stop signal): close explicitly
+            // (the guard above sync-closes whatever remains on
+            // error/panic paths).
             primecortex_tools::close_all_browser_sessions().await;
+            loop_result.map_err(|e| anyhow::anyhow!("daemon run: {e}"))?;
             Ok(())
         }
         other => {

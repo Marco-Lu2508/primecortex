@@ -43,7 +43,8 @@ pub(crate) async fn connect_provider(
     // the already-stored base_url (key/model edits) needs no step-up.
     let requested_base = body.base_url.clone().filter(|s| !s.trim().is_empty());
     if let Some(u) = &requested_base {
-        super::security::validate_provider_base_url(u)
+        super::security::validate_provider_base_url_resolved(u)
+            .await
             .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e))?;
         let current_base = cfg
             .custom_providers
@@ -220,7 +221,8 @@ pub(crate) async fn save_custom_provider(
     let peer_ip = peer.0;
     // A custom provider persists an arbitrary base_url + API key:
     // step-up re-auth + SSRF validation, audited.
-    super::security::validate_provider_base_url(&body.base_url)
+    super::security::validate_provider_base_url_resolved(&body.base_url)
+        .await
         .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e))?;
     if !step_up_satisfied(&state, &headers, peer_ip).await {
         return Err(err_json(

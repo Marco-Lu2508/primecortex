@@ -55,17 +55,11 @@ pub(crate) async fn chat(
     Json(body): Json<ChatBody>,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     let id = parse_id(&id_text)?;
-    let (_session, mut history) = state.store.load(id).map_err(|e| store_err(&e))?;
-    // Steer messages queued by paired devices (or this tab) while no
-    // turn ran land here as a system note ahead of the new prompt —
-    // honest, visible in the transcript, never silently dropped.
-    let pending_steers = state.remote.drain_steer(id).await;
-    for steer in &pending_steers {
-        history.push(Message::system(format!(
-            "[steer from {}] {}",
-            steer.from, steer.text
-        )));
-    }
+    // Existence probe only (404 semantics unchanged); the history
+    // actually used by the turn is loaded inside the turn lock in
+    // the spawned task below (WEB-5), so two rapid chats cannot
+    // both branch from the same stale snapshot.
+    let _ = state.store.load(id).map_err(|e| store_err(&e))?;
     let attachments = body.attachments;
     let text = if body.text.trim().is_empty() {
         if attachments.is_empty() {
@@ -209,10 +203,43 @@ pub(crate) async fn chat(
 
     let live_done = Arc::clone(&live);
     let live_turns_cleanup = Arc::clone(&live_turns);
+    let turn_store = state.store.clone();
+    let turn_remote = state.remote.clone();
     tokio::spawn(async move {
         let _guard = lock.lock().await;
         running.lock().await.insert(id);
         let started = tokio::time::Instant::now();
+        // WEB-5: load history (and drain queued steers) INSIDE the
+        // turn lock, so this turn branches from the latest saved
+        // state — never from a snapshot taken before a prior turn
+        // or a rename/compact/delete raced us.
+        let mut history = match turn_store.load(id) {
+            Ok((_, loaded)) => loaded,
+            Err(e) => {
+                let _ = tx
+                    .send(TurnUiEvent::Error {
+                        message: e.to_string(),
+                    })
+                    .await;
+                running.lock().await.remove(&id);
+                drop(tx);
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                let mut map = live_turns_cleanup.lock().await;
+                if map.get(&id).is_some_and(|h| Arc::ptr_eq(h, &live_done)) {
+                    map.remove(&id);
+                }
+                return;
+            }
+        };
+        // Steer messages queued by paired devices (or this tab) while no
+        // turn ran land here as a system note ahead of the new prompt —
+        // honest, visible in the transcript, never silently dropped.
+        for steer in &turn_remote.drain_steer(id).await {
+            history.push(Message::system(format!(
+                "[steer from {}] {}",
+                steer.from, steer.text
+            )));
+        }
         // Idle watchdog + absolute cap (env-tunable, defaults
         // 600 s idle / 3600 s absolute): the agent's own step/token
         // budget stays the primary bound. Long coding turns and
