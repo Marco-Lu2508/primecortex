@@ -9,6 +9,23 @@ use std::sync::Arc;
 
 use super::*;
 
+/// Shell command text for tracing facts, redacted (spec T7B items
+/// 4/9): observer/tracing facts must never carry a credential that
+/// happens to sit inside a `shell.run`/`code.exec` command line.
+/// Non-shell tools and missing/non-string arguments stay empty.
+fn redacted_shell_command(call: &ToolCall) -> String {
+    if matches!(call.name.as_str(), "shell.run" | "code.exec") {
+        crate::redact::redact_str(
+            call.arguments
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default(),
+        )
+    } else {
+        String::new()
+    }
+}
+
 /// Speculative read-only tool dispatch launched during `stream.next()` so
 /// disk/network reads overlap with the tail of LLM streaming.
 pub(super) async fn dispatch_tool_speculative(
@@ -35,7 +52,13 @@ pub(super) async fn dispatch_tool_speculative(
     };
     if let Some(obs) = &observer {
         obs.on_tool_finished(&call.name, output.is_error);
-        let preview: String = output.content.to_string().chars().take(600).collect();
+        // Observer preview only AFTER redaction (item 4): the raw
+        // tool output may carry credentials the post-tool hook has
+        // not masked yet on this path.
+        let preview: String = crate::redact::redact_str(&output.content.to_string())
+            .chars()
+            .take(600)
+            .collect();
         obs.on_tool_result(&call.name, output.is_error, &preview);
         let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let bytes_returned = serde_json::to_vec(&output.content).map_or(0, |v| v.len());
@@ -44,15 +67,7 @@ pub(super) async fn dispatch_tool_speculative(
             is_error: output.is_error,
             latency_ms,
             bytes_returned,
-            command: if matches!(call.name.as_str(), "shell.run" | "code.exec") {
-                call.arguments
-                    .get("command")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned)
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            },
+            command: redacted_shell_command(&call),
         });
     }
     (output, started.elapsed())
@@ -174,15 +189,9 @@ impl Agent {
             // verify dispatches from facts, not from tool names.
             // Non-shell tools and missing/non-string arguments stay
             // honestly empty; the string is never derived from output.
-            command: if matches!(call.name.as_str(), "shell.run" | "code.exec") {
-                call.arguments
-                    .get("command")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned)
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            },
+            // Redacted before it leaves the loop (items 4/9): facts
+            // are tracing data and must not carry credentials.
+            command: redacted_shell_command(call),
         };
         // MemGPT paging tools operate on the agent-local page state.
         if matches!(call.name.as_str(), "memory.page_in" | "memory.page_out") {
@@ -226,7 +235,11 @@ impl Agent {
         };
         if let Some(observer) = &self.observer {
             observer.on_tool_finished(&call.name, output.is_error);
-            let preview: String = output.content.to_string().chars().take(600).collect();
+            // Observer preview only AFTER redaction (item 4).
+            let preview: String = crate::redact::redact_str(&output.content.to_string())
+                .chars()
+                .take(600)
+                .collect();
             observer.on_tool_result(&call.name, output.is_error, &preview);
             observer.on_tool_call_timed(&timed_facts(&output));
         }

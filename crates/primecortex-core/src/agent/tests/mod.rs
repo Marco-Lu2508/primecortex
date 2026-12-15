@@ -13,5 +13,6 @@ mod lessons;
 mod parallel_security;
 mod perf_probe;
 mod refine;
+mod speculative;
 mod stall;
 mod subtraj;

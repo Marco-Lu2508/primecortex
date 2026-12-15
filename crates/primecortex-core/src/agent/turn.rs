@@ -14,6 +14,33 @@ use std::sync::Arc;
 
 use super::*;
 
+/// Speculative pre-dispatch allowlist (spec T7B item 4): only tools
+/// with a purely local, side-effect-free read may run while the
+/// model is still streaming. Until the capability-based gate from
+/// the trust wave lands, this explicit name list is the boundary —
+/// anything else (browser actions, shell, web egress, MCP,
+/// mutating or approval-gated tools) waits for the full Phase-1
+/// gate evaluation after the stream ends.
+const SPECULATIVE_ALLOWLIST: &[&str] = &[
+    "fs.read",
+    "fs.grep",
+    "fs.ls",
+    "repo.map",
+    "git.status",
+    "git.diff",
+    "git.log",
+    "diff.view",
+    "todo.list",
+];
+
+/// Whether `def` may be speculatively pre-dispatched during
+/// streaming: allowlisted name AND non-mutating AND no approval.
+pub(super) fn speculative_allowed(name: &str, def: &primecortex_types::ToolDefinition) -> bool {
+    !def.mutates
+        && !def.requires_approval
+        && SPECULATIVE_ALLOWLIST.contains(&name)
+}
+
 impl Agent {
     /// Run one user turn against `history` (mutated in place with the new
     /// user message, assistant replies and tool results).
@@ -473,12 +500,7 @@ impl Agent {
                                 let def = defs.iter().find(|d| d.name == call.name);
                                 if lc < LOOP_GUARD_NUDGE_AT
                                     && let Some(d) = def
-                                    && !d.mutates
-                                    && !d.requires_approval
-                                    && !matches!(
-                                        call.name.as_str(),
-                                        "memory.page_in" | "memory.page_out"
-                                    )
+                                    && speculative_allowed(&call.name, d)
                                 {
                                     let hv = self.hooks.pre_tool_use(
                                         &call,
