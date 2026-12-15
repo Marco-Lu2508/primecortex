@@ -120,9 +120,10 @@ pub struct ChildOutcome {
     /// Structured terminal status.
     pub status: ChildStatus,
     /// Kept worktree path when the child ran isolated and its tree
-    /// was dirty or the child did not complete cleanly; `None` for
-    /// shared children and for isolated children whose clean tree
-    /// was removed again.
+    /// was dirty, its detached `HEAD` moved, it held ignored
+    /// files, or the child did not complete cleanly (CLI-27);
+    /// `None` for shared children and for isolated children whose
+    /// clean tree was removed again.
     pub worktree_path: Option<String>,
 }
 
@@ -459,16 +460,35 @@ async fn run_child(
             worktree_path: None,
         },
     };
-    // Isolated-child accounting: only a clean tree AND a clean
-    // completion is removed again (and reports `None`); dirty or
-    // non-completed children keep their tree with the path reported.
+    // Isolated-child accounting: only a clean tree, an unmoved
+    // detached HEAD, no ignored files, AND a clean completion is
+    // removed again (and reports `None`); anything else keeps its
+    // tree with the path reported (CLI-27: a child that committed
+    // on the detached HEAD would otherwise lose those commits to
+    // `git worktree remove`, and ignored files would be deleted).
     if let Some(path) = worktree {
         let clean = crate::worktree::is_clean(&path).unwrap_or(false);
+        let moved = crate::worktree::head_moved(std::path::Path::new(&cwd), &path).unwrap_or(true);
+        let ignored = crate::worktree::has_ignored_files(&path).unwrap_or(true);
         let removed = clean
+            && !moved
+            && !ignored
             && outcome.status.is_ok()
             && crate::worktree::remove_worktree(std::path::Path::new(&cwd), &path, false).is_ok();
         if !removed {
             outcome.worktree_path = Some(path.to_string_lossy().into_owned());
+            let mut reasons: Vec<&str> = Vec::new();
+            if moved {
+                reasons.push("HEAD moved (detached-HEAD commits preserved at the kept path)");
+            }
+            if ignored {
+                reasons.push("ignored files present");
+            }
+            if !reasons.is_empty() {
+                outcome
+                    .summary
+                    .push_str(&format!(" (worktree kept: {})", reasons.join("; ")));
+            }
         }
     }
     outcome

@@ -55,7 +55,7 @@ use primecortex_types::PrimeCortexError;
 use primecortex_types::Role;
 use primecortex_types::Session;
 use primecortex_types::SessionState as PersistedSessionState;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{Mutex, oneshot};
@@ -138,6 +138,31 @@ struct BridgeState {
     pending: StdMutex<HashMap<String, (String, oneshot::Sender<bool>)>>,
     perm_counter: AtomicU64,
     perm_timeout: StdMutex<std::time::Duration>,
+    /// CLI-14: correlated in-flight tool calls, FIFO per tool name.
+    ///
+    /// Core dispatches read-only tools in parallel (`join_all`) and
+    /// reports starts/finishes without the core tool-call id, so the
+    /// observer and the permission bridge correlate through this
+    /// queue instead of a single "active tool" slot: a start (or a
+    /// permission ask, which happens *before* the start) registers
+    /// `(tool, arguments) -> wire id`, and a finish consumes the
+    /// oldest entry for that tool name. Identical concurrent
+    /// `(tool, arguments)` calls are interchangeable in this
+    /// correlation (same shape, distinct ids handed out in order).
+    tool_calls: StdMutex<VecDeque<TrackedToolCall>>,
+    /// Wire tool-call id counter (shared by observer + permission
+    /// bridge so their ids come from one `pc-tool-N` namespace).
+    tool_counter: AtomicU64,
+}
+
+/// One tracked tool call awaiting its `tool_call_update`.
+struct TrackedToolCall {
+    tool: String,
+    arguments: serde_json::Value,
+    id: String,
+    /// Whether the `tool_call` notification was already emitted
+    /// (permission-registered entries announce at tool start).
+    announced: bool,
 }
 
 impl BridgeState {
@@ -225,6 +250,85 @@ impl BridgeState {
         }
     }
 
+    fn lock_tool_calls(&self) -> std::sync::MutexGuard<'_, VecDeque<TrackedToolCall>> {
+        match self.tool_calls.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn next_tool_call_id(&self) -> String {
+        let n = self.tool_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        format!("pc-tool-{n}")
+    }
+
+    /// Register a dispatch start and return its wire id. Reuses the
+    /// id pre-registered by the permission bridge for the same
+    /// `(tool, arguments)` (approval precedes the start callback in
+    /// core), marking it announced; otherwise allocates a fresh id.
+    fn track_tool_started(&self, tool: &str, arguments: &serde_json::Value) -> String {
+        let mut guard = self.lock_tool_calls();
+        if let Some(entry) = guard
+            .iter_mut()
+            .find(|e| !e.announced && e.tool == tool && e.arguments == *arguments)
+        {
+            entry.announced = true;
+            return entry.id.clone();
+        }
+        let id = self.next_tool_call_id();
+        guard.push_back(TrackedToolCall {
+            tool: tool.to_owned(),
+            arguments: arguments.clone(),
+            id: id.clone(),
+            announced: true,
+        });
+        id
+    }
+
+    /// Consume the oldest tracked call for `tool` (FIFO) and return
+    /// its wire id for the `tool_call_update` frame. Falls back to a
+    /// fresh id only when a finish arrives without a tracked start
+    /// (e.g. the start fired while no session was current).
+    fn track_tool_finished(&self, tool: &str) -> String {
+        let mut guard = self.lock_tool_calls();
+        if let Some(pos) = guard.iter().position(|e| e.tool == tool)
+            && let Some(entry) = guard.remove(pos)
+        {
+            return entry.id;
+        }
+        self.next_tool_call_id()
+    }
+
+    /// Wire id for a permission card: the tracked id for this
+    /// `(tool, arguments)` when one is already in flight, else a
+    /// freshly allocated id registered for the coming start.
+    fn permission_tool_call_id(&self, tool: &str, arguments: &serde_json::Value) -> String {
+        let mut guard = self.lock_tool_calls();
+        if let Some(entry) = guard
+            .iter()
+            .find(|e| e.tool == tool && e.arguments == *arguments)
+        {
+            return entry.id.clone();
+        }
+        let id = self.next_tool_call_id();
+        guard.push_back(TrackedToolCall {
+            tool: tool.to_owned(),
+            arguments: arguments.clone(),
+            id: id.clone(),
+            announced: false,
+        });
+        id
+    }
+
+    /// Forget one tracked call by wire id (a denied permission ask:
+    /// the tool never starts, so no finish will consume it).
+    fn drop_tracked_tool_call(&self, id: &str) {
+        let mut guard = self.lock_tool_calls();
+        if let Some(pos) = guard.iter().position(|e| e.id == id) {
+            let _ = guard.remove(pos);
+        }
+    }
+
     /// Resolve one pending permission waiter by wire request id.
     fn resolve_pending(&self, request_id: &str, allowed: bool) -> bool {
         let entry = match self.pending.lock() {
@@ -267,7 +371,10 @@ impl AsyncApprover for ApproverBridge {
         };
         let n = self.state.perm_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let request_id = format!("pc-perm-{n}");
-        let tool_call_id = format!("pc-tool-ask-{n}");
+        // CLI-14: the permission card carries the tracked wire id for
+        // this (tool, arguments) — the id the `tool_call`
+        // notification will announce when the approved tool starts.
+        let tool_call_id = self.state.permission_tool_call_id(tool, arguments);
         let (sender, receiver) = oneshot::channel();
         match self.state.pending.lock() {
             Ok(mut guard) => {
@@ -302,26 +409,32 @@ impl AsyncApprover for ApproverBridge {
         // late answer resolves nothing. A dropped future (turn
         // cancelled in core) leaves the waiter registered;
         // cancel_session/turn-end cleanup drains it.
-        match tokio::time::timeout(self.state.permission_timeout(), receiver).await {
+        let allowed = match tokio::time::timeout(self.state.permission_timeout(), receiver).await {
             Ok(Ok(allowed)) => allowed,
             Ok(Err(_)) => false,
             Err(_) => {
                 self.state.remove_pending(&request_id);
                 false
             }
+        };
+        if !allowed {
+            // Denied/timed out: the tool never starts, so its tracked
+            // entry must not linger for a later identical call.
+            self.state.drop_tracked_tool_call(&tool_call_id);
         }
+        allowed
     }
 }
 
 /// [`TurnObserver`] bridge: core turn progress → ACP `session/update`.
 ///
-/// Turns are serialized by the server's turn gate, so the "current
-/// session" cell and the single in-flight tool card are exact.
+/// Turns are serialized by the server's turn gate. Tool dispatches
+/// inside a turn are not: core runs read-only tools in parallel, so
+/// tool-card ids correlate through the shared [`BridgeState`]
+/// tracker queue (CLI-14), FIFO per tool name.
 struct ObserverBridge {
     state: Arc<BridgeState>,
     current_session: Arc<StdMutex<Option<String>>>,
-    tool_counter: Arc<AtomicU64>,
-    active_tool: Arc<StdMutex<Option<(String, String)>>>,
 }
 
 impl ObserverBridge {
@@ -377,14 +490,7 @@ impl TurnObserver for ObserverBridge {
         let Some(session_id) = self.session_id() else {
             return;
         };
-        let n = self.tool_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        let tool_call_id = format!("pc-tool-{n}");
-        match self.active_tool.lock() {
-            Ok(mut guard) => *guard = Some((tool.to_owned(), tool_call_id.clone())),
-            Err(poisoned) => {
-                *poisoned.into_inner() = Some((tool.to_owned(), tool_call_id.clone()));
-            }
-        }
+        let tool_call_id = self.state.track_tool_started(tool, arguments);
         self.state.emit(AcpEvent::ToolStarted {
             session_id: session_id.clone(),
             tool: tool.to_owned(),
@@ -406,17 +512,7 @@ impl TurnObserver for ObserverBridge {
         let Some(session_id) = self.session_id() else {
             return;
         };
-        let tool_call_id = match self.active_tool.lock() {
-            Ok(mut guard) => guard
-                .take()
-                .map(|(_, id)| id)
-                .unwrap_or_else(|| format!("pc-tool-{}", tool)),
-            Err(poisoned) => poisoned
-                .into_inner()
-                .take()
-                .map(|(_, id)| id)
-                .unwrap_or_else(|| format!("pc-tool-{}", tool)),
-        };
+        let tool_call_id = self.state.track_tool_finished(tool);
         self.state.emit(AcpEvent::ToolFinished {
             session_id: session_id.clone(),
             tool: tool.to_owned(),
@@ -608,13 +704,13 @@ impl AcpServer {
             pending: StdMutex::new(HashMap::new()),
             perm_counter: AtomicU64::new(0),
             perm_timeout: StdMutex::new(DEFAULT_PERMISSION_TIMEOUT),
+            tool_calls: StdMutex::new(VecDeque::new()),
+            tool_counter: AtomicU64::new(0),
         });
         let current_session: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
         let observer = ObserverBridge {
             state: Arc::clone(&state),
             current_session: Arc::clone(&current_session),
-            tool_counter: Arc::new(AtomicU64::new(0)),
-            active_tool: Arc::new(StdMutex::new(None)),
         };
         let (provider_slug, provider_model) = (
             provider.slug().to_owned(),
@@ -1238,10 +1334,7 @@ impl AcpServer {
             .filter(|v| !v.is_null())
             .and_then(|v| v.as_str())
             .map(|r| format!("pc-{r}"));
-        let cwd = params
-            .get("cwd")
-            .and_then(|v| v.as_str())
-            .map(str::to_owned);
+        let cwd = session_cwd_param(params, "session/new")?;
         // Claim the candidate atomically against memory (vacant-entry
         // insert) and against the store; on any collision fall back
         // to a fresh UUID id and retry.
@@ -1311,12 +1404,13 @@ impl AcpServer {
             ));
         };
         let (additional_dirs, extras_warning) = parse_session_extras(params, "session/load")?;
+        let cwd_param = session_cwd_param(params, "session/load")?;
         let history = {
             let mut guard = self.sessions.lock().await;
             match guard.get_mut(&sid) {
                 Some(state) => {
-                    if let Some(cwd) = params.get("cwd").and_then(|v| v.as_str()) {
-                        state.cwd = Some(cwd.to_owned());
+                    if let Some(cwd) = &cwd_param {
+                        state.cwd = Some(cwd.clone());
                     }
                     apply_setup_extras(state, &additional_dirs, &extras_warning);
                     state.history.clone()
@@ -1328,8 +1422,8 @@ impl AcpServer {
                         Some(restored) => {
                             let mut guard = self.sessions.lock().await;
                             if let Some(state) = guard.get_mut(&sid) {
-                                if let Some(cwd) = params.get("cwd").and_then(|v| v.as_str()) {
-                                    state.cwd = Some(cwd.to_owned());
+                                if let Some(cwd) = &cwd_param {
+                                    state.cwd = Some(cwd.clone());
                                 }
                                 apply_setup_extras(state, &additional_dirs, &extras_warning);
                             }
@@ -1363,11 +1457,12 @@ impl AcpServer {
             ));
         };
         let (additional_dirs, extras_warning) = parse_session_extras(params, "session/resume")?;
+        let cwd_param = session_cwd_param(params, "session/resume")?;
         {
             let mut guard = self.sessions.lock().await;
             if let Some(state) = guard.get_mut(&sid) {
-                if let Some(cwd) = params.get("cwd").and_then(|v| v.as_str()) {
-                    state.cwd = Some(cwd.to_owned());
+                if let Some(cwd) = &cwd_param {
+                    state.cwd = Some(cwd.clone());
                 }
                 apply_setup_extras(state, &additional_dirs, &extras_warning);
                 let mut result = serde_json::json!({"sessionId": sid});
@@ -1381,8 +1476,8 @@ impl AcpServer {
                 {
                     let mut guard = self.sessions.lock().await;
                     if let Some(state) = guard.get_mut(&sid) {
-                        if let Some(cwd) = params.get("cwd").and_then(|v| v.as_str()) {
-                            state.cwd = Some(cwd.to_owned());
+                        if let Some(cwd) = &cwd_param {
+                            state.cwd = Some(cwd.clone());
                         }
                         apply_setup_extras(state, &additional_dirs, &extras_warning);
                     }
@@ -1809,7 +1904,9 @@ impl AcpServer {
             )));
         }
         let at = optional_usize_param(params, "at", "session/fork")?;
-        let cwd_param = optional_string_param(params, "cwd", "session/fork")?;
+        // CLI-31: a fork cwd override obeys the same validation as
+        // session/new (non-empty absolute), via session_cwd_param.
+        let cwd_param = session_cwd_param(params, "session/fork")?;
         let (additional_dirs, extras_warning) = parse_session_extras(params, "session/fork")?;
         let Some(store) = self.store.as_ref() else {
             return Err(RpcError {
@@ -2071,6 +2168,7 @@ impl AcpServer {
         text: String,
         generation: u64,
     ) -> std::result::Result<serde_json::Value, RpcError> {
+        let cwd_override = session_cwd_param(params, "session/prompt")?;
         let cancel = CancellationToken::new();
         // History handling: clone out, run unlocked, write back. The
         // session lock is therefore only held briefly, so a concurrent
@@ -2098,8 +2196,8 @@ impl AcpServer {
             }
             state.busy = true;
             state.cancel = Some(cancel.clone());
-            if let Some(new_cwd) = params.get("cwd").and_then(|v| v.as_str()) {
-                state.cwd = Some(new_cwd.to_owned());
+            if let Some(new_cwd) = &cwd_override {
+                state.cwd = Some(new_cwd.clone());
             }
             let cwd = state.cwd.clone().unwrap_or_else(|| self.cwd.clone());
             (std::mem::take(&mut state.history), cwd)
@@ -2433,19 +2531,84 @@ fn queued_cancelled_result(sid: &str) -> serde_json::Value {
 
 /// Prompt text: `params.prompt` as string, ACP-style `params.prompt[]`
 /// content blocks (text blocks joined with newlines), or `None`.
+///
+/// `embeddedContext` is advertised in `initialize`, so embedded
+/// resources must render too (CLI-2): a `resource` block contributes
+/// its text (or, for a blob, a reference placeholder carrying uri +
+/// mime type — the base64 body is never inlined into the prompt), a
+/// `resource_link` contributes a `[resource_link: …]` reference —
+/// the client owns that content, the model still sees the pointer.
 fn prompt_text(params: &serde_json::Value) -> Option<String> {
     if let Some(text) = params.get("prompt").and_then(|v| v.as_str()) {
         return Some(text.to_owned());
     }
     let blocks = params.get("prompt")?.as_array()?;
-    let parts: Vec<&str> = blocks
-        .iter()
-        .filter_map(|block| block.get("text").and_then(|v| v.as_str()))
-        .collect();
+    let parts: Vec<String> = blocks.iter().filter_map(prompt_block_text).collect();
     if parts.is_empty() {
         None
     } else {
         Some(parts.join("\n"))
+    }
+}
+
+/// One ACP content block → prompt text (see [`prompt_text`]).
+fn prompt_block_text(block: &serde_json::Value) -> Option<String> {
+    if let Some(resource) = block.get("resource") {
+        return render_embedded_resource(resource);
+    }
+    match block.get("type").and_then(|v| v.as_str()) {
+        Some("resource_link") => {
+            let uri = block.get("uri").and_then(|v| v.as_str())?;
+            match block.get("name").and_then(|v| v.as_str()) {
+                Some(name) if !name.is_empty() && name != uri => {
+                    Some(format!("[resource_link: {name} ({uri})]"))
+                }
+                _ => Some(format!("[resource_link: {uri}]")),
+            }
+        }
+        _ => block
+            .get("text")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned),
+    }
+}
+
+/// An embedded resource (`TextResourceContents` or
+/// `BlobResourceContents`) → prompt text. Text inlines verbatim;
+/// blobs render as a named reference, never as decoded bytes.
+fn render_embedded_resource(resource: &serde_json::Value) -> Option<String> {
+    if let Some(text) = resource.get("text").and_then(|v| v.as_str()) {
+        return Some(text.to_owned());
+    }
+    let uri = resource
+        .get("uri")
+        .and_then(|v| v.as_str())
+        .unwrap_or("(unknown uri)");
+    let mime = resource
+        .get("mimeType")
+        .and_then(|v| v.as_str())
+        .unwrap_or("application/octet-stream");
+    Some(format!("[embedded resource {uri} ({mime})]"))
+}
+
+/// Validated session `cwd` param (CLI-31): absent/`null` → `None`;
+/// present must be a non-empty absolute path string. An empty or
+/// relative cwd would make `confine_host_path` confine nothing
+/// (every path satisfies `starts_with("")`), so it is `-32602`.
+fn session_cwd_param(
+    params: &serde_json::Value,
+    method: &str,
+) -> std::result::Result<Option<String>, RpcError> {
+    match params.get("cwd") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => match v.as_str() {
+            Some(s) if !s.trim().is_empty() && std::path::Path::new(s).is_absolute() => {
+                Ok(Some(s.to_owned()))
+            }
+            _ => Err(RpcError::invalid_params(format!(
+                "{method} requires params.cwd to be a non-empty absolute path"
+            ))),
+        },
     }
 }
 
@@ -5407,6 +5570,266 @@ mod tests {
             "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}},
         })));
         assert!(task.await.expect("approve task"));
+    }
+
+    /// CLI-2: `initialize` advertises `embeddedContext: true`, so a
+    /// prompt carrying only an embedded resource (or a resource_link)
+    /// must render into prompt text instead of failing `-32602` or
+    /// silently losing the block.
+    #[test]
+    fn prompt_text_renders_embedded_resources() {
+        let only = serde_json::json!({"prompt": [
+            {"type": "resource", "resource": {"uri": "file:///notes.txt", "mimeType": "text/plain", "text": "embedded body"}},
+        ]});
+        let text = prompt_text(&only).expect("resource-only prompt must render");
+        assert!(text.contains("embedded body"), "got: {text:?}");
+
+        let mixed = serde_json::json!({"prompt": [
+            {"type": "text", "text": "see this"},
+            {"type": "resource_link", "uri": "file:///linked.txt", "name": "linked"},
+        ]});
+        let text = prompt_text(&mixed).expect("mixed prompt must render");
+        assert!(text.contains("see this"), "got: {text:?}");
+        assert!(text.contains("file:///linked.txt"), "got: {text:?}");
+
+        let blob = serde_json::json!({"prompt": [
+            {"type": "resource", "resource": {"uri": "file:///blob.bin", "mimeType": "application/octet-stream", "blob": "AAEC"}},
+        ]});
+        let text = prompt_text(&blob).expect("blob resource must render as a reference");
+        assert!(text.contains("file:///blob.bin"), "got: {text:?}");
+    }
+
+    /// CLI-31: an empty or relative session cwd must be rejected at
+    /// `session/new` (an empty root would confine nothing in
+    /// `confine_host_path`).
+    #[tokio::test]
+    async fn session_new_rejects_empty_or_relative_cwd() {
+        let server = server();
+        for cwd in ["", "relative/dir", "."] {
+            let out = server
+                .handle(&rpc(
+                    1,
+                    "session/new",
+                    serde_json::json!({"sessionId": "bad-cwd", "cwd": cwd}),
+                ))
+                .await;
+            assert_eq!(
+                out.pointer("/error/code").and_then(|v| v.as_i64()),
+                Some(-32602),
+                "cwd {cwd:?} must be rejected: {out}"
+            );
+        }
+        let ok = server
+            .handle(&rpc(
+                2,
+                "session/new",
+                serde_json::json!({"sessionId": "good-cwd", "cwd": "/tmp"}),
+            ))
+            .await;
+        assert!(
+            ok.pointer("/error").is_none(),
+            "absolute cwd accepted: {ok}"
+        );
+    }
+
+    /// Read-only probe tool that sleeps so parallel dispatch really
+    /// overlaps (both `on_tool_started` calls land before either
+    /// finish) deterministically.
+    struct SlowProbeTool;
+
+    #[async_trait]
+    impl primecortex_tools::Tool for SlowProbeTool {
+        fn definition(&self) -> primecortex_types::ToolDefinition {
+            primecortex_types::ToolDefinition {
+                name: "slow.probe".to_owned(),
+                description: "sleeping probe tool for CLI-14 test".to_owned(),
+                parameters: serde_json::json!({"type": "object", "properties": {"probe": {"type": "string"}}}),
+                mutates: false,
+                requires_approval: false,
+            }
+        }
+
+        async fn run(
+            &self,
+            _ctx: &ToolContext,
+            arguments: serde_json::Value,
+        ) -> primecortex_types::Result<primecortex_types::ToolOutput> {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            Ok(primecortex_types::ToolOutput::ok(serde_json::json!({
+                "probe": arguments.get("probe").cloned().unwrap_or(serde_json::Value::Null),
+            })))
+        }
+    }
+
+    /// CLI-14 (parallel half): two overlapping tool calls must keep
+    /// distinct announced ids, and each `tool_call_update` must carry
+    /// the id of the `tool_call` frame it closes (never the
+    /// never-announced `pc-tool-{tool}` fallback).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_tool_frames_keep_announced_ids() {
+        use primecortex_provider::fake::ScriptedToolProvider;
+        let mut scripted =
+            ScriptedToolProvider::one_call("slow.probe", serde_json::json!({"probe": "a"}));
+        scripted
+            .tool_calls
+            .push(primecortex_provider::ToolCallRequest {
+                id: "scripted-2".to_owned(),
+                name: "slow.probe".to_owned(),
+                arguments: serde_json::json!({"probe": "b"}),
+            });
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(SlowProbeTool));
+        let server = AcpServer::new(
+            Arc::new(scripted),
+            Arc::new(reg),
+            AgentConfig::default(),
+            "/tmp",
+        );
+        let frames: Arc<StdMutex<Vec<serde_json::Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let recorded = Arc::clone(&frames);
+        server.set_wire_writer(Arc::new(move |frame| {
+            if let Ok(mut guard) = recorded.lock() {
+                guard.push(frame);
+            }
+        }));
+        let created = server
+            .handle(&rpc(
+                1,
+                "session/new",
+                serde_json::json!({"sessionId": "par", "cwd": "/tmp"}),
+            ))
+            .await;
+        assert!(created.pointer("/error").is_none(), "{created}");
+        let out = server
+            .handle(&rpc(
+                2,
+                "session/prompt",
+                serde_json::json!({"sessionId": "pc-par", "prompt": "probe both"}),
+            ))
+            .await;
+        assert!(out.pointer("/error").is_none(), "{out}");
+        let guard = frames.lock().expect("frames");
+        let ids_of = |kind: &str| -> std::collections::HashSet<String> {
+            guard
+                .iter()
+                .filter(|f| {
+                    f.pointer("/params/update/sessionUpdate")
+                        .and_then(|v| v.as_str())
+                        == Some(kind)
+                })
+                .filter_map(|f| {
+                    f.pointer("/params/update/toolCallId")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned)
+                })
+                .collect()
+        };
+        let announced = ids_of("tool_call");
+        let updates = ids_of("tool_call_update");
+        assert_eq!(announced.len(), 2, "two announced tool calls: {guard:?}");
+        assert_eq!(
+            updates, announced,
+            "every update must close an announced id: {guard:?}"
+        );
+    }
+
+    /// CLI-14 (permission half): the `toolCallId` on the
+    /// `session/request_permission` card must be the same id the
+    /// later `tool_call` notification announces for that tool.
+    #[tokio::test]
+    async fn permission_card_id_matches_tool_call_notification() {
+        use primecortex_provider::fake::ScriptedToolProvider;
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedToolProvider::one_call(
+            "shell.run",
+            serde_json::json!({"command": "true"}),
+        ));
+        let server = Arc::new(AcpServer::new(
+            provider,
+            Arc::new(primecortex_tools::builtin_registry()),
+            AgentConfig::default(),
+            "/tmp",
+        ));
+        let frames: Arc<StdMutex<Vec<serde_json::Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let recorded = Arc::clone(&frames);
+        server.set_wire_writer(Arc::new(move |frame| {
+            if let Ok(mut guard) = recorded.lock() {
+                guard.push(frame);
+            }
+        }));
+        let created = server
+            .handle(&rpc(
+                1,
+                "session/new",
+                serde_json::json!({"sessionId": "perm", "cwd": "/tmp"}),
+            ))
+            .await;
+        assert!(created.pointer("/error").is_none(), "{created}");
+        let prompt_server = Arc::clone(&server);
+        let prompt_task = tokio::spawn(async move {
+            prompt_server
+                .handle(&rpc(
+                    2,
+                    "session/prompt",
+                    serde_json::json!({"sessionId": "pc-perm", "prompt": "run true"}),
+                ))
+                .await
+        });
+        let mut permission: Option<(String, String)> = None;
+        for _ in 0..200 {
+            {
+                let guard = frames.lock().expect("frames");
+                if let Some(frame) = guard.iter().find(|f| {
+                    f.get("method").and_then(|m| m.as_str()) == Some("session/request_permission")
+                }) {
+                    let req_id = frame
+                        .get("id")
+                        .and_then(|i| i.as_str())
+                        .map(ToOwned::to_owned);
+                    let tool_call_id = frame
+                        .pointer("/params/toolCall/toolCallId")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned);
+                    if let (Some(r), Some(t)) = (req_id, tool_call_id) {
+                        permission = Some((r, t));
+                    }
+                }
+            }
+            if permission.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let (request_id, permission_tool_call_id) =
+            permission.expect("permission request frame must be sent");
+        assert!(server.resolve_wire_response(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}},
+        })));
+        let out = tokio::time::timeout(std::time::Duration::from_secs(10), prompt_task)
+            .await
+            .expect("prompt must finish")
+            .expect("prompt task");
+        assert!(out.pointer("/error").is_none(), "{out}");
+        let guard = frames.lock().expect("frames");
+        let announced = guard
+            .iter()
+            .filter(|f| {
+                f.pointer("/params/update/sessionUpdate")
+                    .and_then(|v| v.as_str())
+                    == Some("tool_call")
+            })
+            .filter_map(|f| {
+                f.pointer("/params/update/toolCallId")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            announced,
+            vec![permission_tool_call_id.clone()],
+            "tool_call must reuse the permission card id {permission_tool_call_id}: {guard:?}"
+        );
     }
 
     fn uuid_for_test() -> String {

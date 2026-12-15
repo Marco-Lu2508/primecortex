@@ -52,10 +52,22 @@ impl InboxStore {
             PrimeCortexError::Storage(format!("inbox mkdir {}: {e}", dir.display()))
         })?;
         let path = dir.join("inbox.json");
-        let items: Vec<InboxMessage> = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        // CLI-38: a present-but-corrupt inbox file fails loudly —
+        // silently starting empty would let the next `push` persist
+        // over it and destroy every stored message. Absent file is
+        // the only empty case.
+        let items: Vec<InboxMessage> = match std::fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).map_err(|e| {
+                PrimeCortexError::Storage(format!("parse inbox {}: {e}", path.display()))
+            })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                return Err(PrimeCortexError::Storage(format!(
+                    "read inbox {}: {e}",
+                    path.display()
+                )));
+            }
+        };
         let (tx, _) = broadcast::channel(64);
         Ok(Self {
             path,
@@ -352,5 +364,33 @@ mod tests {
         assert!(store.delete(&m1.id).expect("del"));
         assert!(!store.delete("nonexistent").expect("del missing"));
         assert_eq!(store.list(false).len(), 1);
+    }
+
+    /// CLI-38: a present-but-corrupt `inbox.json` must fail `open`
+    /// loudly instead of silently becoming an empty inbox whose next
+    /// `push` persists over (destroys) every stored message.
+    #[test]
+    fn inbox_open_errors_on_corrupt_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "pc-inbox-corrupt-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("inbox.json"), "{not json").expect("write corrupt");
+        let err = match InboxStore::open(&dir) {
+            Ok(_) => panic!("corrupt inbox must be reported"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("inbox"),
+            "error names the inbox store: {err}"
+        );
+        // The corrupt bytes are untouched until an operator acts.
+        assert_eq!(
+            std::fs::read_to_string(dir.join("inbox.json")).expect("reread"),
+            "{not json"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

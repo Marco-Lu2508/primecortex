@@ -73,8 +73,14 @@ pub fn confine_host_path(cwd: &str, path: &str, extra_roots: &[PathBuf]) -> Resu
         Path::new(cwd).join(path)
     };
     let normalized = normalize_lexical(&joined);
-    let mut roots: Vec<PathBuf> = vec![normalize_lexical(Path::new(cwd))];
-    roots.extend(extra_roots.iter().map(|r| normalize_lexical(r)));
+    // CLI-31 defence in depth: drop empty roots (an empty cwd
+    // normalizes to an empty path, and every path satisfies
+    // `starts_with("")` — such a root would confine nothing).
+    let roots: Vec<PathBuf> = std::iter::once(Path::new(cwd))
+        .chain(extra_roots.iter().map(|r| r.as_path()))
+        .map(normalize_lexical)
+        .filter(|r| !r.as_os_str().is_empty())
+        .collect();
     if roots.iter().any(|r| normalized.starts_with(r)) {
         Ok(normalized.to_string_lossy().replace('\\', "/"))
     } else {
@@ -871,6 +877,22 @@ mod tests {
             "/shared/doc.md"
         );
         assert!(confine_host_path("/ws", "/shared/../etc/passwd", &extra).is_err());
+    }
+
+    /// CLI-31 (defence in depth): an empty session cwd must confine
+    /// nothing — every path satisfies `starts_with("")`, so the empty
+    /// root is dropped and the lookup fails instead of passing.
+    #[test]
+    fn confine_host_path_rejects_empty_cwd_root() {
+        assert!(confine_host_path("", "/etc/hosts", &[]).is_err());
+        assert!(confine_host_path("", "relative.txt", &[]).is_err());
+        assert!(confine_host_path(".", "/etc/hosts", &[]).is_err());
+        // A real extra root still admits its subtree for an empty cwd.
+        let extra = vec![PathBuf::from("/shared")];
+        assert_eq!(
+            confine_host_path("", "/shared/doc.md", &extra).expect("extra root"),
+            "/shared/doc.md"
+        );
     }
 
     #[tokio::test]

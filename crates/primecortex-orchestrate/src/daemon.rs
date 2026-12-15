@@ -23,7 +23,9 @@
 //!   watch turn output from a detached daemon without a TTY push
 //!   channel. It is a log follower, not a bidirectional terminal.
 //!
-//! Files (all inside the data dir): `daemon.pid`, `daemon.log`.
+//! Files (all inside the data dir): `daemon.pid`, `daemon.log`,
+//! `daemon-heartbeats.json`, `daemon-heartbeat-state.json`
+//! (last-fired instants per heartbeat id, CLI-28).
 //! The daemon never writes outside the data dir and never requires
 //! root/systemd. On hosts without `kill(pid, 0)` semantics (non-Unix)
 //! liveness falls back to PID-file presence — reported as degraded.
@@ -51,6 +53,15 @@ pub const DAEMON_HEARTBEATS_FILE: &str = "daemon-heartbeats.json";
 /// a 1-second-scale heartbeat loop burns a full agent turn budget
 /// without bound.
 pub const MIN_HEARTBEAT_INTERVAL_SECS: u64 = 60;
+/// Heartbeat last-fired state file inside the data dir (CLI-28): a
+/// JSON object mapping heartbeat id → unix-seconds last fired,
+/// persisted by the loop so a restart does not re-fire every
+/// heartbeat immediately.
+pub const DAEMON_HEARTBEAT_STATE_FILE: &str = "daemon-heartbeat-state.json";
+/// Wall-clock bound for one heartbeat turn (CLI-28): a hung
+/// provider/tool call times out instead of stalling the daemon
+/// loop (and its pid-file liveness heartbeat) indefinitely.
+pub const HEARTBEAT_TURN_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// One heartbeat definition the daemon fires.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -95,6 +106,12 @@ impl DaemonPaths {
     #[must_use]
     pub fn heartbeats_file(&self) -> PathBuf {
         self.data_dir.join(DAEMON_HEARTBEATS_FILE)
+    }
+
+    /// Heartbeat last-fired state file path (CLI-28).
+    #[must_use]
+    pub fn heartbeat_state_file(&self) -> PathBuf {
+        self.data_dir.join(DAEMON_HEARTBEAT_STATE_FILE)
     }
 }
 
@@ -306,6 +323,92 @@ pub fn save_heartbeats(paths: &DaemonPaths, heartbeats: &[DaemonHeartbeat]) -> s
     std::fs::write(paths.heartbeats_file(), text)
 }
 
+/// Current unix seconds (0 before the epoch / on clock failure).
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Load persisted heartbeat last-fired instants (CLI-28): absent
+/// file → empty map; unreadable/malformed → `Err` with the reason
+/// (the loop logs it and starts fresh, like a corrupt config).
+pub fn load_heartbeat_state(
+    paths: &DaemonPaths,
+) -> Result<std::collections::HashMap<String, i64>, String> {
+    match std::fs::read_to_string(paths.heartbeat_state_file()) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| {
+            format!(
+                "parse heartbeat state {}: {e}",
+                paths.heartbeat_state_file().display()
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(std::collections::HashMap::new()),
+        Err(e) => Err(format!(
+            "read {}: {e}",
+            paths.heartbeat_state_file().display()
+        )),
+    }
+}
+
+/// Persist heartbeat last-fired instants (creates the data dir).
+pub fn save_heartbeat_state(
+    paths: &DaemonPaths,
+    state: &std::collections::HashMap<String, i64>,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(&paths.data_dir)?;
+    let text = serde_json::to_string(state).unwrap_or_else(|_| "{}".to_owned());
+    std::fs::write(paths.heartbeat_state_file(), text)
+}
+
+/// Whether a heartbeat is due at `now_unix` given its last firing
+/// (CLI-28): never fired → due; otherwise due once the interval
+/// has elapsed since the (possibly persisted) last firing.
+fn heartbeat_due(last_fired_unix: Option<i64>, interval_seconds: u64, now_unix: i64) -> bool {
+    match last_fired_unix {
+        None => true,
+        Some(at) => {
+            now_unix.saturating_sub(at) >= i64::try_from(interval_seconds).unwrap_or(i64::MAX)
+        }
+    }
+}
+
+/// Outcome of one bounded heartbeat turn (CLI-28).
+#[derive(Debug)]
+enum HeartbeatTurnOutcome {
+    /// Turn finished (carries steps + answer length for the log).
+    Completed {
+        /// Agent steps the turn ran.
+        steps: usize,
+        /// Answer text length in chars.
+        chars: usize,
+    },
+    /// Turn returned an error.
+    Failed(String),
+    /// Turn exceeded its wall-clock bound and was dropped.
+    TimedOut,
+}
+
+/// Run one heartbeat turn bounded by `timeout` (CLI-28): a hung
+/// provider/tool call is cut off at the deadline instead of
+/// stalling the daemon loop indefinitely.
+async fn run_heartbeat_turn(
+    agent: &Agent,
+    history: &mut Vec<Message>,
+    prompt: &str,
+    ctx: &ToolContext,
+    timeout: Duration,
+) -> HeartbeatTurnOutcome {
+    match tokio::time::timeout(timeout, agent.run_turn(history, prompt.to_owned(), ctx)).await {
+        Ok(Ok(out)) => HeartbeatTurnOutcome::Completed {
+            steps: out.steps,
+            chars: out.text.len(),
+        },
+        Ok(Err(e)) => HeartbeatTurnOutcome::Failed(e.to_string()),
+        Err(_) => HeartbeatTurnOutcome::TimedOut,
+    }
+}
+
 /// Parse a `--heartbeat "id|prompt|seconds"` spec.
 pub fn parse_heartbeat_spec(spec: &str) -> Option<DaemonHeartbeat> {
     let mut parts = spec.splitn(3, '|');
@@ -449,8 +552,17 @@ pub async fn run_daemon_loop(
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     write_pid_file(&paths, my_pid, Some(&token))?;
     let agent = Agent::new(provider, tools, cfg);
-    let mut last_fired: std::collections::HashMap<String, std::time::Instant> =
-        std::collections::HashMap::new();
+    // CLI-28: last-fired instants persist across restarts (unix
+    // seconds per heartbeat id); a corrupt state file logs and
+    // starts fresh instead of preventing the daemon from running.
+    let mut last_fired: std::collections::HashMap<String, i64> = match load_heartbeat_state(&paths)
+    {
+        Ok(state) => state,
+        Err(e) => {
+            println!("daemon heartbeat state error: {e} (starting fresh)");
+            std::collections::HashMap::new()
+        }
+    };
     println!(
         "primecortex daemon {my_pid} started (data={}, interval={}s)",
         paths.data_dir.display(),
@@ -478,10 +590,11 @@ pub async fn run_daemon_loop(
             }
         };
         for hb in &heartbeats {
-            let due = match last_fired.get(&hb.id) {
-                None => true,
-                Some(at) => at.elapsed() >= Duration::from_secs(hb.interval_seconds),
-            };
+            let due = heartbeat_due(
+                last_fired.get(&hb.id).copied(),
+                hb.interval_seconds,
+                now_unix(),
+            );
             if due {
                 let mut history: Vec<Message> = Vec::new();
                 let ctx = ToolContext {
@@ -492,23 +605,42 @@ pub async fn run_daemon_loop(
                     "daemon heartbeat {} firing ({}s interval)",
                     hb.id, hb.interval_seconds
                 );
-                match agent.run_turn(&mut history, hb.prompt.clone(), &ctx).await {
-                    Ok(out) => {
+                // CLI-28: bounded turn — a hung provider/tool call
+                // times out instead of stalling the loop forever.
+                match run_heartbeat_turn(
+                    &agent,
+                    &mut history,
+                    &hb.prompt,
+                    &ctx,
+                    HEARTBEAT_TURN_TIMEOUT,
+                )
+                .await
+                {
+                    HeartbeatTurnOutcome::Completed { steps, chars } => {
                         println!(
-                            "daemon heartbeat {} done ({} steps, {} chars)",
-                            hb.id,
-                            out.steps,
-                            out.text.len()
+                            "daemon heartbeat {} done ({steps} steps, {chars} chars)",
+                            hb.id
                         );
                     }
-                    Err(e) => {
+                    HeartbeatTurnOutcome::Failed(e) => {
                         println!("daemon heartbeat {} error: {e}", hb.id);
+                    }
+                    HeartbeatTurnOutcome::TimedOut => {
+                        println!(
+                            "daemon heartbeat {} timed out after {}s",
+                            hb.id,
+                            HEARTBEAT_TURN_TIMEOUT.as_secs()
+                        );
                     }
                 }
                 // Record the firing time only after the turn ran, so
                 // the interval measures turn-to-turn spacing (and a
-                // failing turn does not spin every tick).
-                last_fired.insert(hb.id.clone(), std::time::Instant::now());
+                // failing turn does not spin every tick) — and
+                // persist it so a restart respects the interval.
+                last_fired.insert(hb.id.clone(), now_unix());
+                if let Err(e) = save_heartbeat_state(&paths, &last_fired) {
+                    println!("daemon heartbeat {} state save failed: {e}", hb.id);
+                }
             }
         }
         if heartbeats.is_empty() {
@@ -724,5 +856,144 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+
+    /// Counting provider whose stream never yields (a hung turn).
+    struct CountingHangingProvider {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for CountingHangingProvider {
+        fn slug(&self) -> &str {
+            "counting-hanging"
+        }
+
+        fn default_model(&self) -> &str {
+            "counting-hanging-model"
+        }
+
+        async fn stream(
+            &self,
+            _req: primecortex_provider::CompletionRequest,
+        ) -> primecortex_types::Result<
+            std::pin::Pin<
+                Box<
+                    dyn futures::Stream<
+                            Item = primecortex_types::Result<primecortex_provider::ProviderEvent>,
+                        > + Send,
+                >,
+            >,
+        > {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Box::pin(futures::stream::pending()))
+        }
+    }
+
+    /// CLI-28 (persistence half): a heartbeat fired just before a
+    /// daemon restart must not fire again immediately on the next
+    /// start — last-fired instants persist in the data dir.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_restart_does_not_refire_recent_heartbeat() {
+        let paths = tmp_paths("restart");
+        let hb = DaemonHeartbeat {
+            id: "hb1".to_owned(),
+            prompt: "wake up".to_owned(),
+            interval_seconds: 3600,
+        };
+        save_heartbeats(&paths, &[hb]).expect("save heartbeats");
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        std::fs::write(
+            paths.data_dir.join("daemon-heartbeat-state.json"),
+            format!("{{\"hb1\":{now_unix}}}"),
+        )
+        .expect("seed heartbeat state");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider: Arc<dyn Provider> = Arc::new(CountingHangingProvider {
+            calls: Arc::clone(&calls),
+        });
+        let task = tokio::spawn(run_daemon_loop(
+            paths.clone(),
+            Duration::from_millis(50),
+            provider,
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            "/tmp".to_owned(),
+        ));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        task.abort();
+        let _ = task.await;
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a recently-fired heartbeat must not refire immediately after a restart"
+        );
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+
+    /// CLI-28: heartbeat state round-trips through its file and the
+    /// due check honours a persisted last-fired instant.
+    #[test]
+    fn heartbeat_state_round_trips_and_due_logic_uses_it() {
+        let paths = tmp_paths("state");
+        // Absent file: empty state, everything due.
+        assert!(load_heartbeat_state(&paths).expect("absent").is_empty());
+        let mut state = std::collections::HashMap::new();
+        state.insert("hb1".to_owned(), 1000_i64);
+        save_heartbeat_state(&paths, &state).expect("save state");
+        assert_eq!(load_heartbeat_state(&paths).expect("load"), state);
+        assert!(
+            !heartbeat_due(Some(1000), 300, 1200),
+            "200s < 300s interval"
+        );
+        assert!(heartbeat_due(Some(1000), 300, 1300), "300s >= interval");
+        assert!(heartbeat_due(None, 300, 1300), "never fired is due");
+        // Corrupt state is reported, not silently emptied.
+        std::fs::write(paths.heartbeat_state_file(), "{not json").expect("write corrupt");
+        let err = load_heartbeat_state(&paths).expect_err("corrupt state");
+        assert!(err.contains("parse"), "{err}");
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+
+    /// CLI-28 (timeout half): one heartbeat turn is cut off at its
+    /// bound when the provider hangs; a healthy provider completes.
+    #[tokio::test]
+    async fn heartbeat_turn_is_bounded_by_its_timeout() {
+        let ctx = ToolContext {
+            cwd: "/tmp".to_owned(),
+            session_id: "hb-test".to_owned(),
+        };
+        let hung: Arc<dyn Provider> = Arc::new(CountingHangingProvider {
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
+        let agent = Agent::new(hung, Arc::new(ToolRegistry::new()), AgentConfig::default());
+        let mut history: Vec<Message> = Vec::new();
+        let started = std::time::Instant::now();
+        let outcome = run_heartbeat_turn(
+            &agent,
+            &mut history,
+            "wake",
+            &ctx,
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(
+            matches!(outcome, HeartbeatTurnOutcome::TimedOut),
+            "hung turn must time out, got {outcome:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let awake: Arc<dyn Provider> =
+            Arc::new(primecortex_provider::fake::FakeProvider::text_only("awake"));
+        let agent = Agent::new(awake, Arc::new(ToolRegistry::new()), AgentConfig::default());
+        let mut history: Vec<Message> = Vec::new();
+        let outcome =
+            run_heartbeat_turn(&agent, &mut history, "wake", &ctx, Duration::from_secs(5)).await;
+        assert!(
+            matches!(outcome, HeartbeatTurnOutcome::Completed { .. }),
+            "healthy turn completes, got {outcome:?}"
+        );
     }
 }
