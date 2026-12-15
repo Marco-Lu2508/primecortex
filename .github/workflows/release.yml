@@ -15,8 +15,29 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Release gate: binaries are built only after the fmt/clippy/test
+  # suite passes for the tagged commit. This mirrors the CI `check`
+  # job so a tag pushed on a red commit produces no release artifacts.
+  test:
+    name: fmt / clippy / test (release gate)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --workspace
+
   binaries:
     name: Binaries (${{ matrix.target }})
+    needs: test
     strategy:
       fail-fast: false
       matrix:
@@ -45,6 +66,34 @@ jobs:
           cargo build --release --locked --target ${{ matrix.target }}
           -p primecortex-cli --bin primecortex
           -p primecortex-tools --bin primecortex-mcp-fake
+      - name: Smoke built binaries (Unix)
+        if: matrix.os != 'windows'
+        run: |
+          set -euo pipefail
+          "target/${{ matrix.target }}/release/primecortex" --version
+          # mcp-fake ignores argv and serves MCP over stdio. With stdin
+          # at EOF it starts, reports ConnectionClosed on the missing
+          # initialize request and exits 1; that (plus termination well
+          # inside the timeout) proves the binary loads and runs. A
+          # timeout (124) or missing binary (127) is a real failure.
+          code=0
+          timeout 10 "target/${{ matrix.target }}/release/primecortex-mcp-fake" --version </dev/null || code=$?
+          if [ "$code" -eq 124 ] || [ "$code" -eq 127 ]; then
+            echo "primecortex-mcp-fake smoke failed with exit $code" >&2
+            exit 1
+          fi
+      - name: Smoke built binaries (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & "target/${{ matrix.target }}/release/primecortex.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "primecortex --version exited $LASTEXITCODE" }
+          cmd /c "target\${{ matrix.target }}\release\primecortex-mcp-fake.exe --version < NUL"
+          # stdio MCP server: with stdin at EOF it exits 1 with
+          # ConnectionClosed, which proves it loaded and ran. Only a
+          # missing/unexecutable binary (127) is treated as failure.
+          if ($LASTEXITCODE -eq 127) { throw "primecortex-mcp-fake could not execute (exit 127)" }
       - name: Package (Unix)
         if: matrix.os != 'windows'
         run: |
@@ -148,8 +197,9 @@ jobs:
             ## Docker Package (GHCR — `linux/amd64` + `linux/arm64`)
             ```bash
             docker pull ghcr.io/marco-lu2508/primecortex:${{ github.ref_name }}
-            docker run -d --name primecortex -p 8765:8765 -v primecortex_data:/data ghcr.io/marco-lu2508/primecortex:${{ github.ref_name }}
+            docker run -d --name primecortex -p 127.0.0.1:8765:8765 -e PRIMECORTEX_WEB_TOKEN=<strong-random-token> -v primecortex_data:/data ghcr.io/marco-lu2508/primecortex:${{ github.ref_name }}
             ```
+            The port binds to loopback only; expose it deliberately behind a TLS reverse proxy.
           files: |
             dist/*.tar.gz
             dist/THIRD_PARTY_LICENSES.html

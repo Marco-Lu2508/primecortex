@@ -3,10 +3,19 @@
 # while all agents automatically share infrastructure changes, runbooks, and learned knowledge
 # through the central PrimeCortex Team Hub.
 #
+# All web ports bind to 127.0.0.1 only. To expose a member deliberately,
+# put a TLS reverse proxy in front of its loopback port; do not publish
+# the port on 0.0.0.0 without a token and TLS.
+#
 # Quick start:
-#   export TEAM_SYNC_TOKEN="change-me-to-a-strong-random-token"
-#   export OPENAI_API_KEY="sk-..."
+#   export PRIMECORTEX_WEB_TOKEN="<strong-random-token>"
+#   export TEAM_SYNC_TOKEN="<strong-random-token>"
+#   export PRIMECORTEX_API_KEY="<provider-key>"
 #   docker compose -f docker-compose.team.yml up -d --build
+#
+# TEAM_SYNC_TOKEN and PRIMECORTEX_API_KEY have no defaults: compose
+# refuses to start without them (the binary reads PRIMECORTEX_API_KEY,
+# not provider-specific key variables).
 
 services:
   primecortex-hub:
@@ -16,12 +25,12 @@ services:
     environment:
       PRIMECORTEX_TEAM_NODE_ID: team-hub
       PRIMECORTEX_TEAM_AUTHOR: hub
-      PRIMECORTEX_TEAM_TOKEN: ${TEAM_SYNC_TOKEN:-dev-team-token}
-      PRIMECORTEX_WEB_TOKEN: ${HUB_WEB_TOKEN:-}
+      PRIMECORTEX_TEAM_TOKEN: ${TEAM_SYNC_TOKEN:?set TEAM_SYNC_TOKEN}
+      PRIMECORTEX_WEB_TOKEN: ${PRIMECORTEX_WEB_TOKEN:?set PRIMECORTEX_WEB_TOKEN}
     volumes:
       - hub_data:/data
     ports:
-      - "8760:8765"
+      - "127.0.0.1:8760:8765"
 
   primecortex-alice:
     build: .
@@ -33,14 +42,17 @@ services:
       PRIMECORTEX_TEAM_NODE_ID: container-alice
       PRIMECORTEX_TEAM_AUTHOR: alice
       PRIMECORTEX_TEAM_HUB_URL: http://primecortex-hub:8765
-      PRIMECORTEX_TEAM_TOKEN: ${TEAM_SYNC_TOKEN:-dev-team-token}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      PRIMECORTEX_TEAM_TOKEN: ${TEAM_SYNC_TOKEN:?set TEAM_SYNC_TOKEN}
+      PRIMECORTEX_WEB_TOKEN: ${PRIMECORTEX_WEB_TOKEN:?set PRIMECORTEX_WEB_TOKEN}
+      PRIMECORTEX_PROVIDER: "${PRIMECORTEX_PROVIDER:-openrouter}"
+      PRIMECORTEX_BASE_URL: "${PRIMECORTEX_BASE_URL:-}"
+      PRIMECORTEX_API_KEY: ${PRIMECORTEX_API_KEY:?set PRIMECORTEX_API_KEY}
+      PRIMECORTEX_MODEL: "${PRIMECORTEX_MODEL:-}"
     volumes:
       - alice_data:/data
       - ./workspaces/alice:/workspace
     ports:
-      - "8765:8765"
+      - "127.0.0.1:8765:8765"
 
   primecortex-bob:
     build: .
@@ -52,14 +64,17 @@ services:
       PRIMECORTEX_TEAM_NODE_ID: container-bob
       PRIMECORTEX_TEAM_AUTHOR: bob
       PRIMECORTEX_TEAM_HUB_URL: http://primecortex-hub:8765
-      PRIMECORTEX_TEAM_TOKEN: ${TEAM_SYNC_TOKEN:-dev-team-token}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      PRIMECORTEX_TEAM_TOKEN: ${TEAM_SYNC_TOKEN:?set TEAM_SYNC_TOKEN}
+      PRIMECORTEX_WEB_TOKEN: ${PRIMECORTEX_WEB_TOKEN:?set PRIMECORTEX_WEB_TOKEN}
+      PRIMECORTEX_PROVIDER: "${PRIMECORTEX_PROVIDER:-openrouter}"
+      PRIMECORTEX_BASE_URL: "${PRIMECORTEX_BASE_URL:-}"
+      PRIMECORTEX_API_KEY: ${PRIMECORTEX_API_KEY:?set PRIMECORTEX_API_KEY}
+      PRIMECORTEX_MODEL: "${PRIMECORTEX_MODEL:-}"
     volumes:
       - bob_data:/data
       - ./workspaces/bob:/workspace
     ports:
-      - "8766:8765"
+      - "127.0.0.1:8766:8765"
 
 volumes:
   hub_data:

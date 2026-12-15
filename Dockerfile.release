@@ -1,7 +1,9 @@
 # syntax=docker/dockerfile:1
 # Fast multi-arch release Dockerfile used by `.github/workflows/release.yml` to package
 # the pre-built `ubuntu-24.04` Linux binaries (`amd64` and `arm64`) into GHCR images.
-FROM ubuntu:24.04 AS runtime
+# Debian trixie (glibc 2.41) runs binaries linked on ubuntu-24.04 (glibc 2.39) and ships
+# Chromium as a normal apt package (Ubuntu 24.04 only has the snap).
+FROM debian:trixie-slim AS runtime
 ARG TARGETARCH
 ARG VERSION=dev
 
@@ -12,17 +14,34 @@ LABEL org.opencontainers.image.title="PrimeCortex" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 ENV DEBIAN_FRONTEND=noninteractive
+# Same browser package set as Dockerfile (chromium + fonts) so the GHCR
+# image matches its Browser CUA label.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    bash ca-certificates git curl ripgrep xvfb fonts-dejavu-core fonts-liberation \
+    bash ca-certificates git curl ripgrep xvfb chromium fonts-dejavu-core fonts-liberation \
     && rm -rf /var/lib/apt/lists/*
 
 COPY dist-bin/${TARGETARCH}/primecortex /usr/local/bin/primecortex
-RUN chmod +x /usr/local/bin/primecortex && mkdir -p /data /workspace
+RUN chmod +x /usr/local/bin/primecortex
 
+# Run unprivileged, same uid as Dockerfile. /data and /workspace are
+# owned by uid 10001; bind-mounted host workspaces must be writable
+# by that uid.
+RUN useradd -r -u 10001 primecortex \
+ && mkdir -p /data /workspace \
+ && chown -R primecortex:primecortex /data /workspace
+USER primecortex
 WORKDIR /workspace
 
 ENV PRIMECORTEX_DATA_DIR=/data
 ENV PRIMECORTEX_PROFILE=smart
+ENV PRIMECORTEX_CHROMIUM=/usr/bin/chromium
+# The container is the sandbox boundary for the browser tool, and
+# Docker's default seccomp profile blocks Chromium's own sandbox for
+# non-root users. This explicit opt-in makes the binary pass
+# --no-sandbox (it does so otherwise only for root); remove it if you
+# run Chromium under a seccomp profile that permits the sandbox.
+ENV PRIMECORTEX_CHROMIUM_NO_SANDBOX=1
+ENV HOME=/data
 ENV SHELL=/bin/bash
 
 EXPOSE 8765

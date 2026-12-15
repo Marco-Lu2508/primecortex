@@ -48,6 +48,12 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests
         run: cargo test --workspace
+      - name: Shellcheck install.sh
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y shellcheck
+          fi
+          shellcheck install.sh
 
   msrv:
     name: MSRV check (1.89)
@@ -68,3 +74,39 @@ jobs:
           key: msrv-1.89
       - name: Check on MSRV toolchain
         run: cargo check --workspace --all-targets --locked
+
+  windows:
+    name: Windows build + smoke
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-1.100.1
+      - name: Build CLI
+        run: cargo build --locked -p primecortex-cli --bin primecortex
+      - name: Smoke --version and fake run
+        shell: pwsh
+        run: |
+          & .\target\debug\primecortex.exe --version
+          & .\target\debug\primecortex.exe run --fake "say ready"
+
+  docker:
+    name: Docker build + smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v3
+      - name: Build image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: false
+          load: true
+          tags: primecortex:ci
+      - name: Smoke --version in image
+        run: docker run --rm --entrypoint primecortex primecortex:ci --version

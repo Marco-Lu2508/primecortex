@@ -2,7 +2,17 @@
 # + optional real Git remote sync + Agent-to-Agent (A2A) discovery.
 #
 # Usage:
-#   PRIMECORTEX_WEB_TOKEN=change-me docker compose -f docker-compose.multi-agent.yml up -d
+#   PRIMECORTEX_WEB_TOKEN=<strong-random-token> \
+#     docker compose -f docker-compose.multi-agent.yml up -d
+#
+# Ports bind to 127.0.0.1 only. Expose deliberately only behind a TLS
+# reverse proxy in front of the loopback port; do not publish on
+# 0.0.0.0 without a token and TLS.
+#
+# No `command:` override: both services use the image ENTRYPOINT
+# (`primecortex web --host 0.0.0.0 --port 8765 --data-dir /data
+# --cwd /workspace`). Binding 0.0.0.0 inside the container is safe
+# because the published host port is loopback-only.
 #
 # Each container keeps its own isolated sessions, workspace and credentials while
 # sharing durable infrastructure notes, learned conventions, and skills through
@@ -14,14 +24,13 @@ services:
     image: ghcr.io/marco-lu2508/primecortex:latest
     container_name: primecortex-ops
     restart: unless-stopped
-    command: ["web", "--host", "0.0.0.0", "--port", "8765", "--cwd", "/workspace"]
     ports:
-      - "8765:8765"
+      - "127.0.0.1:8765:8765"
     environment:
       PRIMECORTEX_INSTANCE_ID: "ops-agent"
       PRIMECORTEX_VAULT_DIR: "/shared-vault"
       PRIMECORTEX_PUBLIC_URL: "http://primecortex-ops:8765"
-      PRIMECORTEX_WEB_TOKEN: "${PRIMECORTEX_WEB_TOKEN:-}"
+      PRIMECORTEX_WEB_TOKEN: ${PRIMECORTEX_WEB_TOKEN:?set PRIMECORTEX_WEB_TOKEN}
     volumes:
       - ops_data:/data
       - shared_vault:/shared-vault
@@ -31,14 +40,13 @@ services:
     image: ghcr.io/marco-lu2508/primecortex:latest
     container_name: primecortex-dev
     restart: unless-stopped
-    command: ["web", "--host", "0.0.0.0", "--port", "8765", "--cwd", "/workspace"]
     ports:
-      - "8766:8765"
+      - "127.0.0.1:8766:8765"
     environment:
       PRIMECORTEX_INSTANCE_ID: "dev-agent"
       PRIMECORTEX_VAULT_DIR: "/shared-vault"
       PRIMECORTEX_PUBLIC_URL: "http://primecortex-dev:8765"
-      PRIMECORTEX_WEB_TOKEN: "${PRIMECORTEX_WEB_TOKEN:-}"
+      PRIMECORTEX_WEB_TOKEN: ${PRIMECORTEX_WEB_TOKEN:?set PRIMECORTEX_WEB_TOKEN}
     volumes:
       - dev_data:/data
       - shared_vault:/shared-vault
