@@ -1,0 +1,39 @@
+# Excluded bench crate (WAVE3 T1D): own [workspace] table keeps this crate
+# and its C-built SQLite reference out of the product workspace, the
+# product Cargo.lock and every release build. Product code must never
+# depend on this crate.
+[workspace]
+
+[package]
+name = "cortexdb-bench"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+repository = "https://github.com/Marco-Lu2508/primecortex"
+description = "CortexDB vs SQLite benchmark matrix and torture suite (bench-only, excluded from the product workspace)"
+keywords = ["database", "benchmark"]
+categories = ["development-tools"]
+
+[[bin]]
+name = "cortexdb-bench"
+path = "src/main.rs"
+
+[[bin]]
+name = "torture"
+path = "src/bin/torture.rs"
+
+[dependencies]
+# The engine under test, by path (same tree build as the product crate).
+primecortex-db = { path = "../../crates/primecortex-db" }
+# Bench-only SQLite reference (bundled amalgamation build). Allowed ONLY
+# in this excluded crate per WAVE3 T1D; never a product dependency.
+rusqlite = { version = "0.44", features = ["bundled"] }
+# JSON-lines result rows.
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
