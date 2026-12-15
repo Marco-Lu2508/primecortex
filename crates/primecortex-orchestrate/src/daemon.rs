@@ -104,18 +104,25 @@ impl DaemonPaths {
 pub const DAEMON_TOKEN_ENV: &str = "PRIMECORTEX_DAEMON_TOKEN";
 
 /// Read the daemon PID from the PID file (`None` = no daemon record).
-/// The file format is `<pid>\n<token>\n`; only the first line is the
-/// PID (legacy pid-only files still parse).
+/// The file format is `<pid> <token>\n` (token optional); only the
+/// first whitespace-separated field is the PID (legacy pid-only
+/// files parse identically).
 #[must_use]
 pub fn read_pid(paths: &DaemonPaths) -> Option<u32> {
     let text = std::fs::read_to_string(paths.pid_file()).ok()?;
-    text.lines().next()?.trim().parse::<u32>().ok()
+    text.split_whitespace().next()?.parse::<u32>().ok()
 }
 
-/// Read the identity token from the PID file's second line, when present.
+/// Read the identity token from the PID file (second field, when
+/// present; legacy two-line files are accepted too).
 #[must_use]
 pub fn read_pid_token(paths: &DaemonPaths) -> Option<String> {
     let text = std::fs::read_to_string(paths.pid_file()).ok()?;
+    let mut fields = text.split_whitespace();
+    let _pid = fields.next()?;
+    if let Some(token) = fields.next() {
+        return Some(token.to_owned());
+    }
     text.lines()
         .nth(1)
         .map(str::trim)
@@ -123,10 +130,14 @@ pub fn read_pid_token(paths: &DaemonPaths) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-/// Write the PID file (`<pid>\n<token>\n` when a token is given).
+/// Write the PID file (`<pid> <token>\n` when a token is given,
+/// plain `<pid>\n` otherwise). The first whitespace-separated token
+/// is always the PID, so external tools parsing the whole file as
+/// a number with a trailing-line trim keep working via the first
+/// field (legacy pid-only files parse identically).
 fn write_pid_file(paths: &DaemonPaths, pid: u32, token: Option<&str>) -> std::io::Result<()> {
     let body = match token {
-        Some(t) => format!("{pid}\n{t}\n"),
+        Some(t) => format!("{pid} {t}\n"),
         None => format!("{pid}\n"),
     };
     std::fs::write(paths.pid_file(), body)
@@ -173,7 +184,7 @@ pub fn pid_belongs_to_daemon(pid: u32, token: Option<&str>) -> bool {
                 .unwrap_or_default();
             base.contains("primecortex") || exe_name.as_deref().is_some_and(|name| name == base)
         });
-        return has_daemon_arg && binary_matches;
+        has_daemon_arg && binary_matches
     }
     #[cfg(not(target_os = "linux"))]
     {

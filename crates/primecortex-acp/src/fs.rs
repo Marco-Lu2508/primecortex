@@ -47,7 +47,8 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
             Component::RootDir | Component::Prefix(_) => out.push(component.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
-                let last_is_normal = matches!(out.components().last(), Some(Component::Normal(_)));
+                let last_is_normal =
+                    matches!(out.components().next_back(), Some(Component::Normal(_)));
                 if last_is_normal {
                     out.pop();
                 } else if !absolute {

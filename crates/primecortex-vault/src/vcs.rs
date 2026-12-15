@@ -128,9 +128,12 @@ fn confined_dest(root: &Path, rel: &str) -> Result<PathBuf> {
 }
 
 /// Whether `rel` (a vault-relative path) may be staged by Git sync:
-/// any `*.md` knowledge file, plus structured `json`/`toml` data
-/// files under `notes/`, `skills/`, or `memory/`. Everything else
-/// (env files, binaries, internal DB dirs) is never `git add`ed.
+/// vault knowledge documents — any `*.md` file, plus extension-less
+/// note keys under the knowledge dirs (`notes/`, `skills/`,
+/// `memory/`, `infra/` — `put_note` keeps extension-less keys such
+/// as `infra/gateway` verbatim) and structured `json`/`toml` data
+/// files under those dirs. Everything else (env files, binaries,
+/// internal DB dirs) is never `git add`ed.
 #[must_use]
 pub fn git_sync_allowlisted(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
@@ -138,10 +141,17 @@ pub fn git_sync_allowlisted(rel: &str) -> bool {
         return true;
     }
     let structured = lower.ends_with(".json") || lower.ends_with(".toml");
-    structured
-        && (lower.starts_with("notes/")
-            || lower.starts_with("skills/")
-            || lower.starts_with("memory/"))
+    let in_knowledge_dir = lower.starts_with("notes/")
+        || lower.starts_with("skills/")
+        || lower.starts_with("memory/")
+        || lower.starts_with("infra/");
+    if structured {
+        return in_knowledge_dir;
+    }
+    // Extension-less knowledge note (e.g. `infra/gateway`): the
+    // final component carries no `.` at all.
+    let final_component = lower.rsplit('/').next().unwrap_or("");
+    in_knowledge_dir && !final_component.contains('.')
 }
 
 fn git_output(root: &Path, args: &[&str]) -> Result<std::process::Output> {
