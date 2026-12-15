@@ -27,8 +27,55 @@ impl DbShared {
     }
 }
 
-/// Catch up with locks already held (state write + group).
+/// Errors that can mean a peer compaction changed the generation
+/// mid-operation (segment unlinked under us, or frames that no
+/// longer line up with our mirrored state).
+pub(crate) fn is_stale_generation_error(error: &Error) -> bool {
+    matches!(error, Error::Corruption { .. })
+        || matches!(error, Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Catch up with locks already held (state write + group). If the
+/// attempt fails because a peer compaction swapped the generation
+/// mid-flight (manifest read first, segments deleted under the
+/// append/scan path, or a reload racing another compaction), reload
+/// from the newest manifest and retry, a bounded number of times.
+/// A reload replaces state wholesale, so partial applies from the
+/// failed attempt are discarded.
 pub(crate) fn catch_up_inner(
+    shared: &DbShared,
+    inner: &mut DbInner,
+    group: &mut GroupInner,
+) -> Result<()> {
+    let mut result = catch_up_inner_once(shared, inner, group);
+    for _ in 0..3 {
+        match result {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if !is_stale_generation_error(&error) {
+                    return Err(error);
+                }
+                let disk = match Manifest::load(&shared.dir) {
+                    Ok(Some(manifest)) => manifest,
+                    _ => return Err(error),
+                };
+                if disk.generation == inner.manifest.generation
+                    && is_prefix(&inner.state.segments_names(), &disk.segments)
+                {
+                    return Err(error);
+                }
+                if !group.frames.is_empty() || group.leader_active {
+                    return Err(error);
+                }
+                result = reload(shared, inner, group);
+            }
+        }
+    }
+    result
+}
+
+/// Catch up with locks already held (state write + group).
+fn catch_up_inner_once(
     shared: &DbShared,
     inner: &mut DbInner,
     group: &mut GroupInner,
@@ -55,6 +102,7 @@ pub(crate) fn catch_up_inner(
         if !group.frames.is_empty() || group.leader_active {
             // A local generation is in flight; applying it on top of a
             // reloaded state would corrupt positions. Retry next time.
+            shared.ensure_segment_readers(&inner.state);
             return Ok(());
         }
         return reload(shared, inner, group);
@@ -82,6 +130,7 @@ pub(crate) fn catch_up_inner(
             inner.manifest = disk_manifest;
             shared.refresh_stamp(inner);
             sync_allocators(inner, group);
+            shared.ensure_segment_readers(&inner.state);
             return Ok(());
         }
     }
@@ -134,6 +183,7 @@ pub(crate) fn catch_up_inner(
     inner.manifest = disk_manifest;
     shared.refresh_stamp(inner);
     sync_allocators(inner, group);
+    shared.ensure_segment_readers(&inner.state);
     Ok(())
 }
 
@@ -216,6 +266,7 @@ fn reload(shared: &DbShared, inner: &mut DbInner, group: &mut GroupInner) -> Res
         let mut readers = shared.seg_readers.lock().unwrap_or_else(|e| e.into_inner());
         readers.clear();
     }
+    shared.ensure_segment_readers(&inner.state);
     group.overlay.clear();
     group.new_tables.clear();
     group.next_table_id = inner.state.next_table_id;

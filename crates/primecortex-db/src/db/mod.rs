@@ -364,6 +364,31 @@ impl DbShared {
         let live: u64 = state.segments.iter().map(|m| m.live_bytes).sum();
         (total, live)
     }
+
+    /// Open (and cache) a read handle for every segment in `state`,
+    /// ignoring failures. Handles are opened proactively so that a
+    /// peer compaction unlinking old segments cannot break reads
+    /// through refs resolved just before: on Unix an open fd keeps
+    /// the unlinked file readable, and on Windows the delete fails
+    /// while held open and lands in the trash list instead.
+    pub(crate) fn ensure_segment_readers(&self, state: &State) {
+        let mut readers = self.seg_readers.lock().unwrap_or_else(|e| e.into_inner());
+        for meta in &state.segments {
+            if !readers.contains_key(&meta.name)
+                && let Ok(file) = File::open(self.dir.join(&meta.name))
+            {
+                readers.insert(meta.name.clone(), file);
+            }
+        }
+    }
+
+    /// Catch up regardless of `read_catch_up` (used to retry a read
+    /// that hit a stale generation after a peer compaction).
+    pub(crate) fn force_catch_up(&self) -> Result<()> {
+        let mut group = self.lock_group();
+        let mut inner = self.lock_state_write();
+        crate::db::catch_up::catch_up_inner(self, &mut inner, &mut group)
+    }
 }
 
 impl Db {
@@ -434,6 +459,10 @@ impl Db {
             options,
             lock_file,
         });
+        {
+            let inner = shared.lock_state_read();
+            shared.ensure_segment_readers(&inner.state);
+        }
         Ok(Self { shared })
     }
 

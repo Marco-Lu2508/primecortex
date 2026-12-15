@@ -243,16 +243,47 @@ fn compact_child_entry() {
         return;
     };
     let dir = std::env::var("PCX2_COMPACT_DIR").expect("child dir");
+    if role == "stale" {
+        // Deterministic race: catch-up disabled, resolve refs with an
+        // early read, wait while the parent compacts and deletes the
+        // old segments, then read keys in later (unopened) segments.
+        let mut opts = Options::default()
+            .segment_bytes(4096)
+            .auto_compact(false)
+            .read_catch_up(false);
+        opts.cache_bytes = 0;
+        let db = Db::open(&dir, opts).expect("stale child open");
+        assert_eq!(
+            db.get("t", b"early").expect("early read"),
+            Some(vec![b'E'; 600])
+        );
+        let ready = std::env::var("PCX2_COMPACT_READY").expect("ready path");
+        let go = std::env::var("PCX2_COMPACT_GO").expect("go path");
+        std::fs::write(&ready, b"ready").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !Path::new(&go).exists() {
+            assert!(Instant::now() < deadline, "timed out waiting for go file");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for i in [0u64, 10, 20, 30, 35, 39] {
+            let key = format!("k{i:02}");
+            let value = db
+                .get("t", key.as_bytes())
+                .unwrap_or_else(|e| panic!("stale read of {key} after peer compaction: {e:?}"));
+            assert_eq!(value, Some(vec![i as u8; 600]), "key {key}");
+        }
+        return;
+    }
     let db = Db::open(&dir, Options::default()).expect("child open");
     match role.as_str() {
         "reader" => {
             let out = std::env::var("PCX2_COMPACT_OUT").expect("child out");
-            let iters: u64 = std::env::var("PCX2_COMPACT_ITERS")
-                .unwrap_or_else(|_| "500".into())
-                .parse()
-                .unwrap();
+            let stop = std::env::var("PCX2_COMPACT_STOP").expect("stop path");
             let mut prev_gen = db.stats().unwrap().generation;
-            for iter in 0..iters {
+            for iter in 0..1_000_000u64 {
+                if Path::new(&stop).exists() {
+                    break;
+                }
                 for skip in 0..3u64 {
                     let i = (iter * 3 + skip) % MP_KEYS;
                     let key = format!("k{i:06}");
@@ -274,7 +305,7 @@ fn compact_child_entry() {
     }
 }
 
-fn spawn_reader(dir: &Path, out: &Path) -> Child {
+fn spawn_reader(dir: &Path, out: &Path, stop: &Path) -> Child {
     let exe = std::env::current_exe().expect("current exe");
     Command::new(exe)
         .arg("--exact")
@@ -283,7 +314,7 @@ fn spawn_reader(dir: &Path, out: &Path) -> Child {
         .env("PCX2_COMPACT_ROLE", "reader")
         .env("PCX2_COMPACT_DIR", dir)
         .env("PCX2_COMPACT_OUT", out)
-        .env("PCX2_COMPACT_ITERS", "600")
+        .env("PCX2_COMPACT_STOP", stop)
         .spawn()
         .expect("spawn reader")
 }
@@ -307,9 +338,15 @@ fn second_process_sees_new_generation_while_first_compacts() {
     }
     let generation = db.stats().unwrap().generation;
     let out = dir.join("reader-generation.txt");
-    let child = spawn_reader(&dir, &out);
+    let stop = dir.join("reader-stop.txt");
+    let child = spawn_reader(&dir, &out, &stop);
     std::thread::sleep(Duration::from_millis(50));
-    db.compact().unwrap();
+    // Twenty compactions back to back while the reader reads: any
+    // stale-generation race window is hit repeatedly.
+    for _ in 0..20 {
+        db.compact().unwrap();
+    }
+    std::fs::write(&stop, b"stop").unwrap();
     let status = child.wait_with_output().unwrap();
     assert!(
         status.status.success(),
@@ -327,6 +364,66 @@ fn second_process_sees_new_generation_while_first_compacts() {
         assert_eq!(
             db.get("t", format!("k{j:06}").as_bytes()).unwrap(),
             Some(mp_value(j))
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stale_reader_survives_peer_compaction_deterministic() {
+    let dir = temp_dir("stale");
+    let db = Db::open(
+        &dir,
+        Options::default().segment_bytes(4096).auto_compact(false),
+    )
+    .unwrap();
+    db.put("t", b"early", &vec![b'E'; 600]).unwrap();
+    for i in 0..40u64 {
+        db.put("t", format!("k{i:02}").as_bytes(), &vec![i as u8; 600])
+            .unwrap();
+    }
+    let ready = dir.join("stale-ready.txt");
+    let go = dir.join("stale-go.txt");
+    let exe = std::env::current_exe().expect("current exe");
+    let mut child = Command::new(exe)
+        .arg("--exact")
+        .arg("compact_child_entry")
+        .arg("--nocapture")
+        .env("PCX2_COMPACT_ROLE", "stale")
+        .env("PCX2_COMPACT_DIR", &dir)
+        .env("PCX2_COMPACT_READY", &ready)
+        .env("PCX2_COMPACT_GO", &go)
+        .spawn()
+        .expect("spawn stale reader");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ready.exists() {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("stale reader exited early with {status}");
+        }
+        assert!(Instant::now() < deadline, "stale reader never became ready");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Compact (and delete every old segment) while the stale reader
+    // holds only its in-memory refs to the old generation.
+    db.compact().unwrap();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.starts_with("seg-000001-"),
+            "old segment still present before go: {name}"
+        );
+    }
+    std::fs::write(&go, b"go").unwrap();
+    let status = child.wait_with_output().unwrap();
+    assert!(
+        status.status.success(),
+        "stale reader failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    for i in [0u64, 10, 20, 30, 35, 39] {
+        assert_eq!(
+            db.get("t", format!("k{i:02}").as_bytes()).unwrap(),
+            Some(vec![i as u8; 600])
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
