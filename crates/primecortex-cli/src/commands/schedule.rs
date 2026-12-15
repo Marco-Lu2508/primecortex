@@ -3,6 +3,18 @@
 
 use super::*;
 
+/// Earliest `(job id, instant)` candidate (CLI-30): compares
+/// `DateTime` values (ties broken by job id for determinism);
+/// RFC3339 strings are formatting for display only.
+#[must_use]
+pub(crate) fn earliest_next_run(
+    candidates: Vec<(String, chrono::DateTime<chrono::Utc>)>,
+) -> Option<(String, chrono::DateTime<chrono::Utc>)> {
+    candidates
+        .into_iter()
+        .min_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+}
+
 pub(crate) async fn cmd_schedule(args: &[String]) -> anyhow::Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("");
     let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
@@ -39,21 +51,16 @@ pub(crate) async fn cmd_schedule(args: &[String]) -> anyhow::Result<()> {
         }
         "next" => {
             let jobs = registry.list().await.map_err(|e| anyhow::anyhow!("{e}"))?;
-            let mut best: Option<(String, String)> = None;
+            // CLI-30: compare instants, not RFC3339 strings (different
+            // UTC offsets order wrong lexicographically).
+            let mut candidates: Vec<(String, chrono::DateTime<chrono::Utc>)> = Vec::new();
             for job in &jobs {
                 if let Ok(dt) = job.next_run_after(now) {
-                    let when = dt.to_rfc3339();
-                    let replace = match &best {
-                        None => true,
-                        Some((_, best_when)) => when < *best_when,
-                    };
-                    if replace {
-                        best = Some((job.id.clone(), when));
-                    }
+                    candidates.push((job.id.clone(), dt.with_timezone(&chrono::Utc)));
                 }
             }
-            match best {
-                Some((id, when)) => println!("next run: {id} at {when}"),
+            match earliest_next_run(candidates) {
+                Some((id, when)) => println!("next run: {id} at {}", when.to_rfc3339()),
                 None => println!("no upcoming runs (no active jobs)"),
             }
             Ok(())
@@ -301,5 +308,32 @@ pub(crate) async fn cmd_goal(args: &[String]) -> anyhow::Result<()> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod schedule_next_tests {
+    use super::earliest_next_run;
+
+    /// CLI-30: `09:00+01:00` (08:00Z) beats `08:30Z` as an instant,
+    /// even though the RFC3339 strings compare the other way.
+    #[test]
+    fn earliest_next_run_compares_instants_not_strings() {
+        let plus_one: chrono::DateTime<chrono::Utc> =
+            chrono::DateTime::parse_from_rfc3339("2026-01-01T09:00:00+01:00")
+                .expect("parse")
+                .with_timezone(&chrono::Utc);
+        let zulu: chrono::DateTime<chrono::Utc> =
+            chrono::DateTime::parse_from_rfc3339("2026-01-01T08:30:00Z")
+                .expect("parse")
+                .with_timezone(&chrono::Utc);
+        assert!(plus_one < zulu);
+        let best = earliest_next_run(vec![
+            ("job-zulu".to_owned(), zulu),
+            ("job-plus-one".to_owned(), plus_one),
+        ])
+        .expect("a next run");
+        assert_eq!(best.0, "job-plus-one");
+        assert!(earliest_next_run(Vec::new()).is_none());
     }
 }

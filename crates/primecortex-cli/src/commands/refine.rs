@@ -58,6 +58,26 @@ impl primecortex_core::RefineScorer for EvalGateScorer {
     }
 }
 
+/// Refuse an `--apply` whose gate cannot actually judge the edit
+/// (CLI-37): with a fake provider baseline == candidate, so a pass
+/// proves nothing — `--apply` requires a real provider, or the
+/// explicit `--no-gate` acknowledgement.
+#[must_use]
+pub(crate) const fn refine_apply_refusal(
+    apply: bool,
+    gate_is_fake: bool,
+    no_gate: bool,
+) -> Option<&'static str> {
+    if apply && gate_is_fake && !no_gate {
+        Some(
+            "refusing --apply with a fake provider (the gate cannot judge the edit: baseline == candidate); \
+             use a real provider or pass --no-gate explicitly",
+        )
+    } else {
+        None
+    }
+}
+
 /// `primecortex refine [--focus TEXT] [--apply]` — two-phase harness refinement.
 ///
 /// **Plan** runs one reflector turn over a snapshot of the current
@@ -143,6 +163,12 @@ pub(crate) async fn cmd_refine(args: &[String]) -> anyhow::Result<()> {
         );
         return Ok(());
     }
+    // CLI-37: refuse BEFORE any mutation when the gate is fake —
+    // the warning must not arrive after the edit it warns about.
+    if let Some(reason) = refine_apply_refusal(apply, gate_is_fake, no_gate) {
+        eprintln!("[refine] {reason}");
+        std::process::exit(1);
+    }
     let applied = refiner
         .apply_pending(&harness)
         .await
@@ -177,4 +203,19 @@ pub(crate) async fn cmd_refine(args: &[String]) -> anyhow::Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod refine_refusal_tests {
+    use super::refine_apply_refusal;
+
+    /// CLI-37: fake-provider `--apply` is refused before applying;
+    /// plan-only, real-provider, and explicit `--no-gate` pass.
+    #[test]
+    fn fake_provider_apply_is_refused_before_mutation() {
+        assert!(refine_apply_refusal(true, true, false).is_some());
+        assert!(refine_apply_refusal(false, true, false).is_none());
+        assert!(refine_apply_refusal(true, false, false).is_none());
+        assert!(refine_apply_refusal(true, true, true).is_none());
+    }
 }
