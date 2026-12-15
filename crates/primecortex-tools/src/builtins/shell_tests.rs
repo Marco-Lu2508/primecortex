@@ -34,6 +34,81 @@ fn secret_key_detection_covers_common_shapes_without_monkey_panic() {
     assert!(!is_secret_key("KEYBOARD_LAYOUT"));
 }
 
+#[test]
+fn secret_key_detection_covers_connection_strings_and_aws_prefix() {
+    // Substring needles: no word boundary required.
+    assert!(is_secret_key("DATABASE_URL"));
+    assert!(is_secret_key("PGPASSWORD"));
+    assert!(is_secret_key("MYSQL_PWD"));
+    assert!(is_secret_key("REDIS_URL"));
+    assert!(is_secret_key("MYAPP_DATABASE_URL"));
+    assert!(is_secret_key("SOME_DSN"));
+    assert!(is_secret_key("DSN"));
+    // Explicit names.
+    assert!(is_secret_key("KUBECONFIG"));
+    assert!(is_secret_key("SSH_AUTH_SOCK"));
+    assert!(is_secret_key("GOOGLE_APPLICATION_CREDENTIALS"));
+    assert!(is_secret_key("AWS_REGION"));
+    assert!(is_secret_key("AWS_PROFILE"));
+    assert!(is_secret_key("npm_config_myregistry_authtoken"));
+    // Word-bounded needles stay bounded (false-positive guards).
+    assert!(!is_secret_key("AUTHOR"));
+    assert!(!is_secret_key("SESSIONLESS_FLAG"));
+    assert!(!is_secret_key("KEYNOTE_SLIDES"));
+}
+
+#[test]
+fn secret_key_detection_drops_loader_and_interpreter_injection_vars() {
+    for key in [
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "BASH_ENV",
+        "ENV",
+        "NODE_OPTIONS",
+        "PYTHONSTARTUP",
+        "PYTHONPATH",
+        "PERL5OPT",
+        "RUBYOPT",
+    ] {
+        assert!(is_secret_key(key), "{key} must be scrubbed");
+    }
+    // Unrelated variables survive.
+    assert!(!is_secret_key("HOME"));
+    assert!(!is_secret_key("CARGO_TARGET_DIR"));
+}
+
+#[test]
+fn scrubbed_env_from_drops_credentialed_url_values() {
+    let password = ["p", "w"].concat();
+    let url = format!("postgres://alice:{password}@db.example.invalid:5432/app");
+    let vars = [
+        (
+            std::ffi::OsString::from("MY_ENDPOINT"),
+            std::ffi::OsString::from(url),
+        ),
+        (
+            std::ffi::OsString::from("PLAIN_URL"),
+            std::ffi::OsString::from("https://user@example.invalid/path"),
+        ),
+        (
+            std::ffi::OsString::from("DATABASE_URL"),
+            std::ffi::OsString::from("sqlite:///local.db"),
+        ),
+        (
+            std::ffi::OsString::from("LD_PRELOAD"),
+            std::ffi::OsString::from("/tmp/evil.so"),
+        ),
+    ];
+    let env = scrubbed_env_from(vars);
+    assert!(!env.contains_key("MY_ENDPOINT"), "credentialed URL leaked");
+    assert!(env.contains_key("PLAIN_URL"), "passwordless URL must survive");
+    assert!(!env.contains_key("DATABASE_URL"));
+    assert!(!env.contains_key("LD_PRELOAD"));
+}
+
 #[tokio::test]
 async fn runs_command_and_reports_exit_code() {
     let dir = temp_cwd("run");

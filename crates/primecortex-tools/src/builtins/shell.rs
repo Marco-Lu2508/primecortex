@@ -279,13 +279,32 @@ where
         .filter_map(|(k, v)| {
             let key = k.to_string_lossy().into_owned();
             let value = v.to_string_lossy().into_owned();
-            if is_secret_key(&key) {
+            if is_secret_key(&key) || value_has_credentialed_url(&value) {
                 None
             } else {
                 Some((key, value))
             }
         })
         .collect()
+}
+
+/// Whether a value embeds credentials as `scheme://user:password@host`
+/// (any `://` authority whose userinfo contains a `:` password part).
+/// Passwordless URLs (`https://user@host/…`) are not secret-bearing.
+fn value_has_credentialed_url(value: &str) -> bool {
+    let mut search = 0usize;
+    while let Some(pos) = value[search..].find("://") {
+        let rest = &value[search + pos + 3..];
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..end];
+        if let Some(at) = authority.find('@')
+            && authority[..at].contains(':')
+        {
+            return true;
+        }
+        search += pos + 3;
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -545,26 +564,89 @@ fn is_executable_file(path: &std::path::Path) -> bool {
     path.is_file()
 }
 
-/// Whether an environment variable name looks secret-bearing.
+/// Whether an environment variable name must be scrubbed before a
+/// child inherits the environment. Covers:
+///
+/// - harness-internal prefixes (`PRIMECORTEX_`, `DIRIGENT_`);
+/// - loader/interpreter injection vars (`LD_PRELOAD`,
+///   `LD_LIBRARY_PATH`, `LD_AUDIT`, `DYLD_*`, `BASH_ENV`, `ENV`,
+///   `NODE_OPTIONS`, `PYTHONSTARTUP`, `PYTHONPATH`, `PERL5OPT`,
+///   `RUBYOPT`) — a child-controlled loader/interpreter hook must
+///   never ride along with the scrubbed environment;
+/// - connection-string names: `DATABASE_URL`, `*_DSN`, `PGPASSWORD`,
+///   `MYSQL_PWD`, `REDIS_URL`, `KUBECONFIG`, `SSH_AUTH_SOCK`,
+///   `GOOGLE_APPLICATION_CREDENTIALS`, any `AWS_*`, and
+///   `npm_config_*authtoken`;
+/// - substring needles `PASSWORD` / `PASSWD` / `SECRET` / `TOKEN` /
+///   `CREDENTIAL` / `PRIVATE` anywhere in the name;
+/// - word-bounded needles `KEY` / `AUTH` / `SESSION` (delimited by
+///   `_` or string edges), so `MONKEY` / `TURKEY` / `KEYBOARD_LAYOUT`
+///   stay false positives-free.
+///
+/// Values carrying `scheme://user:password@` URLs are dropped by
+/// [`scrubbed_env_from`] on top of this name check.
 pub fn is_secret_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     if upper.starts_with("PRIMECORTEX_") || upper.starts_with("DIRIGENT_") {
         return true;
     }
-    const NEEDLES: &[&str] = &[
-        "KEY",
-        "TOKEN",
-        "SECRET",
+    // Loader/interpreter injection: exact names plus the DYLD_ family.
+    if upper.starts_with("DYLD_")
+        || matches!(
+            upper.as_str(),
+            "LD_PRELOAD"
+                | "LD_LIBRARY_PATH"
+                | "LD_AUDIT"
+                | "BASH_ENV"
+                | "ENV"
+                | "NODE_OPTIONS"
+                | "PYTHONSTARTUP"
+                | "PYTHONPATH"
+                | "PERL5OPT"
+                | "RUBYOPT"
+        )
+    {
+        return true;
+    }
+    // Explicit connection-string / credential-file names.
+    if matches!(
+        upper.as_str(),
+        "DATABASE_URL"
+            | "PGPASSWORD"
+            | "MYSQL_PWD"
+            | "REDIS_URL"
+            | "KUBECONFIG"
+            | "SSH_AUTH_SOCK"
+            | "GOOGLE_APPLICATION_CREDENTIALS"
+            | "DSN"
+    ) || upper.ends_with("_DSN")
+        || upper.ends_with("DATABASE_URL")
+        || upper.starts_with("AWS_")
+        || (upper.starts_with("NPM_CONFIG_") && upper.contains("AUTHTOKEN"))
+    {
+        return true;
+    }
+    // Substring needles: any occurrence counts (PGPASSWORD, …).
+    const SUBSTRING_NEEDLES: &[&str] = &[
         "PASSWORD",
         "PASSWD",
+        "SECRET",
+        "TOKEN",
         "CREDENTIAL",
         "PRIVATE",
-        "AUTH",
-        "SESSION",
     ];
-    // Guard against false positives like `MONKEY` / `TURKEY`: a needle
-    // only counts when delimited by `_` or at a word boundary.
-    NEEDLES.iter().any(|needle| contains_word(&upper, needle))
+    if SUBSTRING_NEEDLES
+        .iter()
+        .any(|needle| upper.contains(needle))
+    {
+        return true;
+    }
+    // Word-bounded needles: guard against false positives like
+    // `MONKEY` / `TURKEY` / `KEYBOARD_LAYOUT`.
+    const WORD_NEEDLES: &[&str] = &["KEY", "AUTH", "SESSION"];
+    WORD_NEEDLES
+        .iter()
+        .any(|needle| contains_word(&upper, needle))
 }
 
 /// Whether `haystack` contains `needle` bounded by `_` or string edges.
