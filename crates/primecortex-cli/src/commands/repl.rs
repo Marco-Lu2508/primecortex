@@ -86,28 +86,30 @@ pub(crate) async fn cmd_repl(args: &[String]) -> anyhow::Result<()> {
         // Bounded autonomous budgets (checked BEFORE the turn; a stop
         // here is a LIMIT report, never a success claim).
         if let Some(budget) = &auto_budget {
-            if budget.max_turns.is_some_and(|max| auto_turns >= max) {
+            if let Some(max) = budget.max_turns
+                && auto_turns >= max
+            {
                 println!(
                     "[autonomous: turn budget {} exhausted — repl stopped (a limit, not a result)]",
-                    budget.max_turns.expect("checked is_some")
+                    max
                 );
                 break;
             }
-            if budget.max_tokens.is_some_and(|max| auto_tokens >= max) {
+            if let Some(max) = budget.max_tokens
+                && auto_tokens >= max
+            {
                 println!(
                     "[autonomous: token budget {} exhausted at {} reported tokens — repl stopped (a limit, not a result)]",
-                    budget.max_tokens.expect("checked is_some"),
-                    auto_tokens
+                    max, auto_tokens
                 );
                 break;
             }
-            if budget
-                .max_duration
-                .is_some_and(|max| auto_start.elapsed() >= max)
+            if let Some(max) = budget.max_duration
+                && auto_start.elapsed() >= max
             {
                 println!(
                     "[autonomous: time budget {}s exhausted — repl stopped (a limit, not a result)]",
-                    budget.max_duration.expect("checked is_some").as_secs()
+                    max.as_secs()
                 );
                 break;
             }

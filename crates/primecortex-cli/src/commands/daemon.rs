@@ -36,10 +36,15 @@ pub(crate) async fn cmd_daemon(args: &[String]) -> anyhow::Result<()> {
             }
             let status = primecortex_orchestrate::daemon_status(&paths);
             if status.alive {
-                println!(
-                    "daemon already running (pid {}) — stop it first to restart",
-                    status.pid.expect("alive implies pid")
-                );
+                match status.pid {
+                    Some(pid) => println!(
+                        "daemon already running (pid {}) — stop it first to restart",
+                        pid
+                    ),
+                    None => println!(
+                        "daemon already running — stop it first to restart"
+                    ),
+                }
                 return Ok(());
             }
             let interval = flags.interval.unwrap_or(5);

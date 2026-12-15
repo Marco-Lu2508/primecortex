@@ -388,12 +388,11 @@ pub struct Phase0Report {
 impl Phase0Report {
     /// Pretty JSON rendering of the report.
     ///
-    /// # Panics
-    /// Never in practice (struct of scalars/strings/maps); a
-    /// panic here would mean serde itself failed on plain data.
+    /// Never panics: a serialization failure on this plain-data
+    /// struct falls back to the empty JSON object.
     #[must_use]
     pub fn to_json(&self) -> String {
-        serde_json::to_string_pretty(self).expect("phase0 report is plain serializable data")
+        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_owned())
     }
 
     /// Markdown summary (the text appended to

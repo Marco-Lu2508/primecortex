@@ -1646,7 +1646,12 @@ impl Agent {
                                     }],
                                 });
                             }
-                            let from = prepared_call_idx(run.last().expect("run non-empty")) + 1;
+                            // `run` is non-empty here (outputs were
+                            // zipped from it above); an empty run
+                            // leaves `from` at 0 so every call is
+                            // closed cancelled below instead of
+                            // panicking.
+                            let from = run.last().map_or(0, |item| prepared_call_idx(item) + 1);
                             for remaining in &calls[from..] {
                                 history.push(Message {
                                     role: Role::Tool,

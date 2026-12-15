@@ -300,13 +300,37 @@ pub fn canonical_args(args: &serde_json::Value) -> String {
     out
 }
 
+/// Append `s` as a quoted JSON string (same escaping `serde_json`
+/// applies to a `String`): quote/backslash escapes plus the short
+/// escapes, other control characters as `\u00XX`. Written by hand so
+/// canonical rendering can never fail on a plain string value.
+fn write_json_string(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
+            c if c.is_control() => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
 fn write_canonical(value: &serde_json::Value, out: &mut String) {
     match value {
         serde_json::Value::Null => out.push_str("null"),
         serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         serde_json::Value::Number(n) => out.push_str(&n.to_string()),
         serde_json::Value::String(s) => {
-            out.push_str(&serde_json::to_string(s).expect("string serializes"));
+            write_json_string(s, out);
         }
         serde_json::Value::Array(items) => {
             out.push('[');
@@ -326,7 +350,7 @@ fn write_canonical(value: &serde_json::Value, out: &mut String) {
                 if idx > 0 {
                     out.push(',');
                 }
-                out.push_str(&serde_json::to_string(key).expect("key serializes"));
+                write_json_string(key, out);
                 out.push(':');
                 write_canonical(&map[*key], out);
             }

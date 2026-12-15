@@ -125,12 +125,12 @@ pub struct TurnTraceRecord {
 impl TurnTraceRecord {
     /// Serialize as one JSONL line (no trailing newline).
     ///
-    /// # Panics
-    /// Never in practice (struct of scalars/strings/`Vec`); a panic
-    /// here would mean serde itself failed on plain data.
+    /// Never panics: if serialization somehow failed on this plain
+    /// data struct, the empty JSON object is emitted instead (a
+    /// visibly broken record a reader can reject, not a crash).
     #[must_use]
     pub fn to_jsonl_line(&self) -> String {
-        serde_json::to_string(self).expect("trace record is plain serializable data")
+        serde_json::to_string(self).unwrap_or_else(|_| "{}".to_owned())
     }
 
     /// Parse one JSONL line back into a record.
@@ -439,7 +439,12 @@ impl TraceRecorder {
     /// already moved into the finished list).
     #[must_use]
     pub fn finish(&self) -> Vec<TurnTraceRecord> {
-        let mut state = self.state.lock().expect("trace recorder lock");
+        // Poison recovery: a thread that panicked while holding the
+        // lock must not wedge every later trace call. The guarded
+        // state stays structurally consistent (pending/finished are
+        // only moved between fields), so recovering the inner value
+        // is safe here.
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.flush_locked(&mut state);
         state.finished.clone()
     }
@@ -451,7 +456,7 @@ impl TurnObserver for TraceRecorder {
     fn on_tool_finished(&self, _tool: &str, _is_error: bool) {}
 
     fn on_model_step_finished(&self, facts: &ModelStepFacts) {
-        let mut state = self.state.lock().expect("trace recorder lock");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.flush_locked(&mut state);
         state.pending = Some(PendingStep {
             step: facts.step,
@@ -467,7 +472,7 @@ impl TurnObserver for TraceRecorder {
     }
 
     fn on_tool_call_timed(&self, facts: &ToolCallFacts) {
-        let mut state = self.state.lock().expect("trace recorder lock");
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pending) = state.pending.as_mut() {
             pending.tools.push(ToolTraceFact {
                 name: facts.name.clone(),
@@ -553,6 +558,46 @@ mod tests {
         let text = format!("{good}\nnot json\n");
         let err = parse_jsonl(&text).expect_err("malformed line must error");
         assert!(err.starts_with("line 2:"), "{err}");
+    }
+
+    /// Poison recovery (T29): a thread that panics while holding
+    /// the recorder lock must not wedge later trace calls. The old
+    /// `lock().expect(..)` code panicked on every subsequent call;
+    /// this test fails there and passes with `into_inner` recovery.
+    #[test]
+    fn recorder_recovers_from_poisoned_lock() {
+        let recorder = std::sync::Arc::new(TraceRecorder::new("sess-poison", 0, "fake-model"));
+        let holder = std::sync::Arc::clone(&recorder);
+        let joined = std::thread::spawn(move || {
+            let _state = holder.state.lock().unwrap_or_else(|e| e.into_inner());
+            panic!("simulated panic while holding the trace lock");
+        })
+        .join();
+        assert!(joined.is_err(), "holder thread must have panicked");
+        // Recording still works after the poison.
+        recorder.on_model_step_finished(&ModelStepFacts {
+            step: 0,
+            input_tokens: Some(3),
+            output_tokens: Some(1),
+            cache_read_tokens: None,
+            finish_reason: "stop".to_owned(),
+            latency_ms: 1,
+            config_hash: String::new(),
+            cache_creation_tokens: None,
+        });
+        recorder.on_tool_call_timed(&ToolCallFacts {
+            name: "fs.read".to_owned(),
+            is_error: false,
+            latency_ms: 1,
+            bytes_returned: 2,
+            command: String::new(),
+            target_path: String::new(),
+        });
+        let records = recorder.finish();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].session_id, "sess-poison");
+        assert_eq!(records[0].tools.len(), 1);
+        assert_eq!(records[0].tools[0].name, "fs.read");
     }
 
     #[test]
