@@ -1,6 +1,7 @@
 //! Tool trait, registry and built-in tools.
 //!
-//! Phase-1 built-ins: `fs.read`, `fs.write`, `fs.edit`, `fs.ls`,
+//! Phase-1 built-ins: `fs.read`, `fs.write`, `fs.edit`, `fs.delete`,
+//! `fs.move`, `fs.ls`,
 //! `fs.grep`, `shell.run` (approval-gated), `git.status`, `git.diff`,
 //! `git.log` — plus `web.fetch`, `web.search`, `browser.fetch` (real
 //! Chromium/CDP rendering when `PRIMECORTEX_CHROMIUM` is set, honest
@@ -59,13 +60,14 @@ pub use builtins::{
     BridgedProgrammaticTool, BrowserCloseTool, BrowserCuaTool, BrowserEvalTool, BrowserFetchTool,
     BrowserOpenProfileTool, BrowserOpenTool, BrowserScreenshotTool, BrowserSnapshotTool,
     CodeExecTool, CodeModeExecuteTool, CodeModeSearchTool, ComputerClickTool,
-    ComputerScreenshotTool, ComputerTypeTool, DiffViewTool, EditFileTool, GitCommitTool,
-    GitDiffTool, GitLogTool, GitStatusTool, GrepTool, ImageGenerateTool, ImageReadTool,
-    ListDirTool, LspDiagnosticsTool, ProgrammaticTool, ReadFileTool, RepoMapTool, RlmSpawnBridge,
-    SandboxBackend, SandboxOutput, ScreenshotBackend, ShellKillTool, ShellListTool, ShellOpenTool,
-    ShellReadTool, ShellRunTool, ShellWaitTool, ShellWriteTool, TodoListTool, VisionAnalyzeTool,
-    VoiceSpeakTool, VoiceStatus, VoiceTranscribeTool, WebFetchTool, WebSearchTool, WriteFileTool,
-    register_codemode_tools, register_codemode_tools_with_gate, voice_status,
+    ComputerScreenshotTool, ComputerTypeTool, DiffViewTool, EditFileTool, FsDeleteTool, FsMoveTool,
+    GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool, GrepTool, ImageGenerateTool,
+    ImageReadTool, ListDirTool, LspDiagnosticsTool, ProgrammaticTool, ReadFileTool, RepoMapTool,
+    RlmSpawnBridge, SandboxBackend, SandboxOutput, ScreenshotBackend, ShellKillTool, ShellListTool,
+    ShellOpenTool, ShellReadTool, ShellRunTool, ShellWaitTool, ShellWriteTool, TodoListTool,
+    VisionAnalyzeTool, VoiceSpeakTool, VoiceStatus, VoiceTranscribeTool, WebFetchTool,
+    WebSearchTool, WriteFileTool, register_codemode_tools, register_codemode_tools_with_gate,
+    voice_status,
 };
 pub use mcp_bridge::{
     DeferredBuiltinTool, DeferredStore, LoadedMcp, McpConfig, McpServerConfig, ToolSearchTool,
@@ -74,7 +76,7 @@ pub use mcp_bridge::{
 pub use registry::{CallGate, GateVerdict, ToolCapabilities, ToolRegistry};
 
 /// Build a [`ToolRegistry`] pre-populated with every built-in:
-/// `fs.read`, `fs.write`, `fs.edit`, `fs.ls`, `fs.grep`, `shell.run`,
+/// `fs.read`, `fs.write`, `fs.edit`, `fs.delete`, `fs.move`, `fs.ls`, `fs.grep`, `shell.run`,
 /// `git.status`, `git.diff`, `git.log`, `git.commit`, `repo.map`,
 /// `web.fetch`, `web.search`, `browser.fetch`, `shell.open`/`write`/`read`/`kill`,
 /// `voice.transcribe`, `voice.speak`, `image.read`, `diff.view`,
@@ -86,6 +88,8 @@ pub fn builtin_registry() -> ToolRegistry {
     registry.register(std::sync::Arc::new(ReadFileTool));
     registry.register(std::sync::Arc::new(WriteFileTool));
     registry.register(std::sync::Arc::new(EditFileTool));
+    registry.register(std::sync::Arc::new(FsDeleteTool));
+    registry.register(std::sync::Arc::new(FsMoveTool));
     registry.register(std::sync::Arc::new(ListDirTool));
     registry.register(std::sync::Arc::new(GrepTool));
     registry.register(std::sync::Arc::new(ShellRunTool));
@@ -182,6 +186,8 @@ pub const SMART_EAGER_TOOLS: &[&str] = &[
     "fs.read",
     "fs.write",
     "fs.edit",
+    "fs.delete",
+    "fs.move",
     "fs.ls",
     "fs.grep",
     "shell.run",
@@ -457,7 +463,7 @@ mod tests {
         // Opus 1.7 audit guard (docs/TOOL-AUDIT.md): the registry is a
         // HashMap keyed by name, so a duplicate registration would
         // silently shadow the earlier tool instead of failing. Pin the
-        // audited surface: 30 unique built-in names at audit time.
+        // audited surface: 51 unique built-in names at audit time.
         // Adding or removing a built-in must update this count together
         // with docs/TOOL-AUDIT.md — and a removal additionally needs
         // eval evidence (masterplan STOP rule 1), never this test alone.
@@ -471,7 +477,7 @@ mod tests {
         );
         assert_eq!(
             defs.len(),
-            49,
+            51,
             "audited built-in count changed; update docs/TOOL-AUDIT.md with the change"
         );
         // Audit snapshot for docs/TOOL-AUDIT.md (run with --nocapture):
@@ -615,6 +621,8 @@ mod tests {
             "code.exec",
             "fs.write",
             "fs.edit",
+            "fs.delete",
+            "fs.move",
             "fs.mkdir",
             "memory.add",
             "codemode.execute",

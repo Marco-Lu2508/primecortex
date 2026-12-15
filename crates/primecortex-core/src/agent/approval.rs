@@ -109,7 +109,8 @@ impl Agent {
     /// `Ok(false)` = the turn was cancelled while snapshotting;
     /// `Err(message)` = the snapshot failed and the mutating call
     /// must NOT run (callers turn it into an honest tool error).
-    /// Honest scope: only `fs.write`/`fs.edit`/`git.commit` paths
+    /// Honest scope: only `fs.write`/`fs.edit`/`fs.delete`/`fs.move`/
+    /// `git.commit` paths
     /// are snapshotted (see [`crate::checkpoint::affected_paths`]);
     /// shell/code/MCP mutations are NOT covered by checkpoints.
     pub(super) async fn snapshot_before_dispatch(

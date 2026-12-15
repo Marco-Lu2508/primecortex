@@ -29,7 +29,7 @@
 //!
 //! The agent loop calls [`CheckpointStore::snapshot`] before dispatch
 //! of tools whose definition sets `mutates == true` (`fs.write`,
-//! `fs.edit`, `git.commit`) — in `spawn_blocking`, fail-closed: a
+//! `fs.edit`, `fs.delete`, `fs.move`, `git.commit`) — in `spawn_blocking`, fail-closed: a
 //! snapshot failure blocks the mutating call unless the operator
 //! disabled checkpoints (spec T7B item 3). Honest scope: shell,
 //! code-exec and MCP mutations are NOT snapshotted — `affected_paths`
@@ -971,17 +971,36 @@ fn random_suffix() -> u32 {
 }
 
 /// Affected workspace paths for one mutating tool call, extracted from
-/// its JSON arguments: `fs.write`/`fs.edit` → `path`; `git.commit` →
+/// its JSON arguments: `fs.write`/`fs.edit`/`fs.delete` → `path`;
+/// `fs.move` → source + destination (`from`/`source`/`path` and
+/// `to`/`destination`/`new_path`/`target`, whichever present);
+/// `git.commit` →
 /// `paths[]` (empty when committing staged changes — the whole
 /// workspace root is snapshotted then, bounded by the copy caps).
 #[must_use]
 pub fn affected_paths(tool: &str, arguments: &serde_json::Value) -> Vec<String> {
     match tool {
-        "fs.write" | "fs.edit" => arguments
+        "fs.write" | "fs.edit" | "fs.delete" => arguments
             .get("path")
             .and_then(|v| v.as_str())
             .map(|p| vec![p.to_owned()])
             .unwrap_or_default(),
+        "fs.move" => {
+            let mut paths = Vec::new();
+            for name in ["from", "source", "path"] {
+                if let Some(p) = arguments.get(name).and_then(|v| v.as_str()) {
+                    paths.push(p.to_owned());
+                    break;
+                }
+            }
+            for name in ["to", "destination", "new_path", "target"] {
+                if let Some(p) = arguments.get(name).and_then(|v| v.as_str()) {
+                    paths.push(p.to_owned());
+                    break;
+                }
+            }
+            paths
+        }
         "git.commit" => {
             let mut paths: Vec<String> = arguments
                 .get("paths")
@@ -1075,6 +1094,43 @@ mod tests {
     }
 
     #[test]
+    fn delete_then_rollback_restores_file_and_move_round_trips() {
+        let ws = temp_workspace("restore-delete-move");
+        std::fs::write(ws.join("gone.txt"), "precious").expect("seed gone");
+        std::fs::write(ws.join("a.txt"), "A").expect("seed a");
+        let store = CheckpointStore::new(&ws);
+        // fs.delete: snapshot via affected_paths, delete, restore.
+        let del_paths = affected_paths("fs.delete", &serde_json::json!({"path": "gone.txt"}));
+        let manifest = store
+            .snapshot("sdel", "fs.delete", &del_paths)
+            .expect("snapshot delete");
+        std::fs::remove_file(ws.join("gone.txt")).expect("delete");
+        store.restore("sdel", &manifest.id).expect("restore delete");
+        assert_eq!(
+            std::fs::read_to_string(ws.join("gone.txt")).expect("restored"),
+            "precious",
+            "checkpoint restore after delete must bring the file back"
+        );
+        // fs.move: snapshot source+destination, rename, restore.
+        let mv_paths = affected_paths(
+            "fs.move",
+            &serde_json::json!({"from": "a.txt", "to": "b.txt"}),
+        );
+        assert_eq!(mv_paths, vec!["a.txt".to_owned(), "b.txt".to_owned()]);
+        let manifest = store
+            .snapshot("smv", "fs.move", &mv_paths)
+            .expect("snapshot move");
+        std::fs::rename(ws.join("a.txt"), ws.join("b.txt")).expect("move");
+        store.restore("smv", &manifest.id).expect("restore move");
+        assert_eq!(std::fs::read_to_string(ws.join("a.txt")).expect("a"), "A");
+        assert!(
+            !ws.join("b.txt").exists(),
+            "moved-away destination must be rolled back"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
     fn escaping_paths_are_rejected() {
         let ws = temp_workspace("escape");
         let store = CheckpointStore::new(&ws);
@@ -1095,6 +1151,17 @@ mod tests {
         assert_eq!(
             affected_paths("fs.edit", &serde_json::json!({"path": "x.rs"})),
             vec!["x.rs".to_owned()]
+        );
+        assert_eq!(
+            affected_paths("fs.delete", &serde_json::json!({"path": "gone.txt"})),
+            vec!["gone.txt".to_owned()]
+        );
+        assert_eq!(
+            affected_paths(
+                "fs.move",
+                &serde_json::json!({"from": "a.txt", "to": "b.txt"})
+            ),
+            vec!["a.txt".to_owned(), "b.txt".to_owned()]
         );
         assert_eq!(
             affected_paths("git.commit", &serde_json::json!({"paths": ["a.rs"]})),
