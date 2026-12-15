@@ -42,6 +42,10 @@ impl SharedVault {
     }
 
     /// Write a note into the embedded Pure-Rust BM25/Graph DB and record a VCS commit.
+    ///
+    /// Lock poisoning and commit failures are propagated: callers
+    /// (e.g. team ingest mirroring) must not record an entry as
+    /// synced when the vault mirror actually failed.
     pub fn put_and_commit(
         &self,
         path: &str,
@@ -51,10 +55,14 @@ impl SharedVault {
         tags: Vec<String>,
         commit_msg: &str,
     ) -> Result<()> {
-        if let Ok(mut db) = self.db.lock() {
+        {
+            let mut db = self
+                .db
+                .lock()
+                .map_err(|_| PrimeCortexError::Storage("vault db lock poisoned".into()))?;
             db.put_note(path, title, topic, body, tags, &self.author)?;
         }
-        let _ = self.vcs.commit(&self.author, commit_msg);
+        self.vcs.commit(&self.author, commit_msg)?;
         Ok(())
     }
 
@@ -67,7 +75,8 @@ impl SharedVault {
             .unwrap_or_default()
     }
 
-    /// Register `vault.note`, `vault.search`, `vault.link`, `vault.graph`, `vault.history`, and `vault.sync` into `registry`.
+    /// Register `vault.note`, `vault.search`, `vault.link`, `vault.graph`, `vault.history`,
+    /// `vault.rollback` (approval-gated), and `vault.sync` into `registry`.
     pub fn register_tools(&self, registry: &mut ToolRegistry) {
         registry.register(Arc::new(VaultNoteTool {
             vault: self.clone(),
@@ -82,6 +91,9 @@ impl SharedVault {
             vault: self.clone(),
         }));
         registry.register(Arc::new(VaultHistoryTool {
+            vault: self.clone(),
+        }));
+        registry.register(Arc::new(VaultRollbackTool {
             vault: self.clone(),
         }));
         registry.register(Arc::new(VaultSyncTool {
@@ -254,7 +266,9 @@ impl Tool for VaultSearchTool {
     }
 }
 
-/// `vault.history` — inspect pure-Rust commit history or roll back to an earlier commit SHA.
+/// `vault.history` — inspect pure-Rust commit history (read-only).
+/// Rollback lives in the separate approval-gated `vault.rollback`
+/// tool: this tool must never mutate the vault.
 pub struct VaultHistoryTool {
     vault: SharedVault,
 }
@@ -265,14 +279,13 @@ impl Tool for VaultHistoryTool {
         ToolDefinition {
             name: "vault.history".to_owned(),
             description: "Inspect pure-Rust commit history of the shared memory & skills vault \
-                or restore an earlier snapshot by SHA."
+                (read-only; use `vault.rollback` to restore a snapshot)."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["log", "rollback"]},
-                    "limit": {"type": "integer"},
-                    "sha": {"type": "string", "description": "Target commit SHA for action=rollback."}
+                    "action": {"type": "string", "enum": ["log"]},
+                    "limit": {"type": "integer"}
                 },
                 "additionalProperties": false
             }),
@@ -287,20 +300,11 @@ impl Tool for VaultHistoryTool {
             .and_then(|v| v.as_str())
             .unwrap_or("log");
         if action == "rollback" {
-            let sha = arguments
-                .get("sha")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    PrimeCortexError::InvalidInput("vault.history rollback requires sha".into())
-                })?;
-            let restored = self.vault.vcs.rollback(sha)?;
-            if let Ok(mut db) = self.vault.db.lock() {
-                let _ = db.index_workspace_markdown();
-            }
-            return Ok(ToolOutput::ok(serde_json::json!({
-                "rolled_back_to": sha,
-                "new_head": restored.sha,
-            })));
+            return Err(PrimeCortexError::InvalidInput(
+                "vault.history is read-only; rollback is available as the \
+                 approval-gated `vault.rollback` tool"
+                    .into(),
+            ));
         }
         let limit = arguments
             .get("limit")
@@ -311,6 +315,56 @@ impl Tool for VaultHistoryTool {
         Ok(ToolOutput::ok(serde_json::json!({
             "head": self.vault.vcs.head(),
             "commits": commits,
+        })))
+    }
+}
+
+/// `vault.rollback` — restore an earlier vault snapshot by commit SHA.
+/// Destructive (deletes files added since the target) and therefore
+/// approval-gated and marked mutating.
+pub struct VaultRollbackTool {
+    vault: SharedVault,
+}
+
+#[async_trait]
+impl Tool for VaultRollbackTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "vault.rollback".to_owned(),
+            description: "Restore the vault to an earlier commit snapshot by SHA. \
+                This deletes vault files added since that snapshot and restores \
+                older content; a recovery commit of the current tree is recorded first."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "sha": {"type": "string", "description": "Target commit SHA to roll back to."}
+                },
+                "required": ["sha"],
+                "additionalProperties": false
+            }),
+            requires_approval: true,
+            mutates: true,
+        }
+    }
+
+    async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let sha = arguments
+            .get("sha")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| PrimeCortexError::InvalidInput("vault.rollback requires sha".into()))?;
+        let restored = self.vault.vcs.rollback(sha)?;
+        {
+            let mut db = self
+                .vault
+                .db
+                .lock()
+                .map_err(|_| PrimeCortexError::Storage("vault db lock poisoned".into()))?;
+            db.index_workspace_markdown()?;
+        }
+        Ok(ToolOutput::ok(serde_json::json!({
+            "rolled_back_to": sha,
+            "new_head": restored.sha,
         })))
     }
 }
