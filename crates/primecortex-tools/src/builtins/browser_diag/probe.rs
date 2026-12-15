@@ -3,11 +3,12 @@
 //! argv, waiting for `/json/version`, with full cleanup.
 
 use super::capture::StderrCapture;
+use super::classify::{classify_chromium_stderr, most_relevant_stderr_line};
 use super::poll::wait_for_version_diag;
 use crate::builtins::browser_cdp::{chromium_argv, chromium_env, ephemeral_profile_dir, free_port};
 use crate::builtins::browser_session::find_chromium_binary;
 use primecortex_types::{PrimeCortexError, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -16,11 +17,34 @@ use std::time::{Duration, Instant};
 /// or explicitly opted in, never added automatically), waiting up
 /// to `budget` for `/json/version`. The child and the temporary
 /// profile are always cleaned up. Returns the launch latency.
+/// Test-only wrapper: production goes through
+/// [`probe_chromium_binary_diag`] to also keep the stderr snapshot.
+#[cfg(test)]
 pub(crate) async fn probe_chromium_binary(binary: &Path, budget: Duration) -> Result<Duration> {
-    let port = free_port().await?;
+    probe_chromium_binary_diag(binary, budget).await.0
+}
+
+/// [`probe_chromium_binary`] plus the captured stderr snapshot, so
+/// the doctor report can derive its one-line summary (classified
+/// hint + single most relevant line) without re-parsing the full
+/// tool error text.
+pub(crate) async fn probe_chromium_binary_diag(
+    binary: &Path,
+    budget: Duration,
+) -> (Result<Duration>, String) {
+    let port = match free_port().await {
+        Ok(port) => port,
+        Err(e) => return (Err(e), String::new()),
+    };
     let profile = ephemeral_profile_dir();
-    std::fs::create_dir_all(&profile)
-        .map_err(|e| PrimeCortexError::Tool(format!("doctor: create temp profile: {e}")))?;
+    if let Err(e) = std::fs::create_dir_all(&profile) {
+        return (
+            Err(PrimeCortexError::Tool(format!(
+                "doctor: create temp profile: {e}"
+            ))),
+            String::new(),
+        );
+    }
     let binary_str = binary.to_string_lossy().into_owned();
     let argv = chromium_argv(&binary_str, port, &profile, None);
     let mut cmd = Command::new(&argv[0]);
@@ -44,10 +68,13 @@ pub(crate) async fn probe_chromium_binary(binary: &Path, budget: Duration) -> Re
                 }
                 Err(e) => {
                     let _ = std::fs::remove_dir_all(&profile);
-                    return Err(PrimeCortexError::Tool(format!(
-                        "doctor: cannot launch {}: {e}",
-                        binary.display()
-                    )));
+                    return (
+                        Err(PrimeCortexError::Tool(format!(
+                            "doctor: cannot launch {}: {e}",
+                            binary.display()
+                        ))),
+                        String::new(),
+                    );
                 }
             }
         }
@@ -56,10 +83,11 @@ pub(crate) async fn probe_chromium_binary(binary: &Path, budget: Duration) -> Re
     let started = Instant::now();
     let result = wait_for_version_diag(&mut child, &capture, port, budget, "doctor").await;
     let elapsed = started.elapsed();
+    let snapshot = capture.snapshot();
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&profile);
-    result.map(|()| elapsed)
+    (result.map(|()| elapsed), snapshot)
 }
 
 /// Outcome of the `primecortex doctor` browser check: the binary
@@ -71,8 +99,19 @@ pub struct ChromiumDoctorReport {
     pub binary: Option<String>,
     /// Launch latency when the probe succeeded.
     pub elapsed: Option<Duration>,
-    /// Classified problem when discovery or the probe failed.
+    /// Classified problem when discovery or the probe failed. For a
+    /// launch failure this is the full tool-error text (status,
+    /// hint, bounded stderr tail); `doctor` prints the short
+    /// one-line summary from `hint` + `stderr_line` instead.
     pub problem: Option<String>,
+    /// Classified hint for a launch failure whose stderr yielded a
+    /// relevant line; together with `stderr_line` it forms the
+    /// short doctor line.
+    pub hint: Option<String>,
+    /// Single most relevant stderr line for a launch failure
+    /// (first `FATAL`/`ERROR` line, else the last non-empty,
+    /// non-backtrace line); `None` when stderr had no usable line.
+    pub stderr_line: Option<String>,
 }
 
 /// The `primecortex doctor` browser check: locate a Chromium
@@ -93,9 +132,18 @@ pub async fn chromium_doctor_report() -> ChromiumDoctorReport {
                      chromium / google-chrome"
                         .to_owned(),
                 ),
+                hint: None,
+                stderr_line: None,
             };
         }
     };
+    chromium_doctor_report_for(path).await
+}
+
+/// [`chromium_doctor_report`] for an explicit binary path (the
+/// discovery step factored out so tests can probe a fake binary
+/// directly, without process-global env).
+pub(crate) async fn chromium_doctor_report_for(path: PathBuf) -> ChromiumDoctorReport {
     let shown = path.to_string_lossy().into_owned();
     if shown.contains('/') && !path.exists() {
         return ChromiumDoctorReport {
@@ -105,23 +153,39 @@ pub async fn chromium_doctor_report() -> ChromiumDoctorReport {
                 "not found: {shown} does not exist — set PRIMECORTEX_CHROMIUM=/path/to/chromium \
                  to an existing Chromium/Chrome binary"
             )),
+            hint: None,
+            stderr_line: None,
         };
     }
-    match probe_chromium_binary(&path, Duration::from_secs(10)).await {
-        Ok(elapsed) => ChromiumDoctorReport {
+    match probe_chromium_binary_diag(&path, Duration::from_secs(10)).await {
+        (Ok(elapsed), _) => ChromiumDoctorReport {
             binary: Some(shown),
             elapsed: Some(elapsed),
             problem: None,
+            hint: None,
+            stderr_line: None,
         },
-        Err(e) => ChromiumDoctorReport {
-            binary: Some(shown),
-            elapsed: None,
+        (Err(e), snapshot) => {
             // Unwrap the Tool variant so doctor prints the bare
             // classified text without the `tool error:` Display prefix.
-            problem: Some(match e {
+            let problem = match e {
                 PrimeCortexError::Tool(msg) => msg,
                 other => other.to_string(),
-            }),
-        },
+            };
+            // Short doctor summary pieces: hint + the single most
+            // relevant stderr line, only when stderr yielded one;
+            // otherwise both stay `None` and doctor prints `problem`.
+            let (hint, stderr_line) = match most_relevant_stderr_line(&snapshot) {
+                Some(line) => (Some(classify_chromium_stderr(&snapshot)), Some(line)),
+                None => (None, None),
+            };
+            ChromiumDoctorReport {
+                binary: Some(shown),
+                elapsed: None,
+                problem: Some(problem),
+                hint,
+                stderr_line,
+            }
+        }
     }
 }

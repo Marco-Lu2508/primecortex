@@ -1,4 +1,4 @@
-use super::probe::probe_chromium_binary;
+use super::probe::{chromium_doctor_report_for, probe_chromium_binary};
 use super::tests::{SANDBOX_SCRIPT, fake_dir, write_executable};
 use primecortex_types::PrimeCortexError;
 use std::time::{Duration, Instant};
@@ -71,5 +71,51 @@ async fn doctor_probe_serves_version_ok() {
         "probe answered within budget: {elapsed:?}"
     );
     eprintln!("DOCTOR-OK-PROOF elapsed={elapsed:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Doctor report against a sandbox-fatal fake that also dumps
+/// backtrace frames: the report carries the classified hint and
+/// the single FATAL line for the short doctor line, while the
+/// full `problem` text (tool errors) keeps status + tail.
+#[cfg(unix)]
+#[tokio::test]
+async fn doctor_report_for_sandbox_fake_carries_hint_and_fatal_line_only() {
+    let dir = fake_dir("doctor-report-sandbox");
+    let script = write_executable(
+        &dir,
+        "fake-chromium",
+        "#!/bin/sh\n\
+         echo 'FATAL:content/browser/zygote_host/zygote_host_impl_linux.cc:144] No usable sandbox! Update your kernel' >&2\n\
+         echo '#6 0x00007f00deadbeef chrome+0x1234' >&2\n\
+         echo '#7 0x00007f00deadbeef chrome+0x5678' >&2\n\
+         exit 134\n",
+    );
+    let report = chromium_doctor_report_for(script).await;
+    eprintln!(
+        "DOCTOR-LINE-EXAMPLE hint={:?} stderr_line={:?}",
+        report.hint, report.stderr_line
+    );
+    let hint = report.hint.expect("hint present for sandbox fatal");
+    assert!(
+        hint.contains("Chromium has no usable sandbox"),
+        "classified hint: {hint}"
+    );
+    assert_eq!(
+        report.stderr_line.as_deref(),
+        Some(
+            "FATAL:content/browser/zygote_host/zygote_host_impl_linux.cc:144] \
+             No usable sandbox! Update your kernel"
+        ),
+        "single most relevant stderr line, no backtrace frame"
+    );
+    let problem = report.problem.expect("full problem retained");
+    assert!(problem.contains("exited"), "status kept: {problem}");
+    assert!(
+        problem.contains("#6 0x00007f00deadbeef chrome+0x1234"),
+        "full tail keeps frames for tool errors: {problem}"
+    );
+    assert!(report.binary.is_some());
+    assert!(report.elapsed.is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }

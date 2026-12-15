@@ -7,6 +7,9 @@ use std::time::Duration;
 
 /// Characters of stderr tail included in an error message.
 const STDERR_TAIL_CHARS: usize = 1024;
+/// Characters of the single stderr line shown on the one-line
+/// `doctor` browser summary.
+const DOCTOR_LINE_MAX_CHARS: usize = 240;
 /// Hint for Chromium's `No usable sandbox` fatal (containers whose
 /// seccomp/user-namespace setup blocks Chromium's own sandbox).
 const SANDBOX_HINT: &str = "Chromium has no usable sandbox in this environment (typical in \
@@ -87,6 +90,57 @@ fn format_budget(budget: Duration) -> String {
     }
 }
 
+/// Whether `line` is a Chromium backtrace frame (`#6 0x… chrome+0x…`):
+/// such lines are noise on a one-line summary and never selected.
+fn is_backtrace_frame(line: &str) -> bool {
+    line.trim_start()
+        .strip_prefix('#')
+        .is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
+}
+
+fn truncate_doctor_line(line: &str) -> String {
+    if line.chars().count() > DOCTOR_LINE_MAX_CHARS {
+        let head: String = line.chars().take(DOCTOR_LINE_MAX_CHARS).collect();
+        format!("{head}…")
+    } else {
+        line.to_owned()
+    }
+}
+
+/// The single most relevant line of Chromium `stderr` for the
+/// one-line `doctor` browser summary: the first line containing
+/// `FATAL` or `ERROR` (case-insensitive), otherwise the last
+/// non-empty line. Backtrace frames (`#6 0x…`) are never selected,
+/// control characters are stripped, and the result is capped at
+/// [`DOCTOR_LINE_MAX_CHARS`] chars. `None` when no usable line
+/// exists. Tool errors keep the full bounded tail; this is only
+/// for the short doctor line.
+#[must_use]
+pub(crate) fn most_relevant_stderr_line(stderr: &str) -> Option<String> {
+    let stripped = strip_control_chars(stderr);
+    let first_hit = stripped.lines().find_map(|line| {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if !trimmed.is_empty()
+            && !is_backtrace_frame(trimmed)
+            && (lower.contains("fatal") || lower.contains("error"))
+        {
+            Some(trimmed)
+        } else {
+            None
+        }
+    });
+    let picked = match first_hit {
+        Some(line) => Some(line),
+        None => stripped
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|trimmed| !trimmed.is_empty() && !is_backtrace_frame(trimmed)),
+    };
+    picked.map(truncate_doctor_line)
+}
+
 fn tail_or_none(stderr: &str) -> String {
     let tail = chromium_stderr_tail(stderr.trim());
     if tail.is_empty() {
@@ -131,7 +185,7 @@ pub(super) fn silent_error(
 
 #[cfg(test)]
 mod tests {
-    use super::{chromium_stderr_tail, classify_chromium_stderr};
+    use super::{chromium_stderr_tail, classify_chromium_stderr, most_relevant_stderr_line};
 
     #[test]
     fn classify_names_the_sandbox_hint_verbatim() {
@@ -202,5 +256,48 @@ mod tests {
         assert!(!tail.contains('\u{7}'));
         assert!(tail.ends_with("end"), "tail keeps the end: {tail:?}");
         assert_eq!(chromium_stderr_tail("clean\ntext\t"), "clean\ntext\t");
+    }
+
+    #[test]
+    fn relevant_line_prefers_first_fatal_or_error_and_skips_frames() {
+        let stderr = "startup noise\n\
+            FATAL:content/browser/zygote_host/zygote_host_impl_linux.cc:144] No usable sandbox! Update your kernel\n\
+            #6 0x00007f00deadbeef chrome+0x1234\n\
+            #7 0x00007f00deadbeef chrome+0x5678\n";
+        assert_eq!(
+            most_relevant_stderr_line(stderr).as_deref(),
+            Some(
+                "FATAL:content/browser/zygote_host/zygote_host_impl_linux.cc:144] \
+                 No usable sandbox! Update your kernel"
+            )
+        );
+        // Case-insensitive `error` counts; the first hit wins.
+        let stderr = "first line\n[error] boom happened\nFATAL: later\n";
+        assert_eq!(
+            most_relevant_stderr_line(stderr).as_deref(),
+            Some("[error] boom happened")
+        );
+    }
+
+    #[test]
+    fn relevant_line_falls_back_to_last_non_empty_non_frame() {
+        let stderr = "first line\nsecond line\n\n#6 0x00007f00deadbeef chrome+0x1234\n";
+        assert_eq!(
+            most_relevant_stderr_line(stderr).as_deref(),
+            Some("second line")
+        );
+        assert_eq!(most_relevant_stderr_line(""), None);
+        assert_eq!(most_relevant_stderr_line("  \n\n"), None);
+        assert_eq!(
+            most_relevant_stderr_line("#6 0x00007f00deadbeef chrome+0x1234\n"),
+            None
+        );
+        let long = format!("FATAL {}\n", "x".repeat(500));
+        let picked = most_relevant_stderr_line(&long).expect("long line picked");
+        assert!(
+            picked.chars().count() <= 241,
+            "doctor line capped: {} chars",
+            picked.chars().count()
+        );
     }
 }
