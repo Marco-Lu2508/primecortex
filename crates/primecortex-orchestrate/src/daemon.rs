@@ -147,6 +147,8 @@ pub fn pid_belongs_to_daemon(pid: u32, token: Option<&str>) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
+        // The token is not needed where /proc lookup is available.
+        let _ = token;
         let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
             return false;
         };

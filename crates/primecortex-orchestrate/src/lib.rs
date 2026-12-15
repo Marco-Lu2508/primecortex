@@ -61,7 +61,9 @@ pub use proactive::{
     ProactiveState, ProactiveStore, StandingResponsibility, build_proactive_readonly_registry,
     compute_state_hash, deliver_card_to_gateways, is_proactive_read_only_tool,
 };
-pub use rlm_bridge::OrchestratedRlmBridge;
+pub use rlm_bridge::{
+    DEFAULT_RLM_SPAWN_TIMEOUT, MAX_RLM_DEPTH, OrchestratedRlmBridge, rlm_session_depth,
+};
 pub use routines::{
     PLUGINS_DIR_NAME, PluginManifest, PluginStore, ROUTINES_FILE_NAME, RoutineSpec, RoutineStore,
     RoutineTrigger, verify_webhook_hmac,
