@@ -9,9 +9,9 @@ use crate::cli::*;
 use primecortex_cli::tui::runtime::{TuiRuntime, tui_agent, tui_agent_without_approver};
 use primecortex_cli::tui::state::Key as TuiKey;
 use primecortex_cli::{
-    MEMORY_DB_NAME, SCHEDULE_FILE_NAME, SESSION_DB_NAME, approve_all_approver, deny_all_approver,
-    ensure_dir, grep_sessions, open_job_registry, open_memory_store, open_session_store,
-    render_jsonl, render_markdown, render_transcript_json, skills_dir,
+    FileJobStore, MEMORY_DB_NAME, SCHEDULE_FILE_NAME, SESSION_DB_NAME, approve_all_approver,
+    deny_all_approver, ensure_dir, grep_sessions, open_job_registry, open_memory_store,
+    open_session_store, render_jsonl, render_markdown, render_transcript_json, skills_dir,
 };
 use primecortex_core::{Agent, AgentConfig, SessionSink, SessionStore};
 use primecortex_eval::{Scenario, run_scenarios};
