@@ -204,6 +204,26 @@ fn migrate_legacy(db: &Db, legacy_path: &Path) -> Result<()> {
             backup_note(&backup)
         ))
     })?;
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        // A 0-byte/whitespace-only file holds no data: back it up
+        // like any legacy file and start the fresh db (only
+        // non-empty unparseable content fails closed).
+        tracing::warn!(
+            "legacy memory file {} is empty; backed up to {} and a fresh cortexdb store started",
+            legacy_path.display(),
+            backup.display()
+        );
+        write_marker(
+            db,
+            &MigrationMarker {
+                source_header: "empty".to_owned(),
+                phase: "done".to_owned(),
+                counts: BTreeMap::new(),
+            },
+        )?;
+        finish_rename(legacy_path, &backup);
+        return Ok(());
+    }
     if bytes.starts_with(b"SQLite format 3\0") {
         tracing::warn!(
             "legacy SQLite memory file {} not imported (no SQLite importer); \

@@ -1669,6 +1669,29 @@ mod migration_tests {
         let _ = std::fs::remove_dir_all(format!("{}.cdb", path.display()));
     }
 
+    #[test]
+    fn empty_and_whitespace_legacy_files_start_fresh_with_backup() {
+        for bytes in [&b""[..], &b"  \n\t"[..]] {
+            let path = temp_path("empty");
+            std::fs::write(&path, bytes).expect("write empty legacy");
+            let store = MemoryStore::open(&path).expect("empty legacy opens fresh");
+            assert!(store.is_empty().expect("empty"));
+            store
+                .upsert(&ent("after empty entry", 0.5, NOW))
+                .expect("upsert on fresh db");
+            drop(store);
+            let bak = std::path::PathBuf::from(format!("{}.pre-cortexdb.bak", path.display()));
+            assert_eq!(
+                std::fs::read(&bak).expect("backup exists"),
+                bytes.to_vec(),
+                "original bytes preserved in backup"
+            );
+            assert!(!path.exists(), "empty legacy renamed onto backup");
+            let _ = std::fs::remove_file(&bak);
+            let _ = std::fs::remove_dir_all(format!("{}.cdb", path.display()));
+        }
+    }
+
     /// Child entry for the multi-process test (no-op without env).
     #[test]
     fn mp_child_entry() {
