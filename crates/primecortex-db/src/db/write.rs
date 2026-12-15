@@ -34,6 +34,54 @@ fn frame_estimate(ops: &[FrameOp]) -> usize {
     est
 }
 
+/// Materialize one transaction's writes into the group overlay
+/// (generation-stamped) so follower closures in the same generation
+/// see them. With a live own index, values are cloned from
+/// `pending_ops` by index; without one (put-only closure that
+/// never materialized), the ops themselves are the source.
+fn merge_own_overlay(
+    overlay: &mut super::OverlayMap,
+    generation: u64,
+    own_overlay: &super::tx::OwnOverlayMap,
+    overlay_live: bool,
+    pending_ops: &[FrameOp],
+) {
+    use crate::codec::frame::OpKind;
+    if overlay_live {
+        for (tid, entries) in own_overlay {
+            let group_entries = overlay.entry(*tid).or_default();
+            for (key, (entry_gen, idx)) in entries {
+                let value = idx.and_then(|i| pending_ops[i].op.value.clone());
+                group_entries.insert(key.clone(), (*entry_gen, value));
+            }
+        }
+        return;
+    }
+    for fop in pending_ops {
+        let op = &fop.op;
+        match op.kind {
+            OpKind::Put => {
+                overlay
+                    .entry(op.table_id)
+                    .or_default()
+                    .insert(op.key.clone(), (generation, op.value.clone()));
+            }
+            OpKind::Delete => {
+                overlay
+                    .entry(op.table_id)
+                    .or_default()
+                    .insert(op.key.clone(), (generation, None));
+            }
+            OpKind::DeletePrefix => {
+                let entries = overlay.entry(op.table_id).or_default();
+                for (removed_key, _) in &fop.removed {
+                    entries.insert(removed_key.clone(), (generation, None));
+                }
+            }
+        }
+    }
+}
+
 impl Db {
     /// Run a write transaction: `f` sees the latest state (after
     /// catch-up and queued generations) via [`Tx`]; on success its ops
@@ -59,32 +107,74 @@ impl Db {
         // wait until the current generator holds the file lock.
         let mut gate_guard: Option<std::sync::MutexGuard<'_, ()>> = None;
         let mut group = shared.lock_group();
-        if group.generation_open {
-            while !group.file_held {
+        // Phase A + follower wait as one restartable entry: the
+        // tenure we entered under can end while we wait below
+        // (the leader drains its queue and unlocks), and queueing
+        // a frame outside any tenure would strand it — no future
+        // leader is obliged to take it, and the next generator
+        // would wait on it forever. So after the wait we recheck
+        // that the tenure is still ours and restart Phase A if it
+        // ended. The group lock is held continuously from the
+        // recheck through queueing, so `end_generation` (which
+        // needs the lock) cannot interleave.
+        'phase_ab: loop {
+            if group.generation_open {
+                while !group.file_held {
+                    group = shared
+                        .gen_cond
+                        .wait(group)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+            } else {
+                group.generation_open = true;
+                drop(group);
+                let guard = shared.lock_gate();
+                if let Err(e) = shared.lock_file.lock() {
+                    let mut g = shared.lock_group();
+                    g.generation_open = false;
+                    shared.gen_cond.notify_all();
+                    drop(g);
+                    drop(guard);
+                    return Err(Error::Io(e));
+                }
+                let mut g = shared.lock_group();
+                g.file_held = true;
+                shared.gen_cond.notify_all();
+                gate_guard = Some(guard);
+                group = g;
+            }
+
+            // Follower wait for unmaterialized generations: when
+            // the queued frames ahead of us skipped overlay
+            // materialization (single-writer fast path), our
+            // closure must not run until the leader has applied
+            // them — otherwise we would read state missing their
+            // writes. Waiting releases the group lock (condvar),
+            // so the leader can apply.
+            while group.unmaterialized_frames > 0 {
                 group = shared
                     .gen_cond
                     .wait(group)
                     .unwrap_or_else(|e| e.into_inner());
+                if !group.generation_open || !group.file_held {
+                    break;
+                }
             }
-        } else {
-            group.generation_open = true;
-            drop(group);
-            let guard = shared.lock_gate();
-            if let Err(e) = shared.lock_file.lock() {
-                let mut g = shared.lock_group();
-                g.generation_open = false;
-                shared.gen_cond.notify_all();
-                drop(g);
-                drop(guard);
-                return Err(Error::Io(e));
+            if group.unmaterialized_frames == 0 && group.generation_open && group.file_held {
+                break 'phase_ab;
             }
-            let mut g = shared.lock_group();
-            g.file_held = true;
-            shared.gen_cond.notify_all();
-            gate_guard = Some(guard);
-            group = g;
+            if gate_guard.is_some() {
+                // The generator's tenure ends only inside its own
+                // leader loop (after Phase B), and queued frames
+                // are drained before it ends, so neither wait above
+                // can observe this state; break rather than
+                // deadlock if a future change breaks that invariant.
+                debug_assert!(false, "generator tenure ended during Phase B entry wait");
+                break 'phase_ab;
+            }
+            // Tenure ended while waiting: restart Phase A under the
+            // next generator (or become it), still holding `group`.
         }
-
         // Phase B: catch up + closure + queue, all under group→state
         // locks while the file lock is held for this process.
         let mut inner = shared.lock_state_write();
@@ -115,7 +205,7 @@ impl Db {
             group.next_table_id = inner.state.next_table_id;
         }
         let generation = group.generation;
-        let (result, own_overlay, pending_ops, new_tables) = {
+        let (result, own_overlay, overlay_live, pending_ops, new_tables) = {
             let GroupInner {
                 overlay,
                 new_tables: group_new_tables,
@@ -131,6 +221,8 @@ impl Db {
                 group_new_tables,
                 next_table_id,
                 own_overlay: BTreeMap::new(),
+                overlay_live: false,
+                watched_cache: None,
                 generation,
                 table_cache: None,
                 ops: Vec::new(),
@@ -140,11 +232,12 @@ impl Db {
             let result = f(&mut tx);
             let Tx {
                 own_overlay,
+                overlay_live,
                 ops,
                 new_tables,
                 ..
             } = tx;
-            (result, own_overlay, ops, new_tables)
+            (result, own_overlay, overlay_live, ops, new_tables)
         };
         let value = match result {
             Ok(value) => value,
@@ -166,6 +259,28 @@ impl Db {
                     removed: Vec::new(),
                 })
                 .collect();
+            // Overlay materialization decision (before pushing our
+            // frame): with no other writer queued, no follower
+            // closure can run before the leader applies this
+            // generation (followers wait on `unmaterialized_frames`),
+            // so cloning our writes into the group overlay would be
+            // pure waste — the dominant cost in put-only bulk
+            // transactions. With writers already queued ahead of
+            // us, materialize so their closures (and ours, for
+            // earlier frames) see the writes immediately.
+            let overlay_done = if group.frames.is_empty() {
+                group.unmaterialized_frames += 1;
+                false
+            } else {
+                merge_own_overlay(
+                    &mut group.overlay,
+                    generation,
+                    &own_overlay,
+                    overlay_live,
+                    &pending_ops,
+                );
+                true
+            };
             frame_ops.extend(pending_ops);
             let est = frame_estimate(&frame_ops);
             group.frames.push(PreparedFrame {
@@ -179,25 +294,9 @@ impl Db {
                 seg_name: String::new(),
                 frame_offset: 0,
                 completed: Some(sender),
+                overlay_done,
             });
             group.est_bytes += est;
-            for (tid, entries) in own_overlay {
-                // Own-overlay entries are generation-stamped at
-                // insert time (same shape as the group overlay),
-                // so a table with no group entries yet moves its
-                // whole map across in O(1) instead of re-inserting
-                // every key; occupied tables merge per entry.
-                match group.overlay.entry(tid) {
-                    std::collections::btree_map::Entry::Vacant(slot) => {
-                        slot.insert(entries);
-                    }
-                    std::collections::btree_map::Entry::Occupied(mut slot) => {
-                        for (key, value) in entries {
-                            slot.get_mut().insert(key, value);
-                        }
-                    }
-                }
-            }
             for (id, name) in new_tables {
                 group.new_tables.push((id, name, generation));
             }

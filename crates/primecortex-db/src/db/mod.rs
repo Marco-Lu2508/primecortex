@@ -71,6 +71,12 @@ pub struct PreparedFrame {
     pub frame_offset: u64,
     /// Completion channel notified once the group commits or rolls back.
     pub completed: Option<std::sync::mpsc::Sender<std::result::Result<(), String>>>,
+    /// Whether this frame's writes were materialized into the
+    /// group overlay at queue time. Unmaterialized frames (the
+    /// single-writer fast path) are counted in
+    /// `GroupInner::unmaterialized_frames` until applied, and
+    /// follower closures wait for that count to drain.
+    pub overlay_done: bool,
 }
 
 /// Fast non-cryptographic hasher (FxHash-style multiply-xor over
@@ -139,6 +145,12 @@ pub struct GroupInner {
     pub next_table_id: u64,
     /// Estimated encoded bytes of queued frames (group size cap).
     pub est_bytes: usize,
+    /// Queued/in-flight frames whose writes were NOT materialized
+    /// into `overlay` at queue time (single-writer generations).
+    /// Follower closures wait on `gen_cond` while this is non-zero
+    /// so they never read state missing a queued write; the leader
+    /// decrements it as generations apply or roll back.
+    pub unmaterialized_frames: usize,
     /// Reusable leader write buffer (encoded frames of one generation).
     pub buf: Vec<u8>,
     /// Reusable payload staging buffer for frame encoding.
@@ -830,6 +842,7 @@ impl Db {
                 new_tables: Vec::new(),
                 next_table_id: outcome.state.next_table_id,
                 est_bytes: 0,
+                unmaterialized_frames: 0,
                 buf: Vec::new(),
                 scratch: Vec::new(),
                 frames: Vec::new(),
