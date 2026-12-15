@@ -18,7 +18,10 @@
   --bg-2: #18181c;
   --bg-surface: #18181c;
   --surface: #18181c;
+  --surface-2: #1e1e23;
   --bg-seg-active: #25252b;
+  --bg-soft: rgba(255, 255, 255, 0.03);
+  --text-faint: #8b8b98;
   --seg-active-shadow: 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.06);
   --bg-track: rgba(255, 255, 255, 0.05);
   --bg-hover: rgba(255, 255, 255, 0.055);
@@ -78,7 +81,10 @@
   --bg-2: #ffffff;
   --bg-surface: #ffffff;
   --surface: #ffffff;
+  --surface-2: #ffffff;
   --bg-seg-active: #ffffff;
+  --bg-soft: rgba(42, 37, 29, 0.04);
+  --text-faint: #6b675e;
   --seg-active-shadow: 0 1px 2px rgba(42, 37, 29, 0.10), inset 0 0 0 1px rgba(42, 37, 29, 0.08);
   --bg-track: rgba(42, 37, 29, 0.06);
   --bg-hover: rgba(42, 37, 29, 0.055);

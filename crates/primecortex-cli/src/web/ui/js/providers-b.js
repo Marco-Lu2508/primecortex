@@ -60,8 +60,8 @@ function openProviderConfigModal(p) {
     if (infos.length > 0) {
       mp.style.display = "block";
       mp.innerHTML = infos.map((m) => {
-        const ctx = m.context_limit ? ` · ${Math.round(m.context_limit / 1000)}k` : "";
-        const reas = (m.reasoning_levels && m.reasoning_levels.length) ? " · reasoning" : "";
+        const ctx = m.context_limit ? `, ${Math.round(m.context_limit / 1000)}k` : "";
+        const reas = (m.reasoning_levels && m.reasoning_levels.length) ? ", reasoning" : "";
         return `<option value="${escapeHtml(m.id)}" ${m.id === p.default_model ? "selected" : ""}>${escapeHtml(m.name || m.id)}${ctx}${reas}</option>`;
       }).join("");
     } else {
