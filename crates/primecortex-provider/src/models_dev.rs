@@ -415,20 +415,14 @@ impl ModelsDevCatalog {
     }
 
     /// Look up rich model capability metadata for `(provider_id, model_id)`.
+    /// Exact-provider only (PROV-22): model ids collide across
+    /// providers, and another provider's entry (effort levels,
+    /// context, cost) must never describe this provider's model.
     #[must_use]
     pub fn find_model(&self, provider_id: &str, model_id: &str) -> Option<&ModelInfo> {
-        if let Some(p) = self.providers.get(provider_id)
-            && let Some(m) = p.models.iter().find(|m| m.id == model_id)
-        {
-            return Some(m);
-        }
-        // Fallback: search across all cached providers by exact ID or suffix.
-        for p in self.providers.values() {
-            if let Some(m) = p.models.iter().find(|m| m.id == model_id) {
-                return Some(m);
-            }
-        }
-        None
+        self.providers
+            .get(provider_id)
+            .and_then(|p| p.models.iter().find(|m| m.id == model_id))
     }
 
     /// Total provider count in this snapshot.
@@ -869,6 +863,20 @@ mod tests {
         let gpt55 = cat.find_model("openai", "gpt-5.5").expect("gpt-5.5");
         assert_eq!(gpt55.reasoning.clamp_level("max").as_deref(), Some("xhigh"));
         assert_eq!(gpt55.reasoning.clamp_level("off"), None);
+    }
+
+    #[test]
+    fn find_model_never_borrows_another_providers_entry() {
+        // PROV-22 regression: gpt-4o exists under openai only;
+        // asking anthropic for it must miss, not borrow openai's
+        // reasoning/context/cost metadata.
+        let cat = ModelsDevCatalog::parse_raw_json(SAMPLE_JSON).expect("parse sample");
+        assert!(cat.find_model("openai", "gpt-4o").is_some());
+        assert!(cat.find_model("anthropic", "gpt-4o").is_none());
+        assert!(cat.find_model("missing-provider", "gpt-4o").is_none());
+        let resolved = resolve_model_info(Some(&cat), "anthropic", "gpt-4o");
+        assert_eq!(resolved.id, "gpt-4o");
+        assert!(resolved.context_limit.is_none());
     }
 
     #[test]

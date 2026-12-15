@@ -313,10 +313,11 @@ async fn run_one(
     // never copied into the workspace (T25 add-on): the agent can
     // only reach the page through the fixture-server URL.
     let server = if task.kind == TaskKind::Browser {
-        // Per-run seed drives any declarative POST route's
-        // confirmation code (T30): the same seed flows into the
-        // check-needle substitution below.
-        FixtureServer::start_with(task.site_path.clone(), 0, seed).ok()
+        // PROV-23: per-run RANDOM confirmation code issued by the
+        // server (unknowable without the POST round-trip); the
+        // runner records it below for the scorer. The deterministic
+        // per-seed derivation remains only on the manual parity path.
+        FixtureServer::start_with_random_code(task.site_path.clone(), 0).ok()
     } else {
         None
     };
@@ -442,7 +443,14 @@ async fn run_one(
     // per-seed confirmation-code placeholder in check needles
     // becomes the exact code this run's fixture server issued.
     super::support::restore_pristine(task, &root);
-    let effective_checks = super::support::substitute_seed_code(&task.checks, seed);
+    // PROV-23: substitute the code THIS server issued (random per
+    // run); without a server (non-browser task) falls back to the
+    // deterministic per-seed derivation, which no browser proof
+    // depends on in that case.
+    let effective_checks = match &server {
+        Some(srv) => super::support::substitute_code(&task.checks, srv.confirmation_code()),
+        None => super::support::substitute_seed_code(&task.checks, seed),
+    };
     let results = evaluate_checks(&effective_checks, &root, &trace);
     let passed_checks = results.iter().filter(|r| r.passed).count();
     let total = results.len();
@@ -452,18 +460,16 @@ async fn run_one(
         passed_checks as f64 / total as f64
     };
     row.passed = total > 0 && passed_checks == total && turn_ok;
-    if opts.arm == "live" && (row.input_tokens.is_some() || row.output_tokens.is_some()) {
-        // Caller prices win; otherwise the per-model price table
-        // (the free live benchmark model prices at 0, so its rows
-        // record an explicit 0.0 rather than unknown cost).
+    // PROV-2: live cost prices EVERY reported side, cache tokens
+    // at the higher rate; any record missing a side (or invalid
+    // prices) leaves cost unknown (None) instead of silently
+    // pricing the missing side at 0 (Marco billing rule).
+    if opts.arm == "live" {
         let prices = opts
             .prices
             .or_else(|| super::guard::model_price_per_1m(&row.model));
         if let Some((pi, po)) = prices {
-            row.cost_usd = Some(
-                row.input_tokens.unwrap_or(0) as f64 * pi / 1_000_000.0
-                    + row.output_tokens.unwrap_or(0) as f64 * po / 1_000_000.0,
-            );
+            row.cost_usd = live_cost_usd(&records, pi, po);
         }
     }
     if history_has_headless_denial(&history) {
@@ -492,7 +498,104 @@ fn sum_tokens(it: impl Iterator<Item = Option<u64>>) -> Option<u64> {
     let mut sum: u64 = 0;
     for n in it.flatten() {
         any = true;
-        sum += n;
+        sum = sum.saturating_add(n);
     }
     any.then_some(sum)
+}
+
+/// Live-row cost from trace records (PROV-2), fail-closed per the
+/// billing rule (computed cost never below provider charge):
+/// - invalid (non-finite/negative) prices or no records -> `None`;
+/// - ANY record missing input or output tokens -> `None` (the
+///   missing side is unknown spend, never silently 0);
+/// - cache read + creation tokens price at `max(price_in,
+///   price_out)` (providers charge cache creation at ≥ input
+///   rate; absent cache fields on a record contribute 0 reported
+///   cache tokens — the wire reported none for that step);
+/// - both rates 0 (known-free model table) -> explicit `Some(0.0)`.
+pub(crate) fn live_cost_usd(
+    records: &[crate::trace::TurnTraceRecord],
+    price_in: f64,
+    price_out: f64,
+) -> Option<f64> {
+    if !price_in.is_finite() || !price_out.is_finite() || price_in < 0.0 || price_out < 0.0 {
+        return None;
+    }
+    if records.is_empty() {
+        return None;
+    }
+    if price_in == 0.0 && price_out == 0.0 {
+        return Some(0.0);
+    }
+    if records
+        .iter()
+        .any(|r| r.input_tokens.is_none() || r.output_tokens.is_none())
+    {
+        return None;
+    }
+    let cache_rate = price_in.max(price_out);
+    let mut cost = 0.0f64;
+    for r in records {
+        let input = r.input_tokens.unwrap_or(0) as f64;
+        let output = r.output_tokens.unwrap_or(0) as f64;
+        let cache =
+            r.cached_input_tokens.unwrap_or(0) as f64 + r.cache_creation_tokens.unwrap_or(0) as f64;
+        cost += input * price_in / 1_000_000.0
+            + output * price_out / 1_000_000.0
+            + cache * cache_rate / 1_000_000.0;
+    }
+    cost.is_finite().then_some(cost)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trace::TurnTraceRecord;
+
+    fn record(
+        input: Option<u64>,
+        output: Option<u64>,
+        cached: Option<u64>,
+        creation: Option<u64>,
+    ) -> TurnTraceRecord {
+        TurnTraceRecord {
+            session_id: "s".into(),
+            turn_index: 0,
+            step: 0,
+            model: "m".into(),
+            input_tokens: input,
+            cached_input_tokens: cached,
+            cache_creation_tokens: creation,
+            output_tokens: output,
+            model_latency_ms: None,
+            tools: Vec::new(),
+            finish_reason: "stop".into(),
+            config_hash: String::new(),
+        }
+    }
+
+    #[test]
+    fn cache_tokens_are_priced_at_the_higher_rate() {
+        // PROV-2 regression: prompt 100 + output 10, cache read 800
+        // + creation 50 must not vanish from the cost.
+        let records = vec![record(Some(100), Some(10), Some(800), Some(50))];
+        let cost = live_cost_usd(&records, 3.0, 15.0).expect("cost");
+        let expected = 100.0 * 3.0 / 1e6 + 10.0 * 15.0 / 1e6 + 850.0 * 15.0 / 1e6;
+        assert!(
+            (cost - expected).abs() < 1e-12,
+            "got {cost} want {expected}"
+        );
+    }
+
+    #[test]
+    fn missing_side_or_bad_prices_leave_cost_unknown() {
+        let missing = vec![record(Some(100), None, None, None)];
+        assert_eq!(live_cost_usd(&missing, 3.0, 15.0), None);
+        let ok = vec![record(Some(100), Some(10), None, None)];
+        assert_eq!(live_cost_usd(&ok, f64::NAN, 15.0), None);
+        assert_eq!(live_cost_usd(&ok, -1.0, 15.0), None);
+        assert_eq!(live_cost_usd(&[], 3.0, 15.0), None);
+        // Known-free rates stay an explicit zero.
+        assert_eq!(live_cost_usd(&ok, 0.0, 0.0), Some(0.0));
+    }
 }

@@ -522,26 +522,35 @@ impl Provider for AzureFoundryProvider {
                 AzureAuth::ApiKey(k) => req = req.header("api-key", k),
                 AzureAuth::EntraBearer(t) => req = req.bearer_auth(t),
             }
-            let resp = match req.send().await {
-                Ok(resp) => resp,
-                Err(e) => {
-                    last_error = Some(format!("{url}: {e}"));
+            // PROV-6: time-bounded, size-capped fetch per endpoint.
+            let page_timeout = self
+                .cfg
+                .retry
+                .request_timeout
+                .unwrap_or(std::time::Duration::from_secs(30));
+            let attempt = async {
+                let resp = req.send().await.map_err(|e| e.to_string())?;
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let bytes = crate::http_client::read_body_prefix(resp, 8 * 1024).await;
+                    let snippet = String::from_utf8_lossy(&bytes).into_owned();
+                    return Err(format!(
+                        "{url} returned {status}: {}",
+                        snippet.chars().take(200).collect::<String>()
+                    ));
+                }
+                crate::http_client::read_json_capped::<serde_json::Value>(resp)
+                    .await
+                    .map_err(|e| format!("{url}: invalid json: {e}"))
+            };
+            let v: serde_json::Value = match tokio::time::timeout(page_timeout, attempt).await {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => {
+                    last_error = Some(e);
                     continue;
                 }
-            };
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let snippet = resp.text().await.unwrap_or_default();
-                last_error = Some(format!(
-                    "{url} returned {status}: {}",
-                    snippet.chars().take(200).collect::<String>()
-                ));
-                continue;
-            }
-            let v: serde_json::Value = match resp.json().await {
-                Ok(v) => v,
-                Err(e) => {
-                    last_error = Some(format!("{url}: invalid json: {e}"));
+                Err(_) => {
+                    last_error = Some(format!("{url}: timed out"));
                     continue;
                 }
             };
@@ -611,27 +620,42 @@ impl Provider for AzureFoundryProvider {
         let frames = sse_frames(with_idle_timeout(bytes, self.cfg.retry.idle_timeout));
         let state = AzureStreamState::new(wire);
         let stream = futures::stream::unfold(
-            (frames, state, VecDeque::<ProviderEvent>::new(), false),
-            |(mut frames, mut st, mut buf, done)| async move {
+            (
+                frames,
+                state,
+                VecDeque::<ProviderEvent>::new(),
+                false,
+                None::<String>,
+            ),
+            |(mut frames, mut st, mut buf, done, mut pending_error)| async move {
                 loop {
                     if let Some(ev) = buf.pop_front() {
-                        return Some((Ok(ev), (frames, st, buf, done)));
+                        return Some((Ok(ev), (frames, st, buf, done, pending_error)));
                     }
                     if done {
                         return None;
                     }
+                    if let Some(e) = pending_error.take() {
+                        return Some((
+                            Err(PrimeCortexError::Provider(e)),
+                            (frames, st, buf, true, None),
+                        ));
+                    }
                     match frames.next().await {
                         Some(Ok(frame)) => st.ingest(&frame, &mut buf),
                         Some(Err(e)) => {
-                            return Some((
-                                Err(PrimeCortexError::Provider(e)),
-                                (frames, st, buf, true),
-                            ));
+                            // PROV-8: flush assembled tools/usage
+                            // before surfacing a post-terminal error.
+                            if st.terminal_seen {
+                                st.flush(&mut buf);
+                            }
+                            pending_error = Some(e);
+                            continue;
                         }
                         None => {
                             st.flush(&mut buf);
                             if let Some(ev) = buf.pop_front() {
-                                return Some((Ok(ev), (frames, st, buf, true)));
+                                return Some((Ok(ev), (frames, st, buf, true, pending_error)));
                             }
                             return None;
                         }
@@ -657,9 +681,15 @@ struct AzureStreamState {
     prompt_tokens: Option<u32>,
     completion_tokens: Option<u32>,
     finish_reason: String,
+    /// Explicit wire finish seen (vs the `"stop"` default a bare
+    /// `message_stop` must never fabricate, D2 residual).
+    finish_reason_known: bool,
     done_emitted: bool,
     /// A wire terminal event was seen; `Done` requires one (D2).
     terminal_seen: bool,
+    /// Stream terminator seen ([DONE] / message_stop /
+    /// response.completed|incomplete) — prompt flush settled (PROV-8).
+    saw_done_marker: bool,
 }
 
 impl AzureStreamState {
@@ -671,8 +701,24 @@ impl AzureStreamState {
             prompt_tokens: None,
             completion_tokens: None,
             finish_reason: "stop".to_owned(),
+            finish_reason_known: false,
             done_emitted: false,
             terminal_seen: false,
+            saw_done_marker: false,
+        }
+    }
+
+    /// Flush promptly once terminal AND usage known (or terminator
+    /// seen) — keepalives after the finish chunk must not withhold
+    /// tools/Done until EOF/idle timeout (PROV-8).
+    fn maybe_flush(&mut self, out: &mut VecDeque<ProviderEvent>) {
+        if self.done_emitted || !self.terminal_seen {
+            return;
+        }
+        if self.saw_done_marker
+            || (self.prompt_tokens.is_some() && self.completion_tokens.is_some())
+        {
+            self.flush(out);
         }
     }
 
@@ -683,6 +729,8 @@ impl AzureStreamState {
         }
         if data == "[DONE]" {
             self.terminal_seen = true;
+            self.saw_done_marker = true;
+            self.maybe_flush(out);
             return;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
@@ -703,6 +751,7 @@ impl AzureStreamState {
                     .and_then(|x| x.as_str())
                 {
                     self.finish_reason = crate::canonical_finish_reason(fr);
+                    self.finish_reason_known = true;
                     self.terminal_seen = true;
                 }
                 if let Some(delta) = v.pointer("/choices/0/delta") {
@@ -776,9 +825,17 @@ impl AzureStreamState {
                         }));
                     }
                 }
-                Some("response.completed") => {
+                Some("response.completed" | "response.incomplete") => {
+                    // PROV-18: incomplete is terminal; keep its usage.
                     self.terminal_seen = true;
-                    self.finish_reason = crate::canonical_finish_reason("completed");
+                    self.saw_done_marker = true;
+                    self.finish_reason_known = true;
+                    self.finish_reason =
+                        if v.get("type").and_then(|x| x.as_str()) == Some("response.incomplete") {
+                            crate::canonical_finish_reason("incomplete")
+                        } else {
+                            crate::canonical_finish_reason("completed")
+                        };
                     if let Some(u) = v.pointer("/response/usage") {
                         if let Some(p) = u.get("input_tokens").and_then(|x| x.as_u64()) {
                             self.prompt_tokens = u32::try_from(p).ok();
@@ -878,6 +935,7 @@ impl AzureStreamState {
                 Some("message_delta") => {
                     if let Some(fr) = v.pointer("/delta/stop_reason").and_then(|x| x.as_str()) {
                         self.finish_reason = crate::canonical_finish_reason(fr);
+                        self.finish_reason_known = true;
                         self.terminal_seen = true;
                     }
                     if let Some(c) = v.pointer("/usage/output_tokens").and_then(|x| x.as_u64()) {
@@ -885,11 +943,17 @@ impl AzureStreamState {
                     }
                 }
                 Some("message_stop") => {
-                    self.terminal_seen = true;
+                    self.saw_done_marker = true;
+                    // D2 residual: bare message_stop without a known
+                    // finish must not fabricate Done{stop}.
+                    if self.finish_reason_known {
+                        self.terminal_seen = true;
+                    }
                 }
                 _ => {}
             },
         }
+        self.maybe_flush(out);
     }
 
     fn flush(&mut self, out: &mut VecDeque<ProviderEvent>) {
@@ -1408,6 +1472,68 @@ mod tests {
         assert_eq!(tools4[0].name, "shell");
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn azure_terminal_with_usage_flushes_promptly_and_incomplete_is_terminal() {
+        // PROV-8 + PROV-18: finish+usage emits Done from ingest
+        // alone; response.incomplete settles with its usage.
+        let mut st = AzureStreamState::new(AzureFoundryWire::ChatCompletions);
+        let mut out = VecDeque::new();
+        st.ingest(
+            &SseFrame {
+                event: None,
+                data: r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":3}}"#
+                    .to_owned(),
+            },
+            &mut out,
+        );
+        assert!(
+            out.iter().any(|e| matches!(
+                e,
+                ProviderEvent::Done {
+                    prompt_tokens: Some(10),
+                    completion_tokens: Some(3),
+                    ..
+                }
+            )),
+            "prompt flush at terminal+usage: {out:?}"
+        );
+
+        let mut st2 = AzureStreamState::new(AzureFoundryWire::Responses);
+        let mut out2 = VecDeque::new();
+        st2.ingest(
+            &SseFrame {
+                event: None,
+                data: r#"{"type":"response.incomplete","response":{"status":"incomplete","usage":{"input_tokens":11,"output_tokens":7}}}"#
+                    .to_owned(),
+            },
+            &mut out2,
+        );
+        assert!(out2.iter().any(|e| matches!(
+            e,
+            ProviderEvent::Done { finish_reason, prompt_tokens: Some(11), completion_tokens: Some(7) }
+            if finish_reason == "incomplete"
+        )), "incomplete settles Done: {out2:?}");
+    }
+
+    #[test]
+    fn azure_bare_message_stop_without_delta_emits_no_done() {
+        // D2 residual regression (Azure Anthropic wire).
+        let mut st = AzureStreamState::new(AzureFoundryWire::AnthropicMessages);
+        let mut out = VecDeque::new();
+        st.ingest(
+            &SseFrame {
+                event: None,
+                data: r#"{"type":"message_stop"}"#.to_owned(),
+            },
+            &mut out,
+        );
+        st.flush(&mut out);
+        assert!(
+            !out.iter().any(|e| matches!(e, ProviderEvent::Done { .. })),
+            "bare message_stop must not fabricate Done: {out:?}"
+        );
     }
 
     #[test]

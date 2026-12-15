@@ -741,7 +741,7 @@ impl Provider for OpenAiCompatibleProvider {
         })
         .await?;
         let body: serde_json::Value =
-            resp.json()
+            crate::http_client::read_json_capped(resp)
                 .await
                 .map_err(|e| PrimeCortexError::ProviderDetailed {
                     status: Some(200),

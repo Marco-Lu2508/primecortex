@@ -39,7 +39,7 @@ use super::{
 use async_trait::async_trait;
 use futures::stream::{self, Stream, StreamExt};
 use primecortex_types::{ContentPart, Message, PrimeCortexError, Result, Role};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -423,7 +423,9 @@ struct PartialTool {
     input_json: String,
 }
 
-type ToolTable = HashMap<i64, PartialTool>;
+/// BTreeMap (D20 residual): deterministic block-index order when
+/// partial tools drain, never HashMap iteration order.
+type ToolTable = BTreeMap<i64, PartialTool>;
 
 /// Streaming state: which block index is a text/thinking/tool block, the
 /// tool fragments, and the usage reported by `message_start`/`message_delta`.
@@ -436,6 +438,8 @@ struct AnthropicState {
     cache_read_input_tokens: Option<u32>,
     /// `cache_creation_input_tokens` as last reported on the wire.
     cache_creation_input_tokens: Option<u32>,
+    /// Exactly one `Done` (and its `CacheUsage`) per stream (PROV-9).
+    done_emitted: bool,
 }
 
 /// Map one decoded stream event into provider events. The SSE `event:`
@@ -455,7 +459,12 @@ fn parse_event(frame: &SseFrame, state: &mut AnthropicState) -> Vec<Result<Provi
         "message_start" => {
             if let Some(usage) = payload.pointer("/message/usage") {
                 state.input_tokens = usage_u32(usage, "input_tokens");
-                state.output_tokens = usage_u32(usage, "output_tokens");
+                // PROV-9: message_start's output_tokens is a
+                // placeholder (typically 1) reported before any
+                // output exists. Retaining it would fabricate
+                // completion=Some(1) when the final delta omits
+                // output usage; completion stays None until a
+                // message_delta actually reports it.
                 state.cache_read_input_tokens = usage_u32(usage, "cache_read_input_tokens");
                 state.cache_creation_input_tokens = usage_u32(usage, "cache_creation_input_tokens");
             }
@@ -561,11 +570,23 @@ fn parse_event(frame: &SseFrame, state: &mut AnthropicState) -> Vec<Result<Provi
                     state.cache_creation_input_tokens = Some(n);
                 }
             }
-            let finish = payload
+            // PROV-9: only a real (non-null) stop_reason terminates
+            // the turn. Usage-only deltas (compat gateways send
+            // `stop_reason: null` mid-stream) fold usage silently;
+            // a missing/null reason is never defaulted to
+            // "end_turn", and exactly one Done is emitted.
+            let Some(finish) = payload
                 .pointer("/delta/stop_reason")
                 .and_then(|s| s.as_str())
-                .unwrap_or("end_turn")
-                .to_owned();
+                .filter(|s| !s.is_empty())
+            else {
+                return Vec::new();
+            };
+            if state.done_emitted {
+                return Vec::new();
+            }
+            state.done_emitted = true;
+            let finish = finish.to_owned();
             let mut events = Vec::new();
             // Cache accounting (Masterplan 1.3): emitted only when the
             // wire actually reported at least one cache field — a
@@ -1028,6 +1049,75 @@ mod tests {
         });
         // Only creation was reported: read stays honest None.
         assert_eq!(cache, Some((None, Some(40))));
+    }
+
+    #[test]
+    fn usage_only_and_duplicate_deltas_emit_exactly_one_done() {
+        // PROV-9 regression: a usage-only message_delta
+        // (stop_reason null) must not terminate; the real final
+        // delta emits exactly one Done+CacheUsage.
+        let mut st = AnthropicState::default();
+        let mut out = Vec::new();
+        out.extend(parse_event(
+            &frame("message_start", r#"{"type":"message_start","message":{"usage":{"input_tokens":100,"output_tokens":1,"cache_read_input_tokens":800}}}"#),
+            &mut st,
+        ));
+        out.extend(parse_event(
+            &frame("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":null},"usage":{"output_tokens":4,"cache_read_input_tokens":800}}"#),
+            &mut st,
+        ));
+        assert!(
+            out.is_empty(),
+            "usage-only delta must not emit Done/CacheUsage: {out:?}"
+        );
+        out.extend(parse_event(
+            &frame("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9,"cache_read_input_tokens":800}}"#),
+            &mut st,
+        ));
+        out.extend(parse_event(
+            &frame("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9,"cache_read_input_tokens":800}}"#),
+            &mut st,
+        ));
+        let dones = out
+            .iter()
+            .filter(|e| matches!(e, Ok(ProviderEvent::Done { .. })))
+            .count();
+        let caches = out
+            .iter()
+            .filter(|e| matches!(e, Ok(ProviderEvent::CacheUsage { .. })))
+            .count();
+        assert_eq!(dones, 1, "exactly one Done: {out:?}");
+        assert_eq!(caches, 1, "exactly one CacheUsage: {out:?}");
+    }
+
+    #[test]
+    fn final_delta_without_output_usage_reports_none_not_placeholder() {
+        // PROV-9 regression: message_start's placeholder
+        // output_tokens=1 must not fabricate completion usage.
+        let mut st = AnthropicState::default();
+        let mut out = Vec::new();
+        out.extend(parse_event(
+            &frame("message_start", r#"{"type":"message_start","message":{"usage":{"input_tokens":50,"output_tokens":1}}}"#),
+            &mut st,
+        ));
+        out.extend(parse_event(
+            &frame(
+                "message_delta",
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{}}"#,
+            ),
+            &mut st,
+        ));
+        assert!(
+            out.iter().any(|e| matches!(
+                e,
+                Ok(ProviderEvent::Done {
+                    prompt_tokens: Some(50),
+                    completion_tokens: None,
+                    ..
+                })
+            )),
+            "completion must stay None when never reported: {out:?}"
+        );
     }
 
     #[test]

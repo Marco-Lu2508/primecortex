@@ -1701,8 +1701,8 @@ pub fn build_seed_workspace(task: &TaskBankTask, root: &Path) -> Result<usize, S
 // ---------------------------------------------------------------------------
 
 fn read_rel(root: &Path, rel: &str) -> Option<String> {
-    let path = safe_join(root, rel)?;
-    std::fs::read_to_string(path).ok()
+    // PROV-13: shared symlink-hostile, size-capped reader.
+    crate::scenario::read_rel(root, rel).ok()
 }
 
 fn score_manifest_spec(
@@ -1747,7 +1747,9 @@ fn score_migration_spec(
             let carried = std::fs::read_dir(&dir_path)
                 .map(|entries| {
                     entries.flatten().any(|e| {
-                        e.path().extension().is_some_and(|x| x == "sql")
+                        // PROV-13: never read through symlinks here.
+                        !e.file_type().is_ok_and(|t| t.is_symlink())
+                            && e.path().extension().is_some_and(|x| x == "sql")
                             && std::fs::read_to_string(e.path()).is_ok_and(|b| b.contains(needle))
                     })
                 })
@@ -2264,11 +2266,13 @@ pub async fn run_fake_taskbank_mechanics(
     cfg: AgentConfig,
 ) -> Result<FakeMechanicsReport, String> {
     let seq = TASKBANK_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-    let root: PathBuf = std::env::temp_dir().join(format!(
+    // PROV-14: fresh private random-suffix workspace.
+    let root: PathBuf = crate::scenario::fresh_temp_dir(&format!(
         "pc-eval-taskbank-{}-{seq}-{}",
         std::process::id(),
         sanitize_id(&task.id)
-    ));
+    ))
+    .ok_or_else(|| "create taskbank workspace: no fresh temp dir available".to_owned())?;
     let workspace_files = build_seed_workspace(task, &root)?;
     let provider: Arc<dyn Provider> = Arc::new(FakeProvider::text_only("ready"));
     let session_id = format!("taskbank-{}", sanitize_id(&task.id));

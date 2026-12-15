@@ -19,9 +19,8 @@
 //!
 //! Spend file shape: JSONL of [`BenchRow`]s (appended after each
 //! live run; the human ledger mirrors it in `spend.md`). Rows whose
-//! provider reported no usage carry `cost_usd = None`; cap math
-//! counts them as unknown spend (0 counted, warning surfaced by the
-//! caller via [`SpendSummary::unknown_rows`]).
+//! provider reported no usage carry `cost_usd = None`; under a
+//! budget cap such history refuses (fail closed, PROV-4).
 
 use super::schema::BenchRow;
 use std::path::Path;
@@ -48,6 +47,8 @@ pub fn model_price_per_1m(model: &str) -> Option<(f64, f64)> {
 /// Effective prices: caller flags when both are given, else the
 /// per-model table. Exactly one caller price is an error upstream
 /// (see [`resolve_mode`]); here it falls through to the table.
+/// Non-finite or negative caller prices are invalid and yield
+/// `None` (unknown cost — under a cap that refuses, PROV-4).
 #[must_use]
 pub fn effective_prices(
     model: &str,
@@ -55,25 +56,36 @@ pub fn effective_prices(
     price_out: Option<f64>,
 ) -> Option<(f64, f64)> {
     match (price_in, price_out) {
-        (Some(i), Some(o)) => Some((i, o)),
+        (Some(i), Some(o)) if i.is_finite() && o.is_finite() && i >= 0.0 && o >= 0.0 => {
+            Some((i, o))
+        }
+        (Some(_), Some(_)) => None,
         _ => model_price_per_1m(model),
     }
 }
 
 /// Optional budget cap from `PRIMECORTEX_BENCH_BUDGET_USD`.
-/// `None` (unset/unparseable) = no cap, the default.
+/// `None` (unset/unparseable/non-finite/negative) = no cap, the
+/// default (PROV-4: `inf`/`NaN` caps are refused, not honoured).
 #[must_use]
 pub fn budget_cap_usd() -> Option<f64> {
     std::env::var("PRIMECORTEX_BENCH_BUDGET_USD")
         .ok()
         .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|v| *v >= 0.0)
+        .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
 /// Expected tokens: tasks × arms × repeats × [`EST_TOKENS_PER_TASK`].
+/// Checked multiplication saturating at `u64::MAX` (PROV-4): a
+/// huge `--runs` saturates the estimate (and thus trips any cap)
+/// instead of wrapping to a small number in release.
 #[must_use]
 pub fn estimate_tokens(tasks: usize, arms: usize, runs: usize) -> u64 {
-    tasks as u64 * arms.max(1) as u64 * runs as u64 * EST_TOKENS_PER_TASK
+    let sat = |a: u64, b: u64| a.saturating_mul(b);
+    sat(
+        sat(sat(tasks as u64, arms.max(1) as u64), runs as u64),
+        EST_TOKENS_PER_TASK,
+    )
 }
 
 /// Upper-bound cost for `tokens` at the higher of the two rates.
@@ -128,7 +140,7 @@ pub fn format_estimate(
     out.push_str(&format!("\nspent so far (ledger): ${spent_usd:.2}"));
     if unknown_rows > 0 {
         out.push_str(&format!(
-            "; {unknown_rows} ledger row(s) with unknown cost counted as 0"
+            "; {unknown_rows} ledger row(s) with unknown cost (not counted as 0 spend)"
         ));
     }
     match cap_usd {
@@ -143,21 +155,24 @@ pub fn format_estimate(
 pub struct SpendSummary {
     /// Σ `cost_usd` over rows reporting a cost.
     pub spent_usd: f64,
-    /// Rows with `cost_usd = None` (unknown spend: counted 0).
+    /// Rows with unknown cost (`None`/non-finite/negative): counter
+    /// for [`resolve_mode`]'s fail-closed cap check (PROV-4).
     pub unknown_rows: usize,
     /// Total rows seen.
     pub rows: usize,
 }
 
-/// Sum ledger rows into a [`SpendSummary`].
+/// Sum ledger rows into a [`SpendSummary`]. Rows with a
+/// non-finite or negative `cost_usd` count as unknown (PROV-4),
+/// never as negative/NaN spend reducing the total.
 #[must_use]
 pub fn summarise_spend(rows: &[BenchRow]) -> SpendSummary {
     let mut spent = 0.0;
     let mut unknown = 0;
     for r in rows {
         match r.cost_usd {
-            Some(c) => spent += c,
-            None => unknown += 1,
+            Some(c) if c.is_finite() && c >= 0.0 => spent += c,
+            _ => unknown += 1,
         }
     }
     SpendSummary {
@@ -214,6 +229,32 @@ pub fn resolve_mode(
              --price-input-per-1m and --price-output-per-1m"
             .to_owned());
     }
+    // PROV-4: non-finite/negative prices or caps refuse before
+    // running (NaN estimates would bypass every cap comparison).
+    for (label, price) in [
+        ("--price-input-per-1m", price_in),
+        ("--price-output-per-1m", price_out),
+    ] {
+        if let Some(p) = price
+            && (!p.is_finite() || p < 0.0)
+        {
+            return Err(format!(
+                "live mode refused: {label} must be a finite, non-negative number (got {p})"
+            ));
+        }
+    }
+    if let Some(cap) = cap_usd
+        && (!cap.is_finite() || cap < 0.0)
+    {
+        return Err(format!(
+            "live mode refused: budget cap must be finite and non-negative (got {cap})"
+        ));
+    }
+    if cap_usd.is_some() && (!spent_usd.is_finite() || spent_usd < 0.0) {
+        return Err(format!(
+            "live mode refused: ledger spent ${spent_usd} is not a finite, non-negative amount"
+        ));
+    }
     let prices = effective_prices(model, price_in, price_out);
     let estimate = format_estimate(
         tasks,
@@ -231,6 +272,15 @@ pub fn resolve_mode(
         ));
     }
     if let Some(cap) = cap_usd {
+        // PROV-4: unknown-cost history under a cap fails closed —
+        // counting it as 0 spend would let every next run pass.
+        if unknown_rows > 0 {
+            return Err(format!(
+                "live mode refused: {unknown_rows} ledger row(s) have unknown cost, \
+                 so spend cannot be verified against the ${cap:.2} budget cap\n\
+                 {estimate}\nnothing was run"
+            ));
+        }
         match prices {
             Some((pi, po)) => {
                 let est = estimate_cost_for_tokens(estimate_tokens(tasks, arms, runs), pi, po);

@@ -17,11 +17,30 @@ use std::path::Path;
 /// `BNCH<seed%10000:04><(seed*7919+13)%10000:04>`. Deterministic,
 /// documented here and in `docs/BENCHMARK-HERMES-ARM.md` so the
 /// manual arm scores against the same value the server issued.
+///
+/// PROV-23: this deterministic derivation is kept ONLY for the
+/// manual/standalone parity path (`serve-fixtures` +
+/// `bench score --seed`, where an operator records the code the
+/// server printed). The in-process library runner uses
+/// [`random_confirmation_code`] per run instead — a model that
+/// knows this public formula must not be able to forge the proof
+/// that the form round-trip happened.
 #[must_use]
 pub fn confirmation_code(seed: u64) -> String {
     let a = seed % 10_000;
     let b = (seed.wrapping_mul(7_919).wrapping_add(13)) % 10_000;
     format!("BNCH{a:04}{b:04}")
+}
+
+/// Fresh unpredictable per-run confirmation code (PROV-23):
+/// `BNCH` + 8 decimal digits from OS randomness. Issued by the
+/// fixture server for in-process runs and recorded by the runner
+/// for its scorer; knowing the public seed formula yields nothing.
+#[must_use]
+pub fn random_confirmation_code() -> String {
+    let hex = crate::scenario::random_hex();
+    let prefix = u32::from_str_radix(hex.get(..8).unwrap_or("0"), 16).unwrap_or(0);
+    format!("BNCH{:08}", prefix % 100_000_000)
 }
 
 /// One declarative POST route from `site/routes.toml`.
@@ -103,12 +122,12 @@ impl RoutesToml {
     }
 }
 
-/// Render a route response template: `{code}` → the per-seed code,
+/// Render a route response template: `{code}` → the code this
+/// server issued for the run,
 /// `{value:<field>}` → the submitted form value (empty when the
 /// field was not submitted).
 #[must_use]
-pub fn render_template(template: &str, fields: &BTreeMap<String, String>, seed: u64) -> String {
-    let code = confirmation_code(seed);
+pub fn render_template(template: &str, fields: &BTreeMap<String, String>, code: &str) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(open) = rest.find('{') {
@@ -121,7 +140,7 @@ pub fn render_template(template: &str, fields: &BTreeMap<String, String>, seed: 
         };
         let token = &tail[..close];
         if token == "code" {
-            out.push_str(&code);
+            out.push_str(code);
         } else if let Some(field) = token.strip_prefix("value:") {
             out.push_str(fields.get(field).map_or("", String::as_str));
         } else {

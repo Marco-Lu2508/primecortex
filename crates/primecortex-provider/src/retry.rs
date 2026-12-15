@@ -65,7 +65,9 @@ impl RetryConfig {
 
     /// Delay before attempt `attempt + 1`, honouring a server-sent
     /// `Retry-After` as a MINIMUM: the returned delay is
-    /// `max(backoff, retry_after)` when a hint is present (D6).
+    /// `max(backoff, retry_after)` when a hint is present (D6),
+    /// capped at [`super::wire_error::MAX_RETRY_AFTER`] so an absurd
+    /// hint can never sleep unboundedly (PROV-7).
     #[must_use]
     pub fn delay_for_with_retry_after(
         &self,
@@ -74,7 +76,9 @@ impl RetryConfig {
         retry_after: Option<Duration>,
     ) -> Duration {
         let backoff = self.delay_for(attempt, rand01);
-        retry_after.map_or(backoff, |hint| backoff.max(hint))
+        retry_after.map_or(backoff, |hint| {
+            backoff.max(hint.min(super::wire_error::MAX_RETRY_AFTER))
+        })
     }
 
     /// Whether another attempt is allowed after `attempt` (0-based) failed.

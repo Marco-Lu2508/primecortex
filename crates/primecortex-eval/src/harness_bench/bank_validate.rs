@@ -11,23 +11,67 @@ use std::path::{Path, PathBuf};
 /// True when `seed` is, or recursively contains, an `.html`/`.htm`
 /// file. Browser-task validation uses it to guarantee the served
 /// page never also sits in the agent workspace.
+///
+/// Symlink policy (PROV-13): an `.html`-named symlink counts as a
+/// leak; a directory symlink is followed only when its canonical
+/// target stays inside the seed root, with a visited-set guard so
+/// link loops terminate. (The seed COPY path separately refuses
+/// symlinked entries outright — see `copy_seed`.)
 pub(crate) fn seed_contains_html(seed: &Path) -> bool {
     fn is_html(p: &Path) -> bool {
         p.extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
     }
-    if seed.is_file() {
-        return is_html(seed);
+    fn walk(
+        dir: &Path,
+        seed_canon: &Path,
+        visited: &mut std::collections::HashSet<PathBuf>,
+    ) -> bool {
+        let Ok(canon) = dir.canonicalize() else {
+            return false;
+        };
+        if !visited.insert(canon) {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let p = entry.path();
+            if file_type.is_symlink() {
+                if is_html(&p) {
+                    return true;
+                }
+                if let Ok(target) = p.canonicalize()
+                    && target.starts_with(seed_canon)
+                    && target.is_dir()
+                    && walk(&target, seed_canon, visited)
+                {
+                    return true;
+                }
+                continue;
+            }
+            if file_type.is_dir() && walk(&p, seed_canon, visited) {
+                return true;
+            }
+            if file_type.is_file() && is_html(&p) {
+                return true;
+            }
+        }
+        false
     }
-    let Ok(entries) = std::fs::read_dir(seed) else {
+    let Ok(md) = std::fs::symlink_metadata(seed) else {
         return false;
     };
-    entries.flatten().any(|e| {
-        let p = e.path();
-        (p.is_dir() && !e.file_type().is_ok_and(|t| t.is_symlink()) && seed_contains_html(&p))
-            || (p.is_file() && is_html(&p))
-    })
+    if md.is_file() && !md.file_type().is_symlink() {
+        return is_html(seed);
+    }
+    let seed_canon = seed.canonicalize().unwrap_or_else(|_| seed.to_path_buf());
+    walk(seed, &seed_canon, &mut std::collections::HashSet::new())
 }
 
 /// Placeholder needle for the per-seed fixture confirmation code

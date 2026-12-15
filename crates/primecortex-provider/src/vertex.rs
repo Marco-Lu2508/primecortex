@@ -178,6 +178,10 @@ pub enum VertexAuth {
     AuthorizedUser(VertexAuthorizedUser),
     /// Pre-issued static bearer token (tests or external token manager).
     StaticBearer(String),
+    /// Malformed stored credential (e.g. truncated service-account
+    /// JSON, PROV-17): using it fails loudly at first use instead
+    /// of sending the raw credential material as a bearer token.
+    Broken(String),
 }
 
 impl std::fmt::Debug for VertexServiceAccount {
@@ -212,6 +216,10 @@ impl std::fmt::Debug for VertexAuth {
             Self::StaticBearer(token) => f
                 .debug_tuple("StaticBearer")
                 .field(&crate::redacted_debug(token))
+                .finish(),
+            Self::Broken(msg) => f
+                .debug_tuple("Broken")
+                .field(&crate::redacted_debug(msg))
                 .finish(),
         }
     }
@@ -277,6 +285,41 @@ impl VertexAuth {
             "Vertex AI credentials not found: set GOOGLE_APPLICATION_CREDENTIALS or provide service account JSON"
                 .into(),
         ))
+    }
+
+    /// Resolve a stored catalog key into auth (PROV-17): a
+    /// `{`-prefixed key is service-account JSON and a `.json` path
+    /// to an existing file is a credentials file — parse failures
+    /// yield [`Self::Broken`] (loud error at first use), NEVER the
+    /// raw credential string as a static bearer. Any other
+    /// non-empty key is a static bearer; empty stays empty bearer
+    /// (the ADC branch lives in the catalog builder).
+    #[must_use]
+    pub fn from_stored_key(key: &str) -> (Self, Option<String>) {
+        let trimmed = key.trim();
+        if trimmed.starts_with('{') {
+            match Self::from_json_str(trimmed) {
+                Ok(pair) => pair,
+                Err(e) => (
+                    Self::Broken(format!(
+                        "stored Vertex credential is not valid service-account JSON: {e}"
+                    )),
+                    None,
+                ),
+            }
+        } else if trimmed.ends_with(".json") && Path::new(trimmed).is_file() {
+            match Self::from_file(trimmed) {
+                Ok(pair) => pair,
+                Err(e) => (
+                    Self::Broken(format!(
+                        "stored Vertex credential file {trimmed} is invalid: {e}"
+                    )),
+                    None,
+                ),
+            }
+        } else {
+            (Self::StaticBearer(trimmed.to_owned()), None)
+        }
     }
 }
 
@@ -444,49 +487,62 @@ impl VertexProvider {
         {
             return Ok(c.access_token.clone());
         }
-        let client = self.client.client()?;
-        let (tok, ttl) = match &self.cfg.auth {
-            VertexAuth::StaticBearer(s) => (s.clone(), 3600u64),
-            VertexAuth::ServiceAccount(sa) => {
-                let jwt = build_rs256_service_account_jwt(sa, now)?;
-                let token_uri = sa
-                    .token_uri
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(DEFAULT_GOOGLE_TOKEN_URI);
-                let resp = client
-                    .post(token_uri)
-                    .form(&[
-                        ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
-                        ("assertion", jwt.as_str()),
-                    ])
-                    .send()
-                    .await
-                    .map_err(|e| {
-                        PrimeCortexError::Provider(format!("Vertex OAuth exchange: {e}"))
-                    })?;
-                parse_google_token_response(resp).await?
-            }
-            VertexAuth::AuthorizedUser(au) => {
-                let token_uri = au
-                    .token_uri
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(DEFAULT_GOOGLE_TOKEN_URI);
-                let resp = client
-                    .post(token_uri)
-                    .form(&[
-                        ("grant_type", "refresh_token"),
-                        ("client_id", au.client_id.as_str()),
-                        ("client_secret", au.client_secret.as_str()),
-                        ("refresh_token", au.refresh_token.as_str()),
-                    ])
-                    .send()
-                    .await
-                    .map_err(|e| PrimeCortexError::Provider(format!("Vertex ADC refresh: {e}")))?;
-                parse_google_token_response(resp).await?
+        let client = self.client.client()?.clone();
+        // PROV-6/D5: fetch is time-bounded below (send + capped
+        // body) so an unresponsive token endpoint cannot hang
+        // every waiter queued on the cache lock.
+        let fetch = async {
+            match &self.cfg.auth {
+                VertexAuth::StaticBearer(s) => Ok((s.clone(), 3600u64)),
+                VertexAuth::ServiceAccount(sa) => {
+                    let jwt = build_rs256_service_account_jwt(sa, now)?;
+                    let token_uri = sa
+                        .token_uri
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(DEFAULT_GOOGLE_TOKEN_URI);
+                    let resp = client
+                        .post(token_uri)
+                        .form(&[
+                            ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+                            ("assertion", jwt.as_str()),
+                        ])
+                        .send()
+                        .await
+                        .map_err(|e| {
+                            PrimeCortexError::Provider(format!("Vertex OAuth exchange: {e}"))
+                        })?;
+                    parse_google_token_response(resp).await
+                }
+                VertexAuth::AuthorizedUser(au) => {
+                    let token_uri = au
+                        .token_uri
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(DEFAULT_GOOGLE_TOKEN_URI);
+                    let resp = client
+                        .post(token_uri)
+                        .form(&[
+                            ("grant_type", "refresh_token"),
+                            ("client_id", au.client_id.as_str()),
+                            ("client_secret", au.client_secret.as_str()),
+                            ("refresh_token", au.refresh_token.as_str()),
+                        ])
+                        .send()
+                        .await
+                        .map_err(|e| {
+                            PrimeCortexError::Provider(format!("Vertex ADC refresh: {e}"))
+                        })?;
+                    parse_google_token_response(resp).await
+                }
+                VertexAuth::Broken(msg) => Err(PrimeCortexError::InvalidInput(msg.clone())),
             }
         };
+        let (tok, ttl) = tokio::time::timeout(std::time::Duration::from_secs(30), fetch)
+            .await
+            .map_err(|_| {
+                PrimeCortexError::Provider("Vertex OAuth token fetch timed out".into())
+            })??;
         *guard = Some(CachedToken {
             access_token: tok.clone(),
             expires_at_unix: now + ttl,
@@ -820,6 +876,31 @@ impl Provider for VertexProvider {
         let body = self.build_body(&req)?;
         let wire = self.cfg.wire;
 
+        let mut state = VertexStreamState::new(wire);
+        if wire == VertexWire::AnthropicClaude {
+            // PROV-19: sanitization is lossy; two distinct tool
+            // names mapping to one wire name would dispatch the
+            // model's call to the wrong tool. Refuse up front.
+            let mut seen: BTreeMap<String, String> = BTreeMap::new();
+            for t in &req.tools {
+                let sanitized = sanitize_anthropic_tool_name(&t.name);
+                if let Some(prev) = seen.insert(sanitized.clone(), t.name.clone())
+                    && prev != t.name
+                {
+                    return Err(PrimeCortexError::InvalidInput(format!(
+                        "vertex anthropic tool name collision: {prev:?} and {:?} \
+                         both sanitize to {sanitized:?}",
+                        t.name
+                    )));
+                }
+                if sanitized != t.name {
+                    state
+                        .anthropic_tool_reverse_map
+                        .insert(sanitized, t.name.clone());
+                }
+            }
+        }
+
         let resp = retry_http(&self.cfg.retry, &self.sleeper, &self.jitter, |_attempt| {
             let url = url.clone();
             let body = body.clone();
@@ -831,17 +912,6 @@ impl Provider for VertexProvider {
             .bytes_stream()
             .map_err(|e| format!("Vertex stream: {e}"));
         let frames = sse_frames(with_idle_timeout(byte_stream, self.cfg.retry.idle_timeout));
-        let mut state = VertexStreamState::new(wire);
-        if wire == VertexWire::AnthropicClaude {
-            for t in &req.tools {
-                let sanitized = sanitize_anthropic_tool_name(&t.name);
-                if sanitized != t.name {
-                    state
-                        .anthropic_tool_reverse_map
-                        .insert(sanitized, t.name.clone());
-                }
-            }
-        }
 
         let stream = futures::stream::unfold(
             (
@@ -849,29 +919,41 @@ impl Provider for VertexProvider {
                 state,
                 std::collections::VecDeque::<ProviderEvent>::new(),
                 false,
+                None::<String>,
             ),
-            |(mut frames, mut st, mut buf, done)| async move {
+            |(mut frames, mut st, mut buf, done, mut pending_error)| async move {
                 loop {
                     if let Some(ev) = buf.pop_front() {
-                        return Some((Ok(ev), (frames, st, buf, done)));
+                        return Some((Ok(ev), (frames, st, buf, done, pending_error)));
                     }
                     if done {
                         return None;
+                    }
+                    if let Some(e) = pending_error.take() {
+                        return Some((
+                            Err(PrimeCortexError::Provider(e)),
+                            (frames, st, buf, true, None),
+                        ));
                     }
                     match frames.next().await {
                         Some(Ok(frame)) => {
                             st.ingest(&frame, &mut buf);
                         }
                         Some(Err(e)) => {
-                            return Some((
-                                Err(PrimeCortexError::Provider(e)),
-                                (frames, st, buf, true),
-                            ));
+                            // PROV-8: a transport error after the
+                            // terminal event must not discard the
+                            // assembled tools/usage — flush into the
+                            // queue, then surface the error after it.
+                            if st.terminal_seen {
+                                st.flush(&mut buf);
+                            }
+                            pending_error = Some(e);
+                            continue;
                         }
                         None => {
                             st.flush(&mut buf);
                             if let Some(ev) = buf.pop_front() {
-                                return Some((Ok(ev), (frames, st, buf, true)));
+                                return Some((Ok(ev), (frames, st, buf, true, pending_error)));
                             }
                             return None;
                         }
@@ -910,20 +992,37 @@ impl Provider for VertexProvider {
             if !self.cfg.project_id.trim().is_empty() {
                 req = req.header("x-goog-user-project", self.cfg.project_id.trim());
             }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| PrimeCortexError::Provider(format!("vertex list_models: {e}")))?;
-            if !resp.status().is_success() {
-                return Err(PrimeCortexError::Provider(format!(
-                    "vertex list_models HTTP {}",
-                    resp.status().as_u16()
-                )));
-            }
-            let body: serde_json::Value = resp
-                .json()
-                .await
-                .map_err(|e| PrimeCortexError::Provider(format!("vertex list_models json: {e}")))?;
+            // PROV-6: time-bounded, size-capped page fetch.
+            let page_timeout = self
+                .cfg
+                .retry
+                .request_timeout
+                .unwrap_or(std::time::Duration::from_secs(30));
+            let fetch = async {
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| PrimeCortexError::Provider(format!("vertex list_models: {e}")))?;
+                if !resp.status().is_success() {
+                    return Err(PrimeCortexError::Provider(format!(
+                        "vertex list_models HTTP {}",
+                        resp.status().as_u16()
+                    )));
+                }
+                crate::http_client::read_json_capped::<serde_json::Value>(resp)
+                    .await
+                    .map_err(|e| {
+                        PrimeCortexError::Provider(format!("vertex list_models json: {e}"))
+                    })
+            };
+            let body: serde_json::Value = match tokio::time::timeout(page_timeout, fetch).await {
+                Ok(r) => r?,
+                Err(_) => {
+                    return Err(PrimeCortexError::Provider(
+                        "vertex list_models timed out".into(),
+                    ));
+                }
+            };
             let arr = body
                 .get("publisherModels")
                 .or_else(|| body.get("models"))
@@ -978,11 +1077,18 @@ struct VertexStreamState {
     cache_read_tokens: Option<u32>,
     cache_creation_tokens: Option<u32>,
     finish_reason: String,
+    /// An explicit wire finish value was seen (vs the `"stop"`
+    /// default a bare `message_stop` must never fabricate, D2).
+    finish_reason_known: bool,
     done_emitted: bool,
     /// A wire terminal event was seen (finishReason / finish_reason /
     /// message_delta / response.completed / [DONE]). `Done` is only
     /// emitted after one (D2) — EOF alone never fabricates a stop.
     terminal_seen: bool,
+    /// Stream terminator seen ([DONE] / message_stop /
+    /// response.completed|incomplete): prompt flush is settled
+    /// even when usage was never reported (PROV-8).
+    saw_done_marker: bool,
 }
 
 impl VertexStreamState {
@@ -999,8 +1105,25 @@ impl VertexStreamState {
             cache_read_tokens: None,
             cache_creation_tokens: None,
             finish_reason: "stop".to_owned(),
+            finish_reason_known: false,
             done_emitted: false,
             terminal_seen: false,
+            saw_done_marker: false,
+        }
+    }
+
+    /// Flush promptly once the turn is terminal AND its usage is
+    /// known (or the stream terminator was seen) — a server that
+    /// then holds the connection open with keepalives must not
+    /// withhold tools/Done until EOF or the idle timeout (PROV-8).
+    fn maybe_flush(&mut self, out: &mut std::collections::VecDeque<ProviderEvent>) {
+        if self.done_emitted || !self.terminal_seen {
+            return;
+        }
+        if self.saw_done_marker
+            || (self.prompt_tokens.is_some() && self.completion_tokens.is_some())
+        {
+            self.flush(out);
         }
     }
 
@@ -1012,6 +1135,8 @@ impl VertexStreamState {
         if data == "[DONE]" {
             // Terminal marker on chat-style wires (D2).
             self.terminal_seen = true;
+            self.saw_done_marker = true;
+            self.maybe_flush(out);
             return;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
@@ -1040,6 +1165,7 @@ impl VertexStreamState {
                     .and_then(|x| x.as_str())
                 {
                     self.finish_reason = crate::canonical_finish_reason(fr);
+                    self.finish_reason_known = true;
                     self.terminal_seen = true;
                 }
                 if let Some(parts) = v
@@ -1122,6 +1248,7 @@ impl VertexStreamState {
                     .and_then(|x| x.as_str())
                 {
                     self.finish_reason = crate::canonical_finish_reason(fr);
+                    self.finish_reason_known = true;
                     self.terminal_seen = true;
                 }
                 if let Some(delta) = v.pointer("/choices/0/delta") {
@@ -1247,9 +1374,18 @@ impl VertexStreamState {
                         }
                     }
                 }
-                Some("response.completed") => {
+                Some("response.completed" | "response.incomplete") => {
+                    // PROV-18: incomplete (e.g. max_output_tokens cut)
+                    // is terminal too — its usage must not be lost.
                     self.terminal_seen = true;
-                    self.finish_reason = crate::canonical_finish_reason("completed");
+                    self.saw_done_marker = true;
+                    self.finish_reason_known = true;
+                    self.finish_reason =
+                        if v.get("type").and_then(|x| x.as_str()) == Some("response.incomplete") {
+                            crate::canonical_finish_reason("incomplete")
+                        } else {
+                            crate::canonical_finish_reason("completed")
+                        };
                     if let Some(u) = v.pointer("/response/usage") {
                         if let Some(p) = u.get("input_tokens").and_then(|x| x.as_u64()) {
                             self.prompt_tokens = u32::try_from(p).ok();
@@ -1369,6 +1505,7 @@ impl VertexStreamState {
                     if let Some(fr) = v.pointer("/delta/stop_reason").and_then(|x| x.as_str()) {
                         // D2: canonicalise raw Anthropic stop words.
                         self.finish_reason = crate::canonical_finish_reason(fr);
+                        self.finish_reason_known = true;
                         self.terminal_seen = true;
                     }
                     if let Some(c) = v.pointer("/usage/output_tokens").and_then(|x| x.as_u64()) {
@@ -1376,11 +1513,18 @@ impl VertexStreamState {
                     }
                 }
                 Some("message_stop") => {
-                    self.terminal_seen = true;
+                    self.saw_done_marker = true;
+                    // D2 residual: a bare message_stop with no prior
+                    // message_delta stop_reason must not fabricate
+                    // Done{stop}; terminal only with a known finish.
+                    if self.finish_reason_known {
+                        self.terminal_seen = true;
+                    }
                 }
                 _ => {}
             },
         }
+        self.maybe_flush(out);
     }
 
     fn flush(&mut self, out: &mut std::collections::VecDeque<ProviderEvent>) {
@@ -1433,9 +1577,20 @@ impl VertexStreamState {
         // never fabricate `Done{stop}`; callers treat a stream
         // ending without Done as not cleanly finished.
         if self.terminal_seen {
+            // PROV-10: on Gemini-shaped wires prompt_tokens
+            // INCLUDES the cached subset (also emitted as
+            // CacheUsage above); normalize to the uncached subset.
+            // The Anthropic wire's input_tokens already excludes
+            // cache read/creation (disjoint), so it passes through.
+            let prompt_tokens = match self.wire {
+                VertexWire::AnthropicClaude => self.prompt_tokens,
+                _ => self
+                    .prompt_tokens
+                    .map(|p| p.saturating_sub(self.cache_read_tokens.unwrap_or(0))),
+            };
             out.push_back(ProviderEvent::Done {
                 finish_reason: self.finish_reason.clone(),
-                prompt_tokens: self.prompt_tokens,
+                prompt_tokens,
                 completion_tokens: self.completion_tokens,
             });
         }
@@ -1505,7 +1660,11 @@ fn pem_pkcs8_to_der(pem: &str) -> Result<Vec<u8>> {
 
 async fn parse_google_token_response(resp: reqwest::Response) -> Result<(String, u64)> {
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+    // PROV-6: capped body read instead of `resp.text()` unbounded.
+    let bytes =
+        crate::http_client::read_body_capped(resp, crate::http_client::MAX_SINGLE_BODY_BYTES)
+            .await?;
+    let text = String::from_utf8_lossy(&bytes);
     if !status.is_success() {
         return Err(PrimeCortexError::Provider(format!(
             "Google OAuth token endpoint HTTP {}: {}",
@@ -2498,6 +2657,151 @@ mod tests {
             e,
             ProviderEvent::Done { finish_reason, .. } if finish_reason == "stop"
         )));
+    }
+
+    #[test]
+    fn terminal_with_usage_flushes_promptly_without_eof() {
+        // PROV-8 regression: finish+usage frame emits Done from
+        // ingest alone (no flush/EOF call needed).
+        let mut st = VertexStreamState::new(VertexWire::Gemini);
+        let mut out = std::collections::VecDeque::new();
+        st.ingest(
+            &SseFrame {
+                event: None,
+                data: r#"{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":500,"candidatesTokenCount":40,"cachedContentTokenCount":320}}"#
+                    .to_owned(),
+            },
+            &mut out,
+        );
+        assert!(
+            out.iter().any(|e| matches!(
+                e,
+                ProviderEvent::Done {
+                    prompt_tokens: Some(180),
+                    completion_tokens: Some(40),
+                    ..
+                }
+            )),
+            "prompt flush with normalized prompt (500-320): {out:?}"
+        );
+    }
+
+    #[test]
+    fn response_incomplete_is_terminal_with_usage() {
+        // PROV-18 regression.
+        let mut st = VertexStreamState::new(VertexWire::MetaMuseResponses);
+        let mut out = std::collections::VecDeque::new();
+        st.ingest(
+            &SseFrame {
+                event: None,
+                data: r#"{"type":"response.incomplete","response":{"status":"incomplete","usage":{"input_tokens":11,"output_tokens":7}}}"#
+                    .to_owned(),
+            },
+            &mut out,
+        );
+        assert!(out.iter().any(|e| matches!(
+            e,
+            ProviderEvent::Done { finish_reason, prompt_tokens: Some(11), completion_tokens: Some(7) }
+            if finish_reason == "incomplete"
+        )), "incomplete must settle Done with usage: {out:?}");
+    }
+
+    #[test]
+    fn bare_message_stop_without_delta_emits_no_done() {
+        // D2 residual regression (Vertex Anthropic wire).
+        let mut st = VertexStreamState::new(VertexWire::AnthropicClaude);
+        let mut out = std::collections::VecDeque::new();
+        st.ingest(
+            &SseFrame {
+                event: None,
+                data: r#"{"type":"message_stop"}"#.to_owned(),
+            },
+            &mut out,
+        );
+        st.flush(&mut out);
+        assert!(
+            !out.iter().any(|e| matches!(e, ProviderEvent::Done { .. })),
+            "bare message_stop must not fabricate Done{{stop}}: {out:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn colliding_sanitized_tool_names_are_refused_before_post() {
+        // PROV-19 regression: a.b and a__b both sanitize to a__b.
+        let p = VertexProvider::new(VertexConfig {
+            project_id: "p".into(),
+            location: "europe-west4".into(),
+            model: "claude-sonnet-4@20250514".into(),
+            wire: VertexWire::AnthropicClaude,
+            auth: VertexAuth::StaticBearer("t".into()),
+            api_version: String::new(),
+            endpoint_override: Some("http://127.0.0.1:9".into()),
+            labels: BTreeMap::new(),
+            retry: RetryConfig {
+                max_attempts: 1,
+                ..RetryConfig::default()
+            },
+        });
+        let tool = |name: &str| primecortex_types::ToolDefinition {
+            name: name.to_owned(),
+            description: "d".into(),
+            parameters: serde_json::json!({ "type": "object" }),
+            requires_approval: false,
+            mutates: false,
+        };
+        let req = CompletionRequest {
+            system: String::new(),
+            messages: vec![Message::user("hi")],
+            tools: vec![tool("a.b"), tool("a__b")],
+            reasoning_effort: "high".into(),
+            max_tokens: None,
+            response_format: None,
+        };
+        let err = match p.stream(req).await {
+            Ok(_) => panic!("collision must refuse"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("collision"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn malformed_sa_json_never_becomes_a_bearer_token() {
+        // PROV-17 regression: truncated SA JSON must fail loudly,
+        // never be sent as `Authorization: Bearer <whole JSON>`.
+        let secret = "PROV17-SECRET-KEY-MATERIAL";
+        let raw = format!(
+            "{{\"type\":\"service_account\",\"client_email\":\"svc@example.com\",\"private_key\":\"{secret}\""
+        );
+        let (auth, _proj) = VertexAuth::from_stored_key(&raw);
+        assert!(
+            matches!(auth, VertexAuth::Broken(_)),
+            "malformed JSON must resolve to Broken, got {auth:?}"
+        );
+        assert!(
+            !format!("{auth:?}").contains(secret),
+            "Debug must not leak credential material"
+        );
+        let p = VertexProvider::new(VertexConfig {
+            project_id: "p".into(),
+            location: "global".into(),
+            model: "gemini-2.5-pro".into(),
+            wire: VertexWire::Gemini,
+            auth,
+            api_version: String::new(),
+            endpoint_override: None,
+            labels: BTreeMap::new(),
+            retry: RetryConfig::default(),
+        });
+        let err = match p.bearer_token().await {
+            Ok(_) => panic!("Broken auth must fail at first use"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("not valid service-account JSON"), "got: {msg}");
+        assert!(!msg.contains(secret), "error must not echo the credential");
+        // A plain (non-JSON-shaped) key still works as a bearer.
+        let (ok_auth, _) = VertexAuth::from_stored_key("plain-token");
+        assert!(matches!(ok_auth, VertexAuth::StaticBearer(ref t) if t == "plain-token"));
     }
 
     #[test]

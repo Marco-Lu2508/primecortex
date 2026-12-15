@@ -650,6 +650,175 @@ pub fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
     Some(root.join(rel_path))
 }
 
+/// Largest workspace file a check will read into memory (PROV-12/13):
+/// bigger files fail the check instead of OOMing the scorer.
+pub(crate) const MAX_EVAL_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Default per-turn deadline for suite/pilot/artifact runners
+/// (PROV-11), overridable via `PRIMECORTEX_EVAL_TURN_TIMEOUT_SECS`.
+pub(crate) const DEFAULT_TURN_TIMEOUT_SECS: u64 = 600;
+
+/// Effective per-turn deadline for eval runners without a per-task
+/// timeout (PROV-11): env override wins when it parses to a
+/// positive whole-second count.
+#[must_use]
+pub(crate) fn turn_timeout() -> std::time::Duration {
+    std::env::var("PRIMECORTEX_EVAL_TURN_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(std::time::Duration::from_secs(DEFAULT_TURN_TIMEOUT_SECS))
+}
+
+/// Create a fresh, private (0700 on unix) temp directory with an
+/// unpredictable random suffix (PROV-14): never reuses a
+/// predictable pid/seq path a killed run or a local attacker
+/// could have pre-planted. Retries on collision; `None` when no
+/// directory could be created.
+pub(crate) fn fresh_temp_dir(prefix: &str) -> Option<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..16 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", random_hex()));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = std::fs::set_permissions(
+                        &candidate,
+                        std::fs::Permissions::from_mode(0o700),
+                    );
+                }
+                return Some(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// 12 random bytes as hex: `/dev/urandom` when available, else a
+/// SplitMix64 stream seeded from time/pid/sequence (still
+/// unpredictable enough to defeat pid-recycling reuse).
+pub(crate) fn random_hex() -> String {
+    let mut buf = [0u8; 12];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+        && std::io::Read::read_exact(&mut f, &mut buf).is_ok()
+    {
+        return buf.iter().map(|b| format!("{b:02x}")).collect();
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut state = nanos
+        ^ ((std::process::id() as u64) << 32)
+        ^ SEQ.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+    let mut out = String::new();
+    for _ in 0..3 {
+        // SplitMix64 step.
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        out.push_str(&format!("{:016x}", z ^ (z >> 31)));
+    }
+    out[..24].to_owned()
+}
+
+/// Per-command cap for `command_exit0` checks (PROV-12).
+pub(crate) const COMMAND_CHECK_TIMEOUT_SECS: u64 = 60;
+
+/// `command_exit0` evaluation shared by every evaluator (PROV-12):
+/// spawned with output discarded (status-only check — no unbounded
+/// capture), polled to `timeout`, and on expiry the whole process
+/// GROUP is killed (unix) so grandchildren (make → build) cannot
+/// survive and write into the workspace afterwards.
+pub(crate) fn evaluate_command_capped(
+    command: &str,
+    args: &[String],
+    root: &Path,
+    timeout: std::time::Duration,
+) -> CheckResult {
+    let label = ArtifactCheck::CommandExit0 {
+        command: command.to_owned(),
+        args: args.to_vec(),
+    }
+    .label();
+    let mut cmd = std::process::Command::new(command);
+    cmd.args(args)
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return CheckResult {
+                label,
+                passed: false,
+                detail: format!("{command} spawn failed: {e}"),
+            };
+        }
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return CheckResult {
+                    label,
+                    passed: status.success(),
+                    detail: format!("{command} exited {:?}", status.code()),
+                };
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    kill_process_group(&mut child);
+                    return CheckResult {
+                        label,
+                        passed: false,
+                        detail: format!("{command} exceeded {}s cap", timeout.as_secs()),
+                    };
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => {
+                return CheckResult {
+                    label,
+                    passed: false,
+                    detail: format!("{command} wait failed: {e}"),
+                };
+            }
+        }
+    }
+}
+
+/// Kill a spawned check child and (unix) its whole process group.
+fn kill_process_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &format!("-{}", child.id())])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Content fingerprint (FNV-1a 64 over bytes + length) for protected
 /// fixture tamper detection. Not cryptographic — tamper evidence for
 /// the rig, nothing more.
@@ -720,21 +889,14 @@ pub fn evaluate_check(check: &ArtifactCheck, root: &Path, trace: &TraceInfo) -> 
             if within { ok(detail) } else { fail(detail) }
         }
         ArtifactCheck::CommandExit0 { command, args } => {
-            match std::process::Command::new(command)
-                .args(args)
-                .current_dir(root)
-                .output()
-            {
-                Ok(out) => {
-                    let detail = format!("{command} exited {:?}", out.status.code());
-                    if out.status.success() {
-                        ok(detail)
-                    } else {
-                        fail(detail)
-                    }
-                }
-                Err(e) => fail(format!("{command} spawn failed: {e}")),
-            }
+            // PROV-12: capped, process-group-killed, output-discarded
+            // evaluation everywhere (no unbounded `.output()`).
+            evaluate_command_capped(
+                command,
+                args,
+                root,
+                std::time::Duration::from_secs(COMMAND_CHECK_TIMEOUT_SECS),
+            )
         }
         ArtifactCheck::TraceToolErrorSeen => {
             if trace.tool_error_seen {
@@ -773,11 +935,48 @@ pub fn evaluate_check(check: &ArtifactCheck, root: &Path, trace: &TraceInfo) -> 
     }
 }
 
-fn read_rel(root: &Path, rel: &str) -> Result<String, String> {
+/// Read a workspace-relative text file for scoring (PROV-13):
+/// symlink-hostile — a symlink at `rel` is honoured only when its
+/// canonical target stays inside the canonical workspace root;
+/// non-regular files (FIFOs, devices) and files over
+/// [`MAX_EVAL_FILE_BYTES`] fail closed instead of hanging/OOMing
+/// the scorer.
+pub(crate) fn read_rel(root: &Path, rel: &str) -> Result<String, String> {
     let Some(p) = safe_join(root, rel) else {
         return Err(format!("{rel} escapes workspace"));
     };
-    std::fs::read_to_string(&p).map_err(|e| format!("{rel} unreadable: {e}"))
+    let md = std::fs::symlink_metadata(&p).map_err(|e| format!("{rel} unreadable: {e}"))?;
+    if md.file_type().is_symlink() {
+        let canon_root = root
+            .canonicalize()
+            .map_err(|e| format!("{rel} unreadable: {e}"))?;
+        let canon = p
+            .canonicalize()
+            .map_err(|e| format!("{rel} unreadable: {e}"))?;
+        if !canon.starts_with(&canon_root) {
+            return Err(format!("{rel} is a symlink escaping the workspace"));
+        }
+        let target_md = std::fs::metadata(&canon).map_err(|e| format!("{rel} unreadable: {e}"))?;
+        if !target_md.is_file() {
+            return Err(format!("{rel} is not a regular file"));
+        }
+    } else if !md.is_file() {
+        return Err(format!("{rel} is not a regular file"));
+    }
+    use std::io::Read as _;
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut f = std::fs::File::open(&p).map_err(|e| format!("{rel} unreadable: {e}"))?;
+    f.by_ref()
+        .take(MAX_EVAL_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{rel} unreadable: {e}"))?;
+    if bytes.len() as u64 > MAX_EVAL_FILE_BYTES {
+        return Err(format!(
+            "{rel} exceeds {} byte read cap",
+            MAX_EVAL_FILE_BYTES
+        ));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Longest run of consecutive identical entries.
@@ -797,6 +996,9 @@ pub fn max_consecutive_repeat(items: &[String]) -> usize {
 
 /// Workspace-relative paths (files only, `/`-separated) under `root`,
 /// sorted. Missing/unreadable dirs yield whatever was readable.
+/// Symlinks are never followed (PROV-13): a symlinked dir/file
+/// entry is skipped entirely, so a symlink loop cannot recurse
+/// forever and external files cannot inflate glob matches.
 #[must_use]
 pub fn walk_relative_files(root: &Path) -> Vec<String> {
     fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
@@ -804,6 +1006,12 @@ pub fn walk_relative_files(root: &Path) -> Vec<String> {
             return;
         };
         for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().into_owned();
             let rel = if prefix.is_empty() {
                 name
@@ -811,9 +1019,9 @@ pub fn walk_relative_files(root: &Path) -> Vec<String> {
                 format!("{prefix}/{name}")
             };
             let path = entry.path();
-            if path.is_dir() {
+            if file_type.is_dir() {
                 walk(&path, &rel, out);
-            } else if path.is_file() {
+            } else if file_type.is_file() {
                 out.push(rel);
             }
         }
@@ -918,6 +1126,86 @@ mod tests {
         assert!(glob_match("data/?.log", "data/1.log"));
         assert!(!glob_match("data/?.log", "data/12.log"));
         assert!(glob_match("a/*/c.txt", "a/b/c.txt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walks_and_reads_refuse_symlink_escapes_and_loops() {
+        // PROV-13 regression.
+        let root = temp_root("symlink");
+        std::fs::write(root.join("real.txt"), "needle-here").expect("fixture");
+        std::os::unix::fs::symlink(&root, root.join("loop")).expect("loop link");
+        let outside = temp_root("outside");
+        std::fs::write(outside.join("secret.txt"), "needle-here").expect("outside fixture");
+        std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("escape.txt"))
+            .expect("escape link");
+        std::os::unix::fs::symlink(root.join("real.txt"), root.join("inside.txt"))
+            .expect("inside link");
+        // Walk terminates (loop not followed) and skips symlinks.
+        let files = walk_relative_files(&root);
+        assert_eq!(files, vec!["real.txt".to_owned()], "{files:?}");
+        let trace = TraceInfo::default();
+        let escape_check = evaluate_check(
+            &ArtifactCheck::FileContains {
+                path: "escape.txt".into(),
+                needle: "needle-here".into(),
+            },
+            &root,
+            &trace,
+        );
+        assert!(
+            !escape_check.passed,
+            "escaping symlink must fail: {escape_check:?}"
+        );
+        let inside_check = evaluate_check(
+            &ArtifactCheck::FileContains {
+                path: "inside.txt".into(),
+                needle: "needle-here".into(),
+            },
+            &root,
+            &trace,
+        );
+        assert!(
+            inside_check.passed,
+            "internal symlink may read: {inside_check:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn command_checks_are_time_capped() {
+        // PROV-12 regression: a hanging command fails at the cap
+        // instead of hanging the scorer.
+        let root = temp_root("cmdcap");
+        let fast = evaluate_command_capped("true", &[], &root, std::time::Duration::from_secs(5));
+        assert!(fast.passed, "{fast:?}");
+        let slow = evaluate_command_capped(
+            "sleep",
+            &["30".to_owned()],
+            &root,
+            std::time::Duration::from_millis(200),
+        );
+        assert!(!slow.passed, "{slow:?}");
+        assert!(slow.detail.contains("exceeded"), "{slow:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fresh_temp_dirs_are_unique_and_private() {
+        // PROV-14 regression.
+        let a = fresh_temp_dir("pc-test-fresh").expect("fresh dir a");
+        let b = fresh_temp_dir("pc-test-fresh").expect("fresh dir b");
+        assert_ne!(a, b);
+        assert!(a.is_dir() && b.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&a).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "fresh dirs are private");
+        }
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
     }
 
     #[test]

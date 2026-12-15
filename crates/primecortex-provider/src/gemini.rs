@@ -512,7 +512,8 @@ fn parse_chunk(payload: &serde_json::Value, state: &mut GeminiState) -> Vec<Resu
     {
         state.done_sent = true;
         let usage = payload.get("usageMetadata");
-        if let Some(cached) = usage_u32(usage, "cachedContentTokenCount") {
+        let cached = usage_u32(usage, "cachedContentTokenCount");
+        if let Some(cached) = cached {
             events.push(Ok(ProviderEvent::CacheUsage {
                 cache_read_input_tokens: Some(cached),
                 cache_creation_input_tokens: None,
@@ -520,7 +521,12 @@ fn parse_chunk(payload: &serde_json::Value, state: &mut GeminiState) -> Vec<Resu
         }
         events.push(Ok(ProviderEvent::Done {
             finish_reason: canonical_finish_reason(finish),
-            prompt_tokens: usage_u32(usage, "promptTokenCount"),
+            // PROV-10: promptTokenCount INCLUDES the cached subset
+            // (also emitted as CacheUsage above). Normalize to the
+            // uncached subset — the one contract every wire uses —
+            // so cache_rate/pricing never double-count cached tokens.
+            prompt_tokens: usage_u32(usage, "promptTokenCount")
+                .map(|p| p.saturating_sub(cached.unwrap_or(0))),
             // D10: thought tokens are output tokens too; ignoring
             // thoughtsTokenCount undercounts completion usage.
             completion_tokens: match (
@@ -656,8 +662,7 @@ impl Provider for GeminiProvider {
                     "gemini list_models HTTP {status}"
                 )));
             }
-            let body: serde_json::Value = resp
-                .json()
+            let body: serde_json::Value = crate::http_client::read_json_capped(resp)
                 .await
                 .map_err(|e| PrimeCortexError::Provider(format!("gemini list_models json: {e}")))?;
             for item in body
@@ -998,6 +1003,36 @@ mod tests {
                 ..
             })
         )));
+    }
+
+    #[test]
+    fn cached_subset_is_subtracted_from_prompt_tokens() {
+        // PROV-10 regression: promptTokenCount includes the cached
+        // subset; Done.prompt_tokens is the uncached subset.
+        let mut state = GeminiState::default();
+        let payload: serde_json::Value = serde_json::from_str(
+            r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10000,"candidatesTokenCount":10,"cachedContentTokenCount":8000}}"#,
+        )
+        .expect("json");
+        let evts = parse_chunk(&payload, &mut state);
+        assert!(evts.iter().any(|e| matches!(
+            e,
+            Ok(ProviderEvent::CacheUsage {
+                cache_read_input_tokens: Some(8000),
+                ..
+            })
+        )));
+        assert!(
+            evts.iter().any(|e| matches!(
+                e,
+                Ok(ProviderEvent::Done {
+                    prompt_tokens: Some(2000),
+                    completion_tokens: Some(10),
+                    ..
+                })
+            )),
+            "prompt must exclude cached subset: {evts:?}"
+        );
     }
 
     #[test]

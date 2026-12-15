@@ -563,12 +563,14 @@ fn sanitize_tag(raw: &str) -> String {
 
 fn make_suite_workspace(task: &SuiteTask, seed: u64) -> Result<PathBuf, String> {
     let seq = SUITE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-    let root = std::env::temp_dir().join(format!(
+    // PROV-14: fresh private random-suffix dir (never a predictable
+    // pid/seq path a killed run or pre-planted symlink could dirty).
+    let root = crate::scenario::fresh_temp_dir(&format!(
         "pc-eval-suite-{}-{seq}-{}-{seed}",
         std::process::id(),
         sanitize_tag(&task.id)
-    ));
-    std::fs::create_dir_all(&root).map_err(|e| format!("create {}: {e}", root.display()))?;
+    ))
+    .ok_or_else(|| "create suite workspace: no fresh temp dir available".to_owned())?;
     if let WorktreeSeed::Fixtures(fixtures) = &task.seed {
         for fixture in fixtures {
             let Some(path) = safe_join(&root, &fixture.path) else {
@@ -656,13 +658,18 @@ where
         session_id,
     };
     let mut history: Vec<Message> = Vec::new();
-    let outcome = agent
-        .run_turn(&mut history, task.prompt.clone(), &ctx)
-        .await;
+    // PROV-11: per-run deadline so a drip-feeding provider cannot
+    // hang the suite forever; timeout scores as a failed run.
+    let turn_deadline = crate::scenario::turn_timeout();
+    let outcome = tokio::time::timeout(
+        turn_deadline,
+        agent.run_turn(&mut history, task.prompt.clone(), &ctx),
+    )
+    .await;
     let traces = recorder.finish();
 
     let (score, passed, note) = match &outcome {
-        Ok(out) => score_turn(
+        Ok(Ok(out)) => score_turn(
             resolved,
             &root,
             &history,
@@ -672,7 +679,7 @@ where
             cfg.guardrails.max_repeats,
             None,
         ),
-        Err(e) => score_turn(
+        Ok(Err(e)) => score_turn(
             resolved,
             &root,
             &history,
@@ -681,6 +688,16 @@ where
             false,
             cfg.guardrails.max_repeats,
             Some(e.to_string()),
+        ),
+        Err(_) => score_turn(
+            resolved,
+            &root,
+            &history,
+            "",
+            &[],
+            false,
+            cfg.guardrails.max_repeats,
+            Some(format!("turn timeout after {}s", turn_deadline.as_secs())),
         ),
     };
     let _ = std::fs::remove_dir_all(&root);
@@ -725,8 +742,16 @@ where
         let passed_count = observations.iter().filter(|o| o.passed).count();
         all_scores.extend(scores.iter().copied());
         all_passed += passed_count;
-        let (ci_low, ci_high) =
-            bootstrap_ci(&scores, resamples, opts.bootstrap_seed ^ (index as u64));
+        // PROV-21: a single observation cannot support a 95% CI —
+        // report the widest honest bounds for a [0, 1] score
+        // instead of the degenerate [x, x].
+        let (ci_low, ci_high) = if scores.is_empty() {
+            (0.0, 0.0)
+        } else if scores.len() == 1 {
+            (0.0, 1.0)
+        } else {
+            bootstrap_ci(&scores, resamples, opts.bootstrap_seed ^ (index as u64))
+        };
         let mut notes: Vec<String> = observations.iter().filter_map(|o| o.note.clone()).collect();
         notes.sort();
         notes.dedup();
@@ -749,7 +774,13 @@ where
         });
     }
     let observation_count = all_scores.len();
-    let (overall_low, overall_high) = bootstrap_ci(&all_scores, resamples, opts.bootstrap_seed);
+    let (overall_low, overall_high) = if all_scores.is_empty() {
+        (0.0, 0.0)
+    } else if all_scores.len() == 1 {
+        (0.0, 1.0)
+    } else {
+        bootstrap_ci(&all_scores, resamples, opts.bootstrap_seed)
+    };
     SuiteReport {
         provider_label: opts.provider_label.clone(),
         seeds: opts.seeds.clone(),
@@ -1690,13 +1721,16 @@ pub struct TokenPricesUsd {
 ///   `None` when `verified_successes == 0` (honest: a cost per
 ///   success does not exist yet) or `total_tokens` is `None`.
 /// - `cost_per_success_usd` = (arm token sums × `prices`) /
-///   `verified_successes`, computed from the *reported sums* —
-///   unreported sides contribute 0 to the numerator and are
-///   disclosed by the `*_reporting_sessions` counts; `None` when
-///   `prices` is `None`, there are no verified successes, or no
-///   record reported any token side. Cache tokens price at their
-///   own rates; prompt tokens here are the *uncached* reported
-///   prompt counts (Anthropic wire shape), so no double counting.
+///   `verified_successes`, computed ONLY under full coverage
+///   (PROV-5, Marco billing rule): every record must report both
+///   prompt and completion sides, every record must agree on
+///   cache-side reporting (all report cache-read/creation or none
+///   do), and every price must be finite and ≥ 0. Partial
+///   coverage would understate the dollar figure, so it yields
+///   `None`; the `*_reporting_sessions` counts disclose coverage.
+///   Cache tokens price at their own rates; prompt tokens here
+///   are the *uncached* reported prompt counts (all wires
+///   normalize to that subset, PROV-10), so no double counting.
 /// - `cache_read_share` = `Σ cache_read / (Σ prompt +
 ///   Σ cache_read + Σ cache_creation)` over the respective
 ///   reporting records (the `Usage::cache_rate` denominator
@@ -1768,27 +1802,56 @@ pub fn efficiency_report(
                 (None, Some(c)) => Some(c),
                 (None, None) => None,
             };
+            // PROV-5: per-success figures exist only under full
+            // coverage — partial reporting would understate them.
+            let full_token_coverage = sessions > 0
+                && prompt_reporting_sessions == sessions
+                && completion_reporting_sessions == sessions;
+            let cache_read_reporting = arm_records
+                .iter()
+                .filter(|r| effective_cache_read(r).is_some())
+                .count();
+            let cache_creation_reporting = arm_records
+                .iter()
+                .filter(|r| effective_cache_creation(r).is_some())
+                .count();
+            let cache_coverage_consistent = (cache_read_reporting == 0
+                || cache_read_reporting == sessions)
+                && (cache_creation_reporting == 0 || cache_creation_reporting == sessions);
             let tokens_per_success = match (total_tokens, verified_successes) {
-                (Some(total), successes) if successes > 0 => Some(total as f64 / successes as f64),
+                (Some(total), successes) if successes > 0 && full_token_coverage => {
+                    Some(total as f64 / successes as f64)
+                }
                 _ => None,
             };
+            let prices_valid = prices.is_some_and(|p| {
+                p.prompt_per_mtok.is_finite()
+                    && p.completion_per_mtok.is_finite()
+                    && p.cache_read_per_mtok.is_finite()
+                    && p.cache_creation_per_mtok.is_finite()
+                    && p.prompt_per_mtok >= 0.0
+                    && p.completion_per_mtok >= 0.0
+                    && p.cache_read_per_mtok >= 0.0
+                    && p.cache_creation_per_mtok >= 0.0
+            });
             let cost_per_success_usd = match (prices, verified_successes) {
-                (Some(prices), successes) if successes > 0 => {
-                    let any_reported = prompt_tokens.is_some()
-                        || completion_tokens.is_some()
-                        || cache_read_tokens.is_some()
-                        || cache_creation_tokens.is_some();
-                    any_reported.then(|| {
-                        let prompt_usd = prompt_tokens.unwrap_or(0) as f64 / 1_000_000.0
-                            * prices.prompt_per_mtok;
-                        let completion_usd = completion_tokens.unwrap_or(0) as f64 / 1_000_000.0
-                            * prices.completion_per_mtok;
-                        let read_usd = cache_read_tokens.unwrap_or(0) as f64 / 1_000_000.0
-                            * prices.cache_read_per_mtok;
-                        let creation_usd = cache_creation_tokens.unwrap_or(0) as f64 / 1_000_000.0
-                            * prices.cache_creation_per_mtok;
-                        (prompt_usd + completion_usd + read_usd + creation_usd) / successes as f64
-                    })
+                (Some(prices), successes)
+                    if successes > 0
+                        && full_token_coverage
+                        && cache_coverage_consistent
+                        && prices_valid =>
+                {
+                    let prompt_usd =
+                        prompt_tokens.unwrap_or(0) as f64 / 1_000_000.0 * prices.prompt_per_mtok;
+                    let completion_usd = completion_tokens.unwrap_or(0) as f64 / 1_000_000.0
+                        * prices.completion_per_mtok;
+                    let read_usd = cache_read_tokens.unwrap_or(0) as f64 / 1_000_000.0
+                        * prices.cache_read_per_mtok;
+                    let creation_usd = cache_creation_tokens.unwrap_or(0) as f64 / 1_000_000.0
+                        * prices.cache_creation_per_mtok;
+                    let total =
+                        (prompt_usd + completion_usd + read_usd + creation_usd) / successes as f64;
+                    total.is_finite().then_some(total)
                 }
                 _ => None,
             };
@@ -1923,7 +1986,9 @@ pub struct PairedDelta {
     /// Task-clustered paired bootstrap 95% CI lower bound on
     /// `mean_delta` (Wave 4, additive): resamples whole tasks
     /// (all seeds of a task together), SplitMix64-seeded like the
-    /// suite bootstrap. Degenerate `[mean, mean]` for one task.
+    /// suite bootstrap. Fewer than 2 tasks → full `[-1, 1]` range
+    /// (PROV-21: no between-task variance exists to resample, and
+    /// a `[mean, mean]` point would fake certainty).
     pub clustered_ci95_low: f64,
     /// Task-clustered paired bootstrap 95% CI upper bound.
     pub clustered_ci95_high: f64,
@@ -1934,6 +1999,12 @@ pub struct PairedDelta {
 /// each discordant pair is a fair coin, so
 /// `p = min(1, 2 · P(X ≤ min(b, c)))` with `X ~ Bin(b+c, 0.5)`.
 /// No discordant pairs → 1.0 (no evidence either way).
+///
+/// PROV-21: computed k-anchored in log space (largest tail term via
+/// `ln_gamma`, downward recurrence) — the old from-`0.5^n`
+/// recurrence underflowed to p=0.0 for n≳1074 even for balanced
+/// splits. Extreme one-sided splits still underflow to 0.0, which
+/// is honest there (true p below ~1e-300).
 #[must_use]
 pub fn mcnemar_exact_p_value(b: usize, c: usize) -> f64 {
     let n = b + c;
@@ -1941,15 +2012,50 @@ pub fn mcnemar_exact_p_value(b: usize, c: usize) -> f64 {
         return 1.0;
     }
     let k = b.min(c);
-    // Recurrence from i=0 term 0.5^n to avoid binomial overflow.
-    let mut term = 0.5f64.powi(i32::try_from(n).unwrap_or(i32::MAX));
-    let mut tail = term;
-    for i in 0..k {
-        let next = term * ((n - i) as f64 / (i + 1) as f64);
-        tail += next;
-        term = next;
+    let nf = n as f64;
+    let kf = k as f64;
+    let log_term_k = ln_gamma(nf + 1.0)
+        - ln_gamma(kf + 1.0)
+        - ln_gamma(nf - kf + 1.0)
+        - nf * std::f64::consts::LN_2;
+    // Relative terms t_i = term_i / term_k via downward recurrence
+    // t_{i-1} = t_i * i / (n - i + 1), starting t_k = 1.
+    let mut rel_sum = 1.0f64;
+    let mut t = 1.0f64;
+    for i in (1..=k).rev() {
+        t *= i as f64 / (n - i + 1) as f64;
+        rel_sum += t;
     }
-    (2.0 * tail).min(1.0)
+    (2.0 * log_term_k.exp() * rel_sum).min(1.0)
+}
+
+/// Lanczos approximation of `ln Γ(x)` for `x > 0` (g = 7, n = 9
+/// coefficients; ~1e-15 relative accuracy for x ≥ 1).
+fn ln_gamma(x: f64) -> f64 {
+    const C: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.5203681218851,
+        -1259.1392167224028,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507343278686905,
+        -0.13857109526572012,
+        9.984_369_578_019_572e-6,
+        1.5056327351493116e-7,
+    ];
+    if x < 0.5 {
+        // Reflection formula.
+        return std::f64::consts::PI.ln()
+            - (std::f64::consts::PI * x).sin().ln()
+            - ln_gamma(1.0 - x);
+    }
+    let x = x - 1.0;
+    let mut a = C[0];
+    let t = x + 7.5;
+    for (i, c) in C.iter().enumerate().skip(1) {
+        a += c / (x + i as f64);
+    }
+    0.5 * (2.0 * std::f64::consts::PI).ln() + (x + 0.5) * t.ln() - t + a.ln()
 }
 
 /// Task-clustered paired bootstrap 95% CI on the mean delta:
@@ -2469,12 +2575,21 @@ where
     );
 
     let seq = PILOT_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-    let data_dir = std::env::temp_dir().join(format!(
+    // PROV-14: fresh private random-suffix data dir.
+    let data_dir = crate::scenario::fresh_temp_dir(&format!(
         "pc-eval-pilot-data-{}-{seq}-{}-{}-seed{seed}",
         std::process::id(),
         sanitize_tag(&task.id),
         arm.as_str()
-    ));
+    ))
+    .unwrap_or_else(|| {
+        std::env::temp_dir().join(format!(
+            "pc-eval-pilot-data-{}-{seq}-{}-{}-seed{seed}",
+            std::process::id(),
+            sanitize_tag(&task.id),
+            arm.as_str()
+        ))
+    });
     let setup = (|| -> Result<(Arc<std::sync::Mutex<MemoryStore>>, Arc<SessionStore>), String> {
         std::fs::create_dir_all(&data_dir)
             .map_err(|e| format!("create {}: {e}", data_dir.display()))?;
@@ -2628,13 +2743,19 @@ where
                 };
                 let mut history: Vec<Message> = Vec::new();
                 let started = Instant::now();
-                let outcome = agent
-                    .run_turn(&mut history, task.prompt.clone(), &ctx)
-                    .await;
+                // PROV-11: per-run deadline; a timeout is scored as
+                // a failed run (traces preserved) instead of
+                // hanging the budgeted pilot indefinitely.
+                let turn_deadline = crate::scenario::turn_timeout();
+                let outcome = tokio::time::timeout(
+                    turn_deadline,
+                    agent.run_turn(&mut history, task.prompt.clone(), &ctx),
+                )
+                .await;
                 wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 traces = recorder.finish();
                 let (s, p, note) = match &outcome {
-                    Ok(out) => {
+                    Ok(Ok(out)) => {
                         outcome_usage = Some(out.usage);
                         score_turn(
                             &resolved,
@@ -2647,7 +2768,7 @@ where
                             None,
                         )
                     }
-                    Err(e) => score_turn(
+                    Ok(Err(e)) => score_turn(
                         &resolved,
                         &root,
                         &history,
@@ -2656,6 +2777,16 @@ where
                         false,
                         cfg.guardrails.max_repeats,
                         Some(e.to_string()),
+                    ),
+                    Err(_) => score_turn(
+                        &resolved,
+                        &root,
+                        &history,
+                        "",
+                        &[],
+                        false,
+                        cfg.guardrails.max_repeats,
+                        Some(format!("turn timeout after {}s", turn_deadline.as_secs())),
                     ),
                 };
                 score = s;
@@ -2816,9 +2947,25 @@ fn paired_deltas(
         }
         let pairs = diffs.len();
         let discriminant = u64::from(arm as u8);
-        let (lo, hi) = bootstrap_ci(&diffs, resamples, bootstrap_seed ^ (discriminant + 1));
-        let (cl_lo, cl_hi) =
-            clustered_bootstrap_ci(&by_task, resamples, bootstrap_seed ^ (discriminant + 101));
+        // PROV-21: degenerate data gets the widest honest bounds
+        // (diffs lie in [-1, 1]), never a certainty-looking
+        // [x, x] or [0, 0]; pairs == 0 additionally stamps a note.
+        let (lo, hi) = if pairs < 2 {
+            (-1.0, 1.0)
+        } else {
+            bootstrap_ci(&diffs, resamples, bootstrap_seed ^ (discriminant + 1))
+        };
+        let (cl_lo, cl_hi) = if by_task.len() < 2 {
+            (-1.0, 1.0)
+        } else {
+            clustered_bootstrap_ci(&by_task, resamples, bootstrap_seed ^ (discriminant + 101))
+        };
+        if pairs == 0 {
+            notes.push(format!(
+                "paired delta {} vs off: no complete pairs (no data; CI is the full [-1, 1] range)",
+                arm.as_str()
+            ));
+        }
         deltas.push(PairedDelta {
             arm,
             baseline: PilotArm::Off,
@@ -2953,10 +3100,12 @@ pub struct PilotBudgetOutcome {
     /// True when the run stopped early because the cumulative
     /// prompt+completion token sum exceeded the cap.
     pub budget_exceeded: bool,
-    /// Cumulative prompt+completion tokens: `budget_used_before`
-    /// (e.g. train-phase spend) plus every record produced here.
-    /// `None` token fields count as 0 — a provider that reports no
-    /// tokens cannot be capped, which the CLI report notes honestly.
+    /// Cumulative tokens: `budget_used_before` (e.g. train-phase
+    /// spend) plus every record produced here. Counts prompt +
+    /// completion + cache read/creation (PROV-3). A record with
+    /// an unreported prompt or completion side is unknown usage:
+    /// under a cap it stops the pilot (`budget_exceeded`) instead
+    /// of counting as 0 spend.
     pub budget_used: u64,
 }
 
@@ -3027,6 +3176,22 @@ where
     .await
 }
 
+/// Budget tokens of one pilot record (PROV-3): prompt plus
+///   completion plus cache read/creation (reported cache sides;
+///   unreported cache contributes 0). `None` when prompt or
+///   completion is unreported — unknown usage, which a budgeted
+///   pilot must treat as budget exceeded rather than 0 spend.
+fn pilot_record_budget_tokens(record: &PilotRecord) -> Option<u64> {
+    let prompt = record.prompt_tokens?;
+    let completion = record.completion_tokens?;
+    Some(
+        prompt
+            .saturating_add(completion)
+            .saturating_add(effective_cache_read(record).unwrap_or(0))
+            .saturating_add(effective_cache_creation(record).unwrap_or(0)),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_pilot_paired_inner<F>(
     tasks: &[SuiteTask],
@@ -3046,6 +3211,7 @@ where
     let mut records: Vec<PilotRecord> = Vec::new();
     let mut budget_used = budget_used_before;
     let mut budget_exceeded = false;
+    let mut budget_unknown_usage = false;
     'outer: for task in tasks {
         for seed in &opts.seeds {
             let arm_order = pilot_arm_order(&arms, &task.id, *seed, opts.order_seed);
@@ -3064,11 +3230,16 @@ where
                     arm_order.clone(),
                 )
                 .await;
-                budget_used = budget_used
-                    .saturating_add(record.prompt_tokens.unwrap_or(0))
-                    .saturating_add(record.completion_tokens.unwrap_or(0));
+                // PROV-3: unknown usage (a missing prompt/completion
+                // side) fails closed under a cap; cache tokens count.
+                match pilot_record_budget_tokens(&record) {
+                    Some(n) => budget_used = budget_used.saturating_add(n),
+                    None if budget_tokens > 0 => budget_unknown_usage = true,
+                    None => {}
+                }
+                let stop_unknown = budget_unknown_usage;
                 records.push(record);
-                if budget_tokens > 0 && budget_used > budget_tokens {
+                if stop_unknown || (budget_tokens > 0 && budget_used > budget_tokens) {
                     budget_exceeded = true;
                     break 'outer;
                 }
@@ -3077,11 +3248,20 @@ where
     }
     let (deltas, mut notes) = paired_deltas(&records, &arms, resamples, opts.bootstrap_seed);
     if budget_exceeded {
-        notes.push(format!(
-            "budget_exceeded: cumulative prompt+completion tokens {budget_used} \
-             exceeded cap {budget_tokens} after {} record(s); pilot stopped early",
-            records.len()
-        ));
+        if budget_unknown_usage {
+            notes.push(format!(
+                "budget_exceeded: a record reported no prompt/completion usage \
+                 (unknown spend, cap {budget_tokens}); pilot stopped early \
+                 after {} record(s) with cumulative known tokens {budget_used}",
+                records.len()
+            ));
+        } else {
+            notes.push(format!(
+                "budget_exceeded: cumulative prompt+completion+cache tokens {budget_used} \
+                 exceeded cap {budget_tokens} after {} record(s); pilot stopped early",
+                records.len()
+            ));
+        }
     }
     let placebo_placeholder = opts.placebo_is_placeholder();
     if placebo_placeholder {
@@ -3571,7 +3751,8 @@ mod tests {
         // Additive pc28 split: both halves land separately.
         assert_eq!(record.cache_read_tokens, Some(7), "{record:?}");
         assert_eq!(record.cache_creation_tokens, Some(3), "{record:?}");
-        assert_eq!(outcome.budget_used, 120, "{outcome:?}");
+        // PROV-3: budget counts prompt+completion+cache (100+20+7+3).
+        assert_eq!(outcome.budget_used, 130, "{outcome:?}");
         assert!(!outcome.budget_exceeded, "{outcome:?}");
     }
 
@@ -3606,6 +3787,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pilot_budget_unknown_usage_stops_the_pilot() {
+        // PROV-3 regression: a usage-less provider under a cap must
+        // stop after the first record (unknown spend), never run
+        // the whole pilot at budget_used=0.
+        let task = manifest_task();
+        let factory = |_t: &SuiteTask, _arm: PilotArm, _seed: u64| -> Arc<dyn Provider> {
+            Arc::new(UsageFakeProvider::new(None, None))
+        };
+        let (report, outcome) = run_pilot_paired_budgeted(
+            std::slice::from_ref(&task),
+            &off_opts(vec![1, 2, 3]),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            factory,
+            1_000_000,
+            0,
+        )
+        .await;
+        assert_eq!(report.records.len(), 1, "{:?}", report.records);
+        assert!(outcome.budget_exceeded, "{outcome:?}");
+        assert!(
+            report.notes.iter().any(|n| n.contains("unknown spend")),
+            "notes must disclose unknown-usage stop: {:?}",
+            report.notes
+        );
+        // Helper semantics: missing side -> None; cache counts.
+        let rec = efficiency_record(
+            PilotArm::Off,
+            1,
+            true,
+            (Some(100), Some(20), Some(7), Some(3)),
+            1,
+            10,
+        );
+        assert_eq!(pilot_record_budget_tokens(&rec), Some(130));
+    }
+
+    #[tokio::test]
     async fn pilot_budget_cap_stops_after_first_run() {
         // Cap 50 < one run's 120 tokens: with two seeds configured,
         // the pilot must stop after the very first run.
@@ -3626,6 +3845,7 @@ mod tests {
         assert_eq!(report.records.len(), 1, "{:?}", report.records);
         assert_eq!(report.records[0].prompt_tokens, Some(100));
         assert_eq!(report.records[0].completion_tokens, Some(20));
+        // This provider reports no cache usage: 100+20.
         assert_eq!(outcome.budget_used, 120, "{outcome:?}");
         assert!(outcome.budget_exceeded, "{outcome:?}");
     }
@@ -3760,7 +3980,10 @@ mod tests {
                 PilotArm::Off,
                 2,
                 true,
-                (Some(1_000_000), Some(500_000), None, None),
+                // PROV-5: full cache coverage (reported zeros) so
+                // the priced figure is not understated by a
+                // silently-missing side.
+                (Some(1_000_000), Some(500_000), Some(0), Some(0)),
                 1,
                 10,
             ),
@@ -3785,6 +4008,69 @@ mod tests {
         let row = &efficiency_report(&records, None)[0];
         assert_eq!(row.cost_per_success_usd, None, "{row:?}");
         assert_eq!(row.tokens_per_success, Some(3_000_000.0 / 2.0), "{row:?}");
+    }
+
+    #[test]
+    fn efficiency_report_partial_coverage_and_bad_prices_yield_no_dollar_figure() {
+        // PROV-5 regression: 1 of 2 records reporting tokens must
+        // not produce a tiny-but-Some cost per success.
+        let prices = TokenPricesUsd {
+            prompt_per_mtok: 3.0,
+            completion_per_mtok: 15.0,
+            cache_read_per_mtok: 0.3,
+            cache_creation_per_mtok: 3.75,
+        };
+        let records = vec![
+            efficiency_record(
+                PilotArm::Off,
+                1,
+                true,
+                (Some(1_000_000), Some(500_000), None, None),
+                1,
+                10,
+            ),
+            efficiency_record(PilotArm::Off, 2, true, (None, None, None, None), 1, 10),
+        ];
+        let row = &efficiency_report(&records, Some(&prices))[0];
+        assert_eq!(row.cost_per_success_usd, None, "{row:?}");
+        assert_eq!(row.tokens_per_success, None, "{row:?}");
+        assert_eq!(row.prompt_reporting_sessions, 1);
+        // Invalid prices (negative/NaN) never produce a figure,
+        // even under full coverage.
+        let full = vec![
+            efficiency_record(
+                PilotArm::Off,
+                1,
+                true,
+                (Some(100), Some(10), Some(0), Some(0)),
+                1,
+                10,
+            ),
+            efficiency_record(
+                PilotArm::Off,
+                2,
+                true,
+                (Some(100), Some(10), Some(0), Some(0)),
+                1,
+                10,
+            ),
+        ];
+        let bad = TokenPricesUsd {
+            prompt_per_mtok: -3.0,
+            ..prices
+        };
+        assert_eq!(
+            efficiency_report(&full, Some(&bad))[0].cost_per_success_usd,
+            None
+        );
+        let nan = TokenPricesUsd {
+            completion_per_mtok: f64::NAN,
+            ..prices
+        };
+        assert_eq!(
+            efficiency_report(&full, Some(&nan))[0].cost_per_success_usd,
+            None
+        );
     }
 
     #[test]
@@ -4703,13 +4989,28 @@ mod tests {
         assert_eq!(mcnemar_exact_p_value(5, 5), 1.0);
         // One-sided 3/0: p = 2*(1/8) = 0.25.
         assert!((mcnemar_exact_p_value(3, 0) - 0.25).abs() < 1e-12);
+        // PROV-21 regression: balanced large-n must not underflow
+        // to a false p=0.0 "highly significant".
+        let balanced = mcnemar_exact_p_value(600, 600);
+        assert!(
+            balanced > 0.99,
+            "balanced 600/600 p must be ~1, got {balanced}"
+        );
+        let balanced2 = mcnemar_exact_p_value(3000, 2900);
+        assert!(
+            balanced2 > 0.01 && balanced2 < 0.5,
+            "near-balanced p sane: {balanced2}"
+        );
+        // Extreme one-sided really is tiny.
+        let extreme = mcnemar_exact_p_value(2000, 0);
+        assert!(extreme < 1e-100, "one-sided p tiny: {extreme}");
     }
 
     #[test]
     fn paired_delta_carries_mcnemar_and_clustered_ci() {
         // One task, seeds 1..=4: frozen passes all, off passes none
         // -> b=4, c=0, mean delta 1.0, single-task clustered CI is
-        // the honest degenerate [1, 1], McNemar p = 2/16 = 0.125.
+        // the honest full range (PROV-21), McNemar p = 2/16 = 0.125.
         let mut records = Vec::new();
         for seed in 1..=4u64 {
             records.push(validity_record(
@@ -4727,7 +5028,7 @@ mod tests {
         let d = &deltas[0];
         assert_eq!(d.discordant_pairs, 4);
         assert!((d.mcnemar_p_value - 0.125).abs() < 1e-12, "{d:?}");
-        assert_eq!((d.clustered_ci95_low, d.clustered_ci95_high), (1.0, 1.0));
+        assert_eq!((d.clustered_ci95_low, d.clustered_ci95_high), (-1.0, 1.0));
         assert_eq!(d.mean_delta, 1.0);
 
         // Two tasks with opposite effects: clustered CI stays in

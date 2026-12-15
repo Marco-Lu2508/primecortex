@@ -567,7 +567,19 @@ async fn pilot_empty_seeds_is_honest_zero_report() {
     for delta in &report.deltas {
         assert_eq!(delta.pairs, 0, "{delta:?}");
         assert_eq!(delta.mean_delta, 0.0, "{delta:?}");
-        assert_eq!((delta.ci95_low, delta.ci95_high), (0.0, 0.0), "{delta:?}");
+        // PROV-21: no-data deltas carry the full honest range,
+        // never a measured-looking [0, 0].
+        assert_eq!((delta.ci95_low, delta.ci95_high), (-1.0, 1.0), "{delta:?}");
+        assert_eq!(
+            (delta.clustered_ci95_low, delta.clustered_ci95_high),
+            (-1.0, 1.0),
+            "{delta:?}"
+        );
     }
+    assert!(
+        report.notes.iter().any(|n| n.contains("no complete pairs")),
+        "no-data deltas must be stamped: {:?}",
+        report.notes
+    );
     assert!(report.placebo_placeholder, "{:?}", report.notes);
 }

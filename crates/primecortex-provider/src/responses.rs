@@ -25,7 +25,7 @@ use super::{
 use async_trait::async_trait;
 use futures::stream::{self, Stream, StreamExt};
 use primecortex_types::{ContentPart, Message, PrimeCortexError, Result, Role};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -283,7 +283,8 @@ struct PartialCall {
     arguments: String,
 }
 
-type CallTable = HashMap<i64, PartialCall>;
+/// BTreeMap (D20 residual): calls drain in deterministic index order.
+type CallTable = BTreeMap<i64, PartialCall>;
 
 /// Map one decoded SSE payload (its `type` field drives dispatch) into
 /// provider events. Unknown event types are ignored, never fatal.
@@ -450,7 +451,7 @@ fn events_stream(
                         if pending.is_empty() {
                             // Flush still-open calls so a stream that ended
                             // without output_item.done does not lose them.
-                            for (_, partial) in calls.drain() {
+                            for (_, partial) in std::mem::take(&mut calls) {
                                 if !partial.id.is_empty() || !partial.name.is_empty() {
                                     pending.push(Ok(ProviderEvent::ToolCall(ToolCallRequest {
                                         id: partial.id,
@@ -505,7 +506,7 @@ mod tests {
     use super::*;
 
     fn no_calls() -> CallTable {
-        HashMap::new()
+        BTreeMap::new()
     }
 
     #[test]

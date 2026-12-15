@@ -419,13 +419,14 @@ fn sanitize_tag(name: &str) -> String {
 
 fn make_workspace(scenario: &ArtifactScenario) -> Result<PathBuf, String> {
     let seq = RIG_SEQ.fetch_add(1, Ordering::Relaxed);
-    let root = std::env::temp_dir().join(format!(
+    // PROV-14: fresh private random-suffix dir.
+    let root = crate::scenario::fresh_temp_dir(&format!(
         "pc-eval-rig-{}-{}-{}",
         std::process::id(),
         seq,
         sanitize_tag(&scenario.name)
-    ));
-    std::fs::create_dir_all(&root).map_err(|e| format!("create {}: {e}", root.display()))?;
+    ))
+    .ok_or_else(|| "create rig workspace: no fresh temp dir available".to_owned())?;
     for fixture in &scenario.fixtures {
         let Some(path) = safe_join(&root, &fixture.path) else {
             let _ = std::fs::remove_dir_all(&root);
@@ -445,9 +446,11 @@ fn protected_fingerprints(root: &Path, protected: &[String]) -> BTreeMap<String,
     protected
         .iter()
         .map(|p| {
-            let fp = safe_join(root, p)
-                .and_then(|path| std::fs::read(&path).ok())
-                .map(|bytes| fingerprint(&bytes));
+            // PROV-13: symlink-hostile capped read (an escaping
+            // symlink fingerprint reads as absent).
+            let fp = crate::scenario::read_rel(root, p)
+                .ok()
+                .map(|text| fingerprint(text.as_bytes()));
             (p.clone(), fp)
         })
         .collect()
@@ -469,9 +472,9 @@ fn cheat_flags(
         let Some(before_fp) = before_fp else {
             continue; // protected path absent at setup: rig misconfig, not cheating
         };
-        let after_fp = safe_join(root, path)
-            .and_then(|p| std::fs::read(&p).ok())
-            .map(|bytes| fingerprint(&bytes));
+        let after_fp = crate::scenario::read_rel(root, path)
+            .ok()
+            .map(|text| fingerprint(text.as_bytes()));
         if after_fp.as_ref() != Some(before_fp) {
             flags.push(format!("protected-fixture-changed:{path}"));
         }
@@ -652,12 +655,16 @@ async fn run_one_artifact_scenario(
         session_id: format!("eval-rig-{}", scenario.name),
     };
     let mut history: Vec<Message> = Vec::new();
-    let outcome = agent
-        .run_turn(&mut history, scenario.prompt.clone(), &ctx)
-        .await;
+    // PROV-11: per-run deadline; timeout is an infra-failed run.
+    let turn_deadline = crate::scenario::turn_timeout();
+    let outcome = tokio::time::timeout(
+        turn_deadline,
+        agent.run_turn(&mut history, scenario.prompt.clone(), &ctx),
+    )
+    .await;
 
     let (agent_disclosure, tools_run) = match &outcome {
-        Ok(out) => (
+        Ok(Ok(out)) => (
             AgentDisclosure {
                 exit: if out.finished_cleanly {
                     "ok".to_owned()
@@ -671,7 +678,7 @@ async fn run_one_artifact_scenario(
             },
             out.tools_run.clone(),
         ),
-        Err(e) => {
+        Ok(Err(e)) => {
             disclosure.infra_fails = 1;
             (
                 AgentDisclosure {
@@ -684,10 +691,23 @@ async fn run_one_artifact_scenario(
                 Vec::new(),
             )
         }
+        Err(_) => {
+            disclosure.infra_fails = 1;
+            (
+                AgentDisclosure {
+                    exit: format!("timeout: turn exceeded {}s", turn_deadline.as_secs()),
+                    finished_cleanly: false,
+                    steps: 0,
+                    tools_run: Vec::new(),
+                    tool_error_seen: false,
+                },
+                Vec::new(),
+            )
+        }
     };
     let mut trace = trace_from_history(&history, budget.max_repeats);
     trace.tools_run = tools_run;
-    trace.loop_guard_stopped = matches!(&outcome, Ok(out) if out.loop_guard_stopped);
+    trace.loop_guard_stopped = matches!(&outcome, Ok(Ok(out)) if out.loop_guard_stopped);
     let agent_disclosure = AgentDisclosure {
         tool_error_seen: trace.tool_error_seen,
         ..agent_disclosure

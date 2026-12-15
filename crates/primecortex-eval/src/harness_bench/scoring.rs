@@ -120,11 +120,13 @@ pub fn score_workspace(
         ));
     }
     let seq = SCORE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let copy_root = std::env::temp_dir().join(format!(
+    // PROV-14: fresh private random-suffix scoring copy (no
+    // pre-clean of a predictable path).
+    let copy_root = crate::scenario::fresh_temp_dir(&format!(
         "pc-bench-score-{}-{seq}-{task_id}",
         std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&copy_root);
+    ))
+    .ok_or_else(|| "bench score: could not create temp scoring dir".to_owned())?;
     super::support::copy_workspace_tree(workspace, &copy_root).ok_or_else(|| {
         format!(
             "bench score: could not copy workspace {} to temp scoring dir",

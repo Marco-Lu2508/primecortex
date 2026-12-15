@@ -80,10 +80,24 @@ pub fn sse_frames<E>(
 where
     E: std::fmt::Display + 'static,
 {
+    sse_frames_capped(byte_stream, crate::http_client::MAX_SSE_FRAME_BYTES)
+}
+
+/// [`sse_frames`] with an explicit per-frame byte cap (PROV-6): a
+/// buffer growing past `cap` with no frame separator yields one
+/// error item and ends the stream instead of buffering unboundedly.
+pub(crate) fn sse_frames_capped<E>(
+    byte_stream: impl Stream<Item = std::result::Result<bytes::Bytes, E>> + Send + 'static,
+    cap: usize,
+) -> Pin<Box<dyn Stream<Item = std::result::Result<SseFrame, String>> + Send>>
+where
+    E: std::fmt::Display + 'static,
+{
     type State<E> = (
         Pin<Box<dyn Stream<Item = std::result::Result<bytes::Bytes, E>> + Send>>,
         Vec<u8>,
         VecDeque<std::result::Result<SseFrame, String>>,
+        bool,
     );
     Box::pin(stream::unfold(
         (
@@ -91,13 +105,24 @@ where
                 as Pin<Box<dyn Stream<Item = std::result::Result<bytes::Bytes, E>> + Send>>,
             Vec::<u8>::new(),
             VecDeque::new(),
+            false,
         ),
-        |(mut inner, mut buffer, mut pending): State<E>| async move {
+        move |(mut inner, mut buffer, mut pending, dead): State<E>| async move {
+            if dead {
+                return None;
+            }
             loop {
                 if let Some(frame) = pending.pop_front() {
-                    return Some((frame, (inner, buffer, pending)));
+                    return Some((frame, (inner, buffer, pending, dead)));
                 }
                 if let Some((pos, sep_len)) = find_separator(&buffer) {
+                    if pos > cap {
+                        buffer.clear();
+                        return Some((
+                            Err(format!("sse frame exceeds {cap} byte cap")),
+                            (inner, buffer, pending, true),
+                        ));
+                    }
                     let raw: Vec<u8> = buffer.drain(..pos + sep_len).collect();
                     let text = String::from_utf8_lossy(&raw[..pos]);
                     let frame = parse_frame(&text);
@@ -106,10 +131,20 @@ where
                     }
                     continue;
                 }
+                if buffer.len() > cap {
+                    buffer.clear();
+                    return Some((
+                        Err(format!("sse frame exceeds {cap} byte cap")),
+                        (inner, buffer, pending, true),
+                    ));
+                }
                 match inner.next().await {
                     Some(Ok(bytes)) => buffer.extend_from_slice(&bytes),
                     Some(Err(e)) => {
-                        return Some((Err(format!("stream error: {e}")), (inner, buffer, pending)));
+                        return Some((
+                            Err(format!("stream error: {e}")),
+                            (inner, buffer, pending, dead),
+                        ));
                     }
                     None => {
                         if !buffer.is_empty() {
@@ -219,6 +254,19 @@ mod tests {
             assert_eq!(frames[0].data, "{\"text\":\"ä 😀 中文\"}");
             assert!(!frames[0].data.contains('\u{fffd}'));
         }
+    }
+
+    #[tokio::test]
+    async fn frame_without_separator_is_capped() {
+        // PROV-6 regression: endless bytes with no separator must
+        // error once, then end — never buffer unboundedly.
+        let big = "x".repeat(64);
+        let s = sse_frames_capped(bytes_stream(vec![Box::leak(big.into_boxed_str())]), 16);
+        let mut s = Box::pin(s);
+        let first = s.next().await.expect("one item");
+        let err = first.expect_err("cap error");
+        assert!(err.contains("exceeds 16 byte cap"), "got: {err}");
+        assert!(s.next().await.is_none(), "stream ends after cap error");
     }
 
     #[tokio::test]

@@ -65,7 +65,8 @@ async fn get_json(
         if !resp.status().is_success() {
             return Err(status_error_internal(resp, what).await.into_prime());
         }
-        resp.json()
+        // PROV-6: capped body read (whole attempt is timeout-wrapped).
+        crate::http_client::read_json_capped(resp)
             .await
             .map_err(|e| PrimeCortexError::ProviderDetailed {
                 status: Some(200),
@@ -152,10 +153,12 @@ pub async fn probe_ollama(base_url: &str) -> Result<Vec<OllamaModelInfo>> {
         let show_attempt = async {
             let resp = client.post(&show_url).json(&body).send().await;
             match resp {
-                Ok(resp) if resp.status().is_success() => match resp.json().await {
-                    Ok(doc) => parse_ollama_capabilities(&doc),
-                    Err(_) => Vec::new(),
-                },
+                Ok(resp) if resp.status().is_success() => {
+                    match crate::http_client::read_json_capped(resp).await {
+                        Ok(doc) => parse_ollama_capabilities(&doc),
+                        Err(_) => Vec::new(),
+                    }
+                }
                 _ => Vec::new(),
             }
         };

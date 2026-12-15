@@ -1393,8 +1393,14 @@ impl ProvidersConfig {
                     .unwrap_or_else(|| self.effective_model(spec));
                 return Some((spec, key, base_url, model));
             }
+            // PROV-16: an explicit selection whose key is gone
+            // resolves to NOTHING — never silently reroute prompts
+            // (and any secrets in context) to another provider.
+            return None;
         }
-        // Fallback within providers.json: any saved provider with a stored key.
+        // No selection made: fall back to any saved provider with a
+        // stored key (documented convenience; there is no selection
+        // to override).
         for (id, saved) in &self.providers {
             if saved.enabled
                 && !saved.api_key.trim().is_empty()
@@ -1463,7 +1469,14 @@ impl ProvidersConfig {
                     });
                 }
             }
+            // PROV-16: selection is authoritative — an unusable
+            // selected provider (missing key, disabled custom,
+            // unknown id) resolves to None, never to another
+            // saved/custom provider.
+            return None;
         }
+        // No selection made: documented fallbacks below (any saved
+        // provider via resolve_active, else first enabled custom).
         if let Some((spec, key, base_url, model)) = self.resolve_active(model_override) {
             let region = self.providers.get(spec.id).and_then(|s| s.region.clone());
             return Some(ResolvedProvider {
@@ -1607,21 +1620,11 @@ pub fn build_provider_for_wire(
         WireKind::Vertex => {
             let wire_v = crate::vertex::VertexWire::infer_for_model(&model);
             let trimmed_key = api_key.trim();
-            let (auth, sa_project) = if trimmed_key.starts_with('{') {
-                crate::vertex::VertexAuth::from_json_str(trimmed_key).unwrap_or_else(|_| {
-                    (
-                        crate::vertex::VertexAuth::StaticBearer(trimmed_key.to_owned()),
-                        None,
-                    )
-                })
-            } else if trimmed_key.ends_with(".json") && std::path::Path::new(trimmed_key).is_file()
-            {
-                crate::vertex::VertexAuth::from_file(trimmed_key).unwrap_or_else(|_| {
-                    (
-                        crate::vertex::VertexAuth::StaticBearer(trimmed_key.to_owned()),
-                        None,
-                    )
-                })
+            let (auth, sa_project) = if !trimmed_key.is_empty() {
+                // PROV-17: malformed SA JSON / credential files
+                // become Broken (loud error at first use) — the raw
+                // credential string is never sent as a bearer token.
+                crate::vertex::VertexAuth::from_stored_key(trimmed_key)
             } else if trimmed_key.is_empty()
                 && std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
                     .is_ok_and(|v| !v.trim().is_empty())
@@ -1895,6 +1898,35 @@ mod tests {
             is_custom: false,
         };
         assert!(!format!("{resolved:?}").contains(secret));
+    }
+
+    #[test]
+    fn selected_provider_without_key_never_reroutes_to_another() {
+        // PROV-16 regression: active selection is authoritative.
+        // (baseten: obscure env var, unset in test environments;
+        // its saved entry carries no key.)
+        let mut cfg = ProvidersConfig {
+            active_provider: Some("baseten".to_owned()),
+            ..Default::default()
+        };
+        cfg.providers.insert(
+            "baseten".to_owned(),
+            SavedProviderEntry {
+                api_key: String::new(),
+                enabled: true,
+                ..SavedProviderEntry::default()
+            },
+        );
+        cfg.providers.insert(
+            "openai".to_owned(),
+            SavedProviderEntry {
+                api_key: "sk-test-other-provider".to_owned(),
+                enabled: true,
+                ..SavedProviderEntry::default()
+            },
+        );
+        assert!(cfg.resolve_active(None).is_none());
+        assert!(cfg.resolve_active_any(None).is_none());
     }
 
     #[test]
