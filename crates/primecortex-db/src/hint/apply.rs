@@ -90,17 +90,28 @@ pub fn apply_hint(
     hint: &HintFile,
     tail: Option<&mut Vec<crate::state::AppliedOp>>,
 ) -> Result<()> {
-    // Pre-validate txid order so a rejected hint leaves state untouched
-    // and the caller can fall back to scanning the segment.
-    let mut prev = state.last_txid;
+    // Pre-validate order so a rejected hint leaves state untouched
+    // and the caller can fall back to scanning the segment. Order
+    // is within this segment only (DB-2): entries of one frame share
+    // its txid, and a selective-compaction block can carry txids
+    // ahead of the previously replayed segment's maximum.
+    let mut prev_txid = 0u64;
+    let mut prev_frame_offset = 0u64;
+    let mut first = true;
     for entry in &hint.entries {
-        if entry.txid <= prev {
+        let bad = !first
+            && (entry.frame_offset < prev_frame_offset
+                || (entry.frame_offset == prev_frame_offset && entry.txid != prev_txid)
+                || (entry.frame_offset > prev_frame_offset && entry.txid <= prev_txid));
+        if bad {
             return Err(Error::Corruption {
                 segment: segment.to_string(),
                 offset: entry.frame_offset,
             });
         }
-        prev = entry.txid;
+        first = false;
+        prev_txid = entry.txid;
+        prev_frame_offset = entry.frame_offset;
     }
     let mut tail = tail;
     for entry in &hint.entries {
@@ -140,7 +151,7 @@ pub fn apply_hint(
             new_ref,
             system_value.as_deref(),
         );
-        state.last_txid = entry.txid;
+        state.last_txid = state.last_txid.max(entry.txid);
     }
     Ok(())
 }

@@ -23,7 +23,9 @@ pub struct VerifyReport {
     pub segments_scanned: usize,
     /// Frames fully validated before any corruption (a frame
     /// counts only when its CRC checks and txids stay strictly
-    /// increasing across the whole log).
+    /// increasing within its segment; selective compaction puts
+    /// fresh txids ahead of older unselected segments, so order
+    /// across segment boundaries is not required — DB-2).
     pub frames_checked: u64,
     /// Validated logical bytes: validated length of every clean
     /// segment (past its last frame; preallocated zero tails are
@@ -39,7 +41,8 @@ pub struct VerifyReport {
 
 impl Db {
     /// Scan every segment frame by frame (CRC-checked, txids
-    /// strictly increasing) ignoring hint files and snapshots,
+    /// strictly increasing within each segment) ignoring hint
+    /// files and snapshots,
     /// and report the first corruption. Read-only: nothing is
     /// truncated or rewritten (contrast a repair-mode open).
     ///
@@ -60,11 +63,13 @@ impl Db {
             inner.manifest.segments.clone()
         };
         let mut report = VerifyReport::default();
-        let mut prev_txid: u64 = 0;
         for name in &segments {
             report.segments_scanned += 1;
             let outcome = scan_frames(&self.shared.dir.join(name), 0)?;
             let mut bad_at: Option<u64> = None;
+            // DB-2: txid order is per-segment; a selective-compaction
+            // block carries fresh txids ahead of older segments.
+            let mut prev_txid: u64 = 0;
             for frame in &outcome.frames {
                 if frame.txid <= prev_txid {
                     bad_at = Some(frame.offset);

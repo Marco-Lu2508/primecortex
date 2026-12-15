@@ -82,8 +82,12 @@ pub(crate) fn selective_locked(
     };
     let created: Vec<String> = written.iter().map(|w| w.name.clone()).collect();
     // Build the candidate state: taken data map updated with the new
-    // refs (restored verbatim on any abort below).
-    let mut data = std::mem::take(&mut inner.state.data);
+    // refs. The ORIGINAL map is kept aside and restored verbatim on
+    // any abort below (DB-3): restoring candidate.data instead would
+    // leave refs pointing into the just-deleted new segments, in
+    // replacement-layout indexes, under the old segment list.
+    let original_data = std::mem::take(&mut inner.state.data);
+    let mut data = original_data.clone();
     for (tid, key, new_ref) in &updates {
         let new_ref = match new_ref {
             ValueRef::Inline {
@@ -141,7 +145,7 @@ pub(crate) fn selective_locked(
     let snap_name = snapshot_name(new_generation, candidate.last_txid);
     let snap_bytes = encode_snapshot(&snap_data);
     if let Err(e) = write_atomic(dir, &snap_name, &snap_bytes, hook) {
-        inner.state.data = candidate.data;
+        inner.state.data = original_data;
         remove_files(dir, &created, None);
         return Err(e);
     }
@@ -153,7 +157,7 @@ pub(crate) fn selective_locked(
         trash: trash.clone(),
     };
     if let Err(e) = new_manifest.store(dir, hook) {
-        inner.state.data = candidate.data;
+        inner.state.data = original_data;
         remove_files(dir, &created, Some(&snap_name));
         return Err(e);
     }
