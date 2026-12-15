@@ -69,9 +69,12 @@ pub struct Options {
     pub read_catch_up: bool,
     /// When true, recovery truncates at the first bad frame anywhere in
     /// the log (dropping later segments) instead of returning
-    /// [`crate::Error::Corruption`]. Dropped bytes are reported via
-    /// [`crate::Stats::repaired_bytes`]. A torn tail of the last segment
-    /// is truncated in both modes.
+    /// [`crate::Error::Corruption`]. Repair mode frame-scans every
+    /// segment (hint files and snapshot coverage are not trusted),
+    /// so middle-segment damage inside hint-covered closed segments
+    /// is found here rather than lazily at read. Dropped bytes are
+    /// reported via [`crate::Stats::repaired_bytes`]. A torn tail of
+    /// the last segment is truncated in both modes.
     pub repair: bool,
     /// Append this many log bytes between index snapshots. A snapshot is
     /// taken after every `max(snapshot_every_bytes, last snapshot size)`

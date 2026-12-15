@@ -14,6 +14,7 @@ pub mod read;
 pub mod rotate;
 pub mod seqfile;
 pub mod tx;
+pub mod verify;
 pub mod view;
 pub mod write;
 

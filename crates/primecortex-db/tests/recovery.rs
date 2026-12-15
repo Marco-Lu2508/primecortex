@@ -307,3 +307,113 @@ fn hook_failed_rename_during_rotation_rolls_back() {
     assert_eq!(db.get("t", b"resume").unwrap(), Some(b"yes".to_vec()));
     cleanup(&dir);
 }
+
+fn segment_paths(dir: &Path) -> Vec<PathBuf> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| {
+            let name = e.ok()?.file_name().to_string_lossy().into_owned();
+            (name.starts_with("seg-") && name.ends_with(".log")).then_some(name)
+        })
+        .collect();
+    names.sort();
+    names.into_iter().map(|n| dir.join(n)).collect()
+}
+
+/// Build a multi-segment fixture (hint files written at rotation)
+/// and return the segment paths in replay order.
+fn build_rotated_fixture(dir: &Path, keys: u64) -> Vec<PathBuf> {
+    let opts = Options::default().segment_bytes(512);
+    let db = Db::open(dir, opts).unwrap();
+    for i in 0..keys {
+        db.put(
+            "t",
+            format!("k{i:03}").as_bytes(),
+            format!("value-{i:03}-padding").as_bytes(),
+        )
+        .unwrap();
+    }
+    drop(db);
+    segment_paths(dir)
+}
+
+#[test]
+fn verify_clean_database_passes() {
+    let dir = temp_dir("verify-clean");
+    let segs = build_rotated_fixture(&dir, 40);
+    assert!(segs.len() >= 3, "fixture segments: {segs:?}");
+    let db = Db::open(&dir, Options::default()).unwrap();
+    let report = db.verify().unwrap();
+    assert_eq!(report.first_corruption, None, "{report:?}");
+    assert_eq!(report.segments_scanned, segs.len());
+    assert!(report.frames_checked >= 40, "{report:?}");
+    let total: u64 = segs
+        .iter()
+        .map(|p| std::fs::metadata(p).unwrap().len())
+        .sum();
+    assert_eq!(report.bytes_checked, total);
+    cleanup(&dir);
+}
+
+#[test]
+fn middle_damage_verify_and_repair() {
+    let dir = temp_dir("middle-damage");
+    let segs = build_rotated_fixture(&dir, 40);
+    assert!(segs.len() >= 3, "fixture segments: {segs:?}");
+    // Closed segments carry hint files (written at rotation).
+    let has_hint = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| e.file_name().to_string_lossy().ends_with(".hint"));
+    assert!(has_hint, "fixture should have hint files");
+
+    // Damage the second segment in the middle.
+    let victim = &segs[1];
+    let victim_name = victim.file_name().unwrap().to_string_lossy().into_owned();
+    let mut bytes = std::fs::read(victim).unwrap();
+    let flip_at = bytes.len() / 2;
+    bytes[flip_at] ^= 0xFF;
+    std::fs::write(victim, &bytes).unwrap();
+
+    // Lazy open still succeeds (hint path); verify() finds the
+    // damage without modifying anything.
+    let db = Db::open(&dir, Options::default()).unwrap();
+    let report = db.verify().unwrap();
+    let corruption = report
+        .first_corruption
+        .clone()
+        .expect("verify must report the middle damage");
+    assert_eq!(corruption.segment, victim_name);
+    assert!(corruption.offset <= flip_at as u64, "{corruption:?}");
+    drop(db);
+
+    // Repair open scans the hint-covered segment, truncates at
+    // the damage, drops later segments and counts the bytes.
+    let db = Db::open(&dir, Options::default().repair(true)).unwrap();
+    let stats = db.stats().unwrap();
+    assert!(stats.repaired_bytes > 0, "{stats:?}");
+    let after = db.verify().unwrap();
+    assert_eq!(after.first_corruption, None, "{after:?}");
+    // The first keys (first segment) survive; the last key (in a
+    // later segment) is gone after truncation.
+    assert_eq!(
+        db.get("t", b"k000").unwrap(),
+        Some(b"value-000-padding".to_vec())
+    );
+    assert_eq!(db.get("t", b"k039").unwrap(), None);
+    drop(db);
+    cleanup(&dir);
+}
+
+#[test]
+fn repair_without_damage_reports_zero() {
+    let dir = temp_dir("repair-clean");
+    let _segs = build_rotated_fixture(&dir, 10);
+    let db = Db::open(&dir, Options::default().repair(true)).unwrap();
+    assert_eq!(db.stats().unwrap().repaired_bytes, 0);
+    assert_eq!(
+        db.get("t", b"k005").unwrap(),
+        Some(b"value-005-padding".to_vec())
+    );
+    cleanup(&dir);
+}

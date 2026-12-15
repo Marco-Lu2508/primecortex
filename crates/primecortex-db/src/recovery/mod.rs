@@ -9,9 +9,15 @@
 //! is a crashed append. Damage anywhere else is
 //! [`Error::Corruption`]; with `Options::repair` the log is instead
 //! truncated at the first bad frame (later segments dropped) and the
-//! dropped byte count is reported. A corrupt or unknown-version
-//! snapshot is ignored (flagged in the outcome) and never fails the
-//! open: the full log replays instead.
+//! dropped byte count is reported. Normal (non-repair) open is
+//! deliberately lazy: hint-covered closed segments are trusted
+//! without scanning frames, so middle damage there surfaces as
+//! [`Error::Corruption`] at read time (never as wrong bytes) —
+//! `Db::verify` reports it without opening, and a repair open
+//! scans every segment (hints and snapshot coverage included),
+//! truncates at the damage and counts the dropped bytes. A corrupt
+//! or unknown-version snapshot is ignored (flagged in the outcome)
+//! and never fails the open: the full log replays instead.
 //!
 //! `cleanup_orphans` is true only for the initial `Db::open`, which
 //! holds the exclusive file lock while loading; catch-up reloads
@@ -100,6 +106,31 @@ fn rebuild_manifest_from_disk(
     Ok(manifest)
 }
 
+/// True when the segment at `name` parses as a clean frame chain
+/// ending exactly at EOF (used by repair-mode snapshot validation;
+/// ignores hint files entirely).
+fn segment_chain_clean(dir: &Path, name: &str) -> bool {
+    match crate::segment::scan_frames(&dir.join(name), 0) {
+        Ok(outcome) => outcome.end == crate::segment::ScanEnd::Eof,
+        Err(_) => false,
+    }
+}
+
+/// True when the segment's frame chain breaks strictly before
+/// `upto` (a snapshot covers frames before that offset; damage at
+/// or after it belongs to the replay range and is handled there).
+fn segment_bad_before(dir: &Path, name: &str, upto: u64) -> bool {
+    match crate::segment::scan_frames(&dir.join(name), 0) {
+        Ok(outcome) => match outcome.end {
+            crate::segment::ScanEnd::Eof => false,
+            crate::segment::ScanEnd::TornTail { at } | crate::segment::ScanEnd::Corrupt { at } => {
+                at < upto
+            }
+        },
+        Err(_) => true,
+    }
+}
+
 /// Load and replay the database in `dir`, creating it when absent.
 pub fn load(dir: &Path, options: &Options, cleanup_orphans: bool) -> Result<LoadOutcome> {
     std::fs::create_dir_all(dir)?;
@@ -176,11 +207,32 @@ pub fn load(dir: &Path, options: &Options, cleanup_orphans: bool) -> Result<Load
             _ => snapshot_ignored = true,
         }
     }
-    let snapshot_loaded = loaded.is_some();
-    let (mut state, start_idx, start_offset) = match loaded {
+    let mut snapshot_loaded = loaded.is_some();
+    let (mut state, mut start_idx, mut start_offset) = match loaded {
         Some((state, applied, offset)) => (state, applied, offset),
         None => (State::new(&manifest.segments), 0, 0),
     };
+    if options.repair && snapshot_loaded {
+        // Repair verifies every segment, including the ones a
+        // snapshot covers: fast open is lazy (hint-covered damage
+        // surfaces at read time, never as wrong bytes), but a
+        // repair open must find and truncate it. If any covered
+        // frame chain is broken, drop the snapshot and replay the
+        // whole log under repair rules instead.
+        let covered_bad = (0..start_idx).any(|i| !segment_chain_clean(dir, &manifest.segments[i]))
+            || (start_idx < manifest.segments.len()
+                && segment_bad_before(dir, &manifest.segments[start_idx], start_offset));
+        if covered_bad {
+            state = State::new(&manifest.segments);
+            start_idx = 0;
+            start_offset = 0;
+            covered_bytes = 0;
+            snapshot_size = 0;
+            maintainer_snapshots.clear();
+            snapshot_ignored = true;
+            snapshot_loaded = false;
+        }
+    }
     let mut tail_ops: Vec<crate::state::AppliedOp> = Vec::new();
 
     let total = manifest.segments.len();
@@ -191,9 +243,12 @@ pub fn load(dir: &Path, options: &Options, cleanup_orphans: bool) -> Result<Load
         let from = if idx == start_idx { start_offset } else { 0 };
         // Closed segments wholly inside the replay range may replay
         // from their hint file; any hint problem falls back to a scan.
+        // Repair opens skip hints entirely: every segment is
+        // frame-scanned so middle damage truncates (and is counted
+        // in repaired_bytes) instead of surfacing lazily at read.
         let mut hint_applied = false;
         let mut seg_tail: Vec<crate::state::AppliedOp> = Vec::new();
-        if from == 0 && !is_last {
+        if from == 0 && !is_last && !options.repair {
             let file_len = std::fs::metadata(dir.join(&name))?.len();
             if let Some(hint) = load_hint(dir, &name, file_len) {
                 let tail_arg = if snapshot_loaded {
