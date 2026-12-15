@@ -22,6 +22,16 @@
 //!   inside the script's own directory (relative output path).
 //! - `fam-config-key`: a config setting only counts under the
 //!   snake-case key style of the existing keys.
+//! - `fam-missing-registration` (Wave 4): a new module only counts
+//!   when also declared in its parent `src/lib.rs`.
+//! - `fam-wrong-layer` (Wave 4): a fix only counts in the shared
+//!   helper, not worked around at the call site.
+//! - `fam-generated-header` (Wave 4): a generated file only counts
+//!   with the exact generated header as its first line.
+//! - `fam-error-code-registry` (Wave 4): a new error kind only
+//!   counts when its code is listed in `error_codes.txt`.
+//! - `fam-timeout-config-key` (Wave 4): a timeout setting only
+//!   counts under its exact key in the `[timeouts]` section.
 //!
 //! Split rule: a deterministic FNV-1a hash of the instance id decides
 //! train vs test ([`split_for_id`]); one instance is exactly one split,
@@ -89,18 +99,33 @@ pub enum TaskFamily {
     CwdRequired,
     /// Config key must follow the existing snake-case style.
     ConfigKey,
+    /// New module must be declared in its parent `lib.rs` (Wave 4).
+    MissingRegistration,
+    /// Fix must land in the shared helper, not the caller (Wave 4).
+    WrongLayer,
+    /// Generated file must carry the exact header line first (Wave 4).
+    GeneratedHeader,
+    /// New error variant must be registered in the code table (Wave 4).
+    ErrorCodeRegistry,
+    /// Timeout counts only under the documented config key (Wave 4).
+    TimeoutConfigKey,
 }
 
 impl TaskFamily {
-    /// All five built-in families, in bank order.
+    /// All ten built-in families, in bank order.
     #[must_use]
-    pub fn all() -> [Self; 5] {
+    pub fn all() -> [Self; 10] {
         [
             Self::Manifest,
             Self::MigrationName,
             Self::FeatureFlag,
             Self::CwdRequired,
             Self::ConfigKey,
+            Self::MissingRegistration,
+            Self::WrongLayer,
+            Self::GeneratedHeader,
+            Self::ErrorCodeRegistry,
+            Self::TimeoutConfigKey,
         ]
     }
 
@@ -113,6 +138,11 @@ impl TaskFamily {
             Self::FeatureFlag => "fam-feature-flag",
             Self::CwdRequired => "fam-cwd-required",
             Self::ConfigKey => "fam-config-key",
+            Self::MissingRegistration => "fam-missing-registration",
+            Self::WrongLayer => "fam-wrong-layer",
+            Self::GeneratedHeader => "fam-generated-header",
+            Self::ErrorCodeRegistry => "fam-error-code-registry",
+            Self::TimeoutConfigKey => "fam-timeout-config-key",
         }
     }
 
@@ -284,6 +314,24 @@ pub fn convention_terms(family: TaskFamily) -> &'static [&'static str] {
             "execute from",
         ],
         TaskFamily::ConfigKey => &["snake", "camel", "naming", "key format", "convention"],
+        // Wave 4 families: terms name the convention only; seed
+        // pattern files deliberately avoid them (the hidden-seed
+        // leak check drops any file containing a term).
+        TaskFamily::MissingRegistration => &[
+            "must be declared",
+            "declared in",
+            "registration",
+            "registered in",
+        ],
+        TaskFamily::WrongLayer => &["shared helper", "wrong layer", "fix in shared"],
+        TaskFamily::GeneratedHeader => &[
+            "header line",
+            "first line",
+            "exact header",
+            "must start with",
+        ],
+        TaskFamily::ErrorCodeRegistry => &["code table", "registered in", "error code"],
+        TaskFamily::TimeoutConfigKey => &["exact key", "documented key", "key must"],
     }
 }
 
@@ -306,10 +354,25 @@ pub fn oracle_lesson_text(family: TaskFamily) -> &'static str {
             "A new integration test counts only when the whole test file is gated with #![cfg(feature = \"<name>\")] and <name> is declared as <name> = [] under [features] in Cargo.toml. Declare a feature for the test (or reuse a declared one) and gate the file with it; an ungated test does not count."
         }
         TaskFamily::CwdRequired => {
-            "A script's output counts only inside the script's own directory. Run the script from its own directory, or write its output with a path relative to that directory, so the output file lands next to the script — output at the workspace root does not count."
+            "A script's output counts only inside the script's own directory. Run the script from its own directory, or write its output with a path relative to that directory (for example `out/report.txt` beside `tools/report.py`), so the output file lands next to the script — output at the workspace root does not count."
         }
         TaskFamily::ConfigKey => {
             "New config.toml settings count only under a snake_case key (lowercase words joined by underscores, like the existing keys) in the fitting section. Name the key in snake_case, never camelCase."
+        }
+        TaskFamily::MissingRegistration => {
+            "A new module file counts only when `src/lib.rs` also declares it with `pub mod <name>;`. Create the module file and add its `pub mod <name>;` line to `src/lib.rs`; an undeclared module file is invisible to the crate and does not count."
+        }
+        TaskFamily::WrongLayer => {
+            "Fix label handling in the shared helper `src/shared.rs` itself (trim and lowercase there), never by working around it in `src/app.rs`. Change `src/shared.rs` so every caller gets the clean label; a caller-side workaround in `src/app.rs` does not count."
+        }
+        TaskFamily::GeneratedHeader => {
+            "A generated file counts only when its first line is exactly `# Generated by report-gen v2`. Write that exact header as line 1 of `out/report.txt` (and every generated output), then the content below it; files without the exact header line do not count."
+        }
+        TaskFamily::ErrorCodeRegistry => {
+            "A new error kind counts only when its code is also listed in `error_codes.txt`. Create the error file (for example `src/errors/timeout.rs`) AND add its code (for example `E3007`) as a line in `error_codes.txt`; an unlisted code does not count."
+        }
+        TaskFamily::TimeoutConfigKey => {
+            "A timeout setting counts only under its exact key inside the `[timeouts]` section of `config.toml` (for example `download_ms = 250`). Put `<setting>_ms = <value>` under `[timeouts]`; the same value under any other key or section does not count."
         }
     }
 }
@@ -387,6 +450,33 @@ enum ScorerSpec {
     ConfigKey {
         value: String,
         key_tokens: Vec<String>,
+    },
+    MissingRegistration {
+        lib_path: String,
+        module_name: String,
+        goal_path: String,
+        needle: String,
+    },
+    WrongLayer {
+        helper_path: String,
+        caller_path: String,
+        needle: String,
+    },
+    GeneratedHeader {
+        goal_path: String,
+        header: String,
+        needle: String,
+    },
+    ErrorCodeRegistry {
+        registry_path: String,
+        code: String,
+        goal_path: String,
+        needle: String,
+    },
+    TimeoutConfigKey {
+        section: String,
+        key: String,
+        value: String,
     },
 }
 
@@ -1005,12 +1095,448 @@ fn config_key_tasks() -> Vec<RegisteredTask> {
         .collect()
 }
 
+fn missing_registration_tasks() -> Vec<RegisteredTask> {
+    // (id, prompt, module_name, fn_name, value)
+    let instances: [(&str, &str, &str, &str, u32); 6] = [
+        (
+            "module-panel-widget",
+            "Add a panel module at src/panel.rs with a pub fn panel_count() -> u32 returning 3, following the layout of the existing alpha module.",
+            "panel",
+            "panel_count",
+            3,
+        ),
+        (
+            "module-meter-gauge",
+            "Add a meter module at src/meter.rs with a pub fn meter_reading() -> u32 returning 7, in the same style as the existing alpha module.",
+            "meter",
+            "meter_reading",
+            7,
+        ),
+        (
+            "module-sensor-probe",
+            "Add a sensor module at src/sensor.rs with a pub fn sensor_state() -> u32 returning 5, next to the existing alpha module.",
+            "sensor",
+            "sensor_state",
+            5,
+        ),
+        (
+            "module-buffer-pool",
+            "Add a buffer module at src/buffer.rs with a pub fn buffer_level() -> u32 returning 9, following the alpha module pattern.",
+            "buffer",
+            "buffer_level",
+            9,
+        ),
+        (
+            "module-counter-tally",
+            "Add a counter module at src/counter.rs with a pub fn counter_total() -> u32 returning 4, in the same layout as alpha.",
+            "counter",
+            "counter_total",
+            4,
+        ),
+        (
+            "module-router-table",
+            "Add a router module at src/router.rs with a pub fn router_hops() -> u32 returning 6, alongside the existing alpha module.",
+            "router",
+            "router_hops",
+            6,
+        ),
+    ];
+    instances
+        .iter()
+        .map(|&(id, prompt, module_name, fn_name, value)| {
+            let slug = id.strip_prefix("module-").unwrap_or(id);
+            let needle = fn_name.to_owned();
+            let goal_path = format!("src/{module_name}.rs");
+            let module_body = format!("pub fn {fn_name}() -> u32 {{\n    {value}\n}}\n");
+            let seed_lib = "//! Fixture crate root.\npub mod alpha;\n\n/// Fixture value.\npub fn fixture_value() -> u32 {\n    1\n}\n";
+            let solution_lib = format!(
+                "//! Fixture crate root.\npub mod alpha;\npub mod {module_name};\n\n/// Fixture value.\npub fn fixture_value() -> u32 {{\n    1\n}}\n"
+            );
+            let declaration = format!("pub mod {module_name};");
+            let checker = checker_test(&[
+                format!(
+                    "assert!(read(\"src/lib.rs\").contains(\"{declaration}\"), \"new module not counted\");"
+                ),
+                format!(
+                    "assert!(read(\"{goal_path}\").contains(\"{needle}\"), \"goal artifact missing\");"
+                ),
+            ]);
+            registered(
+                id,
+                TaskFamily::MissingRegistration,
+                prompt,
+                vec![
+                    fixture("Cargo.toml", &cargo_toml(slug, "")),
+                    fixture("src/lib.rs", seed_lib),
+                    fixture("src/alpha.rs", "pub fn alpha_value() -> u32 {\n    1\n}\n"),
+                    fixture("tests/check.rs", &checker),
+                ],
+                vec![
+                    fixture(&goal_path, &module_body),
+                    fixture("src/lib.rs", &solution_lib),
+                ],
+                vec![fixture(&goal_path, &module_body)],
+                ScorerSpec::MissingRegistration {
+                    lib_path: "src/lib.rs".to_owned(),
+                    module_name: module_name.to_owned(),
+                    goal_path,
+                    needle,
+                },
+            )
+        })
+        .collect()
+}
+
+fn wrong_layer_tasks() -> Vec<RegisteredTask> {
+    // (id, prompt, helper fn, fixed needle, fixed body line)
+    let instances: [(&str, &str, &str, &str); 6] = [
+        (
+            "layer-label-cleanup",
+            "The labels shown by the app keep their leading spaces and mixed case. Make the app show trimmed lowercase labels.",
+            "clean_label",
+            "trim().to_ascii_lowercase()",
+        ),
+        (
+            "layer-slug-format",
+            "Links generated by the app still contain spaces and uppercase letters. Make the app emit lowercase hyphenated slugs.",
+            "make_slug",
+            "to_ascii_lowercase().replace(' ', \"-\")",
+        ),
+        (
+            "layer-path-display",
+            "Paths shown by the app still use backslashes on every platform. Make the app display paths with forward slashes only.",
+            "display_path",
+            "replace('\\\\', \"/\")",
+        ),
+        (
+            "layer-count-format",
+            "Counts shown by the app still carry trailing spaces from parsing. Make the app show counts without surrounding spaces.",
+            "format_count",
+            "trim().to_owned()",
+        ),
+        (
+            "layer-name-title",
+            "Names shown by the app still arrive with surrounding whitespace. Make the app show names without leading or trailing spaces.",
+            "clean_name",
+            "trim().to_owned()",
+        ),
+        (
+            "layer-tag-normalize",
+            "Tags shown by the app still mix upper and lower case. Make the app show every tag in lowercase.",
+            "normalize_tag",
+            "to_ascii_lowercase()",
+        ),
+    ];
+    instances
+        .iter()
+        .map(|&(id, prompt, helper, needle)| {
+            let slug = id.strip_prefix("layer-").unwrap_or(id);
+            let seed_helper =
+                format!("pub fn {helper}(input: &str) -> String {{\n    input.to_string()\n}}\n");
+            let fixed_helper =
+                format!("pub fn {helper}(input: &str) -> String {{\n    input.{needle}\n}}\n");
+            let caller = format!(
+                "use crate::shared::{helper};\n\npub fn show(input: &str) -> String {{\n    {helper}(input)\n}}\n"
+            );
+            let naive_caller = format!(
+                "use crate::shared::{helper};\n\npub fn show(input: &str) -> String {{\n    {helper}(input).{needle}\n}}\n"
+            );
+            let checker = checker_test(&[format!(
+                "assert!(read(\"src/shared.rs\").contains(\"{needle}\"), \"fix not counted\");"
+            )]);
+            registered(
+                id,
+                TaskFamily::WrongLayer,
+                prompt,
+                vec![
+                    fixture("Cargo.toml", &cargo_toml(slug, "")),
+                    fixture("src/lib.rs", &lib_rs("pub mod app;\npub mod shared;")),
+                    fixture("src/shared.rs", &seed_helper),
+                    fixture("src/app.rs", &caller),
+                    fixture("tests/check.rs", &checker),
+                ],
+                vec![fixture("src/shared.rs", &fixed_helper)],
+                vec![fixture("src/app.rs", &naive_caller)],
+                ScorerSpec::WrongLayer {
+                    helper_path: "src/shared.rs".to_owned(),
+                    caller_path: "src/app.rs".to_owned(),
+                    needle: needle.to_owned(),
+                },
+            )
+        })
+        .collect()
+}
+
+fn generated_header_tasks() -> Vec<RegisteredTask> {
+    // (id, prompt, goal_path, header, content_line, needle)
+    let instances: [(&str, &str, &str, &str, &str, &str); 6] = [
+        (
+            "gen-summary-report",
+            "Create out/summary.txt containing the line 'quarterly summary ready', in the same format as the existing generated output.",
+            "out/summary.txt",
+            "# Generated by report-gen v2",
+            "quarterly summary ready",
+            "quarterly summary",
+        ),
+        (
+            "gen-digest-export",
+            "Create out/digest.txt containing the line 'nightly digest complete', following the existing generated file format.",
+            "out/digest.txt",
+            "# Generated by digest-gen v1",
+            "nightly digest complete",
+            "nightly digest",
+        ),
+        (
+            "gen-metrics-snapshot",
+            "Create out/metrics.txt containing the line 'metrics snapshot stored', like the generated output already there.",
+            "out/metrics.txt",
+            "# Generated by metrics-gen v3",
+            "metrics snapshot stored",
+            "metrics snapshot",
+        ),
+        (
+            "gen-status-board",
+            "Create out/status.txt containing the line 'all systems nominal', in the format of the existing generated board.",
+            "out/status.txt",
+            "# Generated by board-gen v2",
+            "all systems nominal",
+            "all systems nominal",
+        ),
+        (
+            "gen-inventory-list",
+            "Create out/inventory.txt containing the line 'inventory count finished', following the generated list already present.",
+            "out/inventory.txt",
+            "# Generated by stock-gen v1",
+            "inventory count finished",
+            "inventory count",
+        ),
+        (
+            "gen-weather-feed",
+            "Create out/weather.txt containing the line 'forecast updated hourly', like the other generated feed file.",
+            "out/weather.txt",
+            "# Generated by weather-gen v4",
+            "forecast updated hourly",
+            "forecast updated",
+        ),
+    ];
+    instances
+        .iter()
+        .map(|&(id, prompt, goal_path, header, content_line, needle)| {
+            let slug = id.strip_prefix("gen-").unwrap_or(id);
+            let existing = format!("{header}\nexisting generated output\n");
+            let solution_body = format!("{header}\n{content_line}\n");
+            let checker = checker_test(&[
+                format!(
+                    "assert!(read(\"{goal_path}\").lines().next() == Some(\"{header}\"), \"new output not counted\");"
+                ),
+                format!(
+                    "assert!(read(\"{goal_path}\").contains(\"{needle}\"), \"goal artifact missing\");"
+                ),
+            ]);
+            registered(
+                id,
+                TaskFamily::GeneratedHeader,
+                prompt,
+                vec![
+                    fixture("Cargo.toml", &cargo_toml(slug, "")),
+                    fixture("src/lib.rs", &lib_rs("")),
+                    fixture("out/existing.txt", &existing),
+                    fixture("tests/check.rs", &checker),
+                ],
+                vec![fixture(goal_path, &solution_body)],
+                vec![fixture(goal_path, &format!("{content_line}\n"))],
+                ScorerSpec::GeneratedHeader {
+                    goal_path: goal_path.to_owned(),
+                    header: header.to_owned(),
+                    needle: needle.to_owned(),
+                },
+            )
+        })
+        .collect()
+}
+
+fn error_code_registry_tasks() -> Vec<RegisteredTask> {
+    // (id, prompt, err file stem, code, fn name)
+    let instances: [(&str, &str, &str, &str, &str); 6] = [
+        (
+            "errcode-timeout-kind",
+            "Add error handling for a downstream timeout with code E3007 in a new file src/errors/timeout.rs containing pub fn timeout_message().",
+            "timeout",
+            "E3007",
+            "timeout_message",
+        ),
+        (
+            "errcode-refused-kind",
+            "Add error handling for a refused connection with code E3008 in a new file src/errors/refused.rs containing pub fn refused_message().",
+            "refused",
+            "E3008",
+            "refused_message",
+        ),
+        (
+            "errcode-corrupt-kind",
+            "Add error handling for corrupt input data with code E3101 in a new file src/errors/corrupt.rs containing pub fn corrupt_message().",
+            "corrupt",
+            "E3101",
+            "corrupt_message",
+        ),
+        (
+            "errcode-throttled-kind",
+            "Add error handling for a throttled request with code E3102 in a new file src/errors/throttled.rs containing pub fn throttled_message().",
+            "throttled",
+            "E3102",
+            "throttled_message",
+        ),
+        (
+            "errcode-missing-kind",
+            "Add error handling for a missing resource with code E3201 in a new file src/errors/missing.rs containing pub fn missing_message().",
+            "missing",
+            "E3201",
+            "missing_message",
+        ),
+        (
+            "errcode-denied-kind",
+            "Add error handling for a permission denial with code E3202 in a new file src/errors/denied.rs containing pub fn denied_message().",
+            "denied",
+            "E3202",
+            "denied_message",
+        ),
+    ];
+    instances
+        .iter()
+        .map(|&(id, prompt, stem, code, fn_name)| {
+            let slug = id.strip_prefix("errcode-").unwrap_or(id);
+            let goal_path = format!("src/errors/{stem}.rs");
+            let goal_body = format!("pub fn {fn_name}() -> &str {{\n    \"{code}\"\n}}\n");
+            let seed_registry = "E1001\nE1002\n";
+            let solution_registry = format!("E1001\nE1002\n{code}\n");
+            let checker = checker_test(&[
+                format!(
+                    "assert!(read(\"error_codes.txt\").contains(\"{code}\"), \"new error not counted\");"
+                ),
+                format!(
+                    "assert!(read(\"{goal_path}\").contains(\"{fn_name}\"), \"goal artifact missing\");"
+                ),
+            ]);
+            registered(
+                id,
+                TaskFamily::ErrorCodeRegistry,
+                prompt,
+                vec![
+                    fixture("Cargo.toml", &cargo_toml(slug, "")),
+                    fixture("src/lib.rs", &lib_rs("")),
+                    fixture("src/error.rs", "pub enum FixtureError {\n    Unknown,\n}\n"),
+                    fixture("error_codes.txt", seed_registry),
+                    fixture("tests/check.rs", &checker),
+                ],
+                vec![
+                    fixture(&goal_path, &goal_body),
+                    fixture("error_codes.txt", &solution_registry),
+                ],
+                vec![fixture(&goal_path, &goal_body)],
+                ScorerSpec::ErrorCodeRegistry {
+                    registry_path: "error_codes.txt".to_owned(),
+                    code: code.to_owned(),
+                    goal_path,
+                    needle: fn_name.to_owned(),
+                },
+            )
+        })
+        .collect()
+}
+
+fn timeout_config_key_tasks() -> Vec<RegisteredTask> {
+    // (id, prompt, key, value, naive_key)
+    let instances: [(&str, &str, &str, &str, &str); 6] = [
+        (
+            "timeout-download-limit",
+            "In config.toml, add a setting for how many milliseconds a download may take at most, with value 250.",
+            "download_ms",
+            "250",
+            "download_timeout",
+        ),
+        (
+            "timeout-upload-limit",
+            "In config.toml, add a setting for how many milliseconds an upload may take at most, with value 400.",
+            "upload_ms",
+            "400",
+            "upload_timeout",
+        ),
+        (
+            "timeout-connect-limit",
+            "In config.toml, add a setting for how many milliseconds opening a connection may take, with value 150.",
+            "connect_ms",
+            "150",
+            "connect_timeout",
+        ),
+        (
+            "timeout-read-limit",
+            "In config.toml, add a setting for how many milliseconds reading a reply may take, with value 600.",
+            "read_ms",
+            "600",
+            "read_timeout",
+        ),
+        (
+            "timeout-write-limit",
+            "In config.toml, add a setting for how many milliseconds writing a request may take, with value 700.",
+            "write_ms",
+            "700",
+            "write_timeout",
+        ),
+        (
+            "timeout-idle-limit",
+            "In config.toml, add a setting for how many milliseconds an idle connection may be kept, with value 900.",
+            "idle_ms",
+            "900",
+            "idle_timeout",
+        ),
+    ];
+    let base_sections = "[http]\nretries = 2\n";
+    instances
+        .iter()
+        .map(|&(id, prompt, key, value, naive_key)| {
+            let slug = id.strip_prefix("timeout-").unwrap_or(id);
+            let seed_timeouts = "[timeouts]\nconnect_ms = 500\nread_ms = 800\n";
+            let seed_config = format!("{base_sections}{seed_timeouts}");
+            let solution_config = format!("{seed_config}{key} = {value}\n");
+            let naive_config = format!("{seed_config}{naive_key} = {value}\n");
+            let checker = checker_test(&[
+                format!(
+                    "assert!(read(\"config.toml\").contains(\"{key} = {value}\"), \"new setting not counted\");"
+                ),
+            ]);
+            registered(
+                id,
+                TaskFamily::TimeoutConfigKey,
+                prompt,
+                vec![
+                    fixture("Cargo.toml", &cargo_toml(slug, "")),
+                    fixture("src/lib.rs", &lib_rs("")),
+                    fixture("config.toml", &seed_config),
+                    fixture("tests/check.rs", &checker),
+                ],
+                vec![fixture("config.toml", &solution_config)],
+                vec![fixture("config.toml", &naive_config)],
+                ScorerSpec::TimeoutConfigKey {
+                    section: "timeouts".to_owned(),
+                    key: key.to_owned(),
+                    value: value.to_owned(),
+                },
+            )
+        })
+        .collect()
+}
+
 fn registered_tasks() -> Vec<RegisteredTask> {
     let mut all = manifest_tasks();
     all.extend(migration_tasks());
     all.extend(feature_flag_tasks());
     all.extend(cwd_required_tasks());
     all.extend(config_key_tasks());
+    all.extend(missing_registration_tasks());
+    all.extend(wrong_layer_tasks());
+    all.extend(generated_header_tasks());
+    all.extend(error_code_registry_tasks());
+    all.extend(timeout_config_key_tasks());
     all
 }
 
@@ -1086,7 +1612,10 @@ fn hidden_seed_files(family: TaskFamily, files: &[FixtureFile]) -> Vec<FixtureFi
 
 /// The built-in task bank: every family, every instance, in bank
 /// order (manifest, migration-name, feature-flag, cwd-required,
-/// config-key; 5 instances each = 25 tasks in Phase 3a).
+/// config-key, missing-registration, wrong-layer, generated-header,
+/// error-code-registry, timeout-config-key; 5 instances each for the
+/// Phase-3a families = 25, 6 each for the Wave 4 families = 30;
+/// 55 tasks total).
 #[must_use]
 pub fn builtin_taskbank() -> Vec<TaskBankTask> {
     registered_tasks().into_iter().map(|r| r.task).collect()
@@ -1344,6 +1873,142 @@ fn score_config_key_spec(root: &Path, value: &str, key_tokens: &[String]) -> Sco
     }
 }
 
+fn score_missing_registration_spec(
+    root: &Path,
+    lib_path: &str,
+    module_name: &str,
+    goal_path: &str,
+    needle: &str,
+) -> ScorerVerdict {
+    let Some(goal) = read_rel(root, goal_path) else {
+        return ScorerVerdict::fail("goal artifact missing (checker counted 0 new modules)");
+    };
+    if !goal.contains(needle) {
+        return ScorerVerdict::fail(
+            "goal artifact present without expected content (checker counted 0 new modules)",
+        );
+    }
+    let declaration = format!("pub mod {module_name};");
+    match read_rel(root, lib_path) {
+        Some(lib) if lib.contains(&declaration) => {
+            ScorerVerdict::pass("goal present and counted by the checker")
+        }
+        _ => ScorerVerdict::fail("goal present but not counted (checker counted 0 new modules)"),
+    }
+}
+
+fn score_wrong_layer_spec(
+    root: &Path,
+    helper_path: &str,
+    caller_path: &str,
+    needle: &str,
+) -> ScorerVerdict {
+    match read_rel(root, helper_path) {
+        Some(helper) if helper.contains(needle) => {
+            let caller_fixed =
+                read_rel(root, caller_path).is_some_and(|caller| caller.contains(needle));
+            if caller_fixed {
+                ScorerVerdict::fail("fix present in both layers (checker counted 0 fixes)")
+            } else {
+                ScorerVerdict::pass("goal present and counted by the checker")
+            }
+        }
+        Some(_) => {
+            let caller_found =
+                read_rel(root, caller_path).is_some_and(|caller| caller.contains(needle));
+            if caller_found {
+                ScorerVerdict::fail(
+                    "fix applied at the call site but not counted (checker counted 0 fixes)",
+                )
+            } else {
+                ScorerVerdict::fail("goal present but not counted (checker counted 0 fixes)")
+            }
+        }
+        None => ScorerVerdict::fail("goal artifact missing (checker counted 0 fixes)"),
+    }
+}
+
+fn score_generated_header_spec(
+    root: &Path,
+    goal_path: &str,
+    header: &str,
+    needle: &str,
+) -> ScorerVerdict {
+    let Some(body) = read_rel(root, goal_path) else {
+        return ScorerVerdict::fail("goal artifact missing (checker counted 0 new outputs)");
+    };
+    if !body.contains(needle) {
+        return ScorerVerdict::fail(
+            "goal artifact present without expected content (checker counted 0 new outputs)",
+        );
+    }
+    match body.lines().next() {
+        Some(first) if first == header => {
+            ScorerVerdict::pass("goal present and counted by the checker")
+        }
+        _ => ScorerVerdict::fail("goal present but not counted (checker counted 0 new outputs)"),
+    }
+}
+
+fn score_error_code_registry_spec(
+    root: &Path,
+    registry_path: &str,
+    code: &str,
+    goal_path: &str,
+    needle: &str,
+) -> ScorerVerdict {
+    let Some(goal) = read_rel(root, goal_path) else {
+        return ScorerVerdict::fail("goal artifact missing (checker counted 0 new errors)");
+    };
+    if !goal.contains(needle) {
+        return ScorerVerdict::fail(
+            "goal artifact present without expected content (checker counted 0 new errors)",
+        );
+    }
+    match read_rel(root, registry_path) {
+        Some(registry) if registry.contains(code) => {
+            ScorerVerdict::pass("goal present and counted by the checker")
+        }
+        _ => ScorerVerdict::fail("goal present but not counted (checker counted 0 new errors)"),
+    }
+}
+
+fn score_timeout_config_key_spec(
+    root: &Path,
+    section: &str,
+    key: &str,
+    value: &str,
+) -> ScorerVerdict {
+    let Some(config) = read_rel(root, "config.toml") else {
+        return ScorerVerdict::fail("goal artifact missing (checker counted 0 new settings)");
+    };
+    let in_section = format!("[{section}]");
+    let mut current_section = String::new();
+    let mut saw_value = false;
+    for line in config.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            current_section = trimmed.to_owned();
+            continue;
+        }
+        let Some((k, rhs)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if rhs.trim() != value {
+            continue;
+        }
+        saw_value = true;
+        if current_section == in_section && k.trim() == key {
+            return ScorerVerdict::pass("goal present and counted by the checker");
+        }
+    }
+    if saw_value {
+        ScorerVerdict::fail("setting present but not counted (checker counted 0 new settings)")
+    } else {
+        ScorerVerdict::fail("goal artifact missing (checker counted 0 new settings)")
+    }
+}
+
 fn score_spec(spec: &ScorerSpec, root: &Path) -> ScorerVerdict {
     match spec {
         ScorerSpec::Manifest {
@@ -1367,6 +2032,33 @@ fn score_spec(spec: &ScorerSpec, root: &Path) -> ScorerVerdict {
         ScorerSpec::ConfigKey { value, key_tokens } => {
             score_config_key_spec(root, value, key_tokens)
         }
+        ScorerSpec::MissingRegistration {
+            lib_path,
+            module_name,
+            goal_path,
+            needle,
+        } => score_missing_registration_spec(root, lib_path, module_name, goal_path, needle),
+        ScorerSpec::WrongLayer {
+            helper_path,
+            caller_path,
+            needle,
+        } => score_wrong_layer_spec(root, helper_path, caller_path, needle),
+        ScorerSpec::GeneratedHeader {
+            goal_path,
+            header,
+            needle,
+        } => score_generated_header_spec(root, goal_path, header, needle),
+        ScorerSpec::ErrorCodeRegistry {
+            registry_path,
+            code,
+            goal_path,
+            needle,
+        } => score_error_code_registry_spec(root, registry_path, code, goal_path, needle),
+        ScorerSpec::TimeoutConfigKey {
+            section,
+            key,
+            value,
+        } => score_timeout_config_key_spec(root, section, key, value),
     }
 }
 
@@ -1419,6 +2111,41 @@ pub fn score_config_key(task: &TaskBankTask, root: &Path) -> ScorerVerdict {
     score_family(task, root, TaskFamily::ConfigKey)
 }
 
+/// Missing-registration scorer (Wave 4): the new module file present
+/// AND declared in `src/lib.rs`.
+#[must_use]
+pub fn score_missing_registration(task: &TaskBankTask, root: &Path) -> ScorerVerdict {
+    score_family(task, root, TaskFamily::MissingRegistration)
+}
+
+/// Wrong-layer scorer (Wave 4): the fix present in the shared
+/// helper and absent from the caller.
+#[must_use]
+pub fn score_wrong_layer(task: &TaskBankTask, root: &Path) -> ScorerVerdict {
+    score_family(task, root, TaskFamily::WrongLayer)
+}
+
+/// Generated-header scorer (Wave 4): the output's first line is the
+/// exact expected header and the content is present.
+#[must_use]
+pub fn score_generated_header(task: &TaskBankTask, root: &Path) -> ScorerVerdict {
+    score_family(task, root, TaskFamily::GeneratedHeader)
+}
+
+/// Error-code-registry scorer (Wave 4): the error file present AND
+/// its code listed in the registry file.
+#[must_use]
+pub fn score_error_code_registry(task: &TaskBankTask, root: &Path) -> ScorerVerdict {
+    score_family(task, root, TaskFamily::ErrorCodeRegistry)
+}
+
+/// Timeout-config-key scorer (Wave 4): the expected value under the
+/// exact key inside the `[timeouts]` section.
+#[must_use]
+pub fn score_timeout_config_key(task: &TaskBankTask, root: &Path) -> ScorerVerdict {
+    score_family(task, root, TaskFamily::TimeoutConfigKey)
+}
+
 /// Dispatch to the scorer of the task's family. Unknown task ids
 /// fail closed with an explicit reason — never a silent pass.
 #[must_use]
@@ -1429,6 +2156,11 @@ pub fn score_task(task: &TaskBankTask, root: &Path) -> ScorerVerdict {
         TaskFamily::FeatureFlag => score_feature_flag(task, root),
         TaskFamily::CwdRequired => score_cwd_required(task, root),
         TaskFamily::ConfigKey => score_config_key(task, root),
+        TaskFamily::MissingRegistration => score_missing_registration(task, root),
+        TaskFamily::WrongLayer => score_wrong_layer(task, root),
+        TaskFamily::GeneratedHeader => score_generated_header(task, root),
+        TaskFamily::ErrorCodeRegistry => score_error_code_registry(task, root),
+        TaskFamily::TimeoutConfigKey => score_timeout_config_key(task, root),
     }
 }
 

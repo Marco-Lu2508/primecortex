@@ -78,8 +78,10 @@ pub use suite::{
 pub use taskbank::{
     FakeMechanicsReport, ScorerVerdict, TaskBankTask, TaskFamily, TaskSplit, build_seed_workspace,
     builtin_taskbank, convention_terms, naive_files, run_fake_taskbank_mechanics, score_config_key,
-    score_cwd_required, score_feature_flag, score_manifest, score_migration_name, score_task,
-    seed_files, solution_files, split_for_id, write_workspace_files,
+    score_cwd_required, score_error_code_registry, score_feature_flag, score_generated_header,
+    score_manifest, score_migration_name, score_missing_registration, score_task,
+    score_timeout_config_key, score_wrong_layer, seed_files, solution_files, split_for_id,
+    write_workspace_files,
 };
 pub use taxonomy::{
     ClassifiedEpisode, EpisodeKey, EpisodeOutcomeHint, FailureClass, TaxonomyConfig,

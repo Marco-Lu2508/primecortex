@@ -194,40 +194,66 @@ pub(super) fn paths_from_json_value(value: &serde_json::Value, cwd: &str, out: &
     }
 }
 
+/// The success/failure pool pair for `task`, when both sides exist
+/// (Wave 4: shared by the template-insight writer and the pair-
+/// distillation wiring in `agent::outcome`).
+pub(super) fn expel_pair_entries(
+    store: &primecortex_memory::MemoryStore,
+    task: &str,
+) -> Option<(
+    primecortex_types::MemoryEntry,
+    primecortex_types::MemoryEntry,
+)> {
+    let mut query = primecortex_memory::RecallQuery::at("", chrono::Utc::now().timestamp());
+    query.tags = vec![format!("expel:{task}")];
+    let hits = store.recall_scored(&query, 100).ok()?;
+    let success = hits.iter().find(|h| {
+        h.entry
+            .tags
+            .iter()
+            .any(|t| t == primecortex_memory::expel::POOL_SUCCESS_TAG)
+    })?;
+    let failure = hits.iter().find(|h| {
+        h.entry
+            .tags
+            .iter()
+            .any(|t| t == primecortex_memory::expel::POOL_FAILURE_TAG)
+    })?;
+    Some((success.entry.clone(), failure.entry.clone()))
+}
+
 /// When the pool for `task` holds both a success and a failure
 /// entry, persist ONE deterministic insight via
 /// `apply_insight_op(Add)` — unless an identical insight already
 /// exists in the store (dedup by normalized text). Best effort:
 /// every error is swallowed (learning, not control flow); no
 /// provider call happens on this path.
+///
+/// Wave 4 template gate: the deterministic template text must pass
+/// [`primecortex_memory::lessons::check_lesson_specificity`] or the
+/// `Add` is skipped (debug-logged) — template paths never create
+/// injectable content; injectable lessons come from pair
+/// distillation (`agent::lessons::distill`) instead.
 pub(super) fn maybe_add_expel_insight(store: &primecortex_memory::MemoryStore, task: &str) {
-    let mut query = primecortex_memory::RecallQuery::at("", chrono::Utc::now().timestamp());
-    query.tags = vec![format!("expel:{task}")];
-    let Ok(hits) = store.recall_scored(&query, 100) else {
-        return;
-    };
-    let success = hits.iter().find(|h| {
-        h.entry
-            .tags
-            .iter()
-            .any(|t| t == primecortex_memory::expel::POOL_SUCCESS_TAG)
-    });
-    let failure = hits.iter().find(|h| {
-        h.entry
-            .tags
-            .iter()
-            .any(|t| t == primecortex_memory::expel::POOL_FAILURE_TAG)
-    });
-    let (Some(success), Some(failure)) = (success, failure) else {
+    let Some((success, failure)) = expel_pair_entries(store, task) else {
         return;
     };
     let clip = |s: &str| -> String { s.chars().take(200).collect() };
     let text = format!(
         "Insight for {task}: the successful run ({}) differed from the failed run ({}); \
          prefer the successful move and avoid the failed one.",
-        clip(&success.entry.text),
-        clip(&failure.entry.text)
+        clip(&success.text),
+        clip(&failure.text)
     );
+    let verdict = primecortex_memory::lessons::check_lesson_specificity(&text, "", None);
+    if !verdict.passed {
+        eprintln!(
+            "primecortex: DEBUG expel template insight skipped for {task} \
+             (specificity: {})",
+            verdict.reason
+        );
+        return;
+    }
     let norm = primecortex_memory::normalize_text(&text);
     if let Ok(existing) = store.recall(&text, 10)
         && existing.iter().any(|e| {
@@ -249,7 +275,7 @@ pub(super) fn maybe_add_expel_insight(store: &primecortex_memory::MemoryStore, t
         // stays slug-free, retrievable by state (and by its text).
         if let Ok(Some(mut entry)) = store.get(&insight_id) {
             let mut tags = entry.tags.clone();
-            for tag in success.entry.tags.iter().chain(failure.entry.tags.iter()) {
+            for tag in success.tags.iter().chain(failure.tags.iter()) {
                 if tag.to_lowercase().starts_with("sig-")
                     && !tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
                 {

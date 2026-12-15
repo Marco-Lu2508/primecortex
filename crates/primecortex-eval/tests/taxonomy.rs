@@ -17,6 +17,7 @@ fn tool(name: &str, is_error: bool) -> ToolTraceFact {
         is_error,
         bytes_returned: 10,
         command: String::new(),
+        target_path: String::new(),
     }
 }
 

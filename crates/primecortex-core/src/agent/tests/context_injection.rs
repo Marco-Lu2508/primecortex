@@ -937,3 +937,304 @@ async fn context_files_are_frozen_per_session_until_reload_or_new_session() {
     );
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+/// Wave 4 item 11 rig: seed one reflection with an explicit trigger
+/// and timestamp (list ordering is created_at desc, id desc).
+fn seed_reflection_at(
+    store: &crate::session_store::SessionStore,
+    session: &str,
+    trigger: crate::reflect::ReflectionTrigger,
+    text: &str,
+    created_at: i64,
+) {
+    store
+        .add_reflection(&crate::reflect::Reflection {
+            session_id: session.to_owned(),
+            trigger,
+            text: text.to_owned(),
+            evidence_ids: Vec::new(),
+            created_at,
+        })
+        .expect("seed reflection");
+}
+
+/// Text-only provider capturing every request blob (system +
+/// messages), for reflection-injection prompt assertions.
+struct BlobCap {
+    captured: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl Provider for BlobCap {
+    fn slug(&self) -> &str {
+        "blob-cap"
+    }
+    fn default_model(&self) -> &str {
+        "blob-cap-model"
+    }
+    async fn stream(
+        &self,
+        req: CompletionRequest,
+    ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>> {
+        let mut blob = req.system.clone();
+        for m in &req.messages {
+            blob.push_str(&m.plain_text());
+        }
+        if let Ok(mut g) = self.captured.lock() {
+            g.push(blob);
+        }
+        let events = vec![
+            Ok(ProviderEvent::TextDelta("ok".to_owned())),
+            Ok(ProviderEvent::Done {
+                finish_reason: "stop".to_owned(),
+                prompt_tokens: Some(1),
+                completion_tokens: Some(1),
+            }),
+        ];
+        Ok(Box::pin(futures::stream::iter(events)))
+    }
+}
+
+fn reflection_rows(
+    store: &crate::session_store::SessionStore,
+    session: &str,
+) -> Vec<crate::session_store::TurnInjection> {
+    store
+        .turn_injections(session)
+        .expect("read injections")
+        .into_iter()
+        .filter(|r| r.kind == "reflection")
+        .collect()
+}
+
+#[tokio::test]
+async fn reflection_dose_one_newest_eligible_and_row_logged() {
+    // Wave 4 item 11: at most 1 reflection per turn (the newest
+    // eligible one), logged as an included injection row.
+    let store =
+        Arc::new(crate::session_store::SessionStore::in_memory().expect("reflection store"));
+    for (marker, at) in [("REFL-OLD", 100), ("REFL-MID", 200), ("REFL-NEWEST", 300)] {
+        seed_reflection_at(
+            &store,
+            "s-refl-dose",
+            crate::reflect::ReflectionTrigger::TurnOutcome { outcome: "failure" },
+            marker,
+            at,
+        );
+    }
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cfg = AgentConfig {
+        reflections: Some(Arc::clone(&store)),
+        ..AgentConfig::default()
+    };
+    let agent = Agent::new(
+        Arc::new(BlobCap {
+            captured: Arc::clone(&captured),
+        }),
+        registry(),
+        cfg,
+    );
+    let ctx = ToolContext {
+        cwd: "/tmp".into(),
+        session_id: "s-refl-dose".into(),
+    };
+    let mut history = Vec::new();
+    agent
+        .run_turn(&mut history, "hello", &ctx)
+        .await
+        .expect("turn");
+    let seen = captured.lock().expect("captured").clone();
+    let blob = seen.join("\n");
+    assert!(blob.contains("REFL-NEWEST"), "newest renders: {blob}");
+    assert!(
+        !blob.contains("REFL-MID"),
+        "dose 1: mid not rendered: {blob}"
+    );
+    assert!(
+        !blob.contains("REFL-OLD"),
+        "dose 1: old not rendered: {blob}"
+    );
+    let rows = reflection_rows(&store, "s-refl-dose");
+    assert_eq!(rows.len(), 1, "exactly one reflection row: {rows:?}");
+    assert!(rows[0].included, "picked reflection included: {rows:?}");
+}
+
+#[tokio::test]
+async fn unverified_reflection_shadow_logged_eligible_older_renders() {
+    // Wave 4 item 11: a Manual (unverified-trigger) reflection is
+    // never injected and logs a shadow row; the newest ELIGIBLE
+    // reflection below it renders instead.
+    let store =
+        Arc::new(crate::session_store::SessionStore::in_memory().expect("reflection store"));
+    seed_reflection_at(
+        &store,
+        "s-refl-shadow",
+        crate::reflect::ReflectionTrigger::TurnOutcome { outcome: "failure" },
+        "REFL-ELIGIBLE-OLDER",
+        100,
+    );
+    seed_reflection_at(
+        &store,
+        "s-refl-shadow",
+        crate::reflect::ReflectionTrigger::Manual,
+        "REFL-UNVERIFIED-NEWER",
+        200,
+    );
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cfg = AgentConfig {
+        reflections: Some(Arc::clone(&store)),
+        ..AgentConfig::default()
+    };
+    let agent = Agent::new(
+        Arc::new(BlobCap {
+            captured: Arc::clone(&captured),
+        }),
+        registry(),
+        cfg,
+    );
+    let ctx = ToolContext {
+        cwd: "/tmp".into(),
+        session_id: "s-refl-shadow".into(),
+    };
+    let mut history = Vec::new();
+    agent
+        .run_turn(&mut history, "hello", &ctx)
+        .await
+        .expect("turn");
+    let blob = captured.lock().expect("captured").join("\n");
+    assert!(
+        blob.contains("REFL-ELIGIBLE-OLDER"),
+        "eligible older renders: {blob}"
+    );
+    assert!(
+        !blob.contains("REFL-UNVERIFIED-NEWER"),
+        "unverified never renders: {blob}"
+    );
+    let rows = reflection_rows(&store, "s-refl-shadow");
+    assert!(
+        rows.iter()
+            .any(|r| !r.included && r.provenance == "store:shadow"),
+        "unverified logs a shadow row: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|r| r.included),
+        "eligible pick logs an included row: {rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn reflection_not_injected_when_learning_off() {
+    // Wave 4 item 11: learning disabled (lesson-store mode Off) ->
+    // nothing injected even with a store attached and an eligible
+    // reflection waiting.
+    let store =
+        Arc::new(crate::session_store::SessionStore::in_memory().expect("reflection store"));
+    seed_reflection_at(
+        &store,
+        "s-refl-off",
+        crate::reflect::ReflectionTrigger::TurnOutcome { outcome: "failure" },
+        "REFL-SHOULD-NOT-RENDER",
+        100,
+    );
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cfg = AgentConfig {
+        reflections: Some(Arc::clone(&store)),
+        lesson_store_mode: LessonStoreMode::Off,
+        ..AgentConfig::default()
+    };
+    let agent = Agent::new(
+        Arc::new(BlobCap {
+            captured: Arc::clone(&captured),
+        }),
+        registry(),
+        cfg,
+    );
+    let ctx = ToolContext {
+        cwd: "/tmp".into(),
+        session_id: "s-refl-off".into(),
+    };
+    let mut history = Vec::new();
+    agent
+        .run_turn(&mut history, "hello", &ctx)
+        .await
+        .expect("turn");
+    let blob = captured.lock().expect("captured").join("\n");
+    assert!(
+        !blob.contains("REFL-SHOULD-NOT-RENDER"),
+        "learning off injects nothing: {blob}"
+    );
+    assert!(
+        reflection_rows(&store, "s-refl-off")
+            .iter()
+            .all(|r| !r.included),
+        "no included reflection rows when off"
+    );
+}
+
+#[tokio::test]
+async fn oversized_reflection_budget_dropped_lesson_still_renders() {
+    // Wave 4 item 11 + dedicated budget: an eligible reflection
+    // whose line alone exceeds the 1,200-char lesson budget logs
+    // `store:budget` and does not render; the budget stays intact
+    // for the lesson injected mid-turn (shared budget, lessons not
+    // starved by the dropped reflection).
+    let store = Arc::new(crate::session_store::SessionStore::in_memory().expect("session store"));
+    seed_reflection_at(
+        &store,
+        "s-refl-budget",
+        crate::reflect::ReflectionTrigger::TurnOutcome { outcome: "failure" },
+        &"r".repeat(1_300),
+        100,
+    );
+    let memory = Arc::new(Mutex::new(
+        primecortex_memory::MemoryStore::in_memory().expect("memory"),
+    ));
+    let dir = temp_dir("refl-budget");
+    std::fs::create_dir_all(dir.join("crates/foo")).expect("fixture dirs");
+    std::fs::write(dir.join("crates/foo/widget.rs"), "widget body").expect("fixture");
+    seed_lesson(
+        &memory,
+        "BUDGETSHARE verify widget_check_symbol in crates/foo/widget.rs",
+        "crates/foo/**",
+        primecortex_memory::LessonTrigger::FirstTouch,
+        None,
+        true,
+    );
+    let cfg = AgentConfig {
+        reflections: Some(Arc::clone(&store)),
+        profile_store: Some(Arc::clone(&memory)),
+        ..AgentConfig::default()
+    };
+    let agent = Agent::new(
+        Arc::new(round_scripted(vec![
+            Some(call_req(
+                "c1",
+                "fs.read",
+                serde_json::json!({ "path": "crates/foo/widget.rs" }),
+            )),
+            None,
+        ])),
+        registry(),
+        cfg,
+    );
+    let ctx = ToolContext {
+        cwd: dir.to_string_lossy().into_owned(),
+        session_id: "s-refl-budget".into(),
+    };
+    let mut history = Vec::new();
+    agent
+        .run_turn(&mut history, "inspect", &ctx)
+        .await
+        .expect("turn");
+    let rows = reflection_rows(&store, "s-refl-budget");
+    assert!(
+        rows.iter()
+            .any(|r| !r.included && r.provenance == "store:budget"),
+        "oversized reflection budget-dropped: {rows:?}"
+    );
+    let all_rows = store.turn_injections("s-refl-budget").expect("rows");
+    assert!(
+        all_rows.iter().any(|r| r.kind == "lesson" && r.included),
+        "lesson still renders from the intact dedicated budget: {all_rows:?}"
+    );
+}

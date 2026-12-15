@@ -57,8 +57,32 @@
 //! suggests ≤ ½ randomized) is the caller's decision via
 //! [`ScopeOptions`]. Probation graduates inside
 //! [`MemoryStore::record_injection`] once the lesson has at least
-//! `LESSON_PROBATION_MIN_INJECTIONS` injections with strictly positive
-//! attribution (`helpful > harmful`).
+//! `LESSON_PROBATION_MIN_INJECTIONS` (20) injections with
+//! `helpful > harmful` and `helpful >= 1` (Wave 4 learning v2).
+//!
+//! ## Write-gate specificity (Wave 4 learning v2)
+//!
+//! [`MemoryStore::upsert_lesson`] additionally refuses a non-`force`
+//! lesson whose text fails [`check_lesson_specificity`] (concrete
+//! mechanism tokens required — template boilerplate never becomes an
+//! injectable lesson). `force` lessons (placebo/oracle seeding paths)
+//! are exempt from this gate; the exemption is part of the snapshot
+//! inputs' contract documented on [`lesson_content_hash`] (`force`
+//! itself rides the content hash, so exempt lessons stay hash-visible
+//! and pilot config hashes stay comparable).
+//!
+//! ## Quarantine + shadow evidence (Wave 4 learning v2)
+//!
+//! The first verified harmful attribution (`followed && !task_passed`)
+//! on a `verified_outcome` lesson sets `quarantined = true`:
+//! quarantined lessons are excluded from
+//! [`MemoryStore::lessons_for_scope`]/[`MemoryStore::lessons_for_error`]
+//! (force lessons exempt, as with every other retrieval filter) and
+//! are pruned by the unchanged [`MemoryStore::prune_lessons_at`] rule.
+//! `quarantined` rides [`lesson_store_snapshot_hash`] next to
+//! `probation`, so hashes change honestly. `shadow_eligible` counts
+//! would-be injections logged as shadow rows (see
+//! [`MemoryStore::record_lesson_shadow`]).
 //!
 //! ## Force (pc24 forced placebo)
 //!
@@ -108,8 +132,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Injections a lesson needs before negative attribution can prune it
 /// (Q6.7: auto-delete on negative attribution from n ≥ 10).
 pub const LESSON_PRUNE_MIN_INJECTIONS: i64 = 10;
-/// Injections (with positive attribution) needed to leave probation.
-pub const LESSON_PROBATION_MIN_INJECTIONS: i64 = 10;
+/// Injections needed (with `helpful > harmful` and `helpful >= 1`) to
+/// leave probation (Wave 4 learning v2 tightened this from 10: a
+/// lesson must survive 20 attributed injections before it graduates;
+/// pruning keeps [`LESSON_PRUNE_MIN_INJECTIONS`] semantics).
+pub const LESSON_PROBATION_MIN_INJECTIONS: i64 = 20;
 /// A never-injected lesson is pruned once it has been unused this long
 /// (90 days): probation lessons nobody ever injected must not
 /// accumulate without bound.
@@ -304,7 +331,12 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// and a counter move are distinguishable in the snapshot inputs.
 /// `force` IS content (pc24): flipping it changes the hash, so a
 /// forced-placebo store can never hash-equal the same lessons
-/// unforced — the pilot config hash distinguishes the arms.
+/// unforced — the pilot config hash distinguishes the arms. Force
+/// lessons are also exempt from the Wave 4 specificity write gate in
+/// [`MemoryStore::upsert_lesson`]; that exemption changes no hash
+/// field (this fn's inputs are unchanged) and is counted here: an
+/// exempt lesson is visible in the snapshot exactly through its
+/// `force=true` content bit.
 #[must_use]
 pub fn lesson_content_hash(lesson: &Lesson) -> String {
     let canonical = serde_json::json!({
@@ -323,7 +355,8 @@ pub fn lesson_content_hash(lesson: &Lesson) -> String {
 /// Store snapshot hash (Opus Runde 3, Punkt 5 — freeze + assert
 /// identity): SHA-256 (hex) over the canonical JSON of the lessons
 /// sorted by `id`, each row carrying `(id, content_hash, counters,
-/// probation)` — see [`lesson_content_hash`] for the content part.
+/// probation, quarantined)` — see [`lesson_content_hash`] for the
+/// content part.
 /// Deterministic: the same lessons in any input order give the same
 /// hash, and equal stores in two processes give equal hashes (no
 /// timestamps, no map iteration order). Any content edit, counter
@@ -344,6 +377,7 @@ pub fn lesson_store_snapshot_hash(lessons: &[Lesson]) -> String {
                 "harmful": l.harmful,
                 "injections": l.injections,
                 "probation": l.probation,
+                "quarantined": l.quarantined,
             })
         })
         .collect();
@@ -461,6 +495,22 @@ pub struct Lesson {
     /// global injection budget.
     #[serde(default)]
     pub force: bool,
+    /// Quarantine flag (Wave 4 learning v2): set on the first verified
+    /// harmful attribution for `verified_outcome` lessons; quarantined
+    /// lessons are excluded from retrieval (force lessons exempt).
+    /// Store-owned like `probation` (forced `false` on insert,
+    /// preserved on replace); `#[serde(default)]` keeps pre-v2
+    /// serialized lessons deserializing as `false`. Rides
+    /// [`lesson_store_snapshot_hash`] next to `probation`.
+    #[serde(default)]
+    pub quarantined: bool,
+    /// Shadow-evidence counter (Wave 4 learning v2): incremented via
+    /// [`MemoryStore::record_lesson_shadow`] when a would-be injection
+    /// of this lesson is logged as a shadow row. Store-owned (starts
+    /// at 0, preserved on replace); `#[serde(default)]` = 0 for
+    /// pre-v2 serialized lessons.
+    #[serde(default)]
+    pub shadow_eligible: i64,
     /// Unix seconds the lesson entered the store (preserved on replace).
     pub created_at: i64,
     /// Unix seconds of last injection (insert time until first use).
@@ -486,6 +536,8 @@ impl Lesson {
             injections: 0,
             probation: true,
             force: false,
+            quarantined: false,
+            shadow_eligible: 0,
             created_at,
             last_used_at: created_at,
         }
@@ -685,7 +737,13 @@ impl MemoryStore {
     /// segment, whole-episode `verified_outcome` still `false`) is
     /// admitted through that flag instead — the whole-episode gate
     /// itself is unchanged (see module docs "Sub-trajectories").
-    /// Empty text is rejected the same way.
+    /// Empty text is rejected the same way. Wave 4 learning v2
+    /// specificity gate: a non-`force` lesson whose text fails
+    /// [`check_lesson_specificity`] is refused with
+    /// [`PrimeCortexError::InvalidInput`] naming the verdict reason
+    /// (template boilerplate never becomes injectable); `force`
+    /// lessons (placebo/oracle seeding paths) stay exempt — see
+    /// [`lesson_content_hash`] docs.
     ///
     /// Store-owned fields (see module docs): insert forces counters to
     /// zero and `probation = true`; replace by id preserves counters,
@@ -716,6 +774,16 @@ impl MemoryStore {
             .as_deref()
             .map(normalize_error_string)
             .filter(|s| !s.is_empty());
+        if !lesson.force {
+            let verdict =
+                check_lesson_specificity(&lesson.text, &scope_glob, error_signature.as_deref());
+            if !verdict.passed {
+                return Err(PrimeCortexError::InvalidInput(format!(
+                    "lesson refused: specificity check failed ({})",
+                    verdict.reason
+                )));
+            }
+        }
         let id = if lesson.id.trim().is_empty() {
             generate_lesson_id(&lesson.text)
         } else {
@@ -743,6 +811,8 @@ impl MemoryStore {
                         injections: existing.injections,
                         probation: existing.probation,
                         force: lesson.force,
+                        quarantined: existing.quarantined,
+                        shadow_eligible: existing.shadow_eligible,
                         created_at: existing.created_at,
                         last_used_at: new_last_used,
                     }
@@ -779,6 +849,8 @@ impl MemoryStore {
                         injections: 0,
                         probation: true,
                         force: lesson.force,
+                        quarantined: false,
+                        shadow_eligible: 0,
                         created_at: created_eff,
                         last_used_at: last_used,
                     }
@@ -825,11 +897,13 @@ impl MemoryStore {
     /// lessons only every other time) without a second query.
     /// `force` lessons bypass both the scope match and the probation
     /// filter (pc24, module docs "Force"); the limit still caps the
-    /// ranked result, force lessons included.
+    /// ranked result, force lessons included. Quarantined lessons
+    /// (Wave 4) are excluded here too — force lessons exempt.
     pub fn lessons_for_scope_opts(&self, path: &str, opts: &ScopeOptions) -> Result<Vec<Lesson>> {
         let now = chrono::Utc::now().timestamp();
         let mut matched: Vec<Lesson> = load_all_lessons(self)?
             .into_iter()
+            .filter(|l| l.force || !l.quarantined)
             .filter(|l| l.force || scope_matches(&l.scope_glob, path))
             .filter(|l| l.force || opts.include_probation || !l.probation)
             .collect();
@@ -866,7 +940,8 @@ impl MemoryStore {
     /// matches, ranks in its match tier as usual). Scope/trigger are
     /// not filtered here (the caller combines this with scope and
     /// trigger policy), and an empty normalized query matches
-    /// nothing — force lessons included.
+    /// nothing — force lessons included. Quarantined lessons are
+    /// excluded (Wave 4; force lessons exempt, as in scope retrieval).
     pub fn lessons_for_error(&self, signature: &str) -> Result<Vec<Lesson>> {
         let query = normalize_error_string(signature);
         let Some(query) = (!query.is_empty()).then_some(query) else {
@@ -876,6 +951,9 @@ impl MemoryStore {
         let query_tokens = error_tokens(&query);
         let mut hits: Vec<(u8, f64, Lesson)> = Vec::new();
         for lesson in load_all_lessons(self)? {
+            if lesson.quarantined && !lesson.force {
+                continue;
+            }
             let Some(stored) = &lesson.error_signature else {
                 if lesson.force {
                     hits.push((2, 0.0, lesson));
@@ -914,9 +992,12 @@ impl MemoryStore {
     /// - `helpful += 1` iff `followed && task_passed`;
     /// - `harmful += 1` iff `followed && !task_passed` (an
     ///   injected-but-not-followed lesson is the control arm and
-    ///   counts neither way — see module docs);
+    ///   counts neither way — see module docs); the first verified
+    ///   harmful on a `verified_outcome` lesson also sets
+    ///   `quarantined = true` (Wave 4);
     /// - probation graduates when the new injection count reaches
-    ///   [`LESSON_PROBATION_MIN_INJECTIONS`] with `helpful > harmful`.
+    ///   [`LESSON_PROBATION_MIN_INJECTIONS`] (20) with
+    ///   `helpful > harmful` and `helpful >= 1` (Wave 4).
     ///
     /// Returns the updated lesson. Unknown ids are an honest
     /// [`PrimeCortexError::NotFound`] and change nothing.
@@ -937,10 +1018,14 @@ impl MemoryStore {
                 .map_err(|e| PrimeCortexError::Storage(format!("lesson decode: {e}")))?;
             current.helpful += i64::from(followed && task_passed);
             current.harmful += i64::from(followed && !task_passed);
+            if followed && !task_passed && current.provenance.verified_outcome {
+                current.quarantined = true;
+            }
             current.injections += 1;
             if current.probation
                 && current.injections >= LESSON_PROBATION_MIN_INJECTIONS
                 && current.helpful > current.harmful
+                && current.helpful >= 1
             {
                 current.probation = false;
             }
@@ -964,6 +1049,28 @@ impl MemoryStore {
     pub fn record_injection_frozen(&self, lesson_id: &str) -> Result<Lesson> {
         self.get_lesson(lesson_id)?
             .ok_or_else(|| PrimeCortexError::NotFound(format!("lesson not found: {lesson_id}")))
+    }
+
+    /// Record one shadow-evidence hit for a lesson (Wave 4): the core
+    /// injection path calls this when a would-be injection of the
+    /// lesson is logged as a shadow row (`store:shadow` holdout rows
+    /// and probation-withheld shadow rows), best-effort like other
+    /// learning writes. One transaction increments
+    /// `shadow_eligible` by 1; a missing lesson id is a no-op (the
+    /// shadow row was already logged against a since-deleted lesson —
+    /// never an error on the injection path).
+    pub fn record_lesson_shadow(&self, lesson_id: &str) -> Result<()> {
+        write_tx(self.db_handle(), |tx| {
+            let Some(bytes) = tx.get(T_LESSONS, &entry_key(lesson_id)).map_err(db_err)? else {
+                return Ok(());
+            };
+            let mut current: Lesson = serde_json::from_slice(&bytes)
+                .map_err(|e| PrimeCortexError::Storage(format!("lesson decode: {e}")))?;
+            current.shadow_eligible += 1;
+            tx.put_json(T_LESSONS, &entry_key(lesson_id), &current)
+                .map_err(db_err)?;
+            Ok(())
+        })
     }
 
     /// Deterministic snapshot hash of the whole lesson store:
@@ -1149,6 +1256,14 @@ mod tests {
     }
 
     fn lesson(text: &str, scope: &str) -> Lesson {
+        // Wave 4 write gate: seed texts carry a concrete path token
+        // (`crates/foo/bar.rs`) so they pass specificity; the empty-
+        // text refusal test keeps its whitespace text untouched.
+        let text = if text.trim().is_empty() {
+            text.to_owned()
+        } else {
+            format!("{text} `crates/foo/bar.rs`")
+        };
         let mut l = Lesson::new(text, verified_provenance());
         l.scope_glob = scope.to_owned();
         l
@@ -1228,9 +1343,14 @@ mod tests {
             .expect("scope query");
         let ids: Vec<&str> = ranked.iter().map(|l| l.id.as_str()).collect();
         assert_eq!(ids[0], good_id, "good lesson ranks first: {ids:?}");
+        // Wave 4: the bad lesson took 3 verified harmful attributions,
+        // so it is quarantined on the first one and excluded from
+        // retrieval (was: listed last before quarantine existed).
+        let bad_row = store.get_lesson(&bad_id).expect("get bad").expect("row");
+        assert!(bad_row.quarantined, "first verified harmful quarantines");
         assert!(
-            ids.contains(&bad_id.as_str()),
-            "bad lesson still listed, last: {ids:?}"
+            !ids.contains(&bad_id.as_str()),
+            "quarantined lesson excluded from scope results: {ids:?}"
         );
         assert!(
             ids.contains(&global_id.as_str()),
@@ -1434,17 +1554,22 @@ mod tests {
             "probation lesson filtered out by caller gate"
         );
 
-        inject(&store, &id, true, true, 9);
+        // Wave 4 graduation threshold is 20 injections (was 10):
+        // at 19 helpful injections the lesson is still on probation.
+        inject(&store, &id, true, true, 19);
         let row = store.get_lesson(&id).expect("get").expect("row");
         assert!(
             row.probation,
-            "still on probation below the proof threshold"
+            "still on probation below the 20-injection proof threshold"
         );
         let after = store
             .record_injection(&id, true, true)
-            .expect("10th injection");
-        assert!(!after.probation, "graduates at n=10 with helpful > harmful");
-        assert_eq!((after.helpful, after.injections), (10, 10));
+            .expect("20th injection");
+        assert!(
+            !after.probation,
+            "graduates at n=20 with helpful > harmful and helpful >= 1"
+        );
+        assert_eq!((after.helpful, after.injections), (20, 20));
 
         // Replace preserves counters and the graduated flag: editing the
         // text cannot reset the track record.
@@ -1452,8 +1577,8 @@ mod tests {
         edit.id = id.clone();
         store.upsert_lesson(&edit).expect("replace");
         let row = store.get_lesson(&id).expect("get").expect("row");
-        assert_eq!(row.text, "probation candidate, revised");
-        assert_eq!((row.helpful, row.harmful, row.injections), (10, 0, 10));
+        assert_eq!(row.text, "probation candidate, revised `crates/foo/bar.rs`");
+        assert_eq!((row.helpful, row.harmful, row.injections), (20, 0, 20));
         assert!(
             !row.probation,
             "replace must not re-probation a proven lesson"
@@ -1873,7 +1998,7 @@ mod tests {
         assert!(row.provenance.verified_outcome);
         // And a new sub-trajectory row round-trips through the store.
         let mut sub = Lesson::new(
-            "migrated sub lesson",
+            "migrated sub lesson verified via `crates/foo/bar.rs` check run",
             LessonProvenance::sub_trajectory("t3", "s3", BASE),
         );
         sub.scope_glob = "x/**".to_owned();
@@ -1905,5 +2030,178 @@ mod tests {
         );
         assert!(good.passed, "{good:?}");
         assert!(!good.grounded_tokens.is_empty());
+    }
+
+    #[test]
+    fn write_gate_refuses_nonspecific_lessons_and_force_stays_exempt() {
+        // Wave 4 item 1: store-side specificity gate (proven against
+        // pre-change code — see tests/learning_v2.rs twin).
+        let store = MemoryStore::in_memory().expect("store");
+        let generic = Lesson::new(
+            "Outcome was success; review the transcript and repeat the successful move carefully.",
+            verified_provenance(),
+        );
+        let err = store
+            .upsert_lesson(&generic)
+            .expect_err("boilerplate lesson must be refused at the write gate");
+        assert!(
+            matches!(err, PrimeCortexError::InvalidInput(_)),
+            "expected InvalidInput, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("boilerplate_phrase"),
+            "refusal names the verdict reason: {err}"
+        );
+        let vague = Lesson::new(
+            "Make sure to read the files carefully and check the tests next time.",
+            verified_provenance(),
+        );
+        let err = store
+            .upsert_lesson(&vague)
+            .expect_err("mechanism-free lesson must be refused");
+        assert!(
+            err.to_string().contains("no_concrete_mechanism_tokens"),
+            "refusal names the verdict reason: {err}"
+        );
+        assert!(
+            store
+                .lessons_for_scope("anything.rs")
+                .expect("scope")
+                .is_empty(),
+            "refused lessons never enter the store"
+        );
+        // Force twin: placebo/oracle seeding paths stay exempt.
+        let mut forced = generic.clone();
+        forced.force = true;
+        let forced_id = store.upsert_lesson(&forced).expect("force exempt");
+        assert!(store.get_lesson(&forced_id).expect("get").is_some());
+        // A concrete mechanism lesson passes without force.
+        let specific = Lesson::new(
+            "Gate tests with `#![cfg(feature = \"net-probes\")]` and declare `net-probes = []` under `[features]` in `Cargo.toml`.",
+            verified_provenance(),
+        );
+        assert!(store.upsert_lesson(&specific).is_ok(), "specific passes");
+    }
+
+    #[test]
+    fn quarantine_on_first_verified_harmful_and_force_exempt_from_exclusion() {
+        // Wave 4 item 5a (proven against pre-change code — see
+        // tests/learning_v2.rs twin): one followed+failed attribution
+        // quarantines a verified_outcome lesson and removes it from
+        // both retrieval paths; force lessons exempt.
+        let store = MemoryStore::in_memory().expect("store");
+        let mut victim = lesson("quarantine victim advice", "");
+        victim.trigger = LessonTrigger::OnFailure;
+        victim.error_signature = Some("disk full while writing cache file".into());
+        let victim_id = store.upsert_lesson(&victim).expect("insert victim");
+        assert!(
+            store
+                .lessons_for_error("disk full while writing cache file")
+                .expect("error query")
+                .iter()
+                .any(|l| l.id == victim_id),
+            "victim retrievable before harm"
+        );
+        let after = store
+            .record_injection(&victim_id, true, false)
+            .expect("first verified harmful");
+        assert!(after.quarantined, "first verified harmful quarantines");
+        assert_eq!(after.harmful, 1);
+        assert!(
+            store
+                .lessons_for_scope("anything.rs")
+                .expect("scope")
+                .iter()
+                .all(|l| l.id != victim_id),
+            "quarantined excluded from scope retrieval"
+        );
+        assert!(
+            store
+                .lessons_for_error("disk full while writing cache file")
+                .expect("error query")
+                .iter()
+                .all(|l| l.id != victim_id),
+            "quarantined excluded from error retrieval"
+        );
+        // Force twin: quarantined flag sets, but retrieval exempts it.
+        let mut forced = lesson("quarantine forced advice", "*.sql");
+        forced.force = true;
+        let forced_id = store.upsert_lesson(&forced).expect("insert forced");
+        store
+            .record_injection(&forced_id, true, false)
+            .expect("force harmful");
+        let forced_row = store.get_lesson(&forced_id).expect("get").expect("row");
+        assert!(forced_row.quarantined, "flag sets on force lessons too");
+        assert!(
+            store
+                .lessons_for_scope("x.rs")
+                .expect("scope")
+                .iter()
+                .any(|l| l.id == forced_id),
+            "force lesson exempt from quarantine exclusion"
+        );
+        // Sub-trajectory lessons (verified_outcome = false) never
+        // quarantine: the rule names verified_outcome lessons only.
+        let mut sub = Lesson::new(
+            "subtraj lesson verified via `crates/foo/bar.rs` check run",
+            LessonProvenance::sub_trajectory("t-q", "s-q", BASE),
+        );
+        sub.scope_glob = String::new();
+        let sub_id = store.upsert_lesson(&sub).expect("insert sub");
+        let sub_after = store
+            .record_injection(&sub_id, true, false)
+            .expect("sub harmful");
+        assert!(
+            !sub_after.quarantined,
+            "sub_trajectory provenance does not quarantine"
+        );
+    }
+
+    #[test]
+    fn graduation_requires_helpful_at_twenty_injections() {
+        // Wave 4 item 5b: 20 injections with helpful == 0 (all
+        // not-followed control arm) must NOT graduate.
+        let store = MemoryStore::in_memory().expect("store");
+        let id = store
+            .upsert_lesson(&lesson("control arm lesson", ""))
+            .expect("insert");
+        inject(&store, &id, false, true, 20);
+        let row = store.get_lesson(&id).expect("get").expect("row");
+        assert_eq!((row.helpful, row.harmful, row.injections), (0, 0, 20));
+        assert!(row.probation, "helpful >= 1 is required to graduate");
+    }
+
+    #[test]
+    fn shadow_counter_increments_roundtrips_and_survives_replace() {
+        // Wave 4 item 5c: record_lesson_shadow increments one tx at a
+        // time; a missing id is a no-op; the counter round-trips
+        // through serde and is preserved on replace (store-owned).
+        let store = MemoryStore::in_memory().expect("store");
+        let id = store
+            .upsert_lesson(&lesson("shadow evidence lesson", ""))
+            .expect("insert");
+        store.record_lesson_shadow(&id).expect("shadow 1");
+        store.record_lesson_shadow(&id).expect("shadow 2");
+        store
+            .record_lesson_shadow("lesson-does-not-exist")
+            .expect("missing id is a no-op");
+        let row = store.get_lesson(&id).expect("get").expect("row");
+        assert_eq!(row.shadow_eligible, 2);
+        let back: Lesson =
+            serde_json::from_value(serde_json::to_value(&row).expect("ser")).expect("roundtrip");
+        assert_eq!(back.shadow_eligible, 2, "counter round-trips serde");
+        let mut edit = lesson("shadow evidence lesson, revised", "");
+        edit.id = id.clone();
+        store.upsert_lesson(&edit).expect("replace");
+        let row = store.get_lesson(&id).expect("get replaced").expect("row");
+        assert_eq!(row.shadow_eligible, 2, "replace preserves shadow counter");
+        // Quarantined rides the snapshot hash next to probation.
+        let mut flipped = row.clone();
+        flipped.quarantined = true;
+        assert_ne!(
+            lesson_store_snapshot_hash(&[row]),
+            lesson_store_snapshot_hash(&[flipped]),
+            "quarantined flips snapshot hash"
+        );
     }
 }

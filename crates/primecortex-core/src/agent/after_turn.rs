@@ -72,8 +72,10 @@ impl Agent {
     /// drop already-rendered / already-served-scope lessons, split
     /// stale-scope and probation-withheld lessons into logged
     /// shadow rows, and render the admitted top-k through the shared
-    /// [`append_lesson_injections`] tail (400-char block cap, global
-    /// budget via [`plan_injection_budget`], kind `lesson` plan rows).
+    /// [`append_lesson_injections`] tail (Wave 4: top-k = 1 rendered
+    /// lesson per scope event, 400-char block cap, dedicated 1_200-char
+    /// per-turn lesson budget outside the shared learned pool, kind
+    /// `lesson` plan rows).
     /// Force semantics (pc24 + pc25 stale fix, exact): a `force`
     /// lesson bypasses the scope match (the store returns it for
     /// every path), the probation gate below AND the stale-scope
@@ -154,10 +156,18 @@ impl Agent {
                 admitted.push(EligibleLesson { lesson, exclude });
             }
         }
-        drop(guard);
+        // Wave 4 dose: 1 rendered lesson per scope event; shadow/stale
+        // log rows keep the wider evidence cap. The store guard stays
+        // alive for shadow-evidence recording (writes-allowed modes
+        // only — a frozen store is never written).
         admitted.truncate(LESSON_INJECTION_TOP_K);
-        shadow.truncate(LESSON_INJECTION_TOP_K);
-        stale.truncate(LESSON_INJECTION_TOP_K);
+        shadow.truncate(LESSON_SHADOW_LOG_CAP);
+        stale.truncate(LESSON_SHADOW_LOG_CAP);
+        let shadow_store = self
+            .cfg
+            .lesson_store_mode
+            .allows_writes()
+            .then_some(&*guard);
         append_lesson_injections(
             admitted,
             shadow,
@@ -167,6 +177,7 @@ impl Agent {
             dynamic_context,
             injection_plan,
             state,
+            shadow_store,
         );
     }
 
@@ -261,10 +272,29 @@ impl Agent {
             }
             admitted.push(EligibleLesson { lesson, exclude });
         }
-        drop(guard);
-        admitted.truncate(LESSON_INJECTION_TOP_K);
-        shadow.truncate(LESSON_INJECTION_TOP_K);
-        stale.truncate(LESSON_INJECTION_TOP_K);
+        // Wave 4 dose (error events): a second lesson renders only
+        // when the first admitted lesson matched the exact
+        // error-signature tier (store tier 0: stored normalized
+        // signature == this event's normalized signature). Shadow/
+        // stale log rows keep the wider evidence cap; the store
+        // guard stays alive for shadow recording (writes only).
+        let normalized_signature = primecortex_memory::expel::normalize_error_string(raw_error);
+        let exact_first = admitted.first().is_some_and(|e| {
+            e.lesson.error_signature.as_deref() == Some(normalized_signature.as_str())
+        });
+        let cap = if exact_first {
+            LESSON_INJECTION_TOP_K_ERROR_EXACT
+        } else {
+            LESSON_INJECTION_TOP_K
+        };
+        admitted.truncate(cap);
+        shadow.truncate(LESSON_SHADOW_LOG_CAP);
+        stale.truncate(LESSON_SHADOW_LOG_CAP);
+        let shadow_store = self
+            .cfg
+            .lesson_store_mode
+            .allows_writes()
+            .then_some(&*guard);
         append_lesson_injections(
             admitted,
             shadow,
@@ -274,6 +304,7 @@ impl Agent {
             dynamic_context,
             injection_plan,
             state,
+            shadow_store,
         );
     }
 

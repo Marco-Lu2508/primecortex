@@ -740,3 +740,36 @@ reasoning/text-only steps are never judged. Documented limits:
 non-deterministic results always look new, range keys nested
 under non-standard argument names are not seen, and the
 long-tool exemption is per executed call latency within the step.
+
+
+---
+
+## Wave 4 learning v2 — verified, scoped, dose-limited lessons
+
+Wave 4 (T16 + orchestrator items 10–11) closes the gaps the R3B
+research (parts 3–6) identified against conditions C1–C8. Mapping
+condition → mechanism → file:
+
+| Condition | Mechanism | Where |
+|---|---|---|
+| C1 external verified outcome | `TurnSignal::verified_success` now requires real verification evidence (`VerificationEvidence`): an explicit checker outcome, or an allowlisted test/build/check command (`cargo test|check|clippy|build`, `pytest`, `npm/pnpm/yarn/bun test`, `go test`, `make test|check`) exiting 0 after the turn's last mutation. Running tools alone is no longer success evidence. | `reflect.rs` (`derive_verification_evidence`, `is_verification_call`), wired at all five `TurnSignal` sites in `agent/turn.rs` via `turn_verification` |
+| C2 recurring task family | Task bank expanded to 10 families × ≥5 instances (55 total; the five Wave 4 families carry 6 each): missing-registration, wrong-layer, generated-header, error-code-registry, timeout-config-key. Hidden variants unchanged (`hidden_variant()`), screening stays the CLI `--screen` path. | `primecortex-eval/src/taskbank.rs` |
+| C3 lesson carries unseen information | Store-side specificity write gate: non-`force` lessons failing `check_lesson_specificity` are refused with the verdict reason named; template boilerplate can no longer enter the store as injectable content. | `primecortex-memory/src/lessons.rs` (`upsert_lesson`) |
+| C4 mechanism-level text | Episode-grounded pair distillation: one Reviewer call per success/failure pair, accepted only when ≥1 grounded token from the rule appears in an episode digest. Template paths (ACE `provider = None`, ExpeL template insight) no longer create injectables — the ACE path maintains counters/pruning only (stated in `outcome.rs`). | `primecortex-core/src/agent/lessons/distill.rs`, `agent/outcome.rs`, `agent/learning.rs`, `primecortex-memory/src/expel.rs` |
+| C5 scoped, precise retrieval (≤1–2 items) | Dose limits: 1 lesson per injection event (`LESSON_INJECTION_TOP_K` 3→1); a second renders only in on-failure events whose first lesson matched the exact error-signature tier. Dedicated 1,200-char per-turn lesson budget counted separately from the shared 6,000-char pool, so profile preferences cannot starve lessons. Reflections follow the same rules (dose 1, window 20, eligible triggers only, same budget). | `agent/lessons/inject.rs`, `agent/after_turn.rs`, `agent/turn_setup.rs`, `reflect.rs` |
+| C6 held-out selection gate | Quarantine on the first verified harmful attribution (retrieval exclusion, force exempt, snapshot-hashed); probation graduation tightened to ≥20 injections with `helpful > harmful` and `helpful ≥ 1`; `shadow_eligible` counts would-be injections. RSEA-style held-out promotion remains the pilot's frozen-store gate, now enforced by batch-validity gates (placebo inclusion ≥ 80%, leading indicator ≥ 30%, token coverage 100%; live batches failing a gate print `BATCH INVALID` and exit 2). | `primecortex-memory/src/lessons.rs`, `primecortex-eval/src/suite.rs`, CLI `eval_pilot` |
+| C7 acted-on instrumentation | Trace facts carry `target_path` for fs-family dispatches (redacted like `command`); pilot records persist per-lesson injection facts (`PilotInjectionFact`) so inclusion → behavior is auditable after per-cell stores are deleted. | `agent/observer.rs`, `agent/approval.rs`, `primecortex-eval/src/trace.rs`, `suite.rs` |
+| C8 headroom (off-baseline mid-range) | The `--screen` keep rule (off ≤2/3 AND oracle 2/2) now screens against a 10-family bank whose conventions are not inferable from the seed surface; screening itself is unchanged and no live screening ran in this task. | `primecortex-eval/src/suite.rs` (`screen_tasks`), `taskbank.rs` |
+
+Paired statistics gained the McNemar exact p-value and a
+task-clustered SplitMix64 bootstrap CI alongside the existing
+percentile CI (`suite.rs`, seeded, no `rand` dependency).
+
+**No live effect is claimed.** Everything above is verified by
+fake/scripted-provider tests only (the write-gate, quarantine, and
+verification-evidence tests were additionally proven red against
+the pre-change code). Whether the tightened pipeline measurably
+improves task outcomes is exactly what the powered proof run
+(240 pairs, within the 50 USD budget) must decide — that run is
+T18's guarded procedure, executed by the orchestrator, not by
+this change.

@@ -105,6 +105,17 @@ pub struct ToolCallFacts {
     /// (spec T7B items 4/9): credentials inside a command line never
     /// reach tracing/observer sinks in clear text.)
     pub command: String,
+    /// Target path for fs-family dispatches (`fs.read` / `fs.write` /
+    /// `fs.edit` / `fs.mkdir` / `fs.ls` `path` argument, `file` when
+    /// `path` is absent — Wave 4 acted-on instrumentation, additive;
+    /// verified arg names in `builtins/fs.rs` + `write.rs` + `edit.rs`,
+    /// all `path`; `fs.mkdir` does not exist as a tool today and is
+    /// covered by name so a future tool fills it). `\"\"` for every
+    /// other tool and when the argument is absent/not a string.
+    /// Redacted by the same rule that redacts `command` before it
+    /// leaves the loop, so a credential-shaped path segment never
+    /// reaches tracing/observer sinks in clear text.
+    pub target_path: String,
 }
 
 /// Live events of one turn, for transports that stream to a host.

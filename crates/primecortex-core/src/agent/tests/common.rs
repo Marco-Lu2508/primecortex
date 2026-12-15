@@ -217,7 +217,10 @@ impl HookPipeline for Recorder {
 
 pub(super) fn costly_reviewer() -> Arc<CountingProvider> {
     Arc::new(CountingProvider {
-        text: "COSTLY-DISTILLED: name the cheaper next move.".to_owned(),
+        // Wave 4 write gate: the distilled text carries a concrete
+        // path token so it passes store-side specificity (the bare
+        // marker alone was refused as mechanism-free).
+        text: "COSTLY-DISTILLED: re-read notes/note.txt before repeating a failed call.".to_owned(),
         calls: std::sync::atomic::AtomicUsize::new(0),
     })
 }
@@ -229,6 +232,10 @@ pub(super) fn costly_cfg(
     AgentConfig {
         reflections: Some(store),
         reflector_provider: Some(reviewer),
+        // Wave 4 item 10: costly rigs attest verification through the
+        // explicit checker channel (their scripts run tools but no
+        // test command, which is no longer success evidence).
+        explicit_outcome_signal: Some(true),
         ..AgentConfig::default()
     }
 }
@@ -270,10 +277,11 @@ pub(super) fn seed_lesson(
         .upsert_lesson(&lesson)
         .expect("seed lesson");
     if graduated {
-        // 10 followed+passed injections graduate probation
-        // (10 helpful / 10 injections).
+        // 20 followed+passed injections graduate probation (Wave 4
+        // threshold LESSON_PROBATION_MIN_INJECTIONS = 20;
+        // 20 helpful / 20 injections).
         let guard = memory.lock().expect("lock");
-        for _ in 0..10 {
+        for _ in 0..20 {
             guard
                 .record_injection(&id, true, true)
                 .expect("graduate lesson");

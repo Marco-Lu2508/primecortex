@@ -868,6 +868,17 @@ pub(crate) async fn cmd_eval_bench_pilot(
             .unwrap_or(serde_json::Value::Null)
     };
     let records_count = records_json.as_array().map_or(0, Vec::len);
+    // Built outside the report_json macro (recursion limit).
+    let validity_json = pilot_report.as_ref().map_or(serde_json::Value::Null, |r| {
+        serde_json::json!({
+            "placebo_inclusion_rate": r.validity.placebo_inclusion_rate,
+            "placebo_gate_passed": r.validity.placebo_gate_passed,
+            "leading_indicator_passed": r.validity.leading_indicator_passed,
+            "token_coverage": r.validity.token_coverage,
+            "batch_valid": r.validity.batch_valid,
+            "failed_gates": r.validity.failed_gates(),
+        })
+    });
     let report_json = serde_json::json!({
         "rig": "pilot-paired-v1",
         "provider_mode": provider_label,
@@ -932,6 +943,11 @@ pub(crate) async fn cmd_eval_bench_pilot(
         "keep_tasks": keep_ids,
         "notes": notes,
     });
+    // Inserted post-construction (macro recursion limit).
+    let mut report_json = report_json;
+    if let serde_json::Value::Object(map) = &mut report_json {
+        map.insert("validity".to_owned(), validity_json);
+    }
 
     let report_path = pilot_report_path_for(&pilot.out);
     if let Some(parent) = pilot.out.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -971,6 +987,19 @@ pub(crate) async fn cmd_eval_bench_pilot(
         );
         println!("records: {}", pilot.out.display());
         println!("report: {}", report_path.display());
+    }
+    // Wave 4 pilot validity (the one allowed eval_pilot touch): a
+    // live (non-fake) batch that fails any validity gate is refused
+    // loudly — deltas from an invalid batch are not interpretable.
+    if !flags.fake
+        && let Some(report) = &pilot_report
+        && !report.validity.batch_valid
+    {
+        eprintln!(
+            "BATCH INVALID: {}",
+            report.validity.failed_gates().join(", ")
+        );
+        std::process::exit(2);
     }
     if budget_exceeded {
         eprintln!(

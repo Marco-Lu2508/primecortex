@@ -1017,7 +1017,7 @@ pub const TRACE_EXCERPT_CHAR_CAP: usize = 600;
 /// at most this many seeded lessons per `scope_glob` enter a pilot
 /// run's store for the `frozen`/`placebo`/`trace` arms (see
 /// [`capped_seed_lessons`]). Honest boundary: the agent's global
-/// per-event top-k (`LESSON_INJECTION_TOP_K = 3` in
+/// per-event top-k (`LESSON_INJECTION_TOP_K = 1` since Wave 4 in
 /// `primecortex-core`, outside this task's file scope) is unchanged
 /// — the pilot guarantee is at seeding level: the trace arm seeds
 /// exactly 1 lesson per task/family, and no scope contributes more
@@ -1489,6 +1489,28 @@ pub struct PilotRecord {
     /// turn decomposition, retry rate. Defaults to all-unknown
     /// facts on hand-built records (see `RecordEfficiency`).
     pub efficiency: RecordEfficiency,
+    /// Per-lesson injection facts of this run (Wave 4 item 6,
+    /// additive): one row per `kind = lesson` turn-injection row of
+    /// the per-cell session store, captured where the leading
+    /// indicators are computed. Empty on records built before this
+    /// field existed (old JSONL parses as empty, never fabricated).
+    pub injections: Vec<PilotInjectionFact>,
+}
+
+/// One persisted lesson-injection fact of a pilot record (Wave 4
+/// item 6): mirrors one `turn_injections` row (`kind = lesson`) of
+/// the per-cell session store so validity gates and acted-on
+/// analyses survive the per-cell store deletion.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PilotInjectionFact {
+    /// Lesson id (`TurnInjection::item_id`).
+    pub lesson_id: String,
+    /// Whether the lesson was actually included in the prompt.
+    pub included: bool,
+    /// Injection kind (`lesson` for every captured row today).
+    pub kind: String,
+    /// 0-based provider-call (step) index within the turn.
+    pub step: i64,
 }
 
 impl Default for PilotRecord {
@@ -1517,6 +1539,7 @@ impl Default for PilotRecord {
             arm_order: Vec::new(),
             note: None,
             efficiency: RecordEfficiency::default(),
+            injections: Vec::new(),
         }
     }
 }
@@ -1890,6 +1913,165 @@ pub struct PairedDelta {
     pub arm_pass_rate: f64,
     /// Pass rate of `off` over the contributing pairs.
     pub baseline_pass_rate: f64,
+    /// McNemar exact two-sided p-value on the discordant pairs
+    /// (Wave 4, additive): `b` = arm-pass/off-fail, `c` =
+    /// arm-fail/off-pass; 1.0 when there are no discordant pairs.
+    pub mcnemar_p_value: f64,
+    /// Task-clustered paired bootstrap 95% CI lower bound on
+    /// `mean_delta` (Wave 4, additive): resamples whole tasks
+    /// (all seeds of a task together), SplitMix64-seeded like the
+    /// suite bootstrap. Degenerate `[mean, mean]` for one task.
+    pub clustered_ci95_low: f64,
+    /// Task-clustered paired bootstrap 95% CI upper bound.
+    pub clustered_ci95_high: f64,
+}
+
+/// McNemar exact two-sided p-value for discordant counts
+/// (`b` arm-only passes, `c` baseline-only passes): under the null
+/// each discordant pair is a fair coin, so
+/// `p = min(1, 2 · P(X ≤ min(b, c)))` with `X ~ Bin(b+c, 0.5)`.
+/// No discordant pairs → 1.0 (no evidence either way).
+#[must_use]
+pub fn mcnemar_exact_p_value(b: usize, c: usize) -> f64 {
+    let n = b + c;
+    if n == 0 {
+        return 1.0;
+    }
+    let k = b.min(c);
+    // Recurrence from i=0 term 0.5^n to avoid binomial overflow.
+    let mut term = 0.5f64.powi(i32::try_from(n).unwrap_or(i32::MAX));
+    let mut tail = term;
+    for i in 0..k {
+        let next = term * ((n - i) as f64 / (i + 1) as f64);
+        tail += next;
+        term = next;
+    }
+    (2.0 * tail).min(1.0)
+}
+
+/// Task-clustered paired bootstrap 95% CI on the mean delta:
+/// resamples whole tasks (every seed diff of a task travels
+/// together) with a SplitMix64 stream seeded from `seed`, exactly
+/// like [`bootstrap_ci`] but at task granularity. One task →
+/// degenerate `[mean, mean]` (no between-task variance exists to
+/// resample — honest, documented); empty → `[0, 0]`.
+fn clustered_bootstrap_ci(
+    by_task: &BTreeMap<String, Vec<f64>>,
+    resamples: usize,
+    seed: u64,
+) -> (f64, f64) {
+    if by_task.is_empty() {
+        return (0.0, 0.0);
+    }
+    let tasks: Vec<&Vec<f64>> = by_task.values().collect();
+    if tasks.len() == 1 {
+        let mean = mean_score(tasks[0]);
+        return (mean, mean);
+    }
+    let rounds = resamples.max(200);
+    let mut rng = SplitMix64(seed);
+    let mut means = Vec::with_capacity(rounds);
+    for _ in 0..rounds {
+        let mut sum = 0.0f64;
+        let mut count = 0usize;
+        for _ in 0..tasks.len() {
+            for diff in tasks[rng.below(tasks.len())] {
+                sum += diff;
+                count += 1;
+            }
+        }
+        means.push(if count == 0 { 0.0 } else { sum / count as f64 });
+    }
+    means.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    (percentile(&means, 0.025), percentile(&means, 0.975))
+}
+
+/// Share of placebo sessions that must show ≥1 included lesson for
+/// the batch placebo gate to pass (Wave 4 validity; R3B part 6: a
+/// placebo that never injects is a second `off` arm).
+pub const PLACEBO_INCLUSION_GATE: f64 = 0.80;
+
+/// Per-arm leading-indicator share gate (Wave 4 validity; the
+/// pre-existing ≥30% retrieval rule, now a batch-validity gate).
+pub const LEADING_INDICATOR_GATE: f64 = 0.30;
+
+/// Batch-validity verdict of a pilot report (Wave 4 item 7,
+/// additive, report side only): the three pre-registered gates a
+/// live batch must pass before any delta is interpretable.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PilotValidity {
+    /// Share of placebo records with ≥1 `included = true` lesson
+    /// injection fact; `None` when the placebo arm has no records.
+    pub placebo_inclusion_rate: Option<f64>,
+    /// Placebo inclusion ≥ [`PLACEBO_INCLUSION_GATE`] (failed when
+    /// the arm has no records).
+    pub placebo_gate_passed: bool,
+    /// Every non-`off` arm's leading indicator ≥
+    /// [`LEADING_INDICATOR_GATE`] (failed when no treatment arm ran).
+    pub leading_indicator_passed: bool,
+    /// Share of all records reporting prompt tokens
+    /// (`prompt_tokens.is_some()`); the gate needs full coverage.
+    pub token_coverage: f64,
+    /// All three gates passed.
+    pub batch_valid: bool,
+}
+
+impl PilotValidity {
+    /// Names of the failed gates, for the CLI `BATCH INVALID:` line.
+    #[must_use]
+    pub fn failed_gates(&self) -> Vec<&'static str> {
+        let mut failed = Vec::new();
+        if !self.placebo_gate_passed {
+            failed.push("placebo_inclusion");
+        }
+        if !self.leading_indicator_passed {
+            failed.push("leading_indicator");
+        }
+        if self.token_coverage < 1.0 {
+            failed.push("token_coverage");
+        }
+        failed
+    }
+}
+
+/// Compute the batch-validity verdict from records + leading
+/// indicators (pure; see [`PilotValidity`] for the gate rules).
+fn pilot_validity(records: &[PilotRecord], leading: &[LeadingIndicator]) -> PilotValidity {
+    let placebo: Vec<&PilotRecord> = records
+        .iter()
+        .filter(|r| r.arm == PilotArm::Placebo)
+        .collect();
+    let placebo_inclusion_rate = if placebo.is_empty() {
+        None
+    } else {
+        let with_included = placebo
+            .iter()
+            .filter(|r| {
+                r.injections
+                    .iter()
+                    .any(|f| f.included && f.kind == "lesson")
+            })
+            .count();
+        Some(with_included as f64 / placebo.len() as f64)
+    };
+    let placebo_gate_passed = placebo_inclusion_rate.is_some_and(|r| r >= PLACEBO_INCLUSION_GATE);
+    let treatment: Vec<&LeadingIndicator> =
+        leading.iter().filter(|l| l.arm != PilotArm::Off).collect();
+    let leading_indicator_passed =
+        !treatment.is_empty() && treatment.iter().all(|l| l.share >= LEADING_INDICATOR_GATE);
+    let token_coverage = if records.is_empty() {
+        0.0
+    } else {
+        records.iter().filter(|r| r.prompt_tokens.is_some()).count() as f64 / records.len() as f64
+    };
+    let batch_valid = placebo_gate_passed && leading_indicator_passed && token_coverage >= 1.0;
+    PilotValidity {
+        placebo_inclusion_rate,
+        placebo_gate_passed,
+        leading_indicator_passed,
+        token_coverage,
+        batch_valid,
+    }
 }
 
 /// §7 leading indicator for one arm: share of the arm's sessions
@@ -1930,6 +2112,9 @@ pub struct PilotReport {
     pub deltas: Vec<PairedDelta>,
     /// Leading indicator per arm that produced ≥1 record.
     pub leading_indicators: Vec<LeadingIndicator>,
+    /// Batch-validity verdict (Wave 4 item 7, additive; computed in
+    /// the report builder from `records` + `leading_indicators`).
+    pub validity: PilotValidity,
     /// Per-arm efficiency aggregates (pc28, additive; computed
     /// from `records` by [`efficiency_report`] with no price
     /// model — `cost_per_success_usd` stays honest `None` until a
@@ -2027,6 +2212,14 @@ impl PilotReport {
                     "config_hash": r.config_hash,
                     "eligible_lessons": r.eligible_lessons,
                     "included_lessons": r.included_lessons,
+                    "injections": r.injections.iter().map(|f| {
+                        serde_json::json!({
+                            "lesson_id": f.lesson_id,
+                            "included": f.included,
+                            "kind": f.kind,
+                            "step": f.step,
+                        })
+                    }).collect::<Vec<_>>(),
                     "order_index": r.order_index,
                     "arm_order": r.arm_order.iter().map(arm_json).collect::<Vec<_>>(),
                     "efficiency": {
@@ -2053,6 +2246,8 @@ impl PilotReport {
                     "discordant_pairs": d.discordant_pairs,
                     "arm_pass_rate": d.arm_pass_rate,
                     "baseline_pass_rate": d.baseline_pass_rate,
+                    "mcnemar_p_value": d.mcnemar_p_value,
+                    "clustered_ci95": [d.clustered_ci95_low, d.clustered_ci95_high],
                 })
             }).collect::<Vec<_>>(),
             "leading_indicators": self.leading_indicators.iter().map(|l| {
@@ -2063,6 +2258,14 @@ impl PilotReport {
                     "share": l.share,
                 })
             }).collect::<Vec<_>>(),
+            "validity": {
+                "placebo_inclusion_rate": self.validity.placebo_inclusion_rate,
+                "placebo_gate_passed": self.validity.placebo_gate_passed,
+                "leading_indicator_passed": self.validity.leading_indicator_passed,
+                "token_coverage": self.validity.token_coverage,
+                "batch_valid": self.validity.batch_valid,
+                "failed_gates": self.validity.failed_gates(),
+            },
             "efficiency": self.efficiency.iter().map(|e| {
                 serde_json::json!({
                     "arm": e.arm.as_str(),
@@ -2153,20 +2356,35 @@ fn sum_token(traces: &[TurnTraceRecord], pick: fn(&TurnTraceRecord) -> Option<u6
     any.then_some(total)
 }
 
-/// Distinct lesson ids from this session's injection log:
-/// `(eligible, included)` = all `kind = lesson` ids / those with
-/// an `included = true` row. Errors degrade to `(0, 0)` plus the
-/// caller's note — counts are never fabricated from the store.
-fn injection_lesson_counts(store: &SessionStore, session_id: &str) -> (usize, usize) {
+/// Lesson injection facts of this session (Wave 4 item 6): every
+/// `kind = lesson` row of the session's injection log as a
+/// [`PilotInjectionFact`]. Errors degrade to empty (facts are never
+/// fabricated from the store).
+fn injection_lesson_facts(store: &SessionStore, session_id: &str) -> Vec<PilotInjectionFact> {
     let Ok(rows) = store.turn_injections(session_id) else {
-        return (0, 0);
+        return Vec::new();
     };
+    rows.iter()
+        .filter(|r| r.kind == "lesson")
+        .map(|r| PilotInjectionFact {
+            lesson_id: r.item_id.clone(),
+            included: r.included,
+            kind: r.kind.clone(),
+            step: r.step,
+        })
+        .collect()
+}
+
+/// Distinct lesson ids from injection facts:
+/// `(eligible, included)` = all ids / those with an
+/// `included = true` fact.
+fn injection_lesson_counts(facts: &[PilotInjectionFact]) -> (usize, usize) {
     let mut eligible: BTreeSet<&str> = BTreeSet::new();
     let mut included: BTreeSet<&str> = BTreeSet::new();
-    for row in rows.iter().filter(|r| r.kind == "lesson") {
-        eligible.insert(row.item_id.as_str());
-        if row.included {
-            included.insert(row.item_id.as_str());
+    for fact in facts {
+        eligible.insert(fact.lesson_id.as_str());
+        if fact.included {
+            included.insert(fact.lesson_id.as_str());
         }
     }
     (eligible.len(), included.len())
@@ -2266,6 +2484,7 @@ where
 
     let (mut score, mut passed) = (0.0f64, false);
     let (mut traces, mut eligible, mut included) = (Vec::new(), 0usize, 0usize);
+    let mut injection_facts: Vec<PilotInjectionFact> = Vec::new();
     let mut wall_ms = 0u64;
     // Provider usage from the completed turn outcome (the primary
     // token source below); `None` on the Err path, where no outcome
@@ -2445,7 +2664,8 @@ where
             } else {
                 notes.push("infra: workspace seed failed".to_owned());
             }
-            (eligible, included) = injection_lesson_counts(&session_store, &session_id);
+            injection_facts = injection_lesson_facts(&session_store, &session_id);
+            (eligible, included) = injection_lesson_counts(&injection_facts);
         }
     }
     let _ = std::fs::remove_dir_all(&data_dir);
@@ -2536,6 +2756,7 @@ where
             decomposition,
             retry_rate,
         },
+        injections: injection_facts,
     }
 }
 
@@ -2567,6 +2788,11 @@ fn paired_deltas(
         let mut arm_passed = 0usize;
         let mut base_passed = 0usize;
         let mut discordant = 0usize;
+        // Wave 4 stats: McNemar discordant split + per-task diffs
+        // for the task-clustered bootstrap.
+        let mut arm_only = 0usize;
+        let mut base_only = 0usize;
+        let mut by_task: BTreeMap<String, Vec<f64>> = BTreeMap::new();
         for (key, arm_ok) in &treatment {
             let Some(off_ok) = off.get(key) else {
                 continue;
@@ -2575,13 +2801,21 @@ fn paired_deltas(
             if diff != 0.0 {
                 discordant += 1;
             }
+            if *arm_ok && !*off_ok {
+                arm_only += 1;
+            } else if !*arm_ok && *off_ok {
+                base_only += 1;
+            }
             arm_passed += usize::from(*arm_ok);
             base_passed += usize::from(*off_ok);
+            by_task.entry(key.0.clone()).or_default().push(diff);
             diffs.push(diff);
         }
         let pairs = diffs.len();
         let discriminant = u64::from(arm as u8);
         let (lo, hi) = bootstrap_ci(&diffs, resamples, bootstrap_seed ^ (discriminant + 1));
+        let (cl_lo, cl_hi) =
+            clustered_bootstrap_ci(&by_task, resamples, bootstrap_seed ^ (discriminant + 101));
         deltas.push(PairedDelta {
             arm,
             baseline: PilotArm::Off,
@@ -2600,6 +2834,9 @@ fn paired_deltas(
             } else {
                 base_passed as f64 / pairs as f64
             },
+            mcnemar_p_value: mcnemar_exact_p_value(arm_only, base_only),
+            clustered_ci95_low: cl_lo,
+            clustered_ci95_high: cl_hi,
         });
     }
     (deltas, notes)
@@ -2904,6 +3141,7 @@ where
         }
     }
     let leading = leading_indicators(&records, &arms);
+    let validity = pilot_validity(&records, &leading);
     let efficiency = efficiency_report(&records, None);
     let trace_excerpt_families: Vec<String> = if arms.contains(&PilotArm::Trace) {
         trace_lessons_by_family.keys().cloned().collect()
@@ -2919,6 +3157,7 @@ where
             bootstrap_resamples: resamples,
             bootstrap_seed: opts.bootstrap_seed,
             leading_indicators: leading,
+            validity,
             efficiency,
             records,
             deltas,
@@ -3423,6 +3662,7 @@ mod tests {
                 cache_creation_tokens: cache_creation,
                 ..RecordEfficiency::default()
             },
+            injections: Vec::new(),
         }
     }
 
@@ -3695,6 +3935,13 @@ mod tests {
             records,
             deltas: Vec::new(),
             leading_indicators: Vec::new(),
+            validity: PilotValidity {
+                placebo_inclusion_rate: None,
+                placebo_gate_passed: false,
+                leading_indicator_passed: false,
+                token_coverage: 0.0,
+                batch_valid: false,
+            },
             efficiency: efficiency_report(
                 &[efficiency_record(
                     PilotArm::Off,
@@ -4349,6 +4596,166 @@ mod tests {
             report.trace_excerpt_families.is_empty(),
             "no families seeded: {:?}",
             report.trace_excerpt_families
+        );
+    }
+
+    fn validity_record(
+        arm: PilotArm,
+        task: &str,
+        seed: u64,
+        passed: bool,
+        included: bool,
+    ) -> PilotRecord {
+        PilotRecord {
+            task: task.to_owned(),
+            arm,
+            seed,
+            passed,
+            prompt_tokens: Some(100),
+            included_lessons: usize::from(included),
+            injections: vec![PilotInjectionFact {
+                lesson_id: "lesson-x".to_owned(),
+                included,
+                kind: "lesson".to_owned(),
+                step: 0,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pilot_validity_gates_on_seeded_records() {
+        // Wave 4 item 7: placebo never included -> invalid;
+        // coverage < 1 -> invalid; all gates pass -> valid.
+        let arms = vec![PilotArm::Off, PilotArm::Placebo, PilotArm::Frozen];
+        let mk = |placebo_included: bool, coverage_full: bool| {
+            let mut records = Vec::new();
+            for arm in [PilotArm::Off, PilotArm::Frozen] {
+                records.push(validity_record(arm, "task-a", 1, true, true));
+            }
+            for seed in 1..=5u64 {
+                records.push(validity_record(
+                    PilotArm::Placebo,
+                    "task-a",
+                    seed,
+                    false,
+                    placebo_included,
+                ));
+            }
+            if !coverage_full {
+                records[0].prompt_tokens = None;
+            }
+            let leading = leading_indicators(&records, &arms);
+            pilot_validity(&records, &leading)
+        };
+        let never = mk(false, true);
+        assert_eq!(never.placebo_inclusion_rate, Some(0.0));
+        assert!(!never.placebo_gate_passed, "never-included placebo fails");
+        assert!(
+            !never.batch_valid,
+            "batch invalid when placebo never included"
+        );
+        assert!(
+            never.failed_gates().contains(&"placebo_inclusion"),
+            "{never:?}"
+        );
+
+        let partial = mk(true, false);
+        assert_eq!(partial.placebo_inclusion_rate, Some(1.0));
+        assert!(partial.placebo_gate_passed);
+        assert!(!partial.batch_valid, "coverage < 1 invalidates the batch");
+        assert!(
+            partial.failed_gates().contains(&"token_coverage"),
+            "{partial:?}"
+        );
+
+        let good = mk(true, true);
+        assert!(good.placebo_gate_passed && good.leading_indicator_passed);
+        assert_eq!(good.token_coverage, 1.0);
+        assert!(good.batch_valid, "all gates pass: {good:?}");
+        assert!(good.failed_gates().is_empty(), "{good:?}");
+
+        // No placebo records at all: rate None + gate failed.
+        let no_placebo_records: Vec<PilotRecord> =
+            vec![validity_record(PilotArm::Off, "task-a", 1, true, false)];
+        let leading = leading_indicators(&no_placebo_records, &[PilotArm::Off]);
+        let none_case = pilot_validity(&no_placebo_records, &leading);
+        assert_eq!(none_case.placebo_inclusion_rate, None);
+        assert!(!none_case.placebo_gate_passed && !none_case.batch_valid);
+    }
+
+    #[test]
+    fn mcnemar_exact_values_hand_computed() {
+        // b=9, c=1: n=10, p = 2*(C(10,0)+C(10,1))/1024 = 22/1024.
+        let p = mcnemar_exact_p_value(9, 1);
+        assert!((p - 22.0 / 1024.0).abs() < 1e-12, "p={p}");
+        // Symmetric.
+        assert!((mcnemar_exact_p_value(1, 9) - p).abs() < 1e-12);
+        // No discordant pairs -> no evidence.
+        assert_eq!(mcnemar_exact_p_value(0, 0), 1.0);
+        // Balanced discordants cap at 1.0 (2*638/1024 > 1).
+        assert_eq!(mcnemar_exact_p_value(5, 5), 1.0);
+        // One-sided 3/0: p = 2*(1/8) = 0.25.
+        assert!((mcnemar_exact_p_value(3, 0) - 0.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn paired_delta_carries_mcnemar_and_clustered_ci() {
+        // One task, seeds 1..=4: frozen passes all, off passes none
+        // -> b=4, c=0, mean delta 1.0, single-task clustered CI is
+        // the honest degenerate [1, 1], McNemar p = 2/16 = 0.125.
+        let mut records = Vec::new();
+        for seed in 1..=4u64 {
+            records.push(validity_record(
+                PilotArm::Frozen,
+                "task-a",
+                seed,
+                true,
+                true,
+            ));
+            records.push(validity_record(PilotArm::Off, "task-a", seed, false, false));
+        }
+        let arms = vec![PilotArm::Off, PilotArm::Frozen];
+        let (deltas, _notes) = paired_deltas(&records, &arms, 200, 42);
+        assert_eq!(deltas.len(), 1);
+        let d = &deltas[0];
+        assert_eq!(d.discordant_pairs, 4);
+        assert!((d.mcnemar_p_value - 0.125).abs() < 1e-12, "{d:?}");
+        assert_eq!((d.clustered_ci95_low, d.clustered_ci95_high), (1.0, 1.0));
+        assert_eq!(d.mean_delta, 1.0);
+
+        // Two tasks with opposite effects: clustered CI stays in
+        // [-1, 1] and spans across the pooled mean honestly.
+        let mut records2 = Vec::new();
+        for seed in 1..=3u64 {
+            records2.push(validity_record(
+                PilotArm::Frozen,
+                "task-a",
+                seed,
+                true,
+                true,
+            ));
+            records2.push(validity_record(PilotArm::Off, "task-a", seed, false, false));
+            records2.push(validity_record(
+                PilotArm::Frozen,
+                "task-b",
+                seed,
+                false,
+                true,
+            ));
+            records2.push(validity_record(PilotArm::Off, "task-b", seed, true, false));
+        }
+        let (deltas2, _n2) = paired_deltas(&records2, &arms, 500, 7);
+        let d2 = &deltas2[0];
+        assert_eq!(d2.mean_delta, 0.0, "{d2:?}");
+        assert_eq!(d2.mcnemar_p_value, 1.0, "3 vs 3 discordant: {d2:?}");
+        assert!(
+            d2.clustered_ci95_low <= d2.mean_delta && d2.mean_delta <= d2.clustered_ci95_high,
+            "clustered CI brackets the mean: {d2:?}"
+        );
+        assert!(
+            d2.clustered_ci95_low >= -1.0 && d2.clustered_ci95_high <= 1.0,
+            "clustered CI within [-1, 1]: {d2:?}"
         );
     }
 }

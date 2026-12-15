@@ -252,7 +252,10 @@ pub use lessons::holdout::{
     parse_holdout_pct,
 };
 use lessons::inject::*;
-pub use lessons::inject::{LESSON_INJECTION_MAX_CHARS, LESSON_INJECTION_TOP_K};
+pub use lessons::inject::{
+    LESSON_INJECTION_MAX_CHARS, LESSON_INJECTION_TOP_K, LESSON_INJECTION_TOP_K_ERROR_EXACT,
+    LESSON_INJECTION_TURN_BUDGET_CHARS,
+};
 pub(crate) use lessons::signatures::tool_content_error_text;
 pub use lessons::signatures::{build_lesson_signature_map, lesson_mistake_signature};
 use lessons::subtraj::*;
