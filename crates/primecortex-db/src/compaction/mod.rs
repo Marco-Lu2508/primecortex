@@ -159,11 +159,18 @@ fn collect_blobs(inner: &DbInner) -> Vec<(String, u64, Vec<u8>)> {
     let mut ordinals: HashMap<String, u64> = HashMap::new();
     let mut blobs = Vec::new();
     for (name, maintainer) in &inner.maintainers {
-        let ordinal = ordinals.entry(name.clone()).or_insert(0);
-        if let Some(bytes) = maintainer.snapshot(name) {
-            blobs.push((name.clone(), *ordinal, bytes));
+        let ordinal = *ordinals.entry(name.clone()).or_insert(0);
+        // DB-1: a panicking snapshot callback simply stores no
+        // blob; loaders rebuild from values as when absent.
+        let bytes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            maintainer.snapshot(name)
+        }))
+        .ok()
+        .flatten();
+        if let Some(bytes) = bytes {
+            blobs.push((name.clone(), ordinal, bytes));
         }
-        *ordinal += 1;
+        *ordinals.entry(name.clone()).or_insert(0) += 1;
     }
     for (name, bytes) in inner.fts_maintainer.snapshot_all() {
         blobs.push((name, crate::snapshot::FTS_BLOB_ORDINAL, bytes));

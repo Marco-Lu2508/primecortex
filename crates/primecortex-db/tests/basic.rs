@@ -3,12 +3,13 @@
 //! Basic engine behaviour: CRUD, closures, scans, indexes, typed layer.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use primecortex_db::maintainer::Maintainer;
 use primecortex_db::{
-    Db, Durability, Error, FtsDef, FtsMode, IndexDef, Key, Options, Table, TableDef,
+    Db, Durability, Error, FtsDef, FtsMode, IndexDef, IoHook, Key, Options, Table, TableDef,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -485,5 +486,286 @@ fn lock_file_mode_is_owner_only() {
     db.put("t", b"k", b"v").unwrap();
     let mode = std::fs::metadata(&lock_path).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600, "LOCK mode {mode:o}");
+    cleanup(&dir);
+}
+
+/// Run one put on a spawned thread with a bounded wait, so a
+/// wedged tenure (DB-1 on the old code) fails the test instead of
+/// hanging the suite. `None` means timed out.
+fn put_with_timeout(db: &Db, table: &str, key: &[u8], value: &[u8]) -> Option<Result<(), Error>> {
+    let db = db.clone();
+    let table = table.to_string();
+    let key = key.to_vec();
+    let value = value.to_vec();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(db.put(&table, &key, &value));
+    });
+    receiver.recv_timeout(Duration::from_secs(15)).ok()
+}
+
+#[test]
+fn panicking_write_closure_ends_tenure_and_releases_lock() {
+    // DB-1: a panic in the generator's write closure must become an
+    // Err for that call, discard its transaction, end the tenure
+    // and release the flock — later writes in this process (and a
+    // peer handle's open) must proceed.
+    let dir = temp_dir("panic-closure");
+    let db = Db::open(&dir, Options::default()).unwrap();
+    db.put("t", b"k", b"v0").unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        db.write(|tx| -> Result<(), Error> {
+            tx.put("t", b"k", b"bad")?;
+            panic!("closure boom");
+        })
+    }));
+    assert!(
+        matches!(result, Ok(Err(_))),
+        "closure panic must become a write Err, got {result:?}"
+    );
+    assert_eq!(db.get("t", b"k").unwrap(), Some(b"v0".to_vec()));
+    let outcome = put_with_timeout(&db, "t", b"k", b"v1");
+    assert!(
+        matches!(outcome, Some(Ok(()))),
+        "write after panic must complete, got {outcome:?}"
+    );
+    assert_eq!(db.get("t", b"k").unwrap(), Some(b"v1".to_vec()));
+    // The flock must be free: a peer open (which takes it under the
+    // exclusive lock at open) completes promptly.
+    let dir2 = dir.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let opened = Db::open(&dir2, Options::default())
+            .and_then(|peer| peer.put("t", b"peer", b"ok"));
+        let _ = sender.send(opened);
+    });
+    let peer_outcome = receiver.recv_timeout(Duration::from_secs(15)).ok();
+    assert!(
+        matches!(peer_outcome, Some(Ok(()))),
+        "peer open after panic must complete, got {peer_outcome:?}"
+    );
+    cleanup(&dir);
+}
+
+/// Maintainer whose notifications always panic (DB-1).
+struct PanicMaintainer;
+
+impl Maintainer for PanicMaintainer {
+    fn on_put(&self, _table: &str, _key: &[u8], _old: Option<&[u8]>, _new: &[u8]) {
+        panic!("maintainer boom");
+    }
+
+    fn on_delete(&self, _table: &str, _key: &[u8], _old: &[u8]) {
+        panic!("maintainer boom");
+    }
+
+    fn rebuild(
+        &self,
+        _table: &str,
+        _iter: Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + Send>,
+    ) {
+    }
+}
+
+#[test]
+fn panicking_maintainer_does_not_wedge_tenure() {
+    // DB-1: a maintainer panic during leader apply is isolated:
+    // the commit completes, the value is readable, and later
+    // writes proceed instead of queueing forever behind a tenure
+    // whose leader died mid-apply.
+    let dir = temp_dir("panic-maintainer");
+    let db = Db::open(&dir, Options::default()).unwrap();
+    db.define(TableDef::new("m")).unwrap();
+    db.add_maintainer("m", Arc::new(PanicMaintainer)).unwrap();
+    db.put("m", b"k", b"v0").unwrap();
+    assert_eq!(db.get("m", b"k").unwrap(), Some(b"v0".to_vec()));
+    let outcome = put_with_timeout(&db, "m", b"k", b"v1");
+    assert!(
+        matches!(outcome, Some(Ok(()))),
+        "write after maintainer panic must complete, got {outcome:?}"
+    );
+    assert_eq!(db.get("m", b"k").unwrap(), Some(b"v1".to_vec()));
+    cleanup(&dir);
+}
+
+/// IoHook that panics on the next write once armed (DB-1).
+struct PanicOnceHook {
+    armed: AtomicBool,
+}
+
+impl IoHook for PanicOnceHook {
+    fn on_write(
+        &self,
+        _segment: &std::path::Path,
+        _offset: u64,
+        _data: &[u8],
+    ) -> Option<std::io::Result<()>> {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            panic!("hook boom");
+        }
+        None
+    }
+}
+
+#[test]
+fn panicking_io_hook_fails_generation_and_releases_lock() {
+    // DB-1: a panic inside the leader's physical write (here an
+    // IoHook on_write) must fail the generation's waiters with an
+    // error and end the tenure, not unwind past run_leader leaving
+    // generation_open/file_held set and the flock held.
+    let dir = temp_dir("panic-hook");
+    let hook = Arc::new(PanicOnceHook {
+        armed: AtomicBool::new(false),
+    });
+    let hook_dyn: Arc<dyn IoHook> = hook.clone();
+    let db = Db::open(&dir, Options::default().io_hook(hook_dyn)).unwrap();
+    db.put("t", b"k", b"v0").unwrap();
+    hook.armed.store(true, Ordering::SeqCst);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        db.put("t", b"k", b"v1")
+    }));
+    assert!(
+        matches!(result, Ok(Err(_))),
+        "hook panic must become a write Err, got {result:?}"
+    );
+    let outcome = put_with_timeout(&db, "t", b"k", b"v2");
+    assert!(
+        matches!(outcome, Some(Ok(()))),
+        "write after hook panic must complete, got {outcome:?}"
+    );
+    assert_eq!(db.get("t", b"k").unwrap(), Some(b"v2".to_vec()));
+    cleanup(&dir);
+}
+
+/// One-shot gate for the DB-8 attempt: the leader's sync pauses
+/// until the test releases it, then fails.
+struct SyncFailGate {
+    state: Mutex<(bool, bool)>,
+    cv: Condvar,
+}
+
+impl SyncFailGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((false, false)),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn enter_and_wait(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.0 = true;
+        self.cv.notify_all();
+        while !guard.1 {
+            guard = self.cv.wait(guard).unwrap();
+        }
+    }
+
+    fn wait_entered(&self) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut guard = self.state.lock().unwrap();
+        while !guard.0 {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = self.cv.wait_timeout(guard, deadline - now).unwrap();
+            guard = next;
+        }
+        true
+    }
+
+    fn release(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.1 = true;
+        self.cv.notify_all();
+    }
+}
+
+struct BlockSyncFailHook {
+    armed: AtomicBool,
+    gate: Arc<SyncFailGate>,
+}
+
+impl IoHook for BlockSyncFailHook {
+    fn on_sync(&self, _segment: &std::path::Path) -> std::io::Result<()> {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.gate.enter_and_wait();
+            return Err(std::io::Error::other("injected sync failure"));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn follower_never_commits_on_failed_generation_overlay() {
+    // DB-8 attempt: a follower queues while the leader is paused
+    // before a failing sync. Its closure must never commit a value
+    // derived from the failed generation's uncommitted write (99):
+    // either it observes the pre-generation value (10 -> writes 11)
+    // or its write fails.
+    let dir = temp_dir("follower-failed-gen");
+    let gate = Arc::new(SyncFailGate::new());
+    let hook = Arc::new(BlockSyncFailHook {
+        armed: AtomicBool::new(false),
+        gate: gate.clone(),
+    });
+    let hook_dyn: Arc<dyn IoHook> = hook.clone();
+    let db = Db::open(
+        &dir,
+        Options::default()
+            .durability(Durability::Full)
+            .auto_compact(false)
+            .io_hook(hook_dyn),
+    )
+    .unwrap();
+    db.put("t", b"n", &10u64.to_le_bytes()).unwrap();
+    hook.armed.store(true, Ordering::SeqCst);
+    let leader = {
+        let db = db.clone();
+        std::thread::spawn(move || db.put("t", b"n", &99u64.to_le_bytes()))
+    };
+    let entered = gate.wait_entered();
+    let observed: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+    let follower = {
+        let db = db.clone();
+        let observed = observed.clone();
+        std::thread::spawn(move || {
+            db.write(|tx| {
+                let current = tx
+                    .get("t", b"n")?
+                    .map(|b| u64::from_le_bytes(b[..8].try_into().unwrap_or_default()))
+                    .unwrap_or(0);
+                *observed.lock().unwrap() = Some(current);
+                tx.put("t", b"n", &(current + 1).to_le_bytes())?;
+                Ok(current)
+            })
+        })
+    };
+    // Give the follower time to reach its closure/wait while the
+    // leader is paused mid-generation, then fail the leader sync.
+    std::thread::sleep(Duration::from_millis(300));
+    gate.release();
+    let leader_result = leader.join().unwrap();
+    let follower_result = follower.join().unwrap();
+    assert!(entered, "leader reached the sync gate");
+    assert!(leader_result.is_err(), "leader sync failure must fail its write");
+    let final_value = db
+        .get("t", b"n")
+        .unwrap()
+        .map(|b| u64::from_le_bytes(b[..8].try_into().unwrap()))
+        .unwrap_or(0);
+    assert_ne!(
+        final_value, 100,
+        "follower committed on the failed generation (observed {:?}, result {follower_result:?})",
+        observed.lock().unwrap()
+    );
+    if follower_result.is_ok() {
+        assert_ne!(
+            *observed.lock().unwrap(),
+            Some(99),
+            "follower closure observed the failed generation"
+        );
+    }
     cleanup(&dir);
 }

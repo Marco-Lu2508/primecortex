@@ -198,8 +198,19 @@ impl Db {
             // no peer commit or layout change landed since the
             // last sync, so the disk checks are a no-op.
             group.caught_up_in_flock = true;
-        } else if let Err(e) = super::catch_up::catch_up_inner(shared, &mut inner, &mut group) {
-            abort!(e)
+        } else {
+            // DB-1: a panic inside catch-up (e.g. a maintainer
+            // rebuild callback during reload) becomes this write's
+            // error through the abort path below, which ends the
+            // tenure instead of unwinding past it wedged.
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::catch_up::catch_up_inner(shared, &mut inner, &mut group)
+            }));
+            match caught {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => abort!(e),
+                Err(_) => abort!(Error::Codec("catch-up panicked during write".into())),
+            }
         }
         if group.next_table_id < inner.state.next_table_id {
             group.next_table_id = inner.state.next_table_id;
@@ -229,7 +240,18 @@ impl Db {
                 new_tables: Vec::new(),
                 index_maintainer: inner.index_maintainer.clone(),
             };
-            let result = f(&mut tx);
+            // DB-1: a panicking closure becomes this transaction's
+            // error (nothing it staged is queued, including tables
+            // it created) and flows through the abort path below,
+            // which runs the leader for queued followers or ends
+            // the tenure and releases the flock. Ids it allocated
+            // before panicking simply become gaps.
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                f(&mut tx)
+            })) {
+                Ok(result) => result,
+                Err(_) => Err(Error::Codec("write closure panicked".into())),
+            };
             let Tx {
                 own_overlay,
                 overlay_live,
@@ -321,8 +343,11 @@ impl Db {
             Ok(Ok(())) => {
                 // Commit-time maintenance (soft compaction / periodic
                 // snapshot). The commit has landed, so a maintenance
-                // failure never fails this write.
-                let _ = crate::compaction::maybe_maintain(self);
+                // failure never fails this write — including a panic
+                // in a maintainer snapshot or IoHook callback (DB-1).
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = crate::compaction::maybe_maintain(self);
+                }));
                 Ok(value)
             }
             Ok(Err(message)) => Err(Error::Codec(format!("group commit failed: {message}"))),
@@ -393,20 +418,25 @@ impl Db {
         let needs_entries = !def.indexes.is_empty() || !fts_restored || !vector_restored;
         if needs_entries && let Some(tid) = inner.state.table_id(&def.name) {
             let entries = shared.table_entries(&inner.state, tid)?;
+            // DB-1: rebuilds run user extractors; isolate panics so
+            // define cannot unwind with locks held mid-registration.
             if !def.indexes.is_empty() {
-                inner
-                    .index_maintainer
-                    .rebuild(&def.name, Box::new(entries.clone().into_iter()));
+                let maintainer = inner.index_maintainer.clone();
+                let name = def.name.clone();
+                let iter = Box::new(entries.clone().into_iter());
+                DbShared::call_guarded(move || maintainer.rebuild(&name, iter));
             }
             if !fts_restored {
-                inner
-                    .fts_maintainer
-                    .rebuild(&def.name, Box::new(entries.clone().into_iter()));
+                let maintainer = inner.fts_maintainer.clone();
+                let name = def.name.clone();
+                let iter = Box::new(entries.clone().into_iter());
+                DbShared::call_guarded(move || maintainer.rebuild(&name, iter));
             }
             if !vector_restored {
-                inner
-                    .vector_maintainer
-                    .rebuild(&def.name, Box::new(entries.into_iter()));
+                let maintainer = inner.vector_maintainer.clone();
+                let name = def.name.clone();
+                let iter = Box::new(entries.into_iter());
+                DbShared::call_guarded(move || maintainer.rebuild(&name, iter));
             }
         }
         inner.table_defs.insert(name.clone(), def);
@@ -445,7 +475,10 @@ impl Db {
                 Some(tid) => shared.table_entries(&inner.state, tid)?,
                 None => Vec::new(),
             };
-            maintainer.rebuild(table, Box::new(entries.into_iter()));
+            // DB-1: isolate rebuild callback panics (see define).
+            let entries = Box::new(entries.into_iter());
+            let rebuild_target = maintainer.clone();
+            DbShared::call_guarded(move || rebuild_target.rebuild(table, entries));
         }
         inner.maintainers.push((table.to_string(), maintainer));
         DbShared::refresh_observed(&mut inner, table);

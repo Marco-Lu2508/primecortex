@@ -442,6 +442,29 @@ impl DbShared {
         self.options.io_hook.as_deref()
     }
 
+    /// Run a maintainer/extractor callback isolated from tenure
+    /// state (DB-1): a panicking callback is swallowed so the
+    /// commit/apply it was observing still completes consistently.
+    /// The maintainer's own structures may lag until the next
+    /// rebuild (define/reload), which is recoverable; a wedged
+    /// writer tenure holding the flock forever is not.
+    pub(crate) fn call_guarded<F>(f: F)
+    where
+        F: FnOnce(),
+    {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    }
+
+    /// [`Self::call_guarded`] for callbacks returning a verdict
+    /// (snapshot restore): a panic declines the restore, so the
+    /// caller rebuilds from values instead.
+    pub(crate) fn call_guarded_bool<F>(f: F) -> bool
+    where
+        F: FnOnce() -> bool,
+    {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(false)
+    }
+
     /// Refresh the cheap MANIFEST stamp after a load/store.
     pub(crate) fn refresh_stamp(&self, inner: &mut DbInner) {
         inner.manifest_stamp = manifest_stamp_of(&self.dir);
@@ -606,7 +629,8 @@ impl DbShared {
         maintainer: &dyn Maintainer,
     ) -> bool {
         match Self::take_pending(inner, table, ordinal) {
-            Some(blob) => maintainer.restore(table, &blob),
+            // DB-1: a panicking restore declines (rebuild follows).
+            Some(blob) => Self::call_guarded_bool(|| maintainer.restore(table, &blob)),
             None => false,
         }
     }
@@ -629,16 +653,25 @@ impl DbShared {
             match op.kind {
                 OpKind::Put => {
                     if let Some(new) = &op.new_value {
-                        maintainer.on_put(table, &op.key, op.old.as_deref(), new);
+                        // DB-1: maintainer callbacks are isolated; a
+                        // panic neither aborts tail delivery nor the
+                        // caller's catch-up/write tenure.
+                        Self::call_guarded(|| {
+                            maintainer.on_put(table, &op.key, op.old.as_deref(), new);
+                        });
                     }
                 }
                 OpKind::Delete => {
                     if let Some(old) = &op.old {
-                        maintainer.on_delete(table, &op.key, old);
+                        Self::call_guarded(|| {
+                            maintainer.on_delete(table, &op.key, old);
+                        });
                     }
                 }
                 OpKind::DeletePrefix => {
-                    maintainer.on_delete_prefix(table, &op.key, &op.removed);
+                    Self::call_guarded(|| {
+                        maintainer.on_delete_prefix(table, &op.key, &op.removed);
+                    });
                 }
             }
         }

@@ -512,20 +512,23 @@ fn reload(shared: &DbShared, inner: &mut DbInner, group: &mut GroupInner) -> Res
         let needs_entries = !def.indexes.is_empty() || !fts_restored || !vector_restored;
         if needs_entries && let Some(tid) = inner.state.table_id(name) {
             let entries = shared.table_entries(&inner.state, tid)?;
+            // DB-1: isolate rebuild/extractor panics during reload
+            // so they cannot unwind a catch-up (or a write tenure
+            // whose Phase B triggered the reload) mid-flight.
             if !def.indexes.is_empty() {
-                inner
-                    .index_maintainer
-                    .rebuild(name, Box::new(entries.clone().into_iter()));
+                let maintainer = inner.index_maintainer.clone();
+                let iter = Box::new(entries.clone().into_iter());
+                DbShared::call_guarded(move || maintainer.rebuild(name, iter));
             }
             if !fts_restored {
-                inner
-                    .fts_maintainer
-                    .rebuild(name, Box::new(entries.clone().into_iter()));
+                let maintainer = inner.fts_maintainer.clone();
+                let iter = Box::new(entries.clone().into_iter());
+                DbShared::call_guarded(move || maintainer.rebuild(name, iter));
             }
             if !vector_restored {
-                inner
-                    .vector_maintainer
-                    .rebuild(name, Box::new(entries.into_iter()));
+                let maintainer = inner.vector_maintainer.clone();
+                let iter = Box::new(entries.into_iter());
+                DbShared::call_guarded(move || maintainer.rebuild(name, iter));
             }
         }
     }
@@ -549,7 +552,9 @@ fn reload(shared: &DbShared, inner: &mut DbInner, group: &mut GroupInner) -> Res
             Some(tid) => shared.table_entries(&inner.state, tid)?,
             None => Vec::new(),
         };
-        maintainer.rebuild(name, Box::new(entries.into_iter()));
+        // DB-1: isolate rebuild callback panics (see above).
+        let entries = Box::new(entries.into_iter());
+        DbShared::call_guarded(move || maintainer.rebuild(name, entries));
     }
     // Rebuild the notification-observed sets for the new state.
     inner.observed_tables.clear();
