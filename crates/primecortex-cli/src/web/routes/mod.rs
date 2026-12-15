@@ -157,3 +157,11 @@ pub(crate) use admin::*;
 pub(crate) use inbox::*;
 pub(crate) use openai::*;
 pub(crate) use teams::*;
+
+pub mod provider_connect;
+pub mod providers;
+pub mod vault;
+
+pub(crate) use provider_connect::*;
+pub(crate) use providers::*;
+pub(crate) use vault::*;
