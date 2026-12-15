@@ -125,7 +125,7 @@ pub use session::{
 };
 pub(crate) use session::{
     BrowserSession, apply_authentic_browser_identity, get_owned_session, lookup_web_browser,
-    session_key, sessions_table, shutdown_session_sync,
+    session_key, sessions_table, stop_session_sync,
 };
 pub(crate) use tools_extra::{detect_captcha_challenge, eval_string};
 pub(crate) use types::{BrowserDiagnosticEntry, push_diagnostic};

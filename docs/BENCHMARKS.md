@@ -25,6 +25,26 @@ cache-hit input > 90 % in a 50-turn session · binary < 25 MB.
 Regression gate once a baseline exists: > 10 % worse = red
 (`dirigent-bench` convention).
 
+### Harness bench rows: profile, tools, git source (T28)
+
+`primecortex bench harness` accepts `--profile rich|smart|minimal|bash-only|plan`
+(default: **smart**, the CLI default — a default bench now
+measures what `primecortex run` users get; `--profile rich`
+reproduces the previous all-schemas-upfront setup). Every row's
+`note` stamps three honesty fragments:
+
+- `profile=<name>` — the harness profile the turn actually ran
+  under (e.g. `profile=smart`);
+- `tools=<a,b,…>` — the bounded executed-tool sequence for the
+  turn (at most 20 names, then `+N`; `tools=none` when nothing
+  executed), so a step gap can be explained from the row alone;
+- `git_src=build|cwd-head|unknown` — where the row's `git_sha`
+  came from: the build-time stamp (`build.rs` records `HEAD` at
+  compile time), falling back to the cwd checkout's `HEAD` only
+  when the build had no git (`cwd-head`), else `unknown`.
+
+Example note: `approval=auto; profile=smart; tools=tool_search,browser.open,fs.write; git_src=build`.
+
 ## Results
 
 Stand: 2026-12-10. Machine: shared Linux host (do not treat these as

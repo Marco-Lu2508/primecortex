@@ -260,11 +260,11 @@ pub(crate) fn lookup_web_browser(id: &str) -> Result<Arc<tokio::sync::Mutex<Brow
 }
 
 /// Shut one session down synchronously when its lock is free.
-/// When a tool currently holds the lock, the shutdown happens via
+/// When a tool currently holds the lock, the stop happens via
 /// [`BrowserSession`]'s `Drop` once the last `Arc` clone is
 /// released (the table entry is already removed by the caller, so
 /// no new clones can appear).
-pub(crate) fn shutdown_session_sync(arc: &Arc<tokio::sync::Mutex<BrowserSession>>) {
+pub(crate) fn stop_session_sync(arc: &Arc<tokio::sync::Mutex<BrowserSession>>) {
     if let Ok(mut sess) = arc.try_lock() {
         sess.shutdown();
     }
@@ -320,7 +320,7 @@ pub fn close_all_browser_sessions_sync() {
             Err(poisoned) => poisoned.into_inner().drain().map(|(_, arc)| arc).collect(),
         };
     for arc in &drained {
-        shutdown_session_sync(arc);
+        stop_session_sync(arc);
     }
 }
 

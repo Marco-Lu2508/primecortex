@@ -115,7 +115,7 @@ pub async fn web_browser_close_tab(id: &str, target_id: &str) -> Result<Vec<Brow
 /// Removes the registry entry and shuts the session down
 /// immediately when its lock is free (the common case: the caller
 /// just released it); when a tool still holds the lock, the
-/// session's `Drop` performs the same shutdown once the last
+/// session's `Drop` performs the same stop once the last
 /// clone is released. Either way the Chromium process tree is
 /// killed and the ephemeral profile dir removed — never left for
 /// process exit, which would orphan the tree on init.
@@ -127,7 +127,7 @@ pub fn web_browser_close(id: &str) -> Result<bool> {
         table.remove(id)
     };
     if let Some(arc) = &removed {
-        shutdown_session_sync(arc);
+        stop_session_sync(arc);
     }
     Ok(removed.is_some())
 }

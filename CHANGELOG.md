@@ -4,6 +4,27 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+Smart-profile browser loop + Chromium leaks + bench honesty (T28):
+fixed the default-profile (`smart`) search loop — the turn loop's
+cached tool definitions only refreshed on the registry deferred
+layer's hidden count, so tools activated by `tool_search` (Smart
+deferred proxies) never reached the next request and the model
+searched forever; the refresh now keys on a fingerprint covering
+every activation store, the `tool_search` result names the exact
+callable names with a one-line example for an unambiguous hit,
+and a per-turn budget (3 consecutive searches, refusal naming the
+activated tools, abort at 6) stops any remaining search loop.
+Browser sessions are now closed at `run`/`batch`/`bench harness`/
+web-server end (explicit close plus a drop guard for panic paths;
+process exits close before exiting), Chromium launches run in
+their own process group so the whole tree is stopped, and every
+failure path reaps the child and removes its ephemeral profile
+dir — no more Chromium trees or scratch dirs outliving the
+process. `bench harness --profile` defaults to the CLI default
+(Smart); every row note stamps `profile=…`, a bounded `tools=…`
+executed sequence, and `git_src=…` (the row `git_sha` now comes
+from the build-time stamp, cwd `HEAD` only as fallback).
+
 CortexDB performance round 3 (T1G): bisected the T1F prefix-scan
 regression to the batched-scan commit and fixed it (single-pass
 scan assembly; frame-grouped batch materialization), cut bulk

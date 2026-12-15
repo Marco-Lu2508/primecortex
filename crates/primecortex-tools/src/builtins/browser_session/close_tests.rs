@@ -185,7 +185,7 @@ async fn close_kills_the_whole_process_group_tree() {
     let _ = std::fs::remove_file(&pidfile);
     assert!(
         !alive,
-        "shutdown must kill the process GROUP (grandchild {grandchild_pid} survived a leader-only kill)"
+        "stop must kill the process GROUP (grandchild {grandchild_pid} survived a leader-only kill)"
     );
     drop(arc);
 }
