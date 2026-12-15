@@ -352,6 +352,18 @@ pub(crate) fn cmd_github(args: &[String]) -> anyhow::Result<()> {
                 std::process::exit(2);
             };
             let st = primecortex_cli::integrations::connect_github(&dir, &token, direct)?;
+            // CLI-17: the success message follows the recorded
+            // status — a saved token without the MCP entry is an
+            // error, never "connected … and enabled".
+            if !st.mcp_enabled {
+                eprintln!(
+                    "error: GitHub token saved ({}) but the official GitHub Remote MCP entry is NOT enabled in {}; \
+                     check `primecortex mcp list` / `primecortex github status`",
+                    st.token_preview,
+                    mcp_config_path(&dir).display()
+                );
+                std::process::exit(1);
+            }
             println!(
                 "connected GitHub ({}) and enabled official GitHub Remote MCP in {}",
                 st.token_preview,

@@ -85,13 +85,12 @@ pub(crate) fn cmd_providers(args: &[String], direct_connect: bool) -> anyhow::Re
                 );
                 use std::io::Write;
                 let _ = std::io::stderr().flush();
-                let mut line = String::new();
-                std::io::stdin().read_line(&mut line)?;
-                line.trim().to_owned()
+                // CLI-19: no echo for the key on a TTY.
+                let mut stdin = std::io::stdin().lock();
+                primecortex_cli::read_secret_line_from(&mut stdin)?.trim().to_owned()
             } else {
-                let mut line = String::new();
-                std::io::stdin().read_line(&mut line)?;
-                line.trim().to_owned()
+                let mut stdin = std::io::stdin().lock();
+                primecortex_cli::read_secret_line_from(&mut stdin)?.trim().to_owned()
             };
             cfg.connect_provider(
                 spec.id,

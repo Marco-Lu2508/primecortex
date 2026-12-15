@@ -130,6 +130,51 @@ pub fn ensure_dir(dir: &Path) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("create data dir {}: {e}", dir.display()))
 }
 
+/// Read one secret line from `reader` with terminal echo suppressed
+/// when stdin is a TTY (CLI-19): provider keys, PATs, MCP tokens and
+/// password prompts must not land in scrollback/transcripts. Raw
+/// mode (crossterm) disables echo; input is read byte-wise until
+/// Enter (CR/LF), Ctrl-D (EOF byte) or Ctrl-C (cancelled error).
+/// Non-TTY stdin (pipes/tests) reads a plain line. The returned
+/// line has its terminator stripped.
+pub fn read_secret_line_from<R: std::io::BufRead + ?Sized>(
+    reader: &mut R,
+) -> std::io::Result<String> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        return Ok(line.trim_end_matches(['\r', '\n']).to_owned());
+    }
+    crossterm::terminal::enable_raw_mode()?;
+    let result = (|| {
+        let mut bytes: Vec<u8> = Vec::new();
+        loop {
+            let mut byte = [0u8; 1];
+            if reader.read(&mut byte)? == 0 {
+                break;
+            }
+            match byte[0] {
+                b'\r' | b'\n' | 4 => break,
+                3 => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "secret input cancelled",
+                    ));
+                }
+                127 | 8 => {
+                    bytes.pop();
+                }
+                b => bytes.push(b),
+            }
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    })();
+    let _ = crossterm::terminal::disable_raw_mode();
+    eprint!("\n");
+    result
+}
+
 /// Parse a `PRIMECORTEX_TRANSCRIPT_MEDIA` value into a media policy.
 ///
 /// Unset, `strip`, and any invalid value fail closed to
@@ -1786,6 +1831,15 @@ mod tests {
             ),
             PathBuf::from("./primecortex-data")
         );
+    }
+
+    #[test]
+    fn secret_line_reads_stripped_line_from_pipe() {
+        // CLI-19 non-TTY path: one stripped line (tests/pipes have
+        // no terminal to suppress echo on).
+        let mut cursor = std::io::Cursor::new(b"hunter2\nrest".to_vec());
+        let line = read_secret_line_from(&mut cursor).expect("pipe secret line");
+        assert_eq!(line, "hunter2");
     }
 
     #[test]

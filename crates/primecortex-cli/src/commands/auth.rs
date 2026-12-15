@@ -11,11 +11,11 @@ pub(crate) fn cmd_auth(args: &[String]) -> anyhow::Result<()> {
             let pw = if let Some(p) = args.get(1) {
                 p.clone()
             } else {
-                use std::io::Read;
-                eprintln!("Enter password to hash (Ctrl-D to finish):");
-                let mut buf = String::new();
-                std::io::stdin().read_to_string(&mut buf)?;
-                buf.trim_end_matches(&['\r', '\n'][..]).to_owned()
+                // CLI-19: single line, echo suppressed on a TTY
+                // (was: whole-stdin echo read).
+                eprintln!("Enter password to hash (one line):");
+                let mut stdin = std::io::stdin().lock();
+                primecortex_cli::read_secret_line_from(&mut stdin)?
             };
             let hash = primecortex_cli::web::auth::hash_password(&pw)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;

@@ -528,7 +528,15 @@ pub fn connect_github(data_dir: &Path, token: &str, direct: bool) -> anyhow::Res
     }
     std::fs::create_dir_all(data_dir)?;
     write_secret_file(&github_token_path(data_dir), trimmed.as_bytes())?;
-    let _ = install_mcp_preset(data_dir, "github", Some(trimmed), Some(!direct))?;
+    // CLI-17: an MCP-entry failure is a loud, named error (the token
+    // stays saved — partial state is reported, never dressed up as
+    // full success by the caller message).
+    install_mcp_preset(data_dir, "github", Some(trimmed), Some(!direct)).map_err(|e| {
+        anyhow::anyhow!(
+            "saved GitHub token but failed to enable the GitHub MCP entry in {}: {e}",
+            data_dir.display()
+        )
+    })?;
     Ok(github_status(data_dir))
 }
 
@@ -545,8 +553,21 @@ pub fn disconnect_github(data_dir: &Path) -> anyhow::Result<()> {
 /// Interactive 4-step guided setup wizard (`primecortex setup` / `primecortex onboard`).
 pub fn run_setup_wizard(data_dir: &Path) -> anyhow::Result<()> {
     let stdin = io::stdin();
-    let mut reader = stdin.lock();
-    let mut stdout = io::stdout();
+    let reader = stdin.lock();
+    let stdout = io::stdout();
+    run_setup_wizard_with(data_dir, reader, stdout)
+}
+
+/// [`run_setup_wizard`] over explicit streams (scripted tests).
+/// CLI-18: every attempted step that fails is recorded, reported
+/// inline, and makes the wizard return `Err` (non-zero exit) —
+/// never a blanket "Setup complete!" over swallowed failures.
+fn run_setup_wizard_with<R: BufRead, W: Write>(
+    data_dir: &Path,
+    mut reader: R,
+    mut stdout: W,
+) -> anyhow::Result<()> {
+    let mut failures: Vec<String> = Vec::new();
 
     writeln!(stdout, "\n◆ PrimeCortex Guided Setup")?;
     writeln!(stdout, "  Data directory: {}\n", data_dir.display())?;
@@ -592,11 +613,20 @@ pub fn run_setup_wizard(data_dir: &Path) -> anyhow::Result<()> {
                 "  Base URL (e.g. http://127.0.0.1:8000/v1): ",
             )?;
             let model = prompt_line(&mut reader, &mut stdout, "  Default model ID: ")?;
-            let key = prompt_line(
+            let key = prompt_secret_line(
                 &mut reader,
                 &mut stdout,
                 "  API key (optional for local servers): ",
             )?;
+            if slug.is_empty() || url.is_empty() || model.is_empty() {
+                failures.push(format!(
+                    "custom provider incomplete (slug, base URL and model are all required; got slug={slug:?} url={url:?} model={model:?})"
+                ));
+                writeln!(
+                    stdout,
+                    "  ! Custom provider incomplete — slug, base URL and model are all required; nothing saved."
+                )?;
+            }
             if !slug.is_empty() && !url.is_empty() && !model.is_empty() {
                 pcfg.save_custom_provider(
                     CustomProviderSpec {
@@ -618,13 +648,13 @@ pub fn run_setup_wizard(data_dir: &Path) -> anyhow::Result<()> {
             }
         } else if let Some(spec) = find_provider(resolved_id) {
             let key = if spec.key_optional {
-                prompt_line(
+                prompt_secret_line(
                     &mut reader,
                     &mut stdout,
                     &format!("  API key for {} (optional, Enter to skip): ", spec.name),
                 )?
             } else {
-                prompt_line(
+                prompt_secret_line(
                     &mut reader,
                     &mut stdout,
                     &format!("  API key for {}: ", spec.name),
@@ -640,10 +670,23 @@ pub fn run_setup_wizard(data_dir: &Path) -> anyhow::Result<()> {
             } else {
                 model_in
             };
-            let _ = pcfg.connect_provider(spec.id, key, None, Some(model.clone()), true);
-            pcfg.save(data_dir).map_err(|e| anyhow::anyhow!("{e}"))?;
-            writeln!(stdout, "  ✓ Connected {} (model: {model}).", spec.name)?;
+            match pcfg.connect_provider(spec.id, key, None, Some(model.clone()), true) {
+                Ok(_) => match pcfg.save(data_dir) {
+                    Ok(_) => {
+                        writeln!(stdout, "  ✓ Connected {} (model: {model}).", spec.name)?;
+                    }
+                    Err(e) => {
+                        failures.push(format!("save provider {}: {e}", spec.name));
+                        writeln!(stdout, "  ✗ Failed to save provider {}: {e}", spec.name)?;
+                    }
+                },
+                Err(e) => {
+                    failures.push(format!("connect provider {}: {e}", spec.name));
+                    writeln!(stdout, "  ✗ Failed to connect {}: {e}", spec.name)?;
+                }
+            }
         } else {
+            failures.push(format!("unknown provider `{resolved_id}`"));
             writeln!(
                 stdout,
                 "  ! Unknown provider `{resolved_id}` (run `primecortex providers list` for all {}).",
@@ -668,21 +711,40 @@ pub fn run_setup_wizard(data_dir: &Path) -> anyhow::Result<()> {
             ),
         )?;
         if yn.is_empty() || yn.eq_ignore_ascii_case("y") || yn.eq_ignore_ascii_case("yes") {
-            connect_github(data_dir, tok, false)?;
-            writeln!(stdout, "  ✓ Connected GitHub Official Remote MCP.")?;
+            match connect_github(data_dir, tok, false) {
+                Ok(_) => writeln!(stdout, "  ✓ Connected GitHub Official Remote MCP.")?,
+                Err(e) => {
+                    failures.push(format!("GitHub connect: {e}"));
+                    writeln!(stdout, "  ✗ GitHub connect failed: {e}")?;
+                }
+            }
         }
     } else {
-        let tok = prompt_line(
+        let tok = prompt_secret_line(
             &mut reader,
             &mut stdout,
             "  Paste GitHub PAT (ghp_.../github_pat_...) to enable GitHub MCP, or Enter to skip: ",
         )?;
         if !tok.is_empty() {
-            connect_github(data_dir, &tok, false)?;
-            writeln!(
-                stdout,
-                "  ✓ Saved GitHub token (0600) & enabled GitHub Remote MCP."
-            )?;
+            match connect_github(data_dir, &tok, false) {
+                Ok(st) if st.mcp_enabled => writeln!(
+                    stdout,
+                    "  ✓ Saved GitHub token (0600) & enabled GitHub Remote MCP."
+                )?,
+                Ok(_) => {
+                    failures.push(
+                        "GitHub token saved but the GitHub MCP entry is not enabled".to_owned(),
+                    );
+                    writeln!(
+                        stdout,
+                        "  ✗ GitHub token saved but the GitHub Remote MCP entry is NOT enabled."
+                    )?;
+                }
+                Err(e) => {
+                    failures.push(format!("GitHub connect: {e}"));
+                    writeln!(stdout, "  ✗ GitHub connect failed: {e}")?;
+                }
+            }
         }
     }
 
@@ -719,7 +781,7 @@ pub fn run_setup_wizard(data_dir: &Path) -> anyhow::Result<()> {
             .or_else(|| find_mcp_preset(part));
         if let Some(p) = preset {
             let tok = if p.requires_token {
-                let t = prompt_line(
+                let t = prompt_secret_line(
                     &mut reader,
                     &mut stdout,
                     &format!("    Token for {} ({}): ", p.name, p.token_hint),
@@ -728,8 +790,16 @@ pub fn run_setup_wizard(data_dir: &Path) -> anyhow::Result<()> {
             } else {
                 None
             };
-            install_mcp_preset(data_dir, p.id, tok.as_deref(), None)?;
-            writeln!(stdout, "  ✓ Installed MCP preset `{}`.", p.id)?;
+            match install_mcp_preset(data_dir, p.id, tok.as_deref(), None) {
+                Ok(_) => writeln!(stdout, "  ✓ Installed MCP preset `{}`.", p.id)?,
+                Err(e) => {
+                    failures.push(format!("install MCP preset {}: {e}", p.id));
+                    writeln!(stdout, "  ✗ Failed to install MCP preset `{}`: {e}", p.id)?;
+                }
+            }
+        } else {
+            failures.push(format!("unknown MCP preset pick `{part}`"));
+            writeln!(stdout, "  ! Unknown MCP preset pick `{part}` — skipped.")?;
         }
     }
 
@@ -746,17 +816,33 @@ pub fn run_setup_wizard(data_dir: &Path) -> anyhow::Result<()> {
         writeln!(stdout, "  [{}] {t}", i + 1)?;
     }
     let t_in = prompt_line(&mut reader, &mut stdout, "  Choose 1-5 [default: 1]: ")?;
-    if let Ok(n) = t_in.parse::<usize>()
+    if t_in.is_empty() {
+        // Enter keeps the current theme (default) — not a failure.
+    } else if let Ok(n) = t_in.parse::<usize>()
         && let Some(slug) = n.checked_sub(1).and_then(|i| themes.get(i))
     {
         let mut pcfg = ProvidersConfig::load(data_dir).unwrap_or_default();
         pcfg.theme = Some((*slug).to_owned());
         pcfg.save(data_dir).map_err(|e| anyhow::anyhow!("{e}"))?;
         writeln!(stdout, "  ✓ Theme set to `{slug}`.")?;
+    } else {
+        failures.push(format!("unknown theme pick `{t_in}` (expected 1-5)"));
+        writeln!(stdout, "  ! Unknown theme pick `{t_in}` — theme unchanged.")?;
     }
 
     let mcps = list_mcp_summaries(data_dir).unwrap_or_default();
-    writeln!(stdout, "\n✓ Setup complete!")?;
+    if failures.is_empty() {
+        writeln!(stdout, "\n✓ Setup complete!")?;
+    } else {
+        writeln!(
+            stdout,
+            "\n✗ Setup finished with {} failed step(s):",
+            failures.len()
+        )?;
+        for failure in &failures {
+            writeln!(stdout, "  - {failure}")?;
+        }
+    }
     writeln!(stdout, "  Configured MCP servers: {}", mcps.len())?;
     writeln!(stdout, "  Next steps:")?;
     writeln!(
@@ -775,7 +861,27 @@ pub fn run_setup_wizard(data_dir: &Path) -> anyhow::Result<()> {
         stdout,
         "    primecortex doctor    — offline health & config check\n"
     )?;
-    Ok(())
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!(
+            "setup wizard: {} step(s) failed: {}",
+            failures.len(),
+            failures.join("; ")
+        )
+    }
+}
+
+/// Like [`prompt_line`] but with echo suppressed on a TTY
+/// (CLI-19 secret prompts: API keys, PATs, MCP tokens).
+fn prompt_secret_line<R: BufRead, W: Write>(
+    reader: &mut R,
+    out: &mut W,
+    prompt: &str,
+) -> anyhow::Result<String> {
+    write!(out, "{prompt}")?;
+    out.flush()?;
+    Ok(crate::read_secret_line_from(reader)?)
 }
 
 fn prompt_line<R: BufRead, W: Write>(
@@ -913,6 +1019,65 @@ mod tests {
         assert!(add_custom_mcp(&dir, "", "https://x", vec![], None, false).is_err());
         assert!(add_custom_mcp(&dir, "valid", "", vec![], None, false).is_err());
         assert!(!remove_mcp_server(&dir, "not-installed").expect("remove missing"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod wizard_failure_tests {
+    use super::{connect_github, run_setup_wizard_with};
+    use std::io::Cursor;
+
+    fn temp_data(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("pc-cli1718-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    /// CLI-17: when the MCP entry cannot be written (corrupt
+    /// `mcp.toml`), connect fails loudly naming the partial state —
+    /// the saved token is reported as saved-but-not-enabled, never
+    /// as full success.
+    #[test]
+    fn connect_github_names_partial_failure() {
+        let dir = temp_data("gh");
+        std::fs::write(dir.join("mcp.toml"), "this is [ not valid toml").expect("corrupt");
+        let err = connect_github(&dir, "ghp_example_token_123456", false)
+            .expect_err("corrupt mcp.toml must fail the connect");
+        let msg = err.to_string();
+        assert!(msg.contains("failed to enable the GitHub MCP entry"), "{msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CLI-18: an unknown step-1 provider slug is a recorded failure
+    /// — the wizard errors (non-zero) instead of printing
+    /// "Setup complete!".
+    #[test]
+    fn wizard_unknown_provider_fails_the_run() {
+        let dir = temp_data("wiz-bad");
+        // step1 bogus slug, step2 PAT skip, step3 skip, step4 default
+        let input = Cursor::new(b"bogus-slug-xyz\n\n\n\n".to_vec());
+        let mut out: Vec<u8> = Vec::new();
+        let err = run_setup_wizard_with(&dir, input, &mut out)
+            .expect_err("unknown provider must fail the wizard");
+        let text = String::from_utf8_lossy(&out).into_owned();
+        assert!(text.contains("Unknown provider"), "{text}");
+        assert!(!text.contains("Setup complete!"), "{text}");
+        assert!(err.to_string().contains("1 step(s) failed"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CLI-18 happy path (regression guard for the refactor): all
+    /// steps skipped/defaulted still completes successfully.
+    #[test]
+    fn wizard_all_skipped_completes() {
+        let dir = temp_data("wiz-ok");
+        let input = Cursor::new(b"\n\n\n\n".to_vec());
+        let mut out: Vec<u8> = Vec::new();
+        run_setup_wizard_with(&dir, input, &mut out).expect("clean wizard run");
+        let text = String::from_utf8_lossy(&out).into_owned();
+        assert!(text.contains("Setup complete!"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
