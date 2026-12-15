@@ -116,7 +116,12 @@ pub async fn chromium_doctor_report() -> ChromiumDoctorReport {
         Err(e) => ChromiumDoctorReport {
             binary: Some(shown),
             elapsed: None,
-            problem: Some(e.to_string()),
+            // Unwrap the Tool variant so doctor prints the bare
+            // classified text without the `tool error:` Display prefix.
+            problem: Some(match e {
+                PrimeCortexError::Tool(msg) => msg,
+                other => other.to_string(),
+            }),
         },
     }
 }
