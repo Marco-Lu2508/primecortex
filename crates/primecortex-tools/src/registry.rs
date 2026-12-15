@@ -352,17 +352,84 @@ impl ToolRegistry {
         defs
     }
 
-    /// Count of hidden (not yet activated) deferred tools.
+    /// Count of hidden (not yet activated) deferred tools: the
+    /// registry deferred layer PLUS deferred proxies registered as
+    /// ordinary tools (Smart-profile [`crate::DeferredBuiltinTool`]s,
+    /// which hide via `is_hidden_deferred`). The proxy term is load-
+    /// bearing (T28 F1): a fingerprint that only counted the layer
+    /// never moved when `tool_search` activated Smart proxies, so
+    /// cached definition snapshots stayed stale for the whole turn.
     #[must_use]
     pub fn hidden_deferred_count(&self) -> usize {
-        let Ok(guard) = self.deferred.read() else {
-            return 0;
+        let layer = match self.deferred.read() {
+            Ok(guard) => guard
+                .tools
+                .keys()
+                .filter(|k| !guard.activated.contains(*k))
+                .count(),
+            Err(poisoned) => {
+                let guard = poisoned.into_inner();
+                guard
+                    .tools
+                    .keys()
+                    .filter(|k| !guard.activated.contains(*k))
+                    .count()
+            }
         };
-        guard
+        let proxies = self
             .tools
-            .keys()
-            .filter(|k| !guard.activated.contains(*k))
-            .count()
+            .values()
+            .filter(|t| t.is_hidden_deferred())
+            .count();
+        layer + proxies
+    }
+
+    /// Fingerprint of everything that can change
+    /// [`Self::definitions`] output without a re-registration: the
+    /// deferred layer's activated set, the hidden-proxy count, and
+    /// — per distinct shared [`crate::DeferredStore`] — its
+    /// activation generation + activated count (this is what moves
+    /// when `tool_search` activates Smart built-ins or deferred MCP
+    /// tools, whose placeholder schemas swap for full ones).
+    /// Callers caching a definitions snapshot compare this between
+    /// steps and rebuild only on change.
+    #[must_use]
+    pub fn definitions_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        match self.deferred.read() {
+            Ok(guard) => {
+                guard.tools.len().hash(&mut hasher);
+                guard.activated.len().hash(&mut hasher);
+                for name in &guard.activated {
+                    name.hash(&mut hasher);
+                }
+            }
+            Err(poisoned) => {
+                let guard = poisoned.into_inner();
+                guard.tools.len().hash(&mut hasher);
+                guard.activated.len().hash(&mut hasher);
+                for name in &guard.activated {
+                    name.hash(&mut hasher);
+                }
+            }
+        }
+        let mut hidden_proxies = 0usize;
+        let mut seen_stores = std::collections::HashSet::new();
+        for tool in self.tools.values() {
+            if tool.is_hidden_deferred() {
+                hidden_proxies += 1;
+            }
+            if let Some(store) = tool.deferred_store() {
+                let ptr = Arc::as_ptr(&store) as usize;
+                if seen_stores.insert(ptr) {
+                    store.generation().hash(&mut hasher);
+                    store.activated_count().hash(&mut hasher);
+                }
+            }
+        }
+        hidden_proxies.hash(&mut hasher);
+        hasher.finish()
     }
 
     /// Search across the full tool catalog (active + deferred), ranked by relevance.

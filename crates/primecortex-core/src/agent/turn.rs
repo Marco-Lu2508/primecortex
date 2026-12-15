@@ -138,10 +138,14 @@ impl Agent {
         // already folded into `Agent::session_usage` for this turn.
         let mut folded_usage = Usage::default();
         // Cached tool definitions (item 8): built once per turn in
-        // setup; refreshed only when deferred activations change
-        // the hidden-deferred fingerprint mid-turn.
+        // setup; refreshed only when a deferred activation changed
+        // the definitions fingerprint mid-turn. The fingerprint must
+        // cover ALL activation stores (registry layer + Smart/MCP
+        // deferred proxies sharing a DeferredStore) — counting only
+        // the registry layer left Smart activations invisible and
+        // the model never saw the activated tools (T28 F1).
         let mut defs = tool_defs;
-        let mut defs_fingerprint = self.tools.hidden_deferred_count();
+        let mut defs_fingerprint = self.tools.definitions_fingerprint();
 
         for step in 0..self.cfg.guardrails.max_steps {
             if cancel.is_cancelled() {
@@ -268,7 +272,7 @@ impl Agent {
             // Cached tool definitions (item 8): refreshed only when a
             // deferred activation changed the hidden-deferred count
             // since the cache was built (`tool_search` mid-turn).
-            let fingerprint = self.tools.hidden_deferred_count();
+            let fingerprint = self.tools.definitions_fingerprint();
             if fingerprint != defs_fingerprint {
                 let mut fresh = self.tools.definitions();
                 if paging_budget.is_some() {

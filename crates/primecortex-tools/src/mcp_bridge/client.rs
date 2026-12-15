@@ -1301,6 +1301,10 @@ impl DeferredMcpTool {
 
 #[async_trait]
 impl Tool for DeferredMcpTool {
+    fn deferred_store(&self) -> Option<Arc<DeferredStore>> {
+        Some(Arc::clone(&self.store))
+    }
+
     fn definition(&self) -> ToolDefinition {
         if self.is_activated() {
             ToolDefinition {
