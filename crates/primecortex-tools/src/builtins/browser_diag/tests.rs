@@ -1,81 +1,7 @@
-use super::classify::{chromium_stderr_tail, classify_chromium_stderr};
-use super::probe::probe_chromium_binary;
 use super::{StderrCapture, discover_page_diag};
 use crate::builtins::browser_cdp::free_port;
-use primecortex_types::PrimeCortexError;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-#[test]
-fn classify_names_the_sandbox_hint_verbatim() {
-    let hint = classify_chromium_stderr(
-        "FATAL:content/browser/zygote_host/zygote_host_impl_linux.cc:144] \
-         No usable sandbox! Update your kernel",
-    );
-    assert_eq!(
-        hint,
-        "Chromium has no usable sandbox in this environment (typical in containers \
-         without unprivileged user namespaces). Fix: enable user namespaces, or run the \
-         browser as root inside the container, or set \
-         PRIMECORTEX_CHROMIUM_NO_SANDBOX=1 only when the container/VM itself is your \
-         isolation boundary."
-    );
-}
-
-#[test]
-fn classify_names_the_missing_shared_library() {
-    let hint = classify_chromium_stderr(
-        "fakechromium: error while loading shared libraries: libfakelib.so.7: \
-         cannot open shared object file: No such file or directory",
-    );
-    assert!(
-        hint.contains("missing a system library (libfakelib.so.7)"),
-        "hint must name the library: {hint}"
-    );
-    let unnamed = classify_chromium_stderr(
-        "error while loading shared libraries:  cannot open shared object file",
-    );
-    assert!(
-        unnamed.contains("missing a required shared library"),
-        "unnamed library still gets the generic library hint: {unnamed}"
-    );
-}
-
-#[test]
-fn classify_covers_display_and_generic_cases() {
-    for stderr in [
-        "[ERROR] Missing X server or $DISPLAY",
-        "Gtk-WARNING **: cannot open display: :99",
-    ] {
-        let hint = classify_chromium_stderr(stderr);
-        assert!(
-            hint.contains("could not open a display") && hint.contains("Xvfb"),
-            "{stderr:?} -> {hint}"
-        );
-    }
-    let generic = classify_chromium_stderr("some other chromium complaint");
-    assert!(
-        generic.contains("no specific cause was recognised"),
-        "unknown stderr stays generic: {generic}"
-    );
-}
-
-#[test]
-fn stderr_tail_strips_controls_and_caps_at_1kib_chars() {
-    let mut raw = String::from("\u{1b}[31mred\u{7} ");
-    raw.push_str(&"x".repeat(5000));
-    raw.push_str("\u{1b}[0mend");
-    let tail = chromium_stderr_tail(&raw);
-    assert!(
-        tail.chars().count() <= 1024,
-        "tail capped: {}",
-        tail.chars().count()
-    );
-    assert!(!tail.contains('\u{1b}'));
-    assert!(!tail.contains('\u{7}'));
-    assert!(tail.ends_with("end"), "tail keeps the end: {tail:?}");
-    assert_eq!(chromium_stderr_tail("clean\ntext\t"), "clean\ntext\t");
-}
 
 // ---------------------------------------------------------------------------
 // Fake-chromium integration tests (shell scripts, no real browser).
@@ -85,7 +11,7 @@ fn stderr_tail_strips_controls_and_caps_at_1kib_chars() {
 static FAKE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(unix)]
-fn fake_dir(tag: &str) -> std::path::PathBuf {
+pub(super) fn fake_dir(tag: &str) -> std::path::PathBuf {
     let seq = FAKE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -100,7 +26,11 @@ fn fake_dir(tag: &str) -> std::path::PathBuf {
 }
 
 #[cfg(unix)]
-fn write_executable(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+pub(super) fn write_executable(
+    dir: &std::path::Path,
+    name: &str,
+    body: &str,
+) -> std::path::PathBuf {
     use std::io::Write as _;
     let path = dir.join(name);
     let mut file = std::fs::File::create(&path).expect("create fake chromium");
@@ -144,7 +74,7 @@ fn spawn_fake(script: &std::path::Path, args: &[&str]) -> (std::process::Child, 
 }
 
 #[cfg(unix)]
-const SANDBOX_SCRIPT: &str = "#!/bin/sh\n\
+pub(super) const SANDBOX_SCRIPT: &str = "#!/bin/sh\n\
 echo 'FATAL:content/browser/zygote_host/zygote_host_impl_linux.cc:144] No usable sandbox! Update your kernel' >&2\n\
 exit 134\n";
 
@@ -313,76 +243,5 @@ async fn shared_library_failure_names_the_library() {
         "library named in hint: {text}"
     );
     assert_eq!(child.wait().expect("child wait").code(), Some(127));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Doctor probe against fake (a): classified sandbox hint, fast,
-/// no `--no-sandbox` auto-added by the probe.
-#[cfg(unix)]
-#[tokio::test]
-async fn doctor_probe_reports_sandbox_hint_fast() {
-    let dir = fake_dir("doctor-sandbox");
-    let script = write_executable(&dir, "fake-chromium", SANDBOX_SCRIPT);
-    let start = Instant::now();
-    let err = probe_chromium_binary(&script, Duration::from_secs(10))
-        .await
-        .expect_err("sandbox-fatal fake must fail the doctor probe");
-    let elapsed = start.elapsed();
-    eprintln!("DOCTOR-SANDBOX-PROOF elapsed={elapsed:?} err={err}");
-    assert!(
-        elapsed < Duration::from_secs(5),
-        "probe fails fast: {elapsed:?}"
-    );
-    assert!(
-        matches!(err, PrimeCortexError::Tool(_)),
-        "probe failure is a tool-classified error: {err:?}"
-    );
-    let text = err.to_string();
-    assert!(
-        text.contains("only when the container/VM itself is your isolation boundary"),
-        "doctor shows the classified hint: {text}"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Doctor probe against a fake that serves `/json/version` on the
-/// port it was given in argv: ok with a small latency.
-#[cfg(unix)]
-#[tokio::test]
-async fn doctor_probe_serves_version_ok() {
-    let dir = fake_dir("doctor-serving");
-    std::fs::write(
-        dir.join("version_server.py"),
-        "import sys\n\
-         from http.server import BaseHTTPRequestHandler, HTTPServer\n\
-         port = int(sys.argv[1])\n\
-         class Handler(BaseHTTPRequestHandler):\n\
-         \x20   def do_GET(self):\n\
-         \x20       body = b'{\"Browser\": \"FakeChromium\", \"Protocol-Version\": \"1.3\"}'\n\
-         \x20       self.send_response(200)\n\
-         \x20       self.send_header('Content-Type', 'application/json')\n\
-         \x20       self.send_header('Content-Length', str(len(body)))\n\
-         \x20       self.end_headers()\n\
-         \x20       self.wfile.write(body)\n\
-         \x20   def log_message(self, *args):\n\
-         \x20       pass\n\
-         HTTPServer(('127.0.0.1', port), Handler).serve_forever()\n",
-    )
-    .expect("write version server");
-    let script = write_executable(
-        &dir,
-        "fake-chromium",
-        "#!/bin/sh\n\
-         for a in \"$@\"; do case \"$a\" in --remote-debugging-port=*) port=\"${a#--remote-debugging-port=}\";; esac; done\n\
-         exec python3 \"$(dirname \"$0\")/version_server.py\" \"$port\"\n",
-    );
-    let elapsed = probe_chromium_binary(&script, Duration::from_secs(10))
-        .await
-        .expect("serving fake must pass the doctor probe");
-    assert!(
-        elapsed < Duration::from_secs(10),
-        "probe answered within budget: {elapsed:?}"
-    );
-    eprintln!("DOCTOR-OK-PROOF elapsed={elapsed:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

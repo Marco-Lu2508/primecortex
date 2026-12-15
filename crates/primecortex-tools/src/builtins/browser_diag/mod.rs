@@ -23,4 +23,6 @@ pub(crate) use poll::discover_page_diag;
 pub use probe::{ChromiumDoctorReport, chromium_doctor_report};
 
 #[cfg(test)]
+mod doctor_tests;
+#[cfg(test)]
 mod tests;
