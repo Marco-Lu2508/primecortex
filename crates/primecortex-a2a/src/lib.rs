@@ -58,9 +58,10 @@ impl AgentCard {
                 recursive subagents, and shared pure-Rust knowledge vault."
                 .into(),
             url: format!("{}/a2a", base_url.trim_end_matches('/')),
-            version: "0.9.0".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
             capabilities: AgentCapabilities {
-                streaming: true,
+                // No streaming endpoint exists yet; never advertise one.
+                streaming: false,
                 push_notifications: false,
                 state_transition_history: true,
             },
@@ -188,10 +189,41 @@ pub trait A2aTaskExecutor: Send + Sync {
     async fn execute(&self, task_id: &str, prompt: &str) -> Result<String>;
 }
 
+/// One stored task plus its cancellation handle and creation time
+/// (the latter two never serialize onto the wire).
+struct TaskEntry {
+    task: A2aTask,
+    cancel: tokio_util::sync::CancellationToken,
+    created: std::time::Instant,
+}
+
+/// Default maximum number of tasks retained by [`A2aServer`].
+pub const DEFAULT_MAX_TASKS: usize = 1024;
+/// Default task time-to-live before pruning.
+pub const DEFAULT_TASK_TTL: Duration = Duration::from_secs(3600);
+
 /// Stateful A2A JSON-RPC server store.
-#[derive(Clone, Default)]
+///
+/// Bounds: at most `max_tasks` tasks are retained and tasks older
+/// than the TTL are pruned (on send/get/cancel). Task ids are
+/// always server-generated; a client-supplied `params.id` on
+/// `tasks/send` is ignored (client ids only address existing tasks
+/// via `tasks/get`/`tasks/cancel`).
+#[derive(Clone)]
 pub struct A2aServer {
-    tasks: Arc<Mutex<HashMap<String, A2aTask>>>,
+    tasks: Arc<Mutex<HashMap<String, TaskEntry>>>,
+    max_tasks: usize,
+    task_ttl: Duration,
+}
+
+impl Default for A2aServer {
+    fn default() -> Self {
+        Self {
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            max_tasks: DEFAULT_MAX_TASKS,
+            task_ttl: DEFAULT_TASK_TTL,
+        }
+    }
 }
 
 impl A2aServer {
@@ -199,6 +231,34 @@ impl A2aServer {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create a server with explicit retention bounds: at most
+    /// `max_tasks` tasks, pruned after `task_ttl`.
+    #[must_use]
+    pub fn with_limits(max_tasks: usize, task_ttl: Duration) -> Self {
+        Self {
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            max_tasks: max_tasks.max(1),
+            task_ttl,
+        }
+    }
+
+    /// Drop expired tasks (cancelling their tokens first) from a
+    /// locked map.
+    fn prune(&self, map: &mut HashMap<String, TaskEntry>) {
+        let now = std::time::Instant::now();
+        let ttl = self.task_ttl;
+        let expired: Vec<String> = map
+            .iter()
+            .filter(|(_, e)| now.duration_since(e.created) >= ttl)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            if let Some(entry) = map.remove(&id) {
+                entry.cancel.cancel();
+            }
+        }
     }
 
     /// Dispatch one JSON-RPC 2.0 A2A request (`tasks/send`, `tasks/get`, `tasks/cancel`).
@@ -209,13 +269,11 @@ impl A2aServer {
     ) -> JsonRpcResponse {
         match req.method.as_str() {
             "tasks/send" | "message/send" => {
-                let id = req
-                    .params
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                // Server-generated id: a client-supplied `params.id`
+                // is ignored here (it may only address an existing
+                // task via tasks/get / tasks/cancel). Accepting
+                // client ids let callers overwrite other tasks.
+                let id = uuid::Uuid::new_v4().to_string();
                 let session_id = req
                     .params
                     .get("sessionId")
@@ -231,55 +289,111 @@ impl A2aServer {
                         text: prompt.clone(),
                     }],
                 };
-                let working = A2aTask {
-                    id: id.clone(),
-                    session_id: session_id.clone(),
-                    status: TaskStatus {
-                        state: TaskState::Working,
-                        message: None,
-                        timestamp: chrono::Utc::now().to_rfc3339(),
-                    },
-                    history: vec![user_msg.clone()],
-                };
-                if let Ok(mut map) = self.tasks.lock() {
-                    map.insert(id.clone(), working);
+                let cancel = tokio_util::sync::CancellationToken::new();
+                {
+                    let mut map = match self.tasks.lock() {
+                        Ok(guard) => guard,
+                        Err(_) => {
+                            return JsonRpcResponse::err(req.id, -32603, "task store unavailable");
+                        }
+                    };
+                    self.prune(&mut map);
+                    if map.len() >= self.max_tasks {
+                        return JsonRpcResponse::err(
+                            req.id,
+                            -32000,
+                            format!("task limit reached (max {})", self.max_tasks),
+                        );
+                    }
+                    map.insert(
+                        id.clone(),
+                        TaskEntry {
+                            task: A2aTask {
+                                id: id.clone(),
+                                session_id: session_id.clone(),
+                                status: TaskStatus {
+                                    state: TaskState::Working,
+                                    message: None,
+                                    timestamp: chrono::Utc::now().to_rfc3339(),
+                                },
+                                history: vec![user_msg.clone()],
+                            },
+                            cancel: cancel.clone(),
+                            created: std::time::Instant::now(),
+                        },
+                    );
                 }
 
-                let final_task = match executor.execute(&id, &prompt).await {
-                    Ok(reply) => {
-                        let agent_msg = A2aMessage {
-                            role: "agent".into(),
-                            parts: vec![A2aPart::Text { text: reply }],
-                        };
-                        A2aTask {
-                            id: id.clone(),
-                            session_id,
-                            status: TaskStatus {
-                                state: TaskState::Completed,
-                                message: Some(agent_msg.clone()),
-                                timestamp: chrono::Utc::now().to_rfc3339(),
-                            },
-                            history: vec![user_msg, agent_msg],
-                        }
-                    }
-                    Err(err) => A2aTask {
+                // Race the executor against this task's cancellation
+                // token: on cancel the executor future is dropped and
+                // the task lands as Canceled — never Completed.
+                let outcome = tokio::select! {
+                    res = executor.execute(&id, &prompt) => Some(res),
+                    () = cancel.cancelled() => None,
+                };
+                let final_task = if cancel.is_cancelled() {
+                    A2aTask {
                         id: id.clone(),
                         session_id,
                         status: TaskStatus {
-                            state: TaskState::Failed,
-                            message: Some(A2aMessage {
-                                role: "agent".into(),
-                                parts: vec![A2aPart::Text {
-                                    text: err.to_string(),
-                                }],
-                            }),
+                            state: TaskState::Canceled,
+                            message: None,
                             timestamp: chrono::Utc::now().to_rfc3339(),
                         },
                         history: vec![user_msg],
-                    },
+                    }
+                } else {
+                    match outcome {
+                        Some(Ok(reply)) => {
+                            let agent_msg = A2aMessage {
+                                role: "agent".into(),
+                                parts: vec![A2aPart::Text { text: reply }],
+                            };
+                            A2aTask {
+                                id: id.clone(),
+                                session_id,
+                                status: TaskStatus {
+                                    state: TaskState::Completed,
+                                    message: Some(agent_msg.clone()),
+                                    timestamp: chrono::Utc::now().to_rfc3339(),
+                                },
+                                history: vec![user_msg, agent_msg],
+                            }
+                        }
+                        Some(Err(err)) => A2aTask {
+                            id: id.clone(),
+                            session_id,
+                            status: TaskStatus {
+                                state: TaskState::Failed,
+                                message: Some(A2aMessage {
+                                    role: "agent".into(),
+                                    parts: vec![A2aPart::Text {
+                                        text: err.to_string(),
+                                    }],
+                                }),
+                                timestamp: chrono::Utc::now().to_rfc3339(),
+                            },
+                            history: vec![user_msg],
+                        },
+                        // Executor future dropped by the winning
+                        // cancel branch (token checked above covers
+                        // the race where both fired together).
+                        None => A2aTask {
+                            id: id.clone(),
+                            session_id,
+                            status: TaskStatus {
+                                state: TaskState::Canceled,
+                                message: None,
+                                timestamp: chrono::Utc::now().to_rfc3339(),
+                            },
+                            history: vec![user_msg],
+                        },
+                    }
                 };
-                if let Ok(mut map) = self.tasks.lock() {
-                    map.insert(id, final_task.clone());
+                if let Ok(mut map) = self.tasks.lock()
+                    && let Some(entry) = map.get_mut(&id)
+                {
+                    entry.task = final_task.clone();
                 }
                 JsonRpcResponse::ok(req.id, serde_json::to_value(final_task).unwrap_or_default())
             }
@@ -287,23 +401,36 @@ impl A2aServer {
                 let Some(id) = req.params.get("id").and_then(|v| v.as_str()) else {
                     return JsonRpcResponse::err(req.id, -32602, "missing params.id");
                 };
-                let found = self.tasks.lock().ok().and_then(|m| m.get(id).cloned());
+                let found = self.tasks.lock().ok().map(|mut map| {
+                    self.prune(&mut map);
+                    map.get(id).map(|e| e.task.clone())
+                });
                 match found {
-                    Some(task) => {
+                    Some(Some(task)) => {
                         JsonRpcResponse::ok(req.id, serde_json::to_value(task).unwrap_or_default())
                     }
-                    None => JsonRpcResponse::err(req.id, -32001, format!("task not found: {id}")),
+                    _ => JsonRpcResponse::err(req.id, -32001, format!("task not found: {id}")),
                 }
             }
             "tasks/cancel" => {
                 let Some(id) = req.params.get("id").and_then(|v| v.as_str()) else {
                     return JsonRpcResponse::err(req.id, -32602, "missing params.id");
                 };
-                let canceled = self.tasks.lock().ok().and_then(|mut m| {
-                    let t = m.get_mut(id)?;
-                    t.status.state = TaskState::Canceled;
-                    t.status.timestamp = chrono::Utc::now().to_rfc3339();
-                    Some(t.clone())
+                let canceled = self.tasks.lock().ok().and_then(|mut map| {
+                    self.prune(&mut map);
+                    let entry = map.get_mut(id)?;
+                    // Only a running task can be cancelled; a finished
+                    // task keeps its recorded state (cancel after
+                    // completion is a no-op reporting that task).
+                    if matches!(
+                        entry.task.status.state,
+                        TaskState::Working | TaskState::Submitted
+                    ) {
+                        entry.task.status.state = TaskState::Canceled;
+                        entry.task.status.timestamp = chrono::Utc::now().to_rfc3339();
+                        entry.cancel.cancel();
+                    }
+                    Some(entry.task.clone())
                 });
                 match canceled {
                     Some(task) => {
@@ -442,8 +569,7 @@ impl Tool for A2aCallTool {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string", "description": "A2A JSON-RPC endpoint URL (from AgentCard.url)."},
-                    "message": {"type": "string", "description": "Task instruction for the remote agent."},
-                    "task_id": {"type": "string", "description": "Optional explicit task ID."}
+                    "message": {"type": "string", "description": "Task instruction for the remote agent."}
                 },
                 "required": ["url", "message"],
                 "additionalProperties": false
@@ -464,17 +590,12 @@ impl Tool for A2aCallTool {
             .get("message")
             .and_then(|v| v.as_str())
             .ok_or_else(|| PrimeCortexError::InvalidInput("a2a.call: message required".into()))?;
-        let task_id = arguments
-            .get("task_id")
-            .and_then(|v| v.as_str())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        // Server-generated task ids: the client never imposes one.
         let rpc = JsonRpcRequest {
             jsonrpc: "2.0".into(),
             id: serde_json::json!(1),
             method: "tasks/send".into(),
             params: serde_json::json!({
-                "id": task_id,
                 "message": {
                     "role": "user",
                     "parts": [{ "type": "text", "text": message }]
@@ -529,58 +650,168 @@ mod tests {
         }
     }
 
+    fn rpc(id: u32, method: &str, params: serde_json::Value) -> JsonRpcRequest {
+        JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: serde_json::json!(id),
+            method: method.into(),
+            params,
+        }
+    }
+
+    fn send_params(text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "message": {"role": "user", "parts": [{"type": "text", "text": text}]}
+        })
+    }
+
     #[tokio::test]
     async fn a2a_server_handles_send_get_cancel_and_agent_card() {
         let card = AgentCard::primecortex_default("http://127.0.0.1:8765");
         assert_eq!(card.url, "http://127.0.0.1:8765/a2a");
-        assert!(card.capabilities.streaming);
+        assert!(
+            !card.capabilities.streaming,
+            "card must not advertise streaming"
+        );
+        assert_eq!(card.version, env!("CARGO_PKG_VERSION"));
         assert!(card.skills.len() >= 3);
 
         let srv = A2aServer::new();
-        let res = srv
-            .handle(
-                JsonRpcRequest {
-                    jsonrpc: "2.0".into(),
-                    id: serde_json::json!(1),
-                    method: "tasks/send".into(),
-                    params: serde_json::json!({
-                        "id": "task-42",
-                        "message": {"role": "user", "parts": [{"type": "text", "text": "hello a2a"}]}
-                    }),
-                },
-                &EchoExec,
-            )
-            .await;
-        assert!(res.error.is_none());
+        // Client-chosen id is ignored: the server mints its own.
+        let mut params = send_params("hello a2a");
+        params["id"] = serde_json::json!("task-42");
+        let res = srv.handle(rpc(1, "tasks/send", params), &EchoExec).await;
+        assert!(res.error.is_none(), "{res:?}");
         let task: A2aTask = serde_json::from_value(res.result.expect("result")).expect("task");
         assert_eq!(task.status.state, TaskState::Completed);
+        assert_ne!(task.id, "task-42", "client id must not be adopted");
 
+        // tasks/get works with the server id, not the client id.
         let get_res = srv
             .handle(
-                JsonRpcRequest {
-                    jsonrpc: "2.0".into(),
-                    id: serde_json::json!(2),
-                    method: "tasks/get".into(),
-                    params: serde_json::json!({"id": "task-42"}),
-                },
+                rpc(2, "tasks/get", serde_json::json!({"id": task.id})),
                 &EchoExec,
             )
             .await;
-        assert!(get_res.error.is_none());
+        assert!(get_res.error.is_none(), "{get_res:?}");
+        let get_client = srv
+            .handle(
+                rpc(3, "tasks/get", serde_json::json!({"id": "task-42"})),
+                &EchoExec,
+            )
+            .await;
+        assert!(get_client.error.is_some(), "client id must not resolve");
 
+        // Cancel after completion is a no-op: recorded state stands.
         let cancel_res = srv
             .handle(
-                JsonRpcRequest {
-                    jsonrpc: "2.0".into(),
-                    id: serde_json::json!(3),
-                    method: "tasks/cancel".into(),
-                    params: serde_json::json!({"id": "task-42"}),
-                },
+                rpc(4, "tasks/cancel", serde_json::json!({"id": task.id})),
                 &EchoExec,
+            )
+            .await;
+        let after: A2aTask =
+            serde_json::from_value(cancel_res.result.expect("result")).expect("task");
+        assert_eq!(after.status.state, TaskState::Completed);
+    }
+
+    struct HangingExec;
+
+    #[async_trait]
+    impl A2aTaskExecutor for HangingExec {
+        async fn execute(&self, _task_id: &str, _prompt: &str) -> Result<String> {
+            std::future::pending::<Result<String>>().await
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_during_work_never_becomes_completed() {
+        let srv = Arc::new(A2aServer::new());
+        let exec: Arc<dyn A2aTaskExecutor> = Arc::new(HangingExec);
+        let send_srv = Arc::clone(&srv);
+        let send_exec = Arc::clone(&exec);
+        let send_task = tokio::spawn(async move {
+            send_srv
+                .handle(
+                    rpc(1, "tasks/send", send_params("hang please")),
+                    &*send_exec,
+                )
+                .await
+        });
+        // Wait until the working task is registered, then cancel it.
+        // The server id is unknown to us, so find it via the store:
+        // poll tasks/get is impossible without the id — instead peek
+        // at the one entry through a cancel-free probe: the entry
+        // appears in the map; read its id under the lock (test-only
+        // access to the private store).
+        let mut task_id: Option<String> = None;
+        for _ in 0..100 {
+            {
+                let map = srv.tasks.lock().expect("tasks");
+                if let Some(id) = map.keys().next() {
+                    task_id = Some(id.clone());
+                }
+            }
+            if task_id.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let task_id = task_id.expect("working task registered");
+        let cancel_res = srv
+            .handle(
+                rpc(2, "tasks/cancel", serde_json::json!({"id": task_id})),
+                &*exec,
             )
             .await;
         let canceled: A2aTask =
             serde_json::from_value(cancel_res.result.expect("result")).expect("task");
         assert_eq!(canceled.status.state, TaskState::Canceled);
+
+        // The in-flight send resolves as Canceled, never Completed.
+        let send_res = tokio::time::timeout(Duration::from_secs(2), send_task)
+            .await
+            .expect("send must resolve after cancel")
+            .expect("send task panicked");
+        let final_task: A2aTask =
+            serde_json::from_value(send_res.result.expect("result")).expect("task");
+        assert_eq!(final_task.status.state, TaskState::Canceled);
+    }
+
+    #[tokio::test]
+    async fn task_ttl_prunes_and_max_count_rejects() {
+        // TTL 0: everything is already expired at the next request.
+        let srv = A2aServer::with_limits(10, Duration::ZERO);
+        let res = srv
+            .handle(rpc(1, "tasks/send", send_params("hi")), &EchoExec)
+            .await;
+        let task: A2aTask = serde_json::from_value(res.result.expect("result")).expect("task");
+        assert_eq!(task.status.state, TaskState::Completed);
+        let get_res = srv
+            .handle(
+                rpc(2, "tasks/get", serde_json::json!({"id": task.id})),
+                &EchoExec,
+            )
+            .await;
+        assert!(get_res.error.is_some(), "expired task must be pruned");
+
+        // Max count: third send is refused with a JSON-RPC error.
+        let srv = A2aServer::with_limits(2, Duration::from_secs(3600));
+        for i in 0..2 {
+            let res = srv
+                .handle(rpc(i, "tasks/send", send_params("x")), &EchoExec)
+                .await;
+            assert!(res.error.is_none(), "{res:?}");
+        }
+        let third = srv
+            .handle(rpc(3, "tasks/send", send_params("x")), &EchoExec)
+            .await;
+        assert!(
+            third.error.is_some(),
+            "over-limit send must be refused: {third:?}"
+        );
+        assert_eq!(
+            third.error.expect("error")["code"],
+            serde_json::json!(-32000)
+        );
     }
 }
