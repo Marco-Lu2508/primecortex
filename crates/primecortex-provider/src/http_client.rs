@@ -21,6 +21,66 @@ use reqwest::Client;
 use std::pin::Pin;
 use std::time::Duration;
 
+/// Largest single-shot (non-streaming) response body accepted
+/// anywhere in this crate (PROV-6): token endpoints, model lists,
+/// probes and embedding replies are small JSON documents; a body
+/// beyond this is a hostile/broken endpoint, not data to buffer.
+pub const MAX_SINGLE_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Largest SSE frame accepted before a stream error (PROV-6).
+pub const MAX_SSE_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Read a response body chunk-wise, refusing past `cap` bytes
+/// (PROV-6) instead of buffering the whole body first.
+pub async fn read_body_capped(
+    mut resp: reqwest::Response,
+    cap: usize,
+) -> Result<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        PrimeCortexError::Provider(format!("response body unreadable: {e}"))
+    })? {
+        if out.len() + chunk.len() > cap {
+            return Err(PrimeCortexError::Provider(format!(
+                "response body exceeds {cap} byte cap"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// Read only the first `cap` bytes of a response body (error
+/// snippets): stops reading at the cap instead of consuming a
+/// potentially endless error body (PROV-6).
+pub async fn read_body_prefix(
+    mut resp: reqwest::Response,
+    cap: usize,
+) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    while out.len() < cap {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = (cap - out.len()).min(chunk.len());
+                out.extend_from_slice(&chunk[..take]);
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// Read and JSON-decode a single-shot response under the crate
+/// body cap (PROV-6).
+pub async fn read_json_capped<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+) -> Result<T> {
+    let bytes = read_body_capped(resp, MAX_SINGLE_BODY_BYTES).await?;
+    serde_json::from_slice(&bytes).map_err(|e| {
+        PrimeCortexError::Provider(format!("invalid JSON response: {e}"))
+    })
+}
+
 /// Build the shared HTTP client for `cfg`.
 ///
 /// - connect timeout: `cfg.connect_timeout`
@@ -32,26 +92,33 @@ use std::time::Duration;
 ///   honestly at request time instead of disabling verification)
 /// - build failure: `Err`, never a silently downgraded client
 pub fn http_client(cfg: &RetryConfig) -> Result<Client> {
-    let mut builder = Client::builder()
-        .connect_timeout(cfg.connect_timeout)
-        .tcp_keepalive(Some(Duration::from_secs(30)));
-    builder = apply_ssl_cert_file(builder);
-    builder
-        .build()
-        .map_err(|e| PrimeCortexError::Provider(format!("http client build failed: {e}")))
+    build_client(cfg, None)
 }
 
 /// Build a client for single-shot calls (OAuth token exchange,
 /// probes, catalog sync) from an explicit total timeout. The
-/// timeout is applied by the caller around send+body; this helper
-/// still routes through [`http_client`] so connect/CA wiring
-/// stays identical everywhere.
+/// timeout is a reqwest *total* timeout (send + body read), so a
+/// slow-drip body cannot hang the caller past it (PROV-6/D5);
+/// connect/CA wiring stays identical to [`http_client`].
 pub fn http_client_with_request_timeout(request_timeout: Option<Duration>) -> Result<Client> {
     let cfg = RetryConfig {
         request_timeout,
         ..RetryConfig::default()
     };
-    http_client(&cfg)
+    build_client(&cfg, request_timeout)
+}
+
+fn build_client(cfg: &RetryConfig, total_timeout: Option<Duration>) -> Result<Client> {
+    let mut builder = Client::builder()
+        .connect_timeout(cfg.connect_timeout)
+        .tcp_keepalive(Some(Duration::from_secs(30)));
+    if let Some(t) = total_timeout {
+        builder = builder.timeout(t);
+    }
+    builder = apply_ssl_cert_file(builder);
+    builder
+        .build()
+        .map_err(|e| PrimeCortexError::Provider(format!("http client build failed: {e}")))
 }
 
 /// Add the `SSL_CERT_FILE` supplemental root, when usable.

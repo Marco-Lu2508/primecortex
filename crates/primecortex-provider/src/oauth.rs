@@ -463,16 +463,18 @@ pub async fn exchange_pkce_code(
         .map_err(|e| PrimeCortexError::Provider(format!("oauth token exchange failed: {e}")))?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        // PROV-6: capped prefix read (client total timeout also bounds it).
+        let bytes = crate::http_client::read_body_prefix(resp, 8 * 1024).await;
+        let body = String::from_utf8_lossy(&bytes);
         return Err(PrimeCortexError::Provider(format!(
             "oauth token exchange HTTP {status}: {}",
             body.chars().take(240).collect::<String>()
         )));
     }
-    let val: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| PrimeCortexError::Provider(format!("oauth token json: {e}")))?;
+    let val: serde_json::Value =
+        crate::http_client::read_json_capped(resp)
+            .await
+            .map_err(|e| PrimeCortexError::Provider(format!("oauth token json: {e}")))?;
     parse_token_response(&val, Some(token_url.to_owned()), Some(client_id))
 }
 
@@ -507,16 +509,17 @@ pub async fn refresh_oauth_token(
         .map_err(|e| PrimeCortexError::Provider(format!("oauth refresh failed: {e}")))?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let bytes = crate::http_client::read_body_prefix(resp, 8 * 1024).await;
+        let body = String::from_utf8_lossy(&bytes);
         return Err(PrimeCortexError::Provider(format!(
             "oauth refresh HTTP {status}: {}",
             body.chars().take(240).collect::<String>()
         )));
     }
-    let val: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| PrimeCortexError::Provider(format!("oauth refresh json: {e}")))?;
+    let val: serde_json::Value =
+        crate::http_client::read_json_capped(resp)
+            .await
+            .map_err(|e| PrimeCortexError::Provider(format!("oauth refresh json: {e}")))?;
     let mut updated = parse_token_response(&val, Some(token_url.to_owned()), Some(client_id))?;
     if updated.refresh_token.is_none() {
         updated.refresh_token = existing.refresh_token.clone();

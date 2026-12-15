@@ -178,6 +178,10 @@ pub enum VertexAuth {
     AuthorizedUser(VertexAuthorizedUser),
     /// Pre-issued static bearer token (tests or external token manager).
     StaticBearer(String),
+    /// Malformed stored credential (e.g. truncated service-account
+    /// JSON, PROV-17): using it fails loudly at first use instead
+    /// of sending the raw credential material as a bearer token.
+    Broken(String),
 }
 
 impl std::fmt::Debug for VertexServiceAccount {
@@ -212,6 +216,10 @@ impl std::fmt::Debug for VertexAuth {
             Self::StaticBearer(token) => f
                 .debug_tuple("StaticBearer")
                 .field(&crate::redacted_debug(token))
+                .finish(),
+            Self::Broken(msg) => f
+                .debug_tuple("Broken")
+                .field(&crate::redacted_debug(msg))
                 .finish(),
         }
     }
@@ -277,6 +285,41 @@ impl VertexAuth {
             "Vertex AI credentials not found: set GOOGLE_APPLICATION_CREDENTIALS or provide service account JSON"
                 .into(),
         ))
+    }
+
+    /// Resolve a stored catalog key into auth (PROV-17): a
+    /// `{`-prefixed key is service-account JSON and a `.json` path
+    /// to an existing file is a credentials file — parse failures
+    /// yield [`Self::Broken`] (loud error at first use), NEVER the
+    /// raw credential string as a static bearer. Any other
+    /// non-empty key is a static bearer; empty stays empty bearer
+    /// (the ADC branch lives in the catalog builder).
+    #[must_use]
+    pub fn from_stored_key(key: &str) -> (Self, Option<String>) {
+        let trimmed = key.trim();
+        if trimmed.starts_with('{') {
+            match Self::from_json_str(trimmed) {
+                Ok(pair) => pair,
+                Err(e) => (
+                    Self::Broken(format!(
+                        "stored Vertex credential is not valid service-account JSON: {e}"
+                    )),
+                    None,
+                ),
+            }
+        } else if trimmed.ends_with(".json") && Path::new(trimmed).is_file() {
+            match Self::from_file(trimmed) {
+                Ok(pair) => pair,
+                Err(e) => (
+                    Self::Broken(format!(
+                        "stored Vertex credential file {trimmed} is invalid: {e}"
+                    )),
+                    None,
+                ),
+            }
+        } else {
+            (Self::StaticBearer(trimmed.to_owned()), None)
+        }
     }
 }
 
@@ -444,9 +487,13 @@ impl VertexProvider {
         {
             return Ok(c.access_token.clone());
         }
-        let client = self.client.client()?;
-        let (tok, ttl) = match &self.cfg.auth {
-            VertexAuth::StaticBearer(s) => (s.clone(), 3600u64),
+        let client = self.client.client()?.clone();
+        // PROV-6/D5: fetch is time-bounded below (send + capped
+        // body) so an unresponsive token endpoint cannot hang
+        // every waiter queued on the cache lock.
+        let fetch = async {
+            match &self.cfg.auth {
+            VertexAuth::StaticBearer(s) => Ok((s.clone(), 3600u64)),
             VertexAuth::ServiceAccount(sa) => {
                 let jwt = build_rs256_service_account_jwt(sa, now)?;
                 let token_uri = sa
@@ -465,7 +512,7 @@ impl VertexProvider {
                     .map_err(|e| {
                         PrimeCortexError::Provider(format!("Vertex OAuth exchange: {e}"))
                     })?;
-                parse_google_token_response(resp).await?
+                parse_google_token_response(resp).await
             }
             VertexAuth::AuthorizedUser(au) => {
                 let token_uri = au
@@ -484,9 +531,16 @@ impl VertexProvider {
                     .send()
                     .await
                     .map_err(|e| PrimeCortexError::Provider(format!("Vertex ADC refresh: {e}")))?;
-                parse_google_token_response(resp).await?
+                parse_google_token_response(resp).await
+            }
+            VertexAuth::Broken(msg) => Err(PrimeCortexError::InvalidInput(msg.clone())),
             }
         };
+        let (tok, ttl) = tokio::time::timeout(std::time::Duration::from_secs(30), fetch)
+            .await
+            .map_err(|_| {
+                PrimeCortexError::Provider("Vertex OAuth token fetch timed out".into())
+            })??;
         *guard = Some(CachedToken {
             access_token: tok.clone(),
             expires_at_unix: now + ttl,
@@ -936,20 +990,36 @@ impl Provider for VertexProvider {
             if !self.cfg.project_id.trim().is_empty() {
                 req = req.header("x-goog-user-project", self.cfg.project_id.trim());
             }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| PrimeCortexError::Provider(format!("vertex list_models: {e}")))?;
-            if !resp.status().is_success() {
-                return Err(PrimeCortexError::Provider(format!(
-                    "vertex list_models HTTP {}",
-                    resp.status().as_u16()
-                )));
-            }
-            let body: serde_json::Value = resp
-                .json()
-                .await
-                .map_err(|e| PrimeCortexError::Provider(format!("vertex list_models json: {e}")))?;
+            // PROV-6: time-bounded, size-capped page fetch.
+            let page_timeout = self
+                .cfg
+                .retry
+                .request_timeout
+                .unwrap_or(std::time::Duration::from_secs(30));
+            let fetch = async {
+                let resp = req.send().await.map_err(|e| {
+                    PrimeCortexError::Provider(format!("vertex list_models: {e}"))
+                })?;
+                if !resp.status().is_success() {
+                    return Err(PrimeCortexError::Provider(format!(
+                        "vertex list_models HTTP {}",
+                        resp.status().as_u16()
+                    )));
+                }
+                crate::http_client::read_json_capped::<serde_json::Value>(resp)
+                    .await
+                    .map_err(|e| {
+                        PrimeCortexError::Provider(format!("vertex list_models json: {e}"))
+                    })
+            };
+            let body: serde_json::Value = match tokio::time::timeout(page_timeout, fetch).await {
+                Ok(r) => r?,
+                Err(_) => {
+                    return Err(PrimeCortexError::Provider(
+                        "vertex list_models timed out".into(),
+                    ));
+                }
+            };
             let arr = body
                 .get("publisherModels")
                 .or_else(|| body.get("models"))
@@ -1588,7 +1658,13 @@ fn pem_pkcs8_to_der(pem: &str) -> Result<Vec<u8>> {
 
 async fn parse_google_token_response(resp: reqwest::Response) -> Result<(String, u64)> {
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+    // PROV-6: capped body read instead of `resp.text()` unbounded.
+    let bytes = crate::http_client::read_body_capped(
+        resp,
+        crate::http_client::MAX_SINGLE_BODY_BYTES,
+    )
+    .await?;
+    let text = String::from_utf8_lossy(&bytes);
     if !status.is_success() {
         return Err(PrimeCortexError::Provider(format!(
             "Google OAuth token endpoint HTTP {}: {}",
@@ -2689,6 +2765,46 @@ mod tests {
             err.to_string().contains("collision"),
             "got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn malformed_sa_json_never_becomes_a_bearer_token() {
+        // PROV-17 regression: truncated SA JSON must fail loudly,
+        // never be sent as `Authorization: Bearer <whole JSON>`.
+        let secret = "PROV17-SECRET-KEY-MATERIAL";
+        let raw = format!(
+            "{{\"type\":\"service_account\",\"client_email\":\"svc@example.com\",\"private_key\":\"{secret}\""
+        );
+        let (auth, _proj) = VertexAuth::from_stored_key(&raw);
+        assert!(
+            matches!(auth, VertexAuth::Broken(_)),
+            "malformed JSON must resolve to Broken, got {auth:?}"
+        );
+        assert!(
+            !format!("{auth:?}").contains(secret),
+            "Debug must not leak credential material"
+        );
+        let p = VertexProvider::new(VertexConfig {
+            project_id: "p".into(),
+            location: "global".into(),
+            model: "gemini-2.5-pro".into(),
+            wire: VertexWire::Gemini,
+            auth,
+            api_version: String::new(),
+            endpoint_override: None,
+            labels: BTreeMap::new(),
+            retry: RetryConfig::default(),
+        });
+        let err = match p.bearer_token().await {
+            Ok(_) => panic!("Broken auth must fail at first use"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("not valid service-account JSON"), "got: {msg}");
+        assert!(!msg.contains(secret), "error must not echo the credential");
+        // A plain (non-JSON-shaped) key still works as a bearer.
+        let (ok_auth, _) = VertexAuth::from_stored_key("plain-token");
+        assert!(matches!(ok_auth, VertexAuth::StaticBearer(ref t) if t == "plain-token"));
     }
 
     #[test]

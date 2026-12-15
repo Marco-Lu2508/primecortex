@@ -662,10 +662,10 @@ impl Provider for GeminiProvider {
                     "gemini list_models HTTP {status}"
                 )));
             }
-            let body: serde_json::Value = resp
-                .json()
-                .await
-                .map_err(|e| PrimeCortexError::Provider(format!("gemini list_models json: {e}")))?;
+            let body: serde_json::Value =
+                crate::http_client::read_json_capped(resp)
+                    .await
+                    .map_err(|e| PrimeCortexError::Provider(format!("gemini list_models json: {e}")))?;
             for item in body
                 .get("models")
                 .and_then(|v| v.as_array())

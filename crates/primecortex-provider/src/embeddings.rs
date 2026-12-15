@@ -269,13 +269,17 @@ impl Embedder for OpenAiEmbedder {
                     message: format!("embeddings request failed: {e}"),
                 })?;
             let status = resp.status();
-            let text_body = resp
-                .text()
-                .await
-                .map_err(|e| PrimeCortexError::ProviderDetailed {
-                    status: Some(status.as_u16()),
-                    message: format!("embeddings response unreadable: {e}"),
-                })?;
+            // PROV-6: capped body read (attempt is timeout-wrapped).
+            let body_bytes = crate::http_client::read_body_capped(
+                resp,
+                crate::http_client::MAX_SINGLE_BODY_BYTES,
+            )
+            .await
+            .map_err(|e| PrimeCortexError::ProviderDetailed {
+                status: Some(status.as_u16()),
+                message: format!("embeddings response unreadable: {e}"),
+            })?;
+            let text_body = String::from_utf8_lossy(&body_bytes).into_owned();
             if !status.is_success() {
                 return Err(PrimeCortexError::ProviderDetailed {
                     status: Some(status.as_u16()),

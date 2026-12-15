@@ -86,7 +86,8 @@ pub async fn status_error_internal(resp: reqwest::Response, prefix: &str) -> Pro
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| parse_retry_after(value, unix_now_secs()));
-    let text = resp.text().await.unwrap_or_default();
+    let bytes = crate::http_client::read_body_prefix(resp, 8 * 1024).await;
+    let text = String::from_utf8_lossy(&bytes);
     ProviderHttpError {
         status: Some(status.as_u16()),
         message: format!(
@@ -103,6 +104,11 @@ fn unix_now_secs() -> u64 {
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
+
+/// Largest `Retry-After` hint honoured as a sleep (PROV-7): beyond
+/// this the retry is refused terminally instead of hanging the
+/// turn past any user cancel.
+pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
 
 /// Parse a `Retry-After` header value: delta-seconds (`120`) or
 /// an HTTP-date in IMF-fixdate form (`Wed, 21 Oct 2015 07:28:00
@@ -135,6 +141,15 @@ fn parse_http_date_secs(value: &str) -> Option<u64> {
     if hms.next().is_some() || parts.next().is_some_and(|zone| zone != "GMT") {
         return None;
     }
+    // PROV-7: validate ranges — day 99 / hour 99 must not parse
+    // into a far-future date the retry loop would sleep on.
+    if !(1970..=9999).contains(&year) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let max_day = days_in_month(year, month)?;
+    if day == 0 || day > max_day {
+        return None;
+    }
     let days = days_from_civil(year, month, day)?;
     days.checked_mul(86_400)?
         .checked_add(hour * 3600 + minute * 60 + second)
@@ -154,6 +169,17 @@ fn month_number(name: &str) -> Option<u64> {
         "Oct" => Some(10),
         "Nov" => Some(11),
         "Dec" => Some(12),
+        _ => None,
+    }
+}
+
+/// Days in `month` (1-12) of `year` (proleptic Gregorian leap rule).
+fn days_in_month(year: i64, month: u64) -> Option<u64> {
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if leap { 29 } else { 28 }),
         _ => None,
     }
 }
@@ -196,6 +222,11 @@ where
                 if !e.is_retryable() || !cfg.allows_retry(attempt) {
                     return Err(e.into_prime());
                 }
+                // PROV-7: an absurd Retry-After is terminal, not a
+                // multi-hour sleep past any user cancel.
+                if e.retry_after.is_some_and(|h| h > MAX_RETRY_AFTER) {
+                    return Err(e.into_prime());
+                }
                 let hint = e.retry_after;
                 let delay = cfg.delay_for_with_retry_after(attempt, jitter.next01(), hint);
                 sleeper.sleep(delay).await;
@@ -232,7 +263,51 @@ mod tests {
         );
         assert_eq!(parse_retry_after("soon", 0), None);
         assert_eq!(parse_retry_after("-5", 0), None);
-        assert!(parse_retry_after("Wed, 99 Oct 2015 07:28:00 GMT", 0).is_some());
+        // PROV-7 regression: out-of-range fields must not parse.
+        assert_eq!(parse_retry_after("Wed, 99 Oct 2015 07:28:00 GMT", 0), None);
+        assert_eq!(parse_retry_after("Wed, 21 Oct 2015 99:28:00 GMT", 0), None);
+        assert_eq!(parse_retry_after("Wed, 31 Apr 2015 07:28:00 GMT", 0), None);
+        assert_eq!(parse_retry_after("Wed, 21 Foo 2015 07:28:00 GMT", 0), None);
+        // Feb 29 in a leap year is valid; in a common year it is not.
+        assert!(parse_retry_after("Mon, 29 Feb 2016 07:28:00 GMT", 0).is_some());
+        assert_eq!(parse_retry_after("Sun, 29 Feb 2015 07:28:00 GMT", 0), None);
+    }
+
+    #[tokio::test]
+    async fn absurd_retry_after_is_terminal_not_a_sleep() {
+        // PROV-7 regression.
+        let sleeper = Arc::new(RecordingSleeper::default());
+        let jitter: Arc<dyn JitterSource> = Arc::new(FixedJitter(0.5));
+        let cfg = RetryConfig::default();
+        let out: Result<&str> = retry_http(
+            &cfg,
+            &(sleeper.clone() as Arc<dyn Sleeper>),
+            &jitter,
+            |_attempt| async move {
+                Err(ProviderHttpError {
+                    status: Some(429),
+                    message: "rate limited".into(),
+                    retry_after: Some(Duration::from_secs(9_999_999)),
+                })
+            },
+        )
+        .await;
+        assert!(matches!(
+            out,
+            Err(PrimeCortexError::ProviderDetailed {
+                status: Some(429),
+                ..
+            })
+        ));
+        assert!(
+            sleeper.0.lock().expect("lock").is_empty(),
+            "no sleep may be scheduled for an absurd hint"
+        );
+        // Direct delay computation is capped too.
+        assert_eq!(
+            cfg.delay_for_with_retry_after(0, 0.5, Some(Duration::from_secs(999_999))),
+            MAX_RETRY_AFTER
+        );
     }
 
     #[test]

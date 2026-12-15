@@ -522,26 +522,35 @@ impl Provider for AzureFoundryProvider {
                 AzureAuth::ApiKey(k) => req = req.header("api-key", k),
                 AzureAuth::EntraBearer(t) => req = req.bearer_auth(t),
             }
-            let resp = match req.send().await {
-                Ok(resp) => resp,
-                Err(e) => {
-                    last_error = Some(format!("{url}: {e}"));
+            // PROV-6: time-bounded, size-capped fetch per endpoint.
+            let page_timeout = self
+                .cfg
+                .retry
+                .request_timeout
+                .unwrap_or(std::time::Duration::from_secs(30));
+            let attempt = async {
+                let resp = req.send().await.map_err(|e| e.to_string())?;
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let bytes = crate::http_client::read_body_prefix(resp, 8 * 1024).await;
+                    let snippet = String::from_utf8_lossy(&bytes).into_owned();
+                    return Err(format!(
+                        "{url} returned {status}: {}",
+                        snippet.chars().take(200).collect::<String>()
+                    ));
+                }
+                crate::http_client::read_json_capped::<serde_json::Value>(resp)
+                    .await
+                    .map_err(|e| format!("{url}: invalid json: {e}"))
+            };
+            let v: serde_json::Value = match tokio::time::timeout(page_timeout, attempt).await {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => {
+                    last_error = Some(e);
                     continue;
                 }
-            };
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let snippet = resp.text().await.unwrap_or_default();
-                last_error = Some(format!(
-                    "{url} returned {status}: {}",
-                    snippet.chars().take(200).collect::<String>()
-                ));
-                continue;
-            }
-            let v: serde_json::Value = match resp.json().await {
-                Ok(v) => v,
-                Err(e) => {
-                    last_error = Some(format!("{url}: invalid json: {e}"));
+                Err(_) => {
+                    last_error = Some(format!("{url}: timed out"));
                     continue;
                 }
             };
