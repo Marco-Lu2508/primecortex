@@ -62,3 +62,25 @@ fn walk_respects_gitignore_and_hidden_rules() {
     assert!(found.contains(&"src/main.rs".to_owned()), "got {found:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn walk_skips_symlinks_to_outside_and_inside() {
+    let root = temp_root("symlink-skip");
+    let outside = temp_root("symlink-outside");
+    std::fs::write(outside.join("secret.txt"), "needle outside").expect("fixture");
+    std::fs::write(root.join("real.txt"), "inside").expect("fixture");
+    std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("link-file.txt"))
+        .expect("symlink file");
+    std::os::unix::fs::symlink(&outside, root.join("link-dir")).expect("symlink dir");
+    std::os::unix::fs::symlink(root.join("real.txt"), root.join("link-inside.txt"))
+        .expect("symlink inside");
+
+    let found: Vec<String> = walk(&root, WalkOptions::search())
+        .iter()
+        .map(|e| slash_path(e.path.strip_prefix(&root).expect("under root")))
+        .collect();
+    assert_eq!(found, vec!["real.txt".to_owned()], "got {found:?}");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&outside);
+}

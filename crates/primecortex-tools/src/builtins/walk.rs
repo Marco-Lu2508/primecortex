@@ -126,6 +126,14 @@ struct IgnoreStack {
 impl IgnoreStack {
     fn push_dir(&mut self, dir: &Path) {
         let path = dir.join(".gitignore");
+        // A symlinked .gitignore is not honored (its target could be
+        // anywhere); walker entries are symlink-free by construction.
+        if std::fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return;
+        }
         let Ok(content) = std::fs::read_to_string(&path) else {
             return;
         };
@@ -180,7 +188,10 @@ impl IgnoreStack {
 ///
 /// Hidden entries are skipped when `options.skip_hidden` is set (except
 /// that a name matched by an explicit negation is still included).
-/// `.git` is always skipped. Symlinked directories are not followed.
+/// `.git` is always skipped. Symlinks are never followed or returned:
+/// a symlink (to a file or a directory, inside or outside the root) is
+/// skipped entirely, so a walker consumer that opens returned paths
+/// can never be led out of the root through a planted link.
 pub(crate) fn walk(root: &Path, options: WalkOptions) -> Vec<WalkEntry> {
     let mut out: Vec<WalkEntry> = Vec::new();
     let mut stack: Vec<(PathBuf, IgnoreStack)> = Vec::new();
@@ -199,10 +210,18 @@ pub(crate) fn walk(root: &Path, options: WalkOptions) -> Vec<WalkEntry> {
         for entry in entries {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            let is_dir = entry
-                .file_type()
+            let file_type = entry.file_type().ok();
+            // Never follow or return symlinks: `DirEntry::file_type`
+            // does not traverse the link, so a symlink-to-file would
+            // otherwise be classified as a plain file and a later
+            // `fs::read` by a walker consumer would follow it out of
+            // the workspace.
+            if file_type.map(|t| t.is_symlink()).unwrap_or(false) {
+                continue;
+            }
+            let is_dir = file_type
                 .map(|t| t.is_dir())
-                .unwrap_or_else(|_| path.is_dir());
+                .unwrap_or_else(|| path.is_dir());
             if name == ".git" {
                 continue;
             }
