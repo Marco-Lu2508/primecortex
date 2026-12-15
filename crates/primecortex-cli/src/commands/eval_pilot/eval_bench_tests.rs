@@ -248,7 +248,7 @@ fn pilot_all_lessons_enumerates_migration_scopes() {
     let store = primecortex_memory::MemoryStore::in_memory().expect("memory");
     for scope in ["migrations/**", "*.sql"] {
         let mut lesson = primecortex_memory::Lesson::new(
-            "distilled migration advice",
+            "distilled migration advice for `migrations/0002_next.sql` sequencing",
             primecortex_memory::LessonProvenance::verified("s-enum", "s-enum", 1_700_000_000),
         );
         lesson.scope_glob = scope.to_owned();

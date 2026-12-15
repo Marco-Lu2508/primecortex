@@ -8,15 +8,36 @@ use super::super::*;
 /// in Unicode scalar characters (pc16, Opus Q6.5: ≤400 chars per
 /// injection): one first-touch / on-failure / turn-start event renders
 /// at most this many chars (header included), top-k lessons by store
-/// ranking, lines truncated to fit — the global
-/// [`MAX_LEARNED_CONTEXT_CHARS`] budget still applies on top via
-/// [`plan_injection_budget`] (over-budget lessons are logged dropped).
+/// ranking, lines truncated to fit. Wave 4: lessons draw from the
+/// dedicated lesson budget ([`LESSON_INJECTION_TURN_BUDGET_CHARS`]),
+/// counted separately from [`MAX_LEARNED_CONTEXT_CHARS`] inside
+/// [`append_lesson_injections`], so profile preferences cannot starve
+/// lessons out of the shared pool.
 pub const LESSON_INJECTION_MAX_CHARS: usize = 400;
 
-/// Max lessons rendered per injection event (pc16 top-k): the
-/// store-ranked head of the eligible list. The 400-char block cap
-/// binds below this for long lesson texts.
-pub const LESSON_INJECTION_TOP_K: usize = 3;
+/// Max lessons rendered per injection event (Wave 4 dose limit,
+/// R3B C5: 1 by default — was 3 in pc16). In an on-failure event a
+/// second lesson may render only when the first matched the exact
+/// error-signature tier ([`LESSON_INJECTION_TOP_K_ERROR_EXACT`]).
+pub const LESSON_INJECTION_TOP_K: usize = 1;
+
+/// Second-lesson allowance for on-failure events whose first admitted
+/// lesson matched the exact error-signature tier (Wave 4 dose rule).
+pub const LESSON_INJECTION_TOP_K_ERROR_EXACT: usize = 2;
+
+/// Dedicated per-turn lesson budget in rendered chars (Wave 4):
+/// total lesson lines rendered per turn across all injection events,
+/// counted separately from [`MAX_LEARNED_CONTEXT_CHARS`] so lessons
+/// render even when profile preferences fill the shared pool.
+/// Budget-dropped lessons log `included = false` (`store:budget`)
+/// exactly as under the shared plan. Per-lesson/event block cap
+/// stays [`LESSON_INJECTION_MAX_CHARS`] (400 ≤ R3B's 600).
+pub const LESSON_INJECTION_TURN_BUDGET_CHARS: usize = 1_200;
+
+/// Cap on shadow/stale log rows kept per injection event (Wave 4:
+/// dose limits apply to *rendered* lessons; shadow/stale rows are
+/// evidence logging, not rendering, and keep the pc16 log width).
+pub(in crate::agent) const LESSON_SHADOW_LOG_CAP: usize = 3;
 
 /// Header of the scoped-lesson block appended at the TAIL of the
 /// dynamic user suffix (pc16: lessons never enter the stable system
@@ -58,6 +79,11 @@ pub(in crate::agent) struct LessonTurnState {
     pub(in crate::agent) served_scope_globs: std::collections::HashSet<String>,
     pub(in crate::agent) rendered: Vec<RenderedLesson>,
     pub(in crate::agent) served_error_signatures: std::collections::HashSet<String>,
+    /// Rendered (or holdout would-be-rendered) lesson chars this turn,
+    /// charged against [`LESSON_INJECTION_TURN_BUDGET_CHARS`]
+    /// (Wave 4 dedicated budget; header chars of a rendered block are
+    /// charged with its first line).
+    pub(in crate::agent) rendered_chars: usize,
 }
 
 /// Deterministic probation gate (pc16, Opus Q6.7): a probation lesson
@@ -463,15 +489,24 @@ pub(in crate::agent) struct EligibleLesson {
 /// (turn-start, first-touch, on-failure): appends injection-plan
 /// rows for stale (`store:stale`) and probation-withheld
 /// (`store:probation`) shadow lessons as `included = false`, plans
-/// the admitted lessons against the REMAINING global learned-context
-/// budget with the pc12 [`plan_injection_budget`] logic (dropped →
-/// `included = false`, provenance `store:budget` — the log has no
-/// reason column and `session_store` is outside this task's scope,
-/// so the drop reason rides the provenance string), and appends the
-/// rendered ≤[`LESSON_INJECTION_MAX_CHARS`] block at the TAIL of the
-/// dynamic suffix. Marks each planned lesson's scope glob served
-/// (≤1 injection event per scope per turn); only INCLUDED lessons
-/// join the attribution list ([`RenderedLesson`]).
+/// the admitted lessons against the REMAINING dedicated lesson
+/// budget ([`LESSON_INJECTION_TURN_BUDGET_CHARS`] minus this turn's
+/// already-rendered lesson chars, Wave 4 — counted separately from
+/// the shared [`MAX_LEARNED_CONTEXT_CHARS`] plan so profile
+/// preferences cannot starve lessons; dropped → `included = false`,
+/// provenance `store:budget`, exactly as under the shared plan),
+/// and appends the rendered ≤[`LESSON_INJECTION_MAX_CHARS`] block at
+/// the TAIL of the dynamic suffix. Marks each planned lesson's scope
+/// glob served (≤1 injection event per scope per turn); only
+/// INCLUDED lessons join the attribution list ([`RenderedLesson`]).
+///
+/// Shadow evidence (Wave 4): when `shadow_store` is `Some` (the
+/// caller passes it only when the lesson-store mode allows writes,
+/// so a frozen `ReadOnly` store is never written), each
+/// probation-shadow row and each holdout `store:shadow` row also
+/// increments the lesson's `shadow_eligible` counter via
+/// [`primecortex_memory::MemoryStore::record_lesson_shadow`],
+/// best-effort like other learning writes.
 ///
 /// Holdout shadow (Opus Runde 6 Q4): under
 /// [`LessonStoreMode::Holdout`] the retrieval/planning above runs
@@ -492,6 +527,7 @@ pub(in crate::agent) fn append_lesson_injections(
     dynamic_context: &mut String,
     injection_plan: &mut Vec<InjectionPlanRow>,
     state: &mut LessonTurnState,
+    shadow_store: Option<&primecortex_memory::MemoryStore>,
 ) {
     let collapsed = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let estimated_chars =
@@ -514,6 +550,9 @@ pub(in crate::agent) fn append_lesson_injections(
             "store:probation".to_owned(),
             false,
         ));
+        if let Some(store) = shadow_store {
+            let _ = store.record_lesson_shadow(&lesson.id);
+        }
     }
     // Rendered lines under the per-event 400-char block cap (header
     // included): each lesson line is truncated to the remaining
@@ -551,10 +590,16 @@ pub(in crate::agent) fn append_lesson_injections(
             chars: line.chars().count(),
         })
         .collect();
-    let remaining_global =
-        MAX_LEARNED_CONTEXT_CHARS.saturating_sub(dynamic_context.chars().count());
-    let flags = plan_injection_budget(&metas, remaining_global);
+    // Wave 4 dedicated lesson budget: plan against the remaining
+    // per-turn lesson chars only — deliberately NOT against the
+    // shared learned-context remainder, so a full preference pool
+    // cannot budget-drop lessons (the render tail below still caps
+    // each event at LESSON_INJECTION_MAX_CHARS).
+    let remaining_dedicated =
+        LESSON_INJECTION_TURN_BUDGET_CHARS.saturating_sub(state.rendered_chars);
+    let flags = plan_injection_budget(&metas, remaining_dedicated);
     let mut block = String::new();
+    let mut charged_header = false;
     for ((eligible, line), included) in planned.into_iter().zip(&flags) {
         let EligibleLesson { lesson, exclude } = eligible;
         state.served_scope_globs.insert(lesson.scope_glob.clone());
@@ -582,6 +627,19 @@ pub(in crate::agent) fn append_lesson_injections(
             plan_provenance,
             plan_included,
         ));
+        if *included {
+            // Charge the dedicated turn budget (holdout charges its
+            // would-be renders identically, keeping both arms'
+            // budget outcomes comparable row for row).
+            state.rendered_chars += line.chars().count();
+            if !charged_header {
+                charged_header = true;
+                state.rendered_chars += header.chars().count();
+            }
+            if holdout && let Some(store) = shadow_store {
+                let _ = store.record_lesson_shadow(&lesson.id);
+            }
+        }
         if *included && !holdout {
             if block.is_empty() {
                 block.push_str(header);

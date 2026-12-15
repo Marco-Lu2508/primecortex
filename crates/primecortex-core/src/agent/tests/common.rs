@@ -217,7 +217,10 @@ impl HookPipeline for Recorder {
 
 pub(super) fn costly_reviewer() -> Arc<CountingProvider> {
     Arc::new(CountingProvider {
-        text: "COSTLY-DISTILLED: name the cheaper next move.".to_owned(),
+        // Wave 4 write gate: the distilled text carries a concrete
+        // path token so it passes store-side specificity (the bare
+        // marker alone was refused as mechanism-free).
+        text: "COSTLY-DISTILLED: re-read notes/note.txt before repeating a failed call.".to_owned(),
         calls: std::sync::atomic::AtomicUsize::new(0),
     })
 }

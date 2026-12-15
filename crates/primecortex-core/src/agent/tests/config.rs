@@ -118,7 +118,7 @@ fn agent_config_hash_tracks_lesson_store_snapshot() {
     ));
     let lesson_id = seed_lesson(
         &memory,
-        "hash-tracking advice",
+        "hash-tracking advice for `crates/foo/bar.rs` snapshot hash",
         "",
         primecortex_memory::LessonTrigger::TaskStart,
         None,

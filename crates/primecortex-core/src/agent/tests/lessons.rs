@@ -123,6 +123,12 @@ async fn holdout_arm_injects_nothing_but_logs_shadow_rows() {
         (20, 20, 0),
         "holdout: no rendered lesson => no attribution moves"
     );
+    // Wave 4 shadow evidence: holdout `store:shadow` rows increment
+    // `shadow_eligible` (holdout allows writes; counters above stay).
+    assert!(
+        after.shadow_eligible >= 1,
+        "holdout shadow row must increment shadow_eligible: {after:?}"
+    );
 }
 
 #[test]
@@ -412,8 +418,8 @@ async fn lesson_first_touch_injects_once_per_scope_and_attributes() {
     let after = stored_lesson(&memory, &lesson_id);
     assert_eq!(
         (after.injections, after.helpful, after.harmful),
-        (11, 11, 0),
-        "attribution: followed (later call names widget_check_symbol) + passed"
+        (21, 21, 0),
+        "attribution: followed (later call names widget_check_symbol) + passed (seed graduated 20 + 1)"
     );
 }
 
@@ -470,8 +476,8 @@ async fn lesson_task_start_injects_from_prompt_path_without_path_credit() {
     let after = stored_lesson(&memory, &lesson_id);
     assert_eq!(
         (after.injections, after.helpful, after.harmful),
-        (11, 10, 0),
-        "re-reading the triggering path alone earns NO followed credit"
+        (21, 20, 0),
+        "re-reading the triggering path alone earns NO followed credit (seed graduated 20 + 1)"
     );
 }
 
@@ -542,6 +548,12 @@ async fn lesson_probation_withheld_never_renders() {
         "withheld lesson logs a shadow row: {rows:?}"
     );
     assert_eq!(stored_lesson(&memory, &lesson_id).injections, 0);
+    // Wave 4 shadow evidence: the probation-withheld row increments
+    // `shadow_eligible` (writes-allowed mode), attribution untouched.
+    assert!(
+        stored_lesson(&memory, &lesson_id).shadow_eligible >= 1,
+        "probation shadow row must increment shadow_eligible"
+    );
 }
 
 #[tokio::test]
@@ -617,7 +629,7 @@ async fn lesson_on_failure_ignores_read_errors() {
     let dir = temp_dir("lesson-read-error-gate");
     let lesson_id = seed_lesson(
         &memory,
-        "READERRMARKER create the missing handler file first",
+        "READERRMARKER create the missing handler file crates/foo/handler.rs first",
         "",
         primecortex_memory::LessonTrigger::OnFailure,
         Some("fs.read crates/foo/missing.rs: No such file or directory"),
@@ -657,7 +669,11 @@ async fn lesson_on_failure_ignores_read_errors() {
         rows.is_empty(),
         "read exploration errors never trigger on-failure lessons: {rows:?}"
     );
-    assert_eq!(stored_lesson(&memory, &lesson_id).injections, 10);
+    assert_eq!(
+        stored_lesson(&memory, &lesson_id).injections,
+        20,
+        "read-gated lesson is never attributed (seed graduated at 20, Wave 4)"
+    );
 }
 
 #[tokio::test]
@@ -713,13 +729,17 @@ async fn lesson_stale_scope_logged_not_rendered() {
     assert!(!rows.iter().any(|r| r.included), "stale never renders");
     assert_eq!(
         stored_lesson(&memory, &lesson_id).injections,
-        10,
-        "stale lessons are not attributed"
+        20,
+        "stale lessons are not attributed (seed graduated at 20, Wave 4)"
     );
 }
 
 #[tokio::test]
-async fn lesson_over_budget_logged_with_budget_reason() {
+async fn lesson_renders_from_dedicated_budget_when_shared_pool_full() {
+    // Wave 4 dose/budget (was: shared-pool starvation logged
+    // `store:budget`): harness notes fill the shared 6_000-char pool,
+    // but lessons draw from the dedicated 1_200-char lesson budget
+    // inside `append_lesson_injections`, so the lesson still renders.
     let store = Arc::new(crate::session_store::SessionStore::in_memory().expect("session store"));
     let memory = Arc::new(Mutex::new(
         primecortex_memory::MemoryStore::in_memory().expect("memory"),
@@ -729,7 +749,7 @@ async fn lesson_over_budget_logged_with_budget_reason() {
     std::fs::write(dir.join("crates/foo/widget.rs"), "widget body").expect("fixture");
     let lesson_id = seed_lesson(
         &memory,
-        &format!("BUDGETMARKER {}", "x".repeat(200)),
+        &format!("BUDGETMARKER crates/foo/widget.rs {}", "x".repeat(200)),
         "crates/foo/**",
         primecortex_memory::LessonTrigger::FirstTouch,
         None,
@@ -738,8 +758,9 @@ async fn lesson_over_budget_logged_with_budget_reason() {
     let cfg = AgentConfig {
         reflections: Some(Arc::clone(&store)),
         profile_store: Some(Arc::clone(&memory)),
-        // Fills the learned-context budget to ~5_950 of 6_000
-        // chars, leaving no room for the lesson candidate.
+        // Fills the shared learned-context pool to ~5_950 of 6_000
+        // chars — under the pre-Wave-4 shared plan this starved the
+        // lesson; the dedicated budget must render it anyway.
         harness_notes: Some("n".repeat(5_950)),
         ..AgentConfig::default()
     };
@@ -769,13 +790,12 @@ async fn lesson_over_budget_logged_with_budget_reason() {
         .filter(|r| r.item_id == lesson_id)
         .collect();
     assert!(
-        rows.iter()
-            .any(|r| !r.included && r.provenance == "store:budget"),
-        "budget-starved lesson logs included=false reason=budget: {rows:?}"
+        rows.iter().any(|r| r.item_id == lesson_id && r.included),
+        "dedicated 1_200-char lesson budget renders despite full shared pool: {rows:?}"
     );
     assert!(
-        !rows.iter().any(|r| r.included),
-        "starved lesson never renders"
+        !rows.iter().any(|r| r.item_id == lesson_id && r.provenance == "store:budget"),
+        "no shared-pool budget drop under the dedicated budget: {rows:?}"
     );
 }
 
@@ -941,18 +961,22 @@ async fn lesson_force_stale_scope_now_injects_plain_twin_still_stale() {
     );
     assert_eq!(
         stored_lesson(&memory, &force_id).injections,
-        11,
-        "rendered force lesson earns attribution (10 seed + 1)"
+        21,
+        "rendered force lesson earns attribution (20 seed + 1, Wave 4 threshold)"
     );
     assert_eq!(
         stored_lesson(&memory, &plain_id).injections,
-        10,
-        "stale plain lesson is not attributed"
+        20,
+        "stale plain lesson is not attributed (seed graduated at 20, Wave 4)"
     );
 }
 
 #[tokio::test]
-async fn lesson_force_stale_scope_over_budget_still_dropped() {
+async fn lesson_force_stale_scope_renders_from_dedicated_budget() {
+    // Wave 4 (was: stale-bypass force still dropped by the shared
+    // budget): force bypasses the stale check as before, and the
+    // dedicated 1_200-char lesson budget renders it even though the
+    // shared learned pool is full.
     let store = Arc::new(crate::session_store::SessionStore::in_memory().expect("session store"));
     let memory = Arc::new(Mutex::new(
         primecortex_memory::MemoryStore::in_memory().expect("memory"),
@@ -960,7 +984,10 @@ async fn lesson_force_stale_scope_over_budget_still_dropped() {
     let dir = temp_dir("lesson-force-stale-budget");
     let lesson_id = seed_lesson(
         &memory,
-        &format!("FORCESTALEBUDGETMARKER {}", "x".repeat(200)),
+        &format!(
+            "FORCESTALEBUDGETMARKER crates/gone/deep.rs {}",
+            "x".repeat(200)
+        ),
         "crates/gone/**",
         primecortex_memory::LessonTrigger::FirstTouch,
         None,
@@ -970,8 +997,8 @@ async fn lesson_force_stale_scope_over_budget_still_dropped() {
     let cfg = AgentConfig {
         reflections: Some(Arc::clone(&store)),
         profile_store: Some(Arc::clone(&memory)),
-        // Fills the learned-context budget to ~5_950 of 6_000
-        // chars: the stale bypass must not bypass the budget.
+        // Fills the shared learned pool to ~5_950 of 6_000 chars —
+        // the dedicated lesson budget is not starved by it.
         harness_notes: Some("n".repeat(5_950)),
         ..AgentConfig::default()
     };
@@ -1001,13 +1028,12 @@ async fn lesson_force_stale_scope_over_budget_still_dropped() {
         .filter(|r| r.item_id == lesson_id)
         .collect();
     assert!(
-        rows.iter()
-            .any(|r| !r.included && r.provenance == "store:budget"),
-        "force reaches the budget planner (not stale) and is still dropped: {rows:?}"
+        rows.iter().any(|r| r.item_id == lesson_id && r.included),
+        "force lesson renders from the dedicated budget (not stale, not shared-pool dropped): {rows:?}"
     );
     assert!(
-        !rows.iter().any(|r| r.included),
-        "budget-starved force lesson never renders"
+        !rows.iter().any(|r| r.item_id == lesson_id && r.provenance == "store:budget"),
+        "no shared-pool budget drop under the dedicated budget: {rows:?}"
     );
     assert!(
         !rows.iter().any(|r| r.provenance == "store:stale"),
@@ -1095,7 +1121,10 @@ async fn lesson_force_on_failure_stale_scope_now_injects() {
 }
 
 #[tokio::test]
-async fn lesson_force_over_budget_still_dropped() {
+async fn lesson_force_renders_from_dedicated_budget_when_pool_full() {
+    // Wave 4 (was: force does NOT bypass the shared budget cap):
+    // lessons draw from the dedicated 1_200-char budget, so a force
+    // lesson renders even with the shared pool full.
     let store = Arc::new(crate::session_store::SessionStore::in_memory().expect("session store"));
     let memory = Arc::new(Mutex::new(
         primecortex_memory::MemoryStore::in_memory().expect("memory"),
@@ -1105,7 +1134,10 @@ async fn lesson_force_over_budget_still_dropped() {
     std::fs::write(dir.join("crates/foo/widget.rs"), "widget body").expect("fixture");
     let lesson_id = seed_lesson(
         &memory,
-        &format!("FORCEBUDGETMARKER {}", "x".repeat(200)),
+        &format!(
+            "FORCEBUDGETMARKER crates/foo/widget.rs {}",
+            "x".repeat(200)
+        ),
         "crates/foo/**",
         primecortex_memory::LessonTrigger::FirstTouch,
         None,
@@ -1115,8 +1147,8 @@ async fn lesson_force_over_budget_still_dropped() {
     let cfg = AgentConfig {
         reflections: Some(Arc::clone(&store)),
         profile_store: Some(Arc::clone(&memory)),
-        // Fills the learned-context budget to ~5_950 of 6_000
-        // chars, exactly like the non-force budget test.
+        // Fills the shared learned pool to ~5_950 of 6_000 chars,
+        // exactly like the non-force dedicated-budget test.
         harness_notes: Some("n".repeat(5_950)),
         ..AgentConfig::default()
     };
@@ -1146,13 +1178,12 @@ async fn lesson_force_over_budget_still_dropped() {
         .filter(|r| r.item_id == lesson_id)
         .collect();
     assert!(
-        rows.iter()
-            .any(|r| !r.included && r.provenance == "store:budget"),
-        "force does NOT bypass the budget cap: {rows:?}"
+        rows.iter().any(|r| r.item_id == lesson_id && r.included),
+        "force lesson renders from the dedicated budget despite full shared pool: {rows:?}"
     );
     assert!(
-        !rows.iter().any(|r| r.included),
-        "budget-starved force lesson never renders"
+        !rows.iter().any(|r| r.item_id == lesson_id && r.provenance == "store:budget"),
+        "no shared-pool budget drop under the dedicated budget: {rows:?}"
     );
 }
 
@@ -1323,4 +1354,183 @@ async fn lesson_store_modes_off_and_readonly_refuse_distilled_writes() {
             "{label}: no lesson written anywhere"
         );
     }
+}
+
+/// Distinct included lesson ids in a turn's injection rows.
+fn included_lesson_ids(rows: &[crate::session_store::TurnInjection]) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for row in rows.iter().filter(|r| r.included) {
+        if !ids.contains(&row.item_id) {
+            ids.push(row.item_id.clone());
+        }
+    }
+    ids
+}
+
+#[tokio::test]
+async fn scope_event_renders_only_one_lesson_wave4_dose() {
+    // Wave 4 dose: LESSON_INJECTION_TOP_K = 1 per scope event (was 3).
+    let store = Arc::new(crate::session_store::SessionStore::in_memory().expect("session store"));
+    let memory = Arc::new(Mutex::new(
+        primecortex_memory::MemoryStore::in_memory().expect("memory"),
+    ));
+    let dir = temp_dir("lesson-dose-scope");
+    std::fs::create_dir_all(dir.join("crates/foo")).expect("fixture dirs");
+    std::fs::write(dir.join("crates/foo/widget.rs"), "widget body").expect("fixture");
+    let first_id = seed_lesson(
+        &memory,
+        "DOSEONE verify widget_check_symbol in crates/foo/widget.rs",
+        "crates/foo/**",
+        primecortex_memory::LessonTrigger::FirstTouch,
+        None,
+        true,
+    );
+    let second_id = seed_lesson(
+        &memory,
+        "DOSETWO verify widget_check_symbol in crates/foo/widget.rs",
+        "crates/foo/**",
+        primecortex_memory::LessonTrigger::FirstTouch,
+        None,
+        true,
+    );
+    let cfg = AgentConfig {
+        reflections: Some(Arc::clone(&store)),
+        profile_store: Some(Arc::clone(&memory)),
+        ..AgentConfig::default()
+    };
+    let agent = Agent::new(
+        Arc::new(round_scripted(vec![
+            Some(call_req(
+                "c1",
+                "fs.read",
+                serde_json::json!({ "path": "crates/foo/widget.rs" }),
+            )),
+            None,
+        ])),
+        registry(),
+        cfg,
+    );
+    let ctx = ToolContext {
+        cwd: dir.to_string_lossy().into_owned(),
+        session_id: "s-lesson-dose-scope".into(),
+    };
+    let mut history = Vec::new();
+    agent
+        .run_turn(&mut history, "inspect the widget", &ctx)
+        .await
+        .expect("turn");
+    let rows = lesson_rows(&store, "s-lesson-dose-scope");
+    let included = included_lesson_ids(&rows);
+    assert_eq!(
+        included.len(),
+        1,
+        "scope event renders exactly 1 lesson (top-k=1): {rows:?}"
+    );
+    assert!(
+        included[0] == first_id || included[0] == second_id,
+        "the rendered lesson is one of the seeded pair: {included:?}"
+    );
+}
+
+#[tokio::test]
+async fn error_event_second_lesson_only_on_exact_tier_wave4_dose() {
+    // Wave 4 dose: in an on-failure event a 2nd lesson renders only
+    // when the first matched the exact error-signature tier.
+    let store = Arc::new(crate::session_store::SessionStore::in_memory().expect("session store"));
+    let memory = Arc::new(Mutex::new(
+        primecortex_memory::MemoryStore::in_memory().expect("memory"),
+    ));
+    let dir = temp_dir("lesson-dose-error");
+    std::fs::create_dir_all(dir.join("crates/foo")).expect("fixture dirs");
+    std::fs::write(dir.join("crates/foo/widget.rs"), "hello widget body").expect("fixture");
+    // The fs.edit dispatch error surfaces as
+    // "invalid input: fs.edit: old_string not found in <path>"; seed
+    // the exact tier against that full normalized form.
+    let exact_sig = "invalid input: fs.edit: old_string not found in crates/foo/widget.rs";
+    let exact_a = seed_lesson(
+        &memory,
+        "DOSEEXACTA widen the unique context when old_string is absent",
+        "",
+        primecortex_memory::LessonTrigger::OnFailure,
+        Some(exact_sig),
+        true,
+    );
+    let exact_b = seed_lesson(
+        &memory,
+        "DOSEEXACTB widen the unique context when old_string is absent",
+        "",
+        primecortex_memory::LessonTrigger::OnFailure,
+        Some(exact_sig),
+        true,
+    );
+    // Near-tier twin pair (7 of 8 normalized query tokens, Jaccard
+    // 0.875, never exact): the exact pair fills the dose cap first.
+    let near_a = seed_lesson(
+        &memory,
+        "DOSENEARA widen the unique context when old_string is absent",
+        "",
+        primecortex_memory::LessonTrigger::OnFailure,
+        Some("invalid input fs.edit old_string not found in"),
+        true,
+    );
+    let near_b = seed_lesson(
+        &memory,
+        "DOSENEARB widen the unique context when old_string is absent",
+        "",
+        primecortex_memory::LessonTrigger::OnFailure,
+        Some("invalid input fs.edit old_string not found in"),
+        true,
+    );
+    let cfg = AgentConfig {
+        reflections: Some(Arc::clone(&store)),
+        profile_store: Some(Arc::clone(&memory)),
+        ..AgentConfig::default()
+    };
+    let agent = Agent::new(
+        Arc::new(round_scripted(vec![
+            Some(call_req(
+                "c1",
+                "fs.read",
+                serde_json::json!({ "path": "crates/foo/widget.rs" }),
+            )),
+            Some(call_req(
+                "c2",
+                "fs.edit",
+                serde_json::json!({
+                    "path": "crates/foo/widget.rs",
+                    "old_string": "ABSENT",
+                    "new_string": "replacement",
+                }),
+            )),
+            None,
+        ])),
+        lesson_registry(),
+        cfg,
+    );
+    let ctx = ToolContext {
+        cwd: dir.to_string_lossy().into_owned(),
+        session_id: "s-lesson-dose-error".into(),
+    };
+    let mut history = Vec::new();
+    agent
+        .run_turn(&mut history, "patch the widget", &ctx)
+        .await
+        .expect("turn");
+    let rows = lesson_rows(&store, "s-lesson-dose-error");
+    let included = included_lesson_ids(&rows);
+    // Exact tier ranks first, so both exact lessons render (cap 2);
+    // the near-tier lessons stay out (dose limit reached).
+    assert!(
+        included.contains(&exact_a) && included.contains(&exact_b),
+        "exact-tier pair both render: {included:?} rows={rows:?}"
+    );
+    assert!(
+        !included.contains(&near_a) && !included.contains(&near_b),
+        "near-tier lessons stay out once the exact pair rendered: {included:?}"
+    );
+    assert_eq!(
+        included.len(),
+        2,
+        "error event dose cap is 2 on exact tier: {rows:?}"
+    );
 }
