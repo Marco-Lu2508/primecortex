@@ -41,7 +41,8 @@ pub enum WireKind {
     /// Amazon Bedrock Converse (`POST /model/{id}/converse-stream`,
     /// SigV4-signed). Credentials/region come from `AWS_*` env vars
     /// (see `primecortex-provider::bedrock::BedrockConfig::from_env`);
-    /// `api_key_env` is ignored for this wire.
+    /// a route `api_key_env` value, when set, is used as the access
+    /// key id (D18).
     Bedrock,
     /// Google Gemini (`POST /v1beta/models/{model}:streamGenerateContent?alt=sse`,
     /// `x-goog-api-key` header). The key comes from `GEMINI_API_KEY`
@@ -470,6 +471,12 @@ impl ProviderRegistry {
                 // network, and a missing credential fails loudly at
                 // first use (BedrockProvider names the missing vars).
                 let mut cfg = BedrockConfig::from_env(route.model.clone());
+                // D18: a key resolved through the route's `api_key_env`
+                // is USED (access key id) instead of being ignored
+                // in favour of ambient AWS_* env alone.
+                if !api_key.trim().is_empty() {
+                    cfg.access_key_id = api_key.trim().to_owned();
+                }
                 if !route.region.is_empty() {
                     cfg.region = route.region.clone();
                 }
@@ -529,21 +536,18 @@ pub fn route_for(cfg: &RoutingConfig, role: ModelRole) -> Result<ResolvedRoute> 
 }
 
 /// Wrapper [`Provider`] that tries an ordered fallback chain
-/// (`[primary, fallback1, ...]`) when opening a stream fails with a
-/// provider/network error. Never swallows non-provider errors or fails
-/// silently after all candidates exhaust (returns the last error).
+/// (`[primary, fallback1, ...]`) only when opening a stream fails
+/// with a transient error (429/5xx/transport/timeout). Non-transient
+/// errors abort immediately; the returned error lists every hop.
 pub struct FallbackProvider {
     chain: Vec<Arc<dyn Provider>>,
 }
 
 impl FallbackProvider {
-    /// Wrap an ordered non-empty chain of providers.
+    /// Wrap an ordered chain of providers. An empty chain is
+    /// accepted and fails honestly at first use (no panic).
     #[must_use]
     pub fn new(chain: Vec<Arc<dyn Provider>>) -> Self {
-        assert!(
-            !chain.is_empty(),
-            "FallbackProvider chain must not be empty"
-        );
         Self { chain }
     }
 }
@@ -551,15 +555,15 @@ impl FallbackProvider {
 #[async_trait::async_trait]
 impl Provider for FallbackProvider {
     fn slug(&self) -> &str {
-        self.chain[0].slug()
+        self.chain.first().map_or("fallback", |p| p.slug())
     }
 
     fn default_model(&self) -> &str {
-        self.chain[0].default_model()
+        self.chain.first().map_or("", |p| p.default_model())
     }
 
     fn prompt_cache_enabled(&self) -> bool {
-        self.chain[0].prompt_cache_enabled()
+        self.chain.first().is_some_and(|p| p.prompt_cache_enabled())
     }
 
     async fn stream(
@@ -567,17 +571,37 @@ impl Provider for FallbackProvider {
         req: crate::CompletionRequest,
     ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<crate::ProviderEvent>> + Send>>>
     {
-        let mut last_err: Option<PrimeCortexError> = None;
+        // D7: advance ONLY on transient errors (429/5xx/transport/
+        // timeout). A 400/401/403/404 or a missing-key failure is
+        // terminal: falling through to a paid fallback would hide
+        // a config error and spend money unasked. The returned
+        // error lists every hop that was tried.
+        let mut hops: Vec<String> = Vec::new();
         for provider in &self.chain {
             match provider.stream(req.clone()).await {
                 Ok(stream) => return Ok(stream),
                 Err(err) => {
-                    last_err = Some(err);
+                    let transient = crate::retry::is_retryable(&err);
+                    hops.push(format!("{}: {err}", provider.slug()));
+                    if !transient {
+                        return Err(PrimeCortexError::Provider(format!(
+                            "fallback aborted on non-transient error after {} hop(s): {}",
+                            hops.len(),
+                            hops.join(" | ")
+                        )));
+                    }
                 }
             }
         }
-        Err(last_err
-            .unwrap_or_else(|| PrimeCortexError::Provider("fallback chain exhausted".to_owned())))
+        if hops.is_empty() {
+            return Err(PrimeCortexError::Provider(
+                "fallback chain exhausted (no providers configured)".to_owned(),
+            ));
+        }
+        Err(PrimeCortexError::Provider(format!(
+            "fallback chain exhausted: {}",
+            hops.join(" | ")
+        )))
     }
 }
 
@@ -774,5 +798,103 @@ reasoning_effort = "low"
             }
         }
         assert_eq!(text, "recovered-ok");
+    }
+
+    #[tokio::test]
+    async fn fallback_does_not_advance_on_non_transient_errors() {
+        // D7 regression: 400/401 must abort immediately — the
+        // fallback provider is never called (no silent paid hop).
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Stub {
+            slug: &'static str,
+            status: u16,
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl Provider for Stub {
+            fn slug(&self) -> &str {
+                self.slug
+            }
+            fn default_model(&self) -> &str {
+                "m"
+            }
+            async fn stream(
+                &self,
+                _req: crate::CompletionRequest,
+            ) -> Result<
+                std::pin::Pin<Box<dyn futures::Stream<Item = Result<crate::ProviderEvent>> + Send>>,
+            > {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(PrimeCortexError::ProviderDetailed {
+                    status: Some(self.status),
+                    message: format!("status {}", self.status),
+                })
+            }
+        }
+        let req = crate::CompletionRequest {
+            system: String::new(),
+            messages: vec![primecortex_types::Message::user("hi")],
+            tools: Vec::new(),
+            reasoning_effort: String::new(),
+            max_tokens: None,
+            response_format: None,
+        };
+        let second_calls = Arc::new(AtomicUsize::new(0));
+        let fb = FallbackProvider::new(vec![
+            Arc::new(Stub {
+                slug: "primary",
+                status: 400,
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            Arc::new(Stub {
+                slug: "second",
+                status: 503,
+                calls: Arc::clone(&second_calls),
+            }),
+        ]);
+        let err = match fb.stream(req.clone()).await {
+            Ok(_) => panic!("400 aborts"),
+            Err(e) => e,
+        };
+        assert_eq!(second_calls.load(Ordering::SeqCst), 0, "fallback not tried");
+        assert!(err.to_string().contains("primary"), "hop listed: {err}");
+
+        // All-transient exhaustion lists EVERY hop.
+        let fb = FallbackProvider::new(vec![
+            Arc::new(Stub {
+                slug: "hop-a",
+                status: 503,
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            Arc::new(Stub {
+                slug: "hop-b",
+                status: 429,
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+        ]);
+        let err = match fb.stream(req).await {
+            Ok(_) => panic!("exhausted"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("hop-a") && msg.contains("hop-b"),
+            "every hop listed: {msg}"
+        );
+
+        // Empty chain fails honestly instead of panicking.
+        let fb = FallbackProvider::new(Vec::new());
+        assert_eq!(fb.slug(), "fallback");
+        assert!(fb
+            .stream(crate::CompletionRequest {
+                system: String::new(),
+                messages: Vec::new(),
+                tools: Vec::new(),
+                reasoning_effort: String::new(),
+                max_tokens: None,
+                response_format: None,
+            })
+            .await
+            .is_err());
     }
 }
