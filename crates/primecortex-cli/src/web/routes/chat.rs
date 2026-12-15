@@ -13,8 +13,10 @@ pub(crate) struct ChatBody {
     pub(crate) text: String,
     #[serde(default)]
     pub(crate) attachments: Vec<WebAttachmentInput>,
-    #[serde(default)]
-    pub(crate) approval_mode: Option<String>,
+    // NOTE: no `approval_mode` field — the approval mode is a
+    // privileged setting changed only via POST /api/approval-mode
+    // (step-up-gated for full_auto) or POST /api/settings. Unknown
+    // JSON fields are ignored by serde, so old clients keep working.
 }
 
 #[derive(Deserialize)]
@@ -55,17 +57,6 @@ pub(crate) async fn chat(
             "[steer from {}] {}",
             steer.from, steer.text
         )));
-    }
-    if let Some(ref raw_mode) = body.approval_mode {
-        let parsed = ApprovalMode::from_str_lossy(raw_mode);
-        state.approvals.set_mode(parsed);
-        if parsed == ApprovalMode::FullAuto {
-            state.approvals.approve_all_pending();
-        }
-        if let Some(ref dir) = state.data_dir {
-            let _ = std::fs::create_dir_all(dir);
-            let _ = std::fs::write(dir.join("approval-mode.txt"), parsed.as_str());
-        }
     }
     let attachments = body.attachments;
     let text = if body.text.trim().is_empty() {
@@ -211,18 +202,31 @@ pub(crate) async fn chat(
         let _guard = lock.lock().await;
         running.lock().await.insert(id);
         let started = tokio::time::Instant::now();
-        let result = runner
-            .run_turn_with_attachments(
-                id,
-                &mut history,
-                text,
-                attachments,
-                tx.clone(),
-                approvals,
-                &cwd,
-                true,
-            )
-            .await;
+        // Transport backstop: the agent's own step/token budget is
+        // the primary bound; this caps a wedged turn at the web
+        // turn timeout (360 s, was an unbounded 1 h allowance).
+        let turn_fut = runner.run_turn_with_attachments(
+            id,
+            &mut history,
+            text,
+            attachments,
+            tx.clone(),
+            approvals,
+            &cwd,
+            true,
+        );
+        let result = match tokio::time::timeout(
+            Duration::from_secs(web_turn_timeout_secs()),
+            turn_fut,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => Err(format!(
+                "turn exceeded the {}s web budget and was stopped",
+                web_turn_timeout_secs()
+            )),
+        };
         running.lock().await.remove(&id);
         match result {
             Ok(outcome) => {

@@ -86,21 +86,42 @@ pub(crate) struct SetApprovalModeRequest {
 
 pub(crate) async fn set_approval_mode_handler(
     State(state): State<Arc<WebState>>,
+    peer: PeerAddr,
+    headers: HeaderMap,
     Json(body): Json<SetApprovalModeRequest>,
-) -> Json<serde_json::Value> {
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let parsed = ApprovalMode::from_str_lossy(&body.mode);
-    state.approvals.set_mode(parsed);
-    if parsed == ApprovalMode::FullAuto {
-        state.approvals.approve_all_pending();
+    let peer_ip = peer.0;
+    // `full_auto` auto-approves every gated tool call from any
+    // source: it requires a fresh step-up re-authentication (or the
+    // operator env PRIMECORTEX_ALLOW_FULL_AUTO=1), is never granted
+    // from the chat body, and never force-answers pending approvals.
+    if parsed == ApprovalMode::FullAuto
+        && !step_up_satisfied(&state, &headers, peer_ip).await
+    {
+        return Err(err_json(
+            StatusCode::FORBIDDEN,
+            "full_auto requires step-up authentication (POST /api/auth/step-up) or PRIMECORTEX_ALLOW_FULL_AUTO=1",
+        ));
     }
+    state.approvals.set_mode(parsed);
     if let Some(ref dir) = state.data_dir {
         let _ = std::fs::create_dir_all(dir);
         let _ = std::fs::write(dir.join("approval-mode.txt"), parsed.as_str());
     }
-    Json(serde_json::json!({
+    let actor = current_user_id(&state, &headers, peer_ip)
+        .await
+        .unwrap_or_else(|| "-".to_owned());
+    super::security::audit_web_event(
+        &state,
+        &format!("approval_mode_{}", parsed.as_str()),
+        &actor,
+        "approval mode changed via API",
+    );
+    Ok(Json(serde_json::json!({
         "ok": true,
         "mode": parsed.as_str(),
-    }))
+    })))
 }
 
 pub(crate) async fn list_native_plugins_handler(

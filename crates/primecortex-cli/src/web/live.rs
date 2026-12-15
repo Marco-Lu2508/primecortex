@@ -6,7 +6,7 @@ use super::{TurnUiEvent, WebState, validate_ws_origin};
 use axum::Json;
 use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use futures::{SinkExt, StreamExt};
 use primecortex_provider::gemini_live::{
@@ -25,38 +25,25 @@ use tokio_util::sync::CancellationToken;
 
 const LIVE_TICKET_TTL: Duration = Duration::from_secs(60);
 
-/// Consume a single-use `/api/live/ws?ticket=...` credential issued by `POST /api/live/ticket`.
-pub(super) fn consume_live_ticket(state: &WebState, uri: &Uri) -> bool {
-    if uri.path() != "/api/live/ws" {
-        return false;
-    }
-    let Some(ticket) = uri.query().and_then(|q| {
-        q.split('&')
-            .find_map(|pair| pair.strip_prefix("ticket="))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    }) else {
-        return false;
-    };
-    let Ok(mut guard) = state.live_tickets.try_lock() else {
-        return false;
-    };
-    let now = Instant::now();
-    guard.retain(|_, exp| *exp > now);
-    guard.remove(ticket).is_some()
-}
-
-/// `POST /api/live/ticket` — issue a short-lived (60s), single-use WebSocket ticket behind `token_gate`.
+/// `POST /api/live/ticket` — issue a short-lived (60s), single-use WebSocket
+/// ticket behind `token_gate` (stored in the shared scoped ticket
+/// store; consumed by the gate for `/api/live/ws` only).
 pub(super) async fn issue_live_ticket_handler(
     State(state): State<Arc<WebState>>,
 ) -> Json<serde_json::Value> {
     let ticket = uuid::Uuid::new_v4().to_string();
     let exp = Instant::now() + LIVE_TICKET_TTL;
     {
-        let mut guard = state.live_tickets.lock().await;
+        let mut guard = state.ws_tickets.lock().await;
         let now = Instant::now();
-        guard.retain(|_, e| *e > now);
-        guard.insert(ticket.clone(), exp);
+        guard.retain(|_, t| t.expires_at > now);
+        guard.insert(
+            ticket.clone(),
+            super::ratelimit::WsTicket {
+                scope: "live".to_owned(),
+                expires_at: exp,
+            },
+        );
     }
     Json(serde_json::json!({
         "ticket": ticket,
@@ -163,7 +150,7 @@ pub(super) async fn ws_live_handler(
     Query(query): Query<LiveWsQuery>,
     ws: WebSocketUpgrade,
 ) -> std::result::Result<Response, (StatusCode, Json<serde_json::Value>)> {
-    validate_ws_origin(&headers)?;
+    validate_ws_origin(&state, &headers).await?;
     Ok(ws.on_upgrade(move |socket| handle_live_ws(state, socket, query.session_id)))
 }
 

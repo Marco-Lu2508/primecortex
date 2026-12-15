@@ -9,7 +9,7 @@
 //! - UI / Theme / Accent / Font scale / Thinking & Tool-Group display / TTS auto-speak
 //! - Agent guardrails / System prompt appendix / Live-Terminal auto-awareness / Browser & Terminal tuning
 
-use super::{ApprovalMode, WebState, err_json};
+use super::{ApprovalMode, PeerAddr, WebState, err_json};
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -121,7 +121,7 @@ impl Default for AppSettings {
 
             approval_mode: "ask".to_owned(),
             default_reasoning_effort: "high".to_owned(),
-            max_steps_per_turn: 1000,
+            max_steps_per_turn: 25,
             system_prompt_append: String::new(),
             share_web_terminal_with_agent: true,
 
@@ -283,8 +283,13 @@ pub(super) async fn get_settings_handler(
 }
 
 /// `POST /api/settings` — persist unified settings (`0o600`) and apply all live runtime hooks immediately.
+/// Setting `approval_mode: full_auto` requires a fresh step-up
+/// re-authentication (or `PRIMECORTEX_ALLOW_FULL_AUTO=1`) and is
+/// audited; switching modes never force-answers pending approvals.
 pub(super) async fn set_settings_handler(
     State(state): State<Arc<WebState>>,
+    peer: PeerAddr,
+    headers: axum::http::HeaderMap,
     Json(mut body): Json<AppSettings>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     body.browser_jpeg_quality = body.browser_jpeg_quality.clamp(35, 95);
@@ -294,13 +299,28 @@ pub(super) async fn set_settings_handler(
     body.terminal_scrollback_kb = body.terminal_scrollback_kb.clamp(16, 1024);
     body.live_video_fps = body.live_video_fps.clamp(0.2, 5.0);
 
-    // 1. Apply approval mode live
+    // 1. Apply approval mode live (step-up-gated for full_auto)
     let mode = ApprovalMode::from_str_lossy(&body.approval_mode);
-    state.approvals.set_mode(mode);
-    if matches!(mode, ApprovalMode::FullAuto) {
-        state.approvals.approve_all_pending();
+    let peer_ip = peer.0;
+    if matches!(mode, ApprovalMode::FullAuto)
+        && !super::step_up_satisfied(&state, &headers, peer_ip).await
+    {
+        return Err(err_json(
+            StatusCode::FORBIDDEN,
+            "full_auto requires step-up authentication (POST /api/auth/step-up) or PRIMECORTEX_ALLOW_FULL_AUTO=1",
+        ));
     }
+    state.approvals.set_mode(mode);
     body.approval_mode = mode.as_str().to_owned();
+    let actor = super::current_user_id(&state, &headers, peer_ip)
+        .await
+        .unwrap_or_else(|| "-".to_owned());
+    super::security::audit_web_event(
+        &state,
+        &format!("approval_mode_{}", mode.as_str()),
+        &actor,
+        "approval mode changed via settings API",
+    );
 
     // 2. Apply proactive config live
     let _ = state.proactive.update_config(

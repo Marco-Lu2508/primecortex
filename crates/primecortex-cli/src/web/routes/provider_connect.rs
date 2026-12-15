@@ -26,6 +26,8 @@ pub(crate) const fn default_true_web() -> bool {
 
 pub(crate) async fn connect_provider(
     State(state): State<Arc<WebState>>,
+    peer: PeerAddr,
+    headers: HeaderMap,
     Json(body): Json<ConnectProviderBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let Some(dir) = &state.data_dir else {
@@ -35,6 +37,31 @@ pub(crate) async fn connect_provider(
         ));
     };
     let mut cfg = primecortex_provider::catalog::ProvidersConfig::load(dir).unwrap_or_default();
+    let peer_ip = peer.0;
+    // Persisting a NEW provider base_url redirects where API keys
+    // are sent: step-up re-auth + SSRF validation, audited. Saving
+    // the already-stored base_url (key/model edits) needs no step-up.
+    let requested_base = body.base_url.clone().filter(|s| !s.trim().is_empty());
+    if let Some(u) = &requested_base {
+        super::security::validate_provider_base_url(u)
+            .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e))?;
+        let current_base = cfg
+            .custom_providers
+            .get(&body.id)
+            .map(|c| c.base_url.clone())
+            .or_else(|| {
+                primecortex_provider::catalog::find_provider(&body.id)
+                    .map(|spec| cfg.effective_base_url(spec))
+            });
+        if current_base.as_deref() != Some(u.trim())
+            && !step_up_satisfied(&state, &headers, peer_ip).await
+        {
+            return Err(err_json(
+                StatusCode::FORBIDDEN,
+                "changing a provider base_url requires step-up authentication (POST /api/auth/step-up)",
+            ));
+        }
+    }
     let cleaned_allowed = body.allowed_models.clone().map(|list| {
         let mut dedup = Vec::new();
         for raw in list {
@@ -70,6 +97,10 @@ pub(crate) async fn connect_provider(
             cfg.active_model = Some(cmodel.clone());
         }
         cfg.save(dir).map_err(|e| store_err(&e))?;
+        if requested_base.is_some() {
+            let actor = current_user_id(&state, &headers, peer_ip).await.unwrap_or_else(|| "-".to_owned());
+            super::security::audit_web_event(&state, "provider_base_url_change", &actor, &body.id);
+        }
         return Ok(Json(serde_json::json!({
             "ok": true,
             "provider": cid,
@@ -99,6 +130,10 @@ pub(crate) async fn connect_provider(
             }
         }
         cfg.save(dir).map_err(|e| store_err(&e))?;
+        if requested_base.is_some() {
+            let actor = current_user_id(&state, &headers, peer_ip).await.unwrap_or_else(|| "-".to_owned());
+            super::security::audit_web_event(&state, "provider_base_url_change", &actor, &body.id);
+        }
         return Ok(Json(serde_json::json!({
             "ok": true,
             "provider": spec.id,
@@ -133,6 +168,10 @@ pub(crate) async fn connect_provider(
         )
         .map_err(|e| store_err(&e))?;
         cfg.save(dir).map_err(|e| store_err(&e))?;
+        if requested_base.is_some() {
+            let actor = current_user_id(&state, &headers, peer_ip).await.unwrap_or_else(|| "-".to_owned());
+            super::security::audit_web_event(&state, "provider_base_url_change", &actor, &body.id);
+        }
         return Ok(Json(serde_json::json!({
             "ok": true,
             "provider": de.id,
@@ -161,6 +200,8 @@ pub(crate) struct CustomProviderBody {
 
 pub(crate) async fn save_custom_provider(
     State(state): State<Arc<WebState>>,
+    peer: PeerAddr,
+    headers: HeaderMap,
     Json(body): Json<CustomProviderBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     use primecortex_provider::catalog::{CustomProviderSpec, ProvidersConfig, WireKind};
@@ -170,6 +211,17 @@ pub(crate) async fn save_custom_provider(
             "data_dir not attached",
         ));
     };
+    let peer_ip = peer.0;
+    // A custom provider persists an arbitrary base_url + API key:
+    // step-up re-auth + SSRF validation, audited.
+    super::security::validate_provider_base_url(&body.base_url)
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e))?;
+    if !step_up_satisfied(&state, &headers, peer_ip).await {
+        return Err(err_json(
+            StatusCode::FORBIDDEN,
+            "saving a custom provider base_url requires step-up authentication (POST /api/auth/step-up)",
+        ));
+    }
     let wire = match body.wire.as_str() {
         "responses" => WireKind::Responses,
         "messages" => WireKind::Messages,
@@ -201,6 +253,10 @@ pub(crate) async fn save_custom_provider(
     )
     .map_err(|e| store_err(&e))?;
     cfg.save(dir).map_err(|e| store_err(&e))?;
+    let actor = current_user_id(&state, &headers, peer_ip)
+        .await
+        .unwrap_or_else(|| "-".to_owned());
+    super::security::audit_web_event(&state, "provider_custom_save", &actor, &id);
     Ok(Json(
         serde_json::json!({"ok": true, "provider": id, "model": model}),
     ))

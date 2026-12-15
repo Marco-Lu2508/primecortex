@@ -104,15 +104,6 @@ impl ApprovalHub {
             None => false,
         }
     }
-
-    /// Release any queued approvals immediately when the user switches to `FullAuto`.
-    pub fn approve_all_pending(&self) {
-        if let Ok(mut map) = self.pending.try_lock() {
-            for (_, tx) in map.drain() {
-                let _ = tx.send(true);
-            }
-        }
-    }
 }
 
 pub(crate) struct HubApprover {
@@ -168,13 +159,15 @@ pub(crate) async fn token_gate(
     if !state.auth.is_auth_required(state.token.as_deref()) {
         return next.run(req).await;
     }
-    // 1. Live WebSocket one-time ticket (minted from an already authenticated session)
-    if live::consume_live_ticket(&state, req.uri()) {
+    // 1. Single-use scoped WebSocket ticket (minted from an already
+    //    authenticated session via POST /api/ws-ticket or /api/live/ticket).
+    //    The legacy global `?token=` query credential is gone.
+    if super::ratelimit::consume_ws_ticket(&state, req.uri()) {
         return next.run(req).await;
     }
-    // 2. Bearer / X-PrimeCortex-Token / ?token= (if PRIMECORTEX_WEB_TOKEN is configured)
+    // 2. Bearer / X-PrimeCortex-Token header (if PRIMECORTEX_WEB_TOKEN is configured)
     if let Some(expected) = state.token.as_deref()
-        && (token_matches(req.headers(), expected) || ws_query_token_matches(req.uri(), expected))
+        && token_matches(req.headers(), expected)
     {
         return next.run(req).await;
     }
@@ -208,12 +201,15 @@ pub(crate) async fn token_gate(
         .into_response()
 }
 
+/// Constant-time equality without a length early-return: the loop
+/// always scans the longer input and folds the length difference
+/// into the accumulator.
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
+    let lx = a.len() ^ b.len();
+    let mut diff = (lx | (lx >> 8) | (lx >> 16) | (lx >> 24) | (lx >> 32)) as u8;
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
         diff |= x ^ y;
     }
     diff == 0
@@ -234,27 +230,24 @@ pub(crate) fn token_matches(headers: &HeaderMap, expected: &str) -> bool {
     bearer_ok || header_ok
 }
 
-/// Browser WebSocket APIs cannot send custom Authorization headers, so allow
-/// `?token=<token>` query param strictly on WebSocket upgrade routes.
-pub(crate) fn ws_query_token_matches(uri: &axum::http::Uri, expected: &str) -> bool {
-    (uri.path().starts_with("/api/terminal/ws/")
-        || uri.path().starts_with("/api/browser/ws/")
-        || uri.path() == "/api/live/ws")
-        && uri.query().is_some_and(|q| {
-            q.split('&').any(|pair| {
-                pair.strip_prefix("token=")
-                    .is_some_and(|t| constant_time_eq(t.trim().as_bytes(), expected.as_bytes()))
-            })
-        })
-}
-
-/// Prevent Cross-Site WebSocket Hijacking (CSWSH): whenever a browser sends an
-/// `Origin` header on a WebSocket upgrade, its `host[:port]` authority MUST
-/// match the request's `Host` header (fail-closed -> 403 Forbidden).
-pub(crate) fn validate_ws_origin(
+/// Prevent Cross-Site WebSocket Hijacking (CSWSH): whenever a browser
+/// sends an `Origin` header on a WebSocket upgrade, its `host[:port]`
+/// authority MUST name an allowed host (fail-closed -> 403). Without
+/// an `Origin`, cookie-authenticated upgrades are rejected (a browser
+/// WS always sends Origin; its absence with ambient cookies is the
+/// hijack shape); ticket/bearer-authenticated non-browser upgrades
+/// without Origin pass to the auth gate.
+pub(crate) async fn validate_ws_origin(
+    state: &WebState,
     headers: &HeaderMap,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
     let Some(origin_val) = headers.get(header::ORIGIN) else {
+        if state.auth.user_from_cookie_header(headers).await.is_some() {
+            return Err(err_json(
+                StatusCode::FORBIDDEN,
+                "forbidden: WebSocket upgrade without Origin rejected for cookie-authenticated requests",
+            ));
+        }
         return Ok(());
     };
     let origin_str = origin_val.to_str().map_err(|_| {
@@ -263,17 +256,6 @@ pub(crate) fn validate_ws_origin(
             "forbidden: invalid WebSocket Origin header",
         )
     })?;
-    let host_str = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            err_json(
-                StatusCode::FORBIDDEN,
-                "forbidden: missing Host header for cross-origin check",
-            )
-        })?;
     let origin_authority = origin_str
         .strip_prefix("http://")
         .or_else(|| origin_str.strip_prefix("https://"))
@@ -285,11 +267,76 @@ pub(crate) fn validate_ws_origin(
                 "forbidden: untrusted WebSocket Origin",
             )
         })?;
-    if !origin_authority.eq_ignore_ascii_case(host_str) {
+    if !super::security::allowed_hosts(state)
+        .contains(&super::security::host_of_authority(origin_authority))
+    {
         return Err(err_json(
             StatusCode::FORBIDDEN,
-            "forbidden: WebSocket Origin does not match Host (CSWSH blocked)",
+            "forbidden: WebSocket Origin is not an allowed host (CSWSH blocked)",
         ));
     }
     Ok(())
+}
+
+/// Resolve the acting user id for audit/step-up: session cookie user,
+/// else the global-token identity, else trusted-proxy identity.
+pub(crate) async fn current_user_id(
+    state: &WebState,
+    headers: &HeaderMap,
+    peer_ip: Option<std::net::IpAddr>,
+) -> Option<String> {
+    if let Some(user) = state.auth.user_from_cookie_header(headers).await {
+        return Some(user.id);
+    }
+    if let Some(expected) = state.token.as_deref()
+        && token_matches(headers, expected)
+    {
+        return Some("token".to_owned());
+    }
+    state
+        .auth
+        .user_from_trusted_proxy(headers, peer_ip)
+        .map(|u| u.id)
+}
+
+/// Optional peer IP of the current request (never rejects).
+/// Handlers that rate-limit by IP or resolve trusted-proxy identity
+/// take this instead of `Option<ConnectInfo<_>>`, which is not a
+/// valid axum extractor (its rejection is not `Infallible`).
+pub struct PeerAddr(pub Option<std::net::IpAddr>);
+
+impl<S> axum::extract::FromRequestParts<S> for PeerAddr
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<axum::extract::ConnectInfo<SocketAddr>>()
+                .map(|ci| ci.0.ip()),
+        ))
+    }
+}
+
+/// Privileged-action step-up satisfied? Fresh re-auth (recorded by
+/// `POST /api/auth/step-up` within 5 min for this user) or the
+/// operator env `PRIMECORTEX_ALLOW_FULL_AUTO=1`.
+pub(crate) async fn step_up_satisfied(
+    state: &WebState,
+    headers: &HeaderMap,
+    peer_ip: Option<std::net::IpAddr>,
+) -> bool {
+    if std::env::var("PRIMECORTEX_ALLOW_FULL_AUTO").as_deref() == Ok("1") {
+        return true;
+    }
+    match current_user_id(state, headers, peer_ip).await {
+        Some(uid) => state.auth.step_up_fresh(&uid).await,
+        None => false,
+    }
 }

@@ -127,43 +127,81 @@ pub(crate) async fn trigger_webhook(
     }
     match &routine.trigger {
         RoutineTrigger::Webhook { secret_env, .. } => {
-            if let Some(env_name) = secret_env.as_deref().filter(|s| !s.trim().is_empty()) {
-                let secret = std::env::var(env_name).map_err(|_| {
+            let configured_env = secret_env.as_deref().filter(|s| !s.trim().is_empty());
+            let secret: Option<String> = match configured_env {
+                Some(env_name) => Some(std::env::var(env_name).map_err(|_| {
                     err_json(
                         StatusCode::SERVICE_UNAVAILABLE,
                         &format!("webhook secret env `{env_name}` is not set"),
                     )
-                })?;
-                let sig = headers
-                    .get("x-hub-signature-256")
-                    .or_else(|| headers.get("x-primecortex-signature"))
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
-                if !verify_webhook_hmac(&secret, &body, sig) {
+                })?),
+                None => None,
+            };
+            match secret {
+                Some(secret) => {
+                    // Shared verifier (orchestrate): signature must
+                    // cover `timestamp.body` within ±300 s, unless the
+                    // routine opted into the legacy body-only form via
+                    // `legacy_signature = true` on the RoutineSpec.
+                    let ts_header = headers
+                        .get("x-primecortex-timestamp")
+                        .and_then(|v| v.to_str().ok());
+                    let sig = headers
+                        .get("x-primecortex-signature")
+                        .or_else(|| headers.get("x-hub-signature-256"))
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let now = chrono::Utc::now().timestamp();
+                    if !verify_webhook_hmac_at(
+                        &secret,
+                        &body,
+                        sig,
+                        ts_header,
+                        now,
+                        routine.legacy_signature,
+                    ) {
+                        return Err(err_json(
+                            StatusCode::UNAUTHORIZED,
+                            "invalid webhook HMAC signature",
+                        ));
+                    }
+                }
+                None => match state.token.as_deref() {
+                    Some(expected) => {
+                        if !token_matches(&headers, expected) {
+                            return Err(err_json(
+                                StatusCode::UNAUTHORIZED,
+                                "unauthorized webhook call",
+                            ));
+                        }
+                    }
+                    // Fail closed: no secret and no token configured
+                    // must never run an unauthenticated agent turn.
+                    None => {
+                        return Err(err_json(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "webhook authentication is not configured (set a routine secret env or PRIMECORTEX_WEB_TOKEN)",
+                        ));
+                    }
+                },
+            }
+        }
+        _ => match state.token.as_deref() {
+            Some(expected) => {
+                if !token_matches(&headers, expected) {
                     return Err(err_json(
                         StatusCode::UNAUTHORIZED,
-                        "invalid webhook HMAC signature",
+                        "unauthorized routine call",
                     ));
                 }
-            } else if let Some(expected) = &state.token
-                && !token_matches(&headers, expected)
-            {
+            }
+            None => {
                 return Err(err_json(
-                    StatusCode::UNAUTHORIZED,
-                    "unauthorized webhook call",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "routine authentication is not configured (set PRIMECORTEX_WEB_TOKEN)",
                 ));
             }
-        }
-        _ => {
-            if let Some(expected) = &state.token
-                && !token_matches(&headers, expected)
-            {
-                return Err(err_json(
-                    StatusCode::UNAUTHORIZED,
-                    "unauthorized routine call",
-                ));
-            }
-        }
+        },
     }
     let payload_str = String::from_utf8_lossy(&body).to_string();
     let prompt = routine.render_prompt(&payload_str);
@@ -174,19 +212,30 @@ pub(crate) async fn trigger_webhook(
     );
     let mut history = Vec::new();
     let (tx, _rx) = mpsc::channel::<TurnUiEvent>(32);
-    let outcome = state
-        .runner
-        .run_turn(
-            session.id,
-            &mut history,
-            prompt,
-            tx,
-            state.approvals.clone(),
-            &session.cwd,
-            true,
-        )
-        .await
-        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    let turn_fut = state.runner.run_turn(
+        session.id,
+        &mut history,
+        prompt,
+        tx,
+        state.approvals.clone(),
+        &session.cwd,
+        true,
+    );
+    let outcome = match tokio::time::timeout(
+        std::time::Duration::from_secs(web_turn_timeout_secs()),
+        turn_fut,
+    )
+    .await
+    {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, &e)),
+        Err(_) => {
+            return Err(err_json(
+                StatusCode::REQUEST_TIMEOUT,
+                "webhook turn exceeded the web budget and was stopped",
+            ));
+        }
+    };
     let _ = state.store.save(&session, &history);
     let _ = state.routines.mark_run(&id);
     Ok(Json(serde_json::json!({

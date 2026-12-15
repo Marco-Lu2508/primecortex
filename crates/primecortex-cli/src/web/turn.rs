@@ -1,7 +1,9 @@
 //! Turn execution seam: `TurnRunner` trait, UI events, the production
 //! `AgentTurnRunner`, and its SSE observer.
 
-use super::routes::attachments::{decode_std_base64, load_uploaded_attachment_bytes};
+use super::routes::attachments::{
+    MAX_ATTACHMENT_BYTES, decode_std_base64_limited, load_uploaded_attachment_bytes,
+};
 use super::*;
 
 /// Runs one user turn against a session history and streams the
@@ -545,7 +547,7 @@ impl TurnRunner for AgentTurnRunner {
                 );
                 for att in &attachments {
                     let raw_bytes = if let Some(ref b64) = att.data_base64 {
-                        decode_std_base64(b64).unwrap_or_default()
+                        decode_std_base64_limited(b64, MAX_ATTACHMENT_BYTES).unwrap_or_default()
                     } else if let Some(ref aid) = att.id
                         && let Some(dir) = &self.data_dir
                     {

@@ -38,7 +38,7 @@ async fn audit_otel_teams_routines_plugins_and_webhook_endpoints() {
         .unwrap();
 
     let state = Arc::new(
-        WebState::new(store, runner, "fake", "m", None, "/tmp")
+        WebState::new(store, runner, "fake", "m", Some("hook-token".to_owned()), "/tmp")
             .with_delegation_runtime(provider, tools, Default::default())
             .with_teams(teams)
             .with_routines(routines),
@@ -85,6 +85,7 @@ async fn audit_otel_teams_routines_plugins_and_webhook_endpoints() {
 
     let hook_res: serde_json::Value = client
         .post(format!("{base}/api/webhooks/gh-hook"))
+        .bearer_auth("hook-token")
         .body(r#"{"ref":"main"}"#)
         .send()
         .await

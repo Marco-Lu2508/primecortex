@@ -24,39 +24,74 @@ pub(crate) struct PairCompleteBody {
 /// `POST /api/remote/pair/start` — the primary browser asks for a
 /// one-time pairing code to show (and the second device will enter
 /// it). Single pending code at a time; starting again replaces it.
+/// Codes are 10 CSPRNG chars, expire after 5 minutes, and are
+/// invalidated after 5 wrong completion attempts.
 pub(crate) async fn pair_start(
     State(state): State<Arc<WebState>>,
     Json(body): Json<PairStartBody>,
 ) -> Json<serde_json::Value> {
     let _ = &body.label;
     let code = RemoteHub::new_pairing_code();
-    *state.pending_pairing_code.lock().await = Some(code.clone());
+    *state.pending_pairing_code.lock().await = Some(PendingPairingCode {
+        code: code.clone(),
+        expires_at: std::time::Instant::now() + std::time::Duration::from_secs(300),
+        attempts: 0,
+    });
     Json(serde_json::json!({
         "pairing_code": code,
         "label": body.label,
-        "hint": "enter this code on the second device (POST /api/remote/pair/complete)",
+        "hint": "enter this code on the second device (POST /api/remote/pair/complete); valid 5 minutes",
     }))
 }
 
 /// `POST /api/remote/pair/complete` — second device exchanges the
 /// one-time code for a long-lived device credential (shown once).
-/// Wrong/expired codes are refused; the code is single-use.
+/// Wrong codes count toward invalidation (5 strikes) and the
+/// per-IP pairing limiter; expired/invalidated codes return 410.
 pub(crate) async fn pair_complete(
     State(state): State<Arc<WebState>>,
+    peer: PeerAddr,
     Json(body): Json<PairCompleteBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let peer_key = peer.0.map(|ip| ip.to_string())
+        .unwrap_or_else(|| "unknown".to_owned());
+    if state.pair_limiter.is_locked(&peer_key).await {
+        return Err(err_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed pairing attempts — retry later",
+        ));
+    }
     let mut pending = state.pending_pairing_code.lock().await;
-    let Some(expected) = pending.as_deref() else {
+    let Some(p) = pending.as_mut() else {
         return Err(err_json(
             StatusCode::GONE,
             "no pairing in progress (start one in the primary browser first)",
         ));
     };
-    if body.code.trim() != expected {
-        return Err(err_json(StatusCode::UNAUTHORIZED, "invalid pairing code"));
+    if p.expires_at <= std::time::Instant::now() {
+        *pending = None;
+        return Err(err_json(StatusCode::GONE, "pairing code expired"));
+    }
+    if !constant_time_eq(body.code.trim().as_bytes(), p.code.as_bytes()) {
+        p.attempts = p.attempts.saturating_add(1);
+        let exhausted = p.attempts >= 5;
+        if exhausted {
+            *pending = None;
+        }
+        drop(pending);
+        state.pair_limiter.record_failure(&peer_key).await;
+        return Err(if exhausted {
+            err_json(
+                StatusCode::GONE,
+                "pairing code invalidated after too many wrong attempts",
+            )
+        } else {
+            err_json(StatusCode::UNAUTHORIZED, "invalid pairing code")
+        });
     }
     *pending = None;
     drop(pending);
+    state.pair_limiter.record_success(&peer_key).await;
     let device = state
         .remote
         .pair(&body.code, body.label.clone())

@@ -20,7 +20,8 @@ type HmacSha256 = Hmac<Sha256>;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RoutineTrigger {
-    /// Triggered by `POST /api/webhooks/<id>` (optional HMAC-SHA256 secret env var).
+    /// Triggered by `POST /api/webhooks/<id>` (HMAC-SHA256 secret env var;
+    /// signature covers `timestamp.body` unless `legacy_signature`).
     Webhook {
         /// Name of environment variable holding the shared secret (never the raw secret).
         #[serde(default)]
