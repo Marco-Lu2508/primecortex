@@ -7470,6 +7470,7 @@ mod tests {
                 prompt: "Handle {{payload}}".into(),
                 cwd: Some("/tmp".into()),
                 enabled: true,
+                legacy_signature: false,
                 last_run_at: None,
                 run_count: 0,
             })
