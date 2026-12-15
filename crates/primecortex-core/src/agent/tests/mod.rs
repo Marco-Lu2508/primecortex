@@ -2,6 +2,8 @@
 
 mod approval_hooks;
 mod basic;
+mod budget_sink;
+mod checkpoint_gate;
 mod common;
 mod config;
 mod context_injection;
@@ -10,6 +12,8 @@ mod learning;
 mod ledger;
 mod lessons;
 mod parallel_security;
+mod perf_probe;
 mod refine;
+mod speculative;
 mod stall;
 mod subtraj;

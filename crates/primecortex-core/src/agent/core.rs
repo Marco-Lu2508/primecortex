@@ -1,6 +1,6 @@
 //! [`Agent`] construction: struct definition and builder methods.
 
-use primecortex_provider::{CompletionRequest, Provider};
+use primecortex_provider::{CompletionRequest, Provider, Usage};
 use primecortex_tools::{ToolRegistry, profiled_registry};
 use tokio_util::sync::CancellationToken;
 
@@ -49,6 +49,20 @@ pub struct Agent {
     /// `Agent::fold_subagent_usage`).
     pub(super) subagent_usage_sink: Arc<std::sync::Mutex<primecortex_provider::Usage>>,
     pub(super) cfg: AgentConfig,
+    /// Cumulative provider-reported usage across every turn of this
+    /// agent instance (the session-budget ledger, spec T7B item 2).
+    /// Folded in after every model call via
+    /// [`Agent::record_turn_usage`]; poisoned lock recovers the
+    /// inner value (counts are monotonic, state stays consistent).
+    pub(super) session_usage: std::sync::Mutex<Usage>,
+    /// Per-session context-file cache (spec T7B item 7): keyed by
+    /// `(session_id, cwd)`, loaded once via `spawn_blocking` and
+    /// served frozen until [`Agent::reload_context_files`] or a new
+    /// session id. Poisoned lock recovers the inner map (a cache
+    /// miss only costs a reload, state stays consistent).
+    pub(super) context_cache: std::sync::Mutex<
+        std::collections::HashMap<(String, String), crate::context::CachedSessionContext>,
+    >,
 }
 
 impl Agent {
@@ -87,6 +101,8 @@ impl Agent {
                 primecortex_provider::Usage::default(),
             )),
             cfg,
+            session_usage: std::sync::Mutex::new(Usage::default()),
+            context_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -123,6 +139,128 @@ impl Agent {
             self.cache_keepalive_enabled,
             verify_filter_enabled_from_env(),
         )
+    }
+
+    /// Cumulative provider-reported usage across all turns run by
+    /// this agent instance (the session-budget ledger).
+    #[must_use]
+    pub fn session_usage(&self) -> Usage {
+        match self.session_usage.lock() {
+            Ok(guard) => *guard,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
+    }
+
+    /// Fold the not-yet-folded delta of one turn's usage into the
+    /// session ledger and report whether a configured budget is now
+    /// exceeded. `folded` is the caller's snapshot of what previous
+    /// folds already accounted for (turn usage is monotonic within
+    /// a turn, so per-field saturating deltas are exact). Called
+    /// after every model call, including Self-Refine sub-calls.
+    pub(super) fn record_turn_usage(&self, turn: &Usage, folded: &mut Usage) -> bool {
+        if self.cfg.budget.max_turn_tokens.is_none() && self.cfg.budget.max_session_tokens.is_none()
+        {
+            *folded = *turn;
+            return false;
+        }
+        let delta = Usage {
+            prompt_tokens: turn.prompt_tokens.saturating_sub(folded.prompt_tokens),
+            completion_tokens: turn
+                .completion_tokens
+                .saturating_sub(folded.completion_tokens),
+            turns_reported: turn.turns_reported.saturating_sub(folded.turns_reported),
+            cache_read_input_tokens: turn
+                .cache_read_input_tokens
+                .saturating_sub(folded.cache_read_input_tokens),
+            cache_creation_input_tokens: turn
+                .cache_creation_input_tokens
+                .saturating_sub(folded.cache_creation_input_tokens),
+            cache_turns_reported: turn
+                .cache_turns_reported
+                .saturating_sub(folded.cache_turns_reported),
+        };
+        *folded = *turn;
+        {
+            let mut guard = match self.session_usage.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.prompt_tokens = guard.prompt_tokens.saturating_add(delta.prompt_tokens);
+            guard.completion_tokens = guard
+                .completion_tokens
+                .saturating_add(delta.completion_tokens);
+            guard.turns_reported = guard.turns_reported.saturating_add(delta.turns_reported);
+            guard.cache_read_input_tokens = guard
+                .cache_read_input_tokens
+                .saturating_add(delta.cache_read_input_tokens);
+            guard.cache_creation_input_tokens = guard
+                .cache_creation_input_tokens
+                .saturating_add(delta.cache_creation_input_tokens);
+            guard.cache_turns_reported = guard
+                .cache_turns_reported
+                .saturating_add(delta.cache_turns_reported);
+        }
+        self.cfg
+            .budget
+            .exceeded(turn.total(), self.session_usage().total())
+    }
+
+    /// Session context files for `(session_id, cwd)`, loaded once
+    /// per session and served frozen afterwards (spec T7B item 7):
+    /// the first turn of a session reads the files via
+    /// `spawn_blocking`; later turns return the cached copy without
+    /// touching disk, so a mid-session edit cannot bust the stable
+    /// system prompt. A new session id (or `cwd`) misses and loads
+    /// fresh. A `spawn_blocking` failure degrades to an empty
+    /// context (files are conventions, not requirements) and is
+    /// logged — never cached, so the next turn retries the load.
+    pub(super) async fn session_context(
+        &self,
+        session_id: &str,
+        cwd: &str,
+    ) -> crate::context::SessionContext {
+        let key = (session_id.to_owned(), cwd.to_owned());
+        {
+            let guard = match self.context_cache.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(cached) = guard.get(&key) {
+                return cached.context.clone();
+            }
+        }
+        let cwd_owned = cwd.to_owned();
+        let loaded = tokio::task::spawn_blocking(move || {
+            crate::context::CachedSessionContext::load(&cwd_owned)
+        })
+        .await;
+        let loaded = match loaded {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                eprintln!(
+                    "primecortex: context file load failed for {cwd} (continuing without): {e}"
+                );
+                return crate::context::SessionContext::default();
+            }
+        };
+        let context = loaded.context.clone();
+        let mut guard = match self.context_cache.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.insert(key, loaded);
+        context
+    }
+
+    /// Drop every cached session context (the session-level
+    /// `/reload` seam, spec T7B item 7): the next turn of each
+    /// session re-reads its context files from disk.
+    pub fn reload_context_files(&self) {
+        let mut guard = match self.context_cache.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.clear();
     }
 
     /// Attach a persistence sink, called after every turn.

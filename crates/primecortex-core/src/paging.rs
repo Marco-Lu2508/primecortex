@@ -35,10 +35,25 @@ pub enum PageStatus {
     Out,
 }
 
+/// Content-hash page id for one chunk: `page-` + the first 12 hex
+/// chars of the SHA-256 of the chunk's canonical JSON (spec T7B
+/// item 6). Identical content hashes identically across steps and
+/// sessions — unlike the old positional `page-0`/`page-1` ids, which
+/// silently changed meaning whenever compaction or new messages
+/// shifted chunk boundaries. Two byte-identical chunks share an id;
+/// `page_out`/`page_in` then address the first match (their rendered
+/// content is identical, so the ambiguity is inert).
+fn content_page_id(chunk: &[Message]) -> String {
+    let bytes = serde_json::to_vec(chunk).unwrap_or_default();
+    let hash = crate::guardrails::sha256_hex(&bytes);
+    format!("page-{}", &hash[..12.min(hash.len())])
+}
+
 /// One virtual-context page.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Page {
-    /// Stable page id (`page-0`, `page-1`, … per history).
+    /// Content-hash page id (`page-<12 hex of sha256(chunk)>`, see
+    /// `content_page_id`); stable for identical chunk content.
     pub id: String,
     /// Messages held by this page (verbatim store copy).
     pub messages: Vec<Message>,
@@ -76,9 +91,9 @@ impl PagedHistory {
     pub fn pageify(history: &[Message], page_size: usize) -> Self {
         let size = page_size.max(1);
         let mut pages = Vec::new();
-        for (index, chunk) in history.chunks(size).enumerate() {
+        for chunk in history.chunks(size) {
             pages.push(Page {
-                id: format!("page-{index}"),
+                id: content_page_id(chunk),
                 messages: chunk.to_vec(),
                 tokens: chunk
                     .iter()
@@ -209,7 +224,7 @@ pub fn page_tool_definitions() -> [primecortex_types::ToolDefinition; 2] {
             description: "Swap one history page out of context (stub remains; full text kept verbatim in the page store). Use memory.page_in to restore it.".to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
-                "properties": { "page_id": { "type": "string", "description": "Page id, e.g. page-3." } },
+                "properties": { "page_id": { "type": "string", "description": "Page id (page-<content-hash> as shown in a page-out stub)." } },
                 "required": ["page_id"],
                 "additionalProperties": false
             }),
@@ -221,7 +236,7 @@ pub fn page_tool_definitions() -> [primecortex_types::ToolDefinition; 2] {
             description: "Restore a paged-out history page verbatim into context.".to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
-                "properties": { "page_id": { "type": "string", "description": "Page id, e.g. page-3." } },
+                "properties": { "page_id": { "type": "string", "description": "Page id (page-<content-hash> as shown in a page-out stub)." } },
                 "required": ["page_id"],
                 "additionalProperties": false
             }),
@@ -299,10 +314,11 @@ mod tests {
     fn page_out_lowers_token_estimate_and_page_in_restores_verbatim() {
         let hist = history(6);
         let mut paged = PagedHistory::pageify(&hist, 4);
+        let page1_id = paged.pages()[1].id.clone();
         let tokens_before = paged.in_context_tokens();
         assert!(tokens_before > 0);
         // Page out a middle page.
-        let freed = paged.page_out("page-1").expect("page out");
+        let freed = paged.page_out(&page1_id).expect("page out");
         assert!(freed > 0, "tokens must be freed: {freed}");
         let tokens_after_out = paged.in_context_tokens();
         assert!(
@@ -322,7 +338,7 @@ mod tests {
         );
 
         // Page in restores the exact original messages.
-        let restored = paged.page_in("page-1").expect("page in");
+        let restored = paged.page_in(&page1_id).expect("page in");
         assert!(restored > 0);
         assert_eq!(paged.in_context_tokens(), tokens_before);
         assert_eq!(paged.render(), hist, "page-in must restore verbatim");
@@ -356,9 +372,9 @@ mod tests {
     #[test]
     fn unknown_page_is_an_error_not_a_guess() {
         let mut paged = PagedHistory::pageify(&history(2), 4);
-        assert!(paged.page_out("page-99").is_err());
+        assert!(paged.page_out("page-000000000000").is_err());
         assert!(paged.page_in("nope").is_err());
-        let (payload, is_error) = run_page_tool(&mut paged, "memory.page_out", "page-99");
+        let (payload, is_error) = run_page_tool(&mut paged, "memory.page_out", "page-000000000000");
         assert!(is_error);
         assert!(
             payload["error"]
@@ -366,5 +382,29 @@ mod tests {
                 .expect("error text")
                 .contains("page not found")
         );
+    }
+
+    #[test]
+    fn page_ids_are_content_hashes_stable_and_content_sensitive() {
+        let hist = history(6);
+        let a = PagedHistory::pageify(&hist, 4);
+        let b = PagedHistory::pageify(&hist, 4);
+        let ids_a: Vec<&str> = a.pages().iter().map(|p| p.id.as_str()).collect();
+        let ids_b: Vec<&str> = b.pages().iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids_a, ids_b, "same content must hash identically");
+        for id in &ids_a {
+            assert!(id.starts_with("page-"), "{id}");
+            assert_eq!(id.len(), 5 + 12, "page-<12 hex>: {id}");
+            assert!(
+                id[5..].chars().all(|c| c.is_ascii_hexdigit()),
+                "hash part must be hex: {id}"
+            );
+        }
+        // Changing one message changes only its page's id.
+        let mut changed = hist.clone();
+        changed[5] = Message::user("changed turn five");
+        let c = PagedHistory::pageify(&changed, 4);
+        assert_eq!(c.pages()[0].id, a.pages()[0].id, "untouched page keeps id");
+        assert_ne!(c.pages()[1].id, a.pages()[1].id, "changed page rehashes");
     }
 }

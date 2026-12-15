@@ -415,6 +415,7 @@ async fn paging_tools_page_out_and_in_work_within_one_turn() {
     struct PagingScript {
         calls: AtomicUsize,
         captured: Arc<Mutex<Vec<String>>>,
+        page_id: String,
     }
     #[async_trait::async_trait]
     impl Provider for PagingScript {
@@ -445,7 +446,7 @@ async fn paging_tools_page_out_and_in_work_within_one_turn() {
                     events.push(Ok(ProviderEvent::ToolCall(call_req(
                         "p1",
                         "memory.page_out",
-                        serde_json::json!({"page_id": "page-1"}),
+                        serde_json::json!({"page_id": self.page_id}),
                     ))));
                     events.push(Ok(ProviderEvent::Done {
                         finish_reason: "tool_calls".to_owned(),
@@ -457,7 +458,7 @@ async fn paging_tools_page_out_and_in_work_within_one_turn() {
                     events.push(Ok(ProviderEvent::ToolCall(call_req(
                         "p2",
                         "memory.page_in",
-                        serde_json::json!({"page_id": "page-1"}),
+                        serde_json::json!({"page_id": self.page_id}),
                     ))));
                     events.push(Ok(ProviderEvent::Done {
                         finish_reason: "tool_calls".to_owned(),
@@ -483,8 +484,11 @@ async fn paging_tools_page_out_and_in_work_within_one_turn() {
             text: text.to_owned(),
         }],
     };
-    // Seed history so page-1 (messages 4..8 at page_size 4, current
-    // user message included) exists.
+    // Seed history so the second page (messages 4..8 at page_size 4,
+    // current user message included) exists. Page ids are content
+    // hashes (item 6): compute the exact id the loop will derive for
+    // that chunk (identical at every step — the chunk is full and
+    // its content never changes during the turn).
     let mut history = vec![
         Message::system("sys"),
         Message::user("a-question"),
@@ -494,6 +498,15 @@ async fn paging_tools_page_out_and_in_work_within_one_turn() {
         Message::user("c-question"),
         assistant("c-answer"),
     ];
+    let page_chunk = vec![
+        assistant("b-answer"),
+        Message::user("c-question"),
+        assistant("c-answer"),
+        Message::user("now page things"),
+    ];
+    let page_id = crate::paging::PagedHistory::pageify(&page_chunk, 4).pages()[0]
+        .id
+        .clone();
     let captured = Arc::new(Mutex::new(Vec::<String>::new()));
     let cfg = AgentConfig {
         paging_budget: Some(1_000_000),
@@ -503,6 +516,7 @@ async fn paging_tools_page_out_and_in_work_within_one_turn() {
         Arc::new(PagingScript {
             calls: AtomicUsize::new(0),
             captured: Arc::clone(&captured),
+            page_id: page_id.clone(),
         }),
         registry(),
         cfg,
@@ -539,12 +553,12 @@ async fn paging_tools_page_out_and_in_work_within_one_turn() {
     let seen = captured.lock().expect("captured").clone();
     assert_eq!(seen.len(), 3, "three model calls: {seen:?}");
     assert!(
-        seen[1].contains("[page-out: page-1"),
+        seen[1].contains(&format!("[page-out: {page_id}")),
         "request after page_out must carry the stub: {}",
         seen[1]
     );
     assert!(
-        !seen[2].contains("[page-out: page-1"),
+        !seen[2].contains(&format!("[page-out: {page_id}")),
         "request after page_in must be restored verbatim: {}",
         seen[2]
     );

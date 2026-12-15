@@ -4981,6 +4981,8 @@ mod tests {
                 stall_aborted: false,
                 stall_would_nudge: false,
                 stall_would_abort: false,
+                budget_exhausted: false,
+                persist_error: false,
             }
         }
         // Unit mapping: every native label lands inside the ACP enum.

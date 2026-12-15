@@ -228,7 +228,7 @@ mod turn_setup;
 mod vision;
 
 use approval::dispatch_tool_speculative;
-pub use config::{AgentConfig, ConfigHashInputs, compute_config_hash};
+pub use config::{AgentBudget, AgentConfig, ConfigHashInputs, compute_config_hash};
 use config::{MAX_PROFILE_PREFS_IN_PROMPT, verify_filter_enabled_from_env};
 pub use core::Agent;
 use dynamic_context::*;

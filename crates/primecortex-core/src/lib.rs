@@ -25,7 +25,7 @@ pub mod subagent;
 pub mod trust;
 
 pub use agent::{
-    Agent, AgentCallGate, AgentConfig, Approver, AsyncApprover, DEFAULT_HOLDOUT_PCT,
+    Agent, AgentBudget, AgentCallGate, AgentConfig, Approver, AsyncApprover, DEFAULT_HOLDOUT_PCT,
     DEFAULT_HOLDOUT_SALT, LEARNED_CONTEXT_CHARS_PER_TOKEN_ESTIMATE, MAX_DYNAMIC_CONTEXT_CHARS,
     MAX_LEARNED_CONTEXT_CHARS, MAX_LEARNED_CONTEXT_TOKEN_ESTIMATE, MAX_SELF_REFINE_ROUNDS,
     SharedAsyncApprover, SharedTurnObserver, TurnObserver, TurnOutcome, apply_holdout_assignment,
@@ -47,9 +47,9 @@ pub use compaction::{
 };
 pub use config_hooks::{CompositeHooks, ConfigHooks, HookSpec, HooksConfig};
 pub use context::{
-    CONTEXT_FILE_NAMES, ContextFile, PERSONALITY_DEFAULT, PERSONALITY_FILE_ENV, SessionContext,
-    UrlFetcher, collect_context_files, count_at_references, effective_system_prompt,
-    expand_at_references, personality_file_path, resolve_personality,
+    CONTEXT_FILE_NAMES, CachedSessionContext, ContextFile, PERSONALITY_DEFAULT,
+    PERSONALITY_FILE_ENV, SessionContext, UrlFetcher, collect_context_files, count_at_references,
+    effective_system_prompt, expand_at_references, personality_file_path, resolve_personality,
 };
 pub use guardrails::{GuardrailDecision, Guardrails};
 pub use harness::{

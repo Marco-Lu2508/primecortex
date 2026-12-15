@@ -89,7 +89,9 @@ pub struct ToolCallFacts {
     /// efficiency instrumentation, pc28: the tool *name* alone
     /// cannot say whether the dispatch ran cargo, so the trace
     /// carries the command the provider asked for. Never derived
-    /// from the tool output.)
+    /// from the tool output, and redacted before it leaves the loop
+    /// (spec T7B items 4/9): credentials inside a command line never
+    /// reach tracing/observer sinks in clear text.)
     pub command: String,
 }
 

@@ -29,9 +29,11 @@
 //!
 //! The agent loop calls [`CheckpointStore::snapshot`] before dispatch
 //! of tools whose definition sets `mutates == true` (`fs.write`,
-//! `fs.edit`, `git.commit`); a snapshot failure (disk full, …) is
-//! logged by the caller and never blocks the tool — checkpoints are
-//! a safety net, not a gate.
+//! `fs.edit`, `git.commit`) — in `spawn_blocking`, fail-closed: a
+//! snapshot failure blocks the mutating call unless the operator
+//! disabled checkpoints (spec T7B item 3). Honest scope: shell,
+//! code-exec and MCP mutations are NOT snapshotted — `affected_paths`
+//! covers only the fs/git paths above.
 
 use primecortex_types::{PrimeCortexError, Result};
 use serde::{Deserialize, Serialize};

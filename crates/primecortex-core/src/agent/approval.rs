@@ -9,6 +9,23 @@ use std::sync::Arc;
 
 use super::*;
 
+/// Shell command text for tracing facts, redacted (spec T7B items
+/// 4/9): observer/tracing facts must never carry a credential that
+/// happens to sit inside a `shell.run`/`code.exec` command line.
+/// Non-shell tools and missing/non-string arguments stay empty.
+fn redacted_shell_command(call: &ToolCall) -> String {
+    if matches!(call.name.as_str(), "shell.run" | "code.exec") {
+        crate::redact::redact_str(
+            call.arguments
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default(),
+        )
+    } else {
+        String::new()
+    }
+}
+
 /// Speculative read-only tool dispatch launched during `stream.next()` so
 /// disk/network reads overlap with the tail of LLM streaming.
 pub(super) async fn dispatch_tool_speculative(
@@ -35,7 +52,13 @@ pub(super) async fn dispatch_tool_speculative(
     };
     if let Some(obs) = &observer {
         obs.on_tool_finished(&call.name, output.is_error);
-        let preview: String = output.content.to_string().chars().take(600).collect();
+        // Observer preview only AFTER redaction (item 4): the raw
+        // tool output may carry credentials the post-tool hook has
+        // not masked yet on this path.
+        let preview: String = crate::redact::redact_str(&output.content.to_string())
+            .chars()
+            .take(600)
+            .collect();
         obs.on_tool_result(&call.name, output.is_error, &preview);
         let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let bytes_returned = serde_json::to_vec(&output.content).map_or(0, |v| v.len());
@@ -44,62 +67,87 @@ pub(super) async fn dispatch_tool_speculative(
             is_error: output.is_error,
             latency_ms,
             bytes_returned,
-            command: if matches!(call.name.as_str(), "shell.run" | "code.exec") {
-                call.arguments
-                    .get("command")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned)
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            },
+            command: redacted_shell_command(&call),
         });
     }
     (output, started.elapsed())
 }
 
 impl Agent {
-    /// Snapshot affected paths before a mutating dispatch (best
-    /// effort: a disk failure is logged on stderr and never blocks
-    /// the tool — checkpoints are a safety net, not a gate).
-    pub(super) fn snapshot_before_dispatch(
+    /// Snapshot affected paths before a mutating dispatch.
+    ///
+    /// Spec T7B item 3 — fail-closed: the snapshot runs in
+    /// `spawn_blocking` (never on the async loop) and its outcome
+    /// gates the tool. `Ok(true)` = snapshotted (or nothing to
+    /// snapshot / checkpoints off — the operator opt-out);
+    /// `Ok(false)` = the turn was cancelled while snapshotting;
+    /// `Err(message)` = the snapshot failed and the mutating call
+    /// must NOT run (callers turn it into an honest tool error).
+    /// Honest scope: only `fs.write`/`fs.edit`/`git.commit` paths
+    /// are snapshotted (see [`crate::checkpoint::affected_paths`]);
+    /// shell/code/MCP mutations are NOT covered by checkpoints.
+    pub(super) async fn snapshot_before_dispatch(
         &self,
         ctx: &ToolContext,
         call: &ToolCall,
         mutates: bool,
-    ) {
+        cancel: &CancellationToken,
+    ) -> std::result::Result<bool, String> {
         if !self.cfg.checkpoints || !mutates {
-            return;
+            return Ok(true);
         }
         let paths = crate::checkpoint::affected_paths(&call.name, &call.arguments);
         if paths.is_empty() {
-            return;
+            return Ok(true);
         }
-        let store = crate::checkpoint::CheckpointStore::new(&ctx.cwd);
-        if let Err(e) = store.snapshot(&ctx.session_id, &call.name, &paths) {
-            eprintln!(
-                "primecortex: checkpoint before {} failed (continuing): {e}",
-                call.name
-            );
+        let cwd = ctx.cwd.clone();
+        let session_id = ctx.session_id.clone();
+        let tool_name = call.name.clone();
+        let snapshot = tokio::task::spawn_blocking(move || {
+            let store = crate::checkpoint::CheckpointStore::new(&cwd);
+            store.snapshot(&session_id, &tool_name, &paths)
+        });
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Ok(false),
+            joined = snapshot => match joined {
+                Ok(Ok(_manifest)) => Ok(true),
+                Ok(Err(e)) => Err(format!(
+                    "checkpoint snapshot before {} failed: {e}",
+                    call.name
+                )),
+                Err(e) => Err(format!(
+                    "checkpoint snapshot before {} failed: {e}",
+                    call.name
+                )),
+            },
         }
     }
 
     /// Collect one model reply as joined text (no tools, no history
-    /// mutation) for Self-Refine feedback/refine rounds. Returns
-    /// `Ok(None)` when the cancel token fired mid-stream. Observer
-    /// text deltas still stream live.
+    /// mutation) for Self-Refine feedback/refine rounds. The caller
+    /// passes the EFFECTIVE system prompt (personality + context
+    /// files, spec T7B item 5 — the raw `cfg.system` used here
+    /// before) and a caller-owned `usage` accumulator so refine
+    /// sub-calls count toward the turn/session budgets exactly like
+    /// main-loop calls. `messages` is taken by value (the caller
+    /// builds a temporary probe history; the durable session
+    /// history is never touched). Returns `Ok(None)` when the cancel
+    /// token fired mid-stream. Observer text deltas still stream live.
     pub(super) async fn collect_model_text(
         &self,
-        history: &[Message],
+        messages: Vec<Message>,
         ctx: &ToolContext,
         cancel: &CancellationToken,
+        system: &str,
+        usage: &mut UsageAccounting,
     ) -> Result<Option<String>> {
         let req = CompletionRequest {
-            system: self.cfg.system.clone(),
-            messages: history.to_vec(),
+            system: system.to_owned(),
+            messages,
             tools: Vec::new(),
             reasoning_effort: self.cfg.reasoning_effort.clone(),
-            max_tokens: None,
+            max_tokens: self.cfg.max_output_tokens,
             response_format: None,
         };
         let mut stream = match tokio::select! {
@@ -120,7 +168,9 @@ impl Agent {
             _ = cancel.cancelled() => None,
             next = stream.next() => next,
         } {
-            match event? {
+            let event = event?;
+            usage.observe(&event);
+            match event {
                 ProviderEvent::TextDelta(t) => {
                     if let Some(observer) = &self.observer {
                         observer.on_text_delta(&t);
@@ -174,15 +224,9 @@ impl Agent {
             // verify dispatches from facts, not from tool names.
             // Non-shell tools and missing/non-string arguments stay
             // honestly empty; the string is never derived from output.
-            command: if matches!(call.name.as_str(), "shell.run" | "code.exec") {
-                call.arguments
-                    .get("command")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned)
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            },
+            // Redacted before it leaves the loop (items 4/9): facts
+            // are tracing data and must not carry credentials.
+            command: redacted_shell_command(call),
         };
         // MemGPT paging tools operate on the agent-local page state.
         if matches!(call.name.as_str(), "memory.page_in" | "memory.page_out") {
@@ -226,7 +270,11 @@ impl Agent {
         };
         if let Some(observer) = &self.observer {
             observer.on_tool_finished(&call.name, output.is_error);
-            let preview: String = output.content.to_string().chars().take(600).collect();
+            // Observer preview only AFTER redaction (item 4).
+            let preview: String = crate::redact::redact_str(&output.content.to_string())
+                .chars()
+                .take(600)
+                .collect();
             observer.on_tool_result(&call.name, output.is_error, &preview);
             observer.on_tool_call_timed(&timed_facts(&output));
         }
@@ -549,20 +597,27 @@ impl Agent {
         joined.unwrap_or_default()
     }
 
-    pub(super) fn notify_sink(
-        &self,
-        history: &[Message],
-        ctx: &ToolContext,
-        steps: usize,
-    ) -> Result<()> {
+    /// Notify the session sink, if any. A sink error after a turn is
+    /// logged and reported (returns `true`), never propagated: the
+    /// turn already happened and its outcome must stand — callers
+    /// flag it on `TurnOutcome::persist_error` instead of discarding
+    /// a successful turn (spec T7B item 10). Returns `false` when no
+    /// sink is attached or the sink accepted the turn.
+    pub(super) fn notify_sink(&self, history: &[Message], ctx: &ToolContext, steps: usize) -> bool {
         let session_id = ctx
             .session_id
             .parse::<SessionId>()
             .unwrap_or_else(|_| SessionId::default());
-        if let Some(sink) = &self.sink {
-            sink.on_turn(session_id, history, steps)?;
+        if let Some(sink) = &self.sink
+            && let Err(e) = sink.on_turn(session_id, history, steps)
+        {
+            eprintln!(
+                "primecortex: session sink failed after turn (steps={steps}); \
+                 the turn outcome stands and is flagged persist_error: {e}"
+            );
+            return true;
         }
-        Ok(())
+        false
     }
 
     /// Fold drained subagent usage (finding A5) into a turn's own

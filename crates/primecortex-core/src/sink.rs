@@ -4,8 +4,9 @@
 //! with the full history. Implementations may persist (see
 //! [`crate::SessionStore`]), audit, or ignore. Sinks are opt-in via
 //! [`Agent::with_sink`](crate::Agent::with_sink); without one the agent
-//! behaves exactly as before. Sink errors propagate to the caller — a
-//! failed save must not be silently swallowed.
+//! behaves exactly as before. Sink errors after a turn are logged and
+//! flagged on the outcome (`TurnOutcome::persist_error`) — they never
+//! discard a turn that already succeeded.
 
 use primecortex_types::{Message, Result, SessionId};
 use std::sync::Arc;
