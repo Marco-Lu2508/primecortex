@@ -49,7 +49,7 @@ pub fn deterministic_jitter_secs(
     let digest = h.finalize();
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&digest[..8]);
-    let span_u = span.unsigned_abs() as u64;
+    let span_u = span.unsigned_abs();
     let raw = (u64::from_be_bytes(bytes) % (2 * span_u)) as i64;
     raw - span
 }
@@ -232,8 +232,10 @@ mod tests {
     #[test]
     fn interval_due_and_minimum_clamp() {
         let now = ts(2026, 1, 15, 12, 0, 0);
-        let mut state = ProactiveState::default();
-        state.interval_secs = 900;
+        let mut state = ProactiveState {
+            interval_secs: 900,
+            ..Default::default()
+        };
         let mut r = resp("r1");
         r.last_checked_unix = Some(now - 200);
         state.responsibilities = vec![r.clone()];
@@ -243,8 +245,10 @@ mod tests {
         assert_eq!(due_responsibilities(&state, now), vec!["r1".to_owned()]);
 
         // Effective interval is clamped to >= 300 s even if config says 60.
-        let mut state = ProactiveState::default();
-        state.interval_secs = 60;
+        let mut state = ProactiveState {
+            interval_secs: 60,
+            ..Default::default()
+        };
         let mut r = resp("r2");
         r.last_checked_unix = Some(now - 200);
         state.responsibilities = vec![r.clone()];
@@ -259,8 +263,10 @@ mod tests {
         // 2026-10-25: Berlin falls back CEST->CET; 02:30 is ambiguous
         // and resolves to the earliest (CEST, UTC+2) = 00:30 UTC.
         let last = ts(2026, 10, 24, 8, 0, 0); // 10:00 CEST
-        let mut state = ProactiveState::default();
-        state.interval_secs = 900;
+        let mut state = ProactiveState {
+            interval_secs: 900,
+            ..Default::default()
+        };
         let mut r = resp("dst");
         r.zone = "Europe/Berlin".into();
         r.cron = Some("30 2 * * *".into());

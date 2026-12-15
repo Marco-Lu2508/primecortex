@@ -195,12 +195,22 @@ pub(super) fn ensure_proactive_ticker(state: &Arc<WebState>) {
             let mut seen: HashSet<String> = HashSet::new();
             for id in due {
                 if seen.insert(id.clone()) {
+                    let has_cron = snap
+                        .responsibilities
+                        .iter()
+                        .find(|r| r.id == id)
+                        .is_some_and(|r| r.cron.is_some());
+                    let trigger = if has_cron {
+                        ProactiveRunTrigger::Cron
+                    } else {
+                        ProactiveRunTrigger::Ticker
+                    };
                     let _ = run_responsibility_check(
                         &bg.proactive,
                         &id,
                         &runner,
                         Some(&bg.inbox),
-                        ProactiveRunTrigger::Ticker,
+                        trigger,
                     )
                     .await;
                 }
