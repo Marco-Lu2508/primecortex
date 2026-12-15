@@ -129,16 +129,12 @@ fn main() {
     // Vector top-10 over 20k x 384 (values are raw LE f32 chunks).
     db.define(
         TableDef::new("bench_vec").with_vector(VectorDef::new(384, |value: &[u8]| {
-            if value.len() % 4 != 0 {
-                return None;
-            }
             Some(
                 value
-                    .chunks_exact(4)
-                    .map(|chunk| match chunk {
-                        [a, b, c, d] => f32::from_le_bytes([*a, *b, *c, *d]),
-                        _ => 0.0,
-                    })
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|chunk| f32::from_le_bytes(*chunk))
                     .collect(),
             )
         })),
