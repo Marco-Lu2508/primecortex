@@ -50,8 +50,10 @@ use async_trait::async_trait;
 use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, ClientCapabilities, ContentBlock, ElicitRequestParams,
-    ElicitResult, ElicitationAction, Implementation, InitializeRequestParams, InputRequest,
-    InputRequiredResult, InputResponses, ListToolsResult, ProtocolVersion, Tool as McpToolDef,
+    ElicitResult, ElicitationAction, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
+    Implementation, InitializeRequestParams, InputRequest, InputRequiredResult, InputResponses,
+    ListToolsResult, Prompt, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
+    ReadResourceResult, Resource, Tool as McpToolDef,
 };
 use rmcp::service::{ClientLifecycleMode, Peer, RoleClient, RunningService};
 use rmcp::transport::TokioChildProcess;
@@ -438,6 +440,79 @@ impl McpClient {
         .await
     }
 
+    /// `resources/list` (all pages) as raw `rmcp` resources.
+    pub async fn list_resources(&self) -> Result<Vec<Resource>> {
+        self.peer().list_all_resources().await.map_err(|e| {
+            PrimeCortexError::Tool(format!(
+                "mcp {}: resources/list failed: {e}",
+                self.server.name
+            ))
+        })
+    }
+
+    /// One `resources/read` for `uri`. An MRTR `input_required` answer
+    /// is surfaced as an honest limit error (no interactive prompting,
+    /// same rule as `tools/call` elicitation).
+    pub async fn read_resource(&self, uri: &str) -> Result<ReadResourceResult> {
+        let params = ReadResourceRequestParams::new(uri.to_owned());
+        match self.peer().read_resource_once(params).await {
+            Ok(ReadResourceResponse::Complete(result)) => Ok(result),
+            Ok(ReadResourceResponse::InputRequired(_)) => Err(PrimeCortexError::Tool(format!(
+                "mcp {}: resources/read {uri} returned input_required, which this \
+                 client cannot answer (no interactive prompting)",
+                self.server.name
+            ))),
+            Ok(_) => Err(PrimeCortexError::Tool(format!(
+                "mcp {}: resources/read {uri} returned an unrecognized response",
+                self.server.name
+            ))),
+            Err(e) => Err(PrimeCortexError::Tool(format!(
+                "mcp {}: resources/read {uri} failed: {e}",
+                self.server.name
+            ))),
+        }
+    }
+
+    /// `prompts/list` (all pages) as raw `rmcp` prompts.
+    pub async fn list_prompts(&self) -> Result<Vec<Prompt>> {
+        self.peer().list_all_prompts().await.map_err(|e| {
+            PrimeCortexError::Tool(format!(
+                "mcp {}: prompts/list failed: {e}",
+                self.server.name
+            ))
+        })
+    }
+
+    /// One `prompts/get` for `name` with optional object `arguments`.
+    /// MRTR `input_required` answers fail honestly (see
+    /// [`McpClient::read_resource`]).
+    pub async fn get_prompt(
+        &self,
+        name: &str,
+        arguments: Option<serde_json::Map<String, serde_json::Value>>,
+    ) -> Result<GetPromptResult> {
+        let mut params = GetPromptRequestParams::new(name.to_owned());
+        if let Some(args) = arguments {
+            params = params.with_arguments(args);
+        }
+        match self.peer().get_prompt_once(params).await {
+            Ok(GetPromptResponse::Complete(result)) => Ok(result),
+            Ok(GetPromptResponse::InputRequired(_)) => Err(PrimeCortexError::Tool(format!(
+                "mcp {}: prompts/get {name} returned input_required, which this \
+                 client cannot answer (no interactive prompting)",
+                self.server.name
+            ))),
+            Ok(_) => Err(PrimeCortexError::Tool(format!(
+                "mcp {}: prompts/get {name} returned an unrecognized response",
+                self.server.name
+            ))),
+            Err(e) => Err(PrimeCortexError::Tool(format!(
+                "mcp {}: prompts/get {name} failed: {e}",
+                self.server.name
+            ))),
+        }
+    }
+
     /// List tools and adapt every direct/deferred one into a [`Tool`]:
     /// direct tools verbatim ([`McpTool`]), deferred tools as gated
     /// proxies ([`DeferredMcpTool`]) held in this client's deferred
@@ -487,6 +562,7 @@ impl McpClient {
                         peer: self.peer().clone(),
                         timeout: Duration::from_secs(60),
                         elicitation_answers: self.elicitation_answers.clone(),
+                        output_token_limit: self.server.output_token_limit,
                     }) as Arc<dyn Tool>);
                 }
                 Exposure::Deferred => {
@@ -516,6 +592,7 @@ impl McpClient {
                         timeout: Duration::from_secs(60),
                         store: self.deferred_store.clone(),
                         elicitation_answers: self.elicitation_answers.clone(),
+                        output_token_limit: self.server.output_token_limit,
                     }) as Arc<dyn Tool>);
                 }
                 Exposure::Codemode => {
@@ -531,6 +608,7 @@ impl McpClient {
                         peer: self.peer().clone(),
                         timeout: Duration::from_secs(60),
                         elicitation_answers: self.elicitation_answers.clone(),
+                        output_token_limit: self.server.output_token_limit,
                     }) as Arc<dyn Tool>);
                 }
                 mode => report.skipped.push((exposed_name, mode)),
@@ -1029,8 +1107,22 @@ pub fn to_tool_definition_with_trust(
 }
 
 /// Convert an MCP `tools/call` result into a PrimeCortex tool output.
+/// No output cap (`limit = None`): today's unlimited behaviour.
 #[must_use]
 pub fn call_result_to_output(result: &rmcp::model::CallToolResult) -> ToolOutput {
+    call_result_to_output_with_limit(result, None)
+}
+
+/// [`call_result_to_output`] with a per-server output cap: when
+/// `output_token_limit` is `Some(limit)`, joined text payloads longer
+/// than `limit * 4` chars are truncated to that bound and gain an
+/// elision marker naming the limit and the elided char count.
+/// Structured content is returned unchanged (it is not a text payload).
+#[must_use]
+pub fn call_result_to_output_with_limit(
+    result: &rmcp::model::CallToolResult,
+    output_token_limit: Option<usize>,
+) -> ToolOutput {
     if let Some(structured) = &result.structured_content {
         return ToolOutput {
             content: structured.clone(),
@@ -1049,7 +1141,9 @@ pub fn call_result_to_output(result: &rmcp::model::CallToolResult) -> ToolOutput
             }
         }
     }
-    let mut content = serde_json::json!({ "text": texts.join("\n") });
+    let joined = texts.join("\n");
+    let text = cap_text_payload(&joined, output_token_limit);
+    let mut content = serde_json::json!({ "text": text });
     if !others.is_empty() {
         content["blocks"] = serde_json::json!(others);
     }
@@ -1057,6 +1151,45 @@ pub fn call_result_to_output(result: &rmcp::model::CallToolResult) -> ToolOutput
         content,
         is_error: result.is_error.unwrap_or(false),
     }
+}
+
+/// Truncate `text` to `limit * 4` chars (char-boundary safe) with an
+/// elision marker when over the cap; `None`/under-cap returns as-is.
+fn cap_text_payload(text: &str, output_token_limit: Option<usize>) -> String {
+    let Some(limit) = output_token_limit else {
+        return text.to_owned();
+    };
+    let cap = limit.saturating_mul(4);
+    let total = text.chars().count();
+    if total <= cap {
+        return text.to_owned();
+    }
+    let kept: String = text.chars().take(cap).collect();
+    format!(
+        "{kept}\n[output truncated by per-server output_token_limit={limit} \
+         ({cap} chars); {} chars elided]",
+        total - cap
+    )
+}
+
+/// Render a `resources/read` result as plain text for terminal
+/// display: text contents verbatim, blob contents as a named marker
+/// line (binary payloads are never dumped to a terminal).
+#[must_use]
+pub fn resource_result_to_text(result: &ReadResourceResult) -> String {
+    let mut out = String::new();
+    for item in &result.contents {
+        match item {
+            rmcp::model::ResourceContents::TextResourceContents { text, .. } => {
+                out.push_str(text);
+            }
+            rmcp::model::ResourceContents::BlobResourceContents { uri, .. } => {
+                out.push_str(&format!("[blob resource {uri}]\n"));
+            }
+            _ => out.push_str("[unsupported resource content]\n"),
+        }
+    }
+    out
 }
 
 /// One MCP tool adapted to the PrimeCortex [`Tool`] trait.
@@ -1073,6 +1206,8 @@ pub struct McpTool {
     peer: Peer<RoleClient>,
     timeout: Duration,
     elicitation_answers: Arc<BTreeMap<String, serde_json::Value>>,
+    /// Per-server output cap from `McpServerConfig::output_token_limit`.
+    output_token_limit: Option<usize>,
 }
 
 impl McpTool {
@@ -1119,7 +1254,10 @@ impl Tool for McpTool {
                 self.upstream_name, self.timeout
             ))
         })??;
-        Ok(call_result_to_output(&result))
+        Ok(call_result_to_output_with_limit(
+            &result,
+            self.output_token_limit,
+        ))
     }
 }
 
@@ -1143,6 +1281,8 @@ pub struct DeferredMcpTool {
     timeout: Duration,
     store: Arc<DeferredStore>,
     elicitation_answers: Arc<BTreeMap<String, serde_json::Value>>,
+    /// Per-server output cap from `McpServerConfig::output_token_limit`.
+    output_token_limit: Option<usize>,
 }
 
 impl DeferredMcpTool {
@@ -1211,7 +1351,10 @@ impl Tool for DeferredMcpTool {
                 self.upstream_name, self.timeout
             ))
         })??;
-        Ok(call_result_to_output(&result))
+        Ok(call_result_to_output_with_limit(
+            &result,
+            self.output_token_limit,
+        ))
     }
 }
 
@@ -1371,6 +1514,55 @@ mod probe_tests {
             framed.chars().count() <= 1_200,
             "framed cap: {}",
             framed.chars().count()
+        );
+    }
+
+    #[test]
+    fn output_cap_truncates_text_with_marker_and_unlimited_is_unchanged() {
+        use super::{call_result_to_output, call_result_to_output_with_limit};
+        use rmcp::model::{CallToolResult, ContentBlock};
+
+        let long = "x".repeat(100);
+        let result = CallToolResult::success(vec![ContentBlock::text(long.clone())]);
+
+        // Unlimited default: byte-identical to the historical conversion.
+        let out = call_result_to_output(&result);
+        assert_eq!(out.content["text"], serde_json::json!(long));
+        let out = call_result_to_output_with_limit(&result, None);
+        assert_eq!(out.content["text"], serde_json::json!(long));
+
+        // Limit 10 tokens = 40 chars kept + elision marker.
+        let out = call_result_to_output_with_limit(&result, Some(10));
+        let text = out.content["text"].as_str().expect("text");
+        assert!(text.starts_with(&"x".repeat(40)), "kept prefix: {text:.60}");
+        assert!(
+            text.contains(
+                "[output truncated by per-server output_token_limit=10 (40 chars); 60 chars elided]"
+            ),
+            "{text}"
+        );
+
+        // Under the cap: unchanged, no marker.
+        let small = CallToolResult::success(vec![ContentBlock::text("short")]);
+        let out = call_result_to_output_with_limit(&small, Some(10));
+        assert_eq!(out.content["text"], serde_json::json!("short"));
+
+        // Multi-byte chars count as chars, never split mid-char.
+        let uni = CallToolResult::success(vec![ContentBlock::text("é".repeat(50))]);
+        let out = call_result_to_output_with_limit(&uni, Some(2));
+        let text = out.content["text"].as_str().expect("text");
+        assert!(text.starts_with(&"é".repeat(8)), "{text:.40}");
+        assert!(text.contains("42 chars elided"), "{text}");
+
+        // Errors keep is_error under the cap.
+        let err = CallToolResult::error(vec![ContentBlock::text("y".repeat(50))]);
+        let out = call_result_to_output_with_limit(&err, Some(1));
+        assert!(out.is_error);
+        assert!(
+            out.content["text"]
+                .as_str()
+                .expect("text")
+                .contains("elided")
         );
     }
 }

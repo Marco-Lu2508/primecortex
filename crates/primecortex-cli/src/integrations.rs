@@ -295,6 +295,7 @@ pub fn install_mcp_preset(
         mode: ProtocolMode::Auto,
         trusted: false,
         tools: HashMap::new(),
+        output_token_limit: None,
     };
     cfg.servers.insert(server.name.clone(), server.clone());
     save_mcp_config(data_dir, &cfg)?;
@@ -364,6 +365,7 @@ pub fn add_custom_mcp(
         mode: ProtocolMode::Auto,
         trusted: false,
         tools: HashMap::new(),
+        output_token_limit: None,
     };
     let mut cfg = load_mcp_config(data_dir)?;
     cfg.servers.insert(slug, server.clone());

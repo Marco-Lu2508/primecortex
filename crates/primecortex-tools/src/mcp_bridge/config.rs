@@ -158,6 +158,12 @@ pub struct McpServerConfig {
     /// Per-tool exposure overrides (tool name -> mode).
     #[serde(default)]
     pub tools: HashMap<String, Exposure>,
+    /// Per-server cap on tool-result text, in tokens (`None` = unlimited,
+    /// the historical behaviour). Text payloads longer than
+    /// `limit * 4` chars are truncated with an elision marker by
+    /// `call_result_to_output_with_limit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_token_limit: Option<usize>,
 }
 
 impl McpServerConfig {
@@ -444,6 +450,27 @@ X-Custom-Key = "static-val"
         unsafe {
             std::env::remove_var("PC_MCP_TEST_TOKEN");
         }
+    }
+
+    #[test]
+    fn output_token_limit_defaults_to_none_and_parses() {
+        let cfg = McpConfig::from_toml(SAMPLE).expect("parse");
+        assert_eq!(
+            cfg.servers.get("echo").expect("echo").output_token_limit,
+            None,
+            "absent limit = unlimited (historical behaviour)"
+        );
+        let cfg = McpConfig::from_toml(
+            "[servers.s]\nname=\"s\"\ncommand=\"c\"\noutput_token_limit=250\n",
+        )
+        .expect("parse");
+        assert_eq!(
+            cfg.servers.get("s").expect("s").output_token_limit,
+            Some(250)
+        );
+        // Round-trip: absent stays absent in serialized TOML.
+        let text = toml::to_string(&cfg).expect("serialize");
+        assert!(text.contains("output_token_limit = 250"), "{text}");
     }
 
     #[test]

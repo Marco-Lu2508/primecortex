@@ -176,6 +176,74 @@ pub(crate) async fn cmd_mcp(args: &[String]) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        "resources" => {
+            // Read-only: `mcp resources <server>` lists the server's
+            // resources; `mcp resources <server> <uri>` also reads it.
+            let Some(server_name) = flags.positional.first() else {
+                eprintln!("usage: primecortex mcp resources <server> [uri]");
+                std::process::exit(2);
+            };
+            let config_path = mcp_config_path(&dir);
+            let Some(config) = primecortex_tools::mcp_bridge::load_mcp_config(&dir)
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+            else {
+                eprintln!(
+                    "no MCP servers configured ({} does not exist yet)",
+                    config_path.display()
+                );
+                std::process::exit(2);
+            };
+            let Some(server_cfg) = config.servers.get(server_name).cloned() else {
+                eprintln!(
+                    "MCP server `{server_name}` is not configured in {}",
+                    config_path.display()
+                );
+                std::process::exit(2);
+            };
+            let client = primecortex_tools::mcp_bridge::McpClient::connect(server_cfg)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            match flags.positional.get(1) {
+                Some(uri) => {
+                    let result = client
+                        .read_resource(uri)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    print!(
+                        "{}",
+                        primecortex_tools::mcp_bridge::resource_result_to_text(&result)
+                    );
+                }
+                None => {
+                    let resources = client
+                        .list_resources()
+                        .await
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    if resources.is_empty() {
+                        println!("(no resources advertised by `{server_name}`)");
+                    }
+                    for r in &resources {
+                        let mime = r.mime_type.as_deref().unwrap_or("");
+                        let desc = r.description.as_deref().unwrap_or("");
+                        println!(
+                            "  {} — {}{}",
+                            r.uri,
+                            r.name,
+                            if mime.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" ({mime})")
+                            }
+                        );
+                        if !desc.is_empty() {
+                            println!("    {desc}");
+                        }
+                    }
+                }
+            }
+            client.close().await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            Ok(())
+        }
         "serve" => {
             let serve_cwd = cwd(&flags);
             eprintln!(
@@ -191,7 +259,7 @@ pub(crate) async fn cmd_mcp(args: &[String]) -> anyhow::Result<()> {
         }
         other => {
             eprintln!(
-                "unknown mcp subcommand: {other}\nusage: primecortex mcp list|catalog|install|add|remove|tools|serve [--data-dir DIR] [--cwd DIR]"
+                "unknown mcp subcommand: {other}\nusage: primecortex mcp list|catalog|install|add|remove|tools|resources|serve [--data-dir DIR] [--cwd DIR]"
             );
             std::process::exit(2);
         }

@@ -97,6 +97,7 @@ async fn serve_handler_round_trips_over_duplex_pipe() {
         mode: crate::mcp_bridge::ProtocolMode::Session,
         trusted: false,
         tools: HashMap::new(),
+        output_token_limit: None,
     };
     let client = McpClient::from_running_service_for_test(service, config);
 

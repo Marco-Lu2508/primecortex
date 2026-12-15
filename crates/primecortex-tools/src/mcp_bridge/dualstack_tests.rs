@@ -346,6 +346,7 @@ fn http_config(name: &str, url: String, mode: ProtocolMode) -> McpServerConfig {
         mode,
         trusted: false,
         tools: HashMap::new(),
+        output_token_limit: None,
     }
 }
 
