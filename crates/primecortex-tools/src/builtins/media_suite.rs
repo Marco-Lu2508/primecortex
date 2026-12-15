@@ -10,7 +10,8 @@
 
 use super::browser_session::decode_base64_std_pub;
 use super::image::base64_encode;
-use super::path::{optional_string, required_string, resolve_confined};
+use super::path::{optional_string, required_string, resolve_confined, resolve_confined_no_git};
+use super::web_http::read_body_capped;
 use crate::{Tool, ToolContext};
 use async_trait::async_trait;
 use primecortex_provider::azure_foundry::DEFAULT_AZURE_API_VERSION;
@@ -157,6 +158,17 @@ pub const MEDIA_DIR_ENV: &str = "PRIMECORTEX_MEDIA_DIR";
 /// Minimal offline fallback video model (override via `PRIMECORTEX_VIDEO_MODEL` / `media-models.json`).
 pub const VIDEO_MODELS: &[&str] = &["gemini-omni-1.2-flash"];
 
+/// Hard cap on one reference-media file read into RAM for inlining
+/// (TOOLS-8; same 16 MiB order as `fs.read`), checked by metadata
+/// before any read.
+pub(crate) const MAX_INLINE_MEDIA_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Hard cap on one media-API JSON response body (TOOLS-8).
+const MAX_MEDIA_JSON_BYTES: usize = 16 * 1024 * 1024;
+/// Hard cap on one binary media response body (TOOLS-8).
+const MAX_MEDIA_BINARY_BYTES: usize = 64 * 1024 * 1024;
+/// Hard cap on one media-API error body retained for the message.
+const MAX_MEDIA_ERROR_BYTES: usize = 1024 * 1024;
+
 /// Minimal offline fallback Google image model (override via `PRIMECORTEX_IMAGE_MODEL` / `media-models.json`).
 pub const GOOGLE_IMAGE_MODELS: &[&str] = &["gemini-nano-banana-3"];
 
@@ -249,7 +261,7 @@ pub fn save_media_artifact(
         .map_err(|e| PrimeCortexError::Tool(format!("write media artifact: {e}")))?;
 
     if let Some(rel) = explicit_rel_path.map(str::trim).filter(|s| !s.is_empty()) {
-        let out = resolve_confined(&ctx.cwd, rel)?;
+        let out = resolve_confined_no_git(&ctx.cwd, rel)?;
         if let Some(p) = out.parent() {
             let _ = std::fs::create_dir_all(p);
         }
@@ -429,7 +441,9 @@ pub async fn resolve_google_media(
             let vp = VertexProvider::new(VertexConfig {
                 project_id: project_id.clone(),
                 location: location.clone(),
-                model: "gemini-4-neon".to_owned(),
+                // Token minting is model-independent; no guessed
+                // model name is baked in (B18 residual).
+                model: String::new(),
                 wire: VertexWire::Gemini,
                 auth,
                 api_version: DEFAULT_VERTEX_API_VERSION.to_owned(),
@@ -519,11 +533,11 @@ pub fn resolve_azure_or_openai_media() -> Result<AzureMediaEndpoint> {
     ))
 }
 
-fn http_client(timeout_secs: u64) -> Client {
+fn http_client(timeout_secs: u64) -> Result<Client> {
     Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
         .build()
-        .unwrap_or_else(|_| Client::new())
+        .map_err(|e| PrimeCortexError::Tool(format!("media HTTP client build failed: {e}")))
 }
 
 fn google_generate_url(ep: &GoogleMediaEndpoint, model: &str) -> String {
@@ -568,7 +582,10 @@ async fn post_google_json(
         .await
         .map_err(|e| PrimeCortexError::Tool(format!("Google media request failed: {e}")))?;
     let status = resp.status();
-    let txt = resp.text().await.unwrap_or_default();
+    let txt = String::from_utf8_lossy(
+        &read_body_capped(resp, MAX_MEDIA_JSON_BYTES, "Google media").await?,
+    )
+    .into_owned();
     if !status.is_success() {
         return Err(PrimeCortexError::Tool(format!(
             "Google media HTTP {}: {}",
@@ -606,10 +623,24 @@ fn extract_inline_media(resp: &serde_json::Value) -> Option<(String, Vec<u8>)> {
     None
 }
 
+/// Read one workspace media file into RAM with the inline-media
+/// size cap checked by metadata first (TOOLS-8).
+fn read_media_file_capped(abs: &Path, display: &str) -> Result<Vec<u8>> {
+    let meta = std::fs::metadata(abs)
+        .map_err(|e| PrimeCortexError::Tool(format!("read {display}: {e}")))?;
+    if meta.len() > MAX_INLINE_MEDIA_FILE_BYTES {
+        return Err(PrimeCortexError::InvalidInput(format!(
+            "{display}: file is {} bytes, over the {MAX_INLINE_MEDIA_FILE_BYTES}-byte cap; \
+             refusing to read it into memory",
+            meta.len()
+        )));
+    }
+    std::fs::read(abs).map_err(|e| PrimeCortexError::Tool(format!("read {display}: {e}")))
+}
+
 fn load_inline_part(cwd: &str, rel: &str) -> Result<serde_json::Value> {
     let abs = resolve_confined(cwd, rel)?;
-    let bytes = std::fs::read(&abs)
-        .map_err(|e| PrimeCortexError::Tool(format!("read reference media {rel}: {e}")))?;
+    let bytes = read_media_file_capped(&abs, &format!("reference media {rel}"))?;
     let mime = mime_from_filename(&abs.to_string_lossy());
     Ok(serde_json::json!({
         "inlineData": {
@@ -744,8 +775,8 @@ async fn run_veo_long_running(
                 .send()
                 .await
                 .map_err(|e| PrimeCortexError::Tool(format!("Veo poll failed: {e}")))?;
-            r.json::<serde_json::Value>()
-                .await
+            let poll_body = read_body_capped(r, MAX_MEDIA_JSON_BYTES, "Veo poll").await?;
+            serde_json::from_slice::<serde_json::Value>(&poll_body)
                 .map_err(|e| PrimeCortexError::Tool(format!("Veo poll JSON: {e}")))?
         };
 
@@ -809,7 +840,7 @@ impl Tool for VideoGenerateTool {
                 },
                 "required": ["prompt"]
             }),
-            requires_approval: false,
+            requires_approval: true,
             mutates: true,
         }
     }
@@ -835,7 +866,7 @@ impl Tool for VideoGenerateTool {
         let ref_parts = load_reference_parts(&ctx.cwd, &arguments, 6)?;
 
         let ep = resolve_google_media(backend.as_deref(), None).await?;
-        let client = http_client(300);
+        let client = http_client(300)?;
 
         let (mime, bytes) = if model.to_ascii_lowercase().starts_with("veo-") {
             run_veo_long_running(
@@ -916,7 +947,7 @@ impl Tool for VideoEditTool {
                 },
                 "required": ["video_path", "prompt"]
             }),
-            requires_approval: false,
+            requires_approval: true,
             mutates: true,
         }
     }
@@ -943,7 +974,7 @@ impl Tool for VideoEditTool {
         parts.extend(load_reference_parts(&ctx.cwd, &arguments, 6)?);
 
         let ep = resolve_google_media(backend.as_deref(), None).await?;
-        let client = http_client(300);
+        let client = http_client(300)?;
         let body = serde_json::json!({
             "contents": [{ "role": "user", "parts": parts }],
             "generationConfig": {
@@ -998,7 +1029,7 @@ impl Tool for VideoExtendTool {
                 },
                 "required": ["prompt"]
             }),
-            requires_approval: false,
+            requires_approval: true,
             mutates: true,
         }
     }
@@ -1038,7 +1069,7 @@ impl Tool for VideoExtendTool {
         parts.push(serde_json::json!({ "text": prompt }));
 
         let ep = resolve_google_media(backend.as_deref(), None).await?;
-        let client = http_client(300);
+        let client = http_client(300)?;
         let body = serde_json::json!({
             "contents": [{ "role": "user", "parts": parts }],
             "generationConfig": {
@@ -1090,7 +1121,7 @@ impl Tool for VideoUpscaleTool {
                 },
                 "required": ["video_path"]
             }),
-            requires_approval: false,
+            requires_approval: true,
             mutates: true,
         }
     }
@@ -1114,7 +1145,7 @@ impl Tool for VideoUpscaleTool {
             serde_json::json!({ "text": format!("Upscale this video cleanly to {target} preserving motion and audio.") }),
         ];
         let ep = resolve_google_media(backend.as_deref(), None).await?;
-        let client = http_client(300);
+        let client = http_client(300)?;
         let body = serde_json::json!({
             "contents": [{ "role": "user", "parts": parts }],
             "generationConfig": {
@@ -1192,7 +1223,7 @@ pub async fn run_cloud_image(
         || model.to_ascii_lowercase().starts_with("gpt-image")
         || model.to_ascii_lowercase().starts_with("dall-e");
 
-    let client = http_client(180);
+    let client = http_client(180)?;
     let (mime, bytes, used_backend) = if use_azure {
         let az = resolve_azure_or_openai_media()?;
         let url = if az.is_azure {
@@ -1224,8 +1255,7 @@ pub async fn run_cloud_image(
         }
         if let Some(src) = optional_string(arguments, "image_path")? {
             let abs = resolve_confined(&ctx.cwd, &src)?;
-            let raw = std::fs::read(&abs)
-                .map_err(|e| PrimeCortexError::Tool(format!("read image_path {src}: {e}")))?;
+            let raw = read_media_file_capped(&abs, &format!("image_path {src}"))?;
             body["image"] = serde_json::json!(base64_encode(&raw));
         }
         let mut req = client.post(&url).json(&body);
@@ -1239,7 +1269,10 @@ pub async fn run_cloud_image(
             .await
             .map_err(|e| PrimeCortexError::Tool(format!("Azure/OpenAI image request: {e}")))?;
         let status = resp.status();
-        let txt = resp.text().await.unwrap_or_default();
+        let txt = String::from_utf8_lossy(
+            &read_body_capped(resp, MAX_MEDIA_JSON_BYTES, "Azure/OpenAI image").await?,
+        )
+        .into_owned();
         if !status.is_success() {
             return Err(PrimeCortexError::Tool(format!(
                 "Azure/OpenAI image HTTP {}: {}",
@@ -1353,7 +1386,7 @@ impl Tool for ImageEditTool {
                 },
                 "required": ["prompt"]
             }),
-            requires_approval: false,
+            requires_approval: true,
             mutates: true,
         }
     }
@@ -1390,7 +1423,7 @@ impl Tool for MusicGenerateTool {
                 },
                 "required": ["prompt"]
             }),
-            requires_approval: false,
+            requires_approval: true,
             mutates: true,
         }
     }
@@ -1410,7 +1443,7 @@ impl Tool for MusicGenerateTool {
         let out_copy = optional_string(&arguments, "output_path")?;
 
         let ep = resolve_google_media(Some("vertex"), None).await?;
-        let client = http_client(240);
+        let client = http_client(240)?;
 
         let url = match &ep {
             GoogleMediaEndpoint::Vertex {
@@ -1485,7 +1518,7 @@ pub async fn synthesize_cloud_tts(
 ) -> Result<(String, Vec<u8>, String, &'static str)> {
     let want_azure = preferred_backend
         .is_some_and(|b| b.eq_ignore_ascii_case("azure") || b.eq_ignore_ascii_case("openai"));
-    let client = http_client(120);
+    let client = http_client(120)?;
 
     // Try Google Vertex / Gemini TTS first unless Azure/OpenAI explicitly selected
     let mcfg = load_runtime_media_config();
@@ -1566,17 +1599,16 @@ pub async fn synthesize_cloud_tts(
         .map_err(|e| PrimeCortexError::Tool(format!("Azure/OpenAI TTS request: {e}")))?;
     if !resp.status().is_success() {
         let code = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
+        let body = String::from_utf8_lossy(
+            &read_body_capped(resp, MAX_MEDIA_ERROR_BYTES, "Azure/OpenAI TTS").await?,
+        )
+        .into_owned();
         return Err(PrimeCortexError::Tool(format!(
             "Azure/OpenAI TTS HTTP {code}: {}",
             body.chars().take(300).collect::<String>()
         )));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| PrimeCortexError::Tool(format!("Azure/OpenAI TTS read bytes: {e}")))?
-        .to_vec();
+    let bytes = read_body_capped(resp, MAX_MEDIA_BINARY_BYTES, "Azure/OpenAI TTS").await?;
     Ok((
         "audio/mpeg".to_owned(),
         bytes,
@@ -1599,7 +1631,7 @@ pub async fn transcribe_cloud_stt(
 ) -> Result<(String, String, &'static str)> {
     let want_azure = preferred_backend
         .is_some_and(|b| b.eq_ignore_ascii_case("azure") || b.eq_ignore_ascii_case("openai"));
-    let client = http_client(120);
+    let client = http_client(120)?;
 
     let mcfg = load_runtime_media_config();
     if !want_azure && let Ok(ep) = resolve_google_media(preferred_backend, None).await {
@@ -1696,7 +1728,10 @@ pub async fn transcribe_cloud_stt(
         .await
         .map_err(|e| PrimeCortexError::Tool(format!("Azure/OpenAI STT request: {e}")))?;
     let status = resp.status();
-    let txt = resp.text().await.unwrap_or_default();
+    let txt = String::from_utf8_lossy(
+        &read_body_capped(resp, MAX_MEDIA_JSON_BYTES, "Azure/OpenAI STT").await?,
+    )
+    .into_owned();
     if !status.is_success() {
         return Err(PrimeCortexError::Tool(format!(
             "Azure/OpenAI STT HTTP {}: {}",
@@ -2022,5 +2057,87 @@ mod tests {
             "explicit-override"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn paid_media_tools_are_approval_gated() {
+        use crate::Tool;
+        let defs = [
+            VideoGenerateTool.definition(),
+            VideoEditTool.definition(),
+            VideoExtendTool.definition(),
+            VideoUpscaleTool.definition(),
+            ImageEditTool.definition(),
+            MusicGenerateTool.definition(),
+        ];
+        for def in &defs {
+            assert!(def.requires_approval, "{} must require approval", def.name);
+            assert!(def.mutates, "{} must mutate", def.name);
+        }
+    }
+
+    #[test]
+    fn load_inline_part_refuses_oversized_reference_before_reading() {
+        let tmp = std::env::temp_dir().join(format!("pc-media-big-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let big = std::fs::File::create(tmp.join("big.png")).expect("big file");
+        big.set_len(17 * 1024 * 1024).expect("sparse len");
+        drop(big);
+        let err = load_inline_part(tmp.to_string_lossy().as_ref(), "big.png")
+            .expect_err("over-cap reference media must be refused");
+        assert!(err.to_string().contains("cap"), "got: {err}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn save_media_artifact_refuses_workspace_copy_inside_dot_git() {
+        let tmp = std::env::temp_dir().join(format!("pc-media-git-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let ctx = ToolContext {
+            cwd: tmp.to_string_lossy().into_owned(),
+            session_id: "s-media".into(),
+        };
+        let err = save_media_artifact(&ctx, "png", b"x", Some(".git/evil.png"))
+            .expect_err("workspace copy inside .git must be refused");
+        assert!(
+            matches!(err, PrimeCortexError::PermissionDenied(_)),
+            "got: {err:?}"
+        );
+        assert!(!tmp.join(".git/evil.png").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn read_body_capped_refuses_oversized_responses() {
+        let app = Router::new()
+            .route("/big", get(|| async { vec![0u8; 4096] }))
+            .route("/small", get(|| async { b"ok".to_vec() }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://{addr}/big"))
+            .send()
+            .await
+            .expect("big response");
+        let err = read_body_capped(resp, 1024, "test media")
+            .await
+            .expect_err("over-cap body must be refused");
+        assert!(err.to_string().contains("cap"), "got: {err}");
+        let resp = client
+            .get(format!("http://{addr}/small"))
+            .send()
+            .await
+            .expect("small response");
+        assert_eq!(
+            read_body_capped(resp, 1024, "test media")
+                .await
+                .expect("small body within cap"),
+            b"ok"
+        );
+        srv.abort();
     }
 }

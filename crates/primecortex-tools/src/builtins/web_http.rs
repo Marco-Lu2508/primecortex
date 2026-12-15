@@ -314,6 +314,29 @@ async fn fetch_inner(
     }
 }
 
+/// Read a reqwest response body with a hard byte cap enforced while
+/// streaming (TOOLS-8): oversized bodies fail loudly instead of
+/// buffering unbounded into RAM or onto disk. `context` names the
+/// calling tool/backend in errors.
+pub(crate) async fn read_body_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    context: &str,
+) -> Result<Vec<u8>> {
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        PrimeCortexError::Tool(format!("{context}: reading response body failed: {e}"))
+    })? {
+        if body.len() + chunk.len() > max_bytes {
+            return Err(PrimeCortexError::Tool(format!(
+                "{context}: response exceeds the {max_bytes}-byte size cap"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// Effective port of a URL (scheme default when unspecified).
 fn effective_port(url: &reqwest::Url) -> Option<u16> {
     url.port_or_known_default()
