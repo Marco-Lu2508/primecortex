@@ -15,6 +15,7 @@ pub mod runner;
 pub mod schema;
 pub mod score;
 pub mod server;
+pub mod support;
 
 pub use bank::{HarnessBank, HarnessTask, TaskKind, load_bank};
 pub use guard::{
