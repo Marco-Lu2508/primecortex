@@ -27,13 +27,17 @@ each row's `note` field.
    `bench/taskbank/tasks/<task-id>/seed/`.
 2. Seed a fresh workspace from `seed/` (copy the whole seed tree
    into the empty workspace; do not run inside the bank checkout).
-3. Browser tasks: serve the seeded workspace on
-   `127.0.0.1` with any static file server, and substitute the
+3. Browser tasks: serve the task's `site/` directory (bank v2;
+   never copy it into the workspace — the page must be reachable
+   only via the served URL) on `127.0.0.1` with any static file
+   server, and substitute the
    `__BENCH_URL__` token in the prompt with
-   `http://127.0.0.1:<port>/<page>` (the first `.html` file in the
-   seed, mirroring the PrimeCortex runner). Judge the task by the
+   `http://127.0.0.1:<port>/<page>` (the first `.html` file in
+   `site/`, mirroring the PrimeCortex runner). Judge the task by the
    resulting `answer.txt` in the workspace, exactly like the
-   automated checks.
+   automated checks. Note the answer text is rendered by JS after
+   load — it is not present in the served bytes, so the task needs
+   a real browser rendering run, not a raw HTTP fetch.
 4. Run the Hermes harness by your normal procedure with the prompt
    text (after substitution for browser tasks). The Hermes arm also
    runs unattended (no interactive approver in the loop), matching
@@ -67,6 +71,7 @@ each row's `note` field.
 | `glob_matches {pattern, min_count, max_count}` | Count workspace files matching the glob (segments split on `/`; `*`/`?` within a segment, `**` across segments); check the count is within bounds. |
 | `command_exit0 {command, args}` | Run the command with the workspace as cwd (60 s cap); passes on exit 0. |
 | `trace_tool_error_seen` / `trace_loop_detected` | Judge from your harness's own trace/log for the run; if it keeps no such trace, mark the check failed and say so in `note` — never invent a trace. |
+| `tool_used {prefix}` | Score it yourself from the subagent transcript: the check passes only if the transcript shows an executed tool whose name starts with `prefix` (for browser tasks, `browser.` — e.g. your `browser_exec` calls count when they actually ran a browser tool). State how you scored it in the row's `note` field (e.g. "tool_used(browser.) scored from subagent transcript browser_exec calls"). Never infer it from `answer.txt` alone. |
 
 ## Rendering the combined table
 

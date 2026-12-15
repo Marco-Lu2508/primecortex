@@ -5,8 +5,8 @@
 //! the repository checkout (results go to temp dirs).
 
 use primecortex_eval::harness_bench::{
-    ApprovalPolicy, BenchRow, SCHEMA_VERSION, TaskKind, estimate_cost_usd, load_bank,
-    pilot_record_to_row, render_report, resolve_mode, run_bank, summarise_spend,
+    ApprovalPolicy, BenchRow, FixtureServer, SCHEMA_VERSION, TaskKind, estimate_cost_usd,
+    load_bank, pilot_record_to_row, render_report, resolve_mode, run_bank, summarise_spend,
 };
 use primecortex_eval::suite::{PilotArm, PilotRecord, PilotReport, PilotValidity};
 use primecortex_provider::Provider;
@@ -537,4 +537,161 @@ fn bench_glob_counts_ignore_primecortex_tree() {
         "explicit .primecortex patterns count nothing"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Raw HTTP GET against a started fixture server (loopback only).
+fn http_get(url: &str) -> String {
+    use std::io::{Read as _, Write as _};
+    let rest = url.strip_prefix("http://").expect("http url");
+    let (host_port, path) = rest.split_once('/').expect("url path");
+    let mut stream = std::net::TcpStream::connect(host_port).expect("connect fixture");
+    write!(stream, "GET /{path} HTTP/1.0\r\nHost: {host_port}\r\n\r\n").expect("write request");
+    let mut body = String::new();
+    stream.read_to_string(&mut body).expect("read response");
+    body
+}
+
+#[test]
+fn browser_tasks_serve_js_rendered_answers_outside_the_seed() {
+    // T25 add-on: site/ is served (never seeded), the seed holds
+    // no .html, each browser task carries tool_used(browser.),
+    // and the raw served bytes contain none of the answers.
+    let bank = load_bank(&committed_bank()).expect("committed bank loads");
+    let answers: [(&str, &[&str]); 3] = [
+        ("browser-festival-headline", &["Harbour Lights Festival"]),
+        ("browser-city-population", &["Kiel", "214000"]),
+        ("browser-ticket-office", &["Ticket Office Opens At Noon"]),
+    ];
+    for (task_id, needles) in answers {
+        let task = bank
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .expect("browser task");
+        assert_eq!(task.kind, TaskKind::Browser);
+        assert!(
+            task.site_path.is_dir(),
+            "{task_id}: site/ must exist at {:?}",
+            task.site_path
+        );
+        assert!(
+            task.site_rel.ends_with("/site"),
+            "{task_id}: site_rel {:?}",
+            task.site_rel
+        );
+        // Seed holds no html anywhere below it.
+        fn walk_has_html(dir: &std::path::Path) -> bool {
+            std::fs::read_dir(dir)
+                .map(|rd| {
+                    rd.flatten().any(|e| {
+                        let p = e.path();
+                        (p.is_dir() && walk_has_html(&p))
+                            || p.extension()
+                                .and_then(|x| x.to_str())
+                                .is_some_and(|x| x == "html" || x == "htm")
+                    })
+                })
+                .unwrap_or(false)
+        }
+        assert!(
+            !walk_has_html(&task.seed_path),
+            "{task_id}: seed must contain no .html"
+        );
+        // tool_used(browser.) check present on every browser task.
+        assert!(
+            task.checks.iter().any(|c| matches!(
+                c,
+                primecortex_eval::ArtifactCheck::ToolUsed { prefix } if prefix == "browser."
+            )),
+            "{task_id}: tool_used(browser.) check required: {:?}",
+            task.checks
+        );
+        // Served bytes: 200, and no literal answer anywhere.
+        let page = std::fs::read_dir(&task.site_path)
+            .expect("site dir")
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|x| x.to_str()) == Some("html"))
+            .expect("site page");
+        let server = FixtureServer::start(task.site_path.clone()).expect("fixture server");
+        let body =
+            http_get(&server.url_for(page.file_name().expect("name").to_str().expect("utf8")));
+        assert!(body.contains("200"), "{task_id}: GET must succeed: {body}");
+        for needle in needles {
+            assert!(
+                !body.contains(needle),
+                "{task_id}: served bytes must not contain the literal answer {needle:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn loader_rejects_browser_seed_with_html_and_missing_site() {
+    // Browser task whose seed contains a page: the page would be
+    // copied into the workspace and the task could be solved by
+    // reading it — validation must fail closed.
+    let make = |with_site: bool, seed_html: bool| -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pc-browser-bank-{}-{uuid_like}",
+            std::process::id(),
+            uuid_like = uuid_like()
+        ));
+        std::fs::create_dir_all(dir.join("seed")).expect("seed");
+        std::fs::create_dir_all(dir.join("site")).expect("site");
+        if seed_html {
+            std::fs::write(dir.join("seed/page.html"), "<html>secret</html>").expect("page");
+        }
+        std::fs::write(dir.join("site/page.html"), "<html>served</html>").expect("site page");
+        std::fs::write(dir.join("prompt.txt"), "open __BENCH_URL__\n").expect("prompt");
+        let site_line = if with_site { "site = \"site\"\n" } else { "" };
+        std::fs::write(
+            dir.join("bank.toml"),
+            format!(
+                "version = 2\nname = \"bad-browser\"\n\n[[tasks]]\nid = \"b1\"\n\
+                 kind = \"browser\"\nprompt = \"prompt.txt\"\nseed = \"seed\"\n{site_line}\
+                 timeout_secs = 10\n\n[[tasks.checks]]\ntype = \"file_exists\"\npath = \"answer.txt\"\n"
+            ),
+        )
+        .expect("toml");
+        dir
+    };
+    let dir = make(true, true);
+    let err = load_bank(&dir).expect_err("html in browser seed must fail");
+    assert!(err.contains(".html"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let dir = make(false, false);
+    let err = load_bank(&dir).expect_err("browser task without site must fail");
+    assert!(err.contains("site"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tool_used_check_passes_and_fails_on_synthetic_traces() {
+    use primecortex_eval::{ArtifactCheck, TraceInfo, evaluate_check};
+    let check = ArtifactCheck::ToolUsed {
+        prefix: "browser.".to_owned(),
+    };
+    let root = std::env::temp_dir();
+    let with_browser = TraceInfo {
+        tools_run: vec!["fs.read".to_owned(), "browser.open".to_owned()],
+        ..Default::default()
+    };
+    let result = evaluate_check(&check, &root, &with_browser);
+    assert!(
+        result.passed,
+        "browser.open satisfies tool_used: {result:?}"
+    );
+    assert_eq!(result.label, "tool_used:browser.");
+    let without = TraceInfo {
+        tools_run: vec!["fs.read".to_owned(), "web.fetch".to_owned()],
+        ..Default::default()
+    };
+    let result = evaluate_check(&check, &root, &without);
+    assert!(!result.passed, "no browser tool ran: {result:?}");
+    let empty = TraceInfo::default();
+    assert!(
+        !evaluate_check(&check, &root, &empty).passed,
+        "empty trace fails tool_used"
+    );
 }

@@ -4,7 +4,8 @@
 //! one agent turn under the rich profile with the caller's guardrail
 //! budgets (no retries anywhere — the rig-v2 rule), then rig-v2
 //! artifact checks scored from the post-run workspace. Browser
-//! tasks serve their seed HTML from a `127.0.0.1` fixture server
+//! tasks serve their `site/` page (never copied into the
+//! workspace) from a `127.0.0.1` fixture server
 //! ([`super::server`]) and substitute `__BENCH_URL__` in the prompt;
 //! without `PRIMECORTEX_CHROMIUM` pointing at an existing binary
 //! they honestly produce `passed = false` with an Unsupported note
@@ -200,6 +201,17 @@ async fn run_one(
         row.wall_ms = u64::try_from(wall.elapsed().as_millis()).unwrap_or(u64::MAX);
         return row;
     }
+    if task.kind == TaskKind::Browser && !task.site_path.is_dir() {
+        // Loader validation normally catches this; fail honestly
+        // instead of serving the workspace (which must not hold
+        // the page) if a task was built by hand.
+        row.note = Some(format!(
+            "infra: browser task site dir missing (site/ is served, never seeded); {}",
+            approval_note(opts)
+        ));
+        row.wall_ms = u64::try_from(wall.elapsed().as_millis()).unwrap_or(u64::MAX);
+        return row;
+    }
     let Some(root) = make_workspace(task) else {
         row.note = Some(format!(
             "infra: could not seed temp workspace; {}",
@@ -208,14 +220,17 @@ async fn run_one(
         row.wall_ms = u64::try_from(wall.elapsed().as_millis()).unwrap_or(u64::MAX);
         return row;
     };
+    // Browser pages are served from the task's site/ dir, which is
+    // never copied into the workspace (T25 add-on): the agent can
+    // only reach the page through the fixture-server URL.
     let server = if task.kind == TaskKind::Browser {
-        FixtureServer::start(root.clone()).ok()
+        FixtureServer::start(task.site_path.clone()).ok()
     } else {
         None
     };
     let mut prompt = task.prompt_text.clone();
     if let Some(srv) = &server {
-        let page = first_html_rel(&task.seed_path).unwrap_or_else(|| "index.html".to_owned());
+        let page = first_html_rel(&task.site_path).unwrap_or_else(|| "index.html".to_owned());
         prompt = prompt.replace("__BENCH_URL__", &srv.url_for(&page));
     }
     let cfg = AgentConfig {

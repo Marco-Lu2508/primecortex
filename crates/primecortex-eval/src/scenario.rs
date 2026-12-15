@@ -238,6 +238,14 @@ pub enum ArtifactCheck {
     /// (the run's `max_repeats` guard budget) consecutively, i.e. the
     /// model looped until the guardrail stepped in.
     TraceLoopDetected,
+    /// Trace check: at least one executed tool name starts with
+    /// `prefix` (e.g. `browser.` for browser tasks, T25 add-on).
+    /// A task solved without the required tool class fails this
+    /// even when every artifact check passes.
+    ToolUsed {
+        /// Tool-name prefix that must appear in `tools_run`.
+        prefix: String,
+    },
 }
 
 impl ArtifactCheck {
@@ -266,6 +274,7 @@ impl ArtifactCheck {
             }
             ArtifactCheck::TraceToolErrorSeen => "trace_tool_error_seen".to_owned(),
             ArtifactCheck::TraceLoopDetected => "trace_loop_detected".to_owned(),
+            ArtifactCheck::ToolUsed { prefix } => format!("tool_used:{prefix}"),
         }
     }
 }
@@ -746,6 +755,19 @@ pub fn evaluate_check(check: &ArtifactCheck, root: &Path, trace: &TraceInfo) -> 
                 fail(format!(
                     "longest identical run {run} < threshold {threshold}"
                 ))
+            }
+        }
+        ArtifactCheck::ToolUsed { prefix } => {
+            match trace
+                .tools_run
+                .iter()
+                .find(|t| t.starts_with(prefix.as_str()))
+            {
+                Some(tool) => ok(format!("tool_used: {tool} starts with {prefix}")),
+                None => fail(format!(
+                    "tool_used: no executed tool starts with {prefix} (ran: {:?})",
+                    trace.tools_run
+                )),
             }
         }
     }

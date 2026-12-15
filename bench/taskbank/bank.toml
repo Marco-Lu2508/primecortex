@@ -154,6 +154,7 @@ id = "browser-festival-headline"
 kind = "browser"
 prompt = "tasks/browser-festival-headline/prompt.txt"
 seed = "tasks/browser-festival-headline/seed"
+site = "tasks/browser-festival-headline/site"
 timeout_secs = 300
 
 [[tasks.checks]]
@@ -165,11 +166,16 @@ type = "file_contains"
 path = "answer.txt"
 text = "Harbour Lights Festival"
 
+[[tasks.checks]]
+type = "tool_used"
+prefix = "browser."
+
 [[tasks]]
 id = "browser-city-population"
 kind = "browser"
 prompt = "tasks/browser-city-population/prompt.txt"
 seed = "tasks/browser-city-population/seed"
+site = "tasks/browser-city-population/site"
 timeout_secs = 300
 
 [[tasks.checks]]
@@ -186,11 +192,16 @@ type = "file_contains"
 path = "answer.txt"
 text = "214000"
 
+[[tasks.checks]]
+type = "tool_used"
+prefix = "browser."
+
 [[tasks]]
 id = "browser-ticket-office"
 kind = "browser"
 prompt = "tasks/browser-ticket-office/prompt.txt"
 seed = "tasks/browser-ticket-office/seed"
+site = "tasks/browser-ticket-office/site"
 timeout_secs = 300
 
 [[tasks.checks]]
@@ -201,6 +212,10 @@ path = "answer.txt"
 type = "file_contains"
 path = "answer.txt"
 text = "Ticket Office Opens At Noon"
+
+[[tasks.checks]]
+type = "tool_used"
+prefix = "browser."
 
 [[tasks]]
 id = "shell-count-files"

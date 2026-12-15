@@ -56,6 +56,12 @@ pub struct HarnessTask {
     pub prompt_rel: String,
     /// Seed path relative to the bank directory (dir or file).
     pub seed_rel: String,
+    /// Site path relative to the bank directory (browser tasks:
+    /// served by the fixture server, never copied into the
+    /// workspace). Empty for non-browser tasks without `site`.
+    pub site_rel: String,
+    /// Absolute site path inside the bank (empty when unset).
+    pub site_path: PathBuf,
     /// Absolute seed path inside the bank.
     pub seed_path: PathBuf,
     /// Loaded prompt text (browser prompts carry `__BENCH_URL__`,
@@ -94,6 +100,8 @@ struct TaskToml {
     kind: String,
     prompt: String,
     seed: String,
+    #[serde(default)]
+    site: Option<String>,
     #[serde(default = "default_timeout")]
     timeout_secs: u64,
     #[serde(default)]
@@ -116,6 +124,7 @@ struct CheckToml {
     max_count: Option<usize>,
     command: Option<String>,
     args: Option<Vec<String>>,
+    prefix: Option<String>,
 }
 
 fn need_str(task: &str, idx: usize, field: &str, v: &Option<String>) -> Result<String, String> {
@@ -193,6 +202,13 @@ fn convert_check(task: &str, idx: usize, c: &CheckToml) -> Result<ArtifactCheck,
         }
         "trace_tool_error_seen" => Ok(ArtifactCheck::TraceToolErrorSeen),
         "trace_loop_detected" => Ok(ArtifactCheck::TraceLoopDetected),
+        "tool_used" => {
+            let prefix = need_str(task, idx, "prefix", &c.prefix)?;
+            if prefix.is_empty() {
+                return Err(format!("task {task:?} check {idx}: empty tool_used prefix"));
+            }
+            Ok(ArtifactCheck::ToolUsed { prefix })
+        }
         other => Err(format!(
             "task {task:?} check {idx}: unknown check type {other:?}"
         )),
@@ -257,6 +273,40 @@ pub fn load_bank(dir: &Path) -> Result<HarnessBank, String> {
         if !seed_path.exists() {
             return Err(format!("task {:?}: seed {:?} does not exist", t.id, t.seed));
         }
+        let site_path = match &t.site {
+            Some(site) => {
+                let p = safe_join(dir, site).ok_or_else(|| {
+                    format!("task {:?}: site path {site:?} escapes the bank", t.id)
+                })?;
+                if !p.is_dir() {
+                    return Err(format!(
+                        "task {:?}: site {:?} does not exist or is not a directory",
+                        t.id, site
+                    ));
+                }
+                p
+            }
+            None => PathBuf::new(),
+        };
+        if kind == TaskKind::Browser {
+            // Browser tasks must actually require a browser (T25
+            // add-on): the page is served from site/ and never
+            // copied into the workspace, so the seed must not
+            // contain the page (or any .html) at all.
+            if t.site.is_none() {
+                return Err(format!(
+                    "task {:?}: browser task requires a `site` dir (served, never seeded)",
+                    t.id
+                ));
+            }
+            if seed_contains_html(&seed_path) {
+                return Err(format!(
+                    "task {:?}: browser task seed must contain no .html \
+                     (the page lives in site/ and is served, never copied)",
+                    t.id
+                ));
+            }
+        }
         let mut checks = Vec::new();
         for (idx, c) in t.checks.iter().enumerate() {
             checks.push(convert_check(&t.id, idx, c)?);
@@ -266,6 +316,8 @@ pub fn load_bank(dir: &Path) -> Result<HarnessBank, String> {
             kind,
             prompt_rel: t.prompt.clone(),
             seed_rel: t.seed.clone(),
+            site_rel: t.site.clone().unwrap_or_default(),
+            site_path: site_path.clone(),
             seed_path,
             prompt_text,
             timeout_secs: t.timeout_secs,
@@ -277,5 +329,27 @@ pub fn load_bank(dir: &Path) -> Result<HarnessBank, String> {
         name: parsed.name,
         root: dir.to_path_buf(),
         tasks,
+    })
+}
+
+/// True when `seed` is, or recursively contains, an `.html`/`.htm`
+/// file. Browser-task validation uses it to guarantee the served
+/// page never also sits in the agent workspace.
+fn seed_contains_html(seed: &Path) -> bool {
+    fn is_html(p: &Path) -> bool {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
+    }
+    if seed.is_file() {
+        return is_html(seed);
+    }
+    let Ok(entries) = std::fs::read_dir(seed) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let p = e.path();
+        p.is_dir() && !e.file_type().is_ok_and(|t| t.is_symlink()) && seed_contains_html(&p)
+            || p.is_file() && is_html(&p)
     })
 }
