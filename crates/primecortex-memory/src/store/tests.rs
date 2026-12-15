@@ -1425,3 +1425,318 @@ mod v2_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod migration_tests {
+    use super::super::state::{MemoryDbState, StoredMemoryEntry, StoredRelation};
+    use super::super::*;
+    use crate::lessons::{Lesson, LessonProvenance};
+    use primecortex_types::{MemoryEntry, MemoryKind};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const NOW: i64 = 1_700_000_000;
+    const DAY: i64 = 24 * 3600;
+
+    fn ent(text: &str, conf: f32, used: i64) -> MemoryEntry {
+        let mut e = MemoryEntry::new(MemoryKind::Fact, text);
+        e.confidence = conf;
+        e.created_at = used - 10 * DAY;
+        e.last_used_at = used;
+        e
+    }
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "pc-mem-{tag}-{}-{n}-{}.db",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ))
+    }
+
+    fn fixture() -> (Vec<u8>, String, String, String) {
+        let now = chrono::Utc::now().timestamp();
+        let mut e1 = ent("database migration rollback plan", 0.9, NOW);
+        e1.tags = vec!["entity:Alpha".to_owned()];
+        let e2 = ent("database", 0.9, NOW);
+        let e3 = ent("database migration rollback notes", 0.1, NOW - 180 * DAY);
+        let (id1, id2, id3) = (e1.id.to_string(), e2.id.to_string(), e3.id.to_string());
+        let mut entries = BTreeMap::new();
+        for (seq, e) in [(0u64, &e1), (1, &e2), (2, &e3)] {
+            entries.insert(
+                e.id.to_string(),
+                StoredMemoryEntry {
+                    entry: e.clone(),
+                    normalized_text: String::new(),
+                    confidence_anchor: Some(e.confidence),
+                    seq,
+                },
+            );
+        }
+        for i in 0..5 {
+            let f = ent(&format!("filler doc {i} gardening cooking"), 0.5, NOW);
+            entries.insert(
+                f.id.to_string(),
+                StoredMemoryEntry {
+                    entry: f,
+                    normalized_text: String::new(),
+                    confidence_anchor: Some(0.5),
+                    seq: 3 + i,
+                },
+            );
+        }
+        let mut fresh = Lesson::new(
+            "fresh migrated lesson",
+            LessonProvenance::verified("t1", "s1", now),
+        );
+        fresh.id = "lesson-fresh".to_owned();
+        let mut stale = Lesson::new(
+            "stale migrated lesson",
+            LessonProvenance::verified("t2", "s2", now - 200 * DAY),
+        );
+        stale.id = "lesson-stale".to_owned();
+        stale.last_used_at = now - 200 * DAY;
+        let state = MemoryDbState {
+            next_seq: 8,
+            entries,
+            relations: vec![StoredRelation::from_parts(&id1, "supports", &id2, 0.8)],
+            entity_links: Vec::new(),
+            lessons: [
+                ("lesson-fresh".to_owned(), fresh),
+                ("lesson-stale".to_owned(), stale),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let mut bytes = b"PCMEM01\n".to_vec();
+        bytes.extend_from_slice(&serde_json::to_vec(&state).expect("fixture"));
+        (bytes, id1, id2, id3)
+    }
+
+    #[test]
+    fn legacy_pcmem01_migrates_with_parity_and_ttl_prune() {
+        let path = temp_path("parity");
+        let (bytes, id1, id2, id3) = fixture();
+        std::fs::write(&path, &bytes).expect("write fixture");
+        {
+            let store = MemoryStore::open(&path).expect("migrating open");
+            assert_eq!(store.len().expect("len"), 8);
+            let got = store.get(&id1).expect("get").expect("row");
+            assert_eq!(got.text, "database migration rollback plan");
+            // Seeded recall parity: strong fresh hit first, stale last.
+            let q = crate::rank::RecallQuery::at("database migration rollback", NOW);
+            let hits = store.recall_scored(&q, 3).expect("recall");
+            let got_ids: Vec<String> = hits.iter().map(|h| h.entry.id.to_string()).collect();
+            assert_eq!(got_ids, vec![id1.clone(), id2.clone(), id3.clone()]);
+            // Relations migrated + indexed reads.
+            let rels = store.relations_of(&id1).expect("relations_of");
+            assert_eq!(rels.len(), 1);
+            assert_eq!(rels[0].target_id, id2);
+            assert_eq!(store.relations_to(&id2).expect("to").len(), 1);
+            assert_eq!(
+                store
+                    .relations_by_kind(crate::graph::RelationKind::Supports)
+                    .expect("by_kind")
+                    .len(),
+                1
+            );
+            // Entity link backfilled by migration healing.
+            let rows = store
+                .db_handle()
+                .index_scan("entity_links", "entry", id1.as_bytes())
+                .expect("link scan");
+            assert_eq!(rows.len(), 1, "entity link healed on migration");
+            // TTL prune on open: stale lesson gone, fresh survives.
+            assert!(store.get_lesson("lesson-stale").expect("stale").is_none());
+            assert!(store.get_lesson("lesson-fresh").expect("fresh").is_some());
+            // Seq counter resumes past migrated rows.
+            let fresh_entry = ent("post migration entry", 0.5, NOW);
+            store.upsert(&fresh_entry).expect("upsert after migration");
+            assert_eq!(store.len().expect("len"), 9);
+        }
+        assert!(!path.exists(), "legacy path freed by rename");
+        let bak = std::path::PathBuf::from(format!("{}.pre-cortexdb.bak", path.display()));
+        assert_eq!(std::fs::read(&bak).expect("bak"), bytes);
+        let store = MemoryStore::open(&path).expect("second open");
+        assert_eq!(store.len().expect("len"), 9);
+        assert!(store.get_lesson("lesson-stale").expect("stale").is_none());
+        drop(store);
+        let _ = std::fs::remove_file(&bak);
+        let _ = std::fs::remove_dir_all(format!("{}.cdb", path.display()));
+    }
+
+    #[test]
+    fn garbage_legacy_fails_closed_with_backup() {
+        let path = temp_path("garbage");
+        let bytes = b"not a memory db at all";
+        std::fs::write(&path, bytes).expect("write");
+        assert!(MemoryStore::open(&path).is_err());
+        assert_eq!(std::fs::read(&path).expect("read"), bytes.to_vec());
+        let bak = std::path::PathBuf::from(format!("{}.pre-cortexdb.bak", path.display()));
+        assert_eq!(std::fs::read(&bak).expect("bak"), bytes.to_vec());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&bak);
+        let _ = std::fs::remove_dir_all(format!("{}.cdb", path.display()));
+    }
+
+    struct FailAfterMarker(Arc<AtomicBool>);
+    impl primecortex_db::IoHook for FailAfterMarker {
+        fn on_write(
+            &self,
+            _segment: &std::path::Path,
+            _offset: u64,
+            data: &[u8],
+        ) -> Option<std::io::Result<()>> {
+            if self.0.load(Ordering::SeqCst) {
+                return Some(Err(std::io::Error::other("injected failure")));
+            }
+            if data.windows(7).any(|w| w == b"copying") {
+                self.0.store(true, Ordering::SeqCst);
+            }
+            None
+        }
+    }
+
+    #[test]
+    fn migration_resumes_after_mid_copy_failure() {
+        let path = temp_path("resume");
+        let (bytes, id1, _, _) = fixture();
+        std::fs::write(&path, &bytes).expect("write fixture");
+        let armed = Arc::new(AtomicBool::new(false));
+        let options =
+            primecortex_db::Options::default().io_hook(Arc::new(FailAfterMarker(armed.clone())));
+        assert!(
+            MemoryStore::open_with_options(&path, options).is_err(),
+            "injected mid-copy failure must surface"
+        );
+        assert_eq!(std::fs::read(&path).expect("legacy present"), bytes);
+        let store = MemoryStore::open(&path).expect("resuming open");
+        assert_eq!(store.len().expect("len"), 8);
+        assert!(store.get(&id1).expect("get").is_some());
+        assert!(!path.exists(), "legacy renamed after verify");
+        drop(store);
+        for suffix in ["", ".1"] {
+            let candidate =
+                std::path::PathBuf::from(format!("{}.pre-cortexdb.bak{suffix}", path.display()));
+            let _ = std::fs::remove_file(candidate);
+        }
+        let _ = std::fs::remove_dir_all(format!("{}.cdb", path.display()));
+    }
+
+    #[test]
+    fn fts_folding_recall_matches_diacritics_and_cjk() {
+        let store = MemoryStore::in_memory().expect("store");
+        store
+            .upsert(&ent("Schon lauft die Strasse nach Munchen", 0.9, NOW))
+            .expect("upsert folded");
+        // Query with diacritics/ß folds to the stored ascii tokens.
+        let hits = store.recall("schon strasse", 5).expect("folded recall");
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        store
+            .upsert(&ent(
+                "\u{6771}\u{4eac}\u{90fd}\u{306e}\u{5929}\u{6c17}",
+                0.9,
+                NOW,
+            ))
+            .expect("upsert cjk");
+        // CJK bigram query: two-char subsequence of the stored run.
+        let hits = store.recall("\u{4eac}\u{90fd}", 5).expect("cjk recall");
+        assert_eq!(hits.len(), 1, "{hits:?}");
+    }
+
+    #[test]
+    fn two_handles_two_threads_lose_nothing() {
+        let path = temp_path("mp-threads");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        let h1 = Arc::new(MemoryStore::open(&path).expect("h1"));
+        let h2 = Arc::new(MemoryStore::open(&path).expect("h2"));
+        let (s1, s2) = (h1.clone(), h2.clone());
+        std::thread::scope(|scope| {
+            let t1 = scope.spawn(move || {
+                for i in 0..20 {
+                    s1.upsert(&ent(&format!("thread one unique {i}"), 0.5, NOW))
+                        .expect("upsert1");
+                }
+            });
+            let t2 = scope.spawn(move || {
+                for i in 0..20 {
+                    s2.upsert(&ent(&format!("thread two unique {i}"), 0.5, NOW))
+                        .expect("upsert2");
+                }
+            });
+            t1.join().expect("t1");
+            t2.join().expect("t2");
+        });
+        let fresh = MemoryStore::open(&path).expect("reopen");
+        assert_eq!(fresh.len().expect("len"), 40);
+        assert_eq!(fresh.recall("thread", 10).expect("r1").len(), 10);
+        drop(fresh);
+        let _ = std::fs::remove_dir_all(format!("{}.cdb", path.display()));
+    }
+
+    /// Child entry for the multi-process test (no-op without env).
+    #[test]
+    fn mp_child_entry() {
+        let Ok(role) = std::env::var("PCX3_MEM_ROLE") else {
+            return;
+        };
+        let path = std::env::var("PCX3_MEM_PATH").expect("path env");
+        let tag = std::env::var("PCX3_MEM_TAG").unwrap_or_default();
+        let store = MemoryStore::open(&path).expect("child open");
+        if role == "save" {
+            for i in 0..15 {
+                store
+                    .upsert(&ent(&format!("child {tag} entry {i}"), 0.5, NOW))
+                    .expect("child upsert");
+            }
+        }
+    }
+
+    #[test]
+    fn multi_process_children_lose_nothing() {
+        if std::env::var_os("PCX3_MEM_ROLE").is_some() {
+            return;
+        }
+        let path = temp_path("mp-proc");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        let parent = MemoryStore::open(&path).expect("parent open");
+        let exe = std::env::current_exe().expect("exe");
+        let mut children = Vec::new();
+        for tag in ["a", "b"] {
+            children.push(
+                std::process::Command::new(&exe)
+                    .args([
+                        "--exact",
+                        "store::tests::migration_tests::mp_child_entry",
+                        "--nocapture",
+                    ])
+                    .env("PCX3_MEM_ROLE", "save")
+                    .env("PCX3_MEM_PATH", &path)
+                    .env("PCX3_MEM_TAG", tag)
+                    .spawn()
+                    .expect("spawn child"),
+            );
+        }
+        for child in children {
+            let out = child.wait_with_output().expect("wait child");
+            assert!(
+                out.status.success(),
+                "child failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        parent
+            .upsert(&ent("parent own entry", 0.5, NOW))
+            .expect("parent upsert after children");
+        drop(parent);
+        let fresh = MemoryStore::open(&path).expect("reopen");
+        assert_eq!(fresh.len().expect("len"), 31);
+        assert!(!fresh.recall("child", 10).expect("r").is_empty());
+        assert_eq!(fresh.recall("parent", 10).expect("r").len(), 1);
+        drop(fresh);
+        let _ = std::fs::remove_dir_all(format!("{}.cdb", path.display()));
+    }
+}
