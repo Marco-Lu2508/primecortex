@@ -762,6 +762,13 @@ pub fn pool_add_with_signature(
 ///   the lesson (empty/failure → heuristic template).
 /// - Without: deterministic template naming the success move.
 ///
+/// Wave 4 template gate: the deterministic template text must pass
+/// `check_lesson_specificity` or the insight `Add` is skipped and an
+/// [`PrimeCortexError::InvalidInput`] naming the verdict reason is
+/// returned — template paths never create injectable content
+/// (provider-drafted text is not gated here; pair distillation for
+/// injectable lessons lives in `primecortex-core`).
+///
 /// The insight is stored via [`apply_insight_op`] `Add` (count 2)
 /// and its id returned. Pair entries are linked `supports` from the
 /// insight to the success (graph recall can surface them together).
@@ -810,15 +817,33 @@ pub async fn extract_insight_from_pair(
         }
         None => String::new(),
     };
-    let text = if drafted.is_empty() {
-        format!(
-            "Insight for {task}: the successful run ({success_summary}) differed from the \
+    let (text, is_template) = if drafted.is_empty() {
+        (
+            format!(
+                "Insight for {task}: the successful run ({success_summary}) differed from the \
              failed run ({failure_summary}); prefer the successful move and avoid the \
              failed one."
+            ),
+            true,
         )
     } else {
-        drafted.chars().take(500).collect()
+        (drafted.chars().take(500).collect::<String>(), false)
     };
+    if is_template {
+        let verdict =
+            crate::lessons::check_lesson_specificity(&text, "", None);
+        if !verdict.passed {
+            eprintln!(
+                "primecortex: DEBUG expel template insight skipped for {task} \
+                 (specificity: {})",
+                verdict.reason
+            );
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "template insight refused: specificity check failed ({})",
+                verdict.reason
+            )));
+        }
+    }
     let success_id = pool_add(store, task, success_summary.to_owned(), true)?;
     let _failure_id = pool_add(store, task, failure_summary.to_owned(), false)?;
     let insight_id = apply_insight_op(store, None, InsightOp::Add { text })?
@@ -841,11 +866,14 @@ mod tests {
     #[tokio::test]
     async fn pair_yields_insight_at_count_two() {
         let store = crate::store::MemoryStore::in_memory().expect("store");
+        // Wave 4 template gate: summaries carry a concrete path token
+        // so the template text passes specificity (bare "fixed the
+        // race" prose is now refused, see the refusal test below).
         let id = extract_insight_from_pair(
             &store,
             "fix-flaky",
-            "reproduced 20x then fixed the race",
-            "patched blindly without reproducing",
+            "reproduced 20x in crates/foo/race.rs then fixed the race",
+            "patched blindly without reproducing in crates/foo/race.rs",
             None,
         )
         .await
@@ -854,6 +882,35 @@ mod tests {
         assert_eq!(entry.kind, MemoryKind::Insight);
         assert_eq!(entry.insight_count, Some(2));
         assert!(entry.text.contains("fix-flaky"), "{}", entry.text);
+    }
+
+    #[tokio::test]
+    async fn template_insight_refused_when_specificity_fails() {
+        // Wave 4 item 3c: mechanism-free summaries make the template
+        // text fail specificity — the Add is skipped (no insight row)
+        // and the refusal names the verdict reason.
+        let store = crate::store::MemoryStore::in_memory().expect("store");
+        let err = extract_insight_from_pair(
+            &store,
+            "fix-flaky",
+            "reproduced then fixed the race",
+            "patched blindly",
+            None,
+        )
+        .await
+        .expect_err("template insight must be refused");
+        assert!(
+            err.to_string().contains("no_concrete_mechanism_tokens"),
+            "refusal names the reason: {err}"
+        );
+        let q = crate::rank::RecallQuery::at("", chrono::Utc::now().timestamp());
+        let insights: Vec<_> = store
+            .recall_scored(&q, 10)
+            .expect("recall")
+            .into_iter()
+            .filter(|h| h.entry.kind == MemoryKind::Insight)
+            .collect();
+        assert!(insights.is_empty(), "no insight stored: {insights:?}");
     }
 
     #[tokio::test]

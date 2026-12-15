@@ -1032,6 +1032,148 @@ async fn migration_recovered_error_episode_writes_migration_lesson() {
     assert_eq!(probed.len(), 1, "enumeration probe finds it: {probed:?}");
 }
 
+/// Wave 4 pair-distillation rig: a pooled FAILURE turn (explicit
+/// failure signal, fs.edit on an absent anchor) followed by a clean
+/// SUCCESS turn writing the migration — same prompt + cwd, so the
+/// ExpeL pool completes the pair on turn 2. Returns the memory
+/// store after both turns.
+async fn run_pair_episode_rig(
+    tag: &str,
+    with_provider: bool,
+) -> Arc<Mutex<primecortex_memory::MemoryStore>> {
+    let store =
+        Arc::new(crate::session_store::SessionStore::in_memory().expect("reflection store"));
+    let memory = Arc::new(Mutex::new(
+        primecortex_memory::MemoryStore::in_memory().expect("memory"),
+    ));
+    let reviewer: Option<Arc<dyn Provider>> = with_provider.then(|| {
+        Arc::new(CountingProvider {
+            text: serde_json::json!({
+                "rule": "Name the new migration migrations/0003_add_orders_email.sql to \
+                         continue the sequence in migrations/ after 0002_add_users.sql.",
+                "trigger": "first_touch",
+                "scope_hint": "migrations/**",
+                "error_hint": null,
+            })
+            .to_string(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }) as Arc<dyn Provider>
+    });
+    let dir = temp_dir(tag);
+    seed_migration_workspace(&dir);
+    let cwd = dir.to_string_lossy().into_owned();
+    // Turn 1 (failure): explicit failure signal pools a failure entry.
+    let fail_cfg = AgentConfig {
+        reflections: Some(Arc::clone(&store)),
+        reflector_provider: reviewer.clone(),
+        profile_store: Some(Arc::clone(&memory)),
+        explicit_outcome_signal: Some(false),
+        ..AgentConfig::default()
+    };
+    let fail_agent = Agent::new(
+        Arc::new(round_scripted(vec![
+            Some(call_req(
+                "c1",
+                "fs.edit",
+                serde_json::json!({
+                    "path": "migrations/0002_add_users.sql",
+                    "old_string": "ABSENT-ANCHOR",
+                    "new_string": "replacement",
+                }),
+            )),
+            None,
+        ])),
+        lesson_registry(),
+        fail_cfg,
+    );
+    let fail_ctx = ToolContext {
+        cwd: cwd.clone(),
+        session_id: "s-pair-failure".into(),
+    };
+    let mut fail_history = Vec::new();
+    fail_agent
+        .run_turn(&mut fail_history, MIGRATION_PROMPT, &fail_ctx)
+        .await
+        .expect("failure turn");
+    // Turn 2 (success): clean fs.write pools the success side and
+    // completes the pair -> pair distillation fires (provider rig).
+    let ok_cfg = AgentConfig {
+        reflections: Some(Arc::clone(&store)),
+        reflector_provider: reviewer,
+        profile_store: Some(Arc::clone(&memory)),
+        ..AgentConfig::default()
+    };
+    let ok_agent = Agent::new(
+        Arc::new(round_scripted(vec![
+            Some(call_req(
+                "c1",
+                "fs.write",
+                serde_json::json!({
+                    "path": "migrations/0003_add_orders_email.sql",
+                    "content": "ALTER TABLE orders ADD COLUMN email TEXT;\n"
+                }),
+            )),
+            None,
+        ])),
+        lesson_registry(),
+        ok_cfg,
+    );
+    let ok_ctx = ToolContext {
+        cwd,
+        session_id: "s-pair-success".into(),
+    };
+    let mut ok_history = Vec::new();
+    let out = ok_agent
+        .run_turn(&mut ok_history, MIGRATION_PROMPT, &ok_ctx)
+        .await
+        .expect("success turn");
+    assert!(out.finished_cleanly, "{out:?}");
+    memory
+}
+
+#[tokio::test]
+async fn pair_distillation_stores_verified_lesson_from_pair() {
+    // Wave 4 item 3b happy path: fake provider returning schema JSON
+    // -> lesson stored with verified provenance from the success side.
+    let memory = run_pair_episode_rig("pair-distill-happy", true).await;
+    let guard = memory.lock().expect("lock");
+    let hits = guard
+        .lessons_for_scope("migrations/0003_add_orders_email.sql")
+        .expect("scope");
+    assert_eq!(hits.len(), 1, "one pair-distilled lesson: {hits:?}");
+    let lesson = &hits[0];
+    assert!(
+        lesson.text.contains("migrations/0003_add_orders_email.sql"),
+        "{}",
+        lesson.text
+    );
+    assert_eq!(lesson.scope_glob, "migrations/**");
+    assert!(lesson.provenance.verified_outcome, "provenance verified");
+    assert_eq!(
+        lesson.provenance.source_session, "s-pair-success",
+        "current turn is the success side"
+    );
+    assert!(
+        !lesson.provenance.trace_ref.is_empty(),
+        "trace_ref carries the success pool entry id"
+    );
+}
+
+#[tokio::test]
+async fn pair_distillation_without_provider_is_noop() {
+    // Provider absence silently keeps the template-only behaviour:
+    // the pair completes but no injectable lesson is stored.
+    let memory = run_pair_episode_rig("pair-distill-noprovider", false).await;
+    let guard = memory.lock().expect("lock");
+    let hits = guard
+        .lessons_for_scope("migrations/0003_add_orders_email.sql")
+        .expect("scope");
+    assert!(
+        hits.is_empty(),
+        "no pair lesson without a provider: {hits:?}"
+    );
+}
+
 #[tokio::test]
 async fn migration_checker_edit_episode_writes_no_lesson() {
     // Cause (b) mechanism, isolated: the SAME costly migration
@@ -1331,7 +1473,9 @@ async fn state_on_error_retrieval_injects_after_first_tool_error() {
         primecortex_memory::expel::pool_add_with_signature(
             &guard,
             "tmp-please-launch-everything-now",
-            "success: seeded prior win",
+            // Wave 4 template gate: the path token makes the pair
+            // template text pass specificity so the insight persists.
+            "success: seeded prior win in src/widget.rs",
             true,
             &state_sig("tmp", &["src/widget.rs"], "none", &[]),
         )

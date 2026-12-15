@@ -1,5 +1,6 @@
 //! Lesson-related helpers split out of the agent loop.
 
+pub mod distill;
 pub mod holdout;
 pub mod inject;
 pub mod signatures;
