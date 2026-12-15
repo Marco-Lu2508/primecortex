@@ -359,6 +359,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/reasoning ", "Set effort: low|medium|high|max|none"),
     ("/personality ", "Set personality preset"),
     ("/tools", "Inspect active tools"),
+    ("/permissions", "List loaded permission rules (read-only)"),
     ("/clear", "Clear chat view"),
     ("/help", "Show all shortcuts & commands"),
     ("/quit", "Quit PrimeCortex"),
@@ -456,6 +457,15 @@ pub struct TuiState {
     pub memories: Vec<TuiMemoryItem>,
     pub mcp_servers: Vec<TuiMcpItem>,
     pub schedules: Vec<TuiScheduleItem>,
+    /// Data dir (`<data-dir>`); set by the runtime. Source of
+    /// `/permissions` rules and data-dir slash templates.
+    pub data_dir: String,
+    /// Rendered `/permissions` lines, populated by the runtime at
+    /// startup from `PolicyRuleSet::sourced_rules()` (read-only).
+    pub permission_lines: Vec<String>,
+    /// User slash-command templates (see `super::commands`),
+    /// refreshed by the runtime at startup and on dispatch.
+    pub user_commands: Vec<super::commands::UserCommand>,
 }
 
 impl TuiState {
@@ -554,6 +564,9 @@ impl TuiState {
             memories: Vec::new(),
             mcp_servers: Vec::new(),
             schedules: Vec::new(),
+            data_dir: String::new(),
+            permission_lines: Vec::new(),
+            user_commands: Vec::new(),
         }
     }
 
@@ -562,6 +575,23 @@ impl TuiState {
         if self.selected >= self.sessions.len() {
             self.selected = self.sessions.len().saturating_sub(1);
         }
+    }
+
+    /// Reload user slash-command templates from `<data-dir>/commands`
+    /// (always) and `<cwd>/.primecortex/commands` (trusted
+    /// workspaces only); see [`super::commands`].
+    pub fn refresh_user_commands(&mut self) {
+        let data_dir = if self.data_dir.is_empty() {
+            None
+        } else {
+            Some(std::path::Path::new(&self.data_dir))
+        };
+        let cwd = if self.cwd.is_empty() {
+            None
+        } else {
+            Some(std::path::Path::new(&self.cwd))
+        };
+        self.user_commands = super::commands::load_user_commands(data_dir, cwd);
     }
 
     #[must_use]
@@ -659,12 +689,31 @@ impl TuiState {
             && !self.composer.contains('\n')
         {
             let q = self.composer.to_ascii_lowercase();
-            return SLASH_COMMANDS
+            let mut items: Vec<(String, String)> = SLASH_COMMANDS
                 .iter()
                 .filter(|(cmd, _)| cmd.starts_with(&q) || cmd.contains(&q[1..]))
                 .take(8)
                 .map(|(cmd, desc)| ((*cmd).to_owned(), (*desc).to_owned()))
                 .collect();
+            // User templates join the popup (built-ins shadow them).
+            if items.len() < 8 {
+                for tmpl in &self.user_commands {
+                    let cmd = format!("/{}", tmpl.name);
+                    if SLASH_COMMANDS
+                        .iter()
+                        .any(|(builtin, _)| builtin.trim_end() == cmd)
+                    {
+                        continue;
+                    }
+                    if cmd.starts_with(&q) || cmd.contains(&q[1..]) {
+                        items.push((cmd, "user slash template".to_owned()));
+                        if items.len() >= 8 {
+                            break;
+                        }
+                    }
+                }
+            }
+            return items;
         }
         let before: String = self.composer.chars().take(self.cursor).collect();
         if let Some(at_pos) = before.rfind('@') {
@@ -2342,6 +2391,19 @@ impl TuiState {
                     )));
                     Vec::new()
                 }
+                "permissions" => {
+                    state.clear_composer();
+                    if state.permission_lines.is_empty() {
+                        state.lines.push(TranscriptLine::System(
+                            "no permission rules loaded (read-only)".to_owned(),
+                        ));
+                    } else {
+                        for line in state.permission_lines.clone() {
+                            state.lines.push(TranscriptLine::System(line));
+                        }
+                    }
+                    Vec::new()
+                }
                 "clear" => {
                     state.clear_composer();
                     state.lines.clear();
@@ -2354,11 +2416,43 @@ impl TuiState {
                     vec![Effect::Quit]
                 }
                 _ => {
-                    state.clear_composer();
-                    state.lines.push(TranscriptLine::System(format!(
-                        "unknown command /{command} — try /help"
-                    )));
-                    Vec::new()
+                    // Built-ins matched first (above); user templates
+                    // are the fallback. Refresh so templates added
+                    // since startup are picked up, then expand.
+                    state.refresh_user_commands();
+                    match state
+                        .user_commands
+                        .iter()
+                        .find(|tmpl| tmpl.name == command)
+                        .cloned()
+                    {
+                        Some(tmpl) => {
+                            let expansion = super::commands::expand_template(&tmpl.body, arg);
+                            state.clear_composer();
+                            if expansion.is_empty() {
+                                state.lines.push(TranscriptLine::System(format!(
+                                    "/{command} expanded to an empty prompt"
+                                )));
+                                Vec::new()
+                            } else {
+                                state.history.push(expansion.clone());
+                                state.history_index = None;
+                                state.history_draft.clear();
+                                state.running = true;
+                                state.scroll = 0;
+                                state.lines.push(TranscriptLine::User(expansion.clone()));
+                                state.lines.push(TranscriptLine::Assistant(String::new()));
+                                vec![Effect::SubmitTurn(expansion)]
+                            }
+                        }
+                        None => {
+                            state.clear_composer();
+                            state.lines.push(TranscriptLine::System(format!(
+                                "unknown command /{command} — try /help"
+                            )));
+                            Vec::new()
+                        }
+                    }
                 }
             }
         };
@@ -2846,7 +2940,7 @@ pub enum MouseKind {
 }
 
 /// Help text printed by `/help`.
-pub const SLASH_HELP: &str = "/help · /new · /connect [provider] · /models · /hub · /files · /diff · /agents [stop <id>] · /compact · /copy · /plugins · /skills · /memory · /mcp · /schedule · /export · /theme · /sidebars · /sessions · /fork · /delete · /model <name> · /reasoning <effort> · /personality <name> · /tools · /clear · /quit — Ctrl-K palette · Ctrl-P providers · Ctrl-M models · Ctrl-G hub · Ctrl-E files · Ctrl-O tool outputs · Ctrl-B zen · Ctrl-T thinking · Shift+Enter newline";
+pub const SLASH_HELP: &str = "/help · /new · /connect [provider] · /models · /hub · /files · /diff · /agents [stop <id>] · /permissions · /undo · /redo · /compact · /copy · /plugins · /skills · /memory · /mcp · /schedule · /export · /theme · /sidebars · /sessions · /fork · /delete · /model <name> · /reasoning <effort> · /personality <name> · /tools · /clear · /quit — Ctrl-K palette · Ctrl-P providers · Ctrl-M models · Ctrl-G hub · Ctrl-E files · Ctrl-O tool outputs · Ctrl-B zen · Ctrl-T thinking · Shift+Enter newline";
 
 /// Events arriving from the agent run or async hub tasks.
 #[derive(Debug, Clone)]

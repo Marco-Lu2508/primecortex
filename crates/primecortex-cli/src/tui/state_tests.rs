@@ -638,3 +638,122 @@ fn autocomplete_steer_tool_output_and_custom_provider_flow() {
     st.apply_key(Key::Paste("sk-pasted-key\n".to_owned()));
     assert_eq!(st.connect_form.api_key, "sk-pasted-key");
 }
+
+fn t17b_temp(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "pc-t17b-state-{tag}-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir temp");
+    dir
+}
+
+fn write_template(data_dir: &std::path::Path, name: &str, body: &str) {
+    let cmds = data_dir.join("commands");
+    std::fs::create_dir_all(&cmds).expect("mkdir commands");
+    std::fs::write(cmds.join(format!("{name}.md")), body).expect("write template");
+}
+
+#[test]
+fn permissions_slash_lists_loaded_lines_read_only() {
+    let mut st = TuiState::new();
+    st.permission_lines = vec!["[data-dir] shell.run pattern=* -> allow".to_owned()];
+    let effects = run_slash(&mut st, "/permissions");
+    assert!(effects.is_empty(), "read-only command emits no effect");
+    assert_eq!(
+        st.lines.last(),
+        Some(&TranscriptLine::System(
+            "[data-dir] shell.run pattern=* -> allow".to_owned()
+        ))
+    );
+
+    let mut empty = TuiState::new();
+    let effects = run_slash(&mut empty, "/permissions");
+    assert!(effects.is_empty());
+    assert_eq!(
+        empty.lines.last(),
+        Some(&TranscriptLine::System(
+            "no permission rules loaded (read-only)".to_owned()
+        ))
+    );
+}
+
+#[test]
+fn user_template_expands_and_submits() {
+    let data = t17b_temp("tmpl");
+    write_template(&data, "review", "summarize $1: $ARGUMENTS");
+    let mut st = TuiState::new();
+    st.data_dir = data.to_string_lossy().into_owned();
+    st.refresh_user_commands();
+    assert_eq!(st.user_commands.len(), 1);
+
+    // Autocomplete offers the template name.
+    st.composer = "/rev".to_owned();
+    st.cursor = 4;
+    let items = st.autocomplete_items();
+    assert!(
+        items.iter().any(|(cmd, _)| cmd == "/review"),
+        "template must join autocomplete: {items:?}"
+    );
+    st.composer.clear();
+    st.cursor = 0;
+
+    let effects = run_slash(&mut st, "/review src/main.rs please");
+    assert_eq!(
+        effects,
+        vec![Effect::SubmitTurn(
+            "summarize src/main.rs: src/main.rs please".to_owned()
+        )]
+    );
+    assert!(st.running);
+    assert_eq!(
+        st.lines.first(),
+        Some(&TranscriptLine::User(
+            "summarize src/main.rs: src/main.rs please".to_owned()
+        ))
+    );
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn builtin_name_shadows_user_template() {
+    let data = t17b_temp("shadow");
+    write_template(&data, "help", "template help that must not win");
+    let mut st = TuiState::new();
+    st.data_dir = data.to_string_lossy().into_owned();
+    let effects = run_slash(&mut st, "/help");
+    assert!(effects.is_empty(), "builtin /help emits no submit effect");
+    assert_eq!(
+        st.lines.last(),
+        Some(&TranscriptLine::System(super::state::SLASH_HELP.to_owned()))
+    );
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn untrusted_workspace_template_is_ignored_by_state() {
+    let data = t17b_temp("data");
+    let ws = t17b_temp("ws");
+    let cmds = ws.join(".primecortex/commands");
+    std::fs::create_dir_all(&cmds).expect("mkdir ws commands");
+    std::fs::write(cmds.join("local.md"), "run $1").expect("write ws template");
+    let mut st = TuiState::new();
+    st.data_dir = data.to_string_lossy().into_owned();
+    st.cwd = ws.to_string_lossy().into_owned();
+    st.refresh_user_commands();
+    assert!(
+        st.user_commands.is_empty(),
+        "untrusted workspace loads nothing"
+    );
+    let effects = run_slash(&mut st, "/local x");
+    assert!(effects.is_empty(), "no submit for an ignored template");
+    assert_eq!(
+        st.lines.last(),
+        Some(&TranscriptLine::System(
+            "unknown command /local — try /help".to_owned()
+        ))
+    );
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&ws);
+}

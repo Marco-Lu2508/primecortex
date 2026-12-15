@@ -7,6 +7,7 @@
 //! parks approvals, persists providers/plugins/skills, loads sessions) and
 //! feeds observer events back in.
 
+pub mod commands;
 pub mod markdown;
 pub mod modals_render;
 pub mod preview;

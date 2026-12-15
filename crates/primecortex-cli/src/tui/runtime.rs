@@ -339,6 +339,19 @@ impl TuiRuntime {
         {
             self.state.theme_slug = t;
         }
+        // `/permissions` (read-only) + slash templates read the same
+        // loaded rule set / template dirs the agent build used.
+        let cwd = if self.state.cwd.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(&self.state.cwd))
+        };
+        self.state.data_dir = dir.to_string_lossy().into_owned();
+        self.state.permission_lines =
+            primecortex_core::PolicyRuleSet::load_default(Some(&dir), cwd.as_deref())
+                .map(|set| super::commands::permission_lines_from_set(&set))
+                .unwrap_or_default();
+        self.state.refresh_user_commands();
         self.data_dir = Some(dir);
         self.refresh_hub_data();
     }
