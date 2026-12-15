@@ -1,0 +1,275 @@
+//! Full-text search behaviour: diacritic folding both directions,
+//! CJK bigrams, AND vs OR, prefix filter, top-k tie-breaks, reopen
+//! rebuild, and multi-process visibility after catch-up.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use primecortex_db::fts::FtsMode;
+use primecortex_db::{Db, Error, FtsDef, Options, TableDef};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("pcx2-dbfts-{tag}-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn cleanup(dir: &PathBuf) {
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn plain_text(value: &[u8]) -> String {
+    String::from_utf8_lossy(value).into_owned()
+}
+
+fn define_docs(db: &Db) {
+    db.define(TableDef::new("docs").with_fts(FtsDef::new(plain_text)))
+        .unwrap();
+}
+
+fn hit_keys(results: &[(Vec<u8>, f64)]) -> Vec<Vec<u8>> {
+    results.iter().map(|(key, _)| key.clone()).collect()
+}
+
+#[test]
+fn language_folding_both_directions() {
+    let dir = temp_dir("lang");
+    let db = Db::open(&dir, Options::default()).unwrap();
+    define_docs(&db);
+    db.put("docs", b"plain", "schon gut und ruhig".as_bytes())
+        .unwrap();
+    db.put("docs", b"umlaut", "schön warm heute".as_bytes())
+        .unwrap();
+    db.put("docs", b"street", "Die Straße ist lang".as_bytes())
+        .unwrap();
+    db.put("docs", b"cafe", "café au lait".as_bytes()).unwrap();
+
+    // Plain query finds umlaut doc and vice versa.
+    let hits = db
+        .search_text("docs", "schön", FtsMode::Or, None, 10)
+        .unwrap();
+    assert!(hit_keys(&hits).contains(&b"plain".to_vec()), "{hits:?}");
+    assert!(hit_keys(&hits).contains(&b"umlaut".to_vec()), "{hits:?}");
+    let hits = db
+        .search_text("docs", "schon", FtsMode::Or, None, 10)
+        .unwrap();
+    assert!(hit_keys(&hits).contains(&b"umlaut".to_vec()), "{hits:?}");
+
+    // ß folds to ss in both directions, case-insensitively.
+    for query in ["strasse", "STRASSE", "straße"] {
+        let hits = db
+            .search_text("docs", query, FtsMode::Or, None, 10)
+            .unwrap();
+        assert_eq!(hit_keys(&hits), vec![b"street".to_vec()], "{query}");
+    }
+
+    // café in the doc, cafe in the query.
+    let hits = db
+        .search_text("docs", "cafe", FtsMode::Or, None, 10)
+        .unwrap();
+    assert_eq!(hit_keys(&hits), vec![b"cafe".to_vec()]);
+    cleanup(&dir);
+}
+
+#[test]
+fn cjk_bigram_matches() {
+    let dir = temp_dir("cjk");
+    let db = Db::open(&dir, Options::default()).unwrap();
+    define_docs(&db);
+    db.put("docs", b"tokyo", "東京都は大きい".as_bytes())
+        .unwrap();
+    db.put("docs", b"kyoto", "京都".as_bytes()).unwrap();
+    db.put("docs", b"one", "京".as_bytes()).unwrap();
+
+    // 京都 is an overlapping bigram of 東京都.
+    let hits = db
+        .search_text("docs", "京都", FtsMode::Or, None, 10)
+        .unwrap();
+    assert!(hit_keys(&hits).contains(&b"tokyo".to_vec()), "{hits:?}");
+    assert!(hit_keys(&hits).contains(&b"kyoto".to_vec()), "{hits:?}");
+
+    // 東京都 as the query finds the 京都 doc (shared bigram 京都).
+    let hits = db
+        .search_text("docs", "東京都", FtsMode::Or, None, 10)
+        .unwrap();
+    assert!(hit_keys(&hits).contains(&b"kyoto".to_vec()), "{hits:?}");
+
+    // A single CJK char is a unigram and finds the single-char doc.
+    let hits = db.search_text("docs", "京", FtsMode::Or, None, 10).unwrap();
+    assert_eq!(hit_keys(&hits), vec![b"one".to_vec()]);
+    cleanup(&dir);
+}
+
+#[test]
+fn and_vs_or_prefix_and_tie_break() {
+    let dir = temp_dir("modes");
+    let db = Db::open(&dir, Options::default()).unwrap();
+    define_docs(&db);
+    db.put("docs", b"s1/both", b"alpha beta gamma").unwrap();
+    db.put("docs", b"s1/only", b"alpha delta").unwrap();
+    db.put("docs", b"s2/both", b"alpha beta").unwrap();
+    db.put("docs", b"s2/tie-a", b"identical words here")
+        .unwrap();
+    db.put("docs", b"s2/tie-b", b"identical words here")
+        .unwrap();
+
+    // OR finds partial matches; AND requires every query term.
+    let or_hits = db
+        .search_text("docs", "alpha beta", FtsMode::Or, None, 10)
+        .unwrap();
+    assert_eq!(or_hits.len(), 3, "{or_hits:?}");
+    let and_hits = db
+        .search_text("docs", "alpha beta", FtsMode::And, None, 10)
+        .unwrap();
+    assert_eq!(hit_keys(&and_hits).len(), 2, "{and_hits:?}");
+    assert!(!hit_keys(&and_hits).contains(&b"s1/only".to_vec()));
+
+    // Scores come back descending.
+    assert!(and_hits.windows(2).all(|w| w[0].1 >= w[1].1));
+
+    // Prefix filter restricts to one session's keys.
+    let hits = db
+        .search_text("docs", "alpha beta", FtsMode::And, Some(b"s1/"), 10)
+        .unwrap();
+    assert_eq!(hit_keys(&hits), vec![b"s1/both".to_vec()]);
+
+    // Equal scores tie-break by ascending key; k=1 keeps the first.
+    let ties = db
+        .search_text("docs", "identical", FtsMode::Or, None, 10)
+        .unwrap();
+    assert_eq!(
+        hit_keys(&ties),
+        vec![b"s2/tie-a".to_vec(), b"s2/tie-b".to_vec()]
+    );
+    assert_eq!(ties[0].1, ties[1].1);
+    let top1 = db
+        .search_text("docs", "identical", FtsMode::Or, None, 1)
+        .unwrap();
+    assert_eq!(hit_keys(&top1), vec![b"s2/tie-a".to_vec()]);
+    cleanup(&dir);
+}
+
+#[test]
+fn empty_query_k0_and_missing_fts() {
+    let dir = temp_dir("empty");
+    let db = Db::open(&dir, Options::default()).unwrap();
+    define_docs(&db);
+    db.put("docs", b"a", b"hello world").unwrap();
+    for query in ["", "   ", "!!!"] {
+        let hits = db
+            .search_text("docs", query, FtsMode::Or, None, 10)
+            .unwrap();
+        assert!(hits.is_empty(), "{query:?} -> {hits:?}");
+    }
+    let hits = db
+        .search_text("docs", "hello", FtsMode::Or, None, 0)
+        .unwrap();
+    assert!(hits.is_empty());
+
+    // A table without an FTS definition is an honest error.
+    db.define(TableDef::new("plain")).unwrap();
+    db.put("plain", b"k", b"hello").unwrap();
+    assert!(matches!(
+        db.search_text("plain", "hello", FtsMode::Or, None, 10),
+        Err(Error::IndexNotFound(_))
+    ));
+    assert!(matches!(
+        db.search_text("nope", "hello", FtsMode::Or, None, 10),
+        Err(Error::TableNotFound(_))
+    ));
+    cleanup(&dir);
+}
+
+#[test]
+fn update_delete_prefix_reopen_and_stats() {
+    let dir = temp_dir("upd");
+    {
+        let db = Db::open(&dir, Options::default()).unwrap();
+        define_docs(&db);
+        db.put("docs", b"keep", b"the quick brown fox").unwrap();
+        db.put("docs", b"gone", b"quick silver quick").unwrap();
+        db.put("docs", b"move", b"before picture").unwrap();
+
+        // Update = delete + insert: stale terms stop matching.
+        db.put("docs", b"move", b"after picture").unwrap();
+        let hits = db
+            .search_text("docs", "before", FtsMode::Or, None, 10)
+            .unwrap();
+        assert!(hits.is_empty(), "{hits:?}");
+        let hits = db
+            .search_text("docs", "after", FtsMode::Or, None, 10)
+            .unwrap();
+        assert_eq!(hit_keys(&hits), vec![b"move".to_vec()]);
+
+        assert!(db.delete("docs", b"gone").unwrap());
+        let hits = db
+            .search_text("docs", "silver", FtsMode::Or, None, 10)
+            .unwrap();
+        assert!(hits.is_empty());
+        assert!(db.stats().unwrap().fts_bytes > 0);
+    }
+    {
+        // Reopen + define rebuilds the index from stored values.
+        let db = Db::open(&dir, Options::default()).unwrap();
+        define_docs(&db);
+        let hits = db
+            .search_text("docs", "quick", FtsMode::Or, None, 10)
+            .unwrap();
+        assert_eq!(hit_keys(&hits), vec![b"keep".to_vec()]);
+        // Prefix delete removes the doc from search too.
+        assert_eq!(db.delete_prefix("docs", b"keep").unwrap(), 1);
+        let hits = db
+            .search_text("docs", "quick", FtsMode::Or, None, 10)
+            .unwrap();
+        assert!(hits.is_empty());
+    }
+    cleanup(&dir);
+}
+
+/// Child entry point: no-op unless PCX2_FTS_ROLE is set.
+#[test]
+fn fts_child_entry() {
+    let Ok(role) = std::env::var("PCX2_FTS_ROLE") else {
+        return;
+    };
+    assert_eq!(role, "write");
+    let dir = std::env::var("PCX2_FTS_DIR").expect("dir");
+    let db = Db::open(&dir, Options::default()).expect("child open");
+    define_docs(&db);
+    db.put("docs", b"child1", b"quixotic balloon ride").unwrap();
+    db.put("docs", b"child2", b"another balloon story").unwrap();
+}
+
+#[test]
+fn second_process_hits_visible_after_catch_up() {
+    let dir = temp_dir("mp");
+    let db = Db::open(&dir, Options::default()).unwrap();
+    define_docs(&db);
+    db.put("docs", b"parent", b"parent balloon note").unwrap();
+
+    let exe = std::env::current_exe().expect("current exe");
+    let status = Command::new(exe)
+        .arg("--exact")
+        .arg("fts_child_entry")
+        .arg("--nocapture")
+        .env("PCX2_FTS_ROLE", "write")
+        .env("PCX2_FTS_DIR", &dir)
+        .status()
+        .expect("spawn child");
+    assert!(status.success(), "child failed: {status}");
+
+    // Parent handle predates the child's writes; search catches up.
+    let hits = db
+        .search_text("docs", "balloon", FtsMode::Or, None, 10)
+        .unwrap();
+    let keys = hit_keys(&hits);
+    assert!(keys.contains(&b"child1".to_vec()), "{hits:?}");
+    assert!(keys.contains(&b"child2".to_vec()), "{hits:?}");
+    assert!(keys.contains(&b"parent".to_vec()), "{hits:?}");
+    cleanup(&dir);
+}
