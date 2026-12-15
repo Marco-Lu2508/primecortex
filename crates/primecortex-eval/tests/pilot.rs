@@ -1,3 +1,5 @@
+// T29 lint policy: integration-test file; expect/unwrap in helpers is the test diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! G2 acceptance tests (pc19-pilot): `taskbank:` scorer resolution in
 //! the suite runner (known instance passes/fails on its workspace,
 //! unknown ids stay honest zeros) and the paired pilot runner over a

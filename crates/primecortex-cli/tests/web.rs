@@ -1,3 +1,5 @@
+// T29 lint policy: integration-test file; expect/unwrap in helpers is the test diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Real HTTP tests for `primecortex web` against loopback only
 //! (127.0.0.1, ephemeral ports) with the deterministic fake
 //! provider — never a live model, never the public network.

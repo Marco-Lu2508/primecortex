@@ -1,3 +1,5 @@
+// T29 lint policy: integration-test file; expect/unwrap in helpers is the test diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Recovery: torn tails at every offset, mid-log corruption, repair
 //! mode, and IoHook-driven faults (failed sync/write/rename).
 

@@ -108,6 +108,16 @@ rhai = { version = "1.21", default-features = false, features = ["std", "sync", 
 # <= workspace 1.89 — pinned exactly, raise together with the workspace.
 axum = { version = "=0.8.9", features = ["ws"] }
 
+# Hygiene (T29): production code must not panic via unwrap/expect.
+# Tests may (clippy.toml allow-*-in-tests); test-support files and
+# examples carry a file-level allow with a reason instead. The
+# `panic` lint is intentionally not denied yet: dozens of existing
+# unreachable!/panic! sites in provider/tool match arms would need
+# a redesign pass first (see docs/CONTRIBUTING lint policy note).
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
 [profile.release]
 opt-level = 3
 lto = "thin"

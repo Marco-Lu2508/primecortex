@@ -21,3 +21,6 @@ serde_yaml_ng.workspace = true # real YAML SKILL.md front matter (lists/nesting/
 
 [dev-dependencies]
 tokio.workspace = true
+
+[lints]
+workspace = true

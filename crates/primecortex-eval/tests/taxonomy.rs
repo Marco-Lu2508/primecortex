@@ -1,3 +1,5 @@
+// T29 lint policy: integration-test file; expect/unwrap in helpers is the test diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Opus 2.5 acceptance tests (scoped): deterministic failure
 //! taxonomy from synthetic `TurnTraceRecord`s — one episode per
 //! class, the documented `loop` vs `success_costly` precedence in

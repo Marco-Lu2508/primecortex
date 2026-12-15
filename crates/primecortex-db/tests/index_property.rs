@@ -1,3 +1,5 @@
+// T29 lint policy: integration-test file; expect/unwrap in helpers is the test diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Seeded property tests: FTS results vs a brute-force BM25
 //! reference over the live docs, vector results vs a brute-force
 //! cosine reference, and secondary-index results vs a filter over

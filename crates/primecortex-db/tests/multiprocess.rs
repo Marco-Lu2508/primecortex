@@ -1,3 +1,5 @@
+// T29 lint policy: integration-test file; expect/unwrap in helpers is the test diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Multi-process: the test binary re-execs itself (env var selects the
 //! child role). 4 writers × 500 read-modify-write increments on one
 //! counter key must total exactly 2000; readers observe monotonic

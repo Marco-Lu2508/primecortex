@@ -1,3 +1,5 @@
+// T29 lint policy: integration-test file; expect/unwrap in helpers is the test diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Wave-6.5 HTTP tests: @-mentions, non-blocking delegation task
 //! cards, Personal Assistants, background counter — all against
 //! loopback (127.0.0.1, ephemeral ports) with the fake provider.

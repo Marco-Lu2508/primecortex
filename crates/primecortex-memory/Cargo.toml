@@ -25,3 +25,6 @@ futures.workspace = true # ExpeL provider stream polling
 
 [dev-dependencies]
 tokio.workspace = true
+
+[lints]
+workspace = true

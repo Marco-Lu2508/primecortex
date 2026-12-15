@@ -1,3 +1,5 @@
+// T29 lint policy: integration-test file; expect/unwrap in helpers is the test diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Binary-level CLI parser tests (T8B/C12): strict exit-2 errors,
 //! per-subcommand `--help`, positional-count validation, gateway
 //! `--allow-any-sender`/`--approve-all` gates, and preservation of

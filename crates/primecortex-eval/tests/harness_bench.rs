@@ -1,3 +1,5 @@
+// T29 lint policy: integration-test file; expect/unwrap in helpers is the test diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! T18 offline tests: bank loader, schema, pilot mapping, report
 //! rendering, live-guard refusals and a full fake dry-run over the
 //! committed bank. No live model, no network beyond loopback

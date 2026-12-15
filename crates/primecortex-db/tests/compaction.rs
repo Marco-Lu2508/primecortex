@@ -1,3 +1,5 @@
+// T29 lint policy: integration-test file; expect/unwrap in helpers is the test diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Compaction: seeded-workload round-trip, IoHook crash injection
 //! between every compaction step, second-process visibility,
 //! writer throttling, trash retry, and the soft watermark.

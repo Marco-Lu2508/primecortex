@@ -38,3 +38,6 @@ axum.workspace = true # test-only streamable-HTTP MCP fixture server (mcp_bridge
 [[bin]]
 name = "primecortex-mcp-fake"
 path = "src/bin/primecortex-mcp-fake.rs"
+
+[lints]
+workspace = true

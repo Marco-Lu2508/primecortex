@@ -1,3 +1,5 @@
+// T29 lint policy: integration-test file; expect/unwrap in helpers is the test diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Mock-Telegram E2E tests: a real axum server on `127.0.0.1`
 //! (ephemeral port) plays the Bot API — scripted `getUpdates`
 //! batches, captured `sendMessage` calls — while the gateway under

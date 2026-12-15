@@ -1,3 +1,5 @@
+// T29 lint policy: integration-test file; expect/unwrap in helpers is the test diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! T30 v3 tests: all-kinds answer-leak gate (red/green),
 //! `serve_task_fixtures` POST/delay/per-seed-code behaviour,
 //! code-task pristine tamper-proofing, and the learning-track

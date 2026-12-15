@@ -1,3 +1,5 @@
+// T29 lint policy: integration-test file; expect/unwrap in helpers is the test diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Full-text index across the T1B persistence paths: snapshot,
 //! writes after the snapshot (tail), compaction and reopen must
 //! keep FTS results identical (no lost doc, no resurrected delete).
