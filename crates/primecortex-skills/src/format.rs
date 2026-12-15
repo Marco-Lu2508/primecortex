@@ -163,7 +163,10 @@ pub fn is_trusted_promotion(status: SkillStatus, eval_score: Option<f32>) -> boo
 /// Validate a skill name used as a directory slug. Rejects anything
 /// that could escape the skills directory or corrupt the front-matter
 /// rendering: empty/overlong names, `/`, `\`, `..`, control
-/// characters (including newlines), leading dots, and whitespace or
+/// characters (including newlines), leading/trailing dots, Windows
+/// device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`,
+/// `LPT1`-`LPT9`, case-insensitive, also with an extension such as
+/// `con.md`), and whitespace or
 /// `:` anywhere. Allowed: Unicode alphanumeric characters plus `.`,
 /// `_`, `-` (existing slugs such as `fix-flaky-tests` keep working;
 /// Unicode names are path-safe single segments).
@@ -179,6 +182,19 @@ pub fn validate_skill_name(name: &str) -> Result<()> {
     }
     if name.starts_with('.') {
         return Err(err("must not start with '.'"));
+    }
+    if name.ends_with('.') {
+        return Err(err("must not end with '.'"));
+    }
+    // Windows device names are reserved as path components, with or
+    // without an extension (`con.md` still names the device).
+    let stem_upper = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    let is_com_or_lpt = (stem_upper.starts_with("COM") || stem_upper.starts_with("LPT"))
+        && stem_upper.len() == 4
+        && stem_upper[3..].bytes().all(|b| b.is_ascii_digit())
+        && stem_upper.as_bytes()[3] != b'0';
+    if matches!(stem_upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") || is_com_or_lpt {
+        return Err(err("is a reserved Windows device name"));
     }
     if name.contains("..") {
         return Err(err("must not contain '..'"));
@@ -785,6 +801,22 @@ mod tests {
             }
         }
         assert!(validate_skill_name("fix-flaky-tests_1.2").is_ok());
+    }
+
+    #[test]
+    fn windows_device_and_trailing_dot_names_are_rejected() {
+        for bad in [
+            "CON", "con", "Con.md", "PRN", "prn.txt", "AUX", "aux.md", "NUL", "nul.md", "COM1",
+            "com9.md", "LPT1", "lpt9.txt", "skill.", "con.",
+        ] {
+            assert!(validate_skill_name(bad).is_err(), "name {bad:?} rejected");
+            let text = format!("---\nname: {bad}\n---\nbody\n");
+            assert!(parse(&text).is_err(), "parse name {bad:?} rejected");
+        }
+        for good in ["conference", "com10", "lpt", "console.md"] {
+            assert!(validate_skill_name(good).is_ok(), "name {good:?} ok");
+        }
+        assert!(validate_skill_name("com0").is_ok(), "COM0 is not reserved");
     }
 
     #[test]
