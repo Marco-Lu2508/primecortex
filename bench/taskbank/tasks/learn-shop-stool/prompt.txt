@@ -1,0 +1,1 @@
+Open the shop at __BENCH_URL__ in the browser, find the listed price of the Oak Stool, and write `answer.txt` in the workspace containing its price exactly as shown.

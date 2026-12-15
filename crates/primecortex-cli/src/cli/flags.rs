@@ -96,6 +96,17 @@ pub(crate) struct Flags {
     pub(crate) external: bool,
     /// Neutral bench bank directory (`bench harness --bank DIR`).
     pub(crate) bank: Option<String>,
+    /// Single bank task id (`bench serve-fixtures --task ID`).
+    pub(crate) task: Option<String>,
+    /// Fixture seed (`bench serve-fixtures --seed N`): drives the
+    /// per-seed confirmation codes of declarative POST routes.
+    pub(crate) seed: Option<u64>,
+    /// Post-run workspace to score (`bench score --workspace DIR`).
+    pub(crate) workspace: Option<String>,
+    /// Comma-separated executed tool names (`bench score --tools`).
+    pub(crate) tools: Option<String>,
+    /// JSON output (`bench score --json`).
+    pub(crate) json: bool,
     /// Guarded live bench mode (`bench harness --live`); refused
     /// without the explicit acknowledgement flag (see
     /// `primecortex_eval::harness_bench::resolve_mode`).
@@ -338,6 +349,23 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
                 i += 1;
                 flags.bank = args.get(i).cloned();
             }
+            "--task" => {
+                i += 1;
+                flags.task = args.get(i).cloned();
+            }
+            "--seed" => {
+                i += 1;
+                flags.seed = args.get(i).and_then(|v| v.parse().ok());
+            }
+            "--workspace" => {
+                i += 1;
+                flags.workspace = args.get(i).cloned();
+            }
+            "--tools" => {
+                i += 1;
+                flags.tools = args.get(i).cloned();
+            }
+            "--json" => flags.json = true,
             "--runs" => {
                 i += 1;
                 flags.runs = args.get(i).and_then(|v| v.parse().ok());
@@ -490,6 +518,14 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
                     flags.daemon_heartbeats.push(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--bank=") {
                     flags.bank = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--task=") {
+                    flags.task = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--seed=") {
+                    flags.seed = v.parse().ok();
+                } else if let Some(v) = other.strip_prefix("--workspace=") {
+                    flags.workspace = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--tools=") {
+                    flags.tools = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--runs=") {
                     flags.runs = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--approval=") {

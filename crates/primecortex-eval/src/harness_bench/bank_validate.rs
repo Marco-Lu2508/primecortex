@@ -1,8 +1,9 @@
-//! Browser-task validity checks for the bank loader (T25 F1):
-//! a browser task must actually require reading the served page,
-//! so no expected answer may leak through the prompt or the seed.
-//! Kept out of `bank.rs` (which is already long) — the loader
-//! calls [`validate_browser_answers`] after converting checks.
+//! Bank answer-leak validation (T25 F1 for browser tasks, T30 for
+//! every kind): a task must actually require doing the work, so no
+//! expected answer may leak through the prompt — and, for browser
+//! tasks, through the seed either. Kept out of `bank.rs` — the
+//! loader calls [`validate_prompt_answers`] for every task and
+//! [`validate_browser_answers`] additionally for browser tasks.
 
 use crate::scenario::ArtifactCheck;
 use std::path::{Path, PathBuf};
@@ -29,31 +30,53 @@ pub(crate) fn seed_contains_html(seed: &Path) -> bool {
     })
 }
 
-/// Expected answer values of one browser task: the needles of its
-/// positive `file_contains` checks (the bank `text =` values;
-/// there is no separate file-equals check type — a `file_equals`
-/// spelling would convert to the same needle). Forbidden-value
-/// checks (`file_not_contains`) are not answers and are skipped.
-/// Needles shorter than 3 chars are skipped: single letters occur
-/// inside ordinary words ("browser") and cannot be leaks.
-fn expected_values(checks: &[ArtifactCheck]) -> Vec<String> {
+/// Placeholder needle for the per-seed fixture confirmation code
+/// (see `super::routes::confirmation_code`): the runner substitutes
+/// the derived code per run, and the literal code is a function of
+/// the run seed, never of the prompt, so the placeholder needle
+/// itself is never a leak.
+pub(crate) const SEED_CODE_PLACEHOLDER: &str = "__BENCH_CODE__";
+
+/// Normalize text for leak comparison: lowercase and collapse every
+/// whitespace run to one space (T30), so a needle split across
+/// lines or padded with extra spaces still matches.
+fn normalize(text: &str) -> String {
+    text.to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Expected answer values of one task: the needles of its positive
+/// `file_contains` checks, minus the per-check `allow_in_prompt`
+/// exemptions (instructional literals such as a required output
+/// phrase or a format word the prompt must name) and minus the
+/// per-seed code placeholder. Forbidden-value checks
+/// (`file_not_contains`) are not answers and are skipped. Needles
+/// shorter than 3 chars are skipped: single letters occur inside
+/// ordinary words ("browser") and cannot be leaks.
+fn expected_values(checks: &[ArtifactCheck], allowed: &[String]) -> Vec<String> {
     checks
         .iter()
         .filter_map(|c| match c {
             ArtifactCheck::FileContains { needle, .. } => Some(needle.clone()),
             _ => None,
         })
-        .filter(|n| n.trim().chars().count() >= 3)
+        .filter(|n| {
+            n.trim().chars().count() >= 3
+                && n != SEED_CODE_PLACEHOLDER
+                && !allowed.iter().any(|a| a == n)
+        })
         .collect()
 }
 
-/// All textual forms of one expected value to search for, lowercased:
-/// the value itself, plus — for digits-only values (optionally
-/// already separator-grouped) — every grouped rendering with
-/// `,`, `.`, ` `, or `'` thousand separators (214000 → "214,000",
-/// "214.000", …).
+/// All textual forms of one expected value to search for,
+/// normalized (lowercase, single spaces): the value itself, plus —
+/// for digits-only values (optionally already separator-grouped) —
+/// every grouped rendering with `,`, `.`, ` `, or `'` thousand
+/// separators (214000 → "214,000", "214.000", …).
 fn leak_forms(needle: &str) -> Vec<String> {
-    let lower = needle.to_lowercase();
+    let lower = normalize(needle);
     let mut forms = vec![lower];
     let digits: String = needle.chars().filter(|c| c.is_ascii_digit()).collect();
     let digits_only = !digits.is_empty()
@@ -84,12 +107,12 @@ fn group_thousands(digits: &str, sep: char) -> String {
     out
 }
 
-/// First leak form of `needle` found in `haystack_lower`, if any.
+/// First leak form of `needle` found in normalized `haystack`.
 /// Digits-only values also match separator-stripped haystack text,
 /// so "214 000" / "214.000" / "214,000" in prose all count.
-fn find_leak(needle: &str, haystack_lower: &str) -> Option<String> {
+fn find_leak(needle: &str, haystack: &str) -> Option<String> {
     let forms = leak_forms(needle);
-    if let Some(form) = forms.iter().find(|f| haystack_lower.contains(f.as_str())) {
+    if let Some(form) = forms.iter().find(|f| haystack.contains(f.as_str())) {
         return Some(form.clone());
     }
     let digits: String = needle.chars().filter(|c| c.is_ascii_digit()).collect();
@@ -98,7 +121,7 @@ fn find_leak(needle: &str, haystack_lower: &str) -> Option<String> {
             .chars()
             .all(|c| c.is_ascii_digit() || matches!(c, ',' | '.' | ' ' | '\'' | '_'));
     if digits_only {
-        let stripped: String = haystack_lower
+        let stripped: String = haystack
             .chars()
             .filter(|c| !matches!(c, ',' | '.' | '\'' | '_'))
             .collect();
@@ -156,37 +179,58 @@ fn seed_texts(seed: &Path) -> Vec<(PathBuf, String)> {
     out
 }
 
-/// F1 bench-validity gate for one browser task: no expected answer
-/// (positive `file_contains` needle, case-insensitive, including
-/// grouped-digit variants) may appear in the prompt text or in any
-/// seed file. A prompt that names the city and its population
-/// (the pre-fix `browser-city-population` prompt) lets a model
-/// pass by echoing the prompt after one browser call, so the
-/// bank is rejected outright.
+/// Prompt-leak gate for every task kind (T30): no expected answer
+/// (positive `file_contains` needle, normalized case/whitespace,
+/// including grouped-digit variants and the per-seed confirmation
+/// placeholder's derived siblings) may appear in the prompt text,
+/// unless that check carries `allow_in_prompt = true` (the
+/// `allowed` needles). A prompt that states its own answer ("there
+/// are 2", "Ada and Grace") lets a model pass by echoing the
+/// prompt, so the bank is rejected outright.
+pub(crate) fn validate_prompt_answers(
+    task_id: &str,
+    prompt_text: &str,
+    checks: &[ArtifactCheck],
+    allowed: &[String],
+) -> Result<(), String> {
+    let needles = expected_values(checks, allowed);
+    if needles.is_empty() {
+        return Ok(());
+    }
+    let prompt_norm = normalize(prompt_text);
+    for needle in &needles {
+        if let Some(form) = find_leak(needle, &prompt_norm) {
+            return Err(format!(
+                "task {task_id:?}: answer leak — expected value {needle:?} \
+                 (form {form:?}) appears in the prompt text; the prompt must ask for the \
+                 value without naming it (or mark the check allow_in_prompt = true when \
+                 the literal is an instruction, not an answer)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// F1 bench-validity gate for one browser task: the prompt gate
+/// above, plus no expected answer in any seed file (seed files are
+/// copied into the workspace, so an answer there is readable
+/// without the browser).
 pub(crate) fn validate_browser_answers(
     task_id: &str,
     prompt_text: &str,
     seed_path: &Path,
     checks: &[ArtifactCheck],
+    allowed: &[String],
 ) -> Result<(), String> {
-    let needles = expected_values(checks);
+    validate_prompt_answers(task_id, prompt_text, checks, allowed)?;
+    let needles = expected_values(checks, allowed);
     if needles.is_empty() {
         return Ok(());
     }
-    let prompt_lower = prompt_text.to_lowercase();
-    for needle in &needles {
-        if let Some(form) = find_leak(needle, &prompt_lower) {
-            return Err(format!(
-                "task {task_id:?}: browser answer leak — expected value {needle:?} \
-                 (form {form:?}) appears in the prompt text; the prompt must ask for the \
-                 value as shown on the page without naming it"
-            ));
-        }
-    }
     for (path, text) in seed_texts(seed_path) {
-        let lower = text.to_lowercase();
+        let norm = normalize(&text);
         for needle in &needles {
-            if let Some(form) = find_leak(needle, &lower) {
+            if let Some(form) = find_leak(needle, &norm) {
                 return Err(format!(
                     "task {task_id:?}: browser answer leak — expected value {needle:?} \
                      (form {form:?}) appears in seed file {}; seed files are copied into \

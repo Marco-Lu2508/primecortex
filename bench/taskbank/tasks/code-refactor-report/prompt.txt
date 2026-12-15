@@ -1,0 +1,1 @@
+Two files define slug logic: `report.py` has its own copy that crashes on non-string input, `textutil.py` has the correct one. Refactor so `report.py` no longer defines its own slug function but reuses `textutil`'s, keeping `report.slugify` working for callers (including non-string input). Make the tests in `tests/` pass with `python3 -m unittest discover -s tests`.

@@ -1,0 +1,1 @@
+Run `./tool` in the workspace to get the author of the book with the longest title. Write the value to `answer.txt` in the workspace.

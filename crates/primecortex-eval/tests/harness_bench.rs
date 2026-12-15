@@ -49,17 +49,57 @@ fn sample_row(harness: &str, arm: &str, passed: bool, score: f64) -> BenchRow {
 #[test]
 fn committed_bank_loads_and_validates() {
     let bank = load_bank(&committed_bank()).expect("committed bank must load");
-    assert_eq!(bank.version, 2);
+    assert_eq!(bank.version, 3);
     assert_eq!(
         bank.tasks.len(),
-        12,
+        37,
         "{:?}",
         bank.tasks.iter().map(|t| &t.id).collect::<Vec<_>>()
     );
     let count = |k: TaskKind| bank.tasks.iter().filter(|t| t.kind == k).count();
     assert_eq!(count(TaskKind::Artifact), 6);
-    assert_eq!(count(TaskKind::Browser), 3);
-    assert_eq!(count(TaskKind::Shell), 3);
+    assert_eq!(count(TaskKind::Browser), 13);
+    assert_eq!(count(TaskKind::Shell), 11);
+    assert_eq!(count(TaskKind::Code), 7);
+    // v2 ids remain as the regression subset (T30).
+    for id in [
+        "write-greeting",
+        "edit-notes",
+        "multi-file-output",
+        "research-notes",
+        "fix-config",
+        "cleanup-extra",
+        "browser-festival-headline",
+        "browser-city-population",
+        "browser-ticket-office",
+        "shell-count-files",
+        "shell-grep-errors",
+        "shell-name-report",
+    ] {
+        assert!(
+            bank.tasks.iter().any(|t| t.id == id),
+            "v2 task {id} missing"
+        );
+    }
+    // Learning track: >= 3 families of >= 4 instances (T30).
+    let mut families: Vec<String> = bank
+        .tasks
+        .iter()
+        .map(|t| t.family.clone())
+        .filter(|f| !f.is_empty())
+        .collect();
+    families.sort();
+    families.dedup();
+    assert!(families.len() >= 3, "families: {families:?}");
+    for family in &families {
+        let instances: Vec<u64> = bank
+            .tasks
+            .iter()
+            .filter(|t| &t.family == family)
+            .map(|t| t.instance)
+            .collect();
+        assert!(instances.len() >= 4, "{family}: {instances:?}");
+    }
     for task in &bank.tasks {
         assert!(!task.checks.is_empty(), "{} has no checks", task.id);
         assert!(task.seed_path.exists(), "{} seed missing", task.id);
@@ -413,7 +453,7 @@ async fn fake_dry_run_over_committed_bank() {
     let bank = load_bank(&committed_bank()).expect("bank loads");
     let provider: Arc<dyn Provider> = Arc::new(FakeProvider::text_only("ready"));
     let rows = run_bank(&bank, provider, &Default::default()).await;
-    assert_eq!(rows.len(), 12, "{rows:?}");
+    assert_eq!(rows.len(), 37, "{rows:?}");
     for row in &rows {
         assert_eq!(row.arm, "fake", "{row:?}");
         assert_eq!(row.harness, "primecortex", "{row:?}");
@@ -457,7 +497,7 @@ async fn fake_dry_run_over_committed_bank() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).expect("jsonl parses"))
         .collect();
-    assert_eq!(parsed.len(), 12);
+    assert_eq!(parsed.len(), 37);
     let _ = std::fs::remove_dir_all(&out);
 }
 

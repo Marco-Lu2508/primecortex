@@ -4,6 +4,31 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+Task bank v3 + learning-effect track + one fixture server (T30):
+bank v2 tied at 36/36 across harnesses, so v3 keeps its 12 tasks as
+a regression subset and adds 25 harder ones (37 total) — multi-page,
+form-POST, delayed, consent-overlay, iframe and table browser tasks;
+three Python code tasks whose tests are restored pristine from the
+bank before scoring (agent edits to tests cannot change the verdict);
+two recovery tasks and two multi-step shell tasks. The answer-leak
+gate now covers every kind (case/whitespace-normalized,
+digit-grouping aware, per-check `allow_in_prompt` exemptions) and the
+v2 shell prompts that stated their answers were rewritten. Fixture
+serving is unified: `primecortex bench serve-fixtures` serves a
+task's `site/` with declarative `routes.toml` POST handlers, delays
+and per-seed confirmation codes — the same server code the runner
+uses in-process, so both arms see byte-identical sites. The new
+`bench harness --learning` track runs three task families × 4
+instances in persist (shared data dir) vs fresh (per-instance data
+dir) arms, with per-family instance-1 vs 2..N summaries; offline it
+is plumbing-verified with scripted providers (a lesson written after
+instance 1 is visible in instance 2's request under persist, absent
+under fresh). No live numbers are claimed; the orchestrator runs the
+live v3 passes. `primecortex bench score` scores an existing
+post-run workspace with the identical check code (temp copy,
+pristine-restored, per-seed code substitution, `--tools` name
+mapping), so the manual arm needs no manual judgement.
+
 Smart-profile browser loop + Chromium leaks + bench honesty (T28):
 fixed the default-profile (`smart`) search loop — the turn loop's
 cached tool definitions only refreshed on the registry deferred

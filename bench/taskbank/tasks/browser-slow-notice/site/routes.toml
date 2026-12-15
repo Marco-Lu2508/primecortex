@@ -1,0 +1,3 @@
+[[delays]]
+path = "/slow.html"
+delay_ms = 1800

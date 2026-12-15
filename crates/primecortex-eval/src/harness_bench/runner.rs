@@ -95,10 +95,18 @@ pub struct RunBankOpts {
     /// Harness profile the agent turns run under, stamped on every
     /// row as `profile=<name>`. Default [`ToolsProfile::Smart`] —
     /// the CLI default (`primecortex run` with no `--profile`) —
-    /// so a default bench measures what users actually get;
+    /// so a default bench measures what users get;
     /// `--profile rich` on `bench harness` reproduces the old
     /// all-schemas-upfront numbers.
     pub profile: ToolsProfile,
+    /// Learning-store data dir (T30 learning track): when `Some`,
+    /// every turn opens `<dir>/memory.db` + `<dir>/sessions.db` and
+    /// attaches them as the profile/lesson store and reflection
+    /// buffer (plus the run provider as reflector on live arms),
+    /// so lessons written by one instance are visible to the next
+    /// instance sharing the dir. `None` (default) = no learning
+    /// stores, behaviour unchanged.
+    pub data_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for RunBankOpts {
@@ -112,6 +120,7 @@ impl Default for RunBankOpts {
             model: None,
             approval: ApprovalPolicy::Auto,
             profile: ToolsProfile::Smart,
+            data_dir: None,
         }
     }
 }
@@ -304,7 +313,10 @@ async fn run_one(
     // never copied into the workspace (T25 add-on): the agent can
     // only reach the page through the fixture-server URL.
     let server = if task.kind == TaskKind::Browser {
-        FixtureServer::start(task.site_path.clone()).ok()
+        // Per-run seed drives any declarative POST route's
+        // confirmation code (T30): the same seed flows into the
+        // check-needle substitution below.
+        FixtureServer::start_with(task.site_path.clone(), 0, seed).ok()
     } else {
         None
     };
@@ -331,11 +343,33 @@ async fn run_one(
             Err(e) => browser_allow_error = Some(format!("browser allowlist unavailable: {e}")),
         }
     }
-    let cfg = AgentConfig {
+    let mut cfg = AgentConfig {
         checkpoints: false,
         profile: opts.profile,
         ..Default::default()
     };
+    // Learning track (T30): attach the data dir's memory/session
+    // stores so lessons/reflections carry across instances that
+    // share the dir. Open failure leaves the stores detached (the
+    // turn still runs; the note records nothing — matches the CLI
+    // attach path's best-effort posture).
+    if let Some(data_dir) = &opts.data_dir {
+        let _ = std::fs::create_dir_all(data_dir);
+        if let Ok(memory) = primecortex_memory::MemoryStore::open(data_dir.join("memory.db")) {
+            cfg.profile_store = Some(Arc::new(std::sync::Mutex::new(memory)));
+        }
+        if let Ok(sessions) = primecortex_core::SessionStore::open(data_dir.join("sessions.db")) {
+            cfg.reflections = Some(Arc::new(sessions));
+        }
+        if opts.arm == "live" {
+            // The real post-turn learning pass (reflection +
+            // distilled lessons) runs only against a real
+            // provider; fake arms attach the stores read-side so
+            // the plumbing (shared dir → injected lessons) is
+            // what the offline track measures.
+            cfg.reflector_provider = Some(Arc::clone(provider));
+        }
+    }
     let recorder = Arc::new(TraceRecorder::new(
         format!("harness-bench-{}", task.id),
         0,
@@ -403,7 +437,13 @@ async fn run_one(
         loop_threshold: AgentConfig::default().guardrails.max_repeats,
         loop_guard_stopped,
     };
-    let results = evaluate_checks(&task.checks, &root, &trace);
+    // Code tasks (T30): pristine tests/harness scripts overwrite
+    // whatever the agent left there BEFORE checks run, and the
+    // per-seed confirmation-code placeholder in check needles
+    // becomes the exact code this run's fixture server issued.
+    super::support::restore_pristine(task, &root);
+    let effective_checks = super::support::substitute_seed_code(&task.checks, seed);
+    let results = evaluate_checks(&effective_checks, &root, &trace);
     let passed_checks = results.iter().filter(|r| r.passed).count();
     let total = results.len();
     row.score = if total == 0 {

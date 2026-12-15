@@ -1,0 +1,1 @@
+Run `./mkreport.sh` in the workspace to generate `report.txt`.

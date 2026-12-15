@@ -1,0 +1,1 @@
+Run `./tool` in the workspace to get the most frequent word in the data file. Write the value to `answer.txt` in the workspace.

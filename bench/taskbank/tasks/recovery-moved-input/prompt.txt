@@ -1,0 +1,1 @@
+Read `data/input.csv` and write `summary.txt` containing two lines: first the first line of that data file, second the total word count of the file.

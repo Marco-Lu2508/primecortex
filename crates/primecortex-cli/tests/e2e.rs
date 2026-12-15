@@ -2942,7 +2942,7 @@ fn bench_harness_fake_dry_run_and_report() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).expect("jsonl parses"))
         .collect();
-    assert_eq!(rows.len(), 12, "{rows:?}");
+    assert_eq!(rows.len(), 37, "{rows:?}");
     assert!(rows.iter().all(|r| r.arm == "fake"), "{rows:?}");
     assert!(
         rows.iter()
@@ -2965,5 +2965,75 @@ fn bench_harness_fake_dry_run_and_report() {
         report.contains("Offline contract run — not model quality"),
         "{report}"
     );
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// T30 item 4: `bench score` scores an existing workspace with
+/// the runner's checks; exit 0 when scored (pass or fail), exit 2
+/// on usage errors. `--json` emits the machine-readable report.
+#[test]
+fn bench_score_scores_workspace_and_usage_errors() {
+    let data = temp_data("bench-score");
+    let bank = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bench/taskbank");
+    let ws = data.join("ws");
+    std::fs::create_dir_all(&ws).expect("ws dir");
+    std::fs::write(
+        ws.join("report.txt"),
+        "north=140\nsouth=106\neast=100\nwest=90\n",
+    )
+    .expect("report");
+    // Solved workspace: scored, exit 0, passed=true.
+    let mut cmd = prime_cmd(&data);
+    cmd.args([
+        "bench",
+        "score",
+        "--bank",
+        bank.to_str().expect("bank path"),
+        "--task",
+        "multistep-sales-report",
+        "--workspace",
+        ws.to_str().expect("ws path"),
+        "--tools",
+        "terminal",
+    ]);
+    let out = common::output_timed(&mut cmd, RUN_TIMEOUT);
+    assert!(
+        out.status.success(),
+        "score failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("passed=true"), "{text}");
+    assert!(text.contains("PASS file_exists:report.txt"), "{text}");
+    // JSON form on a failing workspace: still exit 0, passed=false.
+    std::fs::write(ws.join("report.txt"), "north=1\n").expect("rewrite report");
+    let mut cmd = prime_cmd(&data);
+    cmd.args([
+        "bench",
+        "score",
+        "--bank",
+        bank.to_str().expect("bank path"),
+        "--task",
+        "multistep-sales-report",
+        "--workspace",
+        ws.to_str().expect("ws path"),
+        "--json",
+    ]);
+    let out = common::output_timed(&mut cmd, RUN_TIMEOUT);
+    assert!(out.status.success(), "score must exit 0 even on fail");
+    let text = stdout(&out);
+    assert!(text.contains("\"passed\":false"), "{text}");
+    // Usage errors exit 2: missing --task.
+    let mut cmd = prime_cmd(&data);
+    cmd.args([
+        "bench",
+        "score",
+        "--bank",
+        bank.to_str().expect("bank path"),
+        "--workspace",
+        ws.to_str().expect("ws path"),
+    ]);
+    let out = common::output_timed(&mut cmd, RUN_TIMEOUT);
+    assert_eq!(out.status.code(), Some(2), "usage error must exit 2");
     let _ = std::fs::remove_dir_all(&data);
 }

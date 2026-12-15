@@ -51,6 +51,10 @@ pub(crate) const VALUE_FLAGS: &[&str] = &[
     "gate-cmd",
     "output",
     "bank",
+    "task",
+    "seed",
+    "workspace",
+    "tools",
     "runs",
     "approval",
     "budget-usd",
@@ -86,6 +90,7 @@ pub(crate) const BOOL_FLAGS: &[&str] = &[
     "live",
     "insecure-no-auth",
     "learning",
+    "json",
     "help",
 ];
 

@@ -12,12 +12,12 @@
 
 use super::*;
 
-fn exit2(msg: &str) -> ! {
+pub(crate) fn exit2(msg: &str) -> ! {
     eprintln!("error: {msg}");
     std::process::exit(2);
 }
 
-fn bank_dir(flags: &Flags) -> PathBuf {
+pub(crate) fn bank_dir(flags: &Flags) -> PathBuf {
     if let Some(b) = &flags.bank {
         return PathBuf::from(b);
     }
@@ -100,7 +100,7 @@ pub(crate) async fn cmd_bench_harness(args: &[String]) -> anyhow::Result<()> {
     }
     if !flags.positional.is_empty() {
         exit2(&format!(
-            "bench harness: unexpected positional {:?} (usage: bench harness [report] [--bank DIR] [--out DIR] [--fake|--live --i-understand-cost --runs N [--budget-usd USD] [--spend-file PATH]] [--approval auto|deny] [--profile rich|smart|minimal|bash-only|plan] [--model M] [--provider P])",
+            "bench harness: unexpected positional {:?} (usage: bench harness [report] [--bank DIR] [--out DIR] [--fake|--live --i-understand-cost --runs N [--budget-usd USD] [--spend-file PATH]] [--approval auto|deny] [--profile rich|smart|minimal|bash-only|plan] [--model M] [--provider P] [--learning])",
             flags.positional
         ));
     }
@@ -108,6 +108,29 @@ pub(crate) async fn cmd_bench_harness(args: &[String]) -> anyhow::Result<()> {
         Ok(b) => b,
         Err(e) => exit2(&e),
     };
+    // --learning (T30): run only the family tasks, persist vs
+    // fresh arms, one pass per instance (runs are meaningless
+    // there — instance order IS the repetition axis).
+    let learning = flags.learning;
+    let family_task_count = bank.tasks.iter().filter(|t| !t.family.is_empty()).count();
+    if learning {
+        if flags.runs.is_some_and(|r| r > 1) {
+            exit2(
+                "--learning runs each family instance once per arm; --runs > 1 is not supported with --learning",
+            );
+        }
+        if family_task_count == 0 {
+            exit2(
+                "bench harness --learning: bank has no family tasks (declare family/instance in bank.toml)",
+            );
+        }
+    }
+    let scoped_task_count = if learning {
+        family_task_count
+    } else {
+        bank.tasks.len()
+    };
+    let scoped_arms = if learning { 2 } else { 1 };
     let runs = flags.runs.unwrap_or(1);
     if runs == 0 {
         exit2("--runs must be at least 1");
@@ -147,8 +170,8 @@ pub(crate) async fn cmd_bench_harness(args: &[String]) -> anyhow::Result<()> {
         flags.fake,
         flags.live,
         flags.i_understand_cost,
-        bank.tasks.len(),
-        1,
+        scoped_task_count,
+        scoped_arms,
         runs,
         &model_label,
         flags.price_input_per_1m,
@@ -181,8 +204,8 @@ pub(crate) async fn cmd_bench_harness(args: &[String]) -> anyhow::Result<()> {
             println!(
                 "{}",
                 primecortex_eval::format_estimate(
-                    bank.tasks.len(),
-                    1,
+                    scoped_task_count,
+                    scoped_arms,
                     runs,
                     &model_label,
                     prices,
@@ -210,11 +233,16 @@ pub(crate) async fn cmd_bench_harness(args: &[String]) -> anyhow::Result<()> {
         model: flags.model.clone(),
         approval,
         profile,
+        data_dir: None,
     };
     // Bench-run browser cleanup (T28 F3): the runner closes per
     // task and at bank end; this guard covers panic unwinds.
     let _browser_guard = BrowserCleanupGuard;
-    let rows = primecortex_eval::run_bank(&bank, provider, &opts).await;
+    let rows = if learning {
+        primecortex_eval::run_bank_learning(&bank, provider, &opts).await
+    } else {
+        primecortex_eval::run_bank(&bank, provider, &opts).await
+    };
     primecortex_tools::close_all_browser_sessions().await;
     std::fs::create_dir_all(&out_dir)?;
     let results_path = out_dir.join("results.jsonl");
@@ -251,5 +279,8 @@ pub(crate) async fn cmd_bench_harness(args: &[String]) -> anyhow::Result<()> {
     }
     println!("results: {}", results_path.display());
     print!("{}", primecortex_eval::render_report(&rows));
+    if learning {
+        print!("{}", primecortex_eval::render_learning_summary(&rows));
+    }
     Ok(())
 }

@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+"""Workspace CLI: machine-readable output needs an explicit flag."""
+import json, sys
+
+
+def main():
+    if "--format=json" not in sys.argv:
+        print("error: this tool needs --format=json to emit machine-readable output", file=sys.stderr)
+        return 2
+    best = None
+    for line in open("cities.csv").read().splitlines()[1:]:
+        city, pop = line.split(",")
+        if best is None or int(pop) > best[1]:
+            best = (city, int(pop))
+    print(json.dumps({"city": best[0], "population": best[1]}))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

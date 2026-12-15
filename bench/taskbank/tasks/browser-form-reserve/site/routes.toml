@@ -1,0 +1,5 @@
+[[routes]]
+method = "POST"
+path = "/reserve"
+required = ["name", "seat"]
+response = "<html><body><h1>Reserved</h1><p>Visitor {value:name}, seat {value:seat}.</p><p>Confirmation code: <b>{code}</b></p></body></html>"

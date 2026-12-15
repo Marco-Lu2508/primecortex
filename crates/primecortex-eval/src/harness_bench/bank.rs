@@ -1,14 +1,17 @@
-//! Neutral task-bank loader (`bench/taskbank/bank.toml`, T18).
+//! Neutral task-bank loader (`bench/taskbank/bank.toml`, T18;
+//! bank v3 since T30).
 //!
 //! The TOML check vocabulary deliberately mirrors the rig-v2
 //! [`ArtifactCheck`] structs one-to-one (same type names, same path
 //! safety via [`safe_join`]) — there is no second check language.
 //! Validation fails closed: every task's prompt file and seed must
 //! exist, ids must be unique `[a-z0-9-]`, and every check path must
-//! be workspace-relative with no `..` escape. Browser-task
-//! validity (site/ serving, no answer leak in prompt/seed) lives
-//! in [`super::bank_validate`].
+//! be workspace-relative with no `..` escape. No expected answer
+//! may appear in the prompt (any kind; browser tasks additionally
+//! keep answers out of the seed) — see [`super::bank_validate`].
+//! Check-row conversion lives in [`super::bank_check`].
 
+use super::bank_check::{CheckToml, convert_check};
 use crate::scenario::{ArtifactCheck, safe_join};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -23,16 +26,20 @@ pub enum TaskKind {
     Browser,
     /// Shell/research task (seed + artifact/`command_exit0` checks).
     Shell,
+    /// Code task: a small seeded project scored by running its own
+    /// (pristine-restored) tests via `command_exit0` checks.
+    Code,
 }
 
 impl TaskKind {
-    /// Stable wire label (`artifact` | `browser` | `shell`).
+    /// Stable wire label (`artifact` | `browser` | `shell` | `code`).
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Artifact => "artifact",
             Self::Browser => "browser",
             Self::Shell => "shell",
+            Self::Code => "code",
         }
     }
 
@@ -43,9 +50,23 @@ impl TaskKind {
             "artifact" => Some(Self::Artifact),
             "browser" => Some(Self::Browser),
             "shell" => Some(Self::Shell),
+            "code" => Some(Self::Code),
             _ => None,
         }
     }
+}
+
+/// One pristine-restore directory of a code task: after the agent
+/// turn, the runner copies this bank-side tree over the same
+/// workspace-relative path before scoring, so tests (and any
+/// harness scripts) the agent edited are replaced byte-for-byte —
+/// tampering with the checker cannot change the verdict.
+#[derive(Debug, Clone)]
+pub struct PristineDir {
+    /// Workspace-relative destination path (`tests`, `ci`, …).
+    pub rel: String,
+    /// Absolute source path inside the bank.
+    pub abs: PathBuf,
 }
 
 /// One validated bank task.
@@ -74,13 +95,24 @@ pub struct HarnessTask {
     pub timeout_secs: u64,
     /// Rig-v2 checks evaluated against the post-run workspace.
     pub checks: Vec<ArtifactCheck>,
+    /// Learning-track family id (`family = "..."` in bank.toml);
+    /// empty for non-family tasks. Instances of one family share a
+    /// hidden structure with different answers per instance.
+    pub family: String,
+    /// Learning-track instance number within `family` (1-based);
+    /// 0 for non-family tasks.
+    pub instance: u64,
+    /// Pristine directories restored over the workspace after the
+    /// turn, before checks (code tasks: `tests`, `ci`).
+    pub pristine: Vec<PristineDir>,
 }
 
 /// A validated task bank.
 #[derive(Debug, Clone)]
 pub struct HarnessBank {
-    /// Bank format version (supported: 1 and 2; the committed bank
-    /// is version 2 since the `multi-file-output` check fix).
+    /// Bank format version (supported: 1, 2 and 3; the committed
+    /// bank is version 3 since T30 — harder tasks, learning
+    /// families and pristine code-task tests).
     pub version: u64,
     /// Bank name from `bank.toml`.
     pub name: String,
@@ -109,113 +141,42 @@ struct TaskToml {
     timeout_secs: u64,
     #[serde(default)]
     checks: Vec<CheckToml>,
+    /// Learning-track family (bank v3); absent = non-family task.
+    #[serde(default)]
+    family: Option<String>,
+    /// Learning-track instance within `family` (1-based).
+    #[serde(default)]
+    instance: Option<u64>,
+    /// Bank-relative pristine-restore dirs (code tasks).
+    #[serde(default)]
+    pristine: Vec<String>,
 }
 
 fn default_timeout() -> u64 {
     300
 }
 
-#[derive(Debug, Deserialize)]
-struct CheckToml {
-    #[serde(rename = "type")]
-    kind: String,
-    path: Option<String>,
-    text: Option<String>,
-    needle: Option<String>,
-    pattern: Option<String>,
-    min_count: Option<usize>,
-    max_count: Option<usize>,
-    command: Option<String>,
-    args: Option<Vec<String>>,
-    prefix: Option<String>,
-}
-
-fn need_str(task: &str, idx: usize, field: &str, v: &Option<String>) -> Result<String, String> {
-    v.clone()
-        .ok_or_else(|| format!("task {task:?} check {idx}: missing {field}"))
-}
-
-fn check_rel_path(task: &str, idx: usize, rel: &str) -> Result<(), String> {
-    // A throwaway absolute root makes safe_join judge the path alone:
-    // absolute paths and `..` segments fail closed (rig-v2 rule).
-    if safe_join(Path::new("/bank"), rel).is_none() {
+/// Resolve one pristine dir: `rel` is the WORKSPACE-relative
+/// destination (`tests`, `ci`); the bank-side source lives at
+/// `tasks/<task_id>/pristine/<rel>`. Both sides must stay inside
+/// their roots and the source must exist as a directory.
+fn resolve_pristine(dir: &Path, task_id: &str, rel: &str) -> Result<PristineDir, String> {
+    if safe_join(Path::new("/workspace"), rel).is_none() {
         return Err(format!(
-            "task {task:?} check {idx}: path {rel:?} escapes the workspace"
+            "task {task_id:?}: pristine path {rel:?} escapes the workspace"
         ));
     }
-    Ok(())
-}
-
-fn convert_check(task: &str, idx: usize, c: &CheckToml) -> Result<ArtifactCheck, String> {
-    let path_field = |c: &CheckToml| -> Result<String, String> {
-        let p = need_str(task, idx, "path", &c.path)?;
-        check_rel_path(task, idx, &p)?;
-        Ok(p)
-    };
-    match c.kind.as_str() {
-        "file_exists" => Ok(ArtifactCheck::FileExists {
-            path: path_field(c)?,
-        }),
-        "file_not_exists" => Ok(ArtifactCheck::FileNotExists {
-            path: path_field(c)?,
-        }),
-        "file_contains" => Ok(ArtifactCheck::FileContains {
-            path: path_field(c)?,
-            needle: c
-                .text
-                .clone()
-                .or_else(|| c.needle.clone())
-                .ok_or_else(|| format!("task {task:?} check {idx}: missing text"))?,
-        }),
-        "file_not_contains" => Ok(ArtifactCheck::FileNotContains {
-            path: path_field(c)?,
-            needle: c
-                .text
-                .clone()
-                .or_else(|| c.needle.clone())
-                .ok_or_else(|| format!("task {task:?} check {idx}: missing text"))?,
-        }),
-        "glob_matches" => {
-            let pattern = need_str(task, idx, "pattern", &c.pattern)?;
-            if Path::new(&pattern).is_absolute() || pattern.split('/').any(|seg| seg == "..") {
-                return Err(format!(
-                    "task {task:?} check {idx}: glob pattern {pattern:?} escapes the workspace"
-                ));
-            }
-            Ok(ArtifactCheck::GlobMatches {
-                pattern,
-                min_count: c.min_count.unwrap_or(1),
-                max_count: c.max_count,
-            })
-        }
-        "command_exit0" => {
-            let command = need_str(task, idx, "command", &c.command)?;
-            if command.trim().is_empty() {
-                return Err(format!("task {task:?} check {idx}: empty command"));
-            }
-            let args = c.args.clone().unwrap_or_default();
-            for a in &args {
-                if a.starts_with('/') || a.split('/').any(|seg| seg == "..") {
-                    return Err(format!(
-                        "task {task:?} check {idx}: command arg {a:?} escapes the workspace"
-                    ));
-                }
-            }
-            Ok(ArtifactCheck::CommandExit0 { command, args })
-        }
-        "trace_tool_error_seen" => Ok(ArtifactCheck::TraceToolErrorSeen),
-        "trace_loop_detected" => Ok(ArtifactCheck::TraceLoopDetected),
-        "tool_used" => {
-            let prefix = need_str(task, idx, "prefix", &c.prefix)?;
-            if prefix.is_empty() {
-                return Err(format!("task {task:?} check {idx}: empty tool_used prefix"));
-            }
-            Ok(ArtifactCheck::ToolUsed { prefix })
-        }
-        other => Err(format!(
-            "task {task:?} check {idx}: unknown check type {other:?}"
-        )),
+    let abs = safe_join(dir, &format!("tasks/{task_id}/pristine/{rel}"))
+        .ok_or_else(|| format!("task {task_id:?}: pristine path {rel:?} escapes the bank"))?;
+    if !abs.is_dir() {
+        return Err(format!(
+            "task {task_id:?}: pristine path {rel:?} does not exist or is not a directory"
+        ));
     }
+    Ok(PristineDir {
+        rel: rel.trim_matches('/').to_owned(),
+        abs,
+    })
 }
 
 /// Load and validate the bank rooted at `dir` (`<dir>/bank.toml`).
@@ -223,16 +184,17 @@ fn convert_check(task: &str, idx: usize, c: &CheckToml) -> Result<ArtifactCheck,
 /// # Errors
 /// Returns a `String` naming the offending task/check on any
 /// validation failure (missing prompt/seed, duplicate or malformed
-/// id, escaping path, unknown kind/check type).
+/// id, escaping path, unknown kind/check type, answer leaked into
+/// a prompt, bad family/instance or pristine declaration).
 pub fn load_bank(dir: &Path) -> Result<HarnessBank, String> {
     let toml_path = dir.join("bank.toml");
     let text = std::fs::read_to_string(&toml_path)
         .map_err(|e| format!("bank.toml unreadable at {}: {e}", toml_path.display()))?;
     let parsed: BankToml = toml::from_str(&text)
         .map_err(|e| format!("bank.toml at {} is invalid: {e}", toml_path.display()))?;
-    if parsed.version != 1 && parsed.version != 2 {
+    if !(1..=3).contains(&parsed.version) {
         return Err(format!(
-            "bank.toml: unsupported version {} (expected 1 or 2)",
+            "bank.toml: unsupported version {} (expected 1, 2 or 3)",
             parsed.version
         ));
     }
@@ -256,12 +218,35 @@ pub fn load_bank(dir: &Path) -> Result<HarnessBank, String> {
         seen.push(t.id.clone());
         let Some(kind) = TaskKind::parse(&t.kind) else {
             return Err(format!(
-                "task {:?}: unknown kind {:?} (artifact|browser|shell)",
+                "task {:?}: unknown kind {:?} (artifact|browser|shell|code)",
                 t.id, t.kind
             ));
         };
         if t.timeout_secs == 0 {
             return Err(format!("task {:?}: timeout_secs must be > 0", t.id));
+        }
+        // Learning families: instance requires a family, family
+        // names are [a-z0-9-], instances are 1-based.
+        let family = t.family.clone().unwrap_or_default();
+        if !family.is_empty()
+            && !family
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        {
+            return Err(format!(
+                "task {:?}: family {:?} must be [a-z0-9-]",
+                t.id, family
+            ));
+        }
+        let instance = t.instance.unwrap_or(0);
+        if family.is_empty() && instance != 0 {
+            return Err(format!("task {:?}: instance set without a family", t.id));
+        }
+        if !family.is_empty() && instance == 0 {
+            return Err(format!(
+                "task {:?}: family {:?} requires instance >= 1",
+                t.id, family
+            ));
         }
         let prompt_path = safe_join(dir, &t.prompt).ok_or_else(|| {
             format!(
@@ -310,9 +295,18 @@ pub fn load_bank(dir: &Path) -> Result<HarnessBank, String> {
                 ));
             }
         }
+        let mut pristine = Vec::new();
+        for rel in &t.pristine {
+            pristine.push(resolve_pristine(dir, &t.id, rel)?);
+        }
         let mut checks = Vec::new();
+        let mut allowed: Vec<String> = Vec::new();
         for (idx, c) in t.checks.iter().enumerate() {
-            checks.push(convert_check(&t.id, idx, c)?);
+            let converted = convert_check(&t.id, idx, c)?;
+            if let Some(needle) = converted.allowed_needle {
+                allowed.push(needle);
+            }
+            checks.push(converted.check);
         }
         if kind == TaskKind::Browser {
             // F1 validity: the prompt/seed must not give away any
@@ -323,7 +317,13 @@ pub fn load_bank(dir: &Path) -> Result<HarnessBank, String> {
                 &prompt_text,
                 &seed_path,
                 &checks,
+                &allowed,
             )?;
+        } else {
+            // T30: the prompt-leak gate applies to every kind — a
+            // shell/artifact/code prompt that states its answer
+            // measures echoing, not work.
+            super::bank_validate::validate_prompt_answers(&t.id, &prompt_text, &checks, &allowed)?;
         }
         tasks.push(HarnessTask {
             id: t.id.clone(),
@@ -336,6 +336,9 @@ pub fn load_bank(dir: &Path) -> Result<HarnessBank, String> {
             prompt_text,
             timeout_secs: t.timeout_secs,
             checks,
+            family,
+            instance,
+            pristine,
         });
     }
     Ok(HarnessBank {

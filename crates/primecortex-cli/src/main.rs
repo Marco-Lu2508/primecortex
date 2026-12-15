@@ -133,6 +133,10 @@ async fn main() -> anyhow::Result<()> {
         "bench" => {
             if args.first().map(String::as_str) == Some("harness") {
                 cmd_bench_harness(&args[1..]).await?;
+            } else if args.first().map(String::as_str) == Some("serve-fixtures") {
+                cmd_bench_serve_fixtures(&args[1..])?;
+            } else if args.first().map(String::as_str) == Some("score") {
+                cmd_bench_score(&args[1..])?;
             } else {
                 cmd_bench(args).await?;
             }
