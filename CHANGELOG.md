@@ -4,6 +4,46 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+CortexDB performance round 4 (T1H): fixed the multi-process
+contention deficit at its measured root — `Db::open` replay
+walked the whole 64 MiB preallocated zero tail per open
+(~50 ms × 4 serialized opens dominated the contention
+window), so replay/catch-up/hint scans now stop after one
+64 KiB zero window (strict scans remain for verify/repair
+validation) — plus an epoch fast path for catch-up (no
+manifest stat/clone when the COMMITSEQ epoch is unchanged),
+cached-handle bounded scans, unobserved-table pre-image
+skips, and `pwrite64` commits. Bulk 1M-put transactions no
+longer build a transaction overlay for put-only closures
+(lazy own index by op position; group overlay skipped when
+no writer is queued ahead, with follower closures waiting
+out unmaterialized generations). Final interleaved A/B vs
+integ `0b07365`, 9 samples/arm/row, load1 median 3.89
+(full table in `docs/BENCHMARKS.md`, section "CortexDB vs
+SQLite (T1H)"; raw samples in
+`bench/cortexdb-bench/results/ab-t1h-samples.jsonl`):
+
+| Workload | CortexDB (HEAD) | SQLite best | Ratio |
+| --- | --- | --- | --- |
+| 4-process contention (4 × 500 increments) | 0.0144 ms/op | 0.0355 ms/op | 2.47× faster (0b07365: 0.1521 ms/op) |
+| 1M puts in one transaction | 0.0009 ms/op | 0.0013 ms/op | 1.51× faster (0b07365: 0.0018 ms/op) |
+| Durable single-put (`Full`, 200 B / 20 KB) | 0.179 / 0.502 ms/op | 0.270 / 0.446 ms/op | 1.51× / 0.89× median, overlapping (syscall parity: 1 sync/commit, 20.5 KB vs SQLite 54.8 KB per op) |
+| Random point gets, 200 B / 2 KB / 20 KB | 0.0022 / 0.0029 / 0.0045 ms/op | 0.0040 / 0.0052 / 0.0095 ms/op | 1.78× / 1.81× / 2.09× |
+| FTS top-10 over 100k docs | 1.04 ms/query | 6.27 ms/query | 6.04× faster |
+
+The three median slowdowns the orchestrator flagged after
+T1G (Normal 2 KB, Full 20 B, point-get 20 B) do not
+reproduce at 15 interleaved samples/arm (0.96–1.00×,
+overlapping ranges). No on-disk format change: a database
+written by `0b07365` opens and reads byte-identically on
+the new code and vice versa (compat probe, both
+directions, identical scan checksum). New torture suite
+`contention8`: 8 processes × read-modify-write increments
+with one child killed -9 mid-run; recovery requires the
+final counter to equal the committed row count exactly.
+Public API additions: `segment::scan_frames_fast` and
+`segment::scan_frames_upto_file` (segment scan variants).
+
 CortexDB performance round 3 (T1G): bisected the T1F prefix-scan
 regression to the batched-scan commit and fixed it (single-pass
 scan assembly; frame-grouped batch materialization), cut bulk
