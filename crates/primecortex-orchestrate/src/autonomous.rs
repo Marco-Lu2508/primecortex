@@ -28,6 +28,7 @@ use primecortex_core::Agent;
 use primecortex_tools::ToolContext;
 use primecortex_types::Message;
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 /// Hard limits for one autonomous run. `None` on a field = unbounded
 /// for that dimension (the other dimensions still bind).
@@ -215,29 +216,36 @@ pub async fn run_autonomous(
             break;
         }
 
-        // One turn, bounded by the *remaining* time budget: a turn
-        // that outlives the budget is cut off and reported as a time
-        // limit stop, never left to hang the whole run.
-        let turn_fut = agent.run_turn(history, goal, ctx);
-        let turn_result = match budget.max_duration {
-            Some(max) => {
-                let remaining = max.saturating_sub(start.elapsed());
-                match tokio::time::timeout(remaining, turn_fut).await {
-                    Ok(res) => res,
-                    Err(_) => {
-                        stop = AutonomousStop::BudgetExhausted {
-                            dimension: "time",
-                            detail: format!(
-                                "time budget {}s exhausted during turn {} (turn timed out)",
-                                max.as_secs(),
-                                turn
-                            ),
-                        };
-                        break 'goals;
-                    }
-                }
+        // One turn on the caller's agent (the caller-owned-agent
+        // seam stays), bounded by the *remaining* time budget: a
+        // turn that outlives the budget is cut off and reported as
+        // a time limit stop, never left to hang the whole run. The
+        // race itself lives in the shared child-turn substrate.
+        let remaining = budget
+            .max_duration
+            .map(|max| max.saturating_sub(start.elapsed()));
+        let turn_result = crate::delegation::spawn_child_turn_on(
+            agent,
+            history,
+            goal,
+            ctx,
+            CancellationToken::new(),
+            remaining,
+        )
+        .await;
+        let turn_result = match turn_result {
+            crate::delegation::ChildTurnResult::Finished(result) => result,
+            crate::delegation::ChildTurnResult::TimedOut(_) => {
+                stop = AutonomousStop::BudgetExhausted {
+                    dimension: "time",
+                    detail: format!(
+                        "time budget {}s exhausted during turn {} (turn timed out)",
+                        budget.max_duration.map_or(0, |max| max.as_secs()),
+                        turn
+                    ),
+                };
+                break 'goals;
             }
-            None => turn_fut.await,
         };
         match turn_result {
             Ok(out) => {

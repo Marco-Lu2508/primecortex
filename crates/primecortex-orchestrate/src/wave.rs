@@ -20,10 +20,11 @@
 //! [`run_wave_with`] entry points keep their exact signatures (an
 //! internal no-op bus is used).
 
+use crate::delegation::{ChildTurnResult, spawn_child_turn};
 use crate::messaging::{BusMessage, INBOX_CAPACITY, MessageBus};
-use primecortex_core::{Agent, AgentConfig};
+use primecortex_core::AgentConfig;
 use primecortex_provider::Provider;
-use primecortex_tools::{ToolContext, ToolRegistry};
+use primecortex_tools::ToolRegistry;
 use primecortex_types::Message;
 use std::sync::Arc;
 use std::time::Duration;
@@ -335,14 +336,6 @@ async fn run_child(
     _bus: MessageBus,
 ) -> ChildOutcome {
     let label = task.label.clone();
-    // Code Mode gate (A3): inner codemode.execute calls run through
-    // the child's guardrails (fail-closed without an approver)
-    // instead of being refused by the tools crate outright.
-    let agent = Agent::new(provider, tools, cfg).with_codemode_gate(label.clone());
-    let ctx = ToolContext {
-        cwd,
-        session_id: label.clone(),
-    };
     let mut history: Vec<Message> = Vec::new();
     // Fold queued steering notes into history (turn-boundary delivery).
     for note in MessageBus::drain_now(&mut inbox) {
@@ -351,12 +344,21 @@ async fn run_child(
             note.from, note.text
         )));
     }
-    let run = agent.run_turn(&mut history, task.goal, &ctx);
-    // Race the turn against cancellation and (optionally) the timeout.
-    // `tokio::select!` drops the losing future on completion — the
-    // provider stream is simply abandoned, which is exactly the
-    // cooperative-cancel contract of this layer.
-    let outcome = run_child_race(run, &cancel, wave.per_child_timeout).await;
+    // One shared child-turn substrate: builds the gated child agent,
+    // hands it the wave-derived token (core honours it and reports
+    // `cancelled` outcomes), and races the per-child timeout.
+    let outcome = spawn_child_turn(
+        provider,
+        tools,
+        cfg,
+        cwd,
+        label.clone(),
+        task.goal,
+        &mut history,
+        cancel,
+        wave.per_child_timeout,
+    )
+    .await;
     // Late notes (queued mid-turn) are drained for accounting: the bus
     // log already records them; the child itself reports them honestly
     // in its summary when it completed, instead of pretending delivery.
@@ -370,68 +372,32 @@ async fn run_child(
         )
     };
     match outcome {
-        ChildRace::Finished(result) => match result {
-            Ok(out) if out.finished_cleanly => ChildOutcome {
-                label,
-                summary: format!("{}{late_note}", out.text),
-                status: ChildStatus::Completed,
-            },
-            Ok(out) => ChildOutcome {
-                label,
-                summary: out.text,
-                status: ChildStatus::Incomplete("turn ended without a clean stop".to_owned()),
-            },
-            Err(e) => ChildOutcome {
-                label,
-                summary: format!("error: {e}"),
-                status: ChildStatus::Failed(e.to_string()),
-            },
-        },
-        ChildRace::Cancelled => ChildOutcome {
+        ChildTurnResult::Finished(Ok(out)) if out.cancelled => ChildOutcome {
             label,
             summary: "cancelled".to_owned(),
             status: ChildStatus::Cancelled,
         },
-        ChildRace::TimedOut(timeout) => ChildOutcome {
+        ChildTurnResult::Finished(Ok(out)) if out.finished_cleanly => ChildOutcome {
+            label,
+            summary: format!("{}{late_note}", out.text),
+            status: ChildStatus::Completed,
+        },
+        ChildTurnResult::Finished(Ok(out)) => ChildOutcome {
+            label,
+            summary: out.text,
+            status: ChildStatus::Incomplete("turn ended without a clean stop".to_owned()),
+        },
+        ChildTurnResult::Finished(Err(e)) => ChildOutcome {
+            label,
+            summary: format!("error: {e}"),
+            status: ChildStatus::Failed(e.to_string()),
+        },
+        ChildTurnResult::TimedOut(timeout) => ChildOutcome {
             label,
             summary: format!("timed out after {} ms", timeout.as_millis()),
             status: ChildStatus::TimedOut {
                 timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             },
-        },
-    }
-}
-
-/// Result of racing one child turn against cancel/timeout.
-enum ChildRace<T> {
-    /// Turn finished (success or agent error).
-    Finished(T),
-    /// Wave token fired first.
-    Cancelled,
-    /// Per-child deadline fired first.
-    TimedOut(Duration),
-}
-
-/// Race `run` against `cancel` and an optional `timeout`.
-async fn run_child_race<F>(
-    run: F,
-    cancel: &CancellationToken,
-    timeout: Option<Duration>,
-) -> ChildRace<F::Output>
-where
-    F: std::future::Future,
-{
-    match timeout {
-        None => tokio::select! {
-            biased;
-            _ = cancel.cancelled() => ChildRace::Cancelled,
-            result = run => ChildRace::Finished(result),
-        },
-        Some(d) => tokio::select! {
-            biased;
-            _ = cancel.cancelled() => ChildRace::Cancelled,
-            _ = tokio::time::sleep(d) => ChildRace::TimedOut(d),
-            result = run => ChildRace::Finished(result),
         },
     }
 }

@@ -17,14 +17,15 @@
 //!   itself delegate only while `depth < max_depth`.
 
 use crate::catalog::{AgentEntry, catalog_entry, not_installed_error};
-use primecortex_core::AgentConfig;
+use primecortex_core::{Agent, AgentConfig, TurnOutcome};
 use primecortex_provider::Provider;
-use primecortex_tools::ToolRegistry;
-use primecortex_types::{PrimeCortexError, Result};
+use primecortex_tools::{ToolContext, ToolRegistry};
+use primecortex_types::{Message, PrimeCortexError, Result};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 /// Default delegation depth (the lead may hand off once).
@@ -57,6 +58,28 @@ impl DelegationStatus {
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
         }
+    }
+}
+
+impl From<&crate::wave::ChildStatus> for DelegationStatus {
+    /// The one status vocabulary: a wave child's terminal status
+    /// maps onto the delegation card status (anything not cleanly
+    /// completed or cancelled is a failure card).
+    fn from(status: &crate::wave::ChildStatus) -> Self {
+        match status {
+            crate::wave::ChildStatus::Completed => Self::Completed,
+            crate::wave::ChildStatus::Cancelled => Self::Cancelled,
+            crate::wave::ChildStatus::Incomplete(_)
+            | crate::wave::ChildStatus::Failed(_)
+            | crate::wave::ChildStatus::TimedOut { .. }
+            | crate::wave::ChildStatus::Panicked(_) => Self::Failed,
+        }
+    }
+}
+
+impl From<&crate::wave::ChildOutcome> for DelegationStatus {
+    fn from(outcome: &crate::wave::ChildOutcome) -> Self {
+        (&outcome.status).into()
     }
 }
 
@@ -188,6 +211,84 @@ fn now_ts() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
+/// Terminal result of one shared child turn (see
+/// [`spawn_child_turn`]).
+pub(crate) enum ChildTurnResult {
+    /// The turn finished. A cancelled turn surfaces here as
+    /// `Ok(outcome)` with `outcome.cancelled == true` (the core
+    /// loop honours the token and returns promptly); `Err` is the
+    /// agent/provider error, unchanged.
+    Finished(Result<TurnOutcome>),
+    /// The caller-supplied timeout fired; the turn future was
+    /// dropped at the deadline, as every per-mechanism race did
+    /// before consolidation. Carries the timeout that fired.
+    TimedOut(Duration),
+}
+
+/// Build the one child-agent shape every spawn mechanism uses:
+/// provider/tools/config plus the Code Mode gate stamped with the
+/// child's session id. Approver inheritance, cancellation-token
+/// propagation into nested subagents, and per-parent budgets stay
+/// core's job (`SubagentManager`/`SubagentApprovers` in
+/// `primecortex-core/src/subagent.rs`) — a child built here carries
+/// no approver of its own (fail-closed on gated tools), exactly as
+/// the wave/team/RLM builders did before consolidation.
+pub(crate) fn child_agent(
+    provider: Arc<dyn Provider>,
+    tools: Arc<ToolRegistry>,
+    cfg: AgentConfig,
+    session_id: &str,
+) -> Agent {
+    Agent::new(provider, tools, cfg).with_codemode_gate(session_id.to_owned())
+}
+
+/// Run one child turn on an already-built agent, under `cancel`
+/// and an optional `timeout`. This is the one place limits live:
+/// the token is handed to the core loop (which publishes it for
+/// nested subagents and reports `cancelled` outcomes), and the
+/// timeout races the turn future, dropping it at the deadline.
+pub(crate) async fn spawn_child_turn_on(
+    agent: &Agent,
+    history: &mut Vec<Message>,
+    goal: String,
+    ctx: &ToolContext,
+    cancel: CancellationToken,
+    timeout: Option<Duration>,
+) -> ChildTurnResult {
+    let run = agent.run_turn_cancellable(history, goal, ctx, cancel);
+    match timeout {
+        None => ChildTurnResult::Finished(run.await),
+        Some(d) => match tokio::time::timeout(d, run).await {
+            Ok(result) => ChildTurnResult::Finished(result),
+            Err(_) => ChildTurnResult::TimedOut(d),
+        },
+    }
+}
+
+/// Build a child agent (see [`child_agent`]) and run one turn on
+/// it under `cancel`/`timeout` (see [`spawn_child_turn_on`]).
+/// `history` is the child's in-progress conversation (callers that
+/// fold bus steers in, or keep persistent RLM history, pass theirs).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "child wiring (provider/tools/config/cwd/session/goal/history/token/timeout) — the spawn substrate every mechanism shares"
+)]
+pub(crate) async fn spawn_child_turn(
+    provider: Arc<dyn Provider>,
+    tools: Arc<ToolRegistry>,
+    cfg: AgentConfig,
+    cwd: String,
+    session_id: String,
+    goal: String,
+    history: &mut Vec<Message>,
+    cancel: CancellationToken,
+    timeout: Option<Duration>,
+) -> ChildTurnResult {
+    let agent = child_agent(provider, tools, cfg, &session_id);
+    let ctx = ToolContext { cwd, session_id };
+    spawn_child_turn_on(&agent, history, goal, &ctx, cancel, timeout).await
+}
+
 /// Everything a handoff needs (hub + catalog + self runtime).
 pub struct DelegationContext {
     /// Delegation registry.
@@ -313,15 +414,18 @@ async fn run_delegation(
                 Some(truncate(&o.summary, 8_000)),
                 None,
             ),
-            Some(o) => (
-                DelegationStatus::Failed,
-                None,
-                Some(format!(
-                    "worker {}: {}",
-                    o.status.kind(),
-                    truncate(&o.summary, 500)
-                )),
-            ),
+            Some(o) => {
+                let status = DelegationStatus::from(&o);
+                (
+                    status,
+                    None,
+                    Some(format!(
+                        "worker {}: {}",
+                        o.status.kind(),
+                        truncate(&o.summary, 500)
+                    )),
+                )
+            }
             None => (
                 DelegationStatus::Failed,
                 None,

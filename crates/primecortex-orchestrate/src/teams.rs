@@ -6,9 +6,9 @@
 //! unify their outputs into a single final answer.
 
 use crate::wave::{ChildOutcome, ChildTask, WaveConfig, run_wave_with};
-use primecortex_core::{Agent, AgentConfig};
+use primecortex_core::AgentConfig;
 use primecortex_provider::Provider;
-use primecortex_tools::{ToolContext, ToolRegistry};
+use primecortex_tools::ToolRegistry;
 use primecortex_types::{PrimeCortexError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -235,21 +235,35 @@ pub async fn run_team(
     );
 
     let synth_session_id = format!("team-{}-synth", team.name);
-    // Code Mode gate (A3): same policy surface as the wave members.
-    let synth_agent = Agent::new(provider, tools, cfg).with_codemode_gate(synth_session_id.clone());
-    let synth_ctx = ToolContext {
-        cwd: workdir,
-        session_id: synth_session_id,
-    };
+    // Synthesis runs on the same shared child-turn substrate as the
+    // members (gated agent, caller token honoured by the core loop).
     let mut synth_history = Vec::new();
-    let synth_out = synth_agent
-        .run_turn_cancellable(&mut synth_history, synth_prompt, &synth_ctx, cancel)
-        .await?;
+    let synth_text = match crate::delegation::spawn_child_turn(
+        provider,
+        tools,
+        cfg,
+        workdir,
+        synth_session_id,
+        synth_prompt,
+        &mut synth_history,
+        cancel,
+        None,
+    )
+    .await
+    {
+        crate::delegation::ChildTurnResult::Finished(Ok(out)) => out.text,
+        crate::delegation::ChildTurnResult::Finished(Err(e)) => return Err(e),
+        // No timeout is configured on this path; the arm stays
+        // honest instead of fabricating a synthesis.
+        crate::delegation::ChildTurnResult::TimedOut(_) => {
+            return Err(PrimeCortexError::Storage("team synthesis timed out".into()));
+        }
+    };
 
     Ok(TeamRunOutcome {
         team: team.name.clone(),
         member_outcomes,
-        synthesis: synth_out.text,
+        synthesis: synth_text,
     })
 }
 
