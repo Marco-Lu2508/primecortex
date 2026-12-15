@@ -122,7 +122,10 @@ fn smart_agent(provider: CapturingProvider) -> Agent {
         profile: HarnessProfile::Smart,
         ..AgentConfig::default()
     };
-    Agent::new(Arc::new(provider), Arc::new(reg), cfg)
+    // Approver attached: the fake browser.open is egress, so the
+    // second call in a turn hits the lethal-trifecta confirm path
+    // (first result stamps untrusted provenance) — allow it here.
+    Agent::new(Arc::new(provider), Arc::new(reg), cfg).with_approver(counting_approver(true).0)
 }
 
 fn search_round(id: &str, query: &str) -> Option<primecortex_provider::ToolCallRequest> {
@@ -322,7 +325,8 @@ async fn tool_search_budget_resets_after_a_non_search_call() {
             .filter(|t| *t == "browser.open")
             .count(),
         2,
-        "both browser.open calls must execute: {out:?}"
+        "both browser.open calls must execute: {out:?}; results: {:?}",
+        tool_results(&history)
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

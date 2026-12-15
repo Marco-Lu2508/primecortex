@@ -146,6 +146,13 @@ impl Agent {
         // the model never saw the activated tools (T28 F1).
         let mut defs = tool_defs;
         let mut defs_fingerprint = self.tools.definitions_fingerprint();
+        // tool_search budget (T28 F2): consecutive searches this
+        // turn (reset by any non-search call), plus the turn-start
+        // tool names so a budget refusal can name the tools the
+        // searches activated since turn start.
+        let mut consecutive_tool_searches: usize = 0;
+        let turn_initial_tool_names: Vec<String> =
+            defs.iter().map(|d| d.name.clone()).collect();
 
         for step in 0..self.cfg.guardrails.max_steps {
             if cancel.is_cancelled() {
@@ -270,7 +277,7 @@ impl Agent {
             // without sending ~100KB of raw base64 text or accumulating old frames.
             prune_old_tool_vision_urls(history);
             // Cached tool definitions (item 8): refreshed only when a
-            // deferred activation changed the hidden-deferred count
+            // deferred activation changed the definitions fingerprint
             // since the cache was built (`tool_search` mid-turn).
             let fingerprint = self.tools.definitions_fingerprint();
             if fingerprint != defs_fingerprint {
@@ -433,6 +440,11 @@ impl Agent {
                 let mut speculative_handles: Vec<Option<SpeculativeHandle>> = Vec::new();
                 let mut pre_hook_verdicts: Vec<Option<HookVerdict>> = Vec::new();
                 let mut stream_loop_counts = loop_counts.clone();
+                // tool_search budget mirror for the speculative
+                // gate below: seeded from the turn-level counter
+                // (Phase 1 recounts authoritatively after the
+                // stream), updated per streamed call.
+                let mut stream_consecutive_searches = consecutive_tool_searches;
                 let mut stream_provenance = provenance;
                 let mut stream_last_sig = last_call_sig.clone();
                 let mut stream_repeats = repeats;
@@ -494,6 +506,11 @@ impl Agent {
                                 name: c.name,
                                 arguments: c.arguments,
                             };
+                            if call.name == "tool_search" {
+                                stream_consecutive_searches += 1;
+                            } else {
+                                stream_consecutive_searches = 0;
+                            }
                             let mut spawned = None;
                             let mut cached_hook = None;
                             if speculative_open
@@ -525,6 +542,8 @@ impl Agent {
                                     })
                                 });
                                 if lc < LOOP_GUARD_NUDGE_AT
+                                    && (call.name != "tool_search"
+                                        || stream_consecutive_searches <= TOOL_SEARCH_BUDGET)
                                     && let Some(d) = def
                                     && let Some(caps) = caps
                                     && speculative_allowed(d, caps)
@@ -1062,8 +1081,13 @@ impl Agent {
                     paths_len: usize,
                 },
                 /// Loop-guard abort at this call: Phase 2 closes
-                /// this and every remaining call with the abort text.
-                Abort { call_idx: usize, count: usize },
+                /// this and every remaining call with `text`
+                /// (identical-call abort or tool_search budget).
+                Abort {
+                    call_idx: usize,
+                    count: usize,
+                    text: String,
+                },
                 /// Cancel observed in Phase 1 at this call: Phase 2
                 /// closes this and every remaining call cancelled.
                 CancelFrom { call_idx: usize },
@@ -1128,6 +1152,55 @@ impl Agent {
                 }
                 paths_from_json_value(&call.arguments, &ctx.cwd, &mut turn_touched_paths);
                 let paths_len = turn_touched_paths.len();
+                // tool_search budget (T28 F2): count CONSECUTIVE
+                // searches in call order (any non-search call resets;
+                // varying queries do NOT — the identical-args loop
+                // guard below cannot see a rotating-query search
+                // loop). Over the budget the search is refused with
+                // a result naming the tools earlier searches
+                // activated; at TOOL_SEARCH_ABORT_AT the turn aborts
+                // as a loop-guard stop with the budget abort text.
+                // Refused searches are not dispatched (speculative
+                // handles for them are aborted in Phase 2).
+                if call.name == "tool_search" {
+                    consecutive_tool_searches += 1;
+                } else {
+                    consecutive_tool_searches = 0;
+                }
+                if consecutive_tool_searches > TOOL_SEARCH_BUDGET {
+                    let activated: Vec<String> = defs
+                        .iter()
+                        .filter(|d| !turn_initial_tool_names.contains(&d.name))
+                        .map(|d| d.name.clone())
+                        .collect();
+                    if consecutive_tool_searches >= TOOL_SEARCH_ABORT_AT {
+                        prepared.push(Prepared::Abort {
+                            call_idx,
+                            count: consecutive_tool_searches,
+                            text: tool_search_budget_abort_text(
+                                consecutive_tool_searches,
+                                &activated,
+                            ),
+                        });
+                        break;
+                    }
+                    prepared.push(Prepared::Immediate {
+                        call_idx,
+                        content: serde_json::json!({
+                            "error": tool_search_budget_text(
+                                consecutive_tool_searches,
+                                &activated,
+                            )
+                        }),
+                        is_error: true,
+                        run_post: false,
+                        mark_recovered: false,
+                        nudged: true,
+                        loop_count: consecutive_tool_searches,
+                        paths_len,
+                    });
+                    continue;
+                }
                 let sig = (call.name.clone(), call.arguments.to_string());
                 if last_call_sig.as_ref() == Some(&sig) {
                     repeats += 1;
@@ -1186,6 +1259,7 @@ impl Agent {
                     prepared.push(Prepared::Abort {
                         call_idx,
                         count: loop_count,
+                        text: loop_guard_abort_text(&call.name, loop_count),
                     });
                     break;
                 }
@@ -1422,6 +1496,15 @@ impl Agent {
                         paths_len,
                     } => {
                         let call = &calls[*call_idx];
+                        // Immediate calls were never dispatched by
+                        // Phase 1; a speculative handle spawned during
+                        // streaming must not run detached (its result
+                        // is discarded) — abort it here.
+                        if let Some(h) =
+                            speculative_handles.get_mut(*call_idx).and_then(Option::take)
+                        {
+                            h.abort();
+                        }
                         if *nudged && let Some(observer) = &self.observer {
                             observer.on_loop_guard(&call.name, *loop_count);
                         }
@@ -1866,7 +1949,11 @@ impl Agent {
                         }
                         pidx += 1;
                     }
-                    Prepared::Abort { call_idx, count } => {
+                    Prepared::Abort {
+                        call_idx,
+                        count,
+                        text,
+                    } => {
                         for h in speculative_handles.into_iter().flatten() {
                             h.abort();
                         }
@@ -1874,7 +1961,7 @@ impl Agent {
                         if let Some(observer) = &self.observer {
                             observer.on_loop_guard(&call.name, *count);
                         }
-                        let abort_text = loop_guard_abort_text(&call.name, *count);
+                        let abort_text = text.clone();
                         for remaining in &calls[*call_idx..] {
                             history.push(Message {
                                 role: Role::Tool,

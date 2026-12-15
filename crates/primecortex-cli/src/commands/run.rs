@@ -198,7 +198,7 @@ pub(crate) fn print_turn(out: &primecortex_core::TurnOutcome) {
         println!("[quiet_stop: turn ended without text or tool calls — not counted as success]");
     }
     if out.loop_guard_stopped {
-        println!("[loop_guard: identical tool call repeated — turn aborted]");
+        println!("[loop_guard: repeated tool calls stopped the turn]");
     }
     if !out.tools_run.is_empty() {
         println!("[tools: {}]", out.tools_run.join(", "));

@@ -11,6 +11,17 @@ pub const LOOP_GUARD_NUDGE_AT: usize = 3;
 /// Loop-guard abort threshold: at the Nth identical call the turn
 /// aborts (`loop_guard_stopped`, `stop_reason() == "loop_guard"`).
 pub const LOOP_GUARD_ABORT_AT: usize = 5;
+/// Per-turn `tool_search` budget (T28 F2): this many CONSECUTIVE
+/// `tool_search` calls (no non-search call in between) may execute;
+/// further consecutive searches are refused with
+/// [`tool_search_budget_text`] naming the tools the earlier
+/// searches activated. Varying the query does not reset the count
+/// (the identical-arguments loop guard cannot see this shape).
+pub const TOOL_SEARCH_BUDGET: usize = 3;
+/// At this many consecutive `tool_search` calls the turn aborts
+/// (`loop_guard_stopped`) with [`tool_search_budget_abort_text`]:
+/// the model was told to call an activated tool and kept searching.
+pub const TOOL_SEARCH_ABORT_AT: usize = 6;
 /// Stall-detection thresholds (Masterplan 2.6), defined with the
 /// other guardrail policy in `guardrails.rs` and re-exported here
 /// next to the loop-guard thresholds they extend:
@@ -91,6 +102,59 @@ pub fn loop_guard_abort_text(tool: &str, count: usize) -> String {
          turn with identical arguments (limit {LOOP_GUARD_ABORT_AT}); \
          repeated identical calls were already nudged from call \
          {LOOP_GUARD_NUDGE_AT}. No further tool calls in this turn."
+    )
+}
+
+/// Activated-tool list fragment for the tool_search budget texts:
+/// the exact wire names to call now, or an honest fallback when no
+/// search this turn activated anything new.
+fn activated_names_fragment(activated: &[String]) -> String {
+    if activated.is_empty() {
+        "call a tool from your current tool list directly (not `tool_search`), \
+         or finish with a text answer"
+            .to_owned()
+    } else {
+        format!(
+            "call one of the tools your earlier searches activated — {} — now by \
+             its full name",
+            activated.join(", ")
+        )
+    }
+}
+
+/// Deterministic budget-refusal text fed to the model as the tool
+/// result for a `tool_search` call over the consecutive-search
+/// budget ([`TOOL_SEARCH_BUDGET`]): the call is NOT executed.
+#[must_use]
+pub fn tool_search_budget_text(count: usize, activated: &[String]) -> String {
+    format!(
+        "[tool_search budget] tool_search was already called {count} times in a row \
+         without calling another tool, so this search was not executed. Searching \
+         again will not help: {} in your next step. Do not call tool_search again \
+         until you have called one of them.",
+        activated_names_fragment(activated)
+    )
+}
+
+/// Deterministic budget-abort text recorded in the turn outcome and
+/// in the tool result that closes the aborted call
+/// ([`TOOL_SEARCH_ABORT_AT`] consecutive searches).
+#[must_use]
+pub fn tool_search_budget_abort_text(count: usize, activated: &[String]) -> String {
+    let tail = if activated.is_empty() {
+        "No tool was activated by those searches, so there is nothing left to search for."
+            .to_owned()
+    } else {
+        format!(
+            "Tools activated by those searches and never called: {}.",
+            activated.join(", ")
+        )
+    };
+    format!(
+        "[tool_search budget] aborting turn: tool_search was called {count} times \
+         in a row (budget {TOOL_SEARCH_BUDGET}, abort at {TOOL_SEARCH_ABORT_AT}); \
+         the budget refusal was already shown twice and the pattern continued. \
+         {tail} No further tool calls in this turn."
     )
 }
 
