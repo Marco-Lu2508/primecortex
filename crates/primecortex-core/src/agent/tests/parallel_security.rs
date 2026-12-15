@@ -488,3 +488,91 @@ async fn trifecta_off_and_unmixed_contexts_do_not_intervene() {
     assert_eq!(results.len(), 1);
     assert!(!results[0].0, "unmixed egress must run: {}", results[0].1);
 }
+
+/// Interactive/stateful fake (`shell.read` derives interactive+egress
+/// capabilities): tracks peak concurrency like `SleepyReadTool`.
+pub(super) struct InteractiveReadTool {
+    pub(super) log: SharedLog,
+    pub(super) inflight: SharedCount,
+    pub(super) max_inflight: SharedCount,
+}
+
+#[async_trait]
+impl primecortex_tools::Tool for InteractiveReadTool {
+    fn definition(&self) -> primecortex_types::ToolDefinition {
+        primecortex_types::ToolDefinition {
+            name: "shell.read".to_owned(),
+            description: "fake interactive read".to_owned(),
+            parameters: serde_json::json!({}),
+            requires_approval: false,
+            mutates: false,
+        }
+    }
+    async fn run(
+        &self,
+        _ctx: &ToolContext,
+        arguments: serde_json::Value,
+    ) -> Result<primecortex_types::ToolOutput> {
+        use std::sync::atomic::Ordering;
+        let tag = arguments
+            .get("tag")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?")
+            .to_owned();
+        let now = self.inflight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_inflight.fetch_max(now, Ordering::SeqCst);
+        self.log.lock().expect("log").push(format!("{tag}:start"));
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        self.log.lock().expect("log").push(format!("{tag}:end"));
+        self.inflight.fetch_sub(1, Ordering::SeqCst);
+        Ok(primecortex_types::ToolOutput::ok(
+            serde_json::json!({ "tag": tag }),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn interactive_batch_runs_serially_in_batch_order() {
+    // CORE-4 regression: Phase-2 parallel eligibility used only the
+    // definition flags, so two interactive `shell.read` calls raced
+    // via join_all and could misattribute live-session output.
+    // Capability-gated eligibility must keep them serial.
+    use std::sync::atomic::Ordering;
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let inflight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let max_inflight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(InteractiveReadTool {
+        log: Arc::clone(&log),
+        inflight: Arc::clone(&inflight),
+        max_inflight: Arc::clone(&max_inflight),
+    }));
+    let provider = batch_scripted(vec![
+        vec![
+            call_req("r1", "shell.read", serde_json::json!({ "tag": "a" })),
+            call_req("r2", "shell.read", serde_json::json!({ "tag": "b" })),
+        ],
+        vec![],
+    ]);
+    let agent = Agent::new(Arc::new(provider), Arc::new(reg), AgentConfig::default());
+    let ctx = ToolContext {
+        cwd: "/tmp".into(),
+        session_id: "s-core4".into(),
+    };
+    let mut history = Vec::new();
+    agent
+        .run_turn(&mut history, "read session twice", &ctx)
+        .await
+        .expect("turn");
+    assert_eq!(
+        max_inflight.load(Ordering::SeqCst),
+        1,
+        "interactive calls must never overlap"
+    );
+    let entries = log.lock().expect("log").clone();
+    assert_eq!(
+        entries,
+        vec!["a:start", "a:end", "b:start", "b:end"],
+        "serial batch order: {entries:?}"
+    );
+}

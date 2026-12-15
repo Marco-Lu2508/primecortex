@@ -144,6 +144,25 @@ async fn session_budget_spans_turns_and_blocks_the_second() {
 }
 
 #[tokio::test]
+async fn session_usage_folds_even_without_any_cap_configured() {
+    // CORE-11 regression: with no budget cap configured,
+    // `record_turn_usage` folded nothing and `session_usage()`
+    // stayed 0 forever. The ledger must always accumulate.
+    let (agent, _provider, _captured) = usage_agent(false, AgentConfig::default());
+    let mut history = Vec::new();
+    let out = agent
+        .run_turn(&mut history, "one", &ctx())
+        .await
+        .expect("turn");
+    assert!(out.finished_cleanly, "{out:?}");
+    assert_eq!(
+        agent.session_usage().total(),
+        150,
+        "uncapped ledger still records provider usage"
+    );
+}
+
+#[tokio::test]
 async fn max_output_tokens_and_reasoning_effort_reach_the_request() {
     let cfg = AgentConfig {
         max_output_tokens: Some(777),

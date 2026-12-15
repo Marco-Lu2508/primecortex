@@ -124,7 +124,10 @@ pub(crate) fn build_agent(
     let fallback_sync = Arc::clone(&sync_approver);
     let mut agent = Agent::new(provider, tools, agent_cfg)
         .with_subagents()
-        .with_sink(sink);
+        .with_sink(sink)
+        // CORE-18: `@url:` expansion works in every turn built here
+        // (run/repl), via the SSRF-guarded web.fetch-backed fetcher.
+        .with_url_fetcher(Arc::new(WebFetchUrlFetcher));
     if !headless_approvals {
         agent = agent.with_approver(sync_approver);
     }
@@ -245,9 +248,10 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
         std::process::exit(2);
     }
     let prompt = flags.positional.join("\n");
-    let prompt =
-        primecortex_core::expand_at_references(&prompt, &cwd(&flags), Some(&WebFetchUrlFetcher))
-            .await;
+    // CORE-19: do NOT pre-expand `@`-references here. `prepare_turn`
+    // expands exactly once (with the agent's fetcher, CORE-18);
+    // pre-expanding rescanned fetched/file content as new references
+    // and mangled the `[@file]` markers on the second pass.
     let dir = data_dir(&flags);
     let store = open_session_store(&dir)?;
     let provider = pick_provider_for_role(&flags, flags_role(&flags))?;

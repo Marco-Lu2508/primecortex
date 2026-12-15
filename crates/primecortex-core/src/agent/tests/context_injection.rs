@@ -3,6 +3,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 
+use primecortex_provider::fake::FakeProvider;
 use primecortex_tools::ToolContext;
 
 use super::super::*;
@@ -1237,4 +1238,69 @@ async fn oversized_reflection_budget_dropped_lesson_still_renders() {
         all_rows.iter().any(|r| r.kind == "lesson" && r.included),
         "lesson still renders from the intact dedicated budget: {all_rows:?}"
     );
+}
+
+#[tokio::test]
+async fn context_cache_evicts_oldest_beyond_cap() {
+    // CORE-17 regression: the per-session context cache inserted on
+    // every (session_id, cwd) and was only ever cleared wholesale —
+    // a long-lived agent across thousands of sessions retained
+    // every entry forever. Past the cap the oldest must evict.
+    let provider: Arc<dyn Provider> = Arc::new(FakeProvider::text_only("ok"));
+    let agent = Agent::new(provider, registry(), AgentConfig::default());
+    for i in 0..70 {
+        agent
+            .session_context(&format!("sess-evict-{i}"), "/tmp")
+            .await;
+    }
+    let guard = agent.context_cache.lock().expect("cache");
+    assert!(
+        guard.len() <= 64,
+        "cache must stay bounded, got {} entries",
+        guard.len()
+    );
+    assert!(
+        guard.contains_key(&("sess-evict-69".to_owned(), "/tmp".to_owned())),
+        "newest entry retained"
+    );
+    assert!(
+        !guard.contains_key(&("sess-evict-0".to_owned(), "/tmp".to_owned())),
+        "oldest entry evicted"
+    );
+}
+
+#[tokio::test]
+async fn agent_url_fetcher_expands_at_url_in_turn() {
+    // CORE-18 regression: `prepare_turn` always expanded with
+    // `fetcher: None`, so `@url:` dead-ended on every agent surface.
+    // With a fetcher attached it expands in-turn like `@file`.
+    struct FakeFetch;
+    #[async_trait::async_trait]
+    impl crate::context::UrlFetcher for FakeFetch {
+        async fn fetch_text(&self, url: &str) -> primecortex_types::Result<String> {
+            Ok(format!("fetched-body-for-{url}"))
+        }
+    }
+    let provider: Arc<dyn Provider> = Arc::new(FakeProvider::text_only("ok"));
+    let agent = Agent::new(provider, registry(), AgentConfig::default())
+        .with_url_fetcher(Arc::new(FakeFetch));
+    let ctx = ToolContext {
+        cwd: "/tmp".into(),
+        session_id: "s-urlfetch".into(),
+    };
+    let mut history = Vec::new();
+    agent
+        .run_turn(&mut history, "read @url:https://example.test/page", &ctx)
+        .await
+        .expect("turn");
+    let user_text = history
+        .iter()
+        .find(|m| m.role == Role::User)
+        .map(|m| m.plain_text())
+        .expect("user message");
+    assert!(
+        user_text.contains("fetched-body-for-https://example.test/page"),
+        "fetched content in user message: {user_text}"
+    );
+    assert!(!user_text.contains("unresolved"), "{user_text}");
 }

@@ -766,6 +766,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expansion_is_single_pass_fetched_content_is_data() {
+        // CORE-19: one expansion pass only — `@tokens` inside
+        // referenced file content stay verbatim data, and the
+        // `[@file]` marker itself is never rescanned/mangled.
+        let ws = temp_workspace("at-single-pass");
+        std::fs::write(ws.join("note.txt"), "line1\n@other.txt should-not-expand\nline3")
+            .expect("note");
+        std::fs::write(ws.join("other.txt"), "OTHER-CONTENT").expect("other");
+        let expanded =
+            expand_at_references("see @note.txt please", &ws.to_string_lossy(), None).await;
+        assert!(expanded.contains("[@note.txt]"), "{expanded}");
+        assert!(
+            expanded.contains("@other.txt should-not-expand"),
+            "file content is data, not a new reference source: {expanded}"
+        );
+        assert!(
+            !expanded.contains("OTHER-CONTENT"),
+            "nested reference must not expand in the same pass: {expanded}"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
     async fn huge_at_file_expansion_is_char_capped() {
         let ws = temp_workspace("at-huge");
         std::fs::write(ws.join("big.txt"), "y".repeat(500_000)).expect("big file");

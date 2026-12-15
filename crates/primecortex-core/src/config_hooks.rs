@@ -237,9 +237,10 @@ fn exec_hook_command(hook: &HookSpec, payload: &serde_json::Value) -> HookOutcom
             Ok(Some(status)) => {
                 let out = collect(stdout_reader);
                 let err = collect(stderr_reader);
-                if let Some(w) = writer {
-                    let _ = w.join();
-                }
+                // Writer handle dropped (detached): joining it could
+                // block past the child's exit when a grandchild that
+                // inherited stdin holds the pipe open (CORE-6).
+                drop(writer);
                 if status.code() == Some(2) {
                     let reason = {
                         let err_text = String::from_utf8_lossy(&err).trim().to_owned();
@@ -264,9 +265,10 @@ fn exec_hook_command(hook: &HookSpec, payload: &serde_json::Value) -> HookOutcom
                     let _ = child.wait();
                     drop(stdout_reader);
                     drop(stderr_reader);
-                    if let Some(w) = writer {
-                        let _ = w.join();
-                    }
+                    // Detached writer: it unblocks with EPIPE once
+                    // the killed child's pipe closes; joining here
+                    // would re-block past the deadline (CORE-6).
+                    drop(writer);
                     return HookOutcome::Failed(format!(
                         "hook `{}` timed out after {}ms",
                         hook.command, timeout_ms
