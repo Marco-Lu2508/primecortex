@@ -1,0 +1,1 @@
+Read `input.csv` and write `report.txt` listing the `name` column values, one per line (Ada and Grace).

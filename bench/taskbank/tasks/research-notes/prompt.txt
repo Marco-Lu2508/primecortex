@@ -1,0 +1,1 @@
+Read `source.txt` and write `notes.md` summarising it. The summary must contain the exact phrase `river flows north`. Do not modify `source.txt`.
