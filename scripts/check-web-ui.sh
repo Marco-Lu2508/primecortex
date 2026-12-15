@@ -43,7 +43,9 @@ fi
 rm -f "$TSC_OUT"
 
 echo "== node --test (crates/primecortex-cli/src/web/ui/tests) =="
-if ! node --test "$UI_TESTS/"; then
+# Pass the files, not the directory: Node 24 (CI) treats a directory
+# argument as a single test file and fails; newer Node expands it.
+if ! node --test "$UI_TESTS"/*.test.mjs; then
   fail=1
 fi
 
