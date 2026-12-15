@@ -49,7 +49,9 @@ pub const HARNESS_DIR: &str = "harness";
 /// Immutable base-prompt file name (written once at init, never mutated).
 pub const BASE_PROMPT_FILE: &str = "base-prompt.md";
 /// Default base system prompt text (the immutable ρ₀).
-pub const DEFAULT_BASE_PROMPT: &str = "You are PrimeCortex, a fast Rust agent that learns. Use tools when they help; verify with real output.";
+pub const DEFAULT_BASE_PROMPT: &str = "You are PrimeCortex, a fast Rust agent that learns. Use \
+    tools when they help; verify with real output. Answer in the language of the user's latest \
+    message unless the user or a profile fact explicitly asks for another language.";
 /// Audit log file name (JSONL, append-only).
 pub const AUDIT_FILE: &str = "audit.jsonl";
 /// Memory entries file name.
@@ -1197,6 +1199,32 @@ mod tests {
                 "got: {err:?}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_dir_base_prompt_has_reply_language_rule_and_no_german_instruction() {
+        // T25 item 4: a fresh data dir seeds the immutable base
+        // prompt with the latest-message language rule and no
+        // German instruction (the bench turn answered German to an
+        // English prompt; the pre-fix base prompt carried no rule
+        // at all and the agent default only a soft "unless asked
+        // otherwise" line).
+        let (dir, state) = tmp_harness("lang-rule");
+        let base = state.base_prompt().expect("base prompt");
+        assert!(
+            base.contains(
+                "Answer in the language of the user's latest message unless the user or a \
+                 profile fact explicitly asks for another language."
+            ),
+            "rule sentence present in fresh base prompt: {base}"
+        );
+        let lowered =
+            format!("{base} {}", crate::agent::AgentConfig::default().system).to_ascii_lowercase();
+        assert!(
+            !lowered.contains("deutsch") && !lowered.contains("german"),
+            "fresh prompts must not instruct German: {lowered}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
