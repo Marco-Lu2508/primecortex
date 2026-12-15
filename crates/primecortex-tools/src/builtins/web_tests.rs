@@ -708,10 +708,9 @@ fn port_policy_refuses_non_standard_ports_without_flag() {
 
 #[test]
 fn allowed_endpoint_matches_exact_host_and_port_only() {
-    let endpoint = AllowedEndpoint::from_url(
-        &parse_http_url("http://localhost:8080").expect("url"),
-    )
-    .expect("endpoint");
+    let endpoint =
+        AllowedEndpoint::from_url(&parse_http_url("http://localhost:8080").expect("url"))
+            .expect("endpoint");
     assert!(endpoint.allows(&parse_http_url("http://localhost:8080/search?q=x").expect("url")));
     assert!(endpoint.allows(&parse_http_url("http://LOCALHOST.:8080/").expect("url")));
     // Different port, different host spelling that merely resolves
@@ -744,10 +743,13 @@ async fn operator_endpoint_fetch_allows_private_port_exactly() {
     let err = fetch_capped_for_endpoint(&url, Duration::from_secs(5), 1_048_576, 5, false, None)
         .await
         .expect_err("private fixture port must be refused without allowance");
-    assert!(matches!(err, PrimeCortexError::PermissionDenied(_)), "got: {err:?}");
+    assert!(
+        matches!(err, PrimeCortexError::PermissionDenied(_)),
+        "got: {err:?}"
+    );
     // Allowance for a different port does not leak onto this URL.
     let wrong_port = AllowedEndpoint::from_url(
-        &parse_http_url(&format!("{base}").replace(
+        &parse_http_url(&base.replace(
             &loopback_port(&base).to_string(),
             &(loopback_port(&base) + 1).to_string(),
         ))
@@ -764,7 +766,10 @@ async fn operator_endpoint_fetch_allows_private_port_exactly() {
     )
     .await
     .expect_err("wrong-port allowance must not apply");
-    assert!(matches!(err, PrimeCortexError::PermissionDenied(_)), "got: {err:?}");
+    assert!(
+        matches!(err, PrimeCortexError::PermissionDenied(_)),
+        "got: {err:?}"
+    );
 }
 
 #[tokio::test]

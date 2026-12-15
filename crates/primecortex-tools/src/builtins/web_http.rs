@@ -75,8 +75,7 @@ impl AllowedEndpoint {
     pub(crate) fn allows(&self, url: &reqwest::Url) -> bool {
         match url.host_str() {
             Some(host) => {
-                normalize_host(host) == self.host
-                    && url.port_or_known_default() == Some(self.port)
+                normalize_host(host) == self.host && url.port_or_known_default() == Some(self.port)
             }
             None => false,
         }
@@ -228,13 +227,8 @@ async fn fetch_inner(
     allowed: Option<AllowedEndpoint>,
     resolver: Arc<dyn DnsResolver>,
 ) -> Result<HttpResponse> {
-    let endpoint_allows = |u: &reqwest::Url| {
-        allow_private
-            || allowed
-                .as_ref()
-                .map(|a| a.allows(u))
-                .unwrap_or(false)
-    };
+    let endpoint_allows =
+        |u: &reqwest::Url| allow_private || allowed.as_ref().map(|a| a.allows(u)).unwrap_or(false);
     let parsed = parse_http_url(url)?;
     guard_url(&parsed, endpoint_allows(&parsed))?;
 

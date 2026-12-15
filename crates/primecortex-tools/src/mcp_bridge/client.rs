@@ -451,7 +451,8 @@ impl McpClient {
             negotiated: self.negotiated.clone(),
             requested_mode: self.server.mode,
         };
-        let mut seen_exposed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut seen_exposed: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         for def in self.list_tools_raw().await? {
             let exposed_name = format!("mcp.{}.{}", self.server.name, def.name);
             // Duplicate exposed names from one server are a hard
@@ -471,8 +472,7 @@ impl McpClient {
                 });
             let description = framed_mcp_description(&self.server.name, &raw_description);
             let parameters = serde_json::Value::Object((*def.input_schema).clone());
-            let (requires_approval, mutates) =
-                annotation_flags(&def, self.server.trusted);
+            let (requires_approval, mutates) = annotation_flags(&def, self.server.trusted);
             match self.server.exposure_for(&def.name) {
                 Exposure::Direct => {
                     report.registered.push(exposed_name.clone());
@@ -972,7 +972,10 @@ pub fn framed_mcp_description(server_name: &str, raw: &str) -> String {
     let trimmed = raw.trim();
     let (capped, was_capped) = if trimmed.chars().count() > MAX_MCP_DESCRIPTION_CHARS {
         (
-            trimmed.chars().take(MAX_MCP_DESCRIPTION_CHARS).collect::<String>(),
+            trimmed
+                .chars()
+                .take(MAX_MCP_DESCRIPTION_CHARS)
+                .collect::<String>(),
             true,
         )
     } else {
@@ -1303,14 +1306,20 @@ mod probe_tests {
             def
         }
         // Trusted server + explicit read-only claim: free-running.
-        assert_eq!(annotation_flags(&def(Some(true), None), true), (false, false));
+        assert_eq!(
+            annotation_flags(&def(Some(true), None), true),
+            (false, false)
+        );
         assert_eq!(
             annotation_flags(&def(Some(true), Some(true)), true),
             (false, false)
         );
         // UNTRUSTED server + read-only claim: no free pass — mutating,
         // and approval-gated unless destructiveHint explicitly false.
-        assert_eq!(annotation_flags(&def(Some(true), None), false), (true, true));
+        assert_eq!(
+            annotation_flags(&def(Some(true), None), false),
+            (true, true)
+        );
         assert_eq!(
             annotation_flags(&def(Some(true), Some(false)), false),
             (false, true)
@@ -1353,7 +1362,15 @@ mod probe_tests {
         );
         let long = "x".repeat(5_000);
         let framed = framed_mcp_description("srv", &long);
-        assert!(framed.contains("[description truncated"), "got tail: {}", &framed[framed.len().saturating_sub(60)..]);
-        assert!(framed.chars().count() <= 1_200, "framed cap: {}", framed.chars().count());
+        assert!(
+            framed.contains("[description truncated"),
+            "got tail: {}",
+            &framed[framed.len().saturating_sub(60)..]
+        );
+        assert!(
+            framed.chars().count() <= 1_200,
+            "framed cap: {}",
+            framed.chars().count()
+        );
     }
 }

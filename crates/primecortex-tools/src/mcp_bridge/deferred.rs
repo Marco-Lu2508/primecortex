@@ -75,9 +75,7 @@ impl DeferredStore {
         // Poisoned lock: the inner maps/sets stay structurally
         // consistent (all mutations are single insert/extend steps),
         // so recover the guard instead of panicking in production.
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Hold back one tool definition (later registration replaces).
@@ -95,9 +93,7 @@ impl DeferredStore {
         if inner.entries.contains_key(&entry.exposed_name) {
             return false;
         }
-        inner
-            .entries
-            .insert(entry.exposed_name.clone(), entry);
+        inner.entries.insert(entry.exposed_name.clone(), entry);
         true
     }
 

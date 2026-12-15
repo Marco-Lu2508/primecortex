@@ -106,10 +106,7 @@ impl ToolRegistry {
     /// deferred tool already held under that name.
     pub fn try_register_deferred_shared(&self, tool: Arc<dyn Tool>) -> Result<()> {
         let name = tool.definition().name;
-        let mut guard = self
-            .deferred
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.deferred.write().unwrap_or_else(|e| e.into_inner());
         if guard.tools.contains_key(&name) || self.tools.contains_key(&name) {
             return Err(PrimeCortexError::InvalidInput(format!(
                 "tool registry: a tool named `{name}` is already registered (refusing silent replace)"

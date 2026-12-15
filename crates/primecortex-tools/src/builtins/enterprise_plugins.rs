@@ -2086,9 +2086,7 @@ fn b64_std(bytes: &[u8]) -> String {
 /// `http://127.0.0.1.evil.test` do not pass).
 pub(crate) fn validate_enterprise_base_url(plugin: &str, base: &str) -> Result<reqwest::Url> {
     let url = reqwest::Url::parse(base.trim()).map_err(|e| {
-        PrimeCortexError::InvalidInput(format!(
-            "{plugin}: invalid base_url {base:?}: {e}"
-        ))
+        PrimeCortexError::InvalidInput(format!("{plugin}: invalid base_url {base:?}: {e}"))
     })?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err(PrimeCortexError::InvalidInput(format!(

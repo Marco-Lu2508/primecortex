@@ -24,7 +24,7 @@ pub mod load_mcp;
 pub mod serve;
 
 pub use client::{
-    DeferredMcpTool, MRTR_MAX_ROUNDS, MAX_MCP_DESCRIPTION_CHARS, McpClient, McpTool,
+    DeferredMcpTool, MAX_MCP_DESCRIPTION_CHARS, MRTR_MAX_ROUNDS, McpClient, McpTool,
     NegotiatedProtocol, RegisterReport, ResolvedProtocolMode, annotation_flags,
     call_result_to_output, framed_mcp_description, list_tools_once, to_tool_definition,
     to_tool_definition_with_trust,
@@ -176,10 +176,7 @@ mod tests {
             .register_into(&mut registry)
             .await
             .expect_err("collision with existing mcp.fake.echo must error");
-        assert!(
-            err.to_string().contains("mcp.fake.echo"),
-            "got: {err}"
-        );
+        assert!(err.to_string().contains("mcp.fake.echo"), "got: {err}");
         // The pre-existing tool must not have been replaced.
         let ctx = ToolContext {
             cwd: "/tmp".into(),

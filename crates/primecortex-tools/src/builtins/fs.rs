@@ -187,22 +187,12 @@ impl Tool for ReadFileTool {
         let path = required_string(&arguments, "path")?;
         let req_offset = optional_usize(&arguments, "offset")?;
         let req_limit = optional_usize(&arguments, "limit")?;
-        if req_offset == Some(0) {
-            return Err(PrimeCortexError::InvalidInput(
-                "fs.read `offset` is 1-based and must be >= 1".to_owned(),
-            ));
-        }
-        if req_limit == Some(0) {
-            return Err(PrimeCortexError::InvalidInput(
-                "fs.read `limit` must be >= 1".to_owned(),
-            ));
-        }
         let full = resolve_confined(&ctx.cwd, &path)?;
         // Metadata size check before reading anything: oversized
         // files are refused without loading them into memory.
-        let meta = tokio::fs::metadata(&full).await.map_err(|e| {
-            PrimeCortexError::Tool(format!("fs.read {path}: {e}"))
-        })?;
+        let meta = tokio::fs::metadata(&full)
+            .await
+            .map_err(|e| PrimeCortexError::Tool(format!("fs.read {path}: {e}")))?;
         if !meta.is_file() {
             return Err(PrimeCortexError::Tool(format!(
                 "fs.read {path}: not a regular file"
@@ -214,6 +204,19 @@ impl Tool for ReadFileTool {
                  refusing to read it into memory",
                 meta.len()
             )));
+        }
+        // Offset/limit validation after the file checks, matching the
+        // historical error precedence (a missing file reports the
+        // missing-file error even with offset=0).
+        if req_offset == Some(0) {
+            return Err(PrimeCortexError::InvalidInput(
+                "fs.read `offset` is 1-based and must be >= 1".to_owned(),
+            ));
+        }
+        if req_limit == Some(0) {
+            return Err(PrimeCortexError::InvalidInput(
+                "fs.read `limit` must be >= 1".to_owned(),
+            ));
         }
         let start_line = req_offset.unwrap_or(1);
         let start_idx = start_line.saturating_sub(1);

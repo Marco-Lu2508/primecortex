@@ -1193,8 +1193,14 @@ mod tests {
             ("docProps/core.xml", b"<core/>".as_slice()),
         ]);
         let entries = read_zip_entries(&zip).expect("zip reads");
-        assert!(!entries.contains_key("word/document.xml"), "oversized member skipped");
-        assert_eq!(entries.get("docProps/core.xml").map(Vec::as_slice), Some(b"<core/>".as_slice()));
+        assert!(
+            !entries.contains_key("word/document.xml"),
+            "oversized member skipped"
+        );
+        assert_eq!(
+            entries.get("docProps/core.xml").map(Vec::as_slice),
+            Some(b"<core/>".as_slice())
+        );
 
         // Total cap across members: four 15 MiB members, only the
         // first three fit under the 48 MiB total.
@@ -1209,21 +1215,30 @@ mod tests {
         let entries = read_zip_entries(&zip).expect("zip reads");
         let total: usize = entries.values().map(Vec::len).sum();
         assert!(total <= MAX_ZIP_TOTAL_BYTES, "total {total} over cap");
-        assert_eq!(entries.len(), 3, "kept entries: {:?}", entries.keys().collect::<Vec<_>>());
+        assert_eq!(
+            entries.len(),
+            3,
+            "kept entries: {:?}",
+            entries.keys().collect::<Vec<_>>()
+        );
 
         // Helper-level: a small caller limit stops output at the cap.
-        let capped = inflate_pdf_stream(
-            &compress_to_vec_zlib(&vec![b'y'; 100_000], 6),
-            1_024,
+        let capped = inflate_pdf_stream(&compress_to_vec_zlib(&vec![b'y'; 100_000], 6), 1_024);
+        assert!(
+            capped.len() <= 1_024,
+            "bounded output, got {}",
+            capped.len()
         );
-        assert!(capped.len() <= 1_024, "bounded output, got {}", capped.len());
     }
 
     #[test]
     fn pdf_stream_inflate_is_bounded() {
         // A stream whose inflated text exceeds the per-stream cap is
         // truncated while inflating; extracted text stays bounded.
-        let inner = format!("BT /F1 12 Tf ({}) Tj ET", "z".repeat(MAX_PDF_STREAM_BYTES + 1_000));
+        let inner = format!(
+            "BT /F1 12 Tf ({}) Tj ET",
+            "z".repeat(MAX_PDF_STREAM_BYTES + 1_000)
+        );
         let compressed = compress_to_vec_zlib(inner.as_bytes(), 6);
         let mut pdf = b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode >>\nstream\n".to_vec();
         pdf.extend_from_slice(&compressed);

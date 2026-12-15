@@ -266,10 +266,7 @@ pub(crate) fn chromium_argv(binary: &str, port: u16, profile_dir: &Path) -> Vec<
     argv.push("--mute-audio".to_owned());
     argv.push(format!("--remote-debugging-port={port}"));
     argv.push("--remote-debugging-address=127.0.0.1".to_owned());
-    argv.push(format!(
-        "--user-data-dir={}",
-        profile_dir.to_string_lossy()
-    ));
+    argv.push(format!("--user-data-dir={}", profile_dir.to_string_lossy()));
     argv.push("about:blank".to_owned());
     argv
 }

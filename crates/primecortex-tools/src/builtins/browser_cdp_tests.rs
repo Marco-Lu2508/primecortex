@@ -225,9 +225,7 @@ fn euid_is_root_from_status_reads_effective_uid() {
         "Name:\tx\nUid:\t0\t0\t0\t0\n"
     )));
     // Real uid root-ish but effective non-root -> not root.
-    assert!(!euid_is_root_from_status(Some(
-        "Uid:\t0\t1000\t0\t0\n"
-    )));
+    assert!(!euid_is_root_from_status(Some("Uid:\t0\t1000\t0\t0\n")));
     assert!(!euid_is_root_from_status(Some(
         "Uid:\t1000\t1000\t1000\t1000\n"
     )));

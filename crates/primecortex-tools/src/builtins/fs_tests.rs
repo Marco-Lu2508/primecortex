@@ -260,7 +260,11 @@ async fn read_caps_single_huge_line_without_loading_it() {
         .await
         .expect("huge line read must succeed capped");
     let content = out.content["content"].as_str().expect("content");
-    assert!(content.len() <= MAX_READ_BYTES, "got {} bytes", content.len());
+    assert!(
+        content.len() <= MAX_READ_BYTES,
+        "got {} bytes",
+        content.len()
+    );
     assert_eq!(out.content["truncated"], serde_json::json!(true));
     assert_eq!(out.content["total_lines"], serde_json::json!(1));
     let _ = std::fs::remove_dir_all(&dir);
@@ -273,11 +277,7 @@ async fn grep_does_not_follow_symlink_out_of_workspace() {
     let outside = temp_cwd("grep-symlink-out");
     std::fs::write(outside.join("secret.txt"), "needle outside\n").expect("fixture");
     std::fs::write(dir.join("real.txt"), "needle inside\n").expect("fixture");
-    std::os::unix::fs::symlink(
-        outside.join("secret.txt"),
-        dir.join("link.txt"),
-    )
-    .expect("symlink");
+    std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("link.txt")).expect("symlink");
     let tool = GrepTool;
     let out = tool
         .run(&ctx(&dir), serde_json::json!({"pattern": "needle"}))

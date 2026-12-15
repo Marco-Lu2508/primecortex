@@ -339,8 +339,9 @@ impl Tool for CodeModeExecuteTool {
                             let gate = Arc::clone(gate);
                             let def_for_gate = def.clone();
                             let args_for_gate = args_json.clone();
-                            let verdict =
-                                rt.block_on(async move { gate.authorize(&def_for_gate, &args_for_gate).await });
+                            let verdict = rt.block_on(async move {
+                                gate.authorize(&def_for_gate, &args_for_gate).await
+                            });
                             if let GateVerdict::Deny(reason) = verdict {
                                 return Err(format!(
                                     "call gate denied inner call to `{name}`: {reason}"
@@ -434,9 +435,7 @@ pub fn register_codemode_tools(registry: &mut ToolRegistry) {
 pub fn register_codemode_tools_with_gate(registry: &mut ToolRegistry, gate: Arc<dyn CallGate>) {
     let shared = Arc::new(registry.clone());
     registry.register(Arc::new(CodeModeSearchTool::new(Arc::clone(&shared))));
-    registry.register(Arc::new(
-        CodeModeExecuteTool::new(shared).with_gate(gate),
-    ));
+    registry.register(Arc::new(CodeModeExecuteTool::new(shared).with_gate(gate)));
 }
 
 #[cfg(test)]
@@ -536,11 +535,7 @@ mod tests {
     struct AllowGate;
     #[async_trait]
     impl CallGate for AllowGate {
-        async fn authorize(
-            &self,
-            _def: &ToolDefinition,
-            _args: &serde_json::Value,
-        ) -> GateVerdict {
+        async fn authorize(&self, _def: &ToolDefinition, _args: &serde_json::Value) -> GateVerdict {
             GateVerdict::Allow
         }
     }
@@ -548,11 +543,7 @@ mod tests {
     struct DenyGate;
     #[async_trait]
     impl CallGate for DenyGate {
-        async fn authorize(
-            &self,
-            _def: &ToolDefinition,
-            _args: &serde_json::Value,
-        ) -> GateVerdict {
+        async fn authorize(&self, _def: &ToolDefinition, _args: &serde_json::Value) -> GateVerdict {
             GateVerdict::Deny("test policy denies".to_owned())
         }
     }
@@ -580,20 +571,14 @@ mod tests {
     }
 
     fn gate_test_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "pc-codemode-gate-{tag}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pc-codemode-gate-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         dir.canonicalize().expect("canonical")
     }
 
-    async fn exec_code(
-        reg: &ToolRegistry,
-        ctx: &ToolContext,
-        code: &str,
-    ) -> Result<ToolOutput> {
+    async fn exec_code(reg: &ToolRegistry, ctx: &ToolContext, code: &str) -> Result<ToolOutput> {
         reg.dispatch(
             ctx,
             &ToolCall {
@@ -647,7 +632,10 @@ mod tests {
         .await
         .expect("gate-allowed write must run");
         assert_eq!(out.content["tool_calls_made"], 1);
-        assert_eq!(std::fs::read_to_string(dir.join("x.txt")).expect("read"), "hi");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("x.txt")).expect("read"),
+            "hi"
+        );
 
         // Deny gate: even a read-only inner call is refused with reason.
         let mut reg2 = ToolRegistry::new();
@@ -656,10 +644,7 @@ mod tests {
         let err = exec_code(&reg2, &ctx, r#"invoke("fs.read", #{ path: "x.txt" })"#)
             .await
             .expect_err("deny gate must refuse");
-        assert!(
-            err.to_string().contains("test policy denies"),
-            "got: {err}"
-        );
+        assert!(err.to_string().contains("test policy denies"), "got: {err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -681,10 +666,7 @@ mod tests {
         )
         .await
         .expect_err("unactivated deferred tool must be unreachable");
-        assert!(
-            err.to_string().contains("not active"),
-            "got: {err}"
-        );
+        assert!(err.to_string().contains("not active"), "got: {err}");
         assert!(!dir.join("x.txt").exists());
         // After activation the same script runs (gate allows).
         assert!(reg.activate_deferred("fs.write"));
@@ -745,10 +727,7 @@ mod tests {
         let err = exec_code(&reg, &ctx, r#"invoke("test.slow", #{})"#)
             .await
             .expect_err("slow script must hit the wall-clock timeout");
-        assert!(
-            err.to_string().contains("timed out"),
-            "got: {err}"
-        );
+        assert!(err.to_string().contains("timed out"), "got: {err}");
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "timeout must bound the call, took {:?}",
