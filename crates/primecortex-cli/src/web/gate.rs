@@ -1,0 +1,295 @@
+//! Approval gating (3-stage tool approvals over the SSE/browser
+//! channel) and the bearer-token gate for `/api/*`.
+
+use super::routes::remote::device_credential;
+use super::*;
+
+/// 3-stage tool approval mode (composer safety selector).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalMode {
+    /// Ask before every gated (`requires_approval`) tool call.
+    Ask = 0,
+    /// Auto-approve local workspace edits/git/vault/canvas; still ask for shell, browser, network writes.
+    WorkspaceAuto = 1,
+    /// Auto-approve every tool call without pausing ("Uneingeschränkter Zugriff").
+    FullAuto = 2,
+}
+
+impl ApprovalMode {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::WorkspaceAuto => "workspace",
+            Self::FullAuto => "full_auto",
+        }
+    }
+
+    #[must_use]
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "workspace" | "workspace_auto" | "auto-edit" => Self::WorkspaceAuto,
+            "full_auto" | "full-auto" | "unrestricted" | "yolo" => Self::FullAuto,
+            _ => Self::Ask,
+        }
+    }
+
+    pub(crate) fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::WorkspaceAuto,
+            2 => Self::FullAuto,
+            _ => Self::Ask,
+        }
+    }
+
+    pub(crate) fn auto_approves(self, tool: &str) -> bool {
+        match self {
+            Self::Ask => false,
+            Self::FullAuto => true,
+            Self::WorkspaceAuto => {
+                tool.starts_with("fs.")
+                    || tool.starts_with("edit.")
+                    || tool.starts_with("git.")
+                    || tool.starts_with("vault.")
+                    || tool.starts_with("canvas.")
+                    || tool.starts_with("todo.")
+            }
+        }
+    }
+}
+
+/// Approval hub: gated-tool asks park here until the browser (or a
+/// test) answers via `POST /api/sessions/:id/approve`.
+#[derive(Default)]
+pub struct ApprovalHub {
+    pub(crate) pending: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    pub(crate) mode: std::sync::atomic::AtomicU8,
+}
+
+impl ApprovalHub {
+    /// Return the active approval mode.
+    #[must_use]
+    pub fn mode(&self) -> ApprovalMode {
+        ApprovalMode::from_u8(self.mode.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Update the active approval mode live.
+    pub fn set_mode(&self, mode: ApprovalMode) {
+        self.mode
+            .store(mode as u8, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Register a pending approval and return its id + receiver.
+    /// The responder is dropped (deny) when nobody answers.
+    pub(crate) fn register(&self, tool: &str) -> (String, oneshot::Receiver<bool>) {
+        let id = format!("{}-{}", tool, uuid::Uuid::new_v4());
+        let (tx, rx) = oneshot::channel();
+        // try_lock-free path: register() is called from the approver
+        // future which already holds no lock; blocking is fine here
+        // because the map is only ever held for insert/remove.
+        if let Ok(mut map) = self.pending.try_lock() {
+            map.insert(id.clone(), tx);
+        }
+        (id, rx)
+    }
+
+    /// Answer a pending approval. `false` when unknown/expired.
+    pub fn answer(&self, approval_id: &str, approved: bool) -> bool {
+        let sender = match self.pending.try_lock() {
+            Ok(mut map) => map.remove(approval_id),
+            Err(_) => None,
+        };
+        match sender {
+            Some(tx) => tx.send(approved).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Release any queued approvals immediately when the user switches to `FullAuto`.
+    pub fn approve_all_pending(&self) {
+        if let Ok(mut map) = self.pending.try_lock() {
+            for (_, tx) in map.drain() {
+                let _ = tx.send(true);
+            }
+        }
+    }
+}
+
+pub(crate) struct HubApprover {
+    pub(crate) hub: Arc<ApprovalHub>,
+    pub(crate) events: mpsc::Sender<TurnUiEvent>,
+}
+
+#[async_trait::async_trait]
+impl AsyncApprover for HubApprover {
+    async fn approve(&self, _session_id: &str, tool: &str, arguments: &serde_json::Value) -> bool {
+        if self.hub.mode().auto_approves(tool) {
+            return true;
+        }
+        let (id, rx) = self.hub.register(tool);
+        let _ = self
+            .events
+            .send(TurnUiEvent::ApprovalRequested {
+                approval_id: id,
+                tool: tool.to_owned(),
+                arguments: arguments.clone(),
+            })
+            .await;
+        rx.await.unwrap_or(false)
+    }
+}
+
+/// Token from `PRIMECORTEX_WEB_TOKEN` (empty = unset).
+#[must_use]
+pub fn web_token_from_env() -> Option<String> {
+    std::env::var(WEB_TOKEN_ENV)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+}
+
+/// Bearer-token gate for `/api/*` and `/v1/*`. Open when no token is
+/// configured (loopback containment is the documented posture);
+/// constant-time-ish compare is unnecessary for a local token but
+/// the check is exact-match on the full header value.
+pub(crate) async fn token_gate(
+    State(state): State<Arc<WebState>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    // A live paired-device credential also passes (second device
+    // steers/streams without the global token; pairing itself is
+    // token-gated when a token is set, loopback otherwise).
+    if let Some(cred) = device_credential(req.headers())
+        && state.remote.credential_valid(&cred).await
+    {
+        return next.run(req).await;
+    }
+    // Solo-First: when no auth method is configured, allow all requests.
+    if !state.auth.is_auth_required(state.token.as_deref()) {
+        return next.run(req).await;
+    }
+    // 1. Live WebSocket one-time ticket (minted from an already authenticated session)
+    if live::consume_live_ticket(&state, req.uri()) {
+        return next.run(req).await;
+    }
+    // 2. Bearer / X-PrimeCortex-Token / ?token= (if PRIMECORTEX_WEB_TOKEN is configured)
+    if let Some(expected) = state.token.as_deref()
+        && (token_matches(req.headers(), expected) || ws_query_token_matches(req.uri(), expected))
+    {
+        return next.run(req).await;
+    }
+    // 3. HttpOnly Session Cookie (`pc_session`) — critical for <img>/<video>/<audio>/SSE/WS
+    if state
+        .auth
+        .user_from_cookie_header(req.headers())
+        .await
+        .is_some()
+    {
+        return next.run(req).await;
+    }
+    // 4. Optional Trusted-Reverse-Proxy SSO Header (only if explicitly configured + peer IP in CIDR)
+    let peer_ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    if state
+        .auth
+        .user_from_trusted_proxy(req.headers(), peer_ip)
+        .is_some()
+    {
+        return next.run(req).await;
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(serde_json::json!({
+            "error": "unauthorized: please sign in via /api/auth/login, OIDC SSO, or Bearer/X-PrimeCortex-Token"
+        })),
+    )
+        .into_response()
+}
+
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub(crate) fn token_matches(headers: &HeaderMap, expected: &str) -> bool {
+    let bearer_ok = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.strip_prefix("Bearer ")
+                .is_some_and(|t| constant_time_eq(t.trim().as_bytes(), expected.as_bytes()))
+        });
+    let header_ok = headers
+        .get("x-primecortex-token")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| constant_time_eq(v.trim().as_bytes(), expected.as_bytes()));
+    bearer_ok || header_ok
+}
+
+/// Browser WebSocket APIs cannot send custom Authorization headers, so allow
+/// `?token=<token>` query param strictly on WebSocket upgrade routes.
+pub(crate) fn ws_query_token_matches(uri: &axum::http::Uri, expected: &str) -> bool {
+    (uri.path().starts_with("/api/terminal/ws/")
+        || uri.path().starts_with("/api/browser/ws/")
+        || uri.path() == "/api/live/ws")
+        && uri.query().is_some_and(|q| {
+            q.split('&').any(|pair| {
+                pair.strip_prefix("token=")
+                    .is_some_and(|t| constant_time_eq(t.trim().as_bytes(), expected.as_bytes()))
+            })
+        })
+}
+
+/// Prevent Cross-Site WebSocket Hijacking (CSWSH): whenever a browser sends an
+/// `Origin` header on a WebSocket upgrade, its `host[:port]` authority MUST
+/// match the request's `Host` header (fail-closed -> 403 Forbidden).
+pub(crate) fn validate_ws_origin(
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let Some(origin_val) = headers.get(header::ORIGIN) else {
+        return Ok(());
+    };
+    let origin_str = origin_val.to_str().map_err(|_| {
+        err_json(
+            StatusCode::FORBIDDEN,
+            "forbidden: invalid WebSocket Origin header",
+        )
+    })?;
+    let host_str = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            err_json(
+                StatusCode::FORBIDDEN,
+                "forbidden: missing Host header for cross-origin check",
+            )
+        })?;
+    let origin_authority = origin_str
+        .strip_prefix("http://")
+        .or_else(|| origin_str.strip_prefix("https://"))
+        .and_then(|rest| rest.split('/').next())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            err_json(
+                StatusCode::FORBIDDEN,
+                "forbidden: untrusted WebSocket Origin",
+            )
+        })?;
+    if !origin_authority.eq_ignore_ascii_case(host_str) {
+        return Err(err_json(
+            StatusCode::FORBIDDEN,
+            "forbidden: WebSocket Origin does not match Host (CSWSH blocked)",
+        ));
+    }
+    Ok(())
+}

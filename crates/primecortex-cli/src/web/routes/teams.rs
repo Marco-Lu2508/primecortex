@@ -1,0 +1,196 @@
+//! Multi-container team collaboration and shared knowledge sync
+//! handlers.
+
+use super::*;
+
+// ---------------------------------------------------------------------------
+// Multi-Container Team Collaboration & Shared Knowledge Sync API
+// ---------------------------------------------------------------------------
+
+pub(crate) fn get_team_store(
+    state: &WebState,
+) -> Result<Arc<primecortex_vault::TeamSyncStore>, (StatusCode, Json<serde_json::Value>)> {
+    if let Some(ref ts) = state.team_sync {
+        return Ok(Arc::clone(ts));
+    }
+    let dir = state
+        .data_dir
+        .clone()
+        .ok_or_else(|| err_json(StatusCode::BAD_REQUEST, "team sync requires data_dir"))?;
+    let vault = primecortex_vault::SharedVault::open(dir.join("vault"), "local").ok();
+    primecortex_vault::TeamSyncStore::open(&dir, vault)
+        .map(Arc::new)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
+}
+
+pub(crate) async fn team_status_handler(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let ts = get_team_store(&state)?;
+    let status = ts.status();
+    let recent = ts.list_since(0, 30);
+    Ok(Json(serde_json::json!({
+        "status": status,
+        "entries": recent,
+    })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct TeamConfigBody {
+    pub(crate) author: Option<String>,
+    pub(crate) node_id: Option<String>,
+    pub(crate) hub_url: Option<String>,
+    pub(crate) peers: Option<Vec<String>>,
+    pub(crate) token: Option<String>,
+    pub(crate) auto_sync: Option<bool>,
+}
+
+pub(crate) async fn team_config_handler(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<TeamConfigBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let ts = get_team_store(&state)?;
+    let status = ts
+        .update_config(
+            body.author,
+            body.node_id,
+            body.hub_url,
+            body.peers,
+            body.token,
+            body.auto_sync,
+        )
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "status": status })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct TeamSinceQuery {
+    #[serde(default)]
+    pub(crate) since: i64,
+    #[serde(default)]
+    pub(crate) limit: Option<usize>,
+}
+
+pub(crate) fn check_team_auth(
+    ts: &primecortex_vault::TeamSyncStore,
+    headers: &axum::http::HeaderMap,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let presented = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| {
+            s.strip_prefix("Bearer ")
+                .or_else(|| s.strip_prefix("bearer "))
+        })
+        .map(str::trim);
+    if ts.verify_token(presented) {
+        Ok(())
+    } else {
+        Err(err_json(
+            StatusCode::UNAUTHORIZED,
+            "invalid or missing team sync bearer token",
+        ))
+    }
+}
+
+pub(crate) async fn team_knowledge_get_handler(
+    State(state): State<Arc<WebState>>,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<TeamSinceQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let ts = get_team_store(&state)?;
+    check_team_auth(&ts, &headers)?;
+    let entries = ts.list_since(q.since, q.limit.unwrap_or(100));
+    Ok(Json(serde_json::json!({ "entries": entries })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct TeamKnowledgePostBody {
+    #[serde(default)]
+    pub(crate) entries: Option<Vec<primecortex_vault::TeamKnowledgeEntry>>,
+    #[serde(default)]
+    pub(crate) title: Option<String>,
+    #[serde(default)]
+    pub(crate) topic: Option<String>,
+    #[serde(default)]
+    pub(crate) body: Option<String>,
+    #[serde(default)]
+    pub(crate) tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub(crate) author: Option<String>,
+}
+
+pub(crate) async fn team_knowledge_post_handler(
+    State(state): State<Arc<WebState>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<TeamKnowledgePostBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let ts = get_team_store(&state)?;
+    check_team_auth(&ts, &headers)?;
+    let my_node = ts.status().node_id;
+    let accepted = if let Some(batch) = req.entries {
+        ts.ingest_entries(&batch)
+            .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?
+    } else if let (Some(title), Some(body)) = (req.title, req.body) {
+        let entry = ts
+            .publish_local(
+                &title,
+                req.topic.as_deref().unwrap_or("infra"),
+                &body,
+                req.tags.unwrap_or_default(),
+                req.author.as_deref(),
+            )
+            .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+        vec![entry]
+    } else {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            "provide either `entries` array or `title` + `body`",
+        ));
+    };
+    // Proactively notify local user in Inbox when a teammate on another node shared something new!
+    for item in &accepted {
+        if item.node_id != my_node {
+            let _ = state.inbox.push(
+                format!("[Team · {}] {}", item.author, item.title),
+                item.body.chars().take(240).collect::<String>(),
+                "info",
+                "team",
+                Some(format!("Zeige Details zur Team-Notiz '{}'", item.title)),
+                None,
+            );
+        }
+    }
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "accepted": accepted.len(),
+        "entries": accepted,
+    })))
+}
+
+pub(crate) async fn team_sync_now_handler(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let ts = get_team_store(&state)?;
+    let report = ts.sync_with_peers().await;
+    Ok(Json(serde_json::json!({ "ok": true, "report": report })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct TeamSearchQuery {
+    #[serde(default)]
+    pub(crate) q: String,
+    #[serde(default)]
+    pub(crate) topic: Option<String>,
+    #[serde(default)]
+    pub(crate) limit: Option<usize>,
+}
+
+pub(crate) async fn team_search_handler(
+    State(state): State<Arc<WebState>>,
+    Query(q): Query<TeamSearchQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let ts = get_team_store(&state)?;
+    let entries = ts.search(&q.q, q.topic.as_deref(), q.limit.unwrap_or(20));
+    Ok(Json(serde_json::json!({ "entries": entries })))
+}

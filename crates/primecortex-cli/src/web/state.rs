@@ -1,0 +1,557 @@
+//! Shared web server state: `WebState`, live turn streams, remote
+//! device pairing hub, and delegation-depth configuration.
+
+use super::*;
+
+/// Replayable broadcast handle for a detached background agent turn so closing the browser
+/// never interrupts execution and reopening re-attaches to the live SSE stream seamlessly.
+pub struct LiveTurnStream {
+    pub(crate) replay: std::sync::Mutex<Vec<String>>,
+    pub(crate) tx: tokio::sync::broadcast::Sender<String>,
+    pub(crate) finished: std::sync::atomic::AtomicBool,
+}
+
+impl LiveTurnStream {
+    pub(crate) fn new() -> Arc<Self> {
+        let (tx, _) = tokio::sync::broadcast::channel(512);
+        Arc::new(Self {
+            replay: std::sync::Mutex::new(Vec::new()),
+            tx,
+            finished: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn push_frame(&self, frame: String) {
+        if let Ok(mut buf) = self.replay.lock()
+            && buf.len() < 4000
+        {
+            buf.push(frame.clone());
+        }
+        let _ = self.tx.send(frame);
+    }
+
+    pub(crate) fn finish(&self) {
+        self.finished
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.finished.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn receiver_count(&self) -> usize {
+        self.tx.receiver_count()
+    }
+}
+
+/// Hard cap on one chat turn inside the web server (seconds — 1 hour so long multi-step
+/// browser/coding tasks never cut off mid-run; users can stop any turn live).
+pub(crate) const TURN_TIMEOUT_SECS: u64 = 3600;
+
+/// Env var for the delegation depth cap (`1..=8`, default 1).
+pub const WEB_DELEGATION_DEPTH_ENV: &str = "PRIMECORTEX_WEB_DELEGATION_DEPTH";
+
+/// Delegation depth from env (clamped 1..=8; default 1).
+#[must_use]
+pub fn delegation_depth_from_env() -> u8 {
+    let parsed = std::env::var(WEB_DELEGATION_DEPTH_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u8>().ok())
+        .unwrap_or(primecortex_orchestrate::DEFAULT_DELEGATION_DEPTH);
+    primecortex_orchestrate::DelegationContext::clamp_depth(parsed)
+}
+
+// ---------------------------------------------------------------------------
+// Remote control (local variant, wave 6.6): paired devices over SSE
+// ---------------------------------------------------------------------------
+
+/// One paired remote device (second tab / phone on loopback).
+/// Pairing is by a one-time code shown in the primary browser;
+/// the device then holds a long-lived credential that can be
+/// revoked server-side. There is no cloud and no discovery:
+/// everything is loopback/token.
+#[derive(Debug, Clone)]
+pub struct RemoteDevice {
+    /// Stable device id.
+    pub id: String,
+    /// Human label (user-supplied at pairing, defaulted).
+    pub label: String,
+    /// Long-lived device credential (shown once at pairing).
+    pub credential: String,
+    /// Unix seconds when paired.
+    pub paired_at: i64,
+    /// Whether this device may send steer messages (paired = true;
+    /// the primary browser session is always allowed).
+    pub can_steer: bool,
+}
+
+/// Registry of paired devices + live SSE subscribers per session.
+#[derive(Default)]
+pub struct RemoteHub {
+    pub(crate) devices: Mutex<HashMap<String, RemoteDevice>>,
+    /// Live transcript subscribers: session id -> sender clones.
+    pub(crate) subscribers: Mutex<HashMap<SessionId, Vec<mpsc::Sender<TurnUiEvent>>>>,
+    /// Steer inbox per session: messages queued for the running
+    /// turn (consumed at the next step boundary by the runner
+    /// wrapper; when no turn runs they persist as the next prompt).
+    pub(crate) steer_inbox: Mutex<HashMap<SessionId, Vec<SteerMessage>>>,
+    /// Active mid-turn steering queues per running session.
+    pub(crate) live_queues:
+        Mutex<HashMap<SessionId, Arc<std::sync::Mutex<std::collections::VecDeque<String>>>>>,
+    /// Active cancellation tokens per running session (for `POST /api/sessions/{id}/cancel`).
+    pub(crate) cancel_tokens: Mutex<HashMap<SessionId, tokio_util::sync::CancellationToken>>,
+}
+
+/// One steer message from a paired device (or the primary tab).
+#[derive(Debug, Clone)]
+pub struct SteerMessage {
+    /// Sending device label (or `browser` for the primary tab).
+    pub from: String,
+    /// Message text.
+    pub text: String,
+    /// Unix seconds when sent.
+    pub at: i64,
+}
+
+impl RemoteHub {
+    /// New empty hub.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Generate a fresh one-time pairing code (6 digits, shown in
+    /// the primary browser; the second device enters it once).
+    #[must_use]
+    pub fn new_pairing_code() -> String {
+        let n = uuid::Uuid::new_v4().as_u128() % 1_000_000;
+        format!("{n:06}")
+    }
+
+    /// Pair a device with a one-time code. The caller (primary
+    /// browser flow) must have shown the code first; this function
+    /// only records the pairing once the code matches the pending
+    /// code registered via [`Self::begin_pairing`].
+    pub async fn pair(&self, pending_code: &str, label: Option<String>) -> Option<RemoteDevice> {
+        // Code check happens in the handler (single pending code);
+        // here we only mint the credential + record.
+        let _ = pending_code;
+        let device = RemoteDevice {
+            id: format!("dev-{}", uuid::Uuid::new_v4()),
+            label: label
+                .filter(|l| !l.trim().is_empty())
+                .unwrap_or_else(|| "remote device".to_owned()),
+            credential: format!("pcdev-{}", uuid::Uuid::new_v4()),
+            paired_at: chrono::Utc::now().timestamp(),
+            can_steer: true,
+        };
+        self.devices
+            .lock()
+            .await
+            .insert(device.id.clone(), device.clone());
+        Some(device)
+    }
+
+    /// All paired devices (credentials redacted for listing).
+    pub async fn list(&self) -> Vec<serde_json::Value> {
+        let map = self.devices.lock().await;
+        map.values()
+            .map(|d| {
+                serde_json::json!({
+                    "id": d.id,
+                    "label": d.label,
+                    "paired_at": d.paired_at,
+                    "can_steer": d.can_steer,
+                    "credential": "[hidden — shown once at pairing]",
+                })
+            })
+            .collect()
+    }
+
+    /// Revoke a device (credential stops working immediately).
+    pub async fn revoke(&self, id: &str) -> bool {
+        self.devices.lock().await.remove(id).is_some()
+    }
+
+    /// Whether `credential` belongs to a live paired device.
+    pub async fn credential_valid(&self, credential: &str) -> bool {
+        let map = self.devices.lock().await;
+        map.values().any(|d| d.credential == credential)
+    }
+
+    /// Subscribe to live transcript events of one session.
+    pub async fn subscribe(&self, session_id: SessionId, tx: mpsc::Sender<TurnUiEvent>) {
+        self.subscribers
+            .lock()
+            .await
+            .entry(session_id)
+            .or_default()
+            .push(tx);
+    }
+
+    /// Non-blocking fan-out for synchronous observer callbacks
+    /// (called from the agent loop; never awaits): try_lock the
+    /// subscriber map and try_send to each live channel.
+    pub fn broadcast_blocking(&self, session_id: SessionId, event: TurnUiEvent) {
+        if let Ok(mut map) = self.subscribers.try_lock()
+            && let Some(senders) = map.get_mut(&session_id)
+        {
+            senders.retain(|tx| tx.try_send(event.clone()).is_ok());
+        }
+    }
+
+    /// Fan one event out to all live subscribers of a session
+    /// (best-effort: full/dead channels are dropped).
+    pub async fn broadcast(&self, session_id: SessionId, event: TurnUiEvent) {
+        let mut map = self.subscribers.lock().await;
+        if let Some(senders) = map.get_mut(&session_id) {
+            senders.retain(|tx| tx.try_send(event.clone()).is_ok());
+        }
+    }
+
+    /// Queue a steer message for a session.
+    pub async fn queue_steer(&self, session_id: SessionId, msg: SteerMessage) {
+        self.steer_inbox
+            .lock()
+            .await
+            .entry(session_id)
+            .or_default()
+            .push(msg);
+    }
+
+    /// Drain queued steer messages for a session.
+    pub async fn drain_steer(&self, session_id: SessionId) -> Vec<SteerMessage> {
+        self.steer_inbox
+            .lock()
+            .await
+            .remove(&session_id)
+            .unwrap_or_default()
+    }
+
+    /// Register the active `steer_queue` of a running turn.
+    pub async fn register_live_queue(
+        &self,
+        session_id: SessionId,
+        q: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+    ) {
+        self.live_queues.lock().await.insert(session_id, q);
+    }
+
+    /// Unregister the active `steer_queue` after a turn completes.
+    pub async fn unregister_live_queue(&self, session_id: SessionId) {
+        self.live_queues.lock().await.remove(&session_id);
+        self.cancel_tokens.lock().await.remove(&session_id);
+    }
+
+    /// Register a cancellation token for a running turn.
+    pub async fn register_cancel(
+        &self,
+        session_id: SessionId,
+        token: tokio_util::sync::CancellationToken,
+    ) {
+        self.cancel_tokens.lock().await.insert(session_id, token);
+    }
+
+    /// Cancel an active turn for `session_id` if running.
+    pub async fn cancel_turn(&self, session_id: SessionId) -> bool {
+        if let Some(tok) = self.cancel_tokens.lock().await.get(&session_id).cloned() {
+            tok.cancel();
+            return true;
+        }
+        false
+    }
+
+    /// Inject a steering message directly into the running turn if active.
+    pub async fn push_live_steer(&self, session_id: SessionId, text: &str) -> bool {
+        let q_opt = self.live_queues.lock().await.get(&session_id).cloned();
+        if let Some(q) = q_opt
+            && let Ok(mut guard) = q.lock()
+        {
+            guard.push_back(text.to_owned());
+            return true;
+        }
+        false
+    }
+
+    /// Pending pairing code cell (one at a time, handler-owned via
+    /// [`WebState::pending_pairing_code`]).
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Turn runner seam
+// ---------------------------------------------------------------------------
+
+/// Attachment descriptor passed from the Web UI into a chat turn.
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+pub struct WebAttachmentInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub filename: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub data_base64: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Server state + router
+// ---------------------------------------------------------------------------
+
+/// Shared server state.
+pub struct WebState {
+    /// Session store (list/load/create/delete + turn persistence).
+    pub store: Arc<SessionStore>,
+    /// Turn runner (real agent in production, fake in tests).
+    pub runner: Arc<dyn TurnRunner>,
+    /// Provider slug/model for new sessions + `/v1/models`.
+    pub provider_slug: String,
+    /// Default model id for new sessions + `/v1/models`.
+    pub model: String,
+    /// Optional bearer token (`PRIMECORTEX_WEB_TOKEN`).
+    pub token: Option<String>,
+    /// Workspace cwd the agent tools run in.
+    pub cwd: String,
+    /// In-flight approval responders, per approval id.
+    pub approvals: Arc<ApprovalHub>,
+    /// Per-session turn locks (one turn per session at a time).
+    pub(crate) locks: Mutex<HashMap<SessionId, Arc<Mutex<()>>>>,
+    /// Delegation registry (task cards + background counter).
+    pub delegations: Arc<DelegationHub>,
+    /// Personal-assistant store (`assistants.json` in the data dir).
+    pub assistants: Arc<AssistantStore>,
+    /// Configured delegation depth cap (1..=8).
+    pub delegation_depth: u8,
+    /// Self provider for in-process delegation turns.
+    pub provider: Option<Arc<dyn Provider>>,
+    /// Tool registry for in-process delegation turns.
+    pub tools: Option<Arc<ToolRegistry>>,
+    /// Agent config for in-process delegation turns.
+    pub agent_cfg: primecortex_core::AgentConfig,
+    /// Sessions with a turn currently running (background counter).
+    pub running_turns: Arc<Mutex<std::collections::HashSet<SessionId>>>,
+    /// Detached live turn streams keyed by session id (close-window persistence & live re-attach).
+    pub live_turns: Arc<Mutex<HashMap<SessionId, Arc<LiveTurnStream>>>>,
+    /// Proactive agent inbox ("Dot"-style autonomous notifications).
+    pub inbox: Arc<primecortex_orchestrate::InboxStore>,
+    /// Multi-container Team Knowledge Base & Peer/Hub sync store.
+    pub team_sync: Option<Arc<primecortex_vault::TeamSyncStore>>,
+    /// Active OAuth 2.0 + PKCE login flows for native SaaS/Enterprise plugins.
+    pub plugin_oauth: Arc<primecortex_tools::OAuthFlowStore>,
+    /// Remote-control hub (paired devices, SSE subscribers, steer).
+    pub remote: Arc<RemoteHub>,
+    /// Pending one-time pairing code shown in the primary browser
+    /// (single-use; replaced on each `POST /api/remote/pair/start`).
+    pub pending_pairing_code: Arc<Mutex<Option<String>>>,
+    /// Named multi-bot teams (`teams.json`).
+    pub teams: Arc<TeamStore>,
+    /// Event-driven routines & scheduled digests (`routines.json`).
+    pub routines: Arc<RoutineStore>,
+    /// Optional data directory for plugin discovery (`<data_dir>/plugins`).
+    pub data_dir: Option<std::path::PathBuf>,
+    /// Optional memory store for `/api/memory`.
+    pub memory: Option<Arc<std::sync::Mutex<primecortex_memory::MemoryStore>>>,
+    /// Optional skills root directory (`<data_dir>/skills`) for `/api/skills`.
+    pub skills_dir: Option<std::path::PathBuf>,
+    /// Optional cron job registry (`schedule.json`) for `/api/schedules`.
+    pub schedules: Option<Arc<primecortex_orchestrate::JobRegistry>>,
+    /// Live recursive subagent manager (`/api/subagents`).
+    pub subagents: Arc<primecortex_core::SubagentManager>,
+    /// Google A2A JSON-RPC server (`/.well-known/agent.json`, `POST /a2a`).
+    pub a2a: Arc<primecortex_a2a::A2aServer>,
+    /// Pending OAuth PKCE sessions keyed by provider slug.
+    pub pending_oauth: Arc<Mutex<HashMap<String, primecortex_provider::oauth::PkceSession>>>,
+    /// Single-use short-lived tickets authorizing `/api/live/ws` upgrades.
+    pub live_tickets: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    /// Opt-in proactive always-on agent store (default disabled = 0 solo cost).
+    pub proactive: Arc<primecortex_orchestrate::ProactiveStore>,
+    /// Opt-in Web Auth manager (HttpOnly session cookies, PBKDF2 password, OIDC/SSO, trusted proxy).
+    pub auth: Arc<auth::AuthManager>,
+}
+
+impl WebState {
+    /// Build state from parts (token resolved from env by caller).
+    #[must_use]
+    pub fn new(
+        store: Arc<SessionStore>,
+        runner: Arc<dyn TurnRunner>,
+        provider_slug: impl Into<String>,
+        model: impl Into<String>,
+        token: Option<String>,
+        cwd: impl Into<String>,
+    ) -> Self {
+        Self {
+            store,
+            runner,
+            provider_slug: provider_slug.into(),
+            model: model.into(),
+            token,
+            cwd: cwd.into(),
+            approvals: Arc::new(ApprovalHub::default()),
+            locks: Mutex::new(HashMap::new()),
+            delegations: Arc::new(DelegationHub::new()),
+            assistants: Arc::new(AssistantStore::in_memory()),
+            delegation_depth: primecortex_orchestrate::DEFAULT_DELEGATION_DEPTH,
+            provider: None,
+            tools: None,
+            agent_cfg: primecortex_core::AgentConfig::default(),
+            running_turns: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            live_turns: Arc::new(Mutex::new(HashMap::new())),
+            inbox: Arc::new(primecortex_orchestrate::InboxStore::in_memory()),
+            team_sync: None,
+            plugin_oauth: Arc::new(primecortex_tools::OAuthFlowStore::new()),
+            remote: Arc::new(RemoteHub::new()),
+            pending_pairing_code: Arc::new(Mutex::new(None)),
+            teams: Arc::new(TeamStore::in_memory()),
+            routines: Arc::new(RoutineStore::in_memory()),
+            data_dir: None,
+            memory: None,
+            skills_dir: None,
+            schedules: None,
+            subagents: primecortex_core::SubagentManager::new(),
+            a2a: Arc::new(primecortex_a2a::A2aServer::new()),
+            pending_oauth: Arc::new(Mutex::new(HashMap::new())),
+            live_tickets: Arc::new(Mutex::new(HashMap::new())),
+            proactive: Arc::new(primecortex_orchestrate::ProactiveStore::in_memory()),
+            auth: Arc::new(auth::AuthManager::disabled()),
+        }
+    }
+
+    /// Attach an [`auth::AuthManager`] (e.g. `AuthManager::from_env()` in production).
+    #[must_use]
+    pub fn with_auth(mut self, auth: Arc<auth::AuthManager>) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    /// Share the same [`primecortex_core::SubagentManager`] used by the turn runner.
+    #[must_use]
+    pub fn with_subagents_manager(
+        mut self,
+        subagents: Arc<primecortex_core::SubagentManager>,
+    ) -> Self {
+        self.subagents = subagents;
+        self
+    }
+
+    /// Attach a persistent bot-team store.
+    #[must_use]
+    pub fn with_teams(mut self, teams: Arc<TeamStore>) -> Self {
+        self.teams = teams;
+        self
+    }
+
+    /// Attach a persistent routine/webhook store.
+    #[must_use]
+    pub fn with_routines(mut self, routines: Arc<RoutineStore>) -> Self {
+        self.routines = routines;
+        self
+    }
+
+    /// Attach the data directory (enables plugin discovery & persisted approval mode).
+    #[must_use]
+    pub fn with_data_dir(mut self, data_dir: std::path::PathBuf) -> Self {
+        if let Ok(raw) = std::fs::read_to_string(data_dir.join("approval-mode.txt")) {
+            let saved = ApprovalMode::from_str_lossy(&raw);
+            self.approvals.set_mode(saved);
+        }
+        if let Ok(pstore) = primecortex_orchestrate::ProactiveStore::open(&data_dir) {
+            self.proactive = Arc::new(pstore);
+        }
+        self.data_dir = Some(data_dir);
+        self
+    }
+
+    /// Attach the memory store for `/api/memory`.
+    #[must_use]
+    pub fn with_memory(
+        mut self,
+        memory: Arc<std::sync::Mutex<primecortex_memory::MemoryStore>>,
+    ) -> Self {
+        self.memory = Some(memory);
+        self
+    }
+
+    /// Attach the skills directory for `/api/skills`.
+    #[must_use]
+    pub fn with_skills_dir(mut self, skills_dir: std::path::PathBuf) -> Self {
+        self.skills_dir = Some(skills_dir);
+        self
+    }
+
+    /// Attach a persistent proactive inbox store for `/api/inbox`.
+    #[must_use]
+    pub fn with_inbox(mut self, inbox: Arc<primecortex_orchestrate::InboxStore>) -> Self {
+        self.inbox = inbox;
+        self
+    }
+
+    /// Attach a shared team knowledge sync store for `/api/team/*`.
+    #[must_use]
+    pub fn with_team_sync(mut self, team_sync: Arc<primecortex_vault::TeamSyncStore>) -> Self {
+        self.team_sync = Some(team_sync);
+        self
+    }
+
+    /// Attach the cron job registry for `/api/schedules`.
+    #[must_use]
+    pub fn with_schedules(mut self, schedules: Arc<primecortex_orchestrate::JobRegistry>) -> Self {
+        self.schedules = Some(schedules);
+        self
+    }
+
+    /// Attach the self runtime for in-process delegation (CLI wiring;
+    /// tests use [`WebState::new`] + [`AgentTurnRunner`] directly).
+    #[must_use]
+    pub fn with_delegation_runtime(
+        mut self,
+        provider: Arc<dyn Provider>,
+        tools: Arc<ToolRegistry>,
+        cfg: primecortex_core::AgentConfig,
+    ) -> Self {
+        self.provider = Some(provider);
+        self.tools = Some(tools);
+        self.agent_cfg = cfg;
+        self
+    }
+
+    /// Attach a persistent assistant store (data-dir backed).
+    #[must_use]
+    pub fn with_assistants(mut self, store: Arc<AssistantStore>) -> Self {
+        self.assistants = store;
+        self
+    }
+
+    /// Share a [`RemoteHub`] with the turn runner (CLI wiring:
+    /// one hub serves observer fan-out + device routes).
+    #[must_use]
+    pub fn with_remote_hub(mut self, hub: Arc<RemoteHub>) -> Self {
+        self.remote = hub;
+        self
+    }
+
+    /// Set the delegation depth cap (clamped 1..=8).
+    #[must_use]
+    pub fn with_delegation_depth(mut self, depth: u8) -> Self {
+        self.delegation_depth = primecortex_orchestrate::DelegationContext::clamp_depth(depth);
+        self
+    }
+
+    /// Background-work snapshot for the UI counter: running
+    /// delegations + sessions with a turn in flight.
+    pub async fn background_counts(&self) -> (usize, usize) {
+        let delegations = self.delegations.running_count().await;
+        let turns = self.running_turns.lock().await.len();
+        (delegations, turns)
+    }
+
+    pub(crate) async fn turn_lock(&self, id: SessionId) -> Arc<Mutex<()>> {
+        let mut map = self.locks.lock().await;
+        map.entry(id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+}
