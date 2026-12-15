@@ -1,7 +1,7 @@
 use super::super::web_html::{html_to_text, inline_text};
 use super::super::web_http::{
-    DnsResolver, SEARCH_URL_ENV, fetch_with_resolver, guard_url, is_blocked_host, is_global_ip,
-    parse_http_url, validate_resolved,
+    AllowedEndpoint, DnsResolver, SEARCH_URL_ENV, fetch_capped_for_endpoint, fetch_with_resolver,
+    guard_url, is_blocked_host, is_global_ip, parse_http_url, validate_resolved,
 };
 use super::*;
 use crate::ToolContext;
@@ -704,4 +704,93 @@ fn port_policy_refuses_non_standard_ports_without_flag() {
         true,
     )
     .expect("flag lifts port policy");
+}
+
+#[test]
+fn allowed_endpoint_matches_exact_host_and_port_only() {
+    let endpoint = AllowedEndpoint::from_url(
+        &parse_http_url("http://localhost:8080").expect("url"),
+    )
+    .expect("endpoint");
+    assert!(endpoint.allows(&parse_http_url("http://localhost:8080/search?q=x").expect("url")));
+    assert!(endpoint.allows(&parse_http_url("http://LOCALHOST.:8080/").expect("url")));
+    // Different port, different host spelling that merely resolves
+    // the same way, and a look-alike host are all refused.
+    assert!(!endpoint.allows(&parse_http_url("http://localhost:9999/").expect("url")));
+    assert!(!endpoint.allows(&parse_http_url("http://127.0.0.1:8080/").expect("url")));
+    assert!(!endpoint.allows(&parse_http_url("http://localhost.evil.test:8080/").expect("url")));
+    assert!(!endpoint.allows(&parse_http_url("https://localhost/").expect("url")));
+}
+
+#[tokio::test]
+async fn operator_endpoint_fetch_allows_private_port_exactly() {
+    let base = spawn_fixture_server().await;
+    let url = format!("{base}/plain");
+    let allowed = AllowedEndpoint::from_url(&parse_http_url(&url).expect("url")).expect("endpoint");
+    // Exact operator endpoint: private host + ephemeral port allowed.
+    let ok = fetch_capped_for_endpoint(
+        &url,
+        Duration::from_secs(5),
+        1_048_576,
+        5,
+        false,
+        Some(allowed.clone()),
+    )
+    .await
+    .expect("exact operator endpoint must be fetched");
+    assert_eq!(ok.status, 200);
+    assert_eq!(ok.body, b"hello plain");
+    // Same URL without the allowance: refused by the guard.
+    let err = fetch_capped_for_endpoint(&url, Duration::from_secs(5), 1_048_576, 5, false, None)
+        .await
+        .expect_err("private fixture port must be refused without allowance");
+    assert!(matches!(err, PrimeCortexError::PermissionDenied(_)), "got: {err:?}");
+    // Allowance for a different port does not leak onto this URL.
+    let wrong_port = AllowedEndpoint::from_url(
+        &parse_http_url(&format!("{base}").replace(
+            &loopback_port(&base).to_string(),
+            &(loopback_port(&base) + 1).to_string(),
+        ))
+        .expect("url"),
+    )
+    .expect("endpoint");
+    let err = fetch_capped_for_endpoint(
+        &url,
+        Duration::from_secs(5),
+        1_048_576,
+        5,
+        false,
+        Some(wrong_port),
+    )
+    .await
+    .expect_err("wrong-port allowance must not apply");
+    assert!(matches!(err, PrimeCortexError::PermissionDenied(_)), "got: {err:?}");
+}
+
+#[tokio::test]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "holding the env lock across the awaited run() is the point: \
+              no concurrent test may touch the env meanwhile"
+)]
+async fn production_search_uses_env_endpoint_on_private_port() {
+    let base = spawn_fixture_server().await;
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let previous = std::env::var(SEARCH_URL_ENV).ok();
+    // SAFETY: guarded by ENV_LOCK; restored before the lock drops.
+    unsafe { std::env::set_var(SEARCH_URL_ENV, &base) };
+    let out = WebSearchTool
+        .run(&ctx(), serde_json::json!({"query": "fixture"}))
+        .await
+        .expect("env-configured loopback SearXNG endpoint must be reachable");
+    if let Some(value) = previous {
+        // SAFETY: still under ENV_LOCK; restoring the original value.
+        unsafe { std::env::set_var(SEARCH_URL_ENV, value) };
+    } else {
+        // SAFETY: still under ENV_LOCK.
+        unsafe { std::env::remove_var(SEARCH_URL_ENV) };
+    }
+    assert!(!out.is_error, "got: {out:?}");
+    let results = out.content["results"].as_array().expect("results");
+    assert!(!results.is_empty(), "got: {out:?}");
 }
