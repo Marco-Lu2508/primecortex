@@ -1,6 +1,7 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { escapeHtml } from "./markdown.js";
 import { loadMemoryGraph } from "./memory-graph.js";
+import { t } from "./i18n.js";
 import { $ } from "./state.js";
 
 // --- Memory ---
@@ -10,7 +11,7 @@ async function loadMemory() {
   try {
     const res = await fetch("/api/memory?q=" + q); if (!res.ok) return;
     const data = await res.json(); const list = data.memories || [];
-    if (!list.length) { box.textContent = "No matching memories."; return; }
+    if (!list.length) { box.textContent = t("dyn_no_memories"); return; }
     box.innerHTML = "";
     for (const m of list) {
       const row = document.createElement("div");
@@ -19,16 +20,16 @@ async function loadMemory() {
       info.style.minWidth = "0";
       info.innerHTML = `<div class="row" style="gap:5px;margin-bottom:4px;flex-wrap:wrap;"><span class="meta-pill">${escapeHtml(m.kind)}</span><span class="meta-pill mono">${escapeHtml(String(m.id).slice(0, 8))}</span></div><div>${escapeHtml(m.text)}</div>`;
       const acts = document.createElement("div"); acts.className = "row"; acts.style.flexShrink = "0";
-      const fromBtn = document.createElement("button"); fromBtn.type = "button"; fromBtn.className = "btn secondary"; fromBtn.textContent = "From";
+      const fromBtn = document.createElement("button"); fromBtn.type = "button"; fromBtn.className = "btn secondary"; fromBtn.textContent = t("dyn_from_word");
       fromBtn.onclick = () => { $("link-from").value = m.id; };
-      const toBtn = document.createElement("button"); toBtn.type = "button"; toBtn.className = "btn secondary"; toBtn.textContent = "To";
+      const toBtn = document.createElement("button"); toBtn.type = "button"; toBtn.className = "btn secondary"; toBtn.textContent = t("dyn_to_word");
       toBtn.onclick = () => { $("link-to").value = m.id; };
-      const del = document.createElement("button"); del.type = "button"; del.className = "btn secondary"; del.textContent = "Forget";
+      const del = document.createElement("button"); del.type = "button"; del.className = "btn secondary"; del.textContent = t("dyn_forget_word");
       del.onclick = async () => { await fetch("/api/memory/" + encodeURIComponent(m.id), { method: "DELETE" }); await loadMemory(); await loadMemoryGraph(); };
       acts.append(fromBtn, toBtn, del);
       row.appendChild(info); row.appendChild(acts); box.appendChild(row);
     }
-  } catch (e) { box.textContent = "Could not load memories."; }
+  } catch (e) { box.textContent = t("dyn_memories_load_failed"); }
 }
 $("mem-search").addEventListener("click", loadMemory);
 $("mem-save").addEventListener("click", async () => {

@@ -1,5 +1,6 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { escapeHtml } from "./markdown.js";
+import { t } from "./i18n.js";
 import { $ } from "./state.js";
 
 async function loadMemoryGraph() {
@@ -9,7 +10,7 @@ async function loadMemoryGraph() {
   const nodes = d.nodes || [];
   const rels = d.relations || [];
   if (!rels.length) {
-    box.textContent = `Nodes: ${nodes.length} — click From / To on two memories above and Link nodes.`;
+    box.textContent = t("dyn_graph_nodes", nodes.length);
     if (svg) svg.style.display = "none";
     return;
   }

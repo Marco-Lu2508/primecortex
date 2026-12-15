@@ -1,6 +1,7 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { activeSplitBrowserSurface, scheduleSplitBrowserResize, sendSplitBrowserWs, showAgentCursor } from "./split-browser-a.js";
 import { ticketedWsUrl } from "./api.js";
+import { t } from "./i18n.js";
 import { $, activeSplitTab, getSyncSplitBrowserHook, setSplitBrowserId, setSplitBrowserLaunching, setSplitBrowserWs, setSplitCanvasDecoding, setSplitCanvasQueuedBuf, setSplitNaturalH, setSplitNaturalW, splitBrowserId, splitBrowserLaunching, splitBrowserWs, splitCanvasDecoding, splitCanvasQueuedBuf, splitNaturalH, splitNaturalW } from "./state.js";
 
 // GPU-accelerated 60-FPS Binary JPEG Screencast renderer (drops stale frames during decode -> zero backlog!)
@@ -119,7 +120,7 @@ async function syncSplitBrowserSessions(autoLaunch = true) {
     if ($("split-b-close")) $("split-b-close").style.display = running ? "inline-flex" : "none";
     if ($("split-browser-dot")) $("split-browser-dot").classList.toggle("live", running);
     if (!d.available && $("split-browser-hint")) {
-      $("split-browser-hint").textContent = "Kein Chromium gefunden (PRIMECORTEX_CHROMIUM).";
+      $("split-browser-hint").textContent = t("dyn_no_chromium_found");
     }
     if (running) {
       if (!splitBrowserWs || splitBrowserWs.readyState > 1) connectSplitBrowserWs(splitBrowserId);

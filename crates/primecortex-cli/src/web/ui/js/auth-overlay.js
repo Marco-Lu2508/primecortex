@@ -1,4 +1,5 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
+import { t } from "./i18n.js";
 import { $ } from "./state.js";
 
 // ---------------------------------------------------------------------------
@@ -12,21 +13,21 @@ import { $ } from "./state.js";
   overlay.innerHTML = `
     <div style="width:100%;max-width:410px;background:var(--bg-2,#1a1917);border:1px solid var(--border,rgba(255,255,255,0.12));border-radius:16px;padding:24px;box-shadow:0 24px 60px rgba(0,0,0,0.45);display:flex;flex-direction:column;gap:14px;">
       <div>
-        <h2 style="margin:0 0 4px 0;font-size:19px;">Bei PrimeCortex anmelden</h2>
-        <p style="margin:0;font-size:12.5px;color:var(--text-2,#a8a29e);">Sichere Anmeldung per HttpOnly-Session-Cookie, Passwort oder OIDC/SSO.</p>
+        <h2 style="margin:0 0 4px 0;font-size:19px;">${t("dyn_signin_title")}</h2>
+        <p style="margin:0;font-size:12.5px;color:var(--text-2,#a8a29e);">${t("dyn_signin_sub")}</p>
       </div>
       <div id="auth-error-banner" style="display:none;padding:9px 12px;border-radius:8px;background:rgba(239,68,68,0.14);border:1px solid rgba(239,68,68,0.4);color:#fca5a5;font-size:12.5px;"></div>
       <div id="auth-oidc-section" style="display:none;">
-        <a id="auth-oidc-btn" href="/api/auth/oidc/start" class="btn accent" style="width:100%;justify-content:center;height:38px;font-size:13.5px;text-decoration:none;display:flex;align-items:center;gap:8px;">Mit SSO anmelden</a>
+        <a id="auth-oidc-btn" href="/api/auth/oidc/start" class="btn accent" style="width:100%;justify-content:center;height:38px;font-size:13.5px;text-decoration:none;display:flex;align-items:center;gap:8px;">${t("dyn_signin_sso")}</a>
       </div>
       <form id="auth-password-form" style="display:none;flex-direction:column;gap:10px;">
-        <div class="field"><label for="auth-username">Benutzername</label><input id="auth-username" class="input" autocomplete="username" placeholder="admin"></div>
-        <div class="field"><label for="auth-password">Passwort</label><input id="auth-password" class="input" type="password" autocomplete="current-password" placeholder="••••••••"></div>
-        <button class="btn accent" type="submit" style="height:36px;width:100%;justify-content:center;">Anmelden</button>
+        <div class="field"><label for="auth-username">${t("dyn_username")}</label><input id="auth-username" class="input" autocomplete="username" placeholder="admin"></div>
+        <div class="field"><label for="auth-password">${t("dyn_password")}</label><input id="auth-password" class="input" type="password" autocomplete="current-password" placeholder="••••••••"></div>
+        <button class="btn accent" type="submit" style="height:36px;width:100%;justify-content:center;">${t("dyn_signin")}</button>
       </form>
       <form id="auth-token-form" style="display:none;flex-direction:column;gap:10px;">
-        <div class="field"><label for="auth-token-input">Web-Zugriffstoken</label><input id="auth-token-input" class="input mono" type="password" placeholder="PRIMECORTEX_WEB_TOKEN"></div>
-        <button class="btn secondary" type="submit" style="height:36px;width:100%;justify-content:center;">Mit Token anmelden</button>
+        <div class="field"><label for="auth-token-input">${t("dyn_web_token")}</label><input id="auth-token-input" class="input mono" type="password" placeholder="PRIMECORTEX_WEB_TOKEN"></div>
+        <button class="btn secondary" type="submit" style="height:36px;width:100%;justify-content:center;">${t("dyn_signin_token")}</button>
       </form>
     </div>
   `;
@@ -50,7 +51,7 @@ import { $ } from "./state.js";
     if ($("auth-oidc-section")) {
       $("auth-oidc-section").style.display = m.oidc ? "block" : "none";
       if ($("auth-oidc-btn")) {
-        $("auth-oidc-btn").textContent = `Mit ${m.oidc_provider_name || "SSO"} anmelden`;
+        $("auth-oidc-btn").textContent = t("dyn_signin_with", m.oidc_provider_name || "SSO");
       }
     }
     if ($("auth-password-form")) $("auth-password-form").style.display = m.password ? "flex" : "none";
@@ -96,7 +97,7 @@ import { $ } from "./state.js";
     const opts = isApi ? Object.assign({ credentials: "same-origin" }, init || {}) : init;
     const resp = await rawFetch(input, opts);
     if (isApi && resp.status === 401 && !url.startsWith("/api/auth/")) {
-      window.pcShowLoginModal("Sitzung abgelaufen oder Anmeldung erforderlich.");
+      window.pcShowLoginModal(t("dyn_session_expired"));
     }
     return resp;
   };
@@ -112,13 +113,13 @@ import { $ } from "./state.js";
       });
       const d = await r.json().catch(() => ({}));
       if (!r.ok || !d.ok) {
-        showAuthError(d.error || `Anmeldung fehlgeschlagen (HTTP ${r.status})`);
+        showAuthError(d.error || t("dyn_signin_failed", r.status));
         return;
       }
       overlay.style.display = "none";
       location.reload();
     } catch (e) {
-      showAuthError(`Netzwerkfehler: ${e.message}`);
+      showAuthError(t("dyn_network_error", e.message));
     }
   }
 
@@ -144,10 +145,10 @@ import { $ } from "./state.js";
   const qs = new URLSearchParams(location.search);
   const urlErr = qs.get("auth_error");
   if (urlErr) {
-    showAuthError(`SSO-Fehler: ${urlErr}`);
+    showAuthError(t("dyn_sso_error", urlErr));
     qs.delete("auth_error");
     const cleanUrl = location.pathname + (qs.toString() ? `?${qs.toString()}` : "");
     history.replaceState(null, "", cleanUrl);
   }
-  void refreshAuthStatus(urlErr ? `SSO-Fehler: ${urlErr}` : "");
+  void refreshAuthStatus(urlErr ? t("dyn_sso_error", urlErr) : "");
 })();

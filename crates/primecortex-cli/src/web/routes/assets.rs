@@ -116,6 +116,31 @@ pub(crate) const UI_ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../ui/js/effort.js"),
     ),
     (
+        "js/i18n-strings-settings.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/i18n-strings-settings.js"),
+    ),
+    (
+        "js/i18n-strings-views-a.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/i18n-strings-views-a.js"),
+    ),
+    (
+        "js/i18n-strings-views-b.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/i18n-strings-views-b.js"),
+    ),
+    (
+        "js/i18n-strings-dyn-a.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/i18n-strings-dyn-a.js"),
+    ),
+    (
+        "js/i18n-strings-dyn-b.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/i18n-strings-dyn-b.js"),
+    ),
+    (
         "js/i18n.js",
         "text/javascript; charset=utf-8",
         include_str!("../ui/js/i18n.js"),

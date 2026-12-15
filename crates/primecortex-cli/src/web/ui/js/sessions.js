@@ -1,7 +1,8 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { activateView } from "./core-views.js";
 import { addMsg, renderMarkdown } from "./markdown.js";
-import { $, busy, currentId, currentLang, promptEl, sessionsCache, setBusy, setCurrentId, setSessionsCache, transcript } from "./state.js";
+import { t } from "./i18n.js";
+import { $, busy, currentId, promptEl, sessionsCache, setBusy, setCurrentId, setSessionsCache, transcript } from "./state.js";
 import { formatRelativeTime } from "./ui-helpers.js";
 import { addThinkingBlock, addToolCard, finalizeOpenToolCards, resetWorkGroup } from "./workgroup.js";
 
@@ -29,27 +30,13 @@ function renderSessionsList() {
   const ul = $("sessions");
   ul.innerHTML = "";
   const filtered = sessionsCache.filter((s) => {
-    const title = (s.title || "New thread").toLowerCase();
+    const title = (s.title || t("new_chat")).toLowerCase();
     return !q || title.includes(q) || s.id.toLowerCase().includes(q);
   });
   if (!filtered.length) {
     const empty = document.createElement("li");
     empty.className = "sessions-empty";
-    const emptyStr = {
-      de: "Keine übereinstimmenden Chats.",
-      fr: "Aucune conversation correspondante.",
-      es: "Sin chats coincidentes.",
-      ja: "該当するスレッドはありません。",
-      zh: "没有匹配的对话。",
-    }[currentLang] || "No matching threads.";
-    const emptyAll = {
-      de: "Noch keine Chats. Schick eine Nachricht oder klicke Neuer Chat.",
-      fr: "Aucune conversation pour le moment. Envoyez un message ou cliquez sur Nouveau chat.",
-      es: "Aún no hay chats. Envía un mensaje o haz clic en Nuevo chat.",
-      ja: "スレッドはまだありません。メッセージを送信するか、新しいチャットをクリックしてください。",
-      zh: "暂无对话。发送消息或点击新对话。",
-    }[currentLang] || "No threads yet. Send a prompt or click New thread.";
-    empty.textContent = q ? emptyStr : emptyAll;
+    empty.textContent = q ? t("dyn_no_matching") : t("dyn_no_threads_yet");
     ul.appendChild(empty);
     return;
   }
@@ -58,19 +45,12 @@ function renderSessionsList() {
     li.className = "session-row" + (s.id === currentId ? " active" : "");
     const span = document.createElement("span");
     span.className = "stitle";
-    const sessStr = {
-      de: { fresh: "Neuer Chat", dbl: "Doppelklick zum Umbenennen", prompt: "Chat umbenennen:", rename: "Umbenennen", del: "Chat löschen" },
-      fr: { fresh: "Nouveau chat", dbl: "Double-cliquer pour renommer", prompt: "Renommer le chat :", rename: "Renommer", del: "Supprimer le chat" },
-      es: { fresh: "Nuevo chat", dbl: "Doble clic para renombrar", prompt: "Renombrar chat:", rename: "Renombrar", del: "Eliminar chat" },
-      ja: { fresh: "新しいチャット", dbl: "ダブルクリックで名前を変更", prompt: "チャット名を変更:", rename: "名前を変更", del: "チャットを削除" },
-      zh: { fresh: "新对话", dbl: "双击重命名", prompt: "重命名对话:", rename: "重命名", del: "删除对话" },
-    }[currentLang] || { fresh: "New chat", dbl: "Double-click to rename", prompt: "Rename chat:", rename: "Rename", del: "Delete thread" };
-    span.textContent = s.title || sessStr.fresh;
-    span.title = s.title || sessStr.dbl;
+    span.textContent = s.title || t("new_chat");
+    span.title = s.title || t("dyn_dbl_rename");
     const doRename = async (ev) => {
       ev.stopPropagation();
       const cur = s.title || "";
-      const next = window.prompt(sessStr.prompt, cur);
+      const next = window.prompt(t("dyn_rename_prompt"), cur);
       if (!next || !next.trim() || next.trim() === cur) return;
       await fetch("/api/sessions/" + encodeURIComponent(s.id), {
         method: "PATCH",
@@ -81,10 +61,10 @@ function renderSessionsList() {
     };
     span.ondblclick = doRename;
     const ren = document.createElement("button");
-    ren.type = "button"; ren.className = "sdel"; ren.title = sessStr.rename; ren.textContent = "✎";
+    ren.type = "button"; ren.className = "sdel"; ren.title = t("dyn_rename_btn"); ren.textContent = "✎";
     ren.onclick = doRename;
     const del = document.createElement("button");
-    del.type = "button"; del.className = "sdel"; del.title = sessStr.del; del.textContent = "×";
+    del.type = "button"; del.className = "sdel"; del.title = t("dyn_delete_thread"); del.textContent = "×";
     del.onclick = async (ev) => {
       ev.stopPropagation();
       await fetch("/api/sessions/" + encodeURIComponent(s.id), { method: "DELETE" });
@@ -94,13 +74,12 @@ function renderSessionsList() {
     const age = document.createElement("span");
     age.className = "sage";
     if (s.updated_at) {
-      const nowLabels = { de: "jetzt", fr: "à l'instant", es: "ahora", ja: "今", zh: "刚刚" };
-      age.textContent = formatRelativeTime(s.updated_at, Date.now(), nowLabels[currentLang] || "now");
+      age.textContent = formatRelativeTime(s.updated_at, Date.now(), t("dyn_now"));
       if (s.updated_at) age.title = new Date(Number(s.updated_at) * 1000).toLocaleString();
     }
     if (s.running) {
       const dot = document.createElement("span");
-      dot.title = "Agent arbeitet im Hintergrund";
+      dot.title = t("dyn_agent_bg");
       dot.style.cssText = "width:7px;height:7px;border-radius:999px;background:#3fb950;flex:0 0 auto;box-shadow:0 0 0 3px rgba(63,185,80,0.22);";
       li.append(dot, span, age, ren, del);
     } else {
@@ -121,7 +100,7 @@ async function openSession(id) {
   const data = await res.json();
   transcript.innerHTML = "";
   resetWorkGroup();
-  if (!(data.messages || []).length) addMsg("system", "Empty session (" + id.slice(0, 8) + ")", "empty-session-note");
+  if (!(data.messages || []).length) addMsg("system", t("dyn_empty_session", id.slice(0, 8)), "empty-session-note");
   for (const m of data.messages || []) {
     if (m.role === "user") {
       finalizeOpenToolCards();
@@ -167,7 +146,7 @@ async function attachLiveSessionStream(id) {
   if (busy) return;
   setBusy(true);
   $("stop-turn").style.display = "inline-flex";
-  $("prompt").placeholder = "Hintergrund-Agent läuft weiter — tippe zum live Steuern...";
+  $("prompt").placeholder = t("dyn_bg_running_ph");
   let assistantNode = null;
   let assistantText = "";
   let reattachThinkingNode = null;
@@ -228,7 +207,7 @@ async function attachLiveSessionStream(id) {
   finally {
     setBusy(false);
     $("stop-turn").style.display = "none";
-    $("prompt").placeholder = "Frag PrimeCortex etwas...";
+    $("prompt").placeholder = t("dyn_ask_pc");
     loadSessions().catch(() => {});
   }
 }

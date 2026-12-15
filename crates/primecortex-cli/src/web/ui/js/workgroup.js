@@ -1,6 +1,7 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { hideHero } from "./markdown.js";
-import { $, currentLang, openToolCards, transcript } from "./state.js";
+import { t } from "./i18n.js";
+import { $, openToolCards, transcript } from "./state.js";
 
 let activeWorkGroup = null;
 const CHEVRON_SVG = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="9 6 15 12 9 18"/></svg>`;
@@ -10,30 +11,20 @@ function resetWorkGroup() {
   openToolCards.clear();
 }
 
-function workLabels() {
-  return {
-    de: { busy: "Arbeite…", done: "Gearbeitet", thinking: "Denken" },
-    fr: { busy: "En cours…", done: "Terminé", thinking: "Réflexion" },
-    es: { busy: "Trabajando…", done: "Hecho", thinking: "Pensando" },
-    ja: { busy: "作業中…", done: "完了", thinking: "思考中" },
-    zh: { busy: "进行中…", done: "已完成", thinking: "思考中" },
-  }[currentLang] || { busy: "Working…", done: "Worked", thinking: "Thinking" };
-}
-function thinkingLabel() { return workLabels().thinking; }
+function thinkingLabel() { return t("dyn_thinking"); }
 
 function updateWorkGroupSummary(group, finished) {
   if (!group) return;
   const count = Number(group.dataset.toolCount || 0);
   const sum = group.querySelector(":scope > summary");
   if (!sum) return;
-  const labels = workLabels();
   if (finished) {
     group.classList.add("done");
-    const lbl = count > 1 ? `${labels.done} (${count})` : labels.done;
+    const lbl = count > 1 ? `${t("dyn_worked")} (${count})` : t("dyn_worked");
     sum.innerHTML = `<span class="thinking-pulse"></span><span>${lbl}</span>${CHEVRON_SVG}`;
   } else {
     group.classList.remove("done");
-    const lbl = count > 1 ? `${labels.busy} (${count})` : labels.busy;
+    const lbl = count > 1 ? `${t("dyn_working")} (${count})` : t("dyn_working");
     sum.innerHTML = `<span class="thinking-pulse"></span><span>${lbl}</span>${CHEVRON_SVG}`;
   }
 }
@@ -43,8 +34,7 @@ function ensureWorkGroup(initialDone) {
     const g = document.createElement("details");
     g.className = "work-group" + (initialDone ? " done" : "");
     g.dataset.toolCount = "0";
-    const labels = workLabels();
-    g.innerHTML = `<summary><span class="thinking-pulse"></span><span>${initialDone ? labels.done : labels.busy}</span>${CHEVRON_SVG}</summary><div class="work-group-body"></div>`;
+    g.innerHTML = `<summary><span class="thinking-pulse"></span><span>${initialDone ? t("dyn_worked") : t("dyn_working")}</span>${CHEVRON_SVG}</summary><div class="work-group-body"></div>`;
     transcript.appendChild(g);
     activeWorkGroup = g;
   }
@@ -63,10 +53,9 @@ function addThinkingBlock(text, done) {
 }
 
 function toolStatusPrefix(done, isErr) {
-  const de = (typeof currentLang !== "undefined" && currentLang === "de");
-  if (!done) return de ? "⟳ Läuft: " : "⟳ Running: ";
-  if (isErr) return de ? "✕ Fehler: " : "✕ Error: ";
-  return de ? "✓ Fertig: " : "✓ Done: ";
+  if (!done) return t("dyn_tool_running");
+  if (isErr) return t("dyn_tool_error");
+  return t("dyn_tool_done");
 }
 function addToolCard(name, args, done, isErr, preview) {
   hideHero();

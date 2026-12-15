@@ -1,3 +1,5 @@
+import { t } from "./i18n.js";
+
 // Shared authenticated API helper for the web UI.
 // Behaves like the patched window.fetch in auth-overlay.js: same-origin
 // /api/ and /v1/ calls carry credentials by default. Delegating through
@@ -26,9 +28,9 @@ export async function wsTicket(scope) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ scope }),
       });
-  if (!res.ok) throw new Error(`ws ticket mint failed (${res.status})`);
+  if (!res.ok) throw new Error(t("dyn_ws_ticket_failed", res.status));
   const d = await res.json();
-  if (!d.ticket) throw new Error("ws ticket mint returned no ticket");
+  if (!d.ticket) throw new Error(t("dyn_ws_ticket_empty"));
   return d.ticket;
 }
 

@@ -3,6 +3,7 @@ import { activateView } from "./core-views.js";
 import { autoSizePrompt } from "./inspector.js";
 import { escapeHtml } from "./markdown.js";
 import { loadSessions, openSession } from "./sessions.js";
+import { t } from "./i18n.js";
 import { $, currentId, mcpLastPresets, mcpLastServers, mcpPresetFilter, promptEl, selectedWorkspaceFile, setMcpLastPresets, setMcpLastServers, setMcpPresetFilter } from "./state.js";
 
 const MCP_ICONS = {
@@ -58,11 +59,11 @@ function renderMcpPresetsList() {
     btn.style.height = "28px";
     btn.style.minWidth = "76px";
     btn.type = "button";
-    btn.textContent = isInst ? "Update" : "Install";
+    btn.textContent = isInst ? t("dyn_update") : t("dyn_install");
     btn.onclick = async () => {
       let token = null;
       if (p.requires_token) {
-        token = prompt(`Token for ${p.name} (${p.token_hint || "API token"}):`);
+        token = prompt(t("dyn_token_for", p.name, p.token_hint || t("dyn_api_token")));
         if (token === null) return;
       }
       await fetch("/api/mcp/install", {
@@ -91,15 +92,15 @@ async function loadMcpIntegrations() {
   if ($("setup-checklist")) {
     $("setup-checklist").innerHTML =
       `<div class="setup-steps">` +
-      `<span class="setup-step"><span class="step-dot ${provOk ? "done" : ""}"></span>Provider: <strong>${escapeHtml(provName)}</strong></span>` +
-      `<span class="setup-step"><span class="step-dot ${gh.connected ? "done" : ""}"></span>GitHub: <strong>${gh.connected ? escapeHtml(gh.source) : "not connected"}</strong></span>` +
-      `<span class="setup-step"><span class="step-dot ${servers.length ? "done" : ""}"></span>MCP: <strong>${servers.length} active</strong></span>` +
+      `<span class="setup-step"><span class="step-dot ${provOk ? "done" : ""}"></span>${t("dyn_provider_word")}: <strong>${escapeHtml(provName)}</strong></span>` +
+      `<span class="setup-step"><span class="step-dot ${gh.connected ? "done" : ""}"></span>GitHub: <strong>${gh.connected ? escapeHtml(gh.source) : t("dyn_not_connected")}</strong></span>` +
+      `<span class="setup-step"><span class="step-dot ${servers.length ? "done" : ""}"></span>MCP: <strong>${t("dyn_mcp_active_n", servers.length)}</strong></span>` +
       `</div><span class="meta-pill mono">primecortex setup</span>`;
   }
   if ($("gh-badge")) {
     $("gh-badge").innerHTML = gh.connected
-      ? `<span class="status-pill-dot on"></span>Connected (${escapeHtml(gh.source)})`
-      : `<span class="status-pill-dot"></span>Not connected`;
+      ? `<span class="status-pill-dot on"></span>${t("dyn_connected_src", escapeHtml(gh.source))}`
+      : `<span class="status-pill-dot"></span>${t("not_connected")}`;
     $("gh-badge").className = "meta-pill" + (gh.connected ? " ok" : "");
   }
   if ($("gh-disconnect-btn")) {
@@ -107,22 +108,22 @@ async function loadMcpIntegrations() {
   }
   if ($("gh-status-line")) {
     $("gh-status-line").innerHTML = gh.connected
-      ? `Token <code>${escapeHtml(gh.token_preview || "saved")}</code> · Remote GitHub MCP <code>${gh.mcp_enabled ? "enabled" : "disabled"}</code>.`
-      : `Leave blank to auto-detect <code>gh CLI</code> (${gh.gh_cli_available ? "installed" : "not installed"}) or <code>GITHUB_TOKEN</code>.`;
+      ? t("dyn_gh_token_line", `<code>${escapeHtml(gh.token_preview || t("dyn_saved_word"))}</code>`, `<code>${gh.mcp_enabled ? t("dyn_enabled_word") : t("dyn_disabled_word")}</code>`)
+      : t("dyn_gh_detect", "<code>gh CLI</code>", gh.gh_cli_available ? t("dyn_installed") : t("dyn_not_installed"), "<code>GITHUB_TOKEN</code>");
   }
   const activeBox = $("mcp-active-list");
   if (activeBox) {
     if (!servers.length) {
-      activeBox.innerHTML = `No MCP servers configured yet — install any preset below or click <strong>Custom server</strong>.`;
+      activeBox.innerHTML = t("dyn_no_mcp_servers");
     } else {
       activeBox.innerHTML = "";
       for (const s of servers) {
         const row = document.createElement("div");
         row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid var(--border);";
         const info = document.createElement("div");
-        info.innerHTML = `<div style="display:flex;align-items:center;gap:8px;"><span class="mcp-icon-badge on">${MCP_ICONS[s.name] || MCP_DEFAULT_ICON}</span><strong>${escapeHtml(s.name)}</strong><span class="meta-pill">${escapeHtml(s.transport)} · ${escapeHtml(s.exposure)}</span></div><div class="hint mono" style="margin-top:3px;">${escapeHtml(s.target)}${s.args && s.args.length ? " " + escapeHtml(s.args.join(" ")) : ""}${s.auth_preview ? " · auth=" + escapeHtml(s.auth_preview) : ""}</div>`;
+        info.innerHTML = `<div style="display:flex;align-items:center;gap:8px;"><span class="mcp-icon-badge on">${MCP_ICONS[s.name] || MCP_DEFAULT_ICON}</span><strong>${escapeHtml(s.name)}</strong><span class="meta-pill">${escapeHtml(s.transport)}, ${escapeHtml(s.exposure)}</span></div><div class="hint mono" style="margin-top:3px;">${escapeHtml(s.target)}${s.args && s.args.length ? " " + escapeHtml(s.args.join(" ")) : ""}${s.auth_preview ? " · auth=" + escapeHtml(s.auth_preview) : ""}</div>`;
         const rm = document.createElement("button");
-        rm.className = "btn ghost"; rm.type = "button"; rm.textContent = "Remove";
+        rm.className = "btn ghost"; rm.type = "button"; rm.textContent = t("dyn_remove");
         rm.onclick = async () => {
           await fetch("/api/mcp/" + encodeURIComponent(s.name), { method: "DELETE" });
           loadMcpIntegrations();
@@ -146,7 +147,7 @@ $("gh-connect-btn")?.addEventListener("click", async () => {
     loadMcpIntegrations();
   } else {
     const err = await r.json().catch(() => ({}));
-    alert(err.error || "GitHub connect failed");
+    alert(err.error || t("dyn_github_connect_failed"));
   }
 });
 $("gh-disconnect-btn")?.addEventListener("click", async () => {
@@ -172,7 +173,7 @@ $("mcp-add-btn")?.addEventListener("click", async () => {
     loadMcpIntegrations();
   } else {
     const err = await r.json().catch(() => ({}));
-    alert(err.error || "Failed to add MCP server");
+    alert(err.error || t("dyn_mcp_add_failed"));
   }
 });
 $("fork-btn")?.addEventListener("click", async () => {

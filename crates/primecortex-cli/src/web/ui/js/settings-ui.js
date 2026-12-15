@@ -2,6 +2,7 @@
 import { apiFetch } from "./api.js";
 import { loadApprovalMode } from "./approval-mode.js";
 import { escapeHtml } from "./markdown.js";
+import { t } from "./i18n.js";
 import { $, transcript, userPickedTheme } from "./state.js";
 import { applyThemeState } from "./themes.js";
 
@@ -48,7 +49,7 @@ import { applyThemeState } from "./themes.js";
     // Live call badge preview
     if ($("live-defaults-badge")) {
       const bLabel = s.live_backend === "vertex" ? "Vertex" : (s.live_backend === "gemini_api" ? "Gemini" : "Auto");
-      const vLabel = s.live_vad_profile === "calm" ? "Ruhig" : (s.live_vad_profile === "balanced" ? "Ausgewogen" : "Schnell");
+      const vLabel = s.live_vad_profile === "calm" ? t("dyn_vad_calm") : (s.live_vad_profile === "balanced" ? t("dyn_vad_balanced") : t("dyn_vad_fast"));
       $("live-defaults-badge").textContent = `${bLabel}, ${s.live_voice || "Puck"}, ${vLabel}`;
     }
     // Sync approval mode pill in composer if function exists
@@ -181,7 +182,7 @@ import { applyThemeState } from "./themes.js";
       if (!r.ok) return;
       const cfg = await r.json();
       const all = Array.from(new Set([...(cfg.vertex_models || []), ...(cfg.gemini_api_models || [])]));
-      picker.innerHTML = `<option value="">Automatisch (neuestes dynamisches Live-Modell)</option>` +
+      picker.innerHTML = `<option value="">${t("dyn_live_auto_model")}</option>` +
         all.map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join("");
       picker.onchange = () => {
         if ($("set-live-model")) $("set-live-model").value = picker.value;
@@ -203,7 +204,7 @@ import { applyThemeState } from "./themes.js";
 
   async function saveAllSettings(explicitObj) {
     const status = $("settings-save-status");
-    if (status) status.textContent = "Speichere…";
+    if (status) status.textContent = t("dyn_saving");
     try {
       const payload = explicitObj || collectSettingsForm();
       const r = await apiFetch("/api/settings", {
@@ -215,10 +216,10 @@ import { applyThemeState } from "./themes.js";
       if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
       populateSettingsForm(d.settings);
       applySettingsLive(d.settings);
-      if (status) status.textContent = "✓ Gespeichert";
-      setTimeout(() => { if (status && status.textContent === "✓ Gespeichert") status.textContent = ""; }, 2500);
+      if (status) status.textContent = "✓ " + t("dyn_saved");
+      setTimeout(() => { if (status && status.textContent === "✓ " + t("dyn_saved")) status.textContent = ""; }, 2500);
     } catch (e) {
-      if (status) status.textContent = `Fehler: ${e.message}`;
+      if (status) status.textContent = t("dyn_error", e.message);
     }
   }
 
@@ -237,13 +238,13 @@ import { applyThemeState } from "./themes.js";
 
   $("set-sync-mdev-now")?.addEventListener("click", async () => {
     const st = $("settings-save-status");
-    if (st) st.textContent = "Synchronisiere models.dev…";
+    if (st) st.textContent = t("dyn_syncing");
     try {
       const r = await apiFetch("/api/providers/sync", { method: "POST" });
-      if (st) st.textContent = r.ok ? "✓ models.dev aktualisiert" : "Sync fehlgeschlagen";
+      if (st) st.textContent = r.ok ? "✓ " + t("dyn_sync_ok") : t("dyn_sync_fail");
       void refreshLiveModelPicker();
     } catch (e) {
-      if (st) st.textContent = `Fehler: ${e.message}`;
+      if (st) st.textContent = t("dyn_error", e.message);
     }
   });
   $("set-export-btn")?.addEventListener("click", () => {
@@ -262,18 +263,18 @@ import { applyThemeState } from "./themes.js";
       const parsed = JSON.parse(await f.text());
       await saveAllSettings(parsed);
     } catch (e) {
-      if ($("settings-save-status")) $("settings-save-status").textContent = `Ungültige JSON-Datei: ${e.message}`;
+      if ($("settings-save-status")) $("settings-save-status").textContent = t("dyn_invalid_json", e.message);
     }
     ev.target.value = "";
   });
   $("set-reset-btn")?.addEventListener("click", async () => {
-    if (!window.confirm("Alle Einstellungen wirklich auf Werkseinstellungen zurücksetzen?")) return;
+    if (!window.confirm(t("dyn_reset_confirm"))) return;
     const r = await apiFetch("/api/settings/reset", { method: "POST" });
     if (r.ok) {
       const d = await r.json();
       populateSettingsForm(d.settings);
       applySettingsLive(d.settings);
-      if ($("settings-save-status")) $("settings-save-status").textContent = "✓ Zurückgesetzt";
+      if ($("settings-save-status")) $("settings-save-status").textContent = "✓ " + t("dyn_reset_done");
     }
   });
 

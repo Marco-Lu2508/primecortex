@@ -1,5 +1,6 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { escapeHtml, safeUrl } from "./markdown.js";
+import { t } from "./i18n.js";
 import { $ } from "./state.js";
 
 // ---- Pure-Rust Media Suite UI: Inline Video/Image Lightbox/Audio Players + TTS Vorlesen + Push-to-Talk STT ----
@@ -8,7 +9,7 @@ import { $ } from "./state.js";
   const lb = document.createElement("div");
   lb.id = "pc-media-lightbox";
   lb.style.cssText = "display:none;position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.86);align-items:center;justify-content:center;flex-direction:column;gap:12px;padding:24px;";
-  lb.innerHTML = `<img id="pc-lb-img" style="max-width:92vw;max-height:80vh;border-radius:10px;box-shadow:0 12px 48px rgba(0,0,0,0.6);" alt="Preview"><div style="display:flex;gap:10px;align-items:center;"><a id="pc-lb-dl" class="btn accent" download>Herunterladen</a><button id="pc-lb-close" class="btn secondary" type="button">Schließen</button></div>`;
+  lb.innerHTML = `<img id="pc-lb-img" style="max-width:92vw;max-height:80vh;border-radius:10px;box-shadow:0 12px 48px rgba(0,0,0,0.6);" alt="Preview"><div style="display:flex;gap:10px;align-items:center;"><a id="pc-lb-dl" class="btn accent" download>${t("dyn_download_word")}</a><button id="pc-lb-close" class="btn secondary" type="button">${t("schlie_en")}</button></div>`;
   document.body.appendChild(lb);
   lb.addEventListener("click", (e) => { if (e.target === lb || e.target.id === "pc-lb-close") lb.style.display = "none"; });
 
@@ -34,9 +35,9 @@ import { $ } from "./state.js";
         btn.type = "button";
         btn.className = "btn ghost";
         btn.style.cssText = "height:24px;padding:0 8px;font-size:11px;";
-        btn.textContent = "🔊 Vorlesen";
+        btn.textContent = t("dyn_read_aloud");
         btn.onclick = async () => {
-          const rawText = (el.querySelector(".msg-body")?.innerText || el.innerText || "").replace("🔊 Vorlesen", "").trim();
+          const rawText = (el.querySelector(".msg-body")?.innerText || el.innerText || "").replace(t("dyn_read_aloud"), "").trim();
           if (!rawText) return;
           btn.textContent = "⏳…";
           try {
@@ -49,7 +50,7 @@ import { $ } from "./state.js";
               const d = await r.json();
               const audio = new Audio(`data:${d.mime_type || "audio/wav"};base64,${d.data_base64}`);
               void audio.play();
-              btn.textContent = "🔊 Vorlesen";
+              btn.textContent = t("dyn_read_aloud");
               return;
             }
           } catch (_) {}
@@ -57,7 +58,7 @@ import { $ } from "./state.js";
             window.speechSynthesis.cancel();
             window.speechSynthesis.speak(new SpeechSynthesisUtterance(rawText.slice(0, 1500)));
           }
-          btn.textContent = "🔊 Vorlesen";
+          btn.textContent = t("dyn_read_aloud");
         };
         bar.appendChild(btn);
         el.appendChild(bar);
@@ -76,19 +77,19 @@ import { $ } from "./state.js";
             if (lower.endsWith(".mp4") || lower.endsWith(".webm")) {
               const card = document.createElement("div");
               card.style.cssText = "display:flex;flex-direction:column;gap:4px;max-width:480px;";
-              card.innerHTML = `<video controls playsinline src="${safe}" style="width:100%;border-radius:10px;border:1px solid var(--border);"></video><a href="${safe}" download style="font-size:11px;color:var(--text-2);">⬇ Video herunterladen</a>`;
+              card.innerHTML = `<video controls playsinline src="${safe}" style="width:100%;border-radius:10px;border:1px solid var(--border);"></video><a href="${safe}" download style="font-size:11px;color:var(--text-2);">${t("dyn_download_video")}</a>`;
               wrap.appendChild(card);
             } else if (lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".webp")) {
               const card = document.createElement("div");
               card.style.cssText = "display:flex;flex-direction:column;gap:4px;";
-              card.innerHTML = `<img src="${safe}" style="max-width:340px;max-height:280px;border-radius:10px;border:1px solid var(--border);cursor:zoom-in;" alt="Generated image"><a href="${safe}" download style="font-size:11px;color:var(--text-2);">⬇ Bild herunterladen</a>`;
+              card.innerHTML = `<img src="${safe}" style="max-width:340px;max-height:280px;border-radius:10px;border:1px solid var(--border);cursor:zoom-in;" alt="${t("dyn_generated_image")}"><a href="${safe}" download style="font-size:11px;color:var(--text-2);">${t("dyn_download_image")}</a>`;
               const lbImg = card.querySelector("img");
               if (lbImg) lbImg.addEventListener("click", () => window.openMediaLightbox(url));
               wrap.appendChild(card);
             } else if (lower.endsWith(".wav") || lower.endsWith(".mp3") || lower.endsWith(".ogg")) {
               const card = document.createElement("div");
               card.style.cssText = "display:flex;flex-direction:column;gap:4px;min-width:260px;";
-              card.innerHTML = `<audio controls src="${safe}"></audio><a href="${safe}" download style="font-size:11px;color:var(--text-2);">⬇ Audio herunterladen</a>`;
+              card.innerHTML = `<audio controls src="${safe}"></audio><a href="${safe}" download style="font-size:11px;color:var(--text-2);">${t("dyn_download_audio")}</a>`;
               wrap.appendChild(card);
             }
           }

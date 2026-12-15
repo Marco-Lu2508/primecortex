@@ -1,18 +1,12 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { escapeHtml } from "./markdown.js";
-import { $, activeReasoningLevels, currentLang, currentReasoningLevel, setCurrentReasoningLevel } from "./state.js";
+import { t } from "./i18n.js";
+import { $, activeReasoningLevels, currentReasoningLevel, setCurrentReasoningLevel } from "./state.js";
 
-const EFFORT_LABELS = {
-  en: { off: "Off", none: "Off", on: "On", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "xHigh", max: "Max" },
-  de: { off: "Aus", none: "Aus", on: "An", minimal: "Minimal", low: "Niedrig", medium: "Mittel", high: "Hoch", xhigh: "Sehr hoch", max: "Max" },
-  fr: { off: "Aucun", none: "Aucun", on: "Activé", minimal: "Minimal", low: "Faible", medium: "Moyen", high: "Élevé", xhigh: "Très élevé", max: "Max" },
-  es: { off: "Apagado", none: "Apagado", on: "Activado", minimal: "Mínimo", low: "Bajo", medium: "Medio", high: "Alto", xhigh: "Muy alto", max: "Max" },
-  ja: { off: "オフ", none: "オフ", on: "オン", minimal: "最小", low: "低", medium: "中", high: "高", xhigh: "特高", max: "最大" },
-  zh: { off: "关闭", none: "关闭", on: "开启", minimal: "最小", low: "低", medium: "中", high: "高", xhigh: "超高", max: "最大" },
-};
 function formatEffortLabel(lvl) {
-  const m = EFFORT_LABELS[currentLang] || EFFORT_LABELS.en;
-  return m[(lvl || "").toLowerCase()] || lvl;
+  const key = "dyn_effort_" + (lvl || "").toLowerCase();
+  const label = t(key);
+  return label === key ? lvl : label;
 }
 function closeEffortPopover() {
   const pop = $("effort-popover");
@@ -108,4 +102,3 @@ $("gh-eye-btn")?.addEventListener("click", () => {
 });
 
 export { closeEffortPopover, formatEffortLabel, renderEffortPopover, syncEffortUi };
-export { EFFORT_LABELS };

@@ -7,15 +7,38 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 
+function stubEl() {
+  return {
+    style: { setProperty() {}, removeProperty() {} },
+    dataset: {},
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    textContent: "",
+    innerHTML: "",
+    value: "",
+    addEventListener() {},
+    appendChild() {},
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    setAttribute() {},
+  };
+}
+const stubEls = new Map();
 globalThis.document = {
-  getElementById: () => null,
+  getElementById: (id) => {
+    if (!stubEls.has(id)) stubEls.set(id, stubEl());
+    return stubEls.get(id);
+  },
   querySelectorAll: () => [],
-  createElement: () => ({ style: {}, classList: { add() {}, remove() {}, toggle() {} } }),
+  querySelector: () => null,
+  createElement: () => stubEl(),
   addEventListener: () => {},
+  body: stubEl(),
   documentElement: { dataset: {}, style: { setProperty() {}, removeProperty() {} }, classList: { add() {}, remove() {} } },
 };
 globalThis.localStorage = { getItem: () => null, setItem: () => {} };
 globalThis.window = globalThis;
+globalThis.MutationObserver = class { observe() {} disconnect() {} };
+globalThis.setInterval = () => 0;
 
 const { WEB_THEMES } = await import("../js/themes.js");
 const tm = await import("../js/theme-model.js");

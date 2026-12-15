@@ -3,7 +3,8 @@ import { activateView } from "./core-views.js";
 import { escapeHtml } from "./markdown.js";
 import { filterModelsForTier, loadProviders } from "./providers-a.js";
 import { openProviderConfigModal } from "./providers-b.js";
-import { $, activeModelId, activeProviderId, currentLang, editingAllowedModels, mpSelectedIdx, picker, promptEl, providersCache, setEditingAllowedModels, setMpSelectedIdx } from "./state.js";
+import { t } from "./i18n.js";
+import { $, activeModelId, activeProviderId, editingAllowedModels, mpSelectedIdx, picker, promptEl, providersCache, setEditingAllowedModels, setMpSelectedIdx } from "./state.js";
 
 
 function isNonChatModelJs(id) {
@@ -56,7 +57,7 @@ function renderAllowedChips() {
   if (!box) return;
   box.innerHTML = "";
   if (!editingAllowedModels.length) {
-    box.innerHTML = `<span class="helper" style="font-size:11.5px;">Noch keine eigenen Modelle eingetragen — nutzt entdeckte Account-Modelle oder Standard-Modell.</span>`;
+    box.innerHTML = `<span class="helper" style="font-size:11.5px;">${t("dyn_no_own_models")}</span>`;
     return;
   }
   for (const mid of editingAllowedModels) {
@@ -186,7 +187,7 @@ function renderModelPickerList() {
         <span>${escapeHtml(p.name || p.id)}</span>
         <span style="font-weight:500;opacity:0.75;text-transform:none;">${escapeHtml(srcLabel)}</span>
       </span>
-      <button type="button" class="mp-edit-prov" title="Meine Modelle für ${escapeHtml(p.name || p.id)} bearbeiten" style="border:0;background:transparent;color:var(--muted);cursor:pointer;font-size:11px;padding:1px 5px;border-radius:5px;">Bearbeiten</button>
+      <button type="button" class="mp-edit-prov" title="${t("dyn_edit_my_models", escapeHtml(p.name || p.id))}" style="border:0;background:transparent;color:var(--muted);cursor:pointer;font-size:11px;padding:1px 5px;border-radius:5px;">${t("dyn_edit_word")}</button>
     `;
     hdr.querySelector(".mp-edit-prov").onclick = (ev) => {
       ev.stopPropagation();
@@ -228,21 +229,7 @@ function renderModelPickerList() {
   if (totalShown === 0) {
     const empty = document.createElement("div");
     empty.style.cssText = "padding:14px 10px;font-size:12px;color:var(--muted);text-align:center;";
-    const mpEmpty = {
-      de: "Noch kein Provider konfiguriert — unten „Provider & API-Keys verwalten“ öffnen.",
-      fr: "Aucun fournisseur configuré — ouvrez « Gérer fournisseurs & clés API » ci-dessous.",
-      es: "Aún no hay proveedores configurados — abre « Gestionar proveedores y claves API » abajo.",
-      ja: "プロバイダーが未設定です。下の「プロバイダーとAPIキーを管理」を開いてください。",
-      zh: "尚未配置提供商 — 请打开下方的“管理提供商与 API 密钥”。",
-    }[currentLang] || "No provider configured yet — open “Manage providers & API keys” below.";
-    const mpNoMatch = {
-      de: `Kein Chat-Modell für „${q}“ gefunden — unten als Custom-ID eingeben.`,
-      fr: `Aucun modèle de chat pour « ${q} » — saisissez un ID personnalisé ci-dessous.`,
-      es: `Sin modelo de chat para «${q}» — ingresa un ID personalizado abajo.`,
-      ja: `「${q}」のチャットモデルが見つかりません。下にカスタムIDを入力してください。`,
-      zh: `未找到“${q}”的聊天模型 — 请在下方输入自定义 ID。`,
-    }[currentLang] || `No chat model for “${q}” — enter a custom ID below.`;
-    empty.textContent = q ? mpNoMatch : mpEmpty;
+    empty.textContent = q ? t("dyn_mp_no_match", q) : t("dyn_mp_no_provider");
     listEl.appendChild(empty);
   }
 }

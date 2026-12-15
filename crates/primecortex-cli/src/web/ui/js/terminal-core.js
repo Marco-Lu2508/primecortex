@@ -1,5 +1,6 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { escapeHtml } from "./markdown.js";
+import { t } from "./i18n.js";
 import { $, activeTermId, runTermRenderHook } from "./state.js";
 import { sendTermInput } from "./terminal-ws.js";
 
@@ -211,7 +212,7 @@ function renderTermOutput() {
   if (scr.altActive) {
     out.style.whiteSpace = "pre";
     out.innerHTML = scr.toHtml();
-    if ($("term-mode-badge")) $("term-mode-badge").textContent = "Fullscreen TUI (raw keys active)";
+    if ($("term-mode-badge")) $("term-mode-badge").textContent = t("dyn_tui_fullscreen");
   } else {
     out.style.whiteSpace = "pre-wrap";
     out.innerHTML = ansiToHtml(termBuffers[activeTermId] || "");
@@ -231,12 +232,12 @@ function appendTermChunk(id, chunk) {
 }
 $("term-output")?.addEventListener("focus", () => {
   if ($("term-mode-badge") && (!activeTermId || !getTermScreen(activeTermId).altActive)) {
-    $("term-mode-badge").textContent = "Raw keyboard active (Esc / Tab / Arrows / Ctrl+C)";
+    $("term-mode-badge").textContent = t("dyn_raw_keys_active");
   }
 });
 $("term-output")?.addEventListener("blur", () => {
   if ($("term-mode-badge") && (!activeTermId || !getTermScreen(activeTermId).altActive)) {
-    $("term-mode-badge").textContent = "Click terminal for raw keys (vim/htop)";
+    $("term-mode-badge").textContent = t("click_terminal_for_raw_keys_vim_htop");
   }
 });
 $("term-output")?.addEventListener("keydown", (e) => {

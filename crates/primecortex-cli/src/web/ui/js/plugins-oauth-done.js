@@ -1,5 +1,6 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { loadNativePlugins } from "./plugins-b.js";
+import { t } from "./i18n.js";
 import { $ } from "./state.js";
 
 window.addEventListener("message", async (ev) => {
@@ -9,12 +10,12 @@ window.addEventListener("message", async (ev) => {
   const toast = $("oauth-toast");
   if (data.ok) {
     if (toast) {
-      toast.textContent = `✓ ${data.display_name} verbunden (${(data.connected_plugins || []).length} Apps)`;
+      toast.textContent = "✓ " + t("dyn_oauth_done_n", data.display_name, (data.connected_plugins || []).length);
       toast.style.color = "#3fb950";
     }
     await loadNativePlugins();
   } else if (toast) {
-    toast.textContent = `OAuth Fehler: ${data.error || "abgebrochen"}`;
+    toast.textContent = t("dyn_oauth_error", data.error || t("dyn_aborted"));
     toast.style.color = "#f87171";
   }
 });

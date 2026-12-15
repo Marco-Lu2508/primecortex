@@ -3,6 +3,7 @@ import { activateView } from "./core-views.js";
 import { autoSizePrompt } from "./inspector.js";
 import { escapeHtml } from "./markdown.js";
 import { newSession } from "./sessions.js";
+import { t } from "./i18n.js";
 import { $, picker, promptEl, transcript } from "./state.js";
 
 // --- @-mention picker ---
@@ -34,22 +35,22 @@ function mentionValue(item) {
 }
 
 function mentionLabel(item) {
-  if (mentionTab === "agents") return item.label + " (" + item.id + ")" + (item.installed ? "" : ", not installed");
+  if (mentionTab === "agents") return item.label + " (" + item.id + ")" + (item.installed ? "" : t("dyn_not_installed_suffix"));
   if (mentionTab === "assistants") return item.name + " -> " + item.agent_id;
   if (mentionTab === "files" || mentionTab === "skills") return String(item);
-  if (mentionTab === "sessions") return (item.title || "(untitled)") + " (" + item.id + ")";
+  if (mentionTab === "sessions") return (item.title || t("dyn_untitled")) + " (" + item.id + ")";
   return (item.sha || "") + " " + (item.subject || "");
 }
 
 const WEB_SLASH = [
-  ["/new", "Start a new session"],
-  ["/providers", "Open Providers & Custom Endpoints"],
-  ["/files", "Open Workspace Files & Git Diff"],
-  ["/memory", "Open Memory & Knowledge Graph"],
-  ["/skills", "Open Skills editor & catalog"],
-  ["/plugins", "Open Plugins hub"],
-  ["/fork", "Fork current session"],
-  ["/clear", "Clear transcript view"],
+  ["/new", "dyn_slash_new"],
+  ["/providers", "dyn_slash_providers"],
+  ["/files", "dyn_slash_files"],
+  ["/memory", "dyn_slash_memory"],
+  ["/skills", "dyn_slash_skills"],
+  ["/plugins", "dyn_slash_plugins"],
+  ["/fork", "dyn_slash_fork"],
+  ["/clear", "dyn_slash_clear"],
 ];
 
 function handleWebSlash(text) {
@@ -71,7 +72,7 @@ function renderMentionItems() {
     li.onclick = () => insertMention(mentionValue(item));
     ul.appendChild(li);
   }
-  if (!items.length) { const li = document.createElement("li"); li.className = "hint"; li.textContent = "nothing here"; ul.appendChild(li); }
+  if (!items.length) { const li = document.createElement("li"); li.className = "hint"; li.textContent = t("dyn_nothing_here"); ul.appendChild(li); }
 }
 
 function insertMention(value) {
@@ -94,7 +95,7 @@ promptEl.addEventListener("input", () => {
       const ul = $("mention-items"); ul.innerHTML = "";
       for (const [cmd, desc] of hits) {
         const li = document.createElement("li");
-        li.innerHTML = `<strong>${escapeHtml(cmd)}</strong> <span class="hint">${escapeHtml(desc)}</span>`;
+        li.innerHTML = `<strong>${escapeHtml(cmd)}</strong> <span class="hint">${escapeHtml(t(desc))}</span>`;
         li.onclick = () => { promptEl.value = cmd; picker.classList.remove("open"); handleWebSlash(cmd); promptEl.value = ""; autoSizePrompt(); };
         ul.appendChild(li);
       }

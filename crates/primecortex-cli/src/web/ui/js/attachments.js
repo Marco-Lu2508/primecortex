@@ -3,6 +3,7 @@ import { pollBackground } from "./audit.js";
 import { loadMentions } from "./mentions.js";
 import { safeUrl } from "./sanitize.js";
 import { loadSessions } from "./sessions.js";
+import { t } from "./i18n.js";
 import { $, pendingAttachments } from "./state.js";
 
 // ---- Multimodal Attachment Upload (Drag-&-Drop, Picker, Strg+V Paste) ----
@@ -38,14 +39,14 @@ function renderAttachmentPreviewBar() {
     nm.textContent = att.filename;
     const sz = document.createElement("span");
     sz.className = "attach-chip-size";
-    sz.textContent = (att.preview_kind || "file").toUpperCase() + " · " + formatBytesHuman(att.size_bytes);
+    sz.textContent = (att.preview_kind || "file").toUpperCase() + ", " + formatBytesHuman(att.size_bytes);
     meta.appendChild(nm);
     meta.appendChild(sz);
     chip.appendChild(meta);
     const rm = document.createElement("button");
     rm.type = "button";
     rm.className = "attach-chip-rm";
-    rm.title = "Anhang entfernen";
+    rm.title = t("dyn_remove_attachment");
     rm.textContent = "×";
     rm.addEventListener("click", () => {
       pendingAttachments.splice(idx, 1);

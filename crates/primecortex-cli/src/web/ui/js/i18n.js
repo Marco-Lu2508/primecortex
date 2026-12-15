@@ -1,6 +1,11 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { APPROVAL_LABELS, renderApprovalMode } from "./approval-mode.js";
 import { syncEffortUi } from "./effort.js";
+import { STRINGS_SETTINGS } from "./i18n-strings-settings.js";
+import { STRINGS_DYN_A } from "./i18n-strings-dyn-a.js";
+import { STRINGS_DYN_B } from "./i18n-strings-dyn-b.js";
+import { STRINGS_VIEWS_A } from "./i18n-strings-views-a.js";
+import { STRINGS_VIEWS_B } from "./i18n-strings-views-b.js";
 import { renderSessionsList } from "./sessions.js";
 import { $, currentApprovalMode, currentLang, lastHarnessRev, setCurrentLang, setLastHarnessRev, splitBrowserId } from "./state.js";
 import { applyWebTheme } from "./themes.js";
@@ -165,10 +170,25 @@ const I18N = {
   },
 };
 
+// Catalogs in i18n-strings-*.js carry en/de/fr for every data-i18n key
+// and every dynamic t() string (F2). es/ja/zh fall back to en per key.
+for (const part of [STRINGS_SETTINGS, STRINGS_VIEWS_A, STRINGS_VIEWS_B, STRINGS_DYN_A, STRINGS_DYN_B]) {
+  for (const lang of ["en", "de", "fr"]) Object.assign(I18N[lang], part[lang]);
+}
+
+/** Catalog lookup for dynamic strings: current language, then en. */
+function t(key, ...args) {
+  const map = I18N[currentLang] || {};
+  let s = map[key] ?? I18N.en[key] ?? key;
+  args.forEach((a, i) => { s = s.replaceAll(`{${i}}`, String(a)); });
+  return s;
+}
+
 function applyLanguage(lang) {
   const code = I18N[lang] ? lang : "en";
   setCurrentLang(code);
   const t = I18N[code];
+  const tt = (key) => t[key] ?? I18N.en[key] ?? key;
   if ($("lang-select")) $("lang-select").value = code;
   document.documentElement.lang = code;
   const setText = (sel, txt) => { const el = document.querySelector(sel); if (el) el.textContent = txt; };
@@ -244,6 +264,19 @@ function applyLanguage(lang) {
   setText("#mp-manage-providers-btn span:first-child", t.mp_manage);
   const mpUseBtn = document.querySelector("#mp-custom-form button[type=\"submit\"]");
   if (mpUseBtn) mpUseBtn.textContent = t.mp_use;
+  // Generic catalog pass (F2): every data-i18n/data-i18n-ph/-title/-aria
+  // element in the static shell. Mixed-content elements keep their
+  // children: only the first text node is replaced.
+  document.querySelectorAll("[data-i18n]").forEach((el) => {
+    const v = tt(el.dataset.i18n);
+    if (!el.children.length) { el.textContent = v; return; }
+    for (const node of el.childNodes) {
+      if (node.nodeType === 3 && node.textContent.trim()) { node.nodeValue = v; return; }
+    }
+  });
+  document.querySelectorAll("[data-i18n-ph]").forEach((el) => { el.placeholder = tt(el.dataset.i18nPh); });
+  document.querySelectorAll("[data-i18n-title]").forEach((el) => { el.title = tt(el.dataset.i18nTitle); });
+  document.querySelectorAll("[data-i18n-aria]").forEach((el) => { el.setAttribute("aria-label", tt(el.dataset.i18nAria)); });
   // Rows and chips rendered earlier keep the old language until
   // re-rendered; refresh them now so a switch leaves nothing behind.
   renderSessionsList();
@@ -283,4 +316,4 @@ $("lang-select")?.addEventListener("change", async () => {
 });
 // Poll harness config so agent self-customization (`harness.set_ui`) updates UI live!
 setInterval(() => syncHarnessConfig(false), 3500);
-export { I18N, applyLanguage, syncHarnessConfig };
+export { I18N, applyLanguage, syncHarnessConfig, t };

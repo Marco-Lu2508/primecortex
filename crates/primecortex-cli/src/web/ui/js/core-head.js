@@ -1,4 +1,5 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
+import { t } from "./i18n.js";
 import { $, promptEl, transcript } from "./state.js";
 
 
@@ -31,7 +32,7 @@ syncChatEmptyState();
 $("copy-setup-cmd")?.addEventListener("click", async () => {
   try { await navigator.clipboard.writeText("primecortex setup"); } catch (e) {}
   const el = $("copy-setup-cmd");
-  if (el) { const sp = el.querySelectorAll("span")[1]; if (sp) { sp.textContent = "Copied!"; setTimeout(() => { sp.textContent = "primecortex setup"; }, 1200); } }
+  if (el) { const sp = el.querySelectorAll("span")[1]; if (sp) { sp.textContent = t("dyn_copied_bang"); setTimeout(() => { sp.textContent = "primecortex setup"; }, 1200); } }
 });
 
 $("attach-mention")?.addEventListener("click", () => {

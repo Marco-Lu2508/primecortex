@@ -5,6 +5,7 @@ import { autoSizePrompt } from "./inspector.js";
 import { addMsg } from "./markdown.js";
 import { loadMentions } from "./mentions.js";
 import { loadModelsHeader, loadSessions } from "./sessions.js";
+import { t } from "./i18n.js";
 import { $, promptEl } from "./state.js";
 
 // --- Voice dictation (Web Speech API, feature-detected) ---
@@ -20,15 +21,15 @@ function setMicIdle(title) {
 function initDictation() {
   if (!window.isSecureContext) {
     micBtn.disabled = true;
-    micBtn.title = "Dictation unavailable: needs a secure context — open this page via localhost or HTTPS (put a reverse proxy with TLS in front of the binary; the binary itself serves plain HTTP)";
+    micBtn.title = t("dyn_dict_unavailable_secure");
     return;
   }
   if (!SpeechRecognitionCtor) {
     micBtn.disabled = true;
-    micBtn.title = "Dictation unavailable: this browser has no Web Speech API (SpeechRecognition). Try a Chromium-based browser.";
+    micBtn.title = t("dyn_dict_unavailable_api");
     return;
   }
-  setMicIdle("Dictate into the composer (Web Speech API)");
+  setMicIdle(t("dyn_dictate_idle"));
 }
 
 function startDictation() {
@@ -43,15 +44,15 @@ function startDictation() {
       promptEl.value += sep + finalText; autoSizePrompt(); promptEl.focus();
     }
   };
-  rec.onerror = (ev) => { addMsg("system", "Dictation error: " + (ev.error || "unknown")); setMicIdle("Dictate into the composer (Web Speech API)"); };
-  rec.onend = () => { if (dictation === rec) dictation = null; setMicIdle("Dictate into the composer (Web Speech API)"); };
-  dictation = rec; dictating = true; micBtn.classList.add("recording"); micBtn.innerHTML = STOP_SVG; micBtn.title = "Recording — click to stop dictation";
-  try { rec.start(); } catch (e) { dictation = null; setMicIdle("Dictate into the composer (Web Speech API)"); }
+  rec.onerror = (ev) => { addMsg("system", t("dyn_dict_error", ev.error || "unknown")); setMicIdle(t("dyn_dictate_idle")); };
+  rec.onend = () => { if (dictation === rec) dictation = null; setMicIdle(t("dyn_dictate_idle")); };
+  dictation = rec; dictating = true; micBtn.classList.add("recording"); micBtn.innerHTML = STOP_SVG; micBtn.title = t("dyn_recording_title");
+  try { rec.start(); } catch (e) { dictation = null; setMicIdle(t("dyn_dictate_idle")); }
 }
 
 micBtn.addEventListener("click", () => {
   if (micBtn.disabled) return;
-  if (dictating && dictation) { dictation.stop(); setMicIdle("Dictate into the composer (Web Speech API)"); return; }
+  if (dictating && dictation) { dictation.stop(); setMicIdle(t("dyn_dictate_idle")); return; }
   startDictation();
 });
 

@@ -2,66 +2,66 @@
   <aside id="inbox-drawer" style="display:none;position:fixed;top:52px;right:16px;width:380px;max-width:calc(100vw - 32px);max-height:74vh;background:var(--bg-menu);color:var(--text);border:1px solid var(--border);border-radius:14px;box-shadow:var(--shadow-menu);z-index:200;flex-direction:column;overflow:hidden;">
     <div style="display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-bottom:1px solid var(--border);">
       <div>
-        <div style="font-size:13.5px;font-weight:600;color:var(--text);">Proaktive Agent-Inbox</div>
-        <div style="font-size:11px;color:var(--muted);">Autonome Updates, Team-Änderungen &amp; Hintergrund-Tasks</div>
+        <div style="font-size:13.5px;font-weight:600;color:var(--text);" data-i18n="proaktive_agent_inbox">Proactive agent inbox</div>
+        <div style="font-size:11px;color:var(--muted);" data-i18n="autonome_updates_team_anderungen_amp_hintergrund_tasks">Autonomous updates, team changes &amp; background tasks</div>
       </div>
       <div style="display:flex;gap:6px;align-items:center;">
-        <button id="inbox-read-all" class="btn ghost" style="height:26px;font-size:11.5px;padding:0 8px;" type="button">Alle gelesen</button>
-        <button id="inbox-close" class="btn ghost icon-only" style="width:26px;height:26px;" type="button" aria-label="Close">×</button>
+        <button id="inbox-read-all" class="btn ghost" style="height:26px;font-size:11.5px;padding:0 8px;" type="button" data-i18n="alle_gelesen">Mark all read</button>
+        <button id="inbox-close" class="btn ghost icon-only" style="width:26px;height:26px;" type="button" aria-label="Close" data-i18n-aria="close">×</button>
       </div>
     </div>
     <div id="proactive-bar" style="padding:8px 12px;border-bottom:1px solid var(--border);display:flex;flex-direction:column;gap:6px;background:rgba(255,255,255,0.015);">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
         <label style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text);cursor:pointer;">
           <input id="proactive-optin-toggle" type="checkbox">
-          <span>Always-On Proactive (Read-Only, Opt-In)</span>
+          <span data-i18n="always_on_proactive_read_only_opt_in">Always-on proactive (read-only, opt-in)</span>
         </label>
-        <span id="proactive-budget-pill" style="font-size:10.5px;color:var(--muted);">0 / 50k Tok</span>
+        <span id="proactive-budget-pill" style="font-size:10.5px;color:var(--muted);" data-i18n="0_50k_tok">0 / 50k tok</span>
       </div>
       <div style="display:flex;gap:6px;align-items:center;">
-        <button id="proactive-add-resp" class="btn secondary" style="height:24px;font-size:11px;padding:0 8px;" type="button">+ Aufgabe</button>
-        <button id="proactive-run-now" class="btn ghost" style="height:24px;font-size:11px;padding:0 8px;" type="button">Jetzt prüfen</button>
-        <span id="proactive-resp-count" style="font-size:10.5px;color:var(--muted);margin-left:auto;">0 Aufgaben</span>
+        <button id="proactive-add-resp" class="btn secondary" style="height:24px;font-size:11px;padding:0 8px;" type="button" data-i18n="aufgabe">+ Task</button>
+        <button id="proactive-run-now" class="btn ghost" style="height:24px;font-size:11px;padding:0 8px;" type="button" data-i18n="jetzt_prufen">Check now</button>
+        <span id="proactive-resp-count" style="font-size:10.5px;color:var(--muted);margin-left:auto;" data-i18n="0_aufgaben">0 tasks</span>
       </div>
     </div>
     <div id="proactive-cards-list" style="overflow-y:auto;padding:8px 10px 0 10px;display:flex;flex-direction:column;gap:8px;"></div>
     <div id="inbox-list" style="overflow-y:auto;padding:10px;display:flex;flex-direction:column;gap:8px;max-height:calc(74vh - 132px);">
-      <div class="hint" style="padding:16px;text-align:center;">Noch keine proaktiven Nachrichten.</div>
+      <div class="hint" style="padding:16px;text-align:center;" data-i18n="noch_keine_proaktiven_nachrichten">No proactive messages yet.</div>
     </div>
   </aside>
 
   <div id="oauth-setup-modal" class="modal-backdrop" style="z-index:260;padding:16px;align-items:center;">
     <div class="modal-card" style="max-width:480px;max-height:calc(100vh - 32px);overflow-y:auto;padding:18px 20px;gap:10px;">
       <div class="modal-head">
-        <h3 id="oauth-modal-title">OAuth-Anmeldung einrichten</h3>
-        <button id="oauth-modal-close" class="btn ghost icon-only" type="button" aria-label="Close">×</button>
+        <h3 id="oauth-modal-title" data-i18n="oauth_anmeldung_einrichten">Set up OAuth sign-in</h3>
+        <button id="oauth-modal-close" class="btn ghost icon-only" type="button" aria-label="Close" data-i18n-aria="close">×</button>
       </div>
       <div id="oauth-modal-desc" class="hint" style="font-size:12.5px;line-height:1.5;margin-bottom:10px;"></div>
       <div class="field" style="margin-bottom:10px;">
-        <label>1. Diese Redirect-URI in der Entwickler-Konsole eintragen</label>
+        <label data-i18n="1_diese_redirect_uri_in_der_entwickler_konsole">1. Enter this redirect URI in the developer console</label>
         <div class="row">
           <input id="oauth-modal-redirect" class="input mono" readonly style="font-size:11.5px;">
-          <button id="oauth-copy-redirect" class="btn secondary" type="button" style="white-space:nowrap;">Kopieren</button>
+          <button id="oauth-copy-redirect" class="btn secondary" type="button" style="white-space:nowrap;" data-i18n="kopieren">Copy</button>
         </div>
         <div style="margin-top:6px;">
-          <a id="oauth-modal-console" href="#" target="_blank" rel="noopener noreferrer" class="btn secondary" style="display:inline-flex;align-items:center;gap:6px;text-decoration:none;height:30px;font-size:12px;">Entwickler-Konsole öffnen ↗</a>
+          <a id="oauth-modal-console" href="#" target="_blank" rel="noopener noreferrer" class="btn secondary" style="display:inline-flex;align-items:center;gap:6px;text-decoration:none;height:30px;font-size:12px;" data-i18n="entwickler_konsole_offnen">Open developer console ↗</a>
         </div>
       </div>
       <div class="field" style="margin-bottom:8px;">
-        <label for="oauth-modal-cid">2. Client ID</label>
-        <input id="oauth-modal-cid" class="input mono" placeholder="Client ID aus der Konsole...">
+        <label for="oauth-modal-cid" data-i18n="2_client_id">2. Client ID</label>
+        <input id="oauth-modal-cid" class="input mono" placeholder="Client ID from the console..." data-i18n-ph="client_id_aus_der_konsole">
       </div>
       <div class="field" style="margin-bottom:10px;">
-        <label for="oauth-modal-csec">Client Secret (falls vom Anbieter verlangt)</label>
-        <input id="oauth-modal-csec" class="input mono" type="password" placeholder="Optional bei Public PKCE Apps">
+        <label for="oauth-modal-csec" data-i18n="client_secret_falls_vom_anbieter_verlangt">Client secret (if your provider requires one)</label>
+        <input id="oauth-modal-csec" class="input mono" type="password" placeholder="Optional for public PKCE apps" data-i18n-ph="optional_bei_public_pkce_apps">
         <span id="oauth-modal-env-hint" class="helper mono" style="font-size:11px;"></span>
       </div>
       <div id="oauth-modal-err" class="hint" style="color:#f87171;font-size:12px;min-height:16px;"></div>
       <div class="modal-foot">
-        <button id="oauth-modal-cancel" class="btn ghost" type="button">Abbrechen</button>
-        <button id="oauth-modal-save-go" class="oauth-btn" type="button">Speichern &amp; jetzt anmelden →</button>
+        <button id="oauth-modal-cancel" class="btn ghost" type="button" data-i18n="abbrechen">Cancel</button>
+        <button id="oauth-modal-save-go" class="oauth-btn" type="button" data-i18n="speichern_amp_jetzt_anmelden">Save &amp; sign in now →</button>
       </div>
     </div>
   </div>
 
-  <div id="split-resizer" class="split-resizer" title="Drag to resize split pane"></div>
+  <div id="split-resizer" class="split-resizer" title="Drag to resize split pane" data-i18n-title="drag_to_resize_split_pane"></div>

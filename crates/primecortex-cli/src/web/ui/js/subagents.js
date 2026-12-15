@@ -1,5 +1,6 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { escapeHtml } from "./markdown.js";
+import { t } from "./i18n.js";
 import { $ } from "./state.js";
 
 async function loadSubagentsTree() {
@@ -8,7 +9,7 @@ async function loadSubagentsTree() {
   const d = await r.json();
   const items = d.subagents || [];
   if (!items.length) {
-    box.textContent = `No subagents spawned yet (max recursive depth: ${d.max_depth || 3}).`;
+    box.textContent = t("dyn_no_subagents", d.max_depth || 3);
     return;
   }
   box.innerHTML = "";
@@ -19,20 +20,20 @@ async function loadSubagentsTree() {
     head.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;";
     const badge = document.createElement("span");
     badge.className = "mono";
-    badge.innerHTML = `<strong>${escapeHtml(s.id)}</strong> <span class="hint">d${s.depth}/${s.max_depth} · ${escapeHtml(s.status)}${s.read_only ? " · ro" : ""} · ${s.steps} steps · ${s.elapsed_ms}ms</span>`;
+    badge.innerHTML = `<strong>${escapeHtml(s.id)}</strong> <span class="hint">d${s.depth}/${s.max_depth}, ${escapeHtml(s.status)}${s.read_only ? ", ro" : ""}, ${s.steps} ${t("dyn_steps_word")}, ${s.elapsed_ms}ms</span>`;
     const actions = document.createElement("div");
     actions.style.cssText = "display:flex;gap:6px;";
     if (s.status === "running") {
       const steerBtn = document.createElement("button");
-      steerBtn.className = "btn secondary"; steerBtn.type = "button"; steerBtn.textContent = "Steer";
+      steerBtn.className = "btn secondary"; steerBtn.type = "button"; steerBtn.textContent = t("dyn_steer_word");
       steerBtn.onclick = async () => {
-        const msg = prompt(`Live steer message for ${s.id}:`);
+        const msg = prompt(t("dyn_steer_prompt", s.id));
         if (!msg) return;
         await fetch("/api/subagents/" + encodeURIComponent(s.id) + "/steer", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message: msg }) });
         loadSubagentsTree();
       };
       const stopBtn = document.createElement("button");
-      stopBtn.className = "btn secondary"; stopBtn.type = "button"; stopBtn.textContent = "Stop";
+      stopBtn.className = "btn secondary"; stopBtn.type = "button"; stopBtn.textContent = t("dyn_stop_word");
       stopBtn.onclick = async () => {
         await fetch("/api/subagents/" + encodeURIComponent(s.id) + "/stop", { method: "POST" });
         loadSubagentsTree();
@@ -40,9 +41,9 @@ async function loadSubagentsTree() {
       actions.append(steerBtn, stopBtn);
     } else {
       const contBtn = document.createElement("button");
-      contBtn.className = "btn secondary"; contBtn.type = "button"; contBtn.textContent = "Continue";
+      contBtn.className = "btn secondary"; contBtn.type = "button"; contBtn.textContent = t("dyn_continue_word");
       contBtn.onclick = async () => {
-        const msg = prompt(`Follow-up prompt for ${s.id}:`);
+        const msg = prompt(t("dyn_followup_prompt", s.id));
         if (!msg) return;
         await fetch("/api/subagents/" + encodeURIComponent(s.id) + "/continue", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message: msg }) });
         loadSubagentsTree();
