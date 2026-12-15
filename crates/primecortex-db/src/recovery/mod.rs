@@ -22,6 +22,16 @@
 //! `cleanup_orphans` is true only for the initial `Db::open`, which
 //! holds the exclusive file lock while loading; catch-up reloads
 //! pass false so a peer mid-rotation is never disturbed.
+//!
+//! Catch-up reloads also run READ-ONLY (DB-6/DB-7): they hold no file
+//! lock, so they never create, truncate, delete or store anything —
+//! repair branches are disabled even on repair-opened handles, a torn
+//! tail in a closed segment is corruption for the caller's retry, and
+//! the active (last) segment is scanned only up to a published
+//! committed head (or not at all past the replay start when no head
+//! is available), so a peer's written-but-not-yet-synced frame is
+//! never applied. Truncation stays reserved for `Db::open` under the
+//! exclusive lock.
 
 pub mod replay;
 
@@ -129,7 +139,7 @@ fn segment_bad_before(dir: &Path, name: &str, upto: u64) -> bool {
 
 /// Load and replay the database in `dir`, creating it when absent.
 pub fn load(dir: &Path, options: &Options, cleanup_orphans: bool) -> Result<LoadOutcome> {
-    load_inner(dir, options, cleanup_orphans, None)
+    load_inner(dir, options, cleanup_orphans, None, false)
 }
 
 /// Like [`load`], but when the manifest's last segment is the
@@ -140,13 +150,18 @@ pub fn load(dir: &Path, options: &Options, cleanup_orphans: bool) -> Result<Load
 /// of zeroes at the default segment size) on every attempt;
 /// `Db::open` passes no bound and scans to the classified logical
 /// end. Only the last segment is bounded (see `load_inner`).
+/// `read_only` is the catch-up reload mode (DB-6): no file is
+/// created, truncated, deleted or stored, repair branches are
+/// disabled, and an unbound last segment contributes no frames past
+/// the replay start (DB-7).
 pub(crate) fn load_bounded(
     dir: &Path,
     options: &Options,
     cleanup_orphans: bool,
     head: Option<(usize, u64)>,
+    read_only: bool,
 ) -> Result<LoadOutcome> {
-    load_inner(dir, options, cleanup_orphans, head)
+    load_inner(dir, options, cleanup_orphans, head, read_only)
 }
 
 fn load_inner(
@@ -154,29 +169,46 @@ fn load_inner(
     options: &Options,
     cleanup_orphans: bool,
     head: Option<(usize, u64)>,
+    read_only: bool,
 ) -> Result<LoadOutcome> {
-    std::fs::create_dir_all(dir)?;
+    if !read_only {
+        std::fs::create_dir_all(dir)?;
+    }
     let mut repaired_bytes: u64 = 0;
     let hook = options.io_hook.as_deref();
 
+    let corrupt_manifest = || Error::Corruption {
+        segment: "MANIFEST".into(),
+        offset: 0,
+    };
     let mut manifest = match Manifest::load(dir) {
         Ok(Some(manifest)) => manifest,
-        Ok(None) => rebuild_manifest_from_disk(dir, hook, options.segment_bytes)?,
-        Err(Error::Corruption { .. }) if options.repair => {
+        Ok(None) => {
+            if read_only {
+                return Err(corrupt_manifest());
+            }
+            rebuild_manifest_from_disk(dir, hook, options.segment_bytes)?
+        }
+        Err(Error::Corruption { .. }) if options.repair && !read_only => {
             rebuild_manifest_from_disk(dir, hook, options.segment_bytes)?
         }
         Err(other) => return Err(other),
     };
 
     if manifest.segments.is_empty() {
+        if read_only {
+            return Err(corrupt_manifest());
+        }
         manifest = fresh_manifest(dir, manifest.generation.max(1), hook, options.segment_bytes)?;
     }
 
     // Drop segment names whose files are missing (repair) or fail.
+    // Read-only loads never drop: a missing file is corruption the
+    // caller's stale-generation retry resolves (DB-6).
     let mut keep = manifest.segments.len();
     for (idx, name) in manifest.segments.iter().enumerate() {
         if !dir.join(name).exists() {
-            if options.repair {
+            if options.repair && !read_only {
                 keep = idx;
                 break;
             }
@@ -188,13 +220,16 @@ fn load_inner(
     }
     let mut manifest_dirty = false;
     if keep == 0 {
+        if read_only {
+            return Err(corrupt_manifest());
+        }
         manifest = fresh_manifest(dir, manifest.generation.max(1), hook, options.segment_bytes)?;
     } else if keep < manifest.segments.len() {
         manifest.segments.truncate(keep);
         manifest.store(dir, hook)?;
     }
 
-    if cleanup_orphans {
+    if cleanup_orphans && !read_only {
         // Trash from an earlier compaction is retried under the
         // exclusive open lock; successes leave the list.
         if retry_trash(dir, &mut manifest.trash, hook) {
@@ -236,7 +271,7 @@ fn load_inner(
         Some((state, applied, offset)) => (state, applied, offset),
         None => (State::new(&manifest.segments), 0, 0),
     };
-    if options.repair && snapshot_loaded {
+    if options.repair && snapshot_loaded && !read_only {
         // Repair verifies every segment, including the ones a
         // snapshot covers: fast open is lazy (hint-covered damage
         // surfaces at read time, never as wrong bytes), but a
@@ -270,9 +305,12 @@ fn load_inner(
         // Repair opens skip hints entirely: every segment is
         // frame-scanned so middle damage truncates (and is counted
         // in repaired_bytes) instead of surfacing lazily at read.
+        // Read-only reloads may use hints even on repair-opened
+        // handles: hint application mutates memory only and now
+        // rolls back cleanly on any error (DB-11).
         let mut hint_applied = false;
         let mut seg_tail: Vec<crate::state::AppliedOp> = Vec::new();
-        if from == 0 && !is_last && !options.repair {
+        if from == 0 && !is_last && (!options.repair || read_only) {
             let file_len = std::fs::metadata(dir.join(&name))?.len();
             if let Some(hint) = load_hint(dir, &name, file_len) {
                 let tail_arg = if snapshot_loaded {
@@ -305,8 +343,15 @@ fn load_inner(
         // bound, and the next catch-up rescans the remainder of the
         // last segment — bounding a middle segment could skip
         // frames permanently.
-        let upto =
-            head.and_then(|(seg, len)| (seg == idx && is_last && len >= from).then_some(len));
+        // DB-7: a read-only reload with no published head for the
+        // last segment scans nothing past the replay start there —
+        // frames beyond it may be written but not yet synced, and
+        // applying them could resurrect a rolled-back phantom. The
+        // next bounded catch-up (or rotation closing the segment)
+        // picks them up once a head is published.
+        let upto = head
+            .and_then(|(seg, len)| (seg == idx && is_last && len >= from).then_some(len))
+            .or_else(|| (read_only && is_last).then_some(from));
         drop_from = replay_scanned(
             &mut state,
             &mut repaired_bytes,
@@ -317,6 +362,7 @@ fn load_inner(
             from,
             upto,
             options,
+            read_only,
             tail_arg,
         )?;
         tail_ops.append(&mut seg_tail);
@@ -326,6 +372,14 @@ fn load_inner(
     }
 
     if let Some(from) = drop_from {
+        if read_only {
+            // Unreachable by construction (read-only replay never
+            // sets drop_from); refuse to mutate if that changes.
+            return Err(Error::Corruption {
+                segment: "MANIFEST".into(),
+                offset: 0,
+            });
+        }
         for name in &manifest.segments[from..] {
             repaired_bytes += std::fs::metadata(dir.join(name))
                 .map(|m| m.len())
@@ -348,7 +402,7 @@ fn load_inner(
     state.applied_offset = state.segments[last].len;
     let total_valid: u64 = state.segments.iter().map(|m| m.len).sum();
     let bytes_since_snapshot = total_valid.saturating_sub(covered_bytes);
-    if manifest_dirty {
+    if manifest_dirty && !read_only {
         manifest.store(dir, hook)?;
     }
 

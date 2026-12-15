@@ -215,6 +215,17 @@ fn catch_up_inner_once(
             Some((_, _, _, head_len)) => {
                 scan_segment_upto(shared, inner, seg_idx, &name, offset, head_len)?
             }
+            // DB-7: never unbounded-scan the active (last) segment.
+            // Without a published committed head for it, frames at
+            // the physical end may be written but not yet synced;
+            // applying them could resurrect a transaction the writer
+            // rolls back (and poison cache/verified keys at the
+            // reused offset). Closed segments are immutable and were
+            // synced before rotation stored their manifest entry, so
+            // a full scan of those is safe. The next catch-up with a
+            // published head (or after rotation closes it) applies
+            // the held-back frames.
+            None if seg_idx == active_idx => break,
             None => crate::segment::scan_frames_fast(&shared.dir.join(&name), offset)?,
         };
         let crate::segment::ScanOutcome {
@@ -430,11 +441,14 @@ fn apply_peer_frame(
 /// rebuilds. Only runs when no local generation is in flight.
 fn reload(shared: &DbShared, inner: &mut DbInner, group: &mut GroupInner) -> Result<()> {
     // Bound the replay scan by the verified published head so a
-    // reload racing peer compactions stays fast (see load_bounded).
+    // reload racing peer compactions stays fast (see load_bounded),
+    // and run read-only (DB-6): a reload holds no file lock, so it
+    // must never truncate the log or rewrite the MANIFEST, even on
+    // a repair-opened handle.
     let head = shared
         .seq_full_snapshot()
         .map(|(_, _, seg, len)| (seg as usize, len));
-    let outcome = crate::recovery::load_bounded(&shared.dir, &shared.options, false, head)?;
+    let outcome = crate::recovery::load_bounded(&shared.dir, &shared.options, false, head, true)?;
     let restore_head = if outcome.snapshot_size > 0 {
         Some(outcome.state.last_txid)
     } else {
