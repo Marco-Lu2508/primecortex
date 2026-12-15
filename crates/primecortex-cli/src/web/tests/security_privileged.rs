@@ -50,6 +50,9 @@ fn read_audit(tmp: &std::path::Path) -> String {
 /// no pending approval is force-approved; changes are audited.
 #[tokio::test]
 async fn full_auto_requires_step_up_and_is_audited() {
+    // Process env is shared by parallel tests: serialize with every
+    // other env-mutating web test.
+    let _env_guard = super::ENV_LOCK.lock().await;
     let mut mgr = auth::AuthManager::disabled();
     mgr.password = Some(auth::PasswordAuthConfig {
         username: "admin".to_owned(),
@@ -219,6 +222,9 @@ async fn ws_tickets_single_use_scoped_and_query_token_dead() {
 /// timestamped HMAC window is enforced.
 #[tokio::test]
 async fn webhook_fail_closed_and_timestamp_window() {
+    // Process env is shared by parallel tests: serialize with every
+    // other env-mutating web test.
+    let _env_guard = super::ENV_LOCK.lock().await;
     let tmp = std::env::temp_dir().join(format!("pc-web-sec-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&tmp).expect("mkdir");
     let store = Arc::new(SessionStore::in_memory().expect("store"));
@@ -334,6 +340,9 @@ async fn webhook_fail_closed_and_timestamp_window() {
 /// spec still accepts the body-only GitHub-style signature.
 #[tokio::test]
 async fn webhook_legacy_routine_accepts_body_only_signature() {
+    // Process env is shared by parallel tests: serialize with every
+    // other env-mutating web test.
+    let _env_guard = super::ENV_LOCK.lock().await;
     let tmp = std::env::temp_dir().join(format!("pc-web-sec-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&tmp).expect("mkdir");
     let store = Arc::new(SessionStore::in_memory().expect("store"));
