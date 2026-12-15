@@ -355,14 +355,10 @@ async fn run_one(
     // attach path's best-effort posture).
     if let Some(data_dir) = &opts.data_dir {
         let _ = std::fs::create_dir_all(data_dir);
-        if let Ok(memory) =
-            primecortex_memory::MemoryStore::open(data_dir.join("memory.db"))
-        {
+        if let Ok(memory) = primecortex_memory::MemoryStore::open(data_dir.join("memory.db")) {
             cfg.profile_store = Some(Arc::new(std::sync::Mutex::new(memory)));
         }
-        if let Ok(sessions) =
-            primecortex_core::SessionStore::open(data_dir.join("sessions.db"))
-        {
+        if let Ok(sessions) = primecortex_core::SessionStore::open(data_dir.join("sessions.db")) {
             cfg.reflections = Some(Arc::new(sessions));
         }
         if opts.arm == "live" {

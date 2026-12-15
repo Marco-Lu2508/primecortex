@@ -12,10 +12,10 @@
 //! serve-fixtures`, so both bench arms see byte-identical sites.
 
 use super::routes::{RoutesToml, parse_form_body, render_template};
+use super::server_http::{content_type, read_body, read_head, respond};
 use crate::scenario::safe_join;
-use std::io::{Read as _, Write as _};
 use std::net::TcpListener as StdListener;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -124,91 +124,6 @@ impl Drop for FixtureServer {
     }
 }
 
-/// Parsed request head: method, path (query stripped), body length.
-struct RequestHead {
-    method: String,
-    path: String,
-    content_length: usize,
-}
-
-/// Read the request head (up to the blank line), returning the
-/// head and any body bytes already buffered past it.
-fn read_head(
-    stream: &mut std::net::TcpStream,
-    buf: &mut [u8],
-) -> Option<(RequestHead, Vec<u8>)> {
-    let mut data: Vec<u8> = Vec::new();
-    loop {
-        let n = stream.read(buf).ok()?;
-        if n == 0 {
-            return None;
-        }
-        data.extend_from_slice(&buf[..n]);
-        if let Some(end) = find_header_end(&data) {
-            let head_text = String::from_utf8_lossy(&data[..end]).into_owned();
-            let mut lines = head_text.lines();
-            let first = lines.next().unwrap_or_default();
-            let mut parts = first.split_whitespace();
-            let method = parts.next().unwrap_or("GET").to_owned();
-            let raw_path = parts.next().unwrap_or("/");
-            let path = raw_path
-                .split('?')
-                .next()
-                .unwrap_or("/")
-                .trim_start_matches('/')
-                .to_owned();
-            let content_length = lines
-                .filter_map(|l| l.split_once(':'))
-                .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
-                .and_then(|(_, v)| v.trim().parse::<usize>().ok())
-                .unwrap_or(0);
-            let body_start = end + header_terminator_len(&data[end..]);
-            let buffered = data[body_start.min(data.len())..].to_vec();
-            return Some((
-                RequestHead {
-                    method,
-                    path,
-                    content_length,
-                },
-                buffered,
-            ));
-        }
-        if data.len() > 64 * 1024 {
-            return None;
-        }
-    }
-}
-
-fn find_header_end(data: &[u8]) -> Option<usize> {
-    data.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-fn header_terminator_len(rest: &[u8]) -> usize {
-    if rest.starts_with(b"\r\n\r\n") {
-        4
-    } else {
-        2
-    }
-}
-
-/// Read the remainder of a `content_length` body past `buffered`.
-fn read_body(
-    stream: &mut std::net::TcpStream,
-    buffered: Vec<u8>,
-    content_length: usize,
-) -> Vec<u8> {
-    let mut body = buffered;
-    let mut buf = [0u8; 8192];
-    while body.len() < content_length {
-        match stream.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => body.extend_from_slice(&buf[..n]),
-        }
-    }
-    body.truncate(content_length);
-    body
-}
-
 fn serve_conn(mut stream: std::net::TcpStream, state: &ServerState) {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
     let mut buf = [0u8; 8192];
@@ -217,7 +132,9 @@ fn serve_conn(mut stream: std::net::TcpStream, state: &ServerState) {
     };
     // Declarative delays apply before any response (T30 delayed
     // content tasks): the agent must wait for the page.
-    if let Some(delay) = state.routes.delay_for(&format!("/{}", head.path))
+    if let Some(delay) = state
+        .routes
+        .delay_for(&format!("/{}", head.path))
         .or_else(|| state.routes.delay_for(&head.path))
     {
         std::thread::sleep(delay);
@@ -267,9 +184,7 @@ fn serve_route(
 ) {
     let fields = parse_form_body(&String::from_utf8_lossy(body));
     for required in &route.required {
-        let ok = fields
-            .get(required)
-            .is_some_and(|v| !v.trim().is_empty());
+        let ok = fields.get(required).is_some_and(|v| !v.trim().is_empty());
         if !ok {
             let msg = format!("missing required field: {required}\n");
             respond(stream, 400, "text/plain", msg.as_bytes());
@@ -278,36 +193,12 @@ fn serve_route(
     }
     let rendered = render_template(&route.response, &fields, state.seed);
     let status = if route.status == 0 { 200 } else { route.status };
-    respond(stream, status, "text/html; charset=utf-8", rendered.as_bytes());
-}
-
-fn respond(stream: &mut std::net::TcpStream, code: u16, ctype: &str, body: &[u8]) {
-    let reason = match code {
-        200 => "OK",
-        400 => "Bad Request",
-        404 => "Not Found",
-        _ => "Fixture",
-    };
-    let head = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
+    respond(
+        stream,
+        status,
+        "text/html; charset=utf-8",
+        rendered.as_bytes(),
     );
-    let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(body);
-    let _ = stream.flush();
-}
-
-fn content_type(path: &Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()) {
-        Some("html") | Some("htm") => "text/html; charset=utf-8",
-        Some("txt") => "text/plain; charset=utf-8",
-        Some("css") => "text/css",
-        Some("js") => "text/javascript",
-        Some("json") => "application/json",
-        Some("svg") => "image/svg+xml",
-        Some("toml") => "text/plain; charset=utf-8",
-        _ => "application/octet-stream",
-    }
 }
 
 /// Start the fixture server for one bank task and return it with
@@ -337,8 +228,8 @@ pub fn serve_task_fixtures(
         ));
     }
     let server = FixtureServer::start_with(task.site_path.clone(), port, seed)?;
-    let page = super::support::first_html_rel(&task.site_path)
-        .unwrap_or_else(|| "index.html".to_owned());
+    let page =
+        super::support::first_html_rel(&task.site_path).unwrap_or_else(|| "index.html".to_owned());
     let url = server.url_for(&page);
     Ok((server, url))
 }

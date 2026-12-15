@@ -55,11 +55,7 @@ static LEARNING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Tasks of one family, sorted by instance number.
 fn family_tasks<'a>(bank: &'a HarnessBank, family: &str) -> Vec<&'a HarnessTask> {
-    let mut tasks: Vec<&HarnessTask> = bank
-        .tasks
-        .iter()
-        .filter(|t| t.family == family)
-        .collect();
+    let mut tasks: Vec<&HarnessTask> = bank.tasks.iter().filter(|t| t.family == family).collect();
     tasks.sort_by_key(|t| t.instance);
     tasks
 }
@@ -103,10 +99,8 @@ pub async fn run_bank_learning(
     opts: &RunBankOpts,
 ) -> Vec<BenchRow> {
     let seq = LEARNING_SEQ.fetch_add(1, Ordering::Relaxed);
-    let scratch = std::env::temp_dir().join(format!(
-        "pc-harness-learning-{}-{seq}",
-        std::process::id()
-    ));
+    let scratch =
+        std::env::temp_dir().join(format!("pc-harness-learning-{}-{seq}", std::process::id()));
     let mut rows = Vec::new();
     for family in learning_families(bank) {
         for arm in [LearningArm::Persist, LearningArm::Fresh] {
@@ -129,8 +123,7 @@ pub async fn run_bank_learning(
                 let mut one_opts = opts.clone();
                 one_opts.runs = 1;
                 one_opts.data_dir = Some(data_dir.clone());
-                let mut produced =
-                    run_bank(&single, Arc::clone(&provider), &one_opts).await;
+                let mut produced = run_bank(&single, Arc::clone(&provider), &one_opts).await;
                 let after = global_lesson_count(&data_dir);
                 let delta = after - before;
                 for row in &mut produced {
@@ -188,11 +181,7 @@ pub fn render_learning_summary(rows: &[BenchRow]) -> String {
                 .collect();
             let rest: Vec<&&BenchRow> = members
                 .iter()
-                .filter(|r| {
-                    r.arm == arm
-                        && note_field(r, "instance=")
-                            .is_some_and(|v| v != "1")
-                })
+                .filter(|r| r.arm == arm && note_field(r, "instance=").is_some_and(|v| v != "1"))
                 .collect();
             out.push_str(&format!(
                 "| {} | 1 | {} | {} | {} |\n",
@@ -254,7 +243,11 @@ fn mean_opt(values: impl Iterator<Item = Option<u64>>) -> String {
 }
 
 fn passed_cell(rows: &[&&BenchRow]) -> String {
-    format!("{}/{}", rows.iter().filter(|r| r.passed).count(), rows.len())
+    format!(
+        "{}/{}",
+        rows.iter().filter(|r| r.passed).count(),
+        rows.len()
+    )
 }
 
 fn pct_vs_fresh(persist: Option<f64>, fresh: Option<f64>) -> String {

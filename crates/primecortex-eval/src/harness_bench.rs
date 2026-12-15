@@ -21,6 +21,7 @@ pub mod runner;
 pub mod schema;
 pub mod score;
 pub mod server;
+pub mod server_http;
 pub mod support;
 
 pub use bank::{HarnessBank, HarnessTask, PristineDir, TaskKind, load_bank};

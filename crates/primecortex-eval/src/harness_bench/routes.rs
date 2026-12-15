@@ -107,11 +107,7 @@ impl RoutesToml {
 /// `{value:<field>}` → the submitted form value (empty when the
 /// field was not submitted).
 #[must_use]
-pub fn render_template(
-    template: &str,
-    fields: &BTreeMap<String, String>,
-    seed: u64,
-) -> String {
+pub fn render_template(template: &str, fields: &BTreeMap<String, String>, seed: u64) -> String {
     let code = confirmation_code(seed);
     let mut out = String::with_capacity(template.len());
     let mut rest = template;

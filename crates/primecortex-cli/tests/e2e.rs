@@ -2942,7 +2942,7 @@ fn bench_harness_fake_dry_run_and_report() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).expect("jsonl parses"))
         .collect();
-    assert_eq!(rows.len(), 12, "{rows:?}");
+    assert_eq!(rows.len(), 37, "{rows:?}");
     assert!(rows.iter().all(|r| r.arm == "fake"), "{rows:?}");
     assert!(
         rows.iter()

@@ -115,13 +115,21 @@ pub(crate) async fn cmd_bench_harness(args: &[String]) -> anyhow::Result<()> {
     let family_task_count = bank.tasks.iter().filter(|t| !t.family.is_empty()).count();
     if learning {
         if flags.runs.is_some_and(|r| r > 1) {
-            exit2("--learning runs each family instance once per arm; --runs > 1 is not supported with --learning");
+            exit2(
+                "--learning runs each family instance once per arm; --runs > 1 is not supported with --learning",
+            );
         }
         if family_task_count == 0 {
-            exit2("bench harness --learning: bank has no family tasks (declare family/instance in bank.toml)");
+            exit2(
+                "bench harness --learning: bank has no family tasks (declare family/instance in bank.toml)",
+            );
         }
     }
-    let scoped_task_count = if learning { family_task_count } else { bank.tasks.len() };
+    let scoped_task_count = if learning {
+        family_task_count
+    } else {
+        bank.tasks.len()
+    };
     let scoped_arms = if learning { 2 } else { 1 };
     let runs = flags.runs.unwrap_or(1);
     if runs == 0 {

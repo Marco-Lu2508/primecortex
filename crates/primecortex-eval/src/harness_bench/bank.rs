@@ -156,17 +156,18 @@ fn default_timeout() -> u64 {
     300
 }
 
-/// Resolve one pristine dir: must stay inside the bank and exist as
-/// a directory, and its workspace-relative destination is the
-/// bank-relative path verbatim (fails closed on escapes).
-fn resolve_pristine(
-    dir: &Path,
-    task_id: &str,
-    rel: &str,
-) -> Result<PristineDir, String> {
-    let abs = safe_join(dir, rel).ok_or_else(|| {
-        format!("task {task_id:?}: pristine path {rel:?} escapes the bank")
-    })?;
+/// Resolve one pristine dir: `rel` is the WORKSPACE-relative
+/// destination (`tests`, `ci`); the bank-side source lives at
+/// `tasks/<task_id>/pristine/<rel>`. Both sides must stay inside
+/// their roots and the source must exist as a directory.
+fn resolve_pristine(dir: &Path, task_id: &str, rel: &str) -> Result<PristineDir, String> {
+    if safe_join(Path::new("/workspace"), rel).is_none() {
+        return Err(format!(
+            "task {task_id:?}: pristine path {rel:?} escapes the workspace"
+        ));
+    }
+    let abs = safe_join(dir, &format!("tasks/{task_id}/pristine/{rel}"))
+        .ok_or_else(|| format!("task {task_id:?}: pristine path {rel:?} escapes the bank"))?;
     if !abs.is_dir() {
         return Err(format!(
             "task {task_id:?}: pristine path {rel:?} does not exist or is not a directory"
@@ -191,7 +192,7 @@ pub fn load_bank(dir: &Path) -> Result<HarnessBank, String> {
         .map_err(|e| format!("bank.toml unreadable at {}: {e}", toml_path.display()))?;
     let parsed: BankToml = toml::from_str(&text)
         .map_err(|e| format!("bank.toml at {} is invalid: {e}", toml_path.display()))?;
-    if !matches!(parsed.version, 1 | 2 | 3) {
+    if !(1..=3).contains(&parsed.version) {
         return Err(format!(
             "bank.toml: unsupported version {} (expected 1, 2 or 3)",
             parsed.version
@@ -239,10 +240,7 @@ pub fn load_bank(dir: &Path) -> Result<HarnessBank, String> {
         }
         let instance = t.instance.unwrap_or(0);
         if family.is_empty() && instance != 0 {
-            return Err(format!(
-                "task {:?}: instance set without a family",
-                t.id
-            ));
+            return Err(format!("task {:?}: instance set without a family", t.id));
         }
         if !family.is_empty() && instance == 0 {
             return Err(format!(
@@ -325,12 +323,7 @@ pub fn load_bank(dir: &Path) -> Result<HarnessBank, String> {
             // T30: the prompt-leak gate applies to every kind — a
             // shell/artifact/code prompt that states its answer
             // measures echoing, not work.
-            super::bank_validate::validate_prompt_answers(
-                &t.id,
-                &prompt_text,
-                &checks,
-                &allowed,
-            )?;
+            super::bank_validate::validate_prompt_answers(&t.id, &prompt_text, &checks, &allowed)?;
         }
         tasks.push(HarnessTask {
             id: t.id.clone(),
