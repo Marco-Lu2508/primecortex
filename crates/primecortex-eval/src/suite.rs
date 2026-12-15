@@ -1690,13 +1690,16 @@ pub struct TokenPricesUsd {
 ///   `None` when `verified_successes == 0` (honest: a cost per
 ///   success does not exist yet) or `total_tokens` is `None`.
 /// - `cost_per_success_usd` = (arm token sums × `prices`) /
-///   `verified_successes`, computed from the *reported sums* —
-///   unreported sides contribute 0 to the numerator and are
-///   disclosed by the `*_reporting_sessions` counts; `None` when
-///   `prices` is `None`, there are no verified successes, or no
-///   record reported any token side. Cache tokens price at their
-///   own rates; prompt tokens here are the *uncached* reported
-///   prompt counts (Anthropic wire shape), so no double counting.
+///   `verified_successes`, computed ONLY under full coverage
+///   (PROV-5, Marco billing rule): every record must report both
+///   prompt and completion sides, every record must agree on
+///   cache-side reporting (all report cache-read/creation or none
+///   do), and every price must be finite and ≥ 0. Partial
+///   coverage would understate the dollar figure, so it yields
+///   `None`; the `*_reporting_sessions` counts disclose coverage.
+///   Cache tokens price at their own rates; prompt tokens here
+///   are the *uncached* reported prompt counts (all wires
+///   normalize to that subset, PROV-10), so no double counting.
 /// - `cache_read_share` = `Σ cache_read / (Σ prompt +
 ///   Σ cache_read + Σ cache_creation)` over the respective
 ///   reporting records (the `Usage::cache_rate` denominator
@@ -1768,27 +1771,56 @@ pub fn efficiency_report(
                 (None, Some(c)) => Some(c),
                 (None, None) => None,
             };
+            // PROV-5: per-success figures exist only under full
+            // coverage — partial reporting would understate them.
+            let full_token_coverage = sessions > 0
+                && prompt_reporting_sessions == sessions
+                && completion_reporting_sessions == sessions;
+            let cache_read_reporting = arm_records
+                .iter()
+                .filter(|r| effective_cache_read(r).is_some())
+                .count();
+            let cache_creation_reporting = arm_records
+                .iter()
+                .filter(|r| effective_cache_creation(r).is_some())
+                .count();
+            let cache_coverage_consistent = (cache_read_reporting == 0
+                || cache_read_reporting == sessions)
+                && (cache_creation_reporting == 0 || cache_creation_reporting == sessions);
             let tokens_per_success = match (total_tokens, verified_successes) {
-                (Some(total), successes) if successes > 0 => Some(total as f64 / successes as f64),
+                (Some(total), successes) if successes > 0 && full_token_coverage => {
+                    Some(total as f64 / successes as f64)
+                }
                 _ => None,
             };
+            let prices_valid = prices.is_some_and(|p| {
+                p.prompt_per_mtok.is_finite()
+                    && p.completion_per_mtok.is_finite()
+                    && p.cache_read_per_mtok.is_finite()
+                    && p.cache_creation_per_mtok.is_finite()
+                    && p.prompt_per_mtok >= 0.0
+                    && p.completion_per_mtok >= 0.0
+                    && p.cache_read_per_mtok >= 0.0
+                    && p.cache_creation_per_mtok >= 0.0
+            });
             let cost_per_success_usd = match (prices, verified_successes) {
-                (Some(prices), successes) if successes > 0 => {
-                    let any_reported = prompt_tokens.is_some()
-                        || completion_tokens.is_some()
-                        || cache_read_tokens.is_some()
-                        || cache_creation_tokens.is_some();
-                    any_reported.then(|| {
-                        let prompt_usd = prompt_tokens.unwrap_or(0) as f64 / 1_000_000.0
-                            * prices.prompt_per_mtok;
-                        let completion_usd = completion_tokens.unwrap_or(0) as f64 / 1_000_000.0
-                            * prices.completion_per_mtok;
-                        let read_usd = cache_read_tokens.unwrap_or(0) as f64 / 1_000_000.0
-                            * prices.cache_read_per_mtok;
-                        let creation_usd = cache_creation_tokens.unwrap_or(0) as f64 / 1_000_000.0
-                            * prices.cache_creation_per_mtok;
-                        (prompt_usd + completion_usd + read_usd + creation_usd) / successes as f64
-                    })
+                (Some(prices), successes)
+                    if successes > 0
+                        && full_token_coverage
+                        && cache_coverage_consistent
+                        && prices_valid =>
+                {
+                    let prompt_usd =
+                        prompt_tokens.unwrap_or(0) as f64 / 1_000_000.0 * prices.prompt_per_mtok;
+                    let completion_usd = completion_tokens.unwrap_or(0) as f64 / 1_000_000.0
+                        * prices.completion_per_mtok;
+                    let read_usd = cache_read_tokens.unwrap_or(0) as f64 / 1_000_000.0
+                        * prices.cache_read_per_mtok;
+                    let creation_usd = cache_creation_tokens.unwrap_or(0) as f64 / 1_000_000.0
+                        * prices.cache_creation_per_mtok;
+                    let total =
+                        (prompt_usd + completion_usd + read_usd + creation_usd) / successes as f64;
+                    total.is_finite().then_some(total)
                 }
                 _ => None,
             };
@@ -2953,10 +2985,12 @@ pub struct PilotBudgetOutcome {
     /// True when the run stopped early because the cumulative
     /// prompt+completion token sum exceeded the cap.
     pub budget_exceeded: bool,
-    /// Cumulative prompt+completion tokens: `budget_used_before`
-    /// (e.g. train-phase spend) plus every record produced here.
-    /// `None` token fields count as 0 — a provider that reports no
-    /// tokens cannot be capped, which the CLI report notes honestly.
+    /// Cumulative tokens: `budget_used_before` (e.g. train-phase
+    /// spend) plus every record produced here. Counts prompt +
+    /// completion + cache read/creation (PROV-3). A record with
+    /// an unreported prompt or completion side is unknown usage:
+    /// under a cap it stops the pilot (`budget_exceeded`) instead
+    /// of counting as 0 spend.
     pub budget_used: u64,
 }
 
@@ -3027,6 +3061,22 @@ where
     .await
 }
 
+/// Budget tokens of one pilot record (PROV-3): prompt + completion
+/// + cache read/creation (reported cache sides; unreported cache
+/// contributes 0). `None` when prompt or completion is unreported
+/// — unknown usage, which a budgeted pilot must treat as budget
+/// exceeded rather than 0 spend.
+fn pilot_record_budget_tokens(record: &PilotRecord) -> Option<u64> {
+    let prompt = record.prompt_tokens?;
+    let completion = record.completion_tokens?;
+    Some(
+        prompt
+            .saturating_add(completion)
+            .saturating_add(effective_cache_read(record).unwrap_or(0))
+            .saturating_add(effective_cache_creation(record).unwrap_or(0)),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_pilot_paired_inner<F>(
     tasks: &[SuiteTask],
@@ -3046,6 +3096,7 @@ where
     let mut records: Vec<PilotRecord> = Vec::new();
     let mut budget_used = budget_used_before;
     let mut budget_exceeded = false;
+    let mut budget_unknown_usage = false;
     'outer: for task in tasks {
         for seed in &opts.seeds {
             let arm_order = pilot_arm_order(&arms, &task.id, *seed, opts.order_seed);
@@ -3064,11 +3115,16 @@ where
                     arm_order.clone(),
                 )
                 .await;
-                budget_used = budget_used
-                    .saturating_add(record.prompt_tokens.unwrap_or(0))
-                    .saturating_add(record.completion_tokens.unwrap_or(0));
+                // PROV-3: unknown usage (a missing prompt/completion
+                // side) fails closed under a cap; cache tokens count.
+                match pilot_record_budget_tokens(&record) {
+                    Some(n) => budget_used = budget_used.saturating_add(n),
+                    None if budget_tokens > 0 => budget_unknown_usage = true,
+                    None => {}
+                }
+                let stop_unknown = budget_unknown_usage;
                 records.push(record);
-                if budget_tokens > 0 && budget_used > budget_tokens {
+                if stop_unknown || (budget_tokens > 0 && budget_used > budget_tokens) {
                     budget_exceeded = true;
                     break 'outer;
                 }
@@ -3077,11 +3133,20 @@ where
     }
     let (deltas, mut notes) = paired_deltas(&records, &arms, resamples, opts.bootstrap_seed);
     if budget_exceeded {
-        notes.push(format!(
-            "budget_exceeded: cumulative prompt+completion tokens {budget_used} \
-             exceeded cap {budget_tokens} after {} record(s); pilot stopped early",
-            records.len()
-        ));
+        if budget_unknown_usage {
+            notes.push(format!(
+                "budget_exceeded: a record reported no prompt/completion usage \
+                 (unknown spend, cap {budget_tokens}); pilot stopped early \
+                 after {} record(s) with cumulative known tokens {budget_used}",
+                records.len()
+            ));
+        } else {
+            notes.push(format!(
+                "budget_exceeded: cumulative prompt+completion+cache tokens {budget_used} \
+                 exceeded cap {budget_tokens} after {} record(s); pilot stopped early",
+                records.len()
+            ));
+        }
     }
     let placebo_placeholder = opts.placebo_is_placeholder();
     if placebo_placeholder {
@@ -3571,7 +3636,8 @@ mod tests {
         // Additive pc28 split: both halves land separately.
         assert_eq!(record.cache_read_tokens, Some(7), "{record:?}");
         assert_eq!(record.cache_creation_tokens, Some(3), "{record:?}");
-        assert_eq!(outcome.budget_used, 120, "{outcome:?}");
+        // PROV-3: budget counts prompt+completion+cache (100+20+7+3).
+        assert_eq!(outcome.budget_used, 130, "{outcome:?}");
         assert!(!outcome.budget_exceeded, "{outcome:?}");
     }
 
@@ -3606,6 +3672,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pilot_budget_unknown_usage_stops_the_pilot() {
+        // PROV-3 regression: a usage-less provider under a cap must
+        // stop after the first record (unknown spend), never run
+        // the whole pilot at budget_used=0.
+        let task = manifest_task();
+        let factory = |_t: &SuiteTask, _arm: PilotArm, _seed: u64| -> Arc<dyn Provider> {
+            Arc::new(UsageFakeProvider::new(None, None))
+        };
+        let (report, outcome) = run_pilot_paired_budgeted(
+            std::slice::from_ref(&task),
+            &off_opts(vec![1, 2, 3]),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            factory,
+            1_000_000,
+            0,
+        )
+        .await;
+        assert_eq!(report.records.len(), 1, "{:?}", report.records);
+        assert!(outcome.budget_exceeded, "{outcome:?}");
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("unknown spend")),
+            "notes must disclose unknown-usage stop: {:?}",
+            report.notes
+        );
+        // Helper semantics: missing side -> None; cache counts.
+        let rec = efficiency_record(
+            PilotArm::Off,
+            1,
+            true,
+            (Some(100), Some(20), Some(7), Some(3)),
+            1,
+            10,
+        );
+        assert_eq!(pilot_record_budget_tokens(&rec), Some(130));
+    }
+
+    #[tokio::test]
     async fn pilot_budget_cap_stops_after_first_run() {
         // Cap 50 < one run's 120 tokens: with two seeds configured,
         // the pilot must stop after the very first run.
@@ -3626,6 +3733,7 @@ mod tests {
         assert_eq!(report.records.len(), 1, "{:?}", report.records);
         assert_eq!(report.records[0].prompt_tokens, Some(100));
         assert_eq!(report.records[0].completion_tokens, Some(20));
+        // This provider reports no cache usage: 100+20.
         assert_eq!(outcome.budget_used, 120, "{outcome:?}");
         assert!(outcome.budget_exceeded, "{outcome:?}");
     }
@@ -3760,7 +3868,10 @@ mod tests {
                 PilotArm::Off,
                 2,
                 true,
-                (Some(1_000_000), Some(500_000), None, None),
+                // PROV-5: full cache coverage (reported zeros) so
+                // the priced figure is not understated by a
+                // silently-missing side.
+                (Some(1_000_000), Some(500_000), Some(0), Some(0)),
                 1,
                 10,
             ),
@@ -3785,6 +3896,69 @@ mod tests {
         let row = &efficiency_report(&records, None)[0];
         assert_eq!(row.cost_per_success_usd, None, "{row:?}");
         assert_eq!(row.tokens_per_success, Some(3_000_000.0 / 2.0), "{row:?}");
+    }
+
+    #[test]
+    fn efficiency_report_partial_coverage_and_bad_prices_yield_no_dollar_figure() {
+        // PROV-5 regression: 1 of 2 records reporting tokens must
+        // not produce a tiny-but-Some cost per success.
+        let prices = TokenPricesUsd {
+            prompt_per_mtok: 3.0,
+            completion_per_mtok: 15.0,
+            cache_read_per_mtok: 0.3,
+            cache_creation_per_mtok: 3.75,
+        };
+        let records = vec![
+            efficiency_record(
+                PilotArm::Off,
+                1,
+                true,
+                (Some(1_000_000), Some(500_000), None, None),
+                1,
+                10,
+            ),
+            efficiency_record(PilotArm::Off, 2, true, (None, None, None, None), 1, 10),
+        ];
+        let row = &efficiency_report(&records, Some(&prices))[0];
+        assert_eq!(row.cost_per_success_usd, None, "{row:?}");
+        assert_eq!(row.tokens_per_success, None, "{row:?}");
+        assert_eq!(row.prompt_reporting_sessions, 1);
+        // Invalid prices (negative/NaN) never produce a figure,
+        // even under full coverage.
+        let full = vec![
+            efficiency_record(
+                PilotArm::Off,
+                1,
+                true,
+                (Some(100), Some(10), Some(0), Some(0)),
+                1,
+                10,
+            ),
+            efficiency_record(
+                PilotArm::Off,
+                2,
+                true,
+                (Some(100), Some(10), Some(0), Some(0)),
+                1,
+                10,
+            ),
+        ];
+        let bad = TokenPricesUsd {
+            prompt_per_mtok: -3.0,
+            ..prices
+        };
+        assert_eq!(
+            efficiency_report(&full, Some(&bad))[0].cost_per_success_usd,
+            None
+        );
+        let nan = TokenPricesUsd {
+            completion_per_mtok: f64::NAN,
+            ..prices
+        };
+        assert_eq!(
+            efficiency_report(&full, Some(&nan))[0].cost_per_success_usd,
+            None
+        );
     }
 
     #[test]

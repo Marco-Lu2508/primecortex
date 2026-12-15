@@ -121,7 +121,9 @@ pub async fn run_bank_learning(
                     tasks: vec![task.clone()],
                 };
                 let mut one_opts = opts.clone();
-                one_opts.runs = 1;
+                // PROV-20: honour the caller's runs (never silently
+                // override to 1) and stamp the effective count.
+                one_opts.runs = opts.runs.max(1);
                 one_opts.data_dir = Some(data_dir.clone());
                 let mut produced = run_bank(&single, Arc::clone(&provider), &one_opts).await;
                 let after = global_lesson_count(&data_dir);
@@ -130,8 +132,9 @@ pub async fn run_bank_learning(
                     let mode = row.arm.clone();
                     row.arm = arm.as_str().to_owned();
                     let stamp = format!(
-                        "family={family}; instance={}; arm_mode={mode}; lessons+{delta}",
-                        task.instance
+                        "family={family}; instance={}; arm_mode={mode}; lessons+{delta}; runs={}",
+                        task.instance,
+                        one_opts.runs
                     );
                     row.note = Some(match &row.note {
                         Some(existing) => format!("{stamp}; {existing}"),
@@ -167,6 +170,18 @@ pub fn render_learning_summary(rows: &[BenchRow]) -> String {
          Per family and arm: instance 1 vs instances 2..N (mean). \
          Learning effect = persist 2..N vs fresh 2..N (negative % = persist cheaper).\n\n",
     );
+    // PROV-20 coverage disclosure: rows reporting only one token
+    // side have no total and are excluded from token means.
+    let partial_rows = rows
+        .iter()
+        .filter(|r| r.input_tokens.is_none() != r.output_tokens.is_none())
+        .count();
+    if partial_rows > 0 {
+        out.push_str(&format!(
+            "Token coverage: {partial_rows} row(s) reported only one token side; \
+             their token totals are unknown (excluded, never counted as the reported side alone).\n\n"
+        ));
+    }
     for (family, members) in &families {
         out.push_str(&format!("### Family `{family}`\n\n"));
         out.push_str(
@@ -218,11 +233,11 @@ pub fn render_learning_summary(rows: &[BenchRow]) -> String {
 }
 
 fn total_tokens(row: &BenchRow) -> Option<u64> {
+    // PROV-20: a missing side is unknown spend, never 0 — the
+    // total exists only when both sides were reported.
     match (row.input_tokens, row.output_tokens) {
-        (Some(i), Some(o)) => Some(i + o),
-        (Some(i), None) => Some(i),
-        (None, Some(o)) => Some(o),
-        (None, None) => None,
+        (Some(i), Some(o)) => Some(i.saturating_add(o)),
+        _ => None,
     }
 }
 
@@ -269,4 +284,47 @@ pub fn note_field(row: &BenchRow, key: &str) -> Option<String> {
         .unwrap_or(rest.len());
     let value = rest[..end].trim();
     (!value.is_empty()).then(|| value.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(input: Option<u64>, output: Option<u64>) -> BenchRow {
+        BenchRow {
+            schema_version: 1,
+            run_id: "r".into(),
+            bank_name: "b".into(),
+            bank_version: 1,
+            task_id: "t".into(),
+            kind: "artifact".into(),
+            harness: "h".into(),
+            arm: "persist".into(),
+            model: "m".into(),
+            provider_slug: "s".into(),
+            seed: 0,
+            passed: true,
+            score: 1.0,
+            steps: Some(1),
+            input_tokens: input,
+            output_tokens: output,
+            wall_ms: 1,
+            cost_usd: None,
+            started_at_unix: 0,
+            git_sha: "g".into(),
+            host_cpu: "c".into(),
+            note: Some("family=f1; instance=1".into()),
+        }
+    }
+
+    #[test]
+    fn partial_token_side_has_no_total_and_is_disclosed() {
+        // PROV-20 regression.
+        assert_eq!(total_tokens(&row(Some(10), Some(5))), Some(15));
+        assert_eq!(total_tokens(&row(Some(10), None)), None);
+        assert_eq!(total_tokens(&row(None, Some(5))), None);
+        let summary = render_learning_summary(&[row(Some(10), None)]);
+        assert!(summary.contains("Token coverage: 1 row(s)"), "{summary}");
+        assert!(summary.contains("excluded"), "{summary}");
+    }
 }
