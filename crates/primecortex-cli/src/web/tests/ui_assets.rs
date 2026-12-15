@@ -136,7 +136,10 @@ fn collect_served_files(dir: &std::path::Path, ui_root: &std::path::Path, out: &
         let path = entry.path();
         if path.is_dir() {
             collect_served_files(&path, ui_root, out);
-        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("js" | "css")) {
+        } else if matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("js" | "css")
+        ) {
             let rel = path.strip_prefix(ui_root).unwrap();
             out.push(
                 rel.components()
@@ -157,14 +160,20 @@ fn ui_asset_table_matches_ui_tree() {
     let mut files = Vec::new();
     collect_served_files(&ui_root, &ui_root, &mut files);
     let on_disk: BTreeSet<&str> = files.iter().map(String::as_str).collect();
-    let in_table: BTreeSet<&str> = UI_ASSETS.iter().map(|a| a.path).collect();
+    let in_table: BTreeSet<&str> = UI_ASSETS.iter().map(|a| a.0).collect();
 
     let missing: Vec<&&str> = on_disk.difference(&in_table).collect();
-    assert!(missing.is_empty(), "served files missing from table: {missing:?}");
+    assert!(
+        missing.is_empty(),
+        "served files missing from table: {missing:?}"
+    );
     let orphan: Vec<&&str> = in_table.difference(&on_disk).collect();
-    assert!(orphan.is_empty(), "table entries without a file: {orphan:?}");
+    assert!(
+        orphan.is_empty(),
+        "table entries without a file: {orphan:?}"
+    );
     assert_eq!(on_disk.len(), in_table.len(), "table/file count");
     for entry in UI_ASSETS {
-        assert!(!entry.body.is_empty(), "{} body non-empty", entry.path);
+        assert!(!entry.2.is_empty(), "{} body non-empty", entry.0);
     }
 }
