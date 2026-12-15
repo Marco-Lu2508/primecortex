@@ -71,6 +71,12 @@ pub struct PreparedFrame {
     pub frame_offset: u64,
     /// Completion channel notified once the group commits or rolls back.
     pub completed: Option<std::sync::mpsc::Sender<std::result::Result<(), String>>>,
+    /// Whether this frame's writes were materialized into the
+    /// group overlay at queue time. Unmaterialized frames (the
+    /// single-writer fast path) are counted in
+    /// `GroupInner::unmaterialized_frames` until applied, and
+    /// follower closures wait for that count to drain.
+    pub overlay_done: bool,
 }
 
 /// Fast non-cryptographic hasher (FxHash-style multiply-xor over
@@ -139,6 +145,12 @@ pub struct GroupInner {
     pub next_table_id: u64,
     /// Estimated encoded bytes of queued frames (group size cap).
     pub est_bytes: usize,
+    /// Queued/in-flight frames whose writes were NOT materialized
+    /// into `overlay` at queue time (single-writer generations).
+    /// Follower closures wait on `gen_cond` while this is non-zero
+    /// so they never read state missing a queued write; the leader
+    /// decrements it as generations apply or roll back.
+    pub unmaterialized_frames: usize,
     /// Reusable leader write buffer (encoded frames of one generation).
     pub buf: Vec<u8>,
     /// Reusable payload staging buffer for frame encoding.
@@ -674,6 +686,25 @@ impl DbShared {
             .store(state.segments.len(), std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Clone (dup) of the plain file handle serving segment `idx`
+    /// when the reader slot holds one for the segment `state`
+    /// names there (the active segment always does; closed
+    /// segments are mapped and return `None`). Catch-up scans use
+    /// the clone for positioned reads instead of reopening the
+    /// segment file per scan. Lock order matches
+    /// [`Self::ensure_segment_readers`] (state lock first, then
+    /// this mutex); callers hold the state lock.
+    pub(crate) fn seg_reader_file(&self, state: &crate::state::State, idx: usize) -> Option<File> {
+        let meta = state.segments.get(idx)?;
+        let readers = self.seg_readers.lock().unwrap_or_else(|e| e.into_inner());
+        match readers.get(idx) {
+            Some(Some((name, SegReader::File(file)))) if name == &meta.name => {
+                file.try_clone().ok()
+            }
+            _ => None,
+        }
+    }
+
     /// Open one segment reader (mapping when `idx` is closed in
     /// `state`, file handle otherwise), ignoring failures via
     /// `None` so callers fall back to opening on demand.
@@ -811,6 +842,7 @@ impl Db {
                 new_tables: Vec::new(),
                 next_table_id: outcome.state.next_table_id,
                 est_bytes: 0,
+                unmaterialized_frames: 0,
                 buf: Vec::new(),
                 scratch: Vec::new(),
                 frames: Vec::new(),

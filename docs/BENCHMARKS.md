@@ -830,3 +830,230 @@ change (`clear_segment_readers` sites untouched).
 - Contention throughput at load ~6 (0.26x of SQLite's
   ms/op): reported only, no target; correctness (final
   counter 2000 everywhere) holds.
+
+## CortexDB vs SQLite (T1H)
+
+T1H measured 2026-12-15 on the same shared Linux host
+(`Linux 6.8.0-151-generic x86_64`, Intel Core Ultra 5 235U,
+14 cores). Method: release binaries of integ `0b07365` (base)
+and the T1H branch tip `217f761` (head; db commits `afabe73`,
+`08aaf21`, `2eefdf5`), interleaved A/B per group via
+`bench/cortexdb-bench/scripts/ab.sh` (3 outer rounds × the
+harness's 3 internal ABAB repeats = **9 samples per arm per
+row**). Overall load1 across the final run: min 1.66, median
+3.89, max 5.71 (a parallel builder was active; per-group
+medians — single 3.0, bulk 3.7, gets 5.0, scan 4.5, fts 3.7,
+open 5.0, contention 5.2 — higher than the orchestrator's
+T1G window at 2.1–2.6; every ratio below is computed within
+its own interleaved window). Raw data:
+`bench/cortexdb-bench/results/ab-t1h-samples.jsonl` (900
+rows, one JSON object per sample). The item-4 re-check
+(15 samples/arm vs pre-T1G `7abab0e`) is in
+`results/ab-t1h-item4-samples.jsonl`.
+
+### Item 1: contention cost breakdown (before → after)
+
+Solo-child timing isolated the dominant cost before any
+lock tuning: one contention child with 0, 1, 500 or 8000
+increments all wall-clock ~55–70 ms (exec ~2 ms), i.e. the
+window was `Db::open`-bound, not loop-bound. Syscall counts
+(LD_PRELOAD shim, this round) at 0 increments: `pread=1025`
+— replay's strict zero-tail check walked the whole 64 MiB
+preallocated segment in 64 KiB chunks (~50 ms on this
+overlayfs), and the four children's opens serialize under
+the open-time file lock inside the timed window. Per-op
+loop costs at base (timer instrumentation, load ~3):
+flock wait averaged ~140 µs/op with starvation bursts
+(holder reacquire wins), catch-up ~10 µs/op amortized
+(88 of 500 writes caught up, ~14 frames per scan at
+~2.7 µs/frame: reopen + header/payload preads + decode),
+leader ~6 µs/op.
+
+Fixes, in order: (a) `scan_frames_fast` bounds the
+zero-tail check to one 64 KiB window for replay/catch-up/
+hint scans (strict scan kept for `verify` and repair-mode
+validation; a torn frame always has a nonzero header under
+the append protocol, so protocol-reachable outcomes are
+identical — pinned by new unit tests); solo open+exit
+~65 ms → ~5 ms. (b) Catch-up epoch fast path (unchanged
+COMMITSEQ epoch proves the manifest mirror current: no
+stat/clone/prefix checks), bounded scans reuse the cached
+segment reader handle, peer-frame pre-images only for
+observed tables, commits via `pwrite64`. A try-lock spin
+for the generator's flock was measured and **not** adopted:
+empty-critical-section flock handoff here is ~0.8 µs/op,
+and in-db spin variants showed no gain once the open cost
+was removed (the earlier spin numbers were
+startup-dominated windows). Result: final A/B contention
+0.1521 → **0.0144 ms/op** (SQLite 0.0355 in-window,
+**2.47×**; dedicated interleaved runs at load ~2.6–3.5:
+0.0178–0.0187 vs SQLite 0.0396). Final counter exactly
+2000 in all contention rows. New torture suite
+`contention8` (8 processes, kill -9 mid-run, counter ==
+committed-rows oracle) passes.
+
+### Item 2: bulk 1M-in-one-tx
+
+Phase profile at 1M puts (load ~2): total 1791–1924 ns/op
+at base → 849–864 ns/op after; closure-only (aborted)
+1010 → 231 ns/op; encode+CRC ~210–245 ns/op (unchanged);
+write+apply derived 722 → 391 ns/op. Micro-split of the
+base closure (aborted, load ~5): harness key/value
+generation 82 ns/op, raw hash-map insert 458 ns/op
+marginal, and **dropping the transaction overlay cost
+~843 ns/op** (2M scattered vec frees + bucket sweep) —
+the overlay (hash inserts + key/value clones + frees)
+was pure overhead for put-only transactions. Tx now
+appends puts to `ops` only (own reads resolve by backwards
+ops scan; the own index — key → op index, no value
+clones — materializes on first watched put, and groups
+merge without it when no writer is queued ahead:
+`unmaterialized_frames` generations, which follower
+closures wait out; a Phase-A restart covers tenure ending
+during that wait — the existing
+`threaded_writers_group_commit` test hangs on the first
+cut without it). Final A/B: 0.0018 → **0.0009 ms/op**
+(SQLite 0.0013, **1.51×**; dedicated run at load ~2.8:
+0.00175 → 0.00080, 1.65×, non-overlapping). T1H item
+(≥1.0×) met; the DB-SPEC ≥2× target is still missed.
+
+### Item 3: Full 20 KB syscall parity
+
+Counts per op (LD_PRELOAD shim around a one-arm probe,
+500 puts, 0-put baseline subtracted, identical across
+3 reps): CortexDB `pwrite` 1.000, `fdatasync` 1.000,
+`flock` 2.000, 20,516 bytes written; SQLite FULL
+`pwrite` 21.496, `fsync` 1.024, `pread` 5.170, 54,788
+bytes. Same syncs per commit (1), fewer and larger
+writes on the CortexDB side — no extra sync/write gap
+exists to close. Final A/B median is nevertheless
+0.89× (0.5016 vs 0.4461 ms/op) with broadly overlapping
+ranges at load ~3–5: sync latency dominates both engines
+and the residual delta is window noise, as in T1G.
+
+### Item 4: flagged medians re-checked (15 samples/arm)
+
+Interleaved A/B of pre-T1G `7abab0e` vs T1H head,
+5 outer rounds × 3 internal = 15 samples/arm, load1
+min 1.96 / median 2.86 / max 3.79:
+
+| Row | 7abab0e median [min, max] | HEAD median [min, max] | HEAD/base |
+| --- | --- | --- | --- |
+| single_put normal 2048B | 0.00584 [0.00484, 0.08385] | 0.00565 [0.00460, 0.00891] | 0.97x |
+| single_put full 20B | 0.16706 [0.15187, 0.39760] | 0.16660 [0.14254, 0.42566] | 1.00x |
+| point_get 20B | 0.00122 [0.00109, 0.00163] | 0.00117 [0.00108, 0.00193] | 0.96x |
+
+None meets the regression bar (>5% slower with
+non-overlapping ranges at 15 samples): the orchestrator's
++35 %/+14 %/+21 % medians were small-n/load noise. No
+bisect was needed. (Normal 20 B moved +41% median in the
+same run with heavily overlapping ranges — a ~2 µs/op
+row, not proven.)
+
+### T1H final A/B table (ms/op: median [min, max], n=9 per arm)
+
+Ratio = best SQLite (default/tuned) median in the head
+window ÷ CortexDB head median (>1 = CortexDB faster).
+
+| Row | 0b07365 median [min, max] | HEAD median [min, max] | Best SQLite | HEAD vs SQLite |
+| --- | --- | --- | --- | --- |
+| single_put full 20B | 0.2394 [0.1585, 0.4457] | 0.1727 [0.1577, 0.9112] | 0.2820 | 1.63x |
+| single_put normal 20B | 0.0026 [0.0019, 0.0046] | 0.0025 [0.0017, 0.0036] | 0.0156 | 6.15x |
+| single_put full 200B | 0.1957 [0.1630, 0.8782] | 0.1787 [0.1633, 0.2653] | 0.2703 | 1.51x |
+| single_put normal 200B | 0.0037 [0.0021, 0.0041] | 0.0034 [0.0020, 0.0052] | 0.0158 | 4.62x |
+| single_put full 2048B | 0.2830 [0.2593, 0.3345] | 0.2935 [0.2561, 0.6584] | 0.2774 | 0.95x |
+| single_put normal 2048B | 0.0050 [0.0046, 0.0114] | 0.0060 [0.0047, 0.0226] | 0.0415 | 6.88x |
+| single_put full 20480B | 0.4742 [0.4220, 0.5981] | 0.5016 [0.4230, 2.2576] | 0.4461 | 0.89x |
+| single_put normal 20480B | 0.0471 [0.0300, 0.1611] | 0.0491 [0.0300, 0.1829] | 0.1328 | 2.70x |
+| bulk_tx 200B | 0.0018 [0.0017, 0.0022] | 0.0009 [0.0008, 0.0010] | 0.0013 | 1.51x |
+| point_get 20B | 0.0015 [0.0013, 0.0018] | 0.0014 [0.0012, 0.0016] | 0.0035 | 2.58x |
+| point_get 200B | 0.0024 [0.0016, 0.0030] | 0.0022 [0.0018, 0.0030] | 0.0040 | 1.78x |
+| point_get 2048B | 0.0031 [0.0021, 0.0124] | 0.0029 [0.0021, 0.0102] | 0.0052 | 1.81x |
+| point_get 20480B | 0.0043 [0.0029, 0.0529] | 0.0045 [0.0040, 0.0611] | 0.0095 | 2.09x |
+| prefix_scan_1k 200B | 0.0676 [0.0622, 0.0725] | 0.0689 [0.0648, 0.0706] | 0.1128 | 1.64x |
+| fts_top10 (ms/query) | 1.0984 [0.8368, 1.4184] | 1.0389 [0.9289, 1.3061] | 6.2697 | 6.04x |
+| open_1m snapshot (ms) | 169.08 [137.05, 200.74] | 124.90 [118.78, 131.74] | — | — |
+| open_1m replay (ms) | 647.21 [567.59, 820.38] | 667.86 [538.98, 796.87] | — | — |
+| contention 4proc | 0.1521 [0.1299, 0.1794] | 0.0144 [0.0104, 0.0183] | 0.0355 | 2.47x |
+
+### Verdicts per DB-SPEC target (T1H numbers only)
+
+| # | Target | T1H verdict |
+| --- | --- | --- |
+| 1 | durable (`Full`) single-put ≥ SQLite `synchronous=FULL` | **met** at 20 B (1.63x) and 200 B (1.51x); parity at 2 KB (0.95x, overlapping); 20 KB median 0.89x with overlapping ranges and proven syscall parity (item 3) |
+| 2 | `Normal` single-put ≥ 3× SQLite `NORMAL` | **met** at 20 B (6.15x), 200 B (4.62x), 2 KB (6.88x); **missed** at 20 KB (2.70x) |
+| 3 | 1M puts in one tx ≥ 2× (DB-SPEC) / ≥ 1.0× (T1H item 2) | **T1H met** (1.51x in final window, 1.65x dedicated); DB-SPEC 2× still missed — remaining costs are encode+CRC (~226 ns/op) and B-tree apply/write (~390 ns/op derived) |
+| 4 | random point gets ≥ 3× (≥200 B) | **missed**: 200 B 1.78x, 2 KB 1.81x, 20 KB 2.09x (20 B: 2.58x) |
+| 5 | 1k-row prefix scans ≥ 2× | **missed**: 1.64x vs best SQLite |
+| 6 | FTS top-10 over 100k docs ≥ 2× FTS5 | **met**: 6.04x (1.04 vs 6.27 ms/query) |
+| 7 | open 1M keys + snapshot < 300 ms | **met**: 124.9 ms median (max sample 131.7 ms) at batch load ~5.0 |
+| 8 | 4-process contention reported (T1H: ≥1.0× SQLite) | **met**: CortexDB 0.0144 [0.0104, 0.0183] ms/op vs SQLite 0.0355 at load ~5.2 (2.47x); final counter exactly 2000 in all 54 contention rows (both engines) |
+
+### Regression audit vs 0b07365 (T1H item 5 rule)
+
+A row counts as a regression only if >5% slower with
+non-overlapping [min, max] distributions. **No row meets
+that bar.** Three rows have >5% slower medians with
+overlapping distributions (justified here):
+`single_put normal` 2 KB +21% ([0.0046, 0.0114] →
+[0.0047, 0.0226]; the 15-sample item-4 check against
+pre-T1G shows this row flat at 0.97x), `single_put full`
+20 KB +6% ([0.4220, 0.5981] → [0.4230, 2.2576];
+sync-noise row, item 3 counts proven), `point_get` 20 KB
++5% ([0.0029, 0.0529] → [0.0040, 0.0611]). Everything
+else is within ±4% or faster; contention (−91% time),
+bulk (−51%) and snapshot-open (−26%) lead the gains.
+Load during this run (median 3.89, groups to 5.7) was
+well above the orchestrator's T1G window, which widens
+every range above.
+
+### Invariants (T1H item 6)
+
+Gate on the T1H tip: `cargo fmt --all -- --check` clean;
+`cargo clippy --workspace --all-targets -- -D warnings`
+clean; `cargo test -p primecortex-db` green 3×
+consecutive (117 passed/run across 25 suites, incl. 3 new
+fast-scan tests); `-p primecortex-memory
+-p primecortex-core` green; bench `cargo test --release`
+green + `--self-check` pass; `cargo deny check` clean
+(root and bench configs); Windows
+`cargo check -p primecortex-db` passes for both
+`x86_64-pc-windows-gnu` and `x86_64-pc-windows-msvc`.
+Torture suite after the last code change (appended to
+`results/torture.jsonl`): kill-9 50/50, power-cut 36/36,
+multi-process contention pass (8000/8000), **new
+contention8 kill-9 pass** (8 writers × 600 increments,
+child 3 killed at seeded 244 ms, final counter ==
+committed rows), fuzz 200/200 with categories identical
+to T1F/T1G (52 corruption-at-open / 48 lazy / 100 tail).
+Cross-version compat (`examples/compat_probe.rs`, built
+at both ends): a directory written by `0b07365` opens and
+reads byte-identically on HEAD and vice versa (199 keys
+checked, identical scan checksum
+`0x39bfde8d94f67413` — the same value T1G recorded). No
+on-disk format change: frame, manifest and snapshot
+encodings are untouched; the fast scan only narrows how
+much of the preallocated zero tail a replay/catch-up
+scan must read to conclude the logical end, and the
+lazy overlay changes only in-memory transaction scratch
+(durability of every commit is unchanged; follower
+closures wait for unmaterialized generations to apply
+instead of reading a materialized overlay).
+
+### Where SQLite still wins (T1H)
+
+- Bulk vs the DB-SPEC 2× target (1.51×): encode+CRC and
+  B-tree apply are now the floor; SQLite's single C
+  B-tree insert path + WAL append remains hard to beat
+  by 2×.
+- Point gets at ≥200 B (1.78–2.09×, target 3×) and
+  scans vs tuned SQLite (1.64×, target 2×): unchanged
+  from T1G — std BTreeMap descent and per-row allocation
+  in the owned return shapes bound both engines; T1H
+  did not touch the read-materialization paths.
+- `Full` single-put at 20 KB (0.89× median, overlapping
+  ranges): syscall counts prove parity (1 sync/commit,
+  fewer bytes); the median delta is sync-latency noise
+  on this filesystem.
+- `Normal` single-put at 20 KB (2.70×, target 3×):
+  large-value copy paths at parity class, as in T1G.

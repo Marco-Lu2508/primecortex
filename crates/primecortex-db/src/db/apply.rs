@@ -94,7 +94,11 @@ pub(crate) fn apply_one_owned(
     frame_len: u64,
 ) {
     let table_id = fop.op.table_id;
-    let mut observed = table_id != SYSTEM_TABLE_ID && inner.observed_tables.contains(&table_id);
+    // Fast path: with no maintainers registered anywhere, skip both
+    // set probes per op (bulk apply is per-op sensitive).
+    let any_observed = !inner.observed_tables.is_empty() || !inner.observed_names.is_empty();
+    let mut observed =
+        any_observed && table_id != SYSTEM_TABLE_ID && inner.observed_tables.contains(&table_id);
     if !observed
         && table_id != SYSTEM_TABLE_ID
         && !inner.observed_names.is_empty()

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::codec::frame::{HEADER_LEN, OpKind};
 use crate::error::{Error, Result};
-use crate::segment::scan_frames;
+use crate::segment::scan_frames_fast;
 use crate::state::{SYSTEM_TABLE_ID, State, ValueRef};
 
 use super::{HintEntry, HintFile, encode_hint, hint_name, parse_hint};
@@ -26,7 +26,7 @@ pub fn load_hint(dir: &Path, segment: &str, segment_file_len: u64) -> Option<Hin
 /// Build the hint entries for a segment by scanning its frames. The
 /// segment must be closed (no concurrent appends).
 pub fn build_hint(dir: &Path, segment: &str) -> Result<HintFile> {
-    let outcome = scan_frames(&dir.join(segment), 0)?;
+    let outcome = scan_frames_fast(&dir.join(segment), 0)?;
     let mut entries = Vec::new();
     for frame in &outcome.frames {
         for (op, loc) in frame.ops.iter().zip(frame.locs.iter()) {

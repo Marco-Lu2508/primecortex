@@ -217,4 +217,4 @@ pub(super) fn valid_chain_to_eof(data: &[u8], start: usize) -> bool {
 
 mod scan;
 
-pub use scan::{scan_frames, scan_frames_upto};
+pub use scan::{scan_frames, scan_frames_fast, scan_frames_upto, scan_frames_upto_file};

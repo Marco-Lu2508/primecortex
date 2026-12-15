@@ -1,11 +1,21 @@
 //! Transaction closure handle: reads see own writes, queued
 //! generations, then applied state.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::BuildHasherDefault;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use super::{DbShared, FrameOp, OverlayMap, validate_table_name};
+use super::{DbShared, FastHasher, FrameOp, OverlayMap, validate_table_name};
+
+/// This transaction's own-write index: `table_id -> key ->
+/// (generation, Some(op_index))` for puts (index into
+/// [`Tx::ops`]), `None` for tombstones. Storing op indexes instead
+/// of value clones keeps a put-only transaction free of overlay
+/// value copies (and their frees at commit); the index is built
+/// lazily (see `overlay_live` on [`Tx`]).
+pub(crate) type OwnOverlayMap =
+    BTreeMap<u64, HashMap<Vec<u8>, (u64, Option<usize>), BuildHasherDefault<FastHasher>>>;
 use crate::codec::frame::Op;
 use crate::error::{Error, Result};
 use crate::maintainer::IndexMaintainer;
@@ -29,7 +39,20 @@ pub struct Tx<'a> {
     pub(crate) group_overlay: &'a OverlayMap,
     pub(crate) group_new_tables: &'a [(u64, String, u64)],
     pub(crate) next_table_id: &'a mut u64,
-    pub(crate) own_overlay: OverlayMap,
+    /// Own-write index (see [`OwnOverlayMap`]). Populated lazily:
+    /// until `overlay_live`, puts append only to `ops` and reads
+    /// resolve own writes by scanning `ops` backwards, so
+    /// put-only transactions (bulk loads) pay no hash inserts or
+    /// value clones. First watched put or bulk read operation
+    /// materializes the index from `ops` in O(ops) once.
+    pub(crate) own_overlay: OwnOverlayMap,
+    /// Whether `own_overlay` currently mirrors `ops`.
+    pub(crate) overlay_live: bool,
+    /// Single-entry cache of the watched-verdict per table id
+    /// (the observed sets cannot change during a closure: the
+    /// state write lock is held and registration queues behind
+    /// the writer gate).
+    pub(crate) watched_cache: Option<(u64, bool)>,
     /// This transaction's group generation, stamped on every
     /// own-overlay entry at insert time so the group merge in
     /// `write` can move whole per-table maps across when the
@@ -83,13 +106,73 @@ impl<'a> Tx<'a> {
         Ok(id)
     }
 
+    /// Resolve this transaction's own write for `(table_id, key)`:
+    /// `Some(Some(value))` for an own put, `Some(None)` for an own
+    /// delete, `None` when own ops never touched the key. With a
+    /// live overlay this is a map probe; otherwise a backwards
+    /// `ops` scan where the first op affecting the key decides
+    /// (puts, deletes and delete-prefixes in program order).
+    fn own_visible(&self, table_id: u64, key: &[u8]) -> Option<Option<Vec<u8>>> {
+        if self.overlay_live {
+            return self
+                .own_overlay
+                .get(&table_id)
+                .and_then(|entries| entries.get(key))
+                .map(|&(_, idx)| idx.and_then(|i| self.ops[i].op.value.clone()));
+        }
+        for fop in self.ops.iter().rev() {
+            let op = &fop.op;
+            if op.table_id != table_id {
+                continue;
+            }
+            match op.kind {
+                crate::codec::frame::OpKind::Put if op.key == key => {
+                    return Some(op.value.clone());
+                }
+                crate::codec::frame::OpKind::Delete if op.key == key => return Some(None),
+                crate::codec::frame::OpKind::DeletePrefix if key.starts_with(&op.key) => {
+                    return Some(None);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Build `own_overlay` from `ops` (once per transaction) and
+    /// mark it live; later own writes maintain it incrementally.
+    fn materialize_overlay(&mut self) {
+        if self.overlay_live {
+            return;
+        }
+        // Collect first (own_put_idx needs &mut self while ops are
+        // borrowed); key clones here are the map's own keys.
+        let mut entries: Vec<(u64, Vec<u8>, Option<usize>)> = Vec::with_capacity(self.ops.len());
+        for (idx, fop) in self.ops.iter().enumerate() {
+            let op = &fop.op;
+            match op.kind {
+                crate::codec::frame::OpKind::Put => {
+                    entries.push((op.table_id, op.key.clone(), Some(idx)));
+                }
+                crate::codec::frame::OpKind::Delete => {
+                    entries.push((op.table_id, op.key.clone(), None));
+                }
+                crate::codec::frame::OpKind::DeletePrefix => {
+                    for (removed_key, _) in &fop.removed {
+                        entries.push((op.table_id, removed_key.clone(), None));
+                    }
+                }
+            }
+        }
+        for (table_id, key, value) in entries {
+            self.own_put_idx(table_id, &key, value);
+        }
+        self.overlay_live = true;
+    }
+
     fn visible(&self, table_id: u64, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        if let Some((_, value)) = self
-            .own_overlay
-            .get(&table_id)
-            .and_then(|entries| entries.get(key))
-        {
-            return Ok(value.clone());
+        if let Some(value) = self.own_visible(table_id, key) {
+            return Ok(value);
         }
         if !self.group_overlay.is_empty()
             && let Some((_, value)) = self
@@ -108,12 +191,8 @@ impl<'a> Tx<'a> {
     /// `visible` does (maintainer notification in `apply` needs
     /// the old bytes for overwrites).
     fn put_old(&self, table_id: u64, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        if let Some((_, value)) = self
-            .own_overlay
-            .get(&table_id)
-            .and_then(|entries| entries.get(key))
-        {
-            return Ok(value.clone());
+        if let Some(value) = self.own_visible(table_id, key) {
+            return Ok(value);
         }
         if !self.group_overlay.is_empty()
             && let Some((_, value)) = self
@@ -129,11 +208,25 @@ impl<'a> Tx<'a> {
         self.shared.materialize(self.state, table_id, key)
     }
 
-    fn own_put(&mut self, table_id: u64, key: &[u8], value: Option<Vec<u8>>) {
+    fn own_put_idx(&mut self, table_id: u64, key: &[u8], op_idx: Option<usize>) {
         self.own_overlay
             .entry(table_id)
             .or_default()
-            .insert(key.to_vec(), (self.generation, value));
+            .insert(key.to_vec(), (self.generation, op_idx));
+    }
+
+    /// Watched-verdict for `table` (maintainer notification on its
+    /// table), cached per table id for the closure's duration.
+    fn watched(&mut self, table_id: u64, table: &str) -> bool {
+        if let Some((id, verdict)) = self.watched_cache
+            && id == table_id
+        {
+            return verdict;
+        }
+        let verdict =
+            self.observed_tables.contains(&table_id) || self.observed_names.contains(table);
+        self.watched_cache = Some((table_id, verdict));
+        verdict
     }
 
     /// Fetch the visible value for `(table, key)`.
@@ -150,19 +243,27 @@ impl<'a> Tx<'a> {
         // The pre-image is consumed only by maintainer
         // notification, which apply gates on the observed sets
         // (see the Tx field doc): for plain KV tables skip the
-        // overlay/state probes and record no pre-image.
-        let watched = self.observed_tables.contains(&tid) || self.observed_names.contains(table);
+        // overlay/state probes and record no pre-image. A watched
+        // put needs O(1) pre-images for the rest of the closure,
+        // so it materializes the own index on first use.
+        let watched = self.watched(tid, table);
+        if watched && !self.overlay_live {
+            self.materialize_overlay();
+        }
         let old = if watched {
             self.put_old(tid, key)?
         } else {
             None
         };
-        self.own_put(tid, key, Some(value.to_vec()));
+        let idx = self.ops.len();
         self.ops.push(FrameOp {
             op: Op::put(tid, key.to_vec(), value.to_vec()),
             old,
             removed: Vec::new(),
         });
+        if self.overlay_live {
+            self.own_put_idx(tid, key, Some(idx));
+        }
         Ok(())
     }
 
@@ -196,7 +297,9 @@ impl<'a> Tx<'a> {
         };
         let old = self.visible(tid, key)?;
         let existed = old.is_some();
-        self.own_put(tid, key, None);
+        if self.overlay_live {
+            self.own_put_idx(tid, key, None);
+        }
         if existed {
             self.ops.push(FrameOp {
                 op: Op::delete(tid, key.to_vec()),
@@ -228,10 +331,33 @@ impl<'a> Tx<'a> {
                 }
             }
         }
-        if let Some(entries) = self.own_overlay.get(&tid) {
-            for (key, (_, value)) in entries {
-                if value.is_some() && key.starts_with(prefix) {
-                    candidates.insert(key.clone());
+        if self.overlay_live {
+            if let Some(entries) = self.own_overlay.get(&tid) {
+                for (key, (_, idx)) in entries {
+                    if idx.is_some() && key.starts_with(prefix) {
+                        candidates.insert(key.clone());
+                    }
+                }
+            }
+        } else {
+            for fop in &self.ops {
+                let op = &fop.op;
+                if op.table_id != tid {
+                    continue;
+                }
+                match op.kind {
+                    crate::codec::frame::OpKind::Put | crate::codec::frame::OpKind::Delete => {
+                        if op.key.starts_with(prefix) {
+                            candidates.insert(op.key.clone());
+                        }
+                    }
+                    crate::codec::frame::OpKind::DeletePrefix => {
+                        for (removed_key, _) in &fop.removed {
+                            if removed_key.starts_with(prefix) {
+                                candidates.insert(removed_key.clone());
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -241,8 +367,10 @@ impl<'a> Tx<'a> {
                 removed.push((key.clone(), value));
             }
         }
-        for (key, _) in &removed {
-            self.own_put(tid, key, None);
+        if self.overlay_live {
+            for (key, _) in &removed {
+                self.own_put_idx(tid, key, None);
+            }
         }
         let count = removed.len() as u64;
         if count > 0 {
@@ -278,14 +406,36 @@ impl<'a> Tx<'a> {
                 }
             }
         }
-        if let Some(entries) = self.own_overlay.get(&tid) {
-            for (key, (_, value)) in entries {
-                if key.starts_with(prefix) {
-                    if value.is_some() {
-                        keys.insert(key.clone());
-                    } else {
-                        keys.remove(key);
+        if self.overlay_live {
+            if let Some(entries) = self.own_overlay.get(&tid) {
+                for (key, (_, idx)) in entries {
+                    if key.starts_with(prefix) {
+                        if idx.is_some() {
+                            keys.insert(key.clone());
+                        } else {
+                            keys.remove(key);
+                        }
                     }
+                }
+            }
+        } else {
+            // Replay own ops in order over the candidate set.
+            for fop in &self.ops {
+                let op = &fop.op;
+                if op.table_id != tid {
+                    continue;
+                }
+                match op.kind {
+                    crate::codec::frame::OpKind::Put if op.key.starts_with(prefix) => {
+                        keys.insert(op.key.clone());
+                    }
+                    crate::codec::frame::OpKind::Delete if op.key.starts_with(prefix) => {
+                        keys.remove(&op.key);
+                    }
+                    crate::codec::frame::OpKind::DeletePrefix => {
+                        keys.retain(|k| !k.starts_with(&op.key));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -349,10 +499,19 @@ impl<'a> Tx<'a> {
                 }
             }
         }
-        if let Some(entries) = self.own_overlay.get(&tid) {
-            for (key, (_, value)) in entries {
-                if value.is_some() {
-                    candidates.insert(key.clone());
+        if self.overlay_live {
+            if let Some(entries) = self.own_overlay.get(&tid) {
+                for (key, (_, idx)) in entries {
+                    if idx.is_some() {
+                        candidates.insert(key.clone());
+                    }
+                }
+            }
+        } else {
+            for fop in &self.ops {
+                let op = &fop.op;
+                if op.table_id == tid && op.kind == crate::codec::frame::OpKind::Put {
+                    candidates.insert(op.key.clone());
                 }
             }
         }

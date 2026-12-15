@@ -13,6 +13,7 @@
 //! oversized frames get their own segment).
 
 use std::fs::File;
+#[cfg(not(unix))]
 use std::io::{Seek, SeekFrom, Write};
 
 use super::apply::apply_one_owned;
@@ -118,7 +119,17 @@ pub(crate) fn run_leader(db: &Db, first: Taken) {
                     }
                 }
             }
-            Err(e) => fail_frames(&mut taken.frames, &e.to_string()),
+            Err(e) => {
+                fail_frames(&mut taken.frames, &e.to_string());
+                // Rolled-back unmaterialized frames will never be
+                // applied; release their follower wait now.
+                let mut group = shared.lock_group();
+                let dropped = taken.frames.iter().filter(|f| !f.overlay_done).count();
+                group.unmaterialized_frames = group.unmaterialized_frames.saturating_sub(dropped);
+                if group.unmaterialized_frames == 0 {
+                    shared.gen_cond.notify_all();
+                }
+            }
         }
         let mut group = shared.lock_group();
         if group.frames.is_empty() {
@@ -161,6 +172,10 @@ fn encode_generation(
         inner.state.last_txid + 1
     };
     write_buf.clear();
+    // Size the leader buffer once from the queued estimates
+    // instead of doubling through a fresh bulk frame.
+    let est_total: usize = frames.iter().map(|f| f.est).sum();
+    write_buf.reserve(est_total);
     for (idx, frame) in frames.iter_mut().enumerate() {
         let txid = base_txid + idx as u64;
         frame.start = write_buf.len();
@@ -183,11 +198,31 @@ fn encode_generation(
 }
 
 /// Positioned write at logical `offset` (preallocated segments
-/// must never be written through `O_APPEND` positioning).
+/// must never be written through `O_APPEND` positioning). On Unix
+/// this is one `pwrite64` per call instead of seek+write.
 fn write_at(file: &mut File, offset: u64, bytes: &[u8]) -> Result<()> {
-    file.seek(SeekFrom::Start(offset))?;
-    file.write_all(bytes)?;
-    Ok(())
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        let mut done = 0usize;
+        while done < bytes.len() {
+            let n = file.write_at(&bytes[done..], offset + done as u64)?;
+            if n == 0 {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "short positioned write in segment commit",
+                )));
+            }
+            done += n;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(bytes)?;
+        Ok(())
+    }
 }
 
 /// Physically write one generation (rotating before any frame that would
@@ -355,6 +390,17 @@ fn apply_frames(shared: &DbShared, frames: &mut [PreparedFrame]) {
     if let Some(gen_id) = generation {
         retain_overlay_generation(&mut group.overlay, gen_id);
         group.new_tables.retain(|(_, _, old)| *old != gen_id);
+    }
+    // Release followers waiting on unmaterialized frames this
+    // generation skipped materializing (see `write`).
+    let applied_unmaterialized = frames.iter().filter(|f| !f.overlay_done).count();
+    if applied_unmaterialized > 0 {
+        group.unmaterialized_frames = group
+            .unmaterialized_frames
+            .saturating_sub(applied_unmaterialized);
+        if group.unmaterialized_frames == 0 {
+            shared.gen_cond.notify_all();
+        }
     }
     // Publish before the generation's writers are released (the
     // leader signals completions after this, still under the file
