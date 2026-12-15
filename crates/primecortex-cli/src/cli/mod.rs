@@ -36,7 +36,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub mod flags;
+pub mod provider;
 pub mod usage;
 
 pub(crate) use flags::*;
+pub(crate) use provider::*;
 pub(crate) use usage::USAGE;

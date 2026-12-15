@@ -2,7 +2,6 @@
 //! shared by every subcommand.
 
 use super::*;
-use crate::env_nonempty;
 
 // ---------------------------------------------------------------------------
 // Tiny flag parsing (no clap: prompt text must allow arbitrary words)
