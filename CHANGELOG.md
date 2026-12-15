@@ -2,17 +2,30 @@
 
 All notable changes to PrimeCortex. Numbers are measured, with the setup named next to them.
 
-## Unreleased (v0.11.0)
+## v0.11.0 — 2026-12-15
 
 Wave 3: the session, memory and schedule stores move onto CortexDB; the browser
 surface is consolidated behind one CDP engine with per-request SSRF interception;
 the proactive agent runs a real read-only research loop; multi-agent spawning is
 consolidated on one substrate; CortexDB is benchmarked against SQLite in an
-excluded bench crate. Measured CortexDB-vs-SQLite numbers live in
-`docs/BENCHMARKS.md`, section "CortexDB vs SQLite (T1D)" (2026-12-15, shared host):
-CortexDB was slower than SQLite on 6 of the 8 target rows and met only the
-absolute snapshot-open target (107.1 ms for 1M keys, target < 300 ms) — no
-performance claim over SQLite is made anywhere in this release.
+excluded bench crate and got a performance round.
+
+CortexDB vs SQLite (WAL, same keys and values, 200 B values unless noted, medians
+of 3 interleaved repeats on the shared development host, 2026-12-15; full table,
+method and raw files in `docs/BENCHMARKS.md`, section "CortexDB vs SQLite"):
+
+| Workload | CortexDB | SQLite | Ratio |
+| --- | --- | --- | --- |
+| `Normal` single-row commits (vs `synchronous=NORMAL`) | 328,637 ops/s | 67,860 ops/s | 4.84× faster |
+| FTS top-10 over 100k documents (vs FTS5) | 0.82 ms/query | 6.33 ms/query | 7.7× faster |
+| Random point gets | 479,757 ops/s | 252,467 ops/s | 1.90× faster (3.08× at 20 B) |
+| 1k-row prefix scans | 14,019 ops/s | 7,267 ops/s | 1.93× faster |
+| Durable single-row commits (`Full` vs `synchronous=FULL`) | 3,125 ops/s | 3,952 ops/s | 0.79× (slower) |
+| 1M puts in one transaction | 274,200 ops/s | 783,289 ops/s | 0.35× (slower) |
+
+Cold open of 1M keys with a snapshot: 126.2 ms (replay without snapshot 483.8 ms).
+The torture suite passed after the performance round (kill -9 50/50 rounds, power-cut
+36/36, multi-process contention under forced compaction, fuzzed recovery 200/200).
 
 ### Upgrade notes (behaviour changes)
 
@@ -93,9 +106,22 @@ performance claim over SQLite is made anywhere in this release.
 - **Benchmark harness**: `bench/cortexdb-bench` (own workspace, excluded from the
   product workspace and release; the product `Cargo.lock` gains no
   rusqlite/libsqlite3-sys entry) — CortexDB-vs-SQLite matrix plus a torture
-  suite (kill-9 50/50 rounds, power-cut 36/36, multi-process contention pass,
-  fuzzed recovery 200/200 no-silent-corruption cases; 48/100 middle-segment
-  cases detected only lazily at read — follow-up bug in BENCHMARKS.md).
+  suite (kill-9 rounds, power-cut via `IoHook`, multi-process contention,
+  fuzzed recovery) and profiling modes (`--only GROUP`, `examples/profile*.rs`).
+- **CortexDB performance round**: a shared, memory-mapped commit-sequence file
+  (`COMMITSEQ` in every db dir, `memmap2`) lets reads skip catch-up and take no
+  write lock when no process committed since; fewer syscalls and clones per
+  commit; move-based bulk apply; dense-array BM25 scoring (results identical to
+  the previous scorer on a seeded 10k-document corpus).
+- **CortexDB API** (additive): `Db::verify()` (full read-only verification scan
+  with a `VerifyReport`), `repair(true)` now scans every segment and reports what
+  it truncated, and last-term prefix search (`search_text_term_prefix`, capped
+  expansion over folded terms). Fast open stays lazy: a damaged frame in a closed,
+  hint-covered segment is detected when it is read (never returned as data).
+
+### Tests
+
+1610 workspace tests pass (`cargo test --workspace`, 72 suites), up from 1514 in v0.10.0; `cargo test -p primecortex-db` green three times in a row.
 
 ## v0.10.0 — 2026-12-15
 
