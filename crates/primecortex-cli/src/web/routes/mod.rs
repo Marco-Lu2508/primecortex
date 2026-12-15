@@ -173,3 +173,13 @@ pub mod terminal;
 pub(crate) use browser::*;
 pub(crate) use plugins::*;
 pub(crate) use terminal::*;
+
+pub mod memory;
+pub mod schedules;
+pub mod skills;
+pub mod workspace;
+
+pub(crate) use memory::*;
+pub(crate) use schedules::*;
+pub(crate) use skills::*;
+pub(crate) use workspace::*;
