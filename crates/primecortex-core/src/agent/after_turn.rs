@@ -141,7 +141,12 @@ impl Agent {
                 if !seen.insert(lesson.id.clone()) {
                     continue;
                 }
-                if !lesson.force && lesson_scope_is_stale(&lesson.scope_glob, cwd) {
+                // LEARN-2: the triggering path itself matching the
+                // scope defeats staleness (fresh-workspace transfer);
+                // genuinely gone scopes still log store:stale.
+                if !lesson.force
+                    && lesson_scope_is_stale_for_trigger(&lesson.scope_glob, cwd, Some(path))
+                {
                     stale.push(lesson);
                     continue;
                 }

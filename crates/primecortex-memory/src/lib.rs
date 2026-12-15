@@ -20,9 +20,9 @@ pub use expel::{
 
 pub use graph::{Relation, RelationKind};
 pub use lessons::{
-    LESSON_ERROR_NEAR_JACCARD, LESSON_PROBATION_MIN_INJECTIONS, LESSON_PRUNE_MIN_INJECTIONS,
-    LESSON_RECENCY_HALF_LIFE_SECS, LESSON_RECENCY_WEIGHT, LESSON_TTL_SECS, Lesson,
-    LessonProvenance, LessonTrigger, ScopeOptions,
+    InjectionOutcome, LESSON_ERROR_NEAR_JACCARD, LESSON_PROBATION_MIN_INJECTIONS,
+    LESSON_PRUNE_MIN_INJECTIONS, LESSON_RECENCY_HALF_LIFE_SECS, LESSON_RECENCY_WEIGHT,
+    LESSON_TTL_SECS, Lesson, LessonProvenance, LessonTrigger, ScopeOptions,
 };
 pub use rank::{
     FusionMode, RankWeights, RecallQuery, ScoreParts, ScoredEntry, contradiction_decay_factor,
@@ -35,7 +35,7 @@ pub use rank::{
 pub use store::{DEDUP_BOOST, MemoryStore, REINFORCE_STEP};
 
 pub use playbook::{
-    PLAYBOOK_MAX_CHARS, PLAYBOOK_MAX_ENTRIES, PlaybookEntry, curator_cycle, curator_merge,
-    distill_lessons, load_playbook, needs_refine, persist_playbook, prune_playbook,
-    record_playbook_outcome, render_playbook, save_playbook_entry,
+    PLAYBOOK_DISTILL_MAX_TOKENS, PLAYBOOK_MAX_CHARS, PLAYBOOK_MAX_ENTRIES, PlaybookEntry,
+    curator_cycle, curator_merge, distill_lessons, load_playbook, needs_refine, persist_playbook,
+    prune_playbook, record_playbook_outcome, render_playbook, save_playbook_entry,
 };

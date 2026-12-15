@@ -217,15 +217,75 @@ pub(in crate::agent) fn lesson_exclude_tokens(primary: &str, scope_glob: &str) -
     out
 }
 
-/// Staleness gate (pc16, Opus Runde 3): true when the path literally
-/// referenced by the lesson's scope glob no longer exists under
-/// `cwd`. The referenced path is the glob's literal prefix before the
-/// first wildcard (`crates/foo/**` → `crates/foo`, an exact file glob
-/// → the file); a global scope (`""`, `"**"`, `"*.rs"`) references no
-/// concrete path and is never stale. Stale lessons are logged
-/// `included = false` and never rendered. Callers skip this check
-/// for `force` lessons (pc25): explicitly forced placebo content
-/// renders even when its literal scope prefix does not exist.
+/// Whether an assembled reflection `block` rendered in full inside
+/// `dynamic` (LEARN-7): assemble truncates tail blocks at the cap,
+/// so a decided-included reflection may be partially (or not at
+/// all) present — its injection-plan row must say what rendered.
+pub(in crate::agent) fn reflection_fully_rendered(dynamic: &str, block: &str) -> bool {
+    !block.is_empty() && dynamic.contains(block)
+}
+
+/// Strip a partially rendered `block` tail from `dynamic`
+/// (LEARN-7): removes the longest prefix of `block` that forms a
+/// suffix of `dynamic`, so reflection rendering is all-or-nothing
+/// and the plan row (`included = false`, `store:budget`) matches
+/// what the provider actually saw.
+pub(in crate::agent) fn strip_partial_block_suffix(dynamic: &mut String, block: &str) {
+    if block.is_empty() || dynamic.is_empty() {
+        return;
+    }
+    if let Some(rest) = dynamic.strip_suffix(block) {
+        let keep = rest.len();
+        dynamic.truncate(keep);
+        return;
+    }
+    let mut keep = dynamic.len();
+    for (idx, _) in block.char_indices() {
+        if idx == 0 {
+            continue;
+        }
+        let prefix = &block[..idx];
+        if dynamic.ends_with(prefix) {
+            keep = dynamic.len() - prefix.len();
+        }
+    }
+    dynamic.truncate(keep);
+}
+
+/// Staleness gate (pc16, Opus Runde 3; LEARN-2 trigger-aware): true
+/// when the path literally referenced by the lesson's scope glob no
+/// longer exists under `cwd` AND the current triggering path does
+/// not itself match the scope. The referenced path is the glob's
+/// literal prefix before the first wildcard (`crates/foo/**` →
+/// `crates/foo`, an exact file glob → the file); a global scope
+/// (`""`, `"**"`, `"*.rs"`) references no concrete path and is never
+/// stale.
+///
+/// LEARN-2: a scope that matches the triggering path (prompt-named
+/// target or first-touch path) is by definition not stale for that
+/// touch — in a fresh workspace the target is precisely what the
+/// task is about to create, so its parent/`output/` dir routinely
+/// does not exist yet. Staleness therefore means "the scope does
+/// not match this touch AND its existing files have gone away",
+/// not "the not-yet-created target doesn't exist". Without a
+/// triggering path (on-failure injection) the plain existence rule
+/// stands. Callers skip this check for `force` lessons (pc25).
+pub(in crate::agent) fn lesson_scope_is_stale_for_trigger(
+    scope_glob: &str,
+    cwd: &str,
+    trigger: Option<&str>,
+) -> bool {
+    if let Some(trigger) = trigger
+        && primecortex_memory::lessons::scope_matches(scope_glob, trigger)
+    {
+        return false;
+    }
+    lesson_scope_is_stale(scope_glob, cwd)
+}
+
+/// [`lesson_scope_is_stale_for_trigger`] without a triggering path:
+/// the plain literal-prefix existence rule (on-failure injection
+/// and other path-less checks).
 pub(in crate::agent) fn lesson_scope_is_stale(scope_glob: &str, cwd: &str) -> bool {
     let glob = scope_glob.trim().replace('\\', "/");
     if glob.is_empty() {
@@ -540,7 +600,9 @@ pub(in crate::agent) fn append_lesson_injections(
             "store:stale".to_owned(),
             false,
         ));
-        state.served_scope_globs.insert(lesson.scope_glob.clone());
+        // LEARN-2: a stale row does NOT mark its scope served — if
+        // the target appears later in the same turn, a subsequent
+        // touch must still be able to render the lesson.
     }
     for lesson in &shadow {
         injection_plan.push((
@@ -583,21 +645,25 @@ pub(in crate::agent) fn append_lesson_injections(
     }
     let metas: Vec<InjectionCandidate> = planned
         .iter()
-        .map(|(eligible, line)| InjectionCandidate {
+        .enumerate()
+        .map(|(idx, (eligible, line))| InjectionCandidate {
             kind: "lesson",
             item_id: eligible.lesson.id.clone(),
             provenance: crate::session_store::INJECTION_PROVENANCE_STORE,
-            chars: line.chars().count(),
+            chars: line.chars().count() + if idx == 0 { header.chars().count() } else { 0 },
         })
         .collect();
-    // Wave 4 dedicated lesson budget: plan against the remaining
-    // per-turn lesson chars only — deliberately NOT against the
-    // shared learned-context remainder, so a full preference pool
-    // cannot budget-drop lessons (the render tail below still caps
-    // each event at LESSON_INJECTION_MAX_CHARS).
+    // LEARN-7 ONE hard cap: lessons plan against BOTH the dedicated
+    // per-turn lesson budget AND the room left under the shared
+    // [`MAX_LEARNED_CONTEXT_CHARS`] cap in the current dynamic
+    // suffix (header charged to the first line) — a full shared
+    // pool budget-drops the lesson instead of appending past 6,000.
     let remaining_dedicated =
         LESSON_INJECTION_TURN_BUDGET_CHARS.saturating_sub(state.rendered_chars);
-    let flags = plan_injection_budget(&metas, remaining_dedicated);
+    let shared_remaining =
+        MAX_LEARNED_CONTEXT_CHARS.saturating_sub(dynamic_context.chars().count());
+    let budget = remaining_dedicated.min(shared_remaining);
+    let flags = plan_injection_budget(&metas, budget);
     let mut block = String::new();
     let mut charged_header = false;
     for ((eligible, line), included) in planned.into_iter().zip(&flags) {
@@ -655,5 +721,156 @@ pub(in crate::agent) fn append_lesson_injections(
     }
     if !block.is_empty() {
         dynamic_context.push_str(&block);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fresh_cwd(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("pc-learn2-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("fixture cwd");
+        dir
+    }
+
+    // LEARN-2 (transfer): a lesson scoped to `output/**` learned in
+    // an earlier session must NOT be stale-blocked in a fresh
+    // workspace where `output/` does not exist yet, when the
+    // current touch/prompt path is the very target it scopes.
+    #[test]
+    fn fresh_workspace_scope_matching_trigger_is_not_stale() {
+        let dir = fresh_cwd("transfer");
+        let cwd = dir.to_string_lossy().into_owned();
+        assert!(
+            !lesson_scope_is_stale_for_trigger("output/**", &cwd, Some("output/result.txt")),
+            "dir-scoped lesson transfers to the not-yet-created target"
+        );
+        assert!(
+            !lesson_scope_is_stale_for_trigger(
+                "output/result.txt",
+                &cwd,
+                Some("output/result.txt")
+            ),
+            "exact-file lesson transfers to its own file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // LEARN-2 (really stale): when the triggering path does not
+    // match the scope and the scope's literal prefix is gone from
+    // this workspace, the lesson IS stale — with no triggering
+    // path at all (on-failure injection) the existence rule stands.
+    #[test]
+    fn scope_missing_and_unmatched_trigger_is_stale() {
+        let dir = fresh_cwd("stale");
+        let cwd = dir.to_string_lossy().into_owned();
+        assert!(
+            lesson_scope_is_stale_for_trigger("legacy/**", &cwd, Some("src/main.rs")),
+            "unmatched trigger + missing prefix = stale"
+        );
+        assert!(
+            lesson_scope_is_stale_for_trigger("legacy/**", &cwd, None),
+            "no trigger + missing prefix = stale"
+        );
+        // Prefix present again -> not stale even for unmatched paths.
+        std::fs::create_dir_all(dir.join("legacy")).expect("fixture prefix");
+        assert!(
+            !lesson_scope_is_stale_for_trigger("legacy/**", &cwd, Some("src/main.rs")),
+            "existing prefix is not stale"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // LEARN-7: the learned-context hard cap is enforced across
+    // turn-start pool + lessons — a full shared pool leaves no room
+    // and the lesson is budget-dropped, never appended past the cap.
+    #[test]
+    fn lesson_append_respects_shared_hard_cap() {
+        let mut lesson = primecortex_memory::Lesson::new(
+            "hard cap advice for widget_check_symbol in crates/foo/widget.rs",
+            primecortex_memory::LessonProvenance::verified("s1".to_owned(), "s1".to_owned(), 1),
+        );
+        lesson.id = "lesson-cap-1".to_owned();
+        lesson.scope_glob = "crates/foo/**".to_owned();
+        lesson.probation = false;
+        let eligible = EligibleLesson {
+            lesson,
+            exclude: Vec::new(),
+        };
+        let mut state = LessonTurnState::default();
+        let mut dynamic = "x".repeat(MAX_LEARNED_CONTEXT_CHARS);
+        let mut plan: Vec<InjectionPlanRow> = Vec::new();
+        append_lesson_injections(
+            vec![eligible],
+            Vec::new(),
+            Vec::new(),
+            false,
+            LESSON_SCOPE_HEADER,
+            &mut dynamic,
+            &mut plan,
+            &mut state,
+            None,
+        );
+        assert_eq!(
+            dynamic.chars().count(),
+            MAX_LEARNED_CONTEXT_CHARS,
+            "nothing appended past the hard cap"
+        );
+        assert!(state.rendered.is_empty(), "lesson not rendered at cap");
+        assert!(
+            plan.iter().any(|r| r.3 == "store:budget" && !r.4),
+            "lesson logged budget-dropped: {plan:?}"
+        );
+    }
+
+    // LEARN-7: reflection rows must reflect the assembled output —
+    // a partially rendered reflection block is stripped whole and
+    // reports not-included.
+    #[test]
+    fn partial_reflection_block_is_stripped_and_not_rendered() {
+        let block = "\n\n## Reflections from earlier turns\n- [manual] partial text here\n";
+        let mut dynamic = format!("{}{}", "x".repeat(50), &block[..block.len() - 10]);
+        assert!(!reflection_fully_rendered(&dynamic, block));
+        strip_partial_block_suffix(&mut dynamic, block);
+        assert_eq!(dynamic, "x".repeat(50), "partial reflection tail removed");
+    }
+
+    // LEARN-2: a stale row must not mark its scope served for the
+    // turn — if the file appears mid-turn, a later touch in the
+    // same turn can still render the lesson.
+    #[test]
+    fn stale_row_does_not_mark_scope_served() {
+        let mut lesson = primecortex_memory::Lesson::new(
+            "stale scope advice for widget_check_symbol",
+            primecortex_memory::LessonProvenance::verified("s1".to_owned(), "s1".to_owned(), 1),
+        );
+        lesson.id = "lesson-stale-1".to_owned();
+        lesson.scope_glob = "output/**".to_owned();
+        lesson.probation = false;
+        let mut state = LessonTurnState::default();
+        let mut dynamic = String::new();
+        let mut plan: Vec<InjectionPlanRow> = Vec::new();
+        append_lesson_injections(
+            Vec::new(),
+            Vec::new(),
+            vec![lesson],
+            false,
+            LESSON_SCOPE_HEADER,
+            &mut dynamic,
+            &mut plan,
+            &mut state,
+            None,
+        );
+        assert!(
+            state.served_scope_globs.is_empty(),
+            "stale rows never mark a scope served"
+        );
+        assert!(dynamic.is_empty(), "stale lessons never render");
+        assert!(
+            plan.iter().any(|r| r.3 == "store:stale" && !r.4),
+            "stale row still logged: {plan:?}"
+        );
     }
 }

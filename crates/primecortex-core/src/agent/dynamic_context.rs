@@ -64,7 +64,9 @@ pub(super) fn inject_mid_turn_annexes(
 
 /// Hard cap for learned content injected per turn, in Unicode
 /// scalar characters (the dynamic user suffix: profile preferences,
-/// skills, recall, harness notes, playbook and reflections).
+/// skills, recall, harness notes, playbook, reflections AND scoped
+/// lessons — LEARN-7: lessons plan against the room left under this
+/// same cap, so the total never exceeds it).
 ///
 /// The cap is 6_000 chars, roughly 1_500 tokens at the honest
 /// estimate of [`LEARNED_CONTEXT_CHARS_PER_TOKEN_ESTIMATE`]

@@ -337,9 +337,12 @@ pub(super) fn attribute_playbook_outcome(
 
 /// Post-turn profile extraction (best effort, never fails the turn):
 /// Hermes-style nudge — every Nth completed turn
-/// (`profile_nudge_interval`, default 10; `0` = every turn),
-/// failure turns ALWAYS extract. Loads the top related existing
-/// facts for dedup, extracts via the Reviewer provider,
+/// (`profile_nudge_interval`, default 10; `0` = every turn).
+/// LEARN-14: the interval rate-limits ALL turns — failure turns no
+/// longer bypass it (a failure-heavy workload previously fired an
+/// unbounded-rate extraction side call on every non-clean turn);
+/// every turn advances the same counter. Loads the top related
+/// existing facts for dedup, extracts via the Reviewer provider,
 /// persists ADD-only (see [`crate::profile`]).
 async fn extract_profile_after_turn(
     profile_store: Option<&Arc<std::sync::Mutex<primecortex_memory::MemoryStore>>>,
@@ -348,7 +351,7 @@ async fn extract_profile_after_turn(
     counter: &std::sync::Mutex<usize>,
     interval_cfg: usize,
     history: &[Message],
-    finished_cleanly: bool,
+    _finished_cleanly: bool,
 ) {
     let (Some(store), Some(provider)) = (profile_store, provider) else {
         return;
@@ -362,7 +365,7 @@ async fn extract_profile_after_turn(
     // in fake mode the CLI still wires the deterministic fake as
     // Reviewer, whose non-JSON reply parses to nothing.
     let interval = interval_cfg.min(1_000);
-    let should_run = if !finished_cleanly || interval == 0 {
+    let should_run = if interval == 0 {
         true
     } else if let Ok(mut count) = counter.lock() {
         *count += 1;
@@ -441,10 +444,15 @@ async fn expel_and_curate_after_turn(
     let Some(store) = profile_store else {
         return;
     };
+    // LEARN-4: a `success` LABEL (clean finish + tools ran) is not
+    // evidence — only a VERIFIED success (real check evidence or an
+    // explicit checker pass) pools on the success side. Unverified
+    // clean turns pool nothing (neutral), so ExpeL pairs and pair
+    // distillation can never mint "verified" lessons from activity.
     let pool_success: Option<bool> = match label {
-        "success" => Some(true),
+        "success" if signal.verified_success() => Some(true),
         "failure" => Some(false),
-        _ => None, // neutral: never pooled
+        _ => None, // neutral or unverified: never pooled
     };
     if let Some(success) = pool_success {
         // Slug stays the pair-comparison key (fallback); the state
@@ -529,6 +537,14 @@ async fn maybe_distill_pair_lesson(
     if !lesson_store_mode.allows_writes() {
         return;
     }
+    // LEARN-4: pair distillation mints VERIFIED provenance, so the
+    // success side must be THIS turn, verified. A pooled success
+    // entry from an earlier unverified turn carries no evidence
+    // flag — when the current turn is the failure side we refuse
+    // rather than laundering that entry into a verified lesson.
+    if label != "success" || !signal.verified_success() {
+        return;
+    }
     let pair = {
         let Ok(guard) = store.lock() else {
             return;
@@ -551,10 +567,7 @@ async fn maybe_distill_pair_lesson(
         return;
     };
     let touched = state_signature_for_turn(history, cwd, signal).touched_paths;
-    let scope_glob = mechanism
-        .scope_hint
-        .clone()
-        .unwrap_or_else(|| lesson_scope_from_touched(&touched));
+    let scope_glob = validated_pair_scope_hint(mechanism.scope_hint.as_deref(), &touched);
     let probe = touched
         .first()
         .cloned()
@@ -587,4 +600,64 @@ async fn maybe_distill_pair_lesson(
     lesson.trigger = primecortex_memory::LessonTrigger::parse(&mechanism.trigger);
     lesson.error_signature = mechanism.error_hint.clone();
     let _ = guard.upsert_lesson(&lesson);
+}
+
+/// Scope for a pair-distilled lesson (LEARN-4): the provider's
+/// `scope_hint` is accepted only when it is grounded in this
+/// episode — non-empty, not a bare global (`**`/`*`), and matching
+/// at least one touched path. Anything else (absent, global, or a
+/// never-matching invention) falls back to the touched-derived
+/// scope ([`lesson_scope_from_touched`]).
+pub(super) fn validated_pair_scope_hint(hint: Option<&str>, touched: &[String]) -> String {
+    let derived = lesson_scope_from_touched(touched);
+    let Some(hint) = hint.map(str::trim).filter(|h| !h.is_empty()) else {
+        return derived;
+    };
+    if hint == "**" || hint == "*" {
+        return derived;
+    }
+    if touched
+        .iter()
+        .any(|p| primecortex_memory::lessons::scope_matches(hint, p))
+    {
+        hint.to_owned()
+    } else {
+        derived
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validated_pair_scope_hint;
+
+    // LEARN-4: provider-chosen scopes are grounded or replaced.
+    #[test]
+    fn pair_scope_hint_grounded_or_derived() {
+        let touched = vec!["migrations/0003_add_orders_email.sql".to_owned()];
+        assert_eq!(
+            validated_pair_scope_hint(Some("migrations/**"), &touched),
+            "migrations/**",
+            "hint matching a touched path is kept"
+        );
+        assert_eq!(
+            validated_pair_scope_hint(Some("**"), &touched),
+            "migrations/**",
+            "bare global hint falls back to the derived scope"
+        );
+        assert_eq!(
+            validated_pair_scope_hint(Some("evil/**"), &touched),
+            "migrations/**",
+            "never-matching hint falls back to the derived scope"
+        );
+        assert_eq!(
+            validated_pair_scope_hint(None, &touched),
+            "migrations/**",
+            "absent hint derives from touched paths"
+        );
+        assert_eq!(
+            validated_pair_scope_hint(Some("**"), &[]),
+            "",
+            "no touched paths and a global hint derive the global scope"
+        );
+    }
 }

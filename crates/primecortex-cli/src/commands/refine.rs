@@ -58,6 +58,15 @@ impl primecortex_core::RefineScorer for EvalGateScorer {
     }
 }
 
+/// Whether `--apply` must be refused because the held-out gate
+/// runs on a fake provider (LEARN-10): the fake ignores prompts,
+/// so baseline == candidate == 1.0 for ANY edit — a pass proves
+/// nothing. Fails closed (refuse) unless the user explicitly
+/// opted out of the gate with `--no-gate`.
+fn refine_fake_gate_blocks_apply(apply: bool, gate_is_fake: bool, no_gate: bool) -> bool {
+    apply && gate_is_fake && !no_gate
+}
+
 /// `primecortex refine [--focus TEXT] [--apply]` — two-phase harness refinement.
 ///
 /// **Plan** runs one reflector turn over a snapshot of the current
@@ -143,6 +152,17 @@ pub(crate) async fn cmd_refine(args: &[String]) -> anyhow::Result<()> {
         );
         return Ok(());
     }
+    if refine_fake_gate_blocks_apply(apply, gate_is_fake, no_gate) {
+        // LEARN-10 fail-closed: a fake-provider gate must never
+        // pass --apply (it proves nothing about the edit). Nothing
+        // is written; the user can configure a real provider or
+        // pass --no-gate to bypass the gate explicitly.
+        println!(
+            "[refine:gate] REFUSED: fake provider gate proves nothing (baseline == candidate) \
+             — refusing --apply; use a real provider or pass --no-gate explicitly"
+        );
+        std::process::exit(1);
+    }
     let applied = refiner
         .apply_pending(&harness)
         .await
@@ -177,4 +197,20 @@ pub(crate) async fn cmd_refine(args: &[String]) -> anyhow::Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::refine_fake_gate_blocks_apply;
+
+    // LEARN-10: a fake-provider gate can never pass `--apply` — the
+    // fake ignores prompts, so baseline == candidate proves nothing.
+    // An explicit `--no-gate` opt-out stays the user's own choice.
+    #[test]
+    fn fake_gate_blocks_apply_unless_no_gate() {
+        assert!(refine_fake_gate_blocks_apply(true, true, false));
+        assert!(!refine_fake_gate_blocks_apply(true, true, true));
+        assert!(!refine_fake_gate_blocks_apply(true, false, false));
+        assert!(!refine_fake_gate_blocks_apply(false, true, false));
+    }
 }

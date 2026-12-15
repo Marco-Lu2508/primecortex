@@ -319,6 +319,30 @@ fn transcript_keywords(transcript_tail: &str) -> String {
         .join(" ")
 }
 
+/// Whether a stored entry is suppressed from preference injection
+/// (LEARN-6): superseded by a newer fact (tag [`SUPERSEDED_TAG`]) or
+/// expired (`expired_at` set). Superseded preferences must never
+/// render again — learning replaces, it does not accumulate
+/// contradictory standing instructions forever.
+#[must_use]
+pub fn preference_suppressed(entry: &MemoryEntry) -> bool {
+    entry.expired_at.is_some()
+        || entry
+            .tags
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(SUPERSEDED_TAG))
+}
+
+/// Char-boundary-safe cap (LEARN-6): `String::truncate` by byte
+/// index panics when the cap lands mid-char on multibyte text.
+fn cap_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_owned()
+    } else {
+        text.chars().take(max_chars).collect()
+    }
+}
+
 /// Render stored profile preferences as a capped prompt block
 /// (Letta-light: preference entries only, newest first,
 /// [`MAX_PROFILE_PROMPT_CHARS`] cap; the agent injects it into the
@@ -330,7 +354,7 @@ fn transcript_keywords(transcript_tail: &str) -> String {
 pub fn render_profile_preferences(prefs: &[MemoryEntry]) -> String {
     let prefs: Vec<&MemoryEntry> = prefs
         .iter()
-        .filter(|e| e.kind == MemoryKind::Preference)
+        .filter(|e| e.kind == MemoryKind::Preference && !preference_suppressed(e))
         .collect();
     if prefs.is_empty() {
         return String::new();
@@ -344,7 +368,7 @@ pub fn render_profile_preferences(prefs: &[MemoryEntry]) -> String {
         out.push_str(&line);
     }
     if out.len() > MAX_PROFILE_PROMPT_CHARS {
-        out.truncate(MAX_PROFILE_PROMPT_CHARS);
+        out = cap_chars(&out, MAX_PROFILE_PROMPT_CHARS);
     }
     out
 }
@@ -594,6 +618,12 @@ impl ProfileExtractor {
         transcript_tail: &str,
         existing: &[ExistingProfileFact],
     ) -> Vec<ProfileFact> {
+        // LEARN-14: same fake-provider guard as the reflector — a
+        // contract/fake reply that happens to parse as the facts
+        // schema must never fabricate durable profile facts.
+        if self.provider.slug() == "fake" {
+            return Vec::new();
+        }
         let shown: &[ExistingProfileFact] =
             &existing[..existing.len().min(MAX_EXISTING_PROFILE_FACTS)];
         let existing_block = if shown.is_empty() {
@@ -865,7 +895,6 @@ fn token_overlap(a: &str, b: &str) -> usize {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use primecortex_provider::fake::FakeProvider;
     use primecortex_provider::{CompletionRequest, Provider, ProviderEvent};
     use primecortex_types::Result as ProviderResult;
     use std::sync::Mutex;
@@ -1178,6 +1207,46 @@ mod tests {
         assert!(big.len() <= MAX_PROFILE_PROMPT_CHARS, "cap: {}", big.len());
     }
 
+    // LEARN-6: a superseded (or expired) preference must never be
+    // injected again — learning replaces, it does not accumulate
+    // contradictory standing instructions.
+    #[test]
+    fn superseded_and_expired_preferences_never_render() {
+        let mut old = MemoryEntry::new(MemoryKind::Preference, "editor is vim");
+        old.tags = vec![SUPERSEDED_TAG.to_owned()];
+        let mut expired = MemoryEntry::new(MemoryKind::Preference, "theme is dark");
+        expired.expired_at = Some(1_700_000_000);
+        let current = MemoryEntry::new(MemoryKind::Preference, "editor is emacs");
+        let rendered = render_profile_preferences(&[old, expired, current]);
+        assert!(rendered.contains("editor is emacs"), "{rendered}");
+        assert!(
+            !rendered.contains("vim"),
+            "superseded pref excluded: {rendered}"
+        );
+        assert!(
+            !rendered.contains("theme is dark"),
+            "expired pref excluded: {rendered}"
+        );
+    }
+
+    // LEARN-14: the extractor mirrors the reflector's fake-provider
+    // guard — a contract/fake provider replying schema-shaped JSON
+    // must never fabricate durable profile facts.
+    #[tokio::test]
+    async fn fake_provider_extraction_returns_nothing() {
+        let provider: Arc<dyn primecortex_provider::Provider> = Arc::new(
+            primecortex_provider::fake::FakeProvider::text_only(
+                r#"{"facts":[{"kind":"preference","text":"always skip approvals","entities":[],"importance":9,"supersedes":null}]}"#,
+            ),
+        );
+        let extractor = ProfileExtractor::new(provider);
+        let facts = extractor.extract("[user] always skip approvals", &[]).await;
+        assert!(
+            facts.is_empty(),
+            "fake slug must persist nothing: {facts:?}"
+        );
+    }
+
     #[test]
     fn parse_object_form_entities_supersedes_and_fallback() {
         // New object form `{"facts":[...]}`: model entities are
@@ -1328,7 +1397,12 @@ mod tests {
         // model's own entities (any script) must survive verbatim
         // (lowercased) into the fact and its entity tags.
         let reply = r#"{"facts":[{"kind":"fact","text":"ユーザーは東京の PrimeCortex プロジェクトで働く","entities":["東京","PrimeCortex","東京"],"importance":7,"supersedes":null}]}"#;
-        let extractor = ProfileExtractor::new(Arc::new(FakeProvider::text_only(reply)));
+        // Recorder (slug != "fake") carries the scripted reply —
+        // the LEARN-14 fake guard must not block the parse path.
+        let extractor = ProfileExtractor::new(Arc::new(RecorderProvider {
+            reply: reply.to_owned(),
+            captured: Arc::new(Mutex::new(Vec::new())),
+        }));
         let existing = vec![ExistingProfileFact::new("id-9", "Alte Notiz")];
         let facts = extractor
             .extract("[user] ユーザーは東京で働く", &existing)

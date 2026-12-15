@@ -17,8 +17,10 @@ use crate::rank::utility_update;
 
 impl MemoryStore {
     /// Prune lessons past `LESSON_TTL_SECS` (never injected and
-    /// unused since) in one transaction; called on file-backed
-    /// open after migration. Returns the count pruned.
+    /// unused since) and negative-attribution lessons (the
+    /// [`crate::lessons::LESSON_PRUNE_MIN_INJECTIONS`] rule from
+    /// `prune_lessons_at`, LEARN-13) in one transaction; called on
+    /// file-backed open after migration. Returns the count pruned.
     pub(crate) fn prune_expired_lessons_on_open(&self) -> Result<usize> {
         let now = chrono::Utc::now().timestamp();
         let cutoff = now - crate::lessons::LESSON_TTL_SECS;
@@ -28,7 +30,10 @@ impl MemoryStore {
             for (key, bytes) in rows {
                 let lesson: crate::lessons::Lesson = serde_json::from_slice(&bytes)
                     .map_err(|e| PrimeCortexError::Storage(format!("lesson decode: {e}")))?;
-                if lesson.injections == 0 && lesson.last_used_at < cutoff {
+                let expired = lesson.injections == 0 && lesson.last_used_at < cutoff;
+                let negative = lesson.injections >= crate::lessons::LESSON_PRUNE_MIN_INJECTIONS
+                    && lesson.harmful > lesson.helpful;
+                if expired || negative {
                     tx.delete(T_LESSONS, &key).map_err(db_err)?;
                     count += 1;
                 }
