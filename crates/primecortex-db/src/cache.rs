@@ -14,6 +14,13 @@ use std::sync::Mutex;
 /// Cache key: `(segment_index, value_offset, value_len)`.
 pub type CacheKey = (usize, u64, u64);
 
+/// Largest value admitted to the cache. Above this, the clone
+/// into the cache (every miss pays it) plus the budget a single
+/// value occupies costs more than re-reading the value from the
+/// OS page cache on the next access; callers also skip the
+/// probe for larger values, which are therefore never present.
+pub const MAX_CACHED_VALUE_BYTES: usize = 8192;
+
 #[derive(Debug)]
 struct Node {
     key: CacheKey,
@@ -145,7 +152,7 @@ impl ValueCache {
             return;
         }
         let size = value.len() as u64;
-        if size > self.capacity_bytes {
+        if size > self.capacity_bytes || value.len() > MAX_CACHED_VALUE_BYTES {
             self.invalidate(&key);
             return;
         }
@@ -318,6 +325,21 @@ mod tests {
         let mut off = ValueCache::new(0);
         off.put(key(1), vec![1u8; 1]);
         assert_eq!(off.get(&key(1)), None);
+    }
+
+    #[test]
+    fn admission_cap_skips_large_values() {
+        // T1G: values above MAX_CACHED_VALUE_BYTES are never
+        // admitted (their miss-clone costs more than a re-read),
+        // even with budget to spare; at the cap they are.
+        let mut cache = ValueCache::new(1 << 20);
+        cache.put(key(1), vec![1u8; super::MAX_CACHED_VALUE_BYTES + 1]);
+        assert_eq!(cache.get(&key(1)), None);
+        cache.put(key(2), vec![2u8; super::MAX_CACHED_VALUE_BYTES]);
+        assert_eq!(
+            cache.get(&key(2)),
+            Some(vec![2u8; super::MAX_CACHED_VALUE_BYTES])
+        );
     }
 
     #[test]

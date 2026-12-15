@@ -112,8 +112,10 @@ impl DbShared {
                 continue;
             };
             // Values at or below inline_max are never cached (see
-            // materialize_ref), so skip the cache probe for them.
+            // materialize_ref), and values above the admission cap
+            // are never admitted, so skip the cache probe for both.
             if (*len as usize) > self.options.inline_max
+                && (*len as usize) <= crate::cache::MAX_CACHED_VALUE_BYTES
                 && let Some(cached) = self.cache.get(&(*segment, *offset, *len))
             {
                 out[idx] = Some(cached);

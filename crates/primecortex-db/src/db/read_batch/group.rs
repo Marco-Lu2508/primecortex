@@ -7,6 +7,7 @@ use std::fs::File;
 use super::super::SegReader;
 use super::super::read::verify_frame_bytes;
 use super::{CachePuts, DbShared, FrameKey, pread_file};
+use crate::cache::MAX_CACHED_VALUE_BYTES;
 use crate::error::Error;
 use crate::state::{State, ValueRef};
 
@@ -28,7 +29,7 @@ fn cache_put_for(
     len: u64,
     value: &[u8],
 ) {
-    if (len as usize) > inline_max {
+    if (len as usize) > inline_max && (len as usize) <= MAX_CACHED_VALUE_BYTES {
         puts.push(((segment, offset, len), value.to_vec()));
     }
 }
