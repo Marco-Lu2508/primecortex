@@ -6,7 +6,7 @@
 //! integration tests can drive it against temp dirs with a fake
 //! provider only.
 
-use primecortex_core::SessionStore;
+use primecortex_core::{MediaPolicy, SessionStore};
 use primecortex_db::db::Tx;
 use primecortex_db::{Db, Durability, Options, TableDef};
 use primecortex_orchestrate::schedule::registry::{Job, JobPayload, JobState};
@@ -76,11 +76,44 @@ pub fn ensure_dir(dir: &Path) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("create data dir {}: {e}", dir.display()))
 }
 
+/// Parse a `PRIMECORTEX_TRANSCRIPT_MEDIA` value into a media policy.
+///
+/// Unset, `strip`, and any invalid value fail closed to
+/// [`MediaPolicy::Strip`] (invalid values also yield a warning
+/// naming the offending value); only an explicit `keep` (ASCII
+/// case-insensitive, surrounding whitespace ignored) retains media
+/// bytes in stored transcripts.
+#[must_use]
+pub fn media_policy_from_value(value: Option<&str>) -> (MediaPolicy, Option<String>) {
+    match value {
+        None => (MediaPolicy::Strip, None),
+        Some(raw) if raw.trim().eq_ignore_ascii_case("strip") => (MediaPolicy::Strip, None),
+        Some(raw) if raw.trim().eq_ignore_ascii_case("keep") => (MediaPolicy::Keep, None),
+        Some(raw) => (
+            MediaPolicy::Strip,
+            Some(format!(
+                "invalid PRIMECORTEX_TRANSCRIPT_MEDIA value {raw:?}; \
+                 falling back to strip (set keep to retain media bytes at rest)"
+            )),
+        ),
+    }
+}
+
 /// Open (creating the parent dir first) the session store inside `data_dir`.
+///
+/// File-backed stores strip transcript media at rest by default
+/// (E19): `PRIMECORTEX_TRANSCRIPT_MEDIA=keep` opts back into storing
+/// media bytes; invalid values fail closed to strip with a stderr
+/// warning (see [`media_policy_from_value`]).
 pub fn open_session_store(data_dir: &Path) -> anyhow::Result<Arc<SessionStore>> {
     ensure_dir(data_dir)?;
+    let env_value = std::env::var("PRIMECORTEX_TRANSCRIPT_MEDIA").ok();
+    let (policy, warning) = media_policy_from_value(env_value.as_deref());
+    if let Some(warning) = warning {
+        eprintln!("warning: {warning}");
+    }
     SessionStore::open(data_dir.join(SESSION_DB_NAME))
-        .map(Arc::new)
+        .map(|store| Arc::new(store.with_media_policy(policy)))
         .map_err(|e| anyhow::anyhow!("open session store: {e}"))
 }
 
@@ -1525,6 +1558,34 @@ pub async fn run_schedule_ticker(registry: JobRegistry, cfg: TickerConfig) -> an
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcript_media_env_defaults_to_strip_and_fails_closed() {
+        assert_eq!(
+            media_policy_from_value(None),
+            (MediaPolicy::Strip, None),
+            "unset means strip for file-backed stores"
+        );
+        assert_eq!(
+            media_policy_from_value(Some("strip")),
+            (MediaPolicy::Strip, None)
+        );
+        assert_eq!(
+            media_policy_from_value(Some("keep")),
+            (MediaPolicy::Keep, None)
+        );
+        assert_eq!(
+            media_policy_from_value(Some(" Keep ")),
+            (MediaPolicy::Keep, None)
+        );
+        let (policy, warning) = media_policy_from_value(Some("bogus"));
+        assert_eq!(policy, MediaPolicy::Strip, "invalid values fail closed");
+        let warning = warning.expect("invalid value must warn");
+        assert!(
+            warning.contains("bogus"),
+            "warning names the offending value: {warning}"
+        );
+    }
 
     #[test]
     fn data_dir_precedence() {
