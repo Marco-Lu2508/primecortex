@@ -58,6 +58,9 @@ pub use handoff::{
 };
 pub use inbox::{InboxMessage, InboxStore, NotifyUserTool};
 pub use messaging::{BusMessage, BusSend, INBOX_CAPACITY, MessageBus};
+pub use proactive::triggers::{
+    due_responsibilities, enqueue_event_check, in_quiet_hours, next_due_unix, responsibility_due,
+};
 pub use proactive::{
     ActionCard, ActionCardStatus, CardSource, IgnoredPatternKind, IgnoredPatternRow,
     PROACTIVE_FILE_NAME, ProactiveGatewayTarget, ProactivePriority, ProactiveRunOutcome,

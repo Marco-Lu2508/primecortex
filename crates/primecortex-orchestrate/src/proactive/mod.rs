@@ -23,6 +23,7 @@ pub mod guard;
 pub mod run;
 pub mod state;
 pub mod store;
+pub mod triggers;
 
 pub use config::{ProactiveState, compute_state_hash, current_utc_day};
 pub use gateway::deliver_card_to_gateways;
