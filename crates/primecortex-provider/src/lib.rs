@@ -234,6 +234,30 @@ pub(crate) fn redacted_debug(value: &str) -> &str {
     if value.is_empty() { "" } else { "<redacted>" }
 }
 
+/// Base64URL without padding (RFC 4648 §5) — the single
+/// implementation shared by OAuth PKCE and Vertex JWT signing
+/// (D20 dedupe).
+pub(crate) fn base64url_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
 /// Aggregated token usage across one or more turns.
 ///
 /// Providers report usage per turn on [`ProviderEvent::Done`]; callers fold

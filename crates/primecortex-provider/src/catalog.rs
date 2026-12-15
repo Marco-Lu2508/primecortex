@@ -953,7 +953,7 @@ pub fn mask_key(key: &str) -> String {
 }
 
 /// One saved provider entry inside `<data-dir>/providers.json`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SavedProviderEntry {
     /// Stored API key (optional for local/env-based providers).
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -989,6 +989,22 @@ pub struct SavedProviderEntry {
 
 const fn default_true() -> bool {
     true
+}
+
+impl std::fmt::Debug for SavedProviderEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SavedProviderEntry")
+            .field("api_key", &crate::redacted_debug(&self.api_key))
+            .field("base_url", &self.base_url)
+            .field("default_model", &self.default_model)
+            .field("region", &self.region)
+            .field("deployment", &self.deployment)
+            .field("auth_mode", &self.auth_mode)
+            .field("enabled", &self.enabled)
+            .field("allowed_models", &self.allowed_models)
+            .field("only_discovered", &self.only_discovered)
+            .finish()
+    }
 }
 
 /// Returns true if a model ID is clearly a non-chat specialized model (embeddings,
@@ -1031,7 +1047,7 @@ pub fn is_non_chat_model(id: &str) -> bool {
 }
 
 /// One user-defined custom provider saved inside `<data-dir>/providers.json`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CustomProviderSpec {
     /// Stable slug (`my-vllm`, `local-proxy`, ...).
     pub id: String,
@@ -1059,7 +1075,7 @@ pub struct CustomProviderSpec {
 }
 
 /// Resolved provider configuration ready to instantiate a [`Provider`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedProvider {
     pub id: String,
     pub name: String,
@@ -1069,6 +1085,37 @@ pub struct ResolvedProvider {
     pub model: String,
     pub region: Option<String>,
     pub is_custom: bool,
+}
+
+impl std::fmt::Debug for CustomProviderSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustomProviderSpec")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("wire", &self.wire)
+            .field("base_url", &self.base_url)
+            .field("api_key", &crate::redacted_debug(&self.api_key))
+            .field("default_model", &self.default_model)
+            .field("enabled", &self.enabled)
+            .field("allowed_models", &self.allowed_models)
+            .field("only_discovered", &self.only_discovered)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ResolvedProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedProvider")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("wire", &self.wire)
+            .field("api_key", &crate::redacted_debug(&self.api_key))
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("region", &self.region)
+            .field("is_custom", &self.is_custom)
+            .finish()
+    }
 }
 
 /// Persisted credential & UI preference document (`<data-dir>/providers.json`).
@@ -1543,6 +1590,11 @@ pub fn build_provider_for_wire(
         })),
         WireKind::Bedrock => {
             let mut bcfg = BedrockConfig::from_env(model);
+            // D18: a stored key passed to the builder is USED as
+            // the access key id instead of being ignored.
+            if !api_key.trim().is_empty() {
+                bcfg.access_key_id = api_key.trim().to_owned();
+            }
             bcfg.slug = slug.to_owned();
             if let Some(r) = region.filter(|r| !r.trim().is_empty()) {
                 bcfg.region = r.to_owned();
@@ -1570,10 +1622,23 @@ pub fn build_provider_for_wire(
                         None,
                     )
                 })
-            } else if trimmed_key.is_empty() {
+            } else if trimmed_key.is_empty()
+                && std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
+                    .is_ok_and(|v| !v.trim().is_empty())
+            {
+                // ADC is used ONLY when explicitly configured via
+                // GOOGLE_APPLICATION_CREDENTIALS (item 10) — ambient
+                // ~/.config/gcloud files never activate silently
+                // (D18). With no key and no explicit ADC env, the
+                // empty bearer fails loudly at first use.
                 crate::vertex::VertexAuth::from_adc().unwrap_or_else(|_| {
                     (crate::vertex::VertexAuth::StaticBearer(String::new()), None)
                 })
+            } else if trimmed_key.is_empty() {
+                (
+                    crate::vertex::VertexAuth::StaticBearer(String::new()),
+                    None,
+                )
             } else {
                 (
                     crate::vertex::VertexAuth::StaticBearer(trimmed_key.to_owned()),
@@ -1627,7 +1692,7 @@ pub fn build_provider_for_wire(
                 },
             ))
         }
-        WireKind::ChatCompletions | WireKind::Fake => {
+        WireKind::ChatCompletions => {
             Arc::new(OpenAiCompatibleProvider::new(OpenAiCompatibleConfig {
                 base_url,
                 api_key,
@@ -1636,6 +1701,9 @@ pub fn build_provider_for_wire(
                 retry: RetryConfig::default(),
             }))
         }
+        // D19: the Fake wire is the offline deterministic fake,
+        // never a real HTTP client pointed at a bogus base URL.
+        WireKind::Fake => Arc::new(crate::fake::FakeProvider::text_only("ready")),
     }
 }
 
@@ -1803,5 +1871,48 @@ mod tests {
         assert!(!is_non_chat_model("gemini-2.5-pro"));
         assert!(!is_non_chat_model("meta/muse-ember-1.1"));
         assert!(!is_non_chat_model("My-CaseSensitive-Deployment"));
+    }
+
+    #[test]
+    fn saved_and_resolved_debug_redact_api_keys() {
+        // D13 regression for catalog credential types.
+        let secret = "catalog-secret-key-60606";
+        let entry = SavedProviderEntry {
+            api_key: secret.to_owned(),
+            ..SavedProviderEntry::default()
+        };
+        assert!(!format!("{entry:?}").contains(secret));
+        let custom = CustomProviderSpec {
+            api_key: secret.to_owned(),
+            ..CustomProviderSpec::default()
+        };
+        assert!(!format!("{custom:?}").contains(secret));
+        let resolved = ResolvedProvider {
+            id: "x".into(),
+            name: "x".into(),
+            wire: WireKind::ChatCompletions,
+            api_key: secret.to_owned(),
+            base_url: String::new(),
+            model: "m".into(),
+            region: None,
+            is_custom: false,
+        };
+        assert!(!format!("{resolved:?}").contains(secret));
+    }
+
+    #[test]
+    fn fake_wire_builds_fake_provider_not_http_client() {
+        // D19 regression: WireKind::Fake must not construct an
+        // OpenAI-compatible HTTP provider.
+        let p = build_provider_for_wire(
+            "fake",
+            WireKind::Fake,
+            String::new(),
+            "http://127.0.0.1:9/v1".to_owned(),
+            "fake-model".to_owned(),
+            None,
+        );
+        assert_eq!(p.slug(), "fake");
+        assert_eq!(p.default_model(), "fake-model");
     }
 }

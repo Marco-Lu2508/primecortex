@@ -13,6 +13,7 @@
 //! - Per-model region (`global` -> `aiplatform.googleapis.com` or regional e.g. `europe-west4` ->
 //!   `europe-west4-aiplatform.googleapis.com`) and optional request `labels`.
 
+use crate::base64url_encode as b64url_encode;
 use crate::effort::{anthropic_thinking, openai_effort, parse_effort, responses_effort};
 use crate::http_client::{ClientSlot, with_idle_timeout};
 use crate::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper};
@@ -1832,33 +1833,6 @@ fn unix_now_u64() -> u64 {
         .unwrap_or(0)
 }
 
-fn b64url_encode(bytes: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
-    for chunk in bytes.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 {
-            u32::from(chunk[1])
-        } else {
-            0
-        };
-        let b2 = if chunk.len() > 2 {
-            u32::from(chunk[2])
-        } else {
-            0
-        };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(T[((n >> 18) & 0x3f) as usize] as char);
-        out.push(T[((n >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(T[((n >> 6) & 0x3f) as usize] as char);
-        }
-        if chunk.len() > 2 {
-            out.push(T[(n & 0x3f) as usize] as char);
-        }
-    }
-    out
-}
 
 fn b64_std_decode(s: &str) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
