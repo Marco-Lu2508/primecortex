@@ -454,6 +454,8 @@ async fn observer_receives_step_and_tool_trace_facts() {
     assert!(tools[0].bytes_returned > 0, "{tools:?}");
     // Non-shell tools carry no command (additive pc28 field).
     assert_eq!(tools[0].command, "", "{tools:?}");
+    // Wave 4: fs.read dispatches carry their `path` argument.
+    assert_eq!(tools[0].target_path, "note.txt", "{tools:?}");
 }
 
 #[tokio::test]

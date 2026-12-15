@@ -29,6 +29,12 @@
 //!   fact that lets efficiency reporting classify cargo/verify
 //!   dispatches from measured facts instead of guessing from the
 //!   tool name alone.
+//! - A tool fact's `target_path` (Wave 4, additive) is the fs-family
+//!   `path` argument for `fs.read`/`fs.write`/`fs.edit`/`fs.mkdir`/
+//!   `fs.ls` dispatches and `""` otherwise (and for pre-Wave-4 trace
+//!   files): the acted-on fact that lets analyses pair an included
+//!   lesson with the path the agent actually touched. Redacted
+//!   core-side by the same rule as `command`.
 //! - `finish_reason` is the canonical provider finish reason, or `""`
 //!   when the stream ended without a `Done` event (never upgraded).
 //!
@@ -60,6 +66,13 @@ pub struct ToolTraceFact {
     /// parse as `""` (unclassifiable), never as a guessed command.
     #[serde(default)]
     pub command: String,
+    /// Target path for fs-family dispatches (Wave 4 acted-on
+    /// instrumentation, additive; carried from
+    /// [`ToolCallFacts::target_path`], already redacted core-side);
+    /// `\"\"` for every other tool. `#[serde(default)]`: pre-Wave-4
+    /// trace files without the field parse as `\"\"`.
+    #[serde(default)]
+    pub target_path: String,
 }
 
 /// Trace of one model step within one turn (Phase 1.2 schema).
@@ -462,6 +475,7 @@ impl TurnObserver for TraceRecorder {
                 is_error: facts.is_error,
                 bytes_returned: u64::try_from(facts.bytes_returned).unwrap_or(u64::MAX),
                 command: facts.command.clone(),
+                target_path: facts.target_path.clone(),
             });
         }
         // No pending step: a tool dispatch outside a model step
@@ -492,6 +506,7 @@ mod tests {
                 is_error: false,
                 bytes_returned: 57,
                 command: String::new(),
+                target_path: String::new(),
             }],
             finish_reason: "tool_calls".to_owned(),
             config_hash: "cfg-hash-sample".to_owned(),
@@ -559,6 +574,7 @@ mod tests {
             latency_ms: 1,
             bytes_returned: 12,
             command: String::new(),
+            target_path: String::new(),
         });
         recorder.on_tool_call_timed(&ToolCallFacts {
             name: "fs.write".to_owned(),
@@ -566,6 +582,7 @@ mod tests {
             latency_ms: 5,
             bytes_returned: 30,
             command: String::new(),
+            target_path: "src/new.rs".to_owned(),
         });
         recorder.on_model_step_finished(&ModelStepFacts {
             step: 1,
@@ -576,6 +593,14 @@ mod tests {
             latency_ms: 1,
             config_hash: "turn-cfg-hash".to_owned(),
             cache_creation_tokens: None,
+        });
+        recorder.on_tool_call_timed(&ToolCallFacts {
+            name: "shell.run".to_owned(),
+            is_error: false,
+            latency_ms: 9,
+            bytes_returned: 3,
+            command: "cargo test".to_owned(),
+            target_path: String::new(),
         });
         let records = recorder.finish();
         assert_eq!(records.len(), 2, "{records:?}");
@@ -592,11 +617,16 @@ mod tests {
         assert_eq!(records[0].tools[1].name, "fs.write");
         assert!(records[0].tools[1].is_error);
         assert_eq!(records[0].tools[1].bytes_returned, 30);
-        // Second step: unreported tokens stay None, no tools carried over.
+        // Second step: unreported tokens stay None; the shell dispatch
+        // carries its command and an empty target_path (Wave 4).
         assert_eq!(records[1].input_tokens, None);
         assert_eq!(records[1].cached_input_tokens, None);
         assert_eq!(records[1].cache_creation_tokens, None);
-        assert!(records[1].tools.is_empty());
+        assert_eq!(records[1].tools.len(), 1);
+        assert_eq!(records[1].tools[0].command, "cargo test");
+        assert_eq!(records[1].tools[0].target_path, "");
+        // Wave 4: fs.write dispatches carry their target path.
+        assert_eq!(records[0].tools[1].target_path, "src/new.rs");
         assert_eq!(records[1].finish_reason, "stop");
         // Additive pc28 fields: non-shell facts carry no command and
         // the (unreported) creation count stays honest None.
@@ -672,6 +702,7 @@ mod tests {
             is_error: false,
             bytes_returned: 0,
             command: command.to_owned(),
+            target_path: String::new(),
         };
         assert!(is_cargo_tool_fact(&fact("shell.run", "cargo test -p x")));
         assert!(is_cargo_tool_fact(&fact("shell.run", "verify: cargo test")));
@@ -701,6 +732,7 @@ mod tests {
                 is_error: false,
                 bytes_returned: 10,
                 command: "cargo test -p x".to_owned(),
+                target_path: String::new(),
             },
             ToolTraceFact {
                 name: "fs.read".to_owned(),
@@ -708,6 +740,7 @@ mod tests {
                 is_error: false,
                 bytes_returned: 10,
                 command: String::new(),
+                target_path: String::new(),
             },
         ];
         let mut second = sample_record();
@@ -718,6 +751,7 @@ mod tests {
             is_error: false,
             bytes_returned: 10,
             command: "ls".to_owned(),
+            target_path: String::new(),
         }];
         let d = turn_decomposition(&[first, second]);
         assert_eq!(d.model_latency_ms, Some(150));
@@ -747,6 +781,7 @@ mod tests {
             is_error: false,
             bytes_returned: 1,
             command: String::new(),
+            target_path: String::new(),
         }];
         let d = turn_decomposition(&[rec]);
         assert_eq!(d.tool_latency_ms, Some(40));
@@ -760,6 +795,7 @@ mod tests {
             is_error: false,
             bytes_returned: 1,
             command: "ls".to_owned(),
+            target_path: String::new(),
         }];
         let d = turn_decomposition(&[rec]);
         assert_eq!(d.cargo_tool_latency_ms, Some(0));
@@ -781,6 +817,7 @@ mod tests {
             is_error: false,
             bytes_returned: 1,
             command: String::new(),
+            target_path: String::new(),
         };
         // Step 1 writes with fs.write (not counted: tail-only),
         // step 2 only reads (retry), step 3 runs shell (retry:

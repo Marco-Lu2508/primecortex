@@ -45,6 +45,7 @@ fn tool(name: &str) -> ToolTraceFact {
         is_error: false,
         bytes_returned: 10,
         command: String::new(),
+        target_path: String::new(),
     }
 }
 

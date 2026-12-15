@@ -255,8 +255,10 @@ async fn pilot_records_complete_paired_and_placebo_counted_separately() {
         bootstrap_resamples: 200,
         bootstrap_seed: 42,
         provider_label: "fake".to_owned(),
+        // Wave 4 write gate: frozen seed text carries a concrete
+        // path token (manifest.txt) so it passes specificity.
         frozen_lessons: vec![lesson(
-            "Train lesson (global): also update the project listing.",
+            "Train lesson (global): also update the project listing in manifest.txt.",
         )],
         placebo_lessons: Vec::new(),
     };
@@ -448,7 +450,9 @@ async fn pilot_same_order_seed_reproduces_execution_sequence() {
         bootstrap_resamples: 200,
         bootstrap_seed: 42,
         provider_label: "fake".to_owned(),
-        frozen_lessons: vec![lesson("Train lesson (global).")],
+        frozen_lessons: vec![lesson(
+            "Train lesson (global): also update manifest.txt.",
+        )],
         placebo_lessons: Vec::new(),
     };
     let first = run_pilot_paired(

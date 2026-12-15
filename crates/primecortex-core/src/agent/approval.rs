@@ -26,6 +26,31 @@ fn redacted_shell_command(call: &ToolCall) -> String {
     }
 }
 
+/// Fs-family target paths whose tool names carry a `target_path`
+/// trace fact (Wave 4 acted-on instrumentation). Argument names
+/// verified in the builtins: `fs.read`/`fs.write`/`fs.edit`/`fs.ls`
+/// all take `path` (`fs.rs`, `write.rs`, `edit.rs`); `fs.mkdir` does
+/// not exist as a tool today and is included by name so a future
+/// tool fills the fact without a loop change.
+const TARGET_PATH_TOOL_NAMES: [&str; 5] = ["fs.read", "fs.write", "fs.edit", "fs.mkdir", "fs.ls"];
+
+/// Target path for tracing facts, redacted by the same rule as
+/// [`redacted_shell_command`]: the `path` argument (`file` fallback)
+/// for fs-family tools, `\"\"` otherwise / when absent or non-string.
+fn redacted_target_path(call: &ToolCall) -> String {
+    if TARGET_PATH_TOOL_NAMES.contains(&call.name.as_str()) {
+        let raw = call
+            .arguments
+            .get("path")
+            .or_else(|| call.arguments.get("file"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        crate::redact::redact_str(raw)
+    } else {
+        String::new()
+    }
+}
+
 /// Speculative read-only tool dispatch launched during `stream.next()` so
 /// disk/network reads overlap with the tail of LLM streaming.
 pub(super) async fn dispatch_tool_speculative(
@@ -68,6 +93,7 @@ pub(super) async fn dispatch_tool_speculative(
             latency_ms,
             bytes_returned,
             command: redacted_shell_command(&call),
+            target_path: redacted_target_path(&call),
         });
     }
     (output, started.elapsed())
@@ -227,6 +253,9 @@ impl Agent {
             // Redacted before it leaves the loop (items 4/9): facts
             // are tracing data and must not carry credentials.
             command: redacted_shell_command(call),
+            // Wave 4 acted-on instrumentation: fs-family target path
+            // (redacted like `command`), `\"\"` otherwise.
+            target_path: redacted_target_path(call),
         };
         // MemGPT paging tools operate on the agent-local page state.
         if matches!(call.name.as_str(), "memory.page_in" | "memory.page_out") {
