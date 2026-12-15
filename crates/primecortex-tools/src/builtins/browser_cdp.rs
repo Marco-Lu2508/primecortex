@@ -321,6 +321,7 @@ pub(crate) fn running_as_root() -> bool {
 /// Effective-uid==0 check over `/proc/self/status` content: the
 /// `Uid:` line lists `real effective saved-set fsuid`, so the
 /// second field decides. Missing/unparseable input is not root.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn euid_is_root_from_status(status: Option<&str>) -> bool {
     let Some(status) = status else {
         return false;

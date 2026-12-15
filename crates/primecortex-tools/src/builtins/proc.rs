@@ -388,7 +388,10 @@ pub fn create_private_temp_dir(prefix: &str) -> std::io::Result<PathBuf> {
             .map_or(0, |d| d.as_nanos());
         let path =
             std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{seq}", std::process::id()));
+        #[cfg(unix)]
         let mut builder = std::fs::DirBuilder::new();
+        #[cfg(not(unix))]
+        let builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt as _;

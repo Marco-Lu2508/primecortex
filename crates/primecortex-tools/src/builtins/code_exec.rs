@@ -75,12 +75,15 @@ const MAX_TIMEOUT_SECS: u64 = 300;
 const MAX_CODE_BYTES: usize = 256 * 1024;
 /// `RLIMIT_CPU` for fallback runs (seconds; a hard SIGXCPU bound on
 /// top of the wall-clock timeout).
+#[cfg(unix)]
 const FALLBACK_CPU_LIMIT_SECS: u64 = MAX_TIMEOUT_SECS;
 /// `RLIMIT_FSIZE` for fallback runs (bytes per written file).
+#[cfg(unix)]
 const FALLBACK_FSIZE_BYTES: u64 = 64 * 1024 * 1024;
 /// `RLIMIT_NPROC` ceiling for fallback runs (additional processes for
 /// the operator UID; lenient so interpreters that spawn workers still
 /// run, tight enough to bound fork bombs relative to the host count).
+#[cfg(all(unix, target_os = "linux"))]
 const FALLBACK_NPROC: u64 = 256;
 
 /// Languages with a built-in local interpreter (name -> argv head).
@@ -519,6 +522,7 @@ async fn run_sandboxed(
             "code.exec: no sandbox backend (internal: empty argv)".to_owned(),
         ));
     };
+    #[cfg(unix)]
     let apply_rlimits = matches!(backend, SandboxBackend::FallbackRlimit { .. });
     let mut cmd = tokio::process::Command::new(prog);
     cmd.args(rest)

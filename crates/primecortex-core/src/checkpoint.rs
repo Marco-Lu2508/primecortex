@@ -780,6 +780,7 @@ fn restore_symlink(target: &Path, link_target: &str) -> Result<()> {
     }
     #[cfg(not(unix))]
     {
+        let _ = link_target;
         Err(PrimeCortexError::Unsupported(format!(
             "checkpoint symlink restore unsupported on this platform: {}",
             target.display()
