@@ -7,7 +7,7 @@ PrimeCortex supports multi-user, multi-container team setups where every enginee
 1. **Isolated Personal Containers:** Each teammate runs `primecortex web` (locally or via `docker-compose.team.yml`).
 2. **Real-Time Team Knowledge Sync (`primecortex-vault::team_sync`):**
    - When Teammate A changes a network switch, firewall rule, or service config, their agent calls `team.share` (or the user posts via the Team Knowledge UI / `primecortex team share`).
-   - The entry is committed into the local Pure-Rust Vault (BM25 + Knowledge Graph) and pushed over authenticated HTTP (`POST /api/team/knowledge`) to the configured Team Hub (`PRIMECORTEX_TEAM_HUB_URL`) or peer nodes (`PRIMECORTEX_TEAM_PEERS`).
+   - The entry is committed into the local Pure-Rust Vault (BM25 + Knowledge Graph) and pushed over authenticated HTTP (`POST /api/team/knowledge`) to the configured Team Hub (`PRIMECORTEX_TEAM_HUB_URL`) or peer nodes (`PRIMECORTEX_TEAM_PEERS`). Authentication is fail-closed (`team_sync.rs`): with no shared `PRIMECORTEX_TEAM_TOKEN` (or per-peer tokens) configured, sync stays disabled and every request is rejected; entries whose author/node do not match the authenticated peer identity are refused, and secret-like content is blocked before sharing.
    - Every teammate's PrimeCortex instance automatically pulls updates in the background, mirrors them into its local Vault, and delivers a proactive Inbox notification (`[Team] ...`) so Teammate B's agent immediately knows what changed.
 
 ## Environment Variables

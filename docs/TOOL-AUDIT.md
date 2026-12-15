@@ -1,6 +1,8 @@
 # Tool- und Prompt-Audit (Opus-Masterplan 1.7)
 
-Stand: Branch `feat/pc14-audit`, Basis `0f8c635`. Datenbasierter Audit:
+Stand: Branch `feat/pc14-audit`, Basis `0f8c635`; Gesamtzählung und Summen
+nachgeführt 2026-12-15 (W3 T15, Basis `d0491b1`, AUDIT-Snapshot unten).
+Datenbasierter Audit:
 keine Streichung ohne Messung. **In diesem Vorgang wurde nichts
 gestrichen** (Begründung unten, STOP-Regel 1: keine Änderung ohne
 Eval-Δ). Entfernen eines Tools oder Prompt-Abschnitts ist ein eigener
@@ -8,7 +10,7 @@ Vorgang mit Eval-Beleg.
 
 ## 1. Methode (reproduzierbar)
 
-- **Tool-Liste:** die 29 in `builtin_registry()`
+- **Tool-Liste:** die 49 in `builtin_registry()`
   (`crates/primecortex-tools/src/lib.rs`) registrierten Namen;
   `mutates` / `requires_approval` / Definition-Größe kommen aus einem
   Runtime-Snapshot der `ToolDefinition`s (Test
@@ -40,10 +42,10 @@ Vorgang mit Eval-Beleg.
 
 - **Produktionspfad:** ein Tool hat einen Produktionspfad, wenn es in
   `builtin_registry()` registriert ist — das Default-Profil `Rich`
-  bietet alle 29 bei jedem Modellaufruf an
+  bietet alle 49 bei jedem Modellaufruf an
   (`tools.definitions()`, `agent.rs` Request-Bau; Registry-Verdrahtung
   u. a. CLI-`main`, Orchestrate-Delegation). `Minimal` bietet nur die
-  9 Coding-Core-Tools an (siehe †), `BashOnly` nur `shell.run`.
+  10 Coding-Core-Builtins an (siehe †), `BashOnly` nur `shell.run`.
 
 ### Ampel-Regel (Heuristik — explizite Grenze)
 
@@ -67,11 +69,16 @@ Grenzen dieser Heuristik, ehrlich benannt:
    operationalisiert. Ein registriertes, aber nie vom Modell
    gewähltes Tool fällt nicht durch diese Regel.
 
-## 2. Tool-Tabelle (29 Builtins)
+## 2. Tool-Tabelle (49 Builtins; 36 Zeilen pc14-Snapshot + T12-Browser-Zeilen)
 
 Definition = `ToolDefinition`-Literale in der genannten Datei.
 Test-Treffer = Methode oben (Stand dieser Revision; der Audit-Test
-pinnt Anzahl 29 und Eindeutigkeit).
+pinnt Anzahl 49 und Eindeutigkeit). 13 seither registrierte Builtins
+haben keine eigene Tabellenzeile (`repo.map`, `shell.list`, `shell.wait`,
+`todo.list`, `lsp.diagnostics`, `codemode.search`, `codemode.execute`,
+`image.edit`, `music.generate`, `video.generate`, `video.edit`,
+`video.extend`, `video.upscale`) — ihre Definitionen stecken in den
+Summen unten (AUDIT-Snapshot 2026-12-15).
 
 | Tool | Definition | mutates | requires_approval | Test-Treffer | Prod.-Pfad | Def.-Zeichen (≈Tok.) | Ampel |
 |---|---|---:|---:|---:|---|---:|---|
@@ -112,14 +119,17 @@ pinnt Anzahl 29 und Eindeutigkeit).
 | web.fetch † | web.rs:81 | nein | nein | 17 | ja (Rich+Minimal) | 801 (≈201) | 🟢 keep |
 | web.search | web.rs:198 | nein | nein | 8 | ja (Rich) | 650 (≈163) | 🟢 keep |
 
-† = im `Minimal`-Profil enthalten (9 Tools; `memory.recall` steht
+† = im `Minimal`-Profil enthalten (10 Builtins; `memory.recall` steht
 zusätzlich in `MINIMAL_PROFILE_TOOLS`, ist aber kein Builtin und wird
 aus der Builtin-Registry herausgefiltert).
 
-Summen: 29 Tools, Definitionen zusammen 18.010 Zeichen
-(Beschreibungen 8.679 + Parameter 9.331) ≈ 4.500 Tokens (Zeichen/4,
+Summen (AUDIT-Snapshot 2026-12-15, alle 49 Builtins): 49 Tools,
+Definitionen zusammen 38.911 Zeichen
+(Beschreibungen 16.241 + Parameter 22.670) ≈ 9.728 Tokens (Zeichen/4,
 ohne Namen/Flags-Overhead) im stabilen Tool-Prefix des `Rich`-Profils;
-das `Minimal`-9er-Subset kostet 4.185 Zeichen ≈ 1.046 Tokens.
+das `Minimal`-10er-Subset kostet 6.653 Zeichen ≈ 1.663 Tokens. (Die
+pc14-Summen 18.010 / 4.185 Zeichen oben im Snapshot-Text sind durch
+diese Nachzählung ersetzt.)
 
 ### Befund
 
@@ -130,15 +140,16 @@ das `Minimal`-9er-Subset kostet 4.185 Zeichen ≈ 1.046 Tokens.
   `shell.read`, `shell.write`) sind darüber hinaus per Struct direkt
   in ihren `*_tests.rs` ausgeführt (siehe Grenze 2) — auch unter der
   weiteren Lesart „Aufrufe" kein Kandidat.
-- **Keine Duplikat-Registrierung:** 29 `registry.register(…)`-Aufrufe
-  in `builtin_registry()`, 29 eindeutige Namen (runtime-gepinnt durch
+- **Keine Duplikat-Registrierung:** 49 `registry.register(…)`-Aufrufe
+  in `builtin_registry()`, 49 eindeutige Namen (runtime-gepinnt durch
   `builtin_registry_names_are_unique`; die Registry ist eine
   `HashMap<Name, Tool>`, ein Duplikat würde still überschreiben statt
   zu fehlschlagen). Die zwei weiteren `ToolDefinition`-Literale mit
   Namen `web.fetch`/`web.search` in `agent.rs` sind `#[cfg(test)]`-Fakes
   (`FakeUntrustedTool`/`FakeEgressTool` für die Lethal-Trifecta-Tests)
   — keine Produktions-Duplikate, daher **kein Dedup** (Entfernen würde
-  diese Tests brechen).
+  diese Tests brechen). (Zählung pc14: 29 — durch die Nachzählung
+  2026-12-15 ersetzt; der Kandidaten-Befund oben bleibt Snapshot-Aussage.)
 - Beobachtungen ohne Streichvorschlag (Definitionen außerhalb der in
   diesem Vorgang erlaubten Dateien): `code.exec` ist
   `mutates=false` trotz `approval=true`; `voice.speak` ist
@@ -213,7 +224,7 @@ Meinung ohne Messung (die Eval-Ablation dazu ist Phase 3.5).
 ## 5. Verifikation
 
 - `cargo test -p primecortex-tools --lib builtin_registry_names_are_unique -- --nocapture`
-  (29 eindeutige Namen; `AUDIT`-Snapshot oben).
+  (49 eindeutige Namen; `AUDIT`-Snapshot oben — pc14 pinnt 29).
 - `cargo test -p primecortex-tools`, `cargo clippy -p primecortex-tools -p primecortex-core`,
   `cargo fmt --check` (Ergebnisse im Commit-Bericht).
 
@@ -224,3 +235,17 @@ Meinung ohne Messung (die Eval-Ablation dazu ist Phase 3.5).
 > `browser.switch_tab` and `browser.close_tab` were removed (folded into
 > `browser.cua` / internal `web_browser_*`). Row values measured with this doc's
 > method (AUDIT snapshot + literal count) at T12; the total recount is T15's.
+> Sync note (W3 T15, 2026-12-15): total recount done — 49 builtins, sums above
+> (desc 16.241 + params 22.670 = 38.911 chars ≈ 9.728 tokens; Minimal-10 subset
+> 6.653 chars), AUDIT snapshot at `d0491b1`. The pc16 30-count note above is
+> superseded by this recount.
+> Browser security residuals (W3 T12, verified 2026-12-15): the CDP Fetch
+> interception (`browser_guard::fetch_verdict`, enabled on every tab after
+> `Network.enable`) re-decides every HTTP(S) request inside Chromium —
+> including redirects and subresources — and blocks non-http(s) requests.
+> Not covered: WebSocket connections opened by page JavaScript, and DNS
+> rebinding (a public name resolving to a private IP is not pinned; Chromium
+> resolves DNS itself). Persistent profiles require approval via
+> `browser.open_profile` (1–64 chars `[A-Za-z0-9_-]`) and are confined to
+> named profiles under `<data-dir>/browser-profiles/`; `browser.open` is
+> ephemeral-only and rejects `profile_dir`.

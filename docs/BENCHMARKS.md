@@ -59,6 +59,12 @@ test oracles + Terminal-Bench subset), **same model for every arm**,
 Rerun noise is on the order of the harness effect, so single-run
 comparisons are not evidence.
 
+**Status (2026-12-15, T15 truth pass): every row above bleibt
+nicht gemessen.** No foreign-harness numbers exist (the Wave-6 probe
+below found all six binaries `not installed` on the measurement host).
+Filling this table is owned by T18 (W4); until then no cross-harness
+claim is made here.
+
 ## Run log
 
 Append one row per real measurement. Never edit a number in place;

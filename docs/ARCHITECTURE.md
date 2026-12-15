@@ -10,14 +10,17 @@ the CLI/TUI (`primecortex` binary) is the secondary surface. The ACP driver
 | --- | --- |
 | `primecortex-types` | Contracts only: sessions, messages, tools, memory, skills, errors. No I/O. |
 | `primecortex-provider` | `Provider` trait (streaming), OpenAI-compatible client, deterministic fake. |
-| `primecortex-tools` | `Tool` trait + registry + built-ins (`fs.*`, later `shell.run`, `git.*`, `web.*`, browser hooks). |
-| `primecortex-memory` | SQLite store: FTS5 recall now; knowledge graph + vectors next. Local-first, one file. |
+| `primecortex-tools` | `Tool` trait + registry + built-ins (`fs.*`, `shell.*`, `git.*`, `web.*`, browser CDP surface, media/code-mode). |
+| `primecortex-memory` | CortexDB store (`<path>.cdb/`): folding-FTS + index recall candidates, `rank.rs` scoring, knowledge graph. Migrates legacy files to `<path>.pre-cortexdb.bak` after verification; no SQLite importer. |
+| `primecortex-db` | CortexDB: embedded pure-Rust log-structured database (multi-process commits, snapshots/hints, FTS, vectors). Backs the session, memory and schedule stores. |
 | `primecortex-skills` | Candidate extraction from runs; eval-gated promotion to Active. |
-| `primecortex-core` | Think-Act-Observe loop, compaction, guardrails (steps/repeats/approvals). |
-| `primecortex-orchestrate` | Parallel child waves (subagents), later scheduling. |
-| `primecortex-acp` | ACP facade for Dirigent (initialize/session/prompt + events). |
+| `primecortex-core` | Think-Act-Observe loop, compaction, guardrails (steps/repeats/approvals), CortexDB session store. |
+| `primecortex-orchestrate` | Delegation substrate (`spawn_child_turn`), waves, teams, delegation hub, cron/schedule, routines, proactive read-only loop, daemon. |
+| `primecortex-acp` | ACP facade for Dirigent (initialize/session/prompt + events), optional `SessionStore` attach for load/resume. |
+| `primecortex-a2a` | Agent-to-Agent protocol: well-known agent card, `tasks/send`/`get`/`cancel`, discovery/call tools. |
+| `primecortex-vault` | Shared knowledge vault: pure-Rust document DB + content-addressed VCS, authenticated team sync, optional Git remote bridge. |
 | `primecortex-eval` | Deterministic scenarios + scoring; feeds skill promotion. |
-| `primecortex-cli` | `primecortex` binary: `repl`, `eval`/`bench`, `serve`/`acp`. |
+| `primecortex-cli` | `primecortex` binary: TUI, web dashboard, `acp`, gateways, CLI subcommands. |
 
 ## Data flow (one turn)
 
@@ -36,7 +39,8 @@ the CLI/TUI (`primecortex` binary) is the secondary surface. The ACP driver
 - Candidates are scored by `primecortex-eval` scenarios.
 - Promotion requires score ≥ 0.7 and a win over the incumbent skill.
 - Memory entries gain confidence on reuse (`reinforce`) and are recalled by
-  FTS today, hybrid rank tomorrow. Nothing unmeasured ships.
+  CortexDB FTS + index candidates (tag/entity/relation/recent) under the
+  unchanged `rank.rs` scoring (graph score part included). Nothing unmeasured ships.
 
 ## Provider default
 
@@ -47,7 +51,10 @@ reasoning `max` and streaming SSE. Tests: fake provider only — no network, no 
 
 ## Performance targets
 
-- Cold start < 10 ms to first prompt; streaming TTFT dominated by provider.
+- Cold start: 7 ms median (release build, 2026-12-10, median of 5 via
+  `measure_cold_start_median` on `primecortex repl` with EOF stdin; shared
+  host under load — see `docs/BENCHMARKS.md`). Budget < 100 ms CLI. Streaming
+  TTFT is dominated by the provider.
 - One static binary per platform; no Python/Node runtime.
 - Token efficiency: compaction + memory recall instead of resent history.
 

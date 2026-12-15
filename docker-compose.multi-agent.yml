@@ -37,6 +37,10 @@ services:
       PRIMECORTEX_VAULT_DIR: "/shared-vault"
       PRIMECORTEX_PUBLIC_URL: "http://primecortex-ops:8765"
       PRIMECORTEX_WEB_TOKEN: ${PRIMECORTEX_WEB_TOKEN:?set PRIMECORTEX_WEB_TOKEN}
+      PRIMECORTEX_PROVIDER: "${PRIMECORTEX_PROVIDER:-openrouter}"
+      PRIMECORTEX_BASE_URL: "${PRIMECORTEX_BASE_URL:-}"
+      PRIMECORTEX_API_KEY: "${PRIMECORTEX_API_KEY:-}"
+      PRIMECORTEX_MODEL: "${PRIMECORTEX_MODEL:-}"
     volumes:
       - ops_data:/data
       - shared_vault:/shared-vault
@@ -53,6 +57,10 @@ services:
       PRIMECORTEX_VAULT_DIR: "/shared-vault"
       PRIMECORTEX_PUBLIC_URL: "http://primecortex-dev:8765"
       PRIMECORTEX_WEB_TOKEN: ${PRIMECORTEX_WEB_TOKEN:?set PRIMECORTEX_WEB_TOKEN}
+      PRIMECORTEX_PROVIDER: "${PRIMECORTEX_PROVIDER:-openrouter}"
+      PRIMECORTEX_BASE_URL: "${PRIMECORTEX_BASE_URL:-}"
+      PRIMECORTEX_API_KEY: "${PRIMECORTEX_API_KEY:-}"
+      PRIMECORTEX_MODEL: "${PRIMECORTEX_MODEL:-}"
     volumes:
       - dev_data:/data
       - shared_vault:/shared-vault

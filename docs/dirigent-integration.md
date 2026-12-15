@@ -1,7 +1,7 @@
 # Dirigent-Integration: PrimeCortex als ACP-Agent
 
-Stand: 2026-12-09, PrimeCortex `feat/pc2-acp` (stdio-Transport, Cancel bis in
-den Core, Permission-Bridge). Dirigent-Fakten unten stammen aus dem
+Stand: 2026-12-15, PrimeCortex v0.11.0 (W3; stdio-Transport, Cancel bis in
+den Core, Permission-Bridge, CortexDB-Session-Store). Dirigent-Fakten unten stammen aus dem
 Dirigent-Repo (`crates/dirigent-acp`, `crates/dirigent-drivers`,
 `crates/dirigent-server/src/agents_config.rs`, führt `agent-client-protocol` 5.6.1).
 In Dirigent wird **nichts** geändert — die Verdrahtung macht der Parent.
@@ -60,10 +60,15 @@ zusätzlich `{ sessionId, cancelled: bool }`.
 **Resume (E2E-Pfad):** `session/resume { sessionId, cwd }` re-attacht eine
 bekannte In-Memory-Session ohne Replay; `session/load` registriert sie
 neu und replayt die History als `session/update` **vor** der Antwort.
-Unbekannte IDs → `-32602` (Dirigent fällt dann auf `session/new` zurück
-und zeigt „fresh context"). Persistenz über Prozess-Neustart hinweg
-(SQLite) ist bewusst **nicht** Teil dieser Welle — Dirigent degradiert
-sauber auf Fresh (`ResumeOutcome::Fresh`).
+Unbekannte IDs → `-32002` (Session Not Found, ACP-Shape;
+Dirigent fällt dann auf `session/new` zurück
+und zeigt „fresh context"). Persistenz über Prozess-Neustart hinweg:
+ist ein `SessionStore` attached (`AcpServer::with_session_store`; der
+CLI-`acp`-Pfad hängt ihn an), persistiert jeder fertige Turn dorthin
+(seit W3/T11 ein CortexDB-Store) und `session/load`/`session/resume`
+seedet die History auch für nur im Store bekannte Wire-IDs. Ohne
+attached Store bleibt der Prozess-State rein in-memory und Dirigent
+degradiert auf Fresh (`ResumeOutcome::Fresh`).
 
 ## Fehlercodes
 
@@ -71,7 +76,8 @@ sauber auf Fresh (`ResumeOutcome::Fresh`).
 |---|---|---|
 | `-32700` | Parse Error | Zeile ist kein JSON (Transport antwortet `id: null`, läuft weiter) |
 | `-32601` | Method Not Found | unbekannte Methode |
-| `-32602` | Invalid Params | fehlende/falsche `sessionId`/`prompt`, unbekannte Session bei load/resume |
+| `-32602` | Invalid Params | fehlende/falsche `sessionId`/`prompt` (malformed params) |
+| `-32002` | Session Not Found | wohlgeformte, aber unbekannte Session bei load/resume (`data.sessionId`) |
 | `-32603` | Internal Error | Provider-/Agent-Fehler im Turn |
 
 ## `agents.toml`-Fragment (Dirigent, Operator-Datei)
@@ -161,8 +167,9 @@ Stufe = FakeProvider (ohne `PRIMECORTEX_API_KEY`), Live-Stufe = mit Key.
 5. **Resume:** Session schließen (Prozess lebt) → Session erneut öffnen
    (Dirigent versucht `session/resume`, sonst `session/load`) →
    Kontext ist da („Session restored"). Nach **Prozess-Neustart**:
-   Dirigent zeigt Fresh-Kontext-Hinweis — erwartetes Verhalten dieser
-   Welle (keine SQLite-Session-Wiederherstellung in ACP).
+   mit attached `SessionStore` (CLI-`acp`-Pfad) seedet `session/load`
+   die History aus dem CortexDB-Store — Kontext ist wieder da;
+   ohne Store zeigt Dirigent Fresh-Kontext (erwartet).
 6. **Fehlerpfade:** Unbekannte Methode → `-32601`; kaputtes JSON auf
    stdin → `-32700` und Transport lebt; Provider ohne Key → Fake-Antwort
    statt Crash.
@@ -182,6 +189,7 @@ echten Pipes (initialize/prompt/newsession/load-fail/parse-error).
   Optional später: `_meta.primecortex`-Anzeige (usage/toolsRun/sessionTree),
   Model-/Mode-Picker (PrimeCortex meldet heute keine Controls → Dirigent
   zeigt keine Picker, korrekt so).
-- Echte Session-Persistenz über Neustarts: PrimeCortex-seitig später
-  (SQLite-Store an `session/load` hängen) — Dirigent fällt bis dahin
-  sauber auf Fresh zurück.
+- Session-Persistenz über Neustarts: umgesetzt — der CLI-`acp`-Pfad
+  hängt einen `SessionStore` (CortexDB seit W3/T11) an den Server;
+  `session/load`/`session/resume` seedet daraus. Dirigent fällt ohne
+  Store (z. B. nacktes In-Process-Embedding) weiter sauber auf Fresh zurück.

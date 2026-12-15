@@ -11,11 +11,25 @@ PTY/CDP/MCP-HTTP/SSRF-pinning/TUI-v2/parallel-scheduler surface below is
 on `main` only and ships with the next release (v0.2.0). Every claim here
 was checked against the tree, not against plan text.
 
+> **Wave 3 update (2026-12-15, v0.11.0, T15 truth pass):** T11 moved the
+> session/memory/schedule stores onto CortexDB (`.cdb` dirs,
+> `.pre-cortexdb.bak` migration, no SQLite importer) — SQLite mentions in
+> the phase notes below are superseded accordingly. T12 consolidated the
+> browser surface to 8 tools with CDP Fetch SSRF interception (redirects/
+> subresources re-decided; WebSocket + DNS-rebinding residuals remain).
+> T13 added the proactive read-only research loop (web-process ticker,
+> pre-run token reservation, run records, 30-run auto-pause). T14
+> consolidated multi-agent spawning on one delegation substrate. T1D
+> measured CortexDB vs SQLite (slower on 6 of 8 rows; see BENCHMARKS.md).
+> Learning is opt-in since v0.10.0 (`--learning` / `PRIMECORTEX_LEARNING=1`),
+> superseding the wave-6.5 opt-out note below. MSRV 1.89 upgrade landed;
+> `cargo deny` is green (Phase 4).
+
 ## Phase 0 — Scaffold (done)
 
 - [x] Workspace + 10 crates compile; fake-provider agent loop end-to-end.
 - [x] Tools registry + `fs.read` (cwd-confined), guardrails, compaction.
-- [x] Memory store (SQLite + FTS5), skill lifecycle (eval-gated promotion).
+- [x] Memory store (SQLite + FTS5; since W3/T11: CortexDB), skill lifecycle (eval-gated promotion).
 - [x] ACP facade (`initialize`/`session/new`/`prompt`), eval scenarios, CLI (`repl`/`eval`/`serve`).
 
 ## Phase 1 — Real agent day-to-day (done on `main` @24e82e2, 2026-12-09)
@@ -35,10 +49,10 @@ Verified against the tree — not against the CLI strings:
   role defaults to the worker route until configured). Amazon Bedrock
   Converse transport landed in wave 6 (SigV4 by hand with `sha2`/`hmac`,
   event-stream parsing, AWS vector + fixture tests; no live AWS calls).
-- [x] Session persistence (SQLite): resume/fork/branch, history search
+- [x] Session persistence (SQLite; since W3/T11: CortexDB `.cdb`): resume/fork/branch, history search
   (`sessions grep`, in-process substring scan — no FTS over sessions),
   export (md/JSONL/transcript-JSON). Memory recall is the separate
-  FTS5 hybrid store and is unchanged by this.
+  FTS hybrid store (CortexDB since T11) and is unchanged by this.
 - [x] Dirigent driver: full ACP surface on the PrimeCortex side
   (`initialize`, `session/new/load/resume`, `session/prompt` with
   `session/update` streaming, `session/cancel`, permission round-trips
@@ -68,7 +82,7 @@ Verified against the tree — not against the CLI strings:
 - [x] Scheduler ticker: `schedule run` fires due cron jobs as agent
   turns in the foreground (default 30 s interval, deny-by-default
   approvals, Ctrl-C stops cleanly) and persists run history
-  (`last_run`/`status`/`runs`) in `schedule.json`.
+  (`last_run`/`status`/`runs`) in `schedule.json` (since W3/T11: `schedule.cdb`).
 - [x] Daily-use CLI surface: `run`, `repl`/`chat`, `sessions
   list/show/resume/fork/delete/export/grep`, `models`, `doctor`,
   `memory recall/add/lessons/list`, `skills
@@ -91,8 +105,9 @@ Verified against the tree — not against the CLI strings:
 - [x] Real `browser.fetch` via CDP (`f946052`): headless local Chromium
   (`PRIMECORTEX_CHROMIUM`), navigate + rendered-text extraction, fresh
   browser per call, killed/reaped. Honest `Unsupported` without the env
-  var. No screenshots/interaction; in-browser redirects are not
-  re-guarded (documented residual risk).
+  var. No screenshots/interaction at the time; in-browser redirects were
+  not re-guarded then (superseded by W3/T12: CDP Fetch guard re-decides
+  redirects/subresources; WebSocket + DNS-rebinding residuals remain).
 - [x] Voice hooks (`f946052`): `voice.transcribe` over a locally
   configured `whisper.cpp` (`PRIMECORTEX_WHISPER_BIN`/`_MODEL`) and the
   `primecortex voice status` probe. (TTS was status-only there; wave 6
@@ -116,8 +131,10 @@ Verified against the tree — not against the CLI strings:
   unlimited), `CatchUpPolicy` (`once` default / `skip` / `catch-up`
   burst) for missed slots, run history rotated to the newest 20 per job.
 - [x] `docs/MSRV-UPGRADE.md`: exact 1.85→1.89 + rmcp 2.2→3.13 +
-  rusqlite 0.32→0.41 procedure. No pins changed yet — `cargo deny`
-  advisories stay honestly red until the upgrade lands.
+  rusqlite 0.32→0.41 procedure. **Superseded (done):** the upgrade landed
+  (MSRV 1.89, rmcp 3.13; the product workspace no longer carries rusqlite
+  at all — SQLite lives only in the excluded bench crate, rusqlite 0.44)
+  and `cargo deny` is green again (see Phase 4).
 
 
 > **Wave 6.5 update (2026-12-10, worktree `feat/pc6-core`, not yet on
@@ -130,7 +147,9 @@ Verified against the tree — not against the CLI strings:
 > playbook`), Voyager composition + top-5 retrieval, generative-
 > agents importance-triggered reflection (`memory reflect`), and
 > MemGPT paging over the compaction service (`--page-budget`,
-> `memory.page_in/out`). Opt-out: `PRIMECORTEX_LEARNING=0`.
+> `memory.page_in/out`). Opt-out at the time: `PRIMECORTEX_LEARNING=0`
+> (superseded since v0.10.0: learning is opt-in — `--learning` /
+> `PRIMECORTEX_LEARNING=1` / `learning = true`).
 > Trigger context persists losslessly as JSON (`trigger_json`).
 > All of it is fake-provider tested; no live-model numbers exist.
 
@@ -212,7 +231,11 @@ Verified against the tree — not against the CLI strings:
       (`web.fetch`/`web.search` exist — SSRF-guarded static fetch with
       DNS pinning, SearXNG search via `PRIMECORTEX_WEB_SEARCH_URL` — and
       real `browser.fetch` via local headless Chromium/CDP exists since
-      wave 4, honest `Unsupported` without `PRIMECORTEX_CHROMIUM`; the
+      wave 4, honest `Unsupported` without `PRIMECORTEX_CHROMIUM`
+      (since W3/T12: one CDP engine, 8-tool gated surface
+      `browser.open/open_profile/snapshot/cua/screenshot/eval/close/fetch`,
+      CDP Fetch SSRF guard on every in-renderer HTTP(S) request;
+      WebSocket/DNS-rebinding residuals remain); the
       `voice.transcribe` whisper.cpp hook + `voice status` probe exist and
       real `voice.speak` TTS runs over a local `espeak-ng`/`espeak`/`piper`
       binary (honest `Unsupported` without one); `image.generate` runs an
@@ -246,8 +269,8 @@ Verified against the tree — not against the CLI strings:
       tag (`bdbc159`, 2026-12-10) predates wave 4: the assets published
       for it (x86_64 tar.gz sha256 `3de1073b…`, aarch64 `e093f668…`,
       re-verified 2026-12-10) do **not** contain PTY/CDP/MCP-HTTP/
-      SSRF-pinning/TUI-v2/parallel-scheduler — those ship with v0.2.0,
-      a `primecortex-cli` crates.io publication has **not** happened
+      SSRF-pinning/TUI-v2/parallel-scheduler — those shipped with v0.10.0
+      (2026-12-15); W3 follows in v0.11.0. A `primecortex-cli` crates.io publication has **not** happened
       (`cargo install --path` from a checkout is the source route today).
 - [x] Docs: provider matrix, skill format, threat model (wave 6:
       `docs/PROVIDER-MATRIX.md`, `docs/SKILL-FORMAT.md`,
