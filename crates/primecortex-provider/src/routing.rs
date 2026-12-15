@@ -26,6 +26,7 @@ use crate::{Provider, retry::RetryConfig};
 use primecortex_types::{PrimeCortexError, Result};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Which wire a route speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -92,6 +93,17 @@ pub struct ProviderRoute {
     /// Env var holding the API key (`""` = no key needed, e.g. local/fake).
     #[serde(default = "default_api_key_env")]
     pub api_key_env: String,
+    /// Credential pool: env var names holding API keys for this same
+    /// provider (`api_keys_env = ["KEY_A", "KEY_B"]` in TOML; list the
+    /// primary key's env name here too if it should be part of the pool).
+    /// When non-empty and at least one names a set env var, building
+    /// resolves an ordered pool: a round-robin start index rotates per
+    /// build, and on auth/429-class errors the next key of the SAME
+    /// provider is tried before any provider fallback. Empty or
+    /// all-missing falls back to the single `api_key_env` behaviour.
+    /// Values are env var NAMES only — secrets never live in config.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_keys_env: Vec<String>,
     /// AWS region for the `bedrock` wire (`""` = `AWS_REGION` env var,
     /// else the `us-east-1` default). Ignored on other wires.
     #[serde(default)]
@@ -117,6 +129,7 @@ impl ProviderRoute {
             base_url: "https://openrouter.ai/api/v1".to_owned(),
             model: "anthropic/claude-sonnet-4".to_owned(),
             api_key_env: default_api_key_env(),
+            api_keys_env: Vec::new(),
             region: String::new(),
             reasoning_effort: Some("high".to_owned()),
         }
@@ -131,6 +144,7 @@ impl ProviderRoute {
             base_url: String::new(),
             model: "fake-model".to_owned(),
             api_key_env: String::new(),
+            api_keys_env: Vec::new(),
             region: String::new(),
             reasoning_effort: None,
         }
@@ -326,6 +340,7 @@ impl RoutingConfig {
                 region: fb.region.clone(),
                 reasoning_effort: rr.reasoning_effort.clone().or(fb.reasoning_effort.clone()),
                 fallbacks: Vec::new(),
+                api_keys_env: fb.api_keys_env.clone(),
             });
         }
         Ok(ResolvedRoute {
@@ -340,6 +355,7 @@ impl RoutingConfig {
                 .clone()
                 .or(route.reasoning_effort.clone()),
             fallbacks,
+            api_keys_env: route.api_keys_env.clone(),
         })
     }
 }
@@ -363,6 +379,9 @@ pub struct ResolvedRoute {
     pub reasoning_effort: Option<String>,
     /// Ordered fallback routes (may be empty).
     pub fallbacks: Vec<ResolvedRoute>,
+    /// Credential-pool env var names from the route (empty = no pool;
+    /// single `api_key_env` behaviour). Names only, never values.
+    pub api_keys_env: Vec<String>,
 }
 
 impl ResolvedRoute {
@@ -386,13 +405,20 @@ impl ResolvedRoute {
 /// Builds concrete [`Provider`]s from a [`RoutingConfig`].
 pub struct ProviderRegistry {
     cfg: RoutingConfig,
+    /// Round-robin start counter for credential pools (see
+    /// `api_keys_env` on `ProviderRoute`): each pooled build takes the
+    /// next index so successive builds start at a different key.
+    pool_start: AtomicUsize,
 }
 
 impl ProviderRegistry {
     /// Wrap a routing config.
     #[must_use]
     pub fn new(cfg: RoutingConfig) -> Self {
-        Self { cfg }
+        Self {
+            cfg,
+            pool_start: AtomicUsize::new(0),
+        }
     }
 
     /// The underlying config.
@@ -433,11 +459,45 @@ impl ProviderRegistry {
     }
 
     fn build(&self, route: &ResolvedRoute) -> Result<Arc<dyn Provider>> {
-        let api_key = if route.api_key_env.is_empty() {
-            String::new()
-        } else {
-            std::env::var(&route.api_key_env).unwrap_or_default()
+        // Credential pool (route `api_keys_env`): resolve present keys
+        // into an ordered pool. ≥2 keys wrap in a CredentialPoolProvider
+        // with a round-robin rotated start; exactly 1 present key is
+        // used directly; an empty/all-missing pool is today's single
+        // `api_key_env` behaviour (key still read only at build here,
+        // never at config parse, secrets never stored in config).
+        let pool = resolve_key_pool(route, &|name| std::env::var(name).ok());
+        if pool.len() >= 2 {
+            let start = self.next_pool_start(pool.len());
+            let rotated = rotate_pool(&pool, start);
+            let mut chain: Vec<Arc<dyn Provider>> = Vec::with_capacity(rotated.len());
+            for key in rotated {
+                chain.push(self.build_with_key(route, key)?);
+            }
+            return Ok(Arc::new(CredentialPoolProvider::new(
+                route.slug.clone(),
+                route.model.clone(),
+                chain,
+            )));
+        }
+        let api_key = match pool.into_iter().next() {
+            Some(key) => key,
+            None if route.api_key_env.is_empty() => String::new(),
+            None => std::env::var(&route.api_key_env).unwrap_or_default(),
         };
+        self.build_with_key(route, api_key)
+    }
+
+    /// Next round-robin credential-pool start index (`0` for an empty
+    /// pool). Each pooled build consumes one index, so successive
+    /// builds of the same registry start at different keys.
+    fn next_pool_start(&self, pool_len: usize) -> usize {
+        if pool_len == 0 {
+            return 0;
+        }
+        self.pool_start.fetch_add(1, Ordering::Relaxed) % pool_len
+    }
+
+    fn build_with_key(&self, route: &ResolvedRoute, api_key: String) -> Result<Arc<dyn Provider>> {
         let provider: Arc<dyn Provider> = match route.wire {
             WireKind::ChatCompletions => {
                 Arc::new(OpenAiCompatibleProvider::new(OpenAiCompatibleConfig {
@@ -600,6 +660,134 @@ impl Provider for FallbackProvider {
         }
         Err(PrimeCortexError::Provider(format!(
             "fallback chain exhausted: {}",
+            hops.join(" | ")
+        )))
+    }
+}
+
+/// Resolve a route's credential pool: env var names in
+/// `route.api_keys_env` (in order) whose lookup yields a non-empty
+/// value. `lookup` is the environment seam (production:
+/// `std::env::var`); tests inject synthetic values.
+fn resolve_key_pool(route: &ResolvedRoute, lookup: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    route
+        .api_keys_env
+        .iter()
+        .filter_map(|name| lookup(name))
+        .filter(|value| !value.is_empty())
+        .collect()
+}
+
+/// Rotate `pool` left by `start % len` (empty pool → empty). The
+/// round-robin *start* rotation only: relative key order is kept, so
+/// a call always tries every key before giving up.
+fn rotate_pool(pool: &[String], start: usize) -> Vec<String> {
+    if pool.is_empty() {
+        return Vec::new();
+    }
+    let start = start % pool.len();
+    pool[start..]
+        .iter()
+        .chain(pool[..start].iter())
+        .cloned()
+        .collect()
+}
+
+/// Whether `err` is an auth/rate-limit class error that a different
+/// API key of the same provider might not share: HTTP 401/403/429.
+/// Status-bearing errors decide by status; plain provider messages
+/// match the same markers textually.
+fn is_credential_error(err: &PrimeCortexError) -> bool {
+    match err {
+        PrimeCortexError::ProviderDetailed { status, .. } => {
+            matches!(status, Some(401 | 403 | 429))
+        }
+        PrimeCortexError::Provider(msg) => {
+            msg.contains("401")
+                || msg.contains("403")
+                || msg.contains("429")
+                || msg.to_ascii_lowercase().contains("unauthorized")
+        }
+        _ => false,
+    }
+}
+
+/// Wrapper [`Provider`] over one route's credential pool: the same
+/// provider built once per key (round-robin rotated at build time).
+/// On auth/429-class errors (401/403/429, see `is_credential_error`)
+/// the next key of the SAME provider is tried before the call ever
+/// reaches provider fallbacks; any other error aborts immediately
+/// (same D7 honesty as [`FallbackProvider`]: a 400 config error must
+/// not burn through keys or paid fallbacks). Errors never contain
+/// key values — hops are numbered positions only.
+pub struct CredentialPoolProvider {
+    slug: String,
+    model: String,
+    chain: Vec<Arc<dyn Provider>>,
+}
+
+impl CredentialPoolProvider {
+    /// Wrap per-key providers of one route, in try order. An empty
+    /// chain fails honestly at first use (no panic).
+    #[must_use]
+    pub fn new(slug: String, model: String, chain: Vec<Arc<dyn Provider>>) -> Self {
+        Self { slug, model, chain }
+    }
+
+    /// Number of keys in the pool (never the key values themselves).
+    #[must_use]
+    pub fn pool_size(&self) -> usize {
+        self.chain.len()
+    }
+}
+
+#[async_trait::async_trait]
+impl Provider for CredentialPoolProvider {
+    fn slug(&self) -> &str {
+        &self.slug
+    }
+
+    fn default_model(&self) -> &str {
+        &self.model
+    }
+
+    fn prompt_cache_enabled(&self) -> bool {
+        self.chain.first().is_some_and(|p| p.prompt_cache_enabled())
+    }
+
+    async fn stream(
+        &self,
+        req: crate::CompletionRequest,
+    ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<crate::ProviderEvent>> + Send>>>
+    {
+        let mut hops: Vec<String> = Vec::new();
+        for (idx, provider) in self.chain.iter().enumerate() {
+            match provider.stream(req.clone()).await {
+                Ok(stream) => return Ok(stream),
+                Err(err) => {
+                    // Position only (key #n) — never the key value.
+                    hops.push(format!("key{}: {err}", idx + 1));
+                    if !is_credential_error(&err) {
+                        return Err(PrimeCortexError::Provider(format!(
+                            "credential pool for {} aborted on non-credential error \
+                             after {} hop(s): {}",
+                            self.slug,
+                            hops.len(),
+                            hops.join(" | ")
+                        )));
+                    }
+                }
+            }
+        }
+        if hops.is_empty() {
+            return Err(PrimeCortexError::Provider(format!(
+                "credential pool for {} exhausted (no keys resolved)",
+                self.slug
+            )));
+        }
+        Err(PrimeCortexError::Provider(format!(
+            "credential pool for {} exhausted: {}",
+            self.slug,
             hops.join(" | ")
         )))
     }
@@ -896,6 +1084,223 @@ reasoning_effort = "low"
             })
             .await
             .is_err()
+        );
+    }
+
+    #[test]
+    fn credential_pool_resolves_rotates_and_distributes_across_builds() {
+        // Synthetic env seam: values built at run time, names only in config.
+        let route = ResolvedRoute {
+            slug: "p".into(),
+            wire: WireKind::Fake,
+            base_url: String::new(),
+            model: "m".into(),
+            api_key_env: "PRIMARY".into(),
+            region: String::new(),
+            reasoning_effort: None,
+            fallbacks: Vec::new(),
+            api_keys_env: vec![
+                "K_A".into(),
+                "K_MISSING".into(),
+                "K_B".into(),
+                "K_EMPTY".into(),
+            ],
+        };
+        let lookup = |name: &str| match name {
+            "K_A" => Some(format!("synthetic-a-{name}")),
+            "K_B" => Some(format!("synthetic-b-{name}")),
+            "K_EMPTY" => Some(String::new()),
+            _ => None,
+        };
+        let pool = resolve_key_pool(&route, &lookup);
+        assert_eq!(pool.len(), 2, "missing and empty env keys are skipped");
+        assert!(pool[0].starts_with("synthetic-a-"));
+        assert!(pool[1].starts_with("synthetic-b-"));
+
+        // Rotation: start index cycles the order, full cycle returns.
+        assert_eq!(rotate_pool(&pool, 0), pool);
+        assert_eq!(
+            rotate_pool(&pool, 1),
+            vec![pool[1].clone(), pool[0].clone()]
+        );
+        assert_eq!(rotate_pool(&pool, 2), pool);
+        assert!(rotate_pool(&[], 3).is_empty());
+
+        // Registry round-robin distributes start indices across builds.
+        let reg = ProviderRegistry::new(RoutingConfig::fake());
+        assert_eq!(reg.next_pool_start(2), 0);
+        assert_eq!(reg.next_pool_start(2), 1);
+        assert_eq!(reg.next_pool_start(2), 0);
+        assert_eq!(reg.next_pool_start(0), 0);
+
+        // TOML shape: names only, propagates to the resolved route.
+        let cfg = RoutingConfig::from_toml(
+            "[providers.p]\nslug=\"p\"\nwire=\"fake\"\nmodel=\"m\"\napi_keys_env=[\"K_A\", \"K_B\"]\n[roles.worker]\nprovider=\"p\"\nfallbacks=[\"p\"]\n",
+        )
+        .expect("parse");
+        let resolved = cfg.resolve(ModelRole::Worker).expect("resolve");
+        assert_eq!(resolved.api_keys_env, ["K_A", "K_B"]);
+        assert_eq!(resolved.fallbacks[0].api_keys_env, ["K_A", "K_B"]);
+        // Absent pool stays empty (single-key behaviour).
+        let plain = RoutingConfig::default();
+        assert!(
+            plain
+                .resolve(ModelRole::Worker)
+                .expect("worker")
+                .api_keys_env
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn credential_pool_key1_auth_fails_key2_succeeds_fallback_untouched() {
+        use futures::StreamExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Stub {
+            status: Option<u16>,
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl Provider for Stub {
+            fn slug(&self) -> &str {
+                "stub"
+            }
+            fn default_model(&self) -> &str {
+                "m"
+            }
+            async fn stream(
+                &self,
+                _req: crate::CompletionRequest,
+            ) -> Result<
+                std::pin::Pin<Box<dyn futures::Stream<Item = Result<crate::ProviderEvent>> + Send>>,
+            > {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                match self.status {
+                    Some(status) => Err(PrimeCortexError::ProviderDetailed {
+                        status: Some(status),
+                        message: format!("status {status}"),
+                    }),
+                    None => Ok(Box::pin(futures::stream::iter(vec![Ok(
+                        crate::ProviderEvent::TextDelta("key2-ok".into()),
+                    )]))),
+                }
+            }
+        }
+        let req = crate::CompletionRequest {
+            system: String::new(),
+            messages: vec![primecortex_types::Message::user("hi")],
+            tools: Vec::new(),
+            reasoning_effort: String::new(),
+            max_tokens: None,
+            response_format: None,
+        };
+        let k1_calls = Arc::new(AtomicUsize::new(0));
+        let k2_calls = Arc::new(AtomicUsize::new(0));
+        let fb_calls = Arc::new(AtomicUsize::new(0));
+        let pool = CredentialPoolProvider::new(
+            "primary".into(),
+            "m".into(),
+            vec![
+                Arc::new(Stub {
+                    status: Some(401),
+                    calls: Arc::clone(&k1_calls),
+                }) as Arc<dyn Provider>,
+                Arc::new(Stub {
+                    status: None,
+                    calls: Arc::clone(&k2_calls),
+                }),
+            ],
+        );
+        assert_eq!(pool.pool_size(), 2);
+        // Pool sits inside the provider fallback chain: key2 must
+        // succeed without the fallback provider ever being called.
+        let chain = FallbackProvider::new(vec![
+            Arc::new(pool) as Arc<dyn Provider>,
+            Arc::new(Stub {
+                status: None,
+                calls: Arc::clone(&fb_calls),
+            }),
+        ]);
+        let mut stream = chain.stream(req.clone()).await.expect("key2 succeeds");
+        let mut text = String::new();
+        while let Some(ev) = stream.next().await {
+            if let Ok(crate::ProviderEvent::TextDelta(t)) = ev {
+                text.push_str(&t);
+            }
+        }
+        assert_eq!(text, "key2-ok");
+        assert_eq!(k1_calls.load(Ordering::SeqCst), 1, "key1 tried once");
+        assert_eq!(k2_calls.load(Ordering::SeqCst), 1, "key2 tried once");
+        assert_eq!(fb_calls.load(Ordering::SeqCst), 0, "fallback not called");
+
+        // Non-credential error aborts the pool: key2 never tried.
+        let k1 = Arc::new(AtomicUsize::new(0));
+        let k2 = Arc::new(AtomicUsize::new(0));
+        let pool = CredentialPoolProvider::new(
+            "primary".into(),
+            "m".into(),
+            vec![
+                Arc::new(Stub {
+                    status: Some(400),
+                    calls: Arc::clone(&k1),
+                }) as Arc<dyn Provider>,
+                Arc::new(Stub {
+                    status: None,
+                    calls: Arc::clone(&k2),
+                }),
+            ],
+        );
+        let err = match pool.stream(req).await {
+            Ok(_) => panic!("400 aborts pool"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("key1"), "{err}");
+        assert!(
+            !err.to_string().contains("synthetic"),
+            "no key values: {err}"
+        );
+        assert_eq!(k2.load(Ordering::SeqCst), 0, "key2 not tried on 400");
+    }
+
+    #[test]
+    fn credential_pool_build_wiring_with_synthetic_env() {
+        // Edition 2024: env mutation is unsafe; this test owns both
+        // variables and removes them afterwards. Values built at run
+        // time (never literal key-shaped strings in source).
+        let k1 = "PC_POOL_TEST_K1";
+        let k2 = "PC_POOL_TEST_K2";
+        unsafe {
+            std::env::set_var(k1, format!("synthetic-{}", std::process::id()));
+            std::env::set_var(k2, format!("synthetic2-{}", std::process::id()));
+        }
+        let toml = format!(
+            "[providers.p]\nslug=\"p\"\nwire=\"fake\"\nmodel=\"m\"\napi_keys_env=[\"{k1}\", \"{k2}\"]\n[roles.worker]\nprovider=\"p\"\n"
+        );
+        let cfg = RoutingConfig::from_toml(&toml).expect("parse");
+        let reg = ProviderRegistry::new(cfg);
+        // Two present pool keys on the fake wire build successfully
+        // (two per-key providers wrapped in the pool provider).
+        let built = reg.provider_for(ModelRole::Worker).expect("build pooled");
+        assert_eq!(built.slug(), "p");
+        // Second build consumes the next round-robin start index.
+        let _ = reg.provider_for(ModelRole::Worker).expect("rebuild pooled");
+        assert_eq!(reg.pool_start.load(Ordering::SeqCst), 2);
+        // All-missing pool falls back to single api_key_env behaviour:
+        // route names unset pool vars only, fake wire still builds.
+        unsafe {
+            std::env::remove_var(k1);
+            std::env::remove_var(k2);
+        }
+        let built = reg.provider_for(ModelRole::Worker).expect("build unpooled");
+        assert_eq!(
+            built.slug(),
+            "fake",
+            "unpooled build is the plain fake wire"
+        );
+        assert_eq!(
+            reg.pool_start.load(Ordering::SeqCst),
+            2,
+            "unpooled build consumes no rotation index"
         );
     }
 }
