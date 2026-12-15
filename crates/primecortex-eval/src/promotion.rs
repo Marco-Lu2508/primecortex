@@ -1,10 +1,15 @@
-//! Skill-promotion end-to-end: extract a candidate from a transcript, run
-//! it through the deterministic scenario gate, and promote only on a win.
+//! Skill-promotion PIPELINE test rig: extract a candidate from a
+//! transcript, run it through the deterministic scenario gate, and
+//! promote only on a win.
 //!
-//! The "model" here is the fake provider with scripted text: a candidate
-//! whose instructions mention the expected output scores full marks, one
-//! that doesn't is rejected. That keeps the whole loop (extract -> eval ->
-//! promote -> registry select) testable with zero network and zero keys.
+//! Honesty labelling (T9/E15): the "model" here is the fake provider
+//! with scripted text that echoes the candidate's own instructions
+//! back — a candidate mentioning the expected phrases scores full
+//! marks BY CONSTRUCTION. This measures the promote pipeline
+//! mechanics (extract -> score -> gate -> register), never skill
+//! quality. It is a pipeline test, not an eval; real promotion
+//! evidence comes from a recorded `primecortex eval` run consumed
+//! via `skills promote --run <id>` (see `crate::recorded`).
 
 use primecortex_core::AgentConfig;
 use primecortex_provider::Provider;
@@ -73,8 +78,10 @@ pub async fn extract_eval_promote(
     })
 }
 
-/// Scenarios for the promotion gate: the final text must carry the proven
-/// pattern's key step phrases (which `extract_candidate` embeds).
+/// Scenarios for the promotion PIPELINE test (not an eval): the final
+/// text must carry the proven pattern's key step phrases (which
+/// `extract_candidate` embeds). Kind `contract` — the echo provider
+/// makes the score a construction, not a measurement.
 #[must_use]
 pub fn promotion_scenarios() -> Vec<Scenario> {
     vec![Scenario {
@@ -83,6 +90,7 @@ pub fn promotion_scenarios() -> Vec<Scenario> {
         must_contain: vec!["smallest correct change".into(), "verify with tests".into()],
         must_run_tools: Vec::new(),
         min_messages: 2,
+        kind: crate::scenario::ScenarioKind::Contract,
     }]
 }
 
@@ -143,6 +151,7 @@ mod tests {
             must_contain: vec!["phrase that never appears anywhere".into()],
             must_run_tools: Vec::new(),
             min_messages: 2,
+            kind: crate::scenario::ScenarioKind::Contract,
         }];
         let outcome = extract_eval_promote("weak-skill", &good_transcript(), &scenarios, None)
             .await
@@ -173,6 +182,7 @@ mod tests {
             ],
             must_run_tools: Vec::new(),
             min_messages: 2,
+            kind: crate::scenario::ScenarioKind::Contract,
         }];
         let outcome = extract_eval_promote(
             "fix-flaky-tests",

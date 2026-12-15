@@ -16,6 +16,7 @@ pub mod perf;
 pub mod phase0;
 pub mod promotion;
 pub mod rank_eval;
+pub mod recorded;
 pub mod scenario;
 pub mod specificity;
 pub mod suite;
@@ -49,9 +50,10 @@ pub use rank_eval::{
     FIXTURE_NOW, RankExpectation, RankOutcome, fixture_entries, rank_expectations, run_rank_eval,
     run_rank_eval_on,
 };
+pub use recorded::{EvalRunRecord, eval_runs_dir, load_eval_run, record_eval_run};
 pub use scenario::{
     ArtifactCheck, ArtifactScenario, CheckResult, FakeScript, FakeToolCall, FixtureFile, Scenario,
-    Split, TraceInfo, collect_glob_matches, evaluate_check, fingerprint, glob_match,
+    ScenarioKind, Split, TraceInfo, collect_glob_matches, evaluate_check, fingerprint, glob_match,
     max_consecutive_repeat, safe_join, walk_relative_files,
 };
 pub use specificity::{LessonAuditRow, SpecificityGateSummary, evaluate_lesson_specificity_batch};

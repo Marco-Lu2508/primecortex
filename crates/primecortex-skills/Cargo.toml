@@ -17,6 +17,7 @@ primecortex-provider.workspace = true # model-assisted distillation (Provider tr
 futures.workspace = true # stream polling in distillation
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml_ng.workspace = true # real YAML SKILL.md front matter (lists/nesting/multiline)
 
 [dev-dependencies]
 tokio.workspace = true

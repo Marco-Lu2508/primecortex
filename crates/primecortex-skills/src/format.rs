@@ -1,4 +1,4 @@
-//! SKILL.md file format: YAML-ish front-matter + markdown body.
+//! SKILL.md file format: YAML front-matter + markdown body.
 //!
 //! On disk a skill is one file:
 //!
@@ -15,10 +15,11 @@
 //! <instructions>
 //! ```
 //!
-//! The parser accepts a deliberately small YAML subset (flat `key: value`
-//! scalar lines, `#` comments, quoted values) so the crate stays
-//! dependency-light. Round-tripping is lossless for everything the writer
-//! emits; unknown front-matter keys are preserved verbatim and re-emitted.
+//! Front matter is real YAML (parsed with `serde_yaml_ng`): lists,
+//! nested maps and multiline/block scalars work, so foreign
+//! Claude/Hermes-style SKILL.md files load. Round-tripping is
+//! lossless for everything the writer emits; unknown front-matter
+//! keys are preserved and re-emitted.
 
 use primecortex_types::{PrimeCortexError, Result, Skill, SkillStatus};
 use std::collections::BTreeMap;
@@ -36,6 +37,12 @@ pub struct SkillDocument {
     pub version: u32,
     /// Lifecycle status (`status`).
     pub status: SkillStatus,
+    /// Active-without-verified-promotion marker: a foreign
+    /// `status: active` skill with no (or below-threshold)
+    /// `eval_score` loads as Active + `unverified = true` instead of
+    /// being demoted to Candidate. `skills list`/`show` surface it;
+    /// a recorded eval run (`skills promote --run`) clears it.
+    pub unverified: bool,
     /// Last eval score (`eval_score`).
     pub eval_score: Option<f32>,
     /// Per-project scope (`scope`): `None`/`"*"` = global (every
@@ -69,12 +76,15 @@ impl SkillDocument {
     /// Build a document from an in-memory skill plus trigger hints.
     #[must_use]
     pub fn from_skill(skill: &Skill, when_to_use: Vec<String>) -> Self {
+        let unverified = skill.status == SkillStatus::Active
+            && !is_trusted_promotion(skill.status, skill.eval_score);
         Self {
             name: skill.name.clone(),
             description: skill.description.clone(),
             when_to_use,
             version: 1,
             status: skill.status,
+            unverified,
             eval_score: skill.eval_score,
             scope: skill.scope.clone(),
             composition: skill.composition.clone(),
@@ -136,13 +146,13 @@ pub fn is_valid_eval_score(score: f32) -> bool {
     score.is_finite() && (0.0..=1.0).contains(&score)
 }
 
-/// Whether a parsed promotion may be trusted as Active: the status
-/// must say `active` **and** carry a valid `eval_score` at or above
-/// the lifecycle promotion threshold. A bare `status: active` line
-/// (no/invalid/low score) is not trustworthy promotion evidence —
-/// raw writes through channels that bypass the eval gate must not
-/// activate a skill, so the loader degrades such documents to
-/// Candidate instead of injecting them.
+/// Whether a parsed promotion carries verified evidence: status
+/// `active` **and** a valid `eval_score` at or above the lifecycle
+/// promotion threshold. A bare `status: active` line (no/invalid/low
+/// score — typical for foreign Claude/Hermes skills) is NOT verified
+/// promotion evidence; such documents load as active-unverified
+/// ([`SkillDocument::unverified`]) instead of being demoted, so they
+/// stay usable and honestly labelled.
 #[must_use]
 pub fn is_trusted_promotion(status: SkillStatus, eval_score: Option<f32>) -> bool {
     status == SkillStatus::Active
@@ -154,8 +164,9 @@ pub fn is_trusted_promotion(status: SkillStatus, eval_score: Option<f32>) -> boo
 /// that could escape the skills directory or corrupt the front-matter
 /// rendering: empty/overlong names, `/`, `\`, `..`, control
 /// characters (including newlines), leading dots, and whitespace or
-/// `:` anywhere. Allowed: ASCII alphanumerics plus `.`, `_`, `-`
-/// (existing slugs such as `fix-flaky-tests` keep working).
+/// `:` anywhere. Allowed: Unicode alphanumeric characters plus `.`,
+/// `_`, `-` (existing slugs such as `fix-flaky-tests` keep working;
+/// Unicode names are path-safe single segments).
 pub fn validate_skill_name(name: &str) -> Result<()> {
     let err = |why: &str| {
         PrimeCortexError::InvalidInput(format!("SKILL.md: invalid skill `name` {name:?}: {why}"))
@@ -173,9 +184,9 @@ pub fn validate_skill_name(name: &str) -> Result<()> {
         return Err(err("must not contain '..'"));
     }
     for c in name.chars() {
-        if !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
+        if !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-')) {
             return Err(err(
-                "only ASCII letters/digits and '.', '_', '-' are allowed (no path separators, whitespace or control characters)",
+                "only Unicode letters/digits and '.', '_', '-' are allowed (no path separators, whitespace or control characters)",
             ));
         }
     }
@@ -212,33 +223,77 @@ pub fn validate_scope(scope: &str) -> Result<()> {
 }
 
 /// Serialize a document to SKILL.md text (front-matter + body).
+/// Front matter is emitted through the YAML serializer, so values
+/// with newlines/colons/quotes are quoted safely and can never
+/// inject forged front-matter lines.
 #[must_use]
 pub fn render(doc: &SkillDocument) -> String {
-    let mut out = String::from("---\n");
-    out.push_str(&format!("name: {}\n", yaml_scalar(&doc.name)));
-    out.push_str(&format!("description: {}\n", yaml_scalar(&doc.description)));
+    use serde_yaml_ng::{Mapping, Value};
+    let mut map = Mapping::new();
+    let put = |map: &mut Mapping, key: &str, value: Value| {
+        map.insert(Value::String(key.to_owned()), value);
+    };
+    put(&mut map, "name", Value::String(doc.name.clone()));
+    put(
+        &mut map,
+        "description",
+        Value::String(doc.description.clone()),
+    );
     if !doc.when_to_use.is_empty() {
-        out.push_str(&format!(
-            "when_to_use: {}\n",
-            yaml_scalar(&doc.when_to_use.join(", "))
-        ));
+        put(
+            &mut map,
+            "when_to_use",
+            Value::Sequence(
+                doc.when_to_use
+                    .iter()
+                    .map(|s| Value::String(s.clone()))
+                    .collect(),
+            ),
+        );
     }
-    out.push_str(&format!("version: {}\n", doc.version));
-    out.push_str(&format!("status: {}\n", status_str(doc.status)));
+    put(
+        &mut map,
+        "version",
+        Value::Number(doc.version.into()),
+    );
+    put(&mut map, "status", Value::String(status_str(doc.status).into()));
+    if doc.unverified {
+        put(&mut map, "unverified", Value::Bool(true));
+    }
     if let Some(score) = doc.eval_score {
-        out.push_str(&format!("eval_score: {score}\n"));
+        put(
+            &mut map,
+            "eval_score",
+            Value::Number(serde_yaml_ng::Number::from(score as f64)),
+        );
     }
     if let Some(scope) = &doc.scope {
-        out.push_str(&format!("scope: {}\n", yaml_scalar(scope)));
+        put(&mut map, "scope", Value::String(scope.clone()));
     }
     if !doc.composition.is_empty() {
-        out.push_str(&format!(
-            "composition: {}\n",
-            yaml_scalar(&doc.composition.join(", "))
-        ));
+        put(
+            &mut map,
+            "composition",
+            Value::Sequence(
+                doc.composition
+                    .iter()
+                    .map(|s| Value::String(s.clone()))
+                    .collect(),
+            ),
+        );
     }
     for (k, v) in &doc.extra {
-        out.push_str(&format!("{k}: {}\n", yaml_scalar(v)));
+        if !map.contains_key(k.as_str()) {
+            put(&mut map, k, Value::String(v.clone()));
+        }
+    }
+    let mut out = String::from("---\n");
+    if let Ok(yaml) = serde_yaml_ng::to_string(&Value::Mapping(map)) {
+        let yaml = yaml.strip_prefix("---\n").unwrap_or(&yaml);
+        out.push_str(yaml);
+        if !yaml.ends_with('\n') {
+            out.push('\n');
+        }
     }
     out.push_str("---\n");
     out.push_str(doc.instructions.trim_end());
@@ -301,89 +356,123 @@ pub fn parse(text: &str) -> Result<SkillDocument> {
             "SKILL.md: missing opening front-matter fence ---".into(),
         ));
     }
-    let mut meta: BTreeMap<String, String> = BTreeMap::new();
+    // Split fences first (a literal `---` line inside a YAML block
+    // scalar would end front matter early — acceptable: real
+    // SKILL.md front matter is small; block scalars are indented).
+    // NOTE: closing fence search starts after the opening line.
     let mut body_start: Option<usize> = None;
-    for (idx, line) in lines.enumerate() {
+    let mut fm_end: Option<usize> = None;
+    for (idx, line) in text.lines().enumerate().skip(1) {
         if line.trim() == "---" {
-            body_start = Some(idx + 2); // 1-based line of first body line (after fence)
+            fm_end = Some(idx);
+            body_start = Some(idx + 1);
             break;
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let Some((key, value)) = trimmed.split_once(':') else {
-            return Err(PrimeCortexError::InvalidInput(format!(
-                "SKILL.md: malformed front-matter line {line:?} (expected key: value)"
-            )));
-        };
-        let key = key.trim().to_owned();
-        if key.is_empty() {
-            return Err(PrimeCortexError::InvalidInput(format!(
-                "SKILL.md: empty front-matter key in line {line:?}"
-            )));
-        }
-        // Deterministic integrity: a repeated key is a corrupted or
-        // crafted document — never last-wins (a second `status:` /
-        // `eval_score:` must not silently override the first).
-        if meta.contains_key(&key) {
-            return Err(PrimeCortexError::InvalidInput(format!(
-                "SKILL.md: duplicate front-matter key {key:?} in line {line:?}"
-            )));
-        }
-        meta.insert(key, unquote(value.trim()));
     }
-    let Some(start) = body_start else {
+    let (Some(fm_end), Some(start)) = (fm_end, body_start) else {
         return Err(PrimeCortexError::InvalidInput(
             "SKILL.md: missing closing front-matter fence ---".into(),
         ));
     };
+    let fm_lines: Vec<&str> = text.lines().skip(1).take(fm_end - 1).collect();
+    let fm_text = fm_lines.join("\n");
+    reject_duplicate_top_level_keys(&fm_lines)?;
+    let mut meta: BTreeMap<String, serde_yaml_ng::Value> = BTreeMap::new();
+    let parsed: serde_yaml_ng::Value = if fm_text.trim().is_empty() {
+        serde_yaml_ng::Value::Mapping(serde_yaml_ng::Mapping::new())
+    } else {
+        serde_yaml_ng::from_str(&fm_text).map_err(|e| {
+            PrimeCortexError::InvalidInput(format!("SKILL.md: invalid YAML front matter: {e}"))
+        })?
+    };
+    let serde_yaml_ng::Value::Mapping(mapping) = parsed else {
+        return Err(PrimeCortexError::InvalidInput(
+            "SKILL.md: front matter must be a YAML mapping".into(),
+        ));
+    };
+    for (k, v) in mapping {
+        let serde_yaml_ng::Value::String(key) = k else {
+            return Err(PrimeCortexError::InvalidInput(
+                "SKILL.md: front-matter keys must be strings".into(),
+            ));
+        };
+        if meta.contains_key(&key) {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "SKILL.md: duplicate front-matter key {key:?}"
+            )));
+        }
+        meta.insert(key, v);
+    }
     let body_lines: Vec<&str> = text.lines().skip(start).collect();
     let instructions = body_lines.join("\n").trim().to_owned();
 
-    let name = take(&mut meta, "name").ok_or_else(|| {
-        PrimeCortexError::InvalidInput("SKILL.md: missing required `name`".into())
-    })?;
+    let name = take(&mut meta, "name")
+        .map(|v| yaml_scalar_string(&v))
+        .ok_or_else(|| {
+            PrimeCortexError::InvalidInput("SKILL.md: missing required `name`".into())
+        })?;
     if name.trim().is_empty() {
         return Err(PrimeCortexError::InvalidInput(
             "SKILL.md: `name` must not be empty".into(),
         ));
     }
     validate_skill_name(&name)?;
-    let description = take(&mut meta, "description").unwrap_or_default();
+    let description = take(&mut meta, "description")
+        .map(|v| yaml_scalar_string(&v))
+        .unwrap_or_default();
     let when_to_use = take(&mut meta, "when_to_use")
-        .map(|v| {
-            v.split(',')
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
+        .map(|v| yaml_string_list(&v))
         .unwrap_or_default();
     let version = take(&mut meta, "version")
-        .map(|v| parse_skill_version(&v))
+        .map(|v| match &v {
+            serde_yaml_ng::Value::Number(n) => n
+                .as_u64()
+                .map(|u| u32::try_from(u).unwrap_or(u32::MAX))
+                .ok_or_else(|| {
+                    PrimeCortexError::InvalidInput(format!(
+                        "SKILL.md: bad version {v:?}"
+                    ))
+                }),
+            other => parse_skill_version(&yaml_scalar_string(other)),
+        })
         .transpose()?
         .unwrap_or(1);
     let status = take(&mut meta, "status")
-        .map(|v| status_parse(&v))
+        .map(|v| status_parse(&yaml_scalar_string(&v)))
         .transpose()?
         .unwrap_or(SkillStatus::Candidate);
-    let scope = take(&mut meta, "scope").filter(|s| !s.is_empty());
+    let scope = take(&mut meta, "scope")
+        .map(|v| yaml_scalar_string(&v))
+        .filter(|s| !s.is_empty());
     if let Some(scope) = &scope {
         validate_scope(scope)?;
     }
     let composition: Vec<String> = take(&mut meta, "composition")
-        .map(|v| {
-            v.split(',')
-                .map(|s| s.trim().trim_matches('"').to_owned())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
+        .map(|v| yaml_string_list(&v))
         .unwrap_or_default();
+    // Explicit `unverified: true` is honoured when present; the
+    // status/score derivation below can only ADD unverified (a
+    // verified promotion clears it).
+    let declared_unverified = matches!(
+        take(&mut meta, "unverified"),
+        Some(serde_yaml_ng::Value::Bool(true))
+    );
     let eval_score = take(&mut meta, "eval_score")
-        .map(|v| {
-            v.parse::<f32>().map_err(|_| {
-                PrimeCortexError::InvalidInput(format!("SKILL.md: bad eval_score {v:?}"))
-            })
+        .map(|v| match &v {
+            serde_yaml_ng::Value::Number(n) => n
+                .as_f64()
+                .map(|f| f as f32)
+                .ok_or_else(|| {
+                    PrimeCortexError::InvalidInput(format!(
+                        "SKILL.md: bad eval_score {v:?}"
+                    ))
+                }),
+            other => yaml_scalar_string(other).parse::<f32>().map_err(|_| {
+                PrimeCortexError::InvalidInput(format!(
+                    "SKILL.md: bad eval_score {:?}",
+                    yaml_scalar_string(other)
+                ))
+            }),
         })
         .transpose()?;
     // Finite range check: `NaN`/`inf`/`999` parse as f32 but are not
@@ -395,17 +484,14 @@ pub fn parse(text: &str) -> Result<SkillDocument> {
             "SKILL.md: eval_score {score} is not finite or outside 0.0..=1.0"
         )));
     }
-    // Promotion trust: `status: active` alone never activates. Only a
-    // valid eval_score >= threshold counts as a passed gate; anything
-    // else degrades to Candidate at load time (the recorded score is
-    // kept for a later legitimate promotion).
-    let status = if is_trusted_promotion(status, eval_score) {
-        status
-    } else if status == SkillStatus::Active {
-        SkillStatus::Candidate
-    } else {
-        status
-    };
+    // Foreign `status: active` without trusted promotion evidence
+    // loads ACTIVE + unverified (T9/E22): usable, honestly labelled.
+    let unverified = declared_unverified
+        || (status == SkillStatus::Active && !is_trusted_promotion(status, eval_score));
+    let extra: BTreeMap<String, String> = meta
+        .into_iter()
+        .map(|(k, v)| (k, yaml_extra_string(&v)))
+        .collect();
 
     Ok(SkillDocument {
         name,
@@ -413,73 +499,126 @@ pub fn parse(text: &str) -> Result<SkillDocument> {
         when_to_use,
         version,
         status,
+        unverified,
         eval_score,
         scope,
         composition,
         instructions,
-        extra: meta,
+        extra,
     })
 }
 
-fn take(map: &mut BTreeMap<String, String>, key: &str) -> Option<String> {
+fn take(
+    map: &mut BTreeMap<String, serde_yaml_ng::Value>,
+    key: &str,
+) -> Option<serde_yaml_ng::Value> {
     map.remove(key)
 }
 
-fn yaml_scalar(value: &str) -> String {
-    // Quote (and escape) anything that could break the one-line
-    // `key: value` shape: colons, hashes, newlines/carriage returns,
-    // tabs, quotes, backslashes and leading/trailing whitespace.
-    // In particular a newline must never be emitted raw — it would
-    // let a field value inject whole new front-matter lines (e.g. a
-    // forged `status: active` after the canonical one).
-    let needs_quote = value.is_empty()
-        || value.contains(':')
-        || value.contains('#')
-        || value.contains('"')
-        || value.contains('\\')
-        || value.chars().any(|c| c.is_control())
-        || value != value.trim();
-    if needs_quote {
-        let mut escaped = String::with_capacity(value.len() + 2);
-        for c in value.chars() {
-            match c {
-                '\\' => escaped.push_str("\\\\"),
-                '"' => escaped.push_str("\\\""),
-                '\n' => escaped.push_str("\\n"),
-                '\r' => escaped.push_str("\\r"),
-                '\t' => escaped.push_str("\\t"),
-                other => escaped.push(other),
-            }
-        }
-        format!("\"{escaped}\"")
-    } else {
-        value.to_owned()
+/// Scalar rendering of a YAML value for known string fields:
+/// strings verbatim, numbers/bools in canonical form, null empty,
+/// sequences comma-joined (legacy `when_to_use` shape), mappings
+/// as compact YAML text.
+fn yaml_scalar_string(value: &serde_yaml_ng::Value) -> String {
+    use serde_yaml_ng::Value;
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => String::new(),
+        Value::Sequence(items) => items
+            .iter()
+            .map(yaml_scalar_string)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::Mapping(_) => yaml_extra_string(value),
+        Value::Tagged(t) => yaml_scalar_string(&t.value),
     }
 }
 
-fn unquote(value: &str) -> String {
-    let v = value.trim();
-    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
-        let inner = &v[1..v.len() - 1];
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('r') => out.push('\r'),
-                    Some('t') => out.push('\t'),
-                    Some(next) => out.push(next),
-                    None => out.push('\\'),
-                }
+/// String list from a YAML sequence OR a legacy comma-separated
+/// scalar (both shapes appear in foreign SKILL.md files).
+fn yaml_string_list(value: &serde_yaml_ng::Value) -> Vec<String> {
+    use serde_yaml_ng::Value;
+    match value {
+        Value::Sequence(items) => items
+            .iter()
+            .map(yaml_scalar_string)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Value::String(s) => s
+            .split(',')
+            .map(|x| x.trim().trim_matches('"').trim().to_owned())
+            .filter(|x| !x.is_empty())
+            .collect(),
+        other => {
+            let s = yaml_scalar_string(other);
+            if s.trim().is_empty() {
+                Vec::new()
             } else {
-                out.push(c);
+                vec![s.trim().to_owned()]
             }
         }
-        out
-    } else {
-        v.to_owned()
     }
+}
+
+/// Rendering for unknown front-matter keys preserved in `extra`:
+/// scalars verbatim; sequences/mappings as YAML text (re-emitted as
+/// a quoted string by `render`, stable after the first round-trip).
+fn yaml_extra_string(value: &serde_yaml_ng::Value) -> String {
+    use serde_yaml_ng::Value;
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => String::new(),
+        other => serde_yaml_ng::to_string(other)
+            .map(|s| s.strip_prefix("---\n").unwrap_or(&s).trim_end().to_owned())
+            .unwrap_or_default(),
+    }
+}
+
+/// Duplicate top-level key rejection (deterministic integrity: a
+/// second `status:`/`eval_score:` must not silently override the
+/// first). Textual pre-scan over column-0 `key:` lines, skipping
+/// block-scalar bodies (lines after a `|`/`>` header until a
+/// dedented key or the fence).
+fn reject_duplicate_top_level_keys(fm_lines: &[&str]) -> Result<()> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut in_block = false;
+    for line in fm_lines {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if in_block {
+            if line.trim().is_empty() || indent > 0 {
+                continue;
+            }
+            in_block = false;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() || key.contains(' ') {
+            continue;
+        }
+        let rest = rest.trim();
+        if rest == "|" || rest == ">" || rest.starts_with("|-") || rest.starts_with(">-")
+            || rest.starts_with("|+") || rest.starts_with(">+") {
+            in_block = true;
+        }
+        if seen.iter().any(|k| k == key) {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "SKILL.md: duplicate front-matter key {key:?} in line {line:?}"
+            )));
+        }
+        seen.push(key.to_owned());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -493,6 +632,7 @@ mod tests {
             when_to_use: vec!["tests fail intermittently".into(), "CI flakes".into()],
             version: 1,
             status: SkillStatus::Active,
+            unverified: false,
             eval_score: Some(0.85),
             scope: None,
             composition: Vec::new(),
@@ -543,6 +683,7 @@ mod tests {
             when_to_use: Vec::new(),
             version: 2,
             status: SkillStatus::Candidate,
+            unverified: false,
             eval_score: None,
             scope: None,
             composition: Vec::new(),
@@ -575,19 +716,41 @@ mod tests {
     }
 
     #[test]
+    fn foreign_skill_yaml_lists_nested_and_multiline_parse() {
+        let text = "---\nname: foreign-skill\ndescription: >\n  Multi\n  line\nwhen_to_use:\n  - flaky tests\n  - ci flakes\nmetadata:\n  author: someone\n  tags: [a, b]\nstatus: active\n---\nBody text.\n";
+        let doc = parse(text).expect("foreign yaml parses");
+        assert_eq!(doc.name, "foreign-skill");
+        assert_eq!(doc.when_to_use, vec!["flaky tests".to_owned(), "ci flakes".to_owned()]);
+        assert!(doc.description.contains("Multi"), "{:?}", doc.description);
+        assert_eq!(doc.status, SkillStatus::Active);
+        assert!(doc.unverified, "no eval_score -> active-unverified, not demoted");
+    }
+
+    #[test]
+    fn unicode_skill_names_are_path_safe() {
+        assert!(validate_skill_name("café-日本").is_ok());
+        let doc = parse("---\nname: café-日本\nstatus: active\n---\nBody.\n").expect("unicode name parses");
+        assert_eq!(doc.name, "café-日本");
+        assert!(parse("---\nname: a/b\n---\nBody.\n").is_err());
+    }
+
+    #[test]
     fn bare_status_active_degrades_to_candidate_at_parse() {
-        // No eval_score: a bare `status: active` claim is not trusted.
+        // No eval_score: bare `status: active` loads active-unverified.
         let doc = parse("---\nname: x\nstatus: active\n---\nbody\n").expect("parse");
-        assert_eq!(doc.status, SkillStatus::Candidate);
-        // Low score: below the promotion threshold, also degraded.
+        assert_eq!(doc.status, SkillStatus::Active);
+        assert!(doc.unverified);
+        // Low score: below the promotion threshold, still unverified.
         let doc =
             parse("---\nname: x\nstatus: active\neval_score: 0.5\n---\nbody\n").expect("parse");
-        assert_eq!(doc.status, SkillStatus::Candidate);
+        assert_eq!(doc.status, SkillStatus::Active);
+        assert!(doc.unverified);
         assert_eq!(doc.eval_score, Some(0.5), "score kept for later promotion");
-        // Trusted promotion: valid score >= threshold stays active.
+        // Trusted promotion: valid score >= threshold stays verified.
         let doc =
             parse("---\nname: x\nstatus: active\neval_score: 0.9\n---\nbody\n").expect("parse");
         assert_eq!(doc.status, SkillStatus::Active);
+        assert!(!doc.unverified);
     }
 
     #[test]

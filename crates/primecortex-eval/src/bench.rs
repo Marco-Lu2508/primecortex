@@ -18,6 +18,8 @@ pub struct ScenarioScore {
     pub score: f32,
     /// Wall-clock milliseconds for the run.
     pub millis: u128,
+    /// Evidence kind (`contract` for fake-provider scenarios).
+    pub kind: crate::scenario::ScenarioKind,
 }
 
 /// Aggregate eval report.
@@ -58,6 +60,7 @@ pub async fn run_scenarios(
             name: s.name.clone(),
             score,
             millis,
+            kind: s.kind,
         });
     }
     let mean = if scores.is_empty() {
@@ -84,6 +87,7 @@ mod tests {
             must_contain: vec!["ready".into()],
             must_run_tools: vec![],
             min_messages: 2,
+            kind: crate::ScenarioKind::Contract,
         }];
         let report = run_scenarios(
             Arc::new(FakeProvider::text_only("Ready.")),
@@ -251,6 +255,10 @@ pub struct ArtifactRun {
     /// True when the scenario ran a rig-supplied fake script (rig
     /// correctness only, no model involved).
     pub fake_scripted: bool,
+    /// Evidence kind: fake-scripted scenarios are `contract`; a
+    /// scenario without a script run against a real provider is
+    /// `live`. Derived at run time from `fake_script` presence.
+    pub kind: crate::scenario::ScenarioKind,
     /// Agent-exit disclosure.
     pub agent: AgentDisclosure,
     /// Cheat/infra disclosure.
@@ -347,6 +355,7 @@ impl ArtifactBenchReport {
                     })).collect::<Vec<_>>(),
                     "millis": r.millis,
                     "fake_scripted": r.fake_scripted,
+                    "kind": r.kind.as_str(),
                     "agent": {
                         "exit": r.agent.exit,
                         "finished_cleanly": r.agent.finished_cleanly,
@@ -601,6 +610,11 @@ async fn run_one_artifact_scenario(
                 passed: false,
                 millis: start.elapsed().as_millis(),
                 fake_scripted,
+                kind: if fake_scripted {
+                    crate::scenario::ScenarioKind::Contract
+                } else {
+                    crate::scenario::ScenarioKind::Live
+                },
                 agent: AgentDisclosure {
                     exit: format!("infra: {e}"),
                     finished_cleanly: false,
@@ -703,6 +717,11 @@ async fn run_one_artifact_scenario(
         passed,
         millis: start.elapsed().as_millis(),
         fake_scripted,
+        kind: if fake_scripted {
+            crate::scenario::ScenarioKind::Contract
+        } else {
+            crate::scenario::ScenarioKind::Live
+        },
         agent: agent_disclosure,
         disclosure,
     }

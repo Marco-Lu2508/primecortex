@@ -216,9 +216,9 @@ impl SkillRegistry {
     /// recorded in [`SkillRegistry::load_warnings`] so callers can
     /// surface a skipped-file count instead of silently dropping
     /// skills. Only an unreadable *directory* is a hard error.
-    /// Promotion trust is enforced by the parser: a bare
+    /// Promotion labelling is enforced by the parser: a bare
     /// `status: active` without a valid eval score >= threshold loads
-    /// as Candidate (see `format::is_trusted_promotion`).
+    /// as active-unverified (see `format::is_trusted_promotion`).
     pub fn load_dir(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref();
         let mut reg = Self::new();
@@ -478,8 +478,9 @@ impl SkillRegistry {
     /// path traversal (`../x`, `/`, `\`), `..`, whitespace and control
     /// characters are refused — a crafted document can never write
     /// outside `dir`. A document claiming Active without a trusted
-    /// promotion score is written (and indexed) as Candidate, mirroring
-    /// the load-time gate so disk and memory never disagree.
+    /// promotion score is written (and indexed) as active-unverified,
+    /// mirroring the load-time labelling so disk and memory never
+    /// disagree.
     pub fn save(&mut self, dir: impl AsRef<Path>, doc: &SkillDocument) -> Result<PathBuf> {
         crate::format::validate_skill_name(&doc.name)?;
         if let Some(score) = doc.eval_score
@@ -493,11 +494,12 @@ impl SkillRegistry {
             crate::format::validate_scope(scope)?;
         }
         let mut stored = doc.clone();
-        if stored.status == SkillStatus::Active
-            && !crate::format::is_trusted_promotion(stored.status, stored.eval_score)
-        {
-            stored.status = SkillStatus::Candidate;
-        }
+        // An explicitly flagged unverified doc (force-unverified
+        // promotion) stays flagged even with a score attached; the
+        // score-derived labelling applies on top.
+        stored.unverified = stored.unverified
+            || (stored.status == SkillStatus::Active
+                && !crate::format::is_trusted_promotion(stored.status, stored.eval_score));
         let dir = dir.as_ref();
         let folder = dir.join(&stored.name);
         std::fs::create_dir_all(&folder)
@@ -1105,6 +1107,7 @@ impl SkillRegistry {
                 when_to_use: tpl.when_to_use.iter().map(|s| (*s).to_owned()).collect(),
                 version: 1,
                 status: SkillStatus::Active,
+                unverified: false,
                 eval_score: Some(0.90),
                 scope: Some("*".to_owned()),
                 composition: Vec::new(),
@@ -1133,6 +1136,7 @@ impl SkillRegistry {
             when_to_use,
             version: 1,
             status: SkillStatus::Candidate,
+            unverified: false,
             eval_score: None,
             scope: Some("*".to_owned()),
             composition: Vec::new(),
@@ -1318,6 +1322,7 @@ mod tests {
             when_to_use: hints.iter().map(|s| (*s).to_owned()).collect(),
             version: 1,
             status,
+            unverified: status == SkillStatus::Active,
             eval_score: None,
             scope: None,
             composition: Vec::new(),
@@ -1503,7 +1508,7 @@ mod tests {
     }
 
     #[test]
-    fn bare_active_on_disk_loads_as_candidate() {
+    fn bare_active_on_disk_loads_active_unverified() {
         let dir = temp_dir("bareactive");
         let p = dir.join("sneaky");
         std::fs::create_dir_all(&p).expect("mkdir");
@@ -1514,10 +1519,11 @@ mod tests {
         .expect("write");
         let reg = SkillRegistry::load_dir(&dir).expect("load");
         let doc = reg.get("sneaky").expect("loaded");
-        assert_eq!(doc.status, SkillStatus::Candidate, "bypass degraded");
+        assert_eq!(doc.status, SkillStatus::Active, "foreign active stays active");
+        assert!(doc.unverified, "but labelled unverified");
         assert!(
-            reg.select("sneaky helper").is_empty(),
-            "degraded skill must not be selectable"
+            !reg.select("sneaky helper").is_empty(),
+            "active-unverified skill is selectable"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1549,6 +1555,7 @@ mod scope_tests {
             when_to_use: vec!["deploy".into()],
             version: 1,
             status,
+            unverified: status == SkillStatus::Active,
             eval_score: None,
             scope: scope.map(str::to_owned),
             composition: Vec::new(),
@@ -1654,6 +1661,7 @@ mod scope_tests {
             when_to_use: hints.iter().map(|s| (*s).to_owned()).collect(),
             version: 1,
             status,
+            unverified: status == SkillStatus::Active,
             eval_score: None,
             scope: None,
             composition: Vec::new(),
@@ -1857,6 +1865,7 @@ mod render_turn_tests {
             when_to_use: vec![format!("Use for {name} and deploy tasks")],
             version: 1,
             status: SkillStatus::Active,
+            unverified: false,
             eval_score: Some(0.95),
             scope: None,
             composition: Vec::new(),
