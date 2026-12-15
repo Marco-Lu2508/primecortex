@@ -26,7 +26,7 @@ use async_trait::async_trait;
 use primecortex_types::{PrimeCortexError, Result, ToolCall, ToolDefinition, ToolOutput};
 use rhai::{Dynamic, Engine, Map};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// Max VM operations per Code Mode script (guards against infinite loops).
@@ -45,6 +45,18 @@ const MAX_TOOL_CALLS: usize = 32;
 const MAX_RESULT_CHARS: usize = 30_000;
 /// Default whole-script wall-clock limit for `codemode.execute` (seconds).
 pub const DEFAULT_SCRIPT_TIMEOUT_SECS: u64 = 120;
+
+/// Sets a script's cancellation flag when dropped: dropping the
+/// `codemode.execute` future (agent cancel) cancels the detached
+/// blocking script at its next inner-call boundary instead of
+/// letting it keep mutating the workspace unseen (TOOLS-6).
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
 
 /// Build a tightly bounded pure-Rust Rhai sandbox engine.
 fn sandbox_engine() -> Engine {
@@ -299,21 +311,43 @@ impl Tool for CodeModeExecuteTool {
         let handle = tokio::runtime::Handle::current();
         let call_counter = Arc::new(AtomicUsize::new(0));
         let counter_for_out = Arc::clone(&call_counter);
+        // Cancellation flag shared with the detached blocking script:
+        // set on timeout (below) or when this future is dropped
+        // (agent cancel) via the drop guard, so a timed-out script
+        // stops at its next inner-call boundary (TOOLS-6).
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
+        let cancelled_for_blocking = Arc::clone(&cancelled);
 
         let blocking = tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
             let mut engine = sandbox_engine();
+            let cancelled_progress = Arc::clone(&cancelled_for_blocking);
+            engine.on_progress(move |_| {
+                if cancelled_progress.load(Ordering::SeqCst) {
+                    Some("codemode.execute cancelled".into())
+                } else {
+                    None
+                }
+            });
             register_catalog_fns(&mut engine, Arc::clone(&registry));
 
             let reg_call = Arc::clone(&registry);
             let ctx_call = ctx_owned.clone();
             let rt = handle.clone();
             let calls = Arc::clone(&call_counter);
+            let cancelled_call = Arc::clone(&cancelled_for_blocking);
             let run_host_tool =
                 move |name: &str,
                       args: Map|
                       -> std::result::Result<Dynamic, Box<rhai::EvalAltResult>> {
                     if name == "codemode.execute" {
                         return Err("recursive codemode.execute is forbidden".into());
+                    }
+                    if cancelled_call.load(Ordering::SeqCst) {
+                        return Err(format!(
+                            "codemode.execute cancelled before inner call to `{name}`"
+                        )
+                        .into());
                     }
                     let count = calls.fetch_add(1, Ordering::SeqCst) + 1;
                     if count > MAX_TOOL_CALLS {
@@ -361,6 +395,12 @@ impl Tool for CodeModeExecuteTool {
                             }
                         }
                     }
+                    if cancelled_call.load(Ordering::SeqCst) {
+                        return Err(format!(
+                            "codemode.execute cancelled before inner call to `{name}`"
+                        )
+                        .into());
+                    }
                     let call_req = ToolCall {
                         id: format!("codemode-{count}"),
                         name: name.to_owned(),
@@ -390,10 +430,10 @@ impl Tool for CodeModeExecuteTool {
                     PrimeCortexError::Tool(format!("codemode.execute join error: {e}"))
                 })?,
                 Err(_) => {
+                    cancelled.store(true, Ordering::SeqCst);
                     return Err(PrimeCortexError::Tool(format!(
                         "codemode.execute: script timed out after {}s \
-                         (wall-clock limit; the blocking script may finish \
-                         detached, its result is discarded)",
+                         (wall-clock limit; pending inner calls are cancelled)",
                         script_timeout.as_secs()
                     )));
                 }
@@ -421,8 +461,8 @@ impl Tool for CodeModeExecuteTool {
 }
 
 /// Register both Cloudflare Code Mode tools (`codemode.search` and `codemode.execute`)
-/// into `registry`. Call this *after* other builtin and deferred MCP tools are registered
-/// so the snapshot of `registry` sees the complete catalog.
+/// into `registry`. The tools hold a clone of `registry` that shares the
+/// live tool maps, so tools registered afterwards stay visible (TOOLS-16).
 pub fn register_codemode_tools(registry: &mut ToolRegistry) {
     let shared = Arc::new(registry.clone());
     registry.register(Arc::new(CodeModeSearchTool::new(Arc::clone(&shared))));
@@ -431,7 +471,7 @@ pub fn register_codemode_tools(registry: &mut ToolRegistry) {
 
 /// Register both Code Mode tools with `gate` wired into
 /// `codemode.execute` (the core's real inner-call policy). Same
-/// snapshot caveat as [`register_codemode_tools`].
+/// live-shared registry behaviour as [`register_codemode_tools`].
 pub fn register_codemode_tools_with_gate(registry: &mut ToolRegistry, gate: Arc<dyn CallGate>) {
     let shared = Arc::new(registry.clone());
     registry.register(Arc::new(CodeModeSearchTool::new(Arc::clone(&shared))));
@@ -732,6 +772,92 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "timeout must bound the call, took {:?}",
             started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn codemode_sees_tools_registered_after_codemode_creation() {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(ReadFileTool));
+        register_codemode_tools(&mut reg);
+        // Eager MCP-style registration AFTER the codemode tools were
+        // built (TOOLS-16): the catalog snapshot must see it.
+        reg.try_register(Arc::new(WriteFileTool))
+            .expect("later eager registration");
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-later".into(),
+        };
+        let out = reg
+            .dispatch(
+                &ctx,
+                &ToolCall {
+                    id: "later-1".into(),
+                    name: "codemode.search".into(),
+                    arguments: serde_json::json!({"code": r#"schema("fs.write")"#}),
+                },
+            )
+            .await
+            .expect("search ok");
+        assert_eq!(out.content["result"]["name"], serde_json::json!("fs.write"));
+    }
+
+    struct CountingSlowTool {
+        count: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for CountingSlowTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "test.countslow".to_owned(),
+                description: "counts then sleeps".to_owned(),
+                parameters: serde_json::json!({}),
+                requires_approval: false,
+                mutates: false,
+            }
+        }
+        async fn run(
+            &self,
+            _ctx: &ToolContext,
+            _arguments: serde_json::Value,
+        ) -> Result<ToolOutput> {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            Ok(ToolOutput::ok(serde_json::json!("done")))
+        }
+    }
+
+    #[tokio::test]
+    async fn codemode_timeout_cancels_detached_script_inner_calls() {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(CountingSlowTool {
+            count: Arc::clone(&count),
+        }));
+        let shared = Arc::new(reg.clone());
+        reg.register(Arc::new(
+            CodeModeExecuteTool::new(shared).with_timeout(Duration::from_millis(300)),
+        ));
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-cancel".into(),
+        };
+        let err = exec_code(
+            &reg,
+            &ctx,
+            r#"for i in 0..12 { invoke("test.countslow", #{}); }"#,
+        )
+        .await
+        .expect_err("loop of slow calls must hit the wall-clock timeout");
+        assert!(err.to_string().contains("timed out"), "got: {err}");
+        let at_timeout = count.load(Ordering::SeqCst);
+        assert!(at_timeout >= 1, "script must have started calls");
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            at_timeout,
+            "detached script must not keep invoking tools after the timeout"
         );
     }
 }

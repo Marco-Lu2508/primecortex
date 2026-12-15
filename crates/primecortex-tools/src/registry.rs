@@ -95,6 +95,13 @@ impl ToolCapabilities {
             || name.starts_with("browser.")
             || name.starts_with("mcp.")
             || name.starts_with("a2a.")
+            // Paid media families send billable requests with operator
+            // credentials (TOOLS-9); `image.read` stays local.
+            || name.starts_with("video.")
+            || name.starts_with("music.")
+            || name.starts_with("vision.")
+            || name.starts_with("voice.")
+            || matches!(name, "image.generate" | "image.edit")
             || matches!(
                 name,
                 "shell.run"
@@ -209,9 +216,15 @@ struct DeferredLayer {
 
 /// All tools the agent may call, keyed by name, with an optional dynamic
 /// lazy/deferred layer that hides unactivated tool schemas & names from the model.
+///
+/// Both layers are interior-shared (`Arc` + `RwLock`): cloning the
+/// registry (Code Mode holds a clone) shares the live maps, so tools
+/// registered into the original afterwards — eager MCP tools via
+/// `try_register` — are visible through every clone instead of being
+/// frozen out by a snapshot taken at clone time (TOOLS-16).
 #[derive(Clone, Default)]
 pub struct ToolRegistry {
-    tools: HashMap<String, Arc<dyn Tool>>,
+    tools: Arc<RwLock<HashMap<String, Arc<dyn Tool>>>>,
     deferred: Arc<RwLock<DeferredLayer>>,
 }
 
@@ -222,9 +235,17 @@ impl ToolRegistry {
         Self::default()
     }
 
+    fn tools_read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, Arc<dyn Tool>>> {
+        self.tools.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn tools_write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, Arc<dyn Tool>>> {
+        self.tools.write().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Register an eagerly visible tool (later registration replaces an earlier one).
     pub fn register(&mut self, tool: Arc<dyn Tool>) {
-        self.tools.insert(tool.definition().name, tool);
+        self.tools_write().insert(tool.definition().name, tool);
     }
 
     /// Register an eagerly visible tool, failing on a name collision
@@ -233,12 +254,13 @@ impl ToolRegistry {
     /// replacement is the point (host wrappers).
     pub fn try_register(&mut self, tool: Arc<dyn Tool>) -> Result<()> {
         let name = tool.definition().name;
-        if self.tools.contains_key(&name) {
+        let mut guard = self.tools_write();
+        if guard.contains_key(&name) {
             return Err(PrimeCortexError::InvalidInput(format!(
                 "tool registry: a tool named `{name}` is already registered (refusing silent replace)"
             )));
         }
-        self.tools.insert(name, tool);
+        guard.insert(name, tool);
         Ok(())
     }
 
@@ -265,7 +287,7 @@ impl ToolRegistry {
     pub fn try_register_deferred_shared(&self, tool: Arc<dyn Tool>) -> Result<()> {
         let name = tool.definition().name;
         let mut guard = self.deferred.write().unwrap_or_else(|e| e.into_inner());
-        if guard.tools.contains_key(&name) || self.tools.contains_key(&name) {
+        if guard.tools.contains_key(&name) || self.tools_read().contains_key(&name) {
             return Err(PrimeCortexError::InvalidInput(format!(
                 "tool registry: a tool named `{name}` is already registered (refusing silent replace)"
             )));
@@ -292,7 +314,7 @@ impl ToolRegistry {
     /// keeping `name` as the advertised name (definitions stay stable;
     /// used by the ACP host-fs delegation wrapper).
     pub fn register_replacing(&mut self, name: &str, tool: Arc<dyn Tool>) {
-        self.tools.insert(name.to_owned(), tool);
+        self.tools_write().insert(name.to_owned(), tool);
     }
 
     /// Definitions currently advertised to the provider (active + activated deferred),
@@ -301,7 +323,7 @@ impl ToolRegistry {
     #[must_use]
     pub fn definitions(&self) -> Vec<ToolDefinition> {
         let mut by_name: HashMap<String, ToolDefinition> = self
-            .tools
+            .tools_read()
             .values()
             .filter(|t| !t.is_hidden_deferred())
             .map(|t| {
@@ -325,7 +347,7 @@ impl ToolRegistry {
     /// True if any registered tool is already a deferred proxy.
     #[must_use]
     pub fn has_deferred_proxies(&self) -> bool {
-        self.tools.values().any(|t| t.is_deferred_proxy())
+        self.tools_read().values().any(|t| t.is_deferred_proxy())
     }
 
     /// Full catalog definitions (active + ALL deferred tools, even unactivated ones).
@@ -334,7 +356,7 @@ impl ToolRegistry {
     #[must_use]
     pub fn all_catalog_definitions(&self) -> Vec<ToolDefinition> {
         let mut by_name: HashMap<String, ToolDefinition> = self
-            .tools
+            .tools_read()
             .values()
             .map(|t| {
                 let d = t.definition();
@@ -377,7 +399,7 @@ impl ToolRegistry {
             }
         };
         let proxies = self
-            .tools
+            .tools_read()
             .values()
             .filter(|t| t.is_hidden_deferred())
             .count();
@@ -416,7 +438,7 @@ impl ToolRegistry {
         }
         let mut hidden_proxies = 0usize;
         let mut seen_stores = std::collections::HashSet::new();
-        for tool in self.tools.values() {
+        for tool in self.tools_read().values() {
             if tool.is_hidden_deferred() {
                 hidden_proxies += 1;
             }
@@ -475,7 +497,7 @@ impl ToolRegistry {
     /// The registered tool under `name`, if visible (eager or activated deferred).
     #[must_use]
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        if let Some(t) = self.tools.get(name) {
+        if let Some(t) = self.tools_read().get(name) {
             return Some(Arc::clone(t));
         }
         if let Ok(guard) = self.deferred.read()
@@ -490,7 +512,7 @@ impl ToolRegistry {
     /// Look up any tool in the catalog (including unactivated deferred tools, for Code Mode).
     #[must_use]
     pub fn get_any(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        if let Some(t) = self.tools.get(name) {
+        if let Some(t) = self.tools_read().get(name) {
             return Some(Arc::clone(t));
         }
         if let Ok(guard) = self.deferred.read()
@@ -676,6 +698,27 @@ mod tests {
     }
 
     #[test]
+    fn capabilities_classify_paid_media_families_as_egress() {
+        let caps =
+            |name: &str| ToolCapabilities::derive_from_definition(&def_named(name, true, true));
+        for name in [
+            "video.generate",
+            "video.edit",
+            "video.extend",
+            "video.upscale",
+            "music.generate",
+            "image.generate",
+            "image.edit",
+            "vision.analyze",
+            "voice.synthesize",
+        ] {
+            assert!(caps(name).egress, "{name} must classify as egress");
+        }
+        // Local image header inspection stays non-egress.
+        assert!(!caps("image.read").egress);
+    }
+
+    #[test]
     fn registry_capabilities_look_up_visible_tools_only() {
         let mut reg = ToolRegistry::new();
         reg.register(Arc::new(ReadFileTool));
@@ -688,5 +731,17 @@ mod tests {
             })
         );
         assert_eq!(reg.capabilities("nope"), None);
+    }
+
+    #[test]
+    fn cloned_registry_shares_later_registrations() {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(ReadFileTool));
+        let shared = reg.clone();
+        reg.register(Arc::new(WriteFileTool));
+        assert!(
+            shared.get("fs.write").is_some(),
+            "a clone must see tools registered into the original afterwards"
+        );
     }
 }
