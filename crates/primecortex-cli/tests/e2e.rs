@@ -45,6 +45,7 @@ fn temp_data(tag: &str) -> PathBuf {
 fn prime_cmd(data: &Path) -> Command {
     let mut cmd = Command::new(bin());
     cmd.env_remove("PRIMECORTEX_API_KEY")
+        .env_remove("PRIMECORTEX_MODEL")
         .env("PRIMECORTEX_DATA_DIR", data)
         .env("XDG_DATA_HOME", data.join("xdg"))
         .current_dir(data)
