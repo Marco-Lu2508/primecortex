@@ -22,8 +22,18 @@ pub struct RetryConfig {
     pub max_delay: Duration,
     /// Jitter fraction in `[0.0, 1.0]`: delay *= `1 ± fraction * rand`.
     pub jitter: f64,
-    /// Per-request timeout applied to each attempt (`None` = no timeout).
+    /// Timeout for receiving response headers on each attempt
+    /// (`None` = no timeout). This is NOT a total-body timeout: once
+    /// a streamed response starts, the per-chunk
+    /// [`RetryConfig::idle_timeout`] governs instead, so a long
+    /// generation that keeps producing bytes is never cut off by
+    /// this value (D5).
     pub request_timeout: Option<Duration>,
+    /// TCP/TLS connect timeout for [`super::http_client::http_client`].
+    pub connect_timeout: Duration,
+    /// Maximum gap between response body chunks before the stream
+    /// fails with a timeout error (default 120 s, D5 item 2).
+    pub idle_timeout: Duration,
 }
 
 impl Default for RetryConfig {
@@ -34,6 +44,8 @@ impl Default for RetryConfig {
             max_delay: Duration::from_secs(10),
             jitter: 0.25,
             request_timeout: Some(Duration::from_secs(120)),
+            connect_timeout: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(120),
         }
     }
 }
@@ -49,6 +61,20 @@ impl RetryConfig {
         let frac = self.jitter.clamp(0.0, 1.0);
         let jittered = capped * (1.0 + frac * (2.0 * rand01.clamp(0.0, 1.0) - 1.0));
         Duration::from_secs_f64(jittered.max(0.0))
+    }
+
+    /// Delay before attempt `attempt + 1`, honouring a server-sent
+    /// `Retry-After` as a MINIMUM: the returned delay is
+    /// `max(backoff, retry_after)` when a hint is present (D6).
+    #[must_use]
+    pub fn delay_for_with_retry_after(
+        &self,
+        attempt: u32,
+        rand01: f64,
+        retry_after: Option<Duration>,
+    ) -> Duration {
+        let backoff = self.delay_for(attempt, rand01);
+        retry_after.map_or(backoff, |hint| backoff.max(hint))
     }
 
     /// Whether another attempt is allowed after `attempt` (0-based) failed.
@@ -202,6 +228,7 @@ mod tests {
             max_delay: Duration::from_secs(10),
             jitter: 0.25,
             request_timeout: None,
+            ..RetryConfig::default()
         }
     }
 
