@@ -22,7 +22,10 @@ use crate::trace::TraceRecorder;
 use primecortex_core::Agent;
 use primecortex_core::AgentConfig;
 use primecortex_provider::Provider;
-use primecortex_tools::{HarnessProfile as ToolsProfile, ToolContext, profiled_registry};
+use primecortex_tools::{
+    HarnessProfile as ToolsProfile, PrivateOriginAllowlist, ToolContext,
+    clear_browser_private_allowlist, profiled_registry, set_browser_private_allowlist,
+};
 use primecortex_types::{ContentPart, Message};
 use std::path::Path;
 use std::sync::Arc;
@@ -233,6 +236,24 @@ async fn run_one(
         let page = first_html_rel(&task.site_path).unwrap_or_else(|| "index.html".to_owned());
         prompt = prompt.replace("__BENCH_URL__", &srv.url_for(&page));
     }
+    // Browser tasks: allowlist exactly this fixture server's
+    // origin for this run's tool session (in-process API keyed by
+    // session id — never process-global env, so parallel runs
+    // cannot leak origins into each other). The origin is stamped
+    // into the row note as `browser_allow=<origin>`.
+    let session_id = format!("harness-bench-{}", task.id);
+    let mut browser_allow_note: Option<String> = None;
+    let mut browser_allow_error: Option<String> = None;
+    if let Some(srv) = &server {
+        let origin = srv.origin();
+        match PrivateOriginAllowlist::from_origin(&origin) {
+            Ok(list) => {
+                set_browser_private_allowlist(&session_id, Arc::new(list));
+                browser_allow_note = Some(format!("browser_allow={origin}"));
+            }
+            Err(e) => browser_allow_error = Some(format!("browser allowlist unavailable: {e}")),
+        }
+    }
     let cfg = AgentConfig {
         checkpoints: false,
         profile: ToolsProfile::Rich,
@@ -258,7 +279,7 @@ async fn run_one(
     };
     let ctx = ToolContext {
         cwd: root.to_string_lossy().into_owned(),
-        session_id: format!("harness-bench-{}", task.id),
+        session_id: session_id.clone(),
     };
     let mut history: Vec<Message> = Vec::new();
     let outcome = tokio::time::timeout(
@@ -267,6 +288,7 @@ async fn run_one(
     )
     .await;
     let records = recorder.finish();
+    clear_browser_private_allowlist(&session_id);
     row.input_tokens = sum_tokens(records.iter().map(|r| r.input_tokens));
     row.output_tokens = sum_tokens(records.iter().map(|r| r.output_tokens));
     let mut note_parts: Vec<String> = Vec::new();
@@ -320,6 +342,12 @@ async fn run_one(
     if history_has_headless_denial(&history) {
         note_parts
             .push("approval denied: no interactive approver in this run (headless)".to_owned());
+    }
+    if let Some(note) = browser_allow_note {
+        note_parts.push(note);
+    }
+    if let Some(err) = browser_allow_error {
+        note_parts.push(err);
     }
     note_parts.push(approval_note(opts));
     if !note_parts.is_empty() {

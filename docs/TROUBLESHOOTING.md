@@ -63,3 +63,40 @@ at most 35 characters); anything else is ignored and resolution
 falls through to the next source, ending at `en-US`. The
 `Accept-Language` list is `<tag>,<primary>;q=0.9,en-US;q=0.8,en;q=0.7`
 with duplicates removed — for `en-US` that is `en-US,en;q=0.9`.
+
+## Browser refuses a local development server
+
+Symptom: `browser.open`, `browser.cua`, or `browser.fetch` refuses
+`http://localhost:3000` (or a loopback/LAN address) with an SSRF
+guard error. That refusal is the default policy: the browser
+tools may not reach private or loopback targets, because a
+prompt-injected page could otherwise steer the browser at
+internal services.
+
+When the target is *your own* dev server or fixture server, opt
+in to the exact origin explicitly:
+
+```sh
+PRIMECORTEX_BROWSER_ALLOW_ORIGINS=http://localhost:3000 primecortex …
+```
+
+Multiple origins are comma-separated. The rules are exact on
+purpose:
+
+- Origins are `scheme://host:port` (http/https only; the default
+  port may be omitted). No wildcards, no paths, no public hosts:
+  the host must be exactly `localhost` or a literal
+  loopback/private IP. Malformed entries are rejected with an
+  error naming the entry.
+- Matching is exact after case/default-port normalisation:
+  listing `http://127.0.0.1:3000` does **not** allow
+  `http://localhost:3000`, another port, or the `https` scheme —
+  list each origin you mean.
+- The allowlist applies consistently at the start-URL guard, to
+  every request inside the renderer (redirects and subresources
+  included), and at the filtering proxy, so a redirect from an
+  allowlisted origin to a different private origin stays blocked.
+- With the variable unset (the default), nothing changes: private
+  and loopback targets stay refused. The opt-in exists so an
+  operator can point the agent at their own local server without
+  weakening the guard for everything else.

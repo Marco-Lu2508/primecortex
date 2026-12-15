@@ -67,6 +67,13 @@ impl FixtureServer {
         )
     }
 
+    /// Exact server origin (`http://127.0.0.1:<port>`, no path) —
+    /// the value browser bank tasks allowlist for this run.
+    #[must_use]
+    pub fn origin(&self) -> String {
+        format!("http://127.0.0.1:{}", self.addr.port())
+    }
+
     /// Stop the accept loop and join its thread.
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::SeqCst);
