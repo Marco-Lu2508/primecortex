@@ -528,6 +528,13 @@ fn closed_segment_mapped_read_detects_corruption() {
         }
     }
     assert!(corruptions >= 1, "mapped CRC detected no corruption");
+    // The batch scan path reports the same corruption instead of
+    // returning a partial/wrong row set.
+    let scanned = db.scan_prefix("t", b"k");
+    assert!(
+        matches!(scanned, Err(Error::Corruption { .. })),
+        "scan must surface corruption, got {scanned:?}"
+    );
     cleanup(&dir);
 }
 

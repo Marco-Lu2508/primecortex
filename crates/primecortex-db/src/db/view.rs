@@ -67,21 +67,24 @@ impl<'a> ReadView<'a> {
         let Some(tid) = self.table_id(table) else {
             return Ok(Vec::new());
         };
-        let mut out = Vec::new();
+        let mut rows: Vec<(&Vec<u8>, &ValueRef)> = Vec::new();
         if let Some(map) = self.inner.state.data.get(&tid) {
             let range: Box<dyn Iterator<Item = (&Vec<u8>, &ValueRef)>> = if end.is_empty() {
                 Box::new(map.range::<[u8], _>((Bound::Included(start), Bound::Unbounded)))
             } else {
                 Box::new(map.range::<[u8], _>((Bound::Included(start), Bound::Excluded(end))))
             };
-            for (key, value_ref) in range {
-                out.push((
-                    key.clone(),
-                    self.shared.materialize_ref(&self.inner.state, value_ref)?,
-                ));
-            }
+            rows.extend(range);
         }
-        Ok(out)
+        let refs: Vec<&ValueRef> = rows.iter().map(|&(_, v)| v).collect();
+        let values = self
+            .shared
+            .materialize_refs_batch(&self.inner.state, &refs)?;
+        Ok(rows
+            .into_iter()
+            .map(|(k, _)| k.clone())
+            .zip(values)
+            .collect())
     }
 
     /// Number of keys with `prefix` (values are not read).
@@ -183,7 +186,7 @@ impl<'a> ReadView<'a> {
     }
 
     fn scan_keys(&self, tid: u64, prefix: &[u8], reverse: bool) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let mut out = Vec::new();
+        let mut rows: Vec<(&Vec<u8>, &ValueRef)> = Vec::new();
         if let Some(map) = self.inner.state.data.get(&tid) {
             for (key, value_ref) in
                 map.range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
@@ -191,14 +194,20 @@ impl<'a> ReadView<'a> {
                 if !key.starts_with(prefix) {
                     break;
                 }
-                out.push((
-                    key.clone(),
-                    self.shared.materialize_ref(&self.inner.state, value_ref)?,
-                ));
+                rows.push((key, value_ref));
             }
-            if reverse {
-                out.reverse();
-            }
+        }
+        let refs: Vec<&ValueRef> = rows.iter().map(|&(_, v)| v).collect();
+        let values = self
+            .shared
+            .materialize_refs_batch(&self.inner.state, &refs)?;
+        let mut out: Vec<(Vec<u8>, Vec<u8>)> = rows
+            .into_iter()
+            .map(|(k, _)| k.clone())
+            .zip(values)
+            .collect();
+        if reverse {
+            out.reverse();
         }
         Ok(out)
     }

@@ -30,7 +30,7 @@ fn copy_mapped(map: &memmap2::Mmap, segment_name: &str, offset: u64, len: u64) -
 /// Verify one frame's header-inclusive CRC32C over `frame`
 /// (magic, length, CRC), mapping every mismatch to corruption at
 /// `frame_offset`.
-fn verify_frame_bytes(
+pub(crate) fn verify_frame_bytes(
     frame: &[u8],
     segment_name: &str,
     frame_offset: u64,
@@ -253,14 +253,12 @@ impl DbShared {
         state: &State,
         table_id: u64,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let mut out = Vec::new();
-        if let Some(map) = state.data.get(&table_id) {
-            for (key, value_ref) in map {
-                let value = self.materialize_ref(state, value_ref)?;
-                out.push((key.clone(), value));
-            }
-        }
-        Ok(out)
+        let Some(map) = state.data.get(&table_id) else {
+            return Ok(Vec::new());
+        };
+        let refs: Vec<&ValueRef> = map.values().collect();
+        let values = self.materialize_refs_batch(state, &refs)?;
+        Ok(map.keys().cloned().zip(values).collect())
     }
 }
 
@@ -290,13 +288,21 @@ impl Db {
     where
         F: Fn(&ReadView<'_>) -> Result<T>,
     {
-        match self.read(|r| f(r)) {
-            Err(e) if crate::db::catch_up::is_stale_generation_error(&e) => {
-                self.shared.force_catch_up()?;
-                self.read(|r| f(r))
+        // A few stale-generation cycles: under a peer compacting in
+        // a tight loop, one force-catch-up can itself land on a
+        // just-swapped generation, so retry the pair a bounded
+        // number of times before surfacing the error.
+        let mut result = self.read(|r| f(r));
+        for _ in 0..3 {
+            match result {
+                Err(e) if crate::db::catch_up::is_stale_generation_error(&e) => {
+                    self.shared.force_catch_up()?;
+                    result = self.read(|r| f(r));
+                }
+                other => return other,
             }
-            other => other,
         }
+        result
     }
 
     /// Fetch one raw value (catch-up per options).

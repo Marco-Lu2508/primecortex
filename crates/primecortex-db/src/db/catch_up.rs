@@ -67,7 +67,12 @@ pub(crate) fn catch_up_inner(
 ) -> Result<()> {
     group.catch_up_deferred = false;
     let mut result = catch_up_inner_once(shared, inner, group);
-    for _ in 0..3 {
+    // Bounded retries: a reload can race a peer compaction swap
+    // (its segment files unlinked mid-scan). Each retry loads the
+    // newest manifest, so a few attempts span the swap instant;
+    // eight attempts additionally cover a peer compacting in a
+    // tight loop (reloads landing in successive generations).
+    for _ in 0..8 {
         match result {
             Ok(()) => {
                 if group.file_held && !group.catch_up_deferred {
@@ -290,7 +295,12 @@ fn apply_peer_frame(
 /// Full state reload after a peer generation change, with maintainer
 /// rebuilds. Only runs when no local generation is in flight.
 fn reload(shared: &DbShared, inner: &mut DbInner, group: &mut GroupInner) -> Result<()> {
-    let outcome = crate::recovery::load(&shared.dir, &shared.options, false)?;
+    // Bound the replay scan by the verified published head so a
+    // reload racing peer compactions stays fast (see load_bounded).
+    let head = shared
+        .seq_full_snapshot()
+        .map(|(_, _, seg, len)| (seg as usize, len));
+    let outcome = crate::recovery::load_bounded(&shared.dir, &shared.options, false, head)?;
     let restore_head = if outcome.snapshot_size > 0 {
         Some(outcome.state.last_txid)
     } else {

@@ -129,6 +129,32 @@ fn segment_bad_before(dir: &Path, name: &str, upto: u64) -> bool {
 
 /// Load and replay the database in `dir`, creating it when absent.
 pub fn load(dir: &Path, options: &Options, cleanup_orphans: bool) -> Result<LoadOutcome> {
+    load_inner(dir, options, cleanup_orphans, None)
+}
+
+/// Like [`load`], but when the manifest's last segment is the
+/// `head` segment (index, logical length — the COMMITSEQ-published
+/// applied head), its replay scan stops at that length. Catch-up
+/// reloads pass the verified published head so a reload racing
+/// peer compactions does not zero-scan a preallocated tail (63 MiB
+/// of zeroes at the default segment size) on every attempt;
+/// `Db::open` passes no bound and scans to the classified logical
+/// end. Only the last segment is bounded (see `load_inner`).
+pub(crate) fn load_bounded(
+    dir: &Path,
+    options: &Options,
+    cleanup_orphans: bool,
+    head: Option<(usize, u64)>,
+) -> Result<LoadOutcome> {
+    load_inner(dir, options, cleanup_orphans, head)
+}
+
+fn load_inner(
+    dir: &Path,
+    options: &Options,
+    cleanup_orphans: bool,
+    head: Option<(usize, u64)>,
+) -> Result<LoadOutcome> {
     std::fs::create_dir_all(dir)?;
     let mut repaired_bytes: u64 = 0;
     let hook = options.io_hook.as_deref();
@@ -271,6 +297,16 @@ pub fn load(dir: &Path, options: &Options, cleanup_orphans: bool) -> Result<Load
         } else {
             None
         };
+        // Bound the published-head segment's scan (see load_bounded);
+        // ignore a bound that ends before the replay start (stale
+        // publish vs a newer snapshot) and scan unbounded instead.
+        // Only the last segment is ever bounded: a stale bound from
+        // a previous generation can only shorten this replay to the
+        // bound, and the next catch-up rescans the remainder of the
+        // last segment — bounding a middle segment could skip
+        // frames permanently.
+        let upto =
+            head.and_then(|(seg, len)| (seg == idx && is_last && len >= from).then_some(len));
         drop_from = replay_scanned(
             &mut state,
             &mut repaired_bytes,
@@ -279,6 +315,7 @@ pub fn load(dir: &Path, options: &Options, cleanup_orphans: bool) -> Result<Load
             idx,
             is_last,
             from,
+            upto,
             options,
             tail_arg,
         )?;

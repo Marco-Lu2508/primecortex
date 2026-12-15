@@ -11,6 +11,7 @@ pub mod apply;
 pub mod catch_up;
 pub mod commit;
 pub mod read;
+pub mod read_batch;
 pub mod rotate;
 pub mod seqfile;
 pub mod tx;
