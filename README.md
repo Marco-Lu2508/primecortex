@@ -110,7 +110,7 @@ Under `--profile smart` (default for TUI), heavy tools are deferred behind `tool
 ### 3. Memory, Skills & Eval-Driven Learning
 
 - **Durable Memory (`primecortex.memory.db`)**: SQLite + FTS5 hybrid recall (BM25, recency decay, confidence reinforcement, contradiction decay, optional `--vector` embeddings) plus a 1-hop knowledge graph (`supports`, `contradicts`, `supersedes`, `derived_from`, `extends`).
-- **Skills (`skills/<name>/SKILL.md`)**: progressive disclosure into system prompts, candidate extraction (`skills extract`), and eval-gated promotion (`skills promote --run <eval-run-id>` from a recorded `primecortex eval` run, threshold >= 0.7; a manual `--score` only promotes as active-unverified via `--force-unverified`).
+- **Skills (`skills/<name>/SKILL.md`)**: progressive disclosure into system prompts, candidate extraction (`skills extract`), and eval-gated promotion (`skills promote --run <eval-run-id>` only from a recorded **live** `primecortex eval bench --skill <name>` run bound to that skill's current `SKILL.md` bytes — arm B (only this skill) >= 0.7 and strictly above arm A (no skills); contract, unbound, other-skill and stale-bytes runs refuse by name, and a manual `--score` only promotes as active-unverified via `--force-unverified`).
 - **Learning Loop** (opt-in, off by default): Reflexion episodic reflections (verified signals only), ExpeL experience pool + insights, ACE evolving playbook, and structured profile-fact extraction — enable with `--learning`, `PRIMECORTEX_LEARNING=1`, or config `learning = true`; inspect with `primecortex learning report` / `doctor`.
 
 ### 4. Multi-Agent Teams, Cron, Webhooks & Gateways

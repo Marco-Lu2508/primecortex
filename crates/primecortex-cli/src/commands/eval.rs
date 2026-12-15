@@ -136,6 +136,9 @@ pub(crate) async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
     let mut include_held_out = false;
     let mut json = false;
     let mut profile_name = "rich".to_owned();
+    // Skill bench (G2): `--skill NAME` runs the bound A/B producer
+    // instead of the plain rig (see `cmd_eval_bench_skill`).
+    let mut skill_name: Option<String> = None;
     // Pilot flags (pc20): peeled like the bench flags above; invalid
     // numeric values exit 2 here, before any run starts.
     let mut pilot = false;
@@ -154,6 +157,16 @@ pub(crate) async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
         match args[i].as_str() {
             "--held-out" => include_held_out = true,
             "--json" => json = true,
+            "--skill" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => skill_name = Some(v.clone()),
+                    None => {
+                        eprintln!("invalid --skill (expected a skill name)");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--pilot" => pilot = true,
             "--screen" => {
                 // Screening runs on the pilot flag surface; it
@@ -246,6 +259,8 @@ pub(crate) async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
             other => {
                 if let Some(v) = other.strip_prefix("--profile=") {
                     profile_name = v.to_owned();
+                } else if let Some(v) = other.strip_prefix("--skill=") {
+                    skill_name = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--pilot-tasks=") {
                     match v.parse::<usize>() {
                         Ok(parsed) => pilot_tasks = parsed,
@@ -292,6 +307,10 @@ pub(crate) async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
         eprintln!("unknown --profile {profile_name:?} (expected rich|minimal|bash-only)");
         std::process::exit(2);
     };
+    if pilot && skill_name.is_some() {
+        eprintln!("--skill cannot be combined with --pilot (skill bench is its own A/B producer)");
+        std::process::exit(2);
+    }
     if pilot {
         let flags = parse_flags(&rest)?;
         let pilot_opts = PilotCliOpts {
@@ -310,6 +329,9 @@ pub(crate) async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
         return cmd_eval_bench_pilot(flags, &profile_name, json, pilot_opts).await;
     }
     let flags = parse_flags(&rest)?;
+    if let Some(skill) = skill_name {
+        return cmd_eval_bench_skill(flags, profile, include_held_out, skill).await;
+    }
     let dir = data_dir(&flags);
     // Base provider is the deterministic fake; scenarios carrying a
     // fake script override it per run inside the rig. Either way this

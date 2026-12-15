@@ -22,7 +22,13 @@ Hermes Agent, Prime Agent, Claude Code, Codex and pi can do — and learn better
 - **Eval-driven learning:** a skill, prompt or memory-promotion change ships
   only with a measured eval win from a recorded eval run (see
   `crates/primecortex-eval`; contract/fake-provider scenarios measure
-  harness mechanics only and are labelled `contract`). "Not
+  harness mechanics only and are labelled `contract`). Skill promotion
+  (`skills promote --run`) additionally requires a **live** run
+  **bound to that skill's current `SKILL.md` bytes** (name + SHA-256,
+  produced by `eval bench --skill NAME`) whose arm B (only this
+  skill) is at/above the promotion threshold and strictly above
+  arm A (no skills); `--force-unverified` is the only bypass and
+  writes `unverified: true`. "Not
   supported" is returned as `Unsupported` — never faked.
 - Dependencies: check the latest version on crates.io first, pin deliberately
   with a one-line reason comment in `[workspace.dependencies]`, name it in the

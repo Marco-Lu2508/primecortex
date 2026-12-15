@@ -113,11 +113,32 @@ pub(crate) async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
                 eprintln!("{e}");
                 std::process::exit(2);
             }
-            // Evidence resolution (T9/E14): recorded run wins; manual
-            // score only behind --force-unverified.
-            let (score, verified_run): (f32, Option<String>) = if let Some(run_id) = &eval_run_id {
+            // Evidence resolution (T9/E14, G2): a recorded run is
+            // promotion evidence only when it is a LIVE run BOUND to
+            // this skill's current SKILL.md bytes with a winning
+            // arm B (`check_skill_promotion`, enforced below once
+            // the skill file is located). Contract runs, unbound
+            // runs, runs for another skill and stale-byte runs are
+            // refused by name. `--force-unverified` is the only
+            // bypass: it skips that evidence check (score still
+            // comes from the record / `--score`) and the skill is
+            // written `unverified: true`. A manual `--score` alone
+            // NEVER promotes verified.
+            let mut bound_record: Option<primecortex_eval::EvalRunRecord> = None;
+            let (mut score, verified_run): (f32, Option<String>) = if let Some(run_id) =
+                &eval_run_id
+            {
                 match primecortex_eval::load_eval_run(&dir, run_id) {
-                    Ok(record) => (record.mean, Some(run_id.clone())),
+                    Ok(record) => {
+                        let evidence_score =
+                            record.skill.as_ref().map_or(record.mean, |b| b.arm_b_mean);
+                        bound_record = Some(record);
+                        if force_unverified {
+                            (evidence_score, None)
+                        } else {
+                            (evidence_score, Some(run_id.clone()))
+                        }
+                    }
                     Err(e) => {
                         eprintln!("promotion refused: {e}");
                         eprintln!(
@@ -158,6 +179,42 @@ pub(crate) async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
                 eprintln!("skill {name:?} not found under {}", root.display());
                 std::process::exit(1);
             };
+            // G2 evidence gate (verified path only; the
+            // --force-unverified bypass already routed to None
+            // above): the run must be live, bound to this skill's
+            // current SKILL.md bytes, with arm B >= threshold and
+            // strictly above arm A. Refusals name the reason and
+            // exit non-zero before anything is written.
+            if let Some(run_id) = &verified_run {
+                let Some(record) = &bound_record else {
+                    eprintln!("promotion refused: eval run {run_id:?} could not be loaded");
+                    std::process::exit(2);
+                };
+                let Some(skill_file) = reg.file_path(&name) else {
+                    eprintln!(
+                        "promotion refused: skill {name:?} has no backing SKILL.md file \
+                         to hash against eval run {run_id:?}"
+                    );
+                    std::process::exit(2);
+                };
+                let current_sha = match std::fs::read(&skill_file) {
+                    Ok(bytes) => primecortex_eval::skill_sha256(&bytes),
+                    Err(e) => {
+                        eprintln!(
+                            "promotion refused: cannot read current SKILL.md {} ({e})",
+                            skill_file.display()
+                        );
+                        std::process::exit(2);
+                    }
+                };
+                match primecortex_eval::check_skill_promotion(record, &name, &current_sha) {
+                    Ok(arm_b) => score = arm_b,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(2);
+                    }
+                }
+            }
             // Audit gate: a skill with high-severity prose-malware
             // findings (front-matter or body) is not promoted on a
             // claimed score alone — `--force` overrides explicitly.
@@ -215,7 +272,7 @@ pub(crate) async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
                     println!("promoted {name} to active (score {score:.2}, eval run {run_id})")
                 }
                 None => println!(
-                    "promoted {name} to active-unverified (manual score {score:.2}, --force-unverified)"
+                    "promoted {name} to active-unverified (score {score:.2}, --force-unverified bypass; no verified evidence)"
                 ),
             }
             Ok(())
@@ -318,7 +375,8 @@ pub(crate) async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
             println!("id: {}", skill.name);
             println!("path: {}", path.display());
             println!(
-                "promote with: primecortex skills promote {} --run <eval-run-id> (recorded eval run, >= {:.2}); or --score E --force-unverified for unverified",
+                "promote with: primecortex eval bench --skill {} (live A/B bound to this SKILL.md), then primecortex skills promote {} --run <eval-run-id> (recorded eval run, >= {:.2}); or --score E --force-unverified for unverified",
+                skill.name,
                 skill.name,
                 primecortex_skills::PROMOTION_THRESHOLD
             );

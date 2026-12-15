@@ -446,7 +446,8 @@ fn skills_list_select_promote_round_trip() {
     );
     assert!(stdout(&out).contains("not promoted"));
 
-    // Verified path: record an eval run, promote by --run id.
+    // Verified path (G2): a CONTRACT run never promotes, even at
+    // score 0.9 — contract measures harness mechanics only.
     let scores = std::collections::BTreeMap::from([("text-turn".to_owned(), 0.9_f32)]);
     primecortex_eval::record_eval_run(&data, "run-1", 1_700_000_000, "contract", scores)
         .expect("record eval run");
@@ -454,16 +455,56 @@ fn skills_list_select_promote_round_trip() {
         &data,
         &["skills", "promote", "fix-flaky-tests", "--run", "run-1"],
     );
+    assert!(!out.status.success(), "contract run must refuse promotion");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("contract run"),
+        "refusal names contract: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let on_disk = std::fs::read_to_string(skill_root.join("SKILL.md")).expect("read skill");
+    assert!(
+        on_disk.contains("status: candidate"),
+        "contract refusal keeps candidate: {on_disk}"
+    );
+    // A LIVE run bound to this skill's current SKILL.md bytes, with
+    // arm B above arm A and the threshold, promotes.
+    let skill_bytes = std::fs::read(skill_root.join("SKILL.md")).expect("read skill bytes");
+    let binding = primecortex_eval::SkillBinding {
+        skill_name: "fix-flaky-tests".to_owned(),
+        skill_sha256: primecortex_eval::skill_sha256(&skill_bytes),
+        arm_a_mean: 0.4,
+        arm_b_mean: 0.9,
+        task_count: 1,
+        task_ids: vec!["text-turn".to_owned()],
+    };
+    let scores = std::collections::BTreeMap::from([("text-turn".to_owned(), 0.9_f32)]);
+    primecortex_eval::record_skill_eval_run(
+        &data,
+        "run-live",
+        1_700_000_000,
+        "live",
+        scores,
+        binding,
+    )
+    .expect("record bound live run");
+    let out = run(
+        &data,
+        &["skills", "promote", "fix-flaky-tests", "--run", "run-live"],
+    );
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(stdout(&out).contains("promoted"));
-    assert!(stdout(&out).contains("eval run run-1"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("eval run run-live"),
+        "{}",
+        stdout(&out)
+    );
     let on_disk = std::fs::read_to_string(skill_root.join("SKILL.md")).expect("read skill");
     assert!(on_disk.contains("status: active"), "got: {on_disk}");
-    assert!(on_disk.contains("run-1"), "eval run stamped: {on_disk}");
+    assert!(on_disk.contains("run-live"), "eval run stamped: {on_disk}");
 
     // Now selectable.
     let out = run(
@@ -477,6 +518,208 @@ fn skills_list_select_promote_round_trip() {
         stdout(&out)
     );
 
+    // Edit the skill after the eval run: the recorded hash no
+    // longer matches the current bytes, so re-promoting from the
+    // same run is refused by name.
+    let mut edited = std::fs::read_to_string(skill_root.join("SKILL.md")).expect("read skill");
+    edited.push_str("Edited after the eval run.\n");
+    std::fs::write(skill_root.join("SKILL.md"), edited).expect("edit skill");
+    let out = run(
+        &data,
+        &["skills", "promote", "fix-flaky-tests", "--run", "run-live"],
+    );
+    assert!(!out.status.success(), "stale-bytes run must refuse");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("skill changed since the eval run"),
+        "refusal names the change: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// G2 refusal paths at the CLI: an unbound run, a run bound to
+/// another skill, and a bound contract run all refuse promotion by
+/// name; `--force-unverified` remains the only bypass and writes
+/// `unverified: true`.
+#[test]
+fn skills_promote_refuses_unbound_other_and_contract_bound_runs() {
+    let data = temp_data("promote-refusals");
+    let skill_root = data.join("skills").join("refusal-skill");
+    std::fs::create_dir_all(&skill_root).expect("mkdir skill");
+    std::fs::write(
+        skill_root.join("SKILL.md"),
+        "---\nname: refusal-skill\ndescription: stabilize flaky tests\nwhen_to_use: flaky\nversion: 1\nstatus: candidate\n---\nReproduce races before patching.\n",
+    )
+    .expect("write skill");
+    let sha = primecortex_eval::skill_sha256(
+        &std::fs::read(skill_root.join("SKILL.md")).expect("read skill bytes"),
+    );
+    let binding = |name: &str, hash: &str| primecortex_eval::SkillBinding {
+        skill_name: name.to_owned(),
+        skill_sha256: hash.to_owned(),
+        arm_a_mean: 0.4,
+        arm_b_mean: 0.9,
+        task_count: 1,
+        task_ids: vec!["write-file-content".to_owned()],
+    };
+    let scores = || std::collections::BTreeMap::from([("write-file-content".to_owned(), 0.9_f32)]);
+    // Unbound live run.
+    primecortex_eval::record_eval_run(&data, "unbound-1", 1_700_000_000, "live", scores())
+        .expect("record unbound");
+    // Bound to another skill.
+    primecortex_eval::record_skill_eval_run(
+        &data,
+        "other-1",
+        1_700_000_000,
+        "live",
+        scores(),
+        binding(
+            "other-skill",
+            &primecortex_eval::skill_sha256(b"other skill bytes"),
+        ),
+    )
+    .expect("record other-skill run");
+    // Bound contract run for THIS skill with matching bytes.
+    primecortex_eval::record_skill_eval_run(
+        &data,
+        "contract-1",
+        1_700_000_000,
+        "contract",
+        scores(),
+        binding("refusal-skill", &sha),
+    )
+    .expect("record contract run");
+    for (run_id, needle) in [
+        ("unbound-1", "no skill binding"),
+        ("other-1", "bound to another skill"),
+        ("contract-1", "contract run"),
+    ] {
+        let out = run(
+            &data,
+            &["skills", "promote", "refusal-skill", "--run", run_id],
+        );
+        assert!(!out.status.success(), "run {run_id} must refuse");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(needle),
+            "run {run_id} refusal names {needle:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let on_disk = std::fs::read_to_string(skill_root.join("SKILL.md")).expect("read skill");
+    assert!(
+        on_disk.contains("status: candidate"),
+        "refusals keep candidate: {on_disk}"
+    );
+    // The only bypass: --force-unverified promotes unverified.
+    let out = run(
+        &data,
+        &[
+            "skills",
+            "promote",
+            "refusal-skill",
+            "--run",
+            "contract-1",
+            "--force-unverified",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "force-unverified bypass: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let on_disk = std::fs::read_to_string(skill_root.join("SKILL.md")).expect("read skill");
+    assert!(on_disk.contains("status: active"), "got: {on_disk}");
+    assert!(on_disk.contains("unverified: true"), "got: {on_disk}");
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// `eval bench --fake --skill NAME` records a bound CONTRACT run
+/// (kind from the fake provider slug, never a flag), prints the
+/// A/B summary with the statistics note, and promotion from that
+/// record refuses. A skill applying to no task records nothing.
+#[test]
+fn eval_bench_skill_fake_records_contract_and_promote_refuses() {
+    let data = temp_data("skill-bench-fake");
+    let greeting_root = data.join("skills").join("greeting-helper");
+    std::fs::create_dir_all(&greeting_root).expect("mkdir greeting skill");
+    std::fs::write(
+        greeting_root.join("SKILL.md"),
+        "---\nname: greeting-helper\ndescription: create greeting hello artifact short\nwhen_to_use: greeting, artifact\nversion: 1\nstatus: candidate\n---\nCreate greeting.txt containing a short hello artifact.\n",
+    )
+    .expect("write greeting skill");
+    let out = run(
+        &data,
+        &["eval", "bench", "--skill", "greeting-helper", "--fake"],
+    );
+    assert!(
+        out.status.success(),
+        "fake skill bench: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("skill bench greeting-helper"), "got: {text}");
+    assert!(text.contains("no significance test yet"), "got: {text}");
+    assert!(text.contains("n=1"), "got: {text}");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let run_id = stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("recorded eval run: "))
+        .expect("recorded run id on stderr")
+        .trim()
+        .to_owned();
+    let record = primecortex_eval::load_eval_run(&data, &run_id).expect("load recorded run");
+    assert_eq!(record.provider_mode, "contract", "fake provider → contract");
+    let binding = record.skill.as_ref().expect("bound record");
+    assert_eq!(binding.skill_name, "greeting-helper");
+    assert_eq!(binding.task_ids, vec!["write-file-content".to_owned()]);
+    // Promotion from the contract record refuses by name.
+    let out = run(
+        &data,
+        &["skills", "promote", "greeting-helper", "--run", &run_id],
+    );
+    assert!(!out.status.success(), "contract skill run must refuse");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("contract run"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let on_disk =
+        std::fs::read_to_string(greeting_root.join("SKILL.md")).expect("read greeting skill");
+    assert!(on_disk.contains("status: candidate"), "got: {on_disk}");
+    // No applicable task → nothing recorded, said out loud.
+    let cooking_root = data.join("skills").join("cooking-helper");
+    std::fs::create_dir_all(&cooking_root).expect("mkdir cooking skill");
+    std::fs::write(
+        cooking_root.join("SKILL.md"),
+        "---\nname: cooking-helper\ndescription: bake sourdough bread at home\nwhen_to_use: sourdough, baking\nversion: 1\nstatus: candidate\n---\nKnead the dough.\n",
+    )
+    .expect("write cooking skill");
+    let count_runs = |dir: &Path| {
+        std::fs::read_dir(dir.join("eval-runs"))
+            .map(|rd| rd.count())
+            .unwrap_or(0)
+    };
+    let before = count_runs(&data);
+    let out = run(
+        &data,
+        &["eval", "bench", "--skill", "cooking-helper", "--fake"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout(&out).contains("applies to no bench task"),
+        "got: {}",
+        stdout(&out)
+    );
+    assert_eq!(
+        count_runs(&data),
+        before,
+        "nothing recorded for no-task skill"
+    );
     let _ = std::fs::remove_dir_all(&data);
 }
 

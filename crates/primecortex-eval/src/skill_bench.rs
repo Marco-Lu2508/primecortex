@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use crate::HarnessProfile;
 use crate::bench::{ArtifactBenchOpts, run_artifact_scenarios};
-use crate::recorded::{SkillBinding, skill_sha256};
+use crate::recorded::SkillBinding;
 use crate::scenario::{ArtifactScenario, Split};
 
 /// Provider-mode label for a provider slug: fake/echo wires measure
@@ -105,8 +105,8 @@ fn mean_of(values: &[f32]) -> f32 {
 /// Run the skill A/B over `scenarios` and return the report, or
 /// `None` when the skill applies to no (in-split) task — the caller
 /// records nothing in that case and says so. `skill_sha256` must be
-/// [`skill_sha256`] of the exact `SKILL.md` file bytes for
-/// `skill_name`; `selection_cwd` scopes selection ("applies to").
+/// the recorded module's `skill_sha256` of the exact `SKILL.md` file
+/// bytes for `skill_name`; `selection_cwd` scopes selection.
 pub async fn run_skill_bench(
     provider: Arc<dyn Provider>,
     tools: Arc<ToolRegistry>,

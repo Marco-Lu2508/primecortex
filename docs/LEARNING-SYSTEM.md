@@ -374,6 +374,26 @@ by fake-provider tests only.
   heuristic otherwise (the fake wire maps to the heuristic
   honestly). The candidate is written **inactive**; promotion
   stays eval-gated via `skills promote`. No auto-activation.
+- **Promotion evidence (G2)**: `skills promote <name> --run <id>`
+  accepts only a recorded **live** run **bound to that skill**:
+  the record carries the skill name, the SHA-256 of the exact
+  `SKILL.md` bytes evaluated, arm A (no skills) and arm B (only
+  this skill) means, the task count and task ids — all covered by
+  the record content hash. The producer is
+  `primecortex eval bench --skill <name>`: it selects the bench
+  tasks the registry's own selection picks for this skill (none →
+  nothing recorded, said out loud), runs both arms with the same
+  provider and no rig fake scripts, labels the kind from the
+  provider slug (`fake`/`echo` → `contract`, else `live` — never
+  a flag), and prints n, A and B with "no significance test yet"
+  (statistics are T16). Promotion requires B >= threshold (0.7)
+  AND B strictly above A, and the recorded hash must still match
+  the current `SKILL.md` bytes. Refusals name their reason:
+  contract runs, runs without a skill binding, runs bound to
+  another skill, and "skill changed since the eval run" — each
+  exits non-zero and writes nothing. `--force-unverified` is the
+  only bypass; it still writes `unverified: true`. Old records
+  without a binding still load (and never promote).
 
 ## 5. Generative-agents memory stream
 
