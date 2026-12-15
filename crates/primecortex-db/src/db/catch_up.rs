@@ -381,6 +381,21 @@ fn reload(shared: &DbShared, inner: &mut DbInner, group: &mut GroupInner) -> Res
         };
         maintainer.rebuild(name, Box::new(entries.into_iter()));
     }
+    // Rebuild the notification-observed sets for the new state.
+    inner.observed_tables.clear();
+    inner.observed_names.clear();
+    let def_names: Vec<String> = inner.table_defs.keys().cloned().collect();
+    for name in &def_names {
+        DbShared::refresh_observed(inner, name);
+    }
+    let custom_names: Vec<String> = inner
+        .maintainers
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in &custom_names {
+        DbShared::refresh_observed(inner, name);
+    }
     shared.refresh_stamp(inner);
     Ok(())
 }

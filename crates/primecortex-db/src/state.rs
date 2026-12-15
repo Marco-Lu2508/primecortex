@@ -6,6 +6,7 @@
 //! enough for stats and (later) compaction triggers.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound;
 
 use crate::codec::frame::{HEADER_LEN, Op, OpKind, OpLoc};
 use crate::segment::SegmentMeta;
@@ -285,9 +286,9 @@ impl State {
             OpKind::DeletePrefix => {
                 let keys: Vec<Vec<u8>> = match self.data.get(&op.table_id) {
                     Some(map) => map
-                        .keys()
-                        .filter(|k| k.starts_with(&op.key))
-                        .cloned()
+                        .range::<[u8], _>((Bound::Included(op.key.as_slice()), Bound::Unbounded))
+                        .take_while(|(k, _)| k.starts_with(&op.key))
+                        .map(|(k, _)| k.clone())
                         .collect(),
                     None => Vec::new(),
                 };
@@ -341,7 +342,11 @@ impl State {
             OpKind::DeletePrefix => {
                 let mut removed = Vec::new();
                 if let Some(map) = self.data.get(&table_id) {
-                    for existing in map.keys().filter(|k| k.starts_with(key)) {
+                    for existing in map
+                        .range::<[u8], _>((Bound::Included(key), Bound::Unbounded))
+                        .take_while(|(k, _)| k.starts_with(key))
+                        .map(|(k, _)| k)
+                    {
                         if let Some(value) = self.value_at(dir, table_id, existing)? {
                             removed.push((existing.clone(), value));
                         }
@@ -395,7 +400,11 @@ impl State {
             OpKind::Delete => self.remove_key(table_id, key),
             OpKind::DeletePrefix => {
                 let keys: Vec<Vec<u8>> = match self.data.get(&table_id) {
-                    Some(map) => map.keys().filter(|k| k.starts_with(key)).cloned().collect(),
+                    Some(map) => map
+                        .range::<[u8], _>((Bound::Included(key), Bound::Unbounded))
+                        .take_while(|(k, _)| k.starts_with(key))
+                        .map(|(k, _)| k.clone())
+                        .collect(),
                     None => Vec::new(),
                 };
                 for key in keys {

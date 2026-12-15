@@ -177,8 +177,11 @@ impl Db {
                 completed: Some(sender),
             });
             group.est_bytes += est;
-            for (key, value) in own_overlay {
-                group.overlay.insert(key, (generation, value));
+            for (tid, entries) in own_overlay {
+                let group_entries = group.overlay.entry(tid).or_default();
+                for (key, value) in entries {
+                    group_entries.insert(key, (generation, value));
+                }
             }
             for (id, name) in new_tables {
                 group.new_tables.push((id, name, generation));
@@ -292,7 +295,8 @@ impl Db {
                     .rebuild(&def.name, Box::new(entries.into_iter()));
             }
         }
-        inner.table_defs.insert(def.name.clone(), def);
+        inner.table_defs.insert(name.clone(), def);
+        DbShared::refresh_observed(&mut inner, &name);
         Ok(())
     }
 
@@ -330,6 +334,7 @@ impl Db {
             maintainer.rebuild(table, Box::new(entries.into_iter()));
         }
         inner.maintainers.push((table.to_string(), maintainer));
+        DbShared::refresh_observed(&mut inner, table);
         Ok(())
     }
 

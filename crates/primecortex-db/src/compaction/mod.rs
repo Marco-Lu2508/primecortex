@@ -260,6 +260,20 @@ pub(crate) fn maybe_maintain(db: &Db) -> Result<()> {
     if !shared.options.auto_compact {
         return Ok(());
     }
+    // Fast path: decide from the local applied state, without the
+    // file lock. Maintenance not due locally costs one read-lock
+    // snapshot check per commit instead of a lock + catch-up
+    // round trip. A peer commit that makes maintenance due is
+    // picked up by the next local commit, whose Phase B catch-up
+    // refreshed this state first.
+    let due = {
+        let inner = shared.lock_state_read();
+        snapshot_due(&inner, &shared.options)
+            || !plan_selective(&inner.state, &shared.options).is_empty()
+    };
+    if !due {
+        return Ok(());
+    }
     let _admin = shared.lock_admin();
     let _gate = shared.lock_gate();
     let _file = ExclusiveLock::acquire(&shared.lock_file)?;

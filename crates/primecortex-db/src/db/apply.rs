@@ -117,11 +117,21 @@ pub(crate) fn apply_one(
     for key in stale_cache_keys(&inner.state, fop) {
         shared.cache.invalidate(&key);
     }
-    let table_name = if fop.op.table_id == SYSTEM_TABLE_ID {
-        None
-    } else {
-        inner.state.table_name(fop.op.table_id).map(str::to_string)
-    };
+    // Notification is skipped entirely for tables with no
+    // maintainer (the plain-KV fast path): no name resolution, no
+    // maintainer lock/hash churn per op. A name registered
+    // before its table existed is promoted to its id on sight.
+    let table_id = fop.op.table_id;
+    let mut observed = table_id != SYSTEM_TABLE_ID && inner.observed_tables.contains(&table_id);
+    if !observed
+        && table_id != SYSTEM_TABLE_ID
+        && !inner.observed_names.is_empty()
+        && let Some(name) = inner.state.table_name(table_id)
+        && inner.observed_names.contains(name)
+    {
+        inner.observed_tables.insert(table_id);
+        observed = true;
+    }
     inner.state.apply_op(
         &fop.op,
         loc,
@@ -130,7 +140,7 @@ pub(crate) fn apply_one(
         frame_len,
         shared.options.inline_max,
     );
-    if let Some(name) = &table_name {
-        shared.notify(inner, name, fop);
+    if observed && let Some(name) = inner.state.table_name(table_id).map(str::to_string) {
+        shared.notify(inner, &name, fop);
     }
 }

@@ -105,28 +105,40 @@ pub struct OpLoc {
     pub record_len: u64,
 }
 
-/// Encode one transaction frame, appending it to `out` (the caller's
-/// reusable encode buffer) and returning per-op locations (offsets
-/// relative to the payload start). `scratch` is a reusable payload
-/// staging buffer owned by the caller; it is cleared on entry. The CRC
-/// covers `payload_len‖payload`.
-pub fn encode_frame_into(
+/// Borrowed view of one op for encoding without cloning key/value
+/// payloads (the commit leader encodes from `FrameOp`s directly).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OpRef<'a> {
+    /// Operation kind.
+    pub kind: OpKind,
+    /// Numeric table id.
+    pub table_id: u64,
+    /// Raw key bytes.
+    pub key: &'a [u8],
+    /// Value bytes; present iff `kind == Put`.
+    pub value: Option<&'a [u8]>,
+}
+
+/// Encode one transaction frame from borrowed ops, appending it to
+/// `out` and returning per-op locations. See [`encode_frame_into`].
+pub(crate) fn encode_frame_into_iter<'a>(
     out: &mut Vec<u8>,
     scratch: &mut Vec<u8>,
     txid: u64,
-    ops: &[Op],
+    op_count: usize,
+    ops: impl Iterator<Item = OpRef<'a>>,
 ) -> Result<Vec<OpLoc>> {
     scratch.clear();
     scratch.extend_from_slice(&txid.to_le_bytes());
-    encode_u64(ops.len() as u64, scratch);
-    let mut locs = Vec::with_capacity(ops.len());
+    encode_u64(op_count as u64, scratch);
+    let mut locs = Vec::with_capacity(op_count);
     for op in ops {
         let record_start = scratch.len();
         scratch.push(op.kind as u8);
         encode_u64(op.table_id, scratch);
         encode_u64(op.key.len() as u64, scratch);
-        scratch.extend_from_slice(&op.key);
-        let value_offset = match (&op.kind, &op.value) {
+        scratch.extend_from_slice(op.key);
+        let value_offset = match (op.kind, op.value) {
             (OpKind::Put, Some(value)) => {
                 encode_u64(value.len() as u64, scratch);
                 let at = scratch.len() as u64;
@@ -154,6 +166,31 @@ pub fn encode_frame_into(
     out.extend_from_slice(&hasher.finish().to_le_bytes());
     out.extend_from_slice(scratch);
     Ok(locs)
+}
+
+/// Encode one transaction frame, appending it to `out` (the caller's
+/// reusable encode buffer) and returning per-op locations (offsets
+/// relative to the payload start). `scratch` is a reusable payload
+/// staging buffer owned by the caller; it is cleared on entry. The CRC
+/// covers `payload_len‖payload`.
+pub fn encode_frame_into(
+    out: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+    txid: u64,
+    ops: &[Op],
+) -> Result<Vec<OpLoc>> {
+    encode_frame_into_iter(
+        out,
+        scratch,
+        txid,
+        ops.len(),
+        ops.iter().map(|op| OpRef {
+            kind: op.kind,
+            table_id: op.table_id,
+            key: &op.key,
+            value: op.value.as_deref(),
+        }),
+    )
 }
 
 /// Encode one transaction frame into a fresh buffer.

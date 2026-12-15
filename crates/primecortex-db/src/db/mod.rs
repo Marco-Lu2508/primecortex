@@ -71,9 +71,11 @@ pub struct PreparedFrame {
     pub completed: Option<std::sync::mpsc::Sender<std::result::Result<(), String>>>,
 }
 
-/// Visible unapplied writes for queued generations:
-/// `(table_id, key) -> (generation, value)`.
-pub type OverlayMap = BTreeMap<(u64, Vec<u8>), (u64, Option<Vec<u8>>)>;
+/// Visible unapplied writes for queued generations, grouped by
+/// table: `table_id -> key -> (generation, value)`. Per-table
+/// inner maps let transaction reads probe with a borrowed key
+/// slice (no owned-key allocation per lookup).
+pub type OverlayMap = BTreeMap<u64, BTreeMap<Vec<u8>, (u64, Option<Vec<u8>>)>>;
 
 /// In-flight group-commit accumulation (writers encode under this lock).
 #[derive(Debug)]
@@ -135,6 +137,17 @@ pub struct DbInner {
     pub vector_maintainer: Arc<crate::vector::VectorMaintainer>,
     /// Custom maintainers by table name.
     pub maintainers: Vec<(String, Arc<dyn Maintainer>)>,
+    /// Table ids with at least one maintainer to notify (a def
+    /// with indexes/FTS/vector, or a custom maintainer). Tables
+    /// absent here skip maintainer notification entirely — the
+    /// common case for plain KV tables. Maintained by
+    /// [`DbShared::refresh_observed`] at registration points.
+    pub observed_tables: std::collections::HashSet<u64>,
+    /// Names of observed tables whose id was not yet known at
+    /// registration time (maintainer registered before the table
+    /// was created); `apply_one` promotes them to
+    /// `observed_tables` on first sight of the id.
+    pub observed_names: std::collections::HashSet<String>,
     /// Registered table definitions (for rebuilds after reload).
     pub table_defs: HashMap<String, TableDef>,
     /// Log bytes appended since the last snapshot this process wrote
@@ -200,6 +213,11 @@ pub struct DbShared {
     /// Whether the seen pair is meaningful (sequence file present
     /// and a sync completed since open).
     pub seq_seen_valid: AtomicBool,
+    /// Cached append handle for the active segment, reused across
+    /// commit generations (name-checked on take: a rotation or
+    /// rollback that changed the active segment reopens instead
+    /// of writing through a stale handle).
+    pub writer_file: Mutex<Option<(String, File)>>,
     /// Read handles for segment files, indexed by segment position:
     /// slot `i` serves `state.segments[i]` (name-checked on use, so
     /// a layout change without a clear reopens instead of reading
@@ -335,6 +353,26 @@ impl DbShared {
         self.seq_file.as_ref().map(seqfile::SeqFile::load)
     }
 
+    /// Take the cached append handle for `segment_name`, opening a
+    /// fresh one when the cache holds a different segment (or
+    /// nothing). The leader stores it back via
+    /// [`Self::store_append_handle`] on success.
+    pub(crate) fn take_append_handle(&self, segment_name: &str) -> Result<File> {
+        let mut slot = self.writer_file.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.take() {
+            Some((name, file)) if name == segment_name => Ok(file),
+            _ => Ok(std::fs::OpenOptions::new()
+                .append(true)
+                .open(self.dir.join(segment_name))?),
+        }
+    }
+
+    /// Return an append handle to the cache for the next generation.
+    pub(crate) fn store_append_handle(&self, segment_name: String, file: File) {
+        let mut slot = self.writer_file.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some((segment_name, file));
+    }
+
     /// Whether applied state is known to match the shared sequence
     /// (no peer commit or layout change since the last sync): the
     /// read fast path. False when sequence support is absent.
@@ -391,6 +429,28 @@ impl DbShared {
         if let Some(file) = &self.seq_file {
             let pair = file.bump_epoch(seq);
             self.seq_mark_seen(pair.0, pair.1);
+        }
+    }
+
+    /// Recompute whether `table` needs maintainer notification
+    /// (its def has indexes/FTS/vector, or a custom maintainer is
+    /// registered) and update the observed sets. Called at every
+    /// registration point (define, add_maintainer, reload).
+    pub(crate) fn refresh_observed(inner: &mut DbInner, table: &str) {
+        let has_def = inner.table_defs.get(table).is_some_and(|def| {
+            !def.indexes.is_empty() || def.fts.is_some() || def.vector.is_some()
+        });
+        let has_custom = inner.maintainers.iter().any(|(name, _)| name == table);
+        if has_def || has_custom {
+            inner.observed_names.insert(table.to_string());
+            if let Some(id) = inner.state.table_id(table) {
+                inner.observed_tables.insert(id);
+            }
+        } else {
+            inner.observed_names.remove(table);
+            if let Some(id) = inner.state.table_id(table) {
+                inner.observed_tables.remove(&id);
+            }
         }
     }
 
@@ -589,6 +649,8 @@ impl Db {
                 fts_maintainer: Arc::new(crate::fts::FtsMaintainer::new()),
                 vector_maintainer: Arc::new(crate::vector::VectorMaintainer::new()),
                 maintainers: Vec::new(),
+                observed_tables: std::collections::HashSet::new(),
+                observed_names: std::collections::HashSet::new(),
                 table_defs: HashMap::new(),
                 appended_since_snapshot: outcome.bytes_since_snapshot,
                 last_snapshot_size: outcome.snapshot_size,
@@ -607,6 +669,7 @@ impl Db {
             seq_seen_epoch: AtomicU64::new(seq_seen.map_or(0, |(epoch, _)| epoch)),
             seq_seen_seq: AtomicU64::new(seq_seen.map_or(0, |(_, seq)| seq)),
             seq_seen_valid: AtomicBool::new(seq_seen.is_some()),
+            writer_file: Mutex::new(None),
             seg_readers: Mutex::new(Vec::new()),
             repaired_bytes: outcome.repaired_bytes,
             throttled_commits: AtomicU64::new(0),
