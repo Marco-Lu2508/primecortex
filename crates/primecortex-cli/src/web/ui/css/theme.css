@@ -204,5 +204,20 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--primary); }
   .prov-row { grid-template-columns: minmax(0, 1fr) 14px; }
   .prov-row .prov-model, .prov-row > :nth-child(3) { display: none; }
   .modal-card, .plugin-modal-card { max-width: calc(100vw - 24px); }
+  /* Composer: two compact rows instead of one overflowing row. The
+     effort chip and the live-call button give way first; send/stop
+     are always fully visible, never pushed off-screen (measured:
+     send used to sit at x=408 in a 390px viewport). */
+  .composer-bar { flex-wrap: wrap; row-gap: 6px; }
+  .composer-bar-right { flex-wrap: wrap; justify-content: flex-end; }
+  #effort-wrap, #live-call-btn { display: none; }
+  .approval-chip span { max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .composer-chip .mtxt { max-width: 120px; }
+  /* Topbar: chat-only actions hide on phones; the mode segment and the
+     icon buttons keep the full width (the 3-column grid measured
+     60px short, pushing Trace and the bells off-edge). */
+  #chat-topbar-actions { display: none !important; }
+  .topbar { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .topbar-center { min-width: 0; overflow-x: auto; }
 }
 
