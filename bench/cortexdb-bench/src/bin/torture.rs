@@ -47,7 +47,9 @@ fn real_main() -> BenchResult<bool> {
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--out" => out = iter.next().map(PathBuf::from),
-            "kill9" | "powercut" | "contention" | "fuzz" | "all" => suite = arg.clone(),
+            "kill9" | "powercut" | "contention" | "contention8" | "fuzz" | "all" => {
+                suite = arg.clone()
+            }
             other => {
                 return Err(Box::<dyn std::error::Error + Send + Sync>::from(format!(
                     "unknown argument {other} (usage: [kill9|powercut|contention|fuzz|all] [--out PATH])"
@@ -92,6 +94,9 @@ fn real_main() -> BenchResult<bool> {
     }
     if suite == "all" || suite == "contention" {
         run_one("contention", torture::contention::run(&base))?;
+    }
+    if suite == "all" || suite == "contention8" {
+        run_one("contention8", torture::contention8::run(&base))?;
     }
     if suite == "all" || suite == "fuzz" {
         run_one("fuzz", torture::fuzz::run(&base))?;

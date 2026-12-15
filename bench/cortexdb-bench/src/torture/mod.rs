@@ -7,6 +7,7 @@
 //! pattern in `primecortex-db/tests/multiprocess.rs`).
 
 pub mod contention;
+pub mod contention8;
 pub mod fuzz;
 pub mod kill9;
 pub mod powercut;
@@ -107,6 +108,7 @@ pub fn child_main() -> Option<BenchResult<()>> {
     Some(match role.as_str() {
         "kill_writer" => kill_writer_child(),
         "put_writer" => put_writer_child(),
+        "inc_writer" => inc_writer_child(),
         "put_reader" => put_reader_child(),
         other => Err(crate::err(std::io::Error::other(format!(
             "unknown torture role {other}"
@@ -151,6 +153,40 @@ fn put_writer_child() -> BenchResult<()> {
     for i in 0..iters {
         let key = format!("w{child_id}-{i:05}");
         db.put("rows", key.as_bytes(), &torture_value(i))?;
+    }
+    Ok(())
+}
+
+/// Read-modify-write increment child for the 8-process kill suite:
+/// counter increment and own sequenced row land in ONE transaction;
+/// progress (committed count) is recorded after each ack.
+fn inc_writer_child() -> BenchResult<()> {
+    let dir = env_dir()?;
+    let child_id: u64 = std::env::var("TORTURE_CHILD_ID")
+        .unwrap_or_else(|_| "0".into())
+        .parse()
+        .map_err(crate::err)?;
+    let iters: u64 = std::env::var("TORTURE_ITERS")
+        .unwrap_or_else(|_| contention8::INC8_ITERS.to_string())
+        .parse()
+        .map_err(crate::err)?;
+    let progress = std::env::var("TORTURE_PROGRESS")?;
+    let db = primecortex_db::Db::open(&dir, Options::default())?;
+    for seq in 0..iters {
+        let key = format!("w{child_id}-{seq:05}");
+        db.write(|tx| {
+            let cur = tx
+                .get("counters", b"n")?
+                .and_then(|b| b.get(..8).and_then(|s| s.try_into().ok()))
+                .map(u64::from_le_bytes)
+                .unwrap_or(0);
+            tx.put("counters", b"n", &(cur + 1).to_le_bytes())?;
+            tx.put("rows", key.as_bytes(), &torture_value(seq))
+        })?;
+        let tmp = format!("{progress}.tmp{child_id}");
+        std::fs::write(&tmp, (seq + 1).to_string())?;
+        std::fs::rename(&tmp, &progress)?;
+        std::thread::sleep(Duration::from_millis(1));
     }
     Ok(())
 }
