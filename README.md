@@ -36,6 +36,13 @@ docker compose up -d
 
 Then open `http://127.0.0.1:8765` (put a TLS reverse proxy in front before exposing beyond localhost).
 
+**Allowed hosts (421):** the web server only accepts requests whose `Host`
+is loopback (`localhost`, `127.0.0.1`, `::1`), the bind address, the host of
+`PRIMECORTEX_PUBLIC_URL` when set, or a name/IP listed in
+`PRIMECORTEX_WEB_ALLOWED_HOSTS` (comma-separated). Reaching the dashboard by
+LAN IP or reverse-proxy hostname therefore needs that exact name/IP in
+`PRIMECORTEX_WEB_ALLOWED_HOSTS` (e.g. `PRIMECORTEX_WEB_ALLOWED_HOSTS=192.168.1.20,app.example.com`) — an unknown `Host` returns HTTP 421 naming the rejected host. The bundled compose files pre-configure their service names (`primecortex-hub` in the team stack).
+
 ---
 
 ## Quick Start

@@ -16,6 +16,12 @@
 # TEAM_SYNC_TOKEN and PRIMECORTEX_API_KEY have no defaults: compose
 # refuses to start without them (the binary reads PRIMECORTEX_API_KEY,
 # not provider-specific key variables).
+#
+# Host allowlist: members reach the hub at http://primecortex-hub:8765
+# (compose service name). The hub therefore allows Host
+# `primecortex-hub` via PRIMECORTEX_WEB_ALLOWED_HOSTS (add your LAN IP
+# or reverse-proxy hostname there too when browsers reach a member by
+# LAN address or proxy name — unknown Host values get HTTP 421).
 
 services:
   primecortex-hub:
@@ -27,6 +33,7 @@ services:
       PRIMECORTEX_TEAM_AUTHOR: hub
       PRIMECORTEX_TEAM_TOKEN: ${TEAM_SYNC_TOKEN:?set TEAM_SYNC_TOKEN}
       PRIMECORTEX_WEB_TOKEN: ${PRIMECORTEX_WEB_TOKEN:?set PRIMECORTEX_WEB_TOKEN}
+      PRIMECORTEX_WEB_ALLOWED_HOSTS: "primecortex-hub"
     volumes:
       - hub_data:/data
     ports:
@@ -39,6 +46,7 @@ services:
     depends_on:
       - primecortex-hub
     environment:
+      PRIMECORTEX_WEB_ALLOWED_HOSTS: "primecortex-hub,primecortex-alice"
       PRIMECORTEX_TEAM_NODE_ID: container-alice
       PRIMECORTEX_TEAM_AUTHOR: alice
       PRIMECORTEX_TEAM_HUB_URL: http://primecortex-hub:8765
@@ -61,6 +69,7 @@ services:
     depends_on:
       - primecortex-hub
     environment:
+      PRIMECORTEX_WEB_ALLOWED_HOSTS: "primecortex-hub,primecortex-bob"
       PRIMECORTEX_TEAM_NODE_ID: container-bob
       PRIMECORTEX_TEAM_AUTHOR: bob
       PRIMECORTEX_TEAM_HUB_URL: http://primecortex-hub:8765

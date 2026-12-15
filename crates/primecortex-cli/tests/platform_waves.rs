@@ -44,7 +44,8 @@ async fn spawn_web_with_data_dir(dir: &std::path::Path) -> (SocketAddr, Client) 
             None,
             dir.to_string_lossy().into_owned(),
         )
-        .with_data_dir(dir.to_path_buf()),
+        .with_data_dir(dir.to_path_buf())
+        .with_allow_privileged(true),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local_addr");
@@ -465,7 +466,9 @@ async fn websocket_pty_live_stream_resize_and_vault_graph_edges() {
     assert!(browser_status["available"].is_boolean());
     assert!(browser_status["sessions"].is_array());
 
-    // 4. 3-stage ApprovalMode API (ask -> workspace -> full_auto)
+    // 4. 3-stage ApprovalMode API (ask -> workspace -> full_auto).
+    //    full_auto is privileged: step-up re-auth first (token), then
+    //    the mode route; the chat body can no longer set it.
     let am_init: serde_json::Value = client
         .get(format!("http://{addr}/api/approval-mode"))
         .send()
@@ -633,11 +636,28 @@ async fn a2a_and_websocket_security_auth_and_origin_enforcement() {
             "{ws_path} must require token"
         );
 
-        // 4. Even WITH a valid token, cross-origin WebSocket upgrades MUST be blocked with 403 (CSWSH)
+        // 4. Even authenticated, cross-origin WebSocket upgrades MUST
+        //    be blocked with 403 (CSWSH). The legacy ?token= query
+        //    credential is gone: a valid single-use ws-ticket is
+        //    minted behind the gate and the evil Origin still fails.
+        let scope = if ws_path.starts_with("/api/terminal/") {
+            "terminal"
+        } else {
+            "browser"
+        };
+        let ticket_resp: serde_json::Value = client
+            .post(format!("http://{addr}/api/ws-ticket"))
+            .bearer_auth("super-secret-bench-token")
+            .json(&serde_json::json!({ "scope": scope }))
+            .send()
+            .await
+            .expect("ws ticket")
+            .json()
+            .await
+            .expect("ws ticket json");
+        let ticket = ticket_resp["ticket"].as_str().expect("ticket");
         let ws_evil_origin = client
-            .get(format!(
-                "http://{addr}{ws_path}?token=super-secret-bench-token"
-            ))
+            .get(format!("http://{addr}{ws_path}?ticket={ticket}"))
             .header("Connection", "Upgrade")
             .header("Upgrade", "websocket")
             .header("Sec-WebSocket-Version", "13")

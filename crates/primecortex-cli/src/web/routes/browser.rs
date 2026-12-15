@@ -166,11 +166,12 @@ pub(crate) async fn key_browser_handler(
 }
 
 pub(crate) async fn ws_browser_handler(
+    State(state): State<Arc<WebState>>,
     AxPath(id): AxPath<String>,
     headers: HeaderMap,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
-    validate_ws_origin(&headers)?;
+    validate_ws_origin(&state, &headers).await?;
     // Subscribe to the 60-FPS compositor screencast + live metadata + agent cursor stream.
     let (mut frame_rx, mut meta_rx, mut cursor_rx) =
         primecortex_tools::web_browser_subscribe_stream(&id)

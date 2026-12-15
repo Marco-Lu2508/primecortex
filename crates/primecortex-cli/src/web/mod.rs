@@ -5,14 +5,28 @@
 //!
 //! Security posture (stated, not hidden):
 //! - The server binds loopback (`127.0.0.1`) by default; `--host`
-//!   can widen it, which the CLI warns about loudly.
-//! - When `PRIMECORTEX_WEB_TOKEN` is set, every `/api/*` and
-//!   `/v1/*` request must carry it as `Authorization: Bearer <token>`
-//!   or `X-PrimeCortex-Token`. `/health` stays open (probe) and the
-//!   static HTML shell is served ungated so the browser can load —
-//!   the API behind it is what is gated. Without a token the API is
-//!   open to whoever can reach the bind address: loopback-only is
-//!   the containment, and the startup banner says so.
+//!   can widen it. **Non-loopback binds refuse to start** (exit 2)
+//!   unless an auth method is configured (`PRIMECORTEX_WEB_TOKEN`,
+//!   password users, or OIDC) or the operator passes the explicit
+//!   `--insecure-no-auth` override (loud warning).
+//! - When any auth method is configured, every `/api/*` and
+//!   `/v1/*` request must carry it (Bearer/X-PrimeCortex-Token,
+//!   session cookie, trusted-proxy identity, paired-device
+//!   credential, or a single-use scoped WebSocket ticket). The
+//!   global token is never accepted as a `?token=` query value.
+//! - A `Host` allowlist (loopback names, the bind address,
+//!   `PRIMECORTEX_WEB_ALLOWED_HOSTS`) and same-origin enforcement on
+//!   mutations run in front of every route; security headers (CSP,
+//!   `nosniff`, `no-referrer`, frame denial) are set on all
+//!   responses. Privileged changes (enabling `full_auto`, provider
+//!   `base_url`, MCP stdio commands) require a fresh step-up
+//!   re-authentication within 5 minutes and are written to the
+//!   audit log (`<data_dir>/web-audit.jsonl`).
+//! - `/health` stays open (probe) and the static HTML shell is
+//!   served ungated so the browser can load — the API behind it is
+//!   what is gated. Without any auth method the API is open to
+//!   whoever can reach the bind address: loopback-only is the
+//!   containment, and the startup banner says so.
 //! - There is **no HTTPS in this binary**. Put a reverse proxy with
 //!   TLS in front for anything beyond loopback.
 //!
@@ -27,8 +41,10 @@ pub mod gate;
 pub mod live;
 pub mod media_api;
 pub mod proactive_api;
+pub mod ratelimit;
 pub mod router;
 pub mod routes;
+pub mod security;
 pub mod settings_api;
 pub mod state;
 pub mod titles;
@@ -47,7 +63,7 @@ use primecortex_core::{
 };
 use primecortex_orchestrate::{
     AssistantStore, BotTeam, DelegationHub, PersonalAssistant, PluginStore, RoutineSpec,
-    RoutineStore, RoutineTrigger, TeamStore, probe_catalog, run_team, verify_webhook_hmac,
+    RoutineStore, RoutineTrigger, TeamStore, probe_catalog, run_team, verify_webhook_hmac_at,
 };
 use primecortex_provider::Provider;
 use primecortex_tools::{ToolContext, ToolRegistry};
@@ -87,15 +103,22 @@ pub(crate) const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg"
 pub use gate::{ApprovalHub, ApprovalMode, web_token_from_env};
 pub use router::{router, serve};
 pub use routes::delegations::{Mention, parse_mentions};
+pub use security::{web_default_bind, web_validate_bind};
+pub use settings_api::AppSettings;
 pub use state::{
-    LiveTurnStream, RemoteDevice, RemoteHub, SteerMessage, WEB_DELEGATION_DEPTH_ENV,
-    WebAttachmentInput, WebState, delegation_depth_from_env,
+    LiveTurnStream, PendingPairingCode, RemoteDevice, RemoteHub, SteerMessage,
+    WEB_DELEGATION_DEPTH_ENV, WebAttachmentInput, WebState, delegation_depth_from_env,
+    web_turn_idle_secs, web_turn_timeout_secs,
 };
 pub use titles::derive_smart_title;
-pub use turn::{AgentTurnRunner, TurnRunner, TurnUiEvent, turn_timeout};
+pub use turn::{
+    AgentTurnRunner, TurnRunner, TurnStop, TurnUiEvent, TurnWatchdogError, run_turn_watched,
+    turn_event_is_activity, turn_timeout,
+};
 
 pub(crate) use gate::{
-    HubApprover, constant_time_eq, token_gate, token_matches, validate_ws_origin,
+    HubApprover, PeerAddr, constant_time_eq, current_user_id, step_up_satisfied, token_gate,
+    token_matches, validate_ws_origin,
 };
 pub(crate) use routes::err_json;
 pub(crate) use routes::providers::load_discovered_models;

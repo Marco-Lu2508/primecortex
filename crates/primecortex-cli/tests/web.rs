@@ -31,14 +31,10 @@ fn test_state(
     let runner = Arc::new(
         AgentTurnRunner::new(provider, tools, AgentConfig::default()).with_store(store.clone()),
     );
-    Arc::new(WebState::new(
-        store,
-        runner,
-        "fake",
-        "fake-model",
-        token,
-        cwd.to_owned(),
-    ))
+    Arc::new(
+        WebState::new(store, runner, "fake", "fake-model", token, cwd.to_owned())
+            .with_allow_privileged(true),
+    )
 }
 
 async fn serve(state: Arc<WebState>) -> (String, tokio::task::JoinHandle<()>) {

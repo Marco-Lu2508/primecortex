@@ -13,8 +13,10 @@ pub(crate) struct ChatBody {
     pub(crate) text: String,
     #[serde(default)]
     pub(crate) attachments: Vec<WebAttachmentInput>,
-    #[serde(default)]
-    pub(crate) approval_mode: Option<String>,
+    // NOTE: no `approval_mode` field — the approval mode is a
+    // privileged setting changed only via POST /api/approval-mode
+    // (step-up-gated for full_auto) or POST /api/settings. Unknown
+    // JSON fields are ignored by serde, so old clients keep working.
 }
 
 #[derive(Deserialize)]
@@ -55,17 +57,6 @@ pub(crate) async fn chat(
             "[steer from {}] {}",
             steer.from, steer.text
         )));
-    }
-    if let Some(ref raw_mode) = body.approval_mode {
-        let parsed = ApprovalMode::from_str_lossy(raw_mode);
-        state.approvals.set_mode(parsed);
-        if parsed == ApprovalMode::FullAuto {
-            state.approvals.approve_all_pending();
-        }
-        if let Some(ref dir) = state.data_dir {
-            let _ = std::fs::create_dir_all(dir);
-            let _ = std::fs::write(dir.join("approval-mode.txt"), parsed.as_str());
-        }
     }
     let attachments = body.attachments;
     let text = if body.text.trim().is_empty() {
@@ -196,10 +187,13 @@ pub(crate) async fn chat(
 
     // Pump mpsc events into the detached replay+broadcast handle so closing the browser
     // window NEVER stalls or drops events from the running agent turn!
+    // The same pump feeds the idle-watchdog tap channel.
     let live_pump = Arc::clone(&live);
+    let (tap_tx, tap_rx) = mpsc::channel::<TurnUiEvent>(64);
     tokio::spawn(async move {
         let mut rx = rx;
         while let Some(event) = rx.recv().await {
+            let _ = tap_tx.try_send(event.clone());
             live_pump.push_frame(sse_frame(&event));
         }
         live_pump.finish();
@@ -211,18 +205,26 @@ pub(crate) async fn chat(
         let _guard = lock.lock().await;
         running.lock().await.insert(id);
         let started = tokio::time::Instant::now();
-        let result = runner
-            .run_turn_with_attachments(
-                id,
-                &mut history,
-                text,
-                attachments,
-                tx.clone(),
-                approvals,
-                &cwd,
-                true,
-            )
-            .await;
+        // Idle watchdog + absolute cap (env-tunable, defaults
+        // 600 s idle / 3600 s absolute): the agent's own step/token
+        // budget stays the primary bound. Long coding turns and
+        // turns waiting on a human approval are never hard-killed
+        // by a fixed clock.
+        let turn_fut = runner.run_turn_with_attachments(
+            id,
+            &mut history,
+            text,
+            attachments,
+            tx.clone(),
+            approvals.clone(),
+            &cwd,
+            true,
+        );
+        let result = match run_turn_watched(turn_fut, tap_rx, &approvals).await {
+            Ok(outcome) => Ok(outcome),
+            Err(TurnWatchdogError::Turn(e)) => Err(e),
+            Err(TurnWatchdogError::Stopped(s)) => Err(s.message()),
+        };
         running.lock().await.remove(&id);
         match result {
             Ok(outcome) => {

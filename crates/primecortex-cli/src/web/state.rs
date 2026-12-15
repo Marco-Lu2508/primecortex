@@ -44,9 +44,37 @@ impl LiveTurnStream {
     }
 }
 
-/// Hard cap on one chat turn inside the web server (seconds — 1 hour so long multi-step
-/// browser/coding tasks never cut off mid-run; users can stop any turn live).
+/// Web turn budgets (transport backstops; the agent's own
+/// step/token budget is the primary bound):
+/// - absolute cap `PRIMECORTEX_WEB_TURN_TIMEOUT_SECS` (default
+///   3600 s — long coding turns run to completion),
+/// - idle watchdog `PRIMECORTEX_WEB_TURN_IDLE_SECS` (default
+///   600 s): a turn that emits no event (stream delta, tool
+///   start/end, approval request) for this long is stopped; time
+///   spent waiting on a pending user approval does not count.
 pub(crate) const TURN_TIMEOUT_SECS: u64 = 3600;
+/// Default idle window for the web turn watchdog (seconds).
+pub(crate) const TURN_IDLE_SECS: u64 = 600;
+
+/// Absolute web turn cap in seconds (`PRIMECORTEX_WEB_TURN_TIMEOUT_SECS`, default 3600).
+#[must_use]
+pub fn web_turn_timeout_secs() -> u64 {
+    std::env::var("PRIMECORTEX_WEB_TURN_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(TURN_TIMEOUT_SECS)
+}
+
+/// Idle window for the web turn watchdog in seconds
+/// (`PRIMECORTEX_WEB_TURN_IDLE_SECS`, default 600; `0` disables).
+#[must_use]
+pub fn web_turn_idle_secs() -> u64 {
+    std::env::var("PRIMECORTEX_WEB_TURN_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(TURN_IDLE_SECS)
+}
 
 /// Env var for the delegation depth cap (`1..=8`, default 1).
 pub const WEB_DELEGATION_DEPTH_ENV: &str = "PRIMECORTEX_WEB_DELEGATION_DEPTH";
@@ -120,12 +148,27 @@ impl RemoteHub {
         Self::default()
     }
 
-    /// Generate a fresh one-time pairing code (6 digits, shown in
-    /// the primary browser; the second device enters it once).
+    /// Generate a fresh one-time pairing code (10 chars from a
+    /// 32-symbol unambiguous alphabet via the OS CSPRNG; shown in
+    /// the primary browser, entered once on the second device).
+    /// Expires after 5 minutes and is invalidated after 5 wrong
+    /// tries (enforced by the pairing handler).
     #[must_use]
     pub fn new_pairing_code() -> String {
-        let n = uuid::Uuid::new_v4().as_u128() % 1_000_000;
-        format!("{n:06}")
+        use ring::rand::{SecureRandom, SystemRandom};
+        const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        let mut buf = [0u8; 10];
+        if SystemRandom::new().fill(&mut buf).is_err() {
+            // CSPRNG failure fallback: UUID bits mapped onto the same
+            // alphabet (still 10 chars, never the old 6-digit form).
+            let u = uuid::Uuid::new_v4();
+            for (i, b) in u.as_bytes().iter().take(10).enumerate() {
+                buf[i] = *b;
+            }
+        }
+        buf.iter()
+            .map(|b| ALPHABET[usize::from(*b) % ALPHABET.len()] as char)
+            .collect()
     }
 
     /// Pair a device with a one-time code. The caller (primary
@@ -301,6 +344,18 @@ pub struct WebAttachmentInput {
 // Server state + router
 // ---------------------------------------------------------------------------
 
+/// Pending one-time pairing code (5 min expiry, invalidated after
+/// 5 wrong tries by the pairing handler).
+#[derive(Debug, Clone)]
+pub struct PendingPairingCode {
+    /// The code shown in the primary browser.
+    pub code: String,
+    /// Expiry instant (5 minutes after issue).
+    pub expires_at: std::time::Instant,
+    /// Wrong-code attempts so far.
+    pub attempts: u8,
+}
+
 /// Shared server state.
 pub struct WebState {
     /// Session store (list/load/create/delete + turn persistence).
@@ -345,7 +400,7 @@ pub struct WebState {
     pub remote: Arc<RemoteHub>,
     /// Pending one-time pairing code shown in the primary browser
     /// (single-use; replaced on each `POST /api/remote/pair/start`).
-    pub pending_pairing_code: Arc<Mutex<Option<String>>>,
+    pub pending_pairing_code: Arc<Mutex<Option<PendingPairingCode>>>,
     /// Named multi-bot teams (`teams.json`).
     pub teams: Arc<TeamStore>,
     /// Event-driven routines & scheduled digests (`routines.json`).
@@ -364,8 +419,19 @@ pub struct WebState {
     pub a2a: Arc<primecortex_a2a::A2aServer>,
     /// Pending OAuth PKCE sessions keyed by provider slug.
     pub pending_oauth: Arc<Mutex<HashMap<String, primecortex_provider::oauth::PkceSession>>>,
-    /// Single-use short-lived tickets authorizing `/api/live/ws` upgrades.
-    pub live_tickets: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    /// Single-use short-lived tickets authorizing WebSocket upgrades
+    /// (scoped per surface: terminal/browser/live; minted behind the
+    /// auth gate via `POST /api/ws-ticket` or `/api/live/ticket`).
+    pub ws_tickets: Arc<Mutex<HashMap<String, super::ratelimit::WsTicket>>>,
+    /// Bind address the server was started on (Host allowlist input).
+    pub bind_addr: Option<SocketAddr>,
+    /// Per-IP rate limiter for remote pairing completion attempts.
+    pub pair_limiter: Arc<super::ratelimit::IpRateLimiter>,
+    /// Operator allowance for privileged step-up actions
+    /// (`PRIMECORTEX_ALLOW_FULL_AUTO=1` baked in by the builder, or
+    /// set in tests). Production with no auth method configured
+    /// never satisfies step-up through this flag alone.
+    pub allow_privileged: bool,
     /// Opt-in proactive always-on agent store (default disabled = 0 solo cost).
     pub proactive: Arc<primecortex_orchestrate::ProactiveStore>,
     /// Opt-in Web Auth manager (HttpOnly session cookies, PBKDF2 password, OIDC/SSO, trusted proxy).
@@ -414,7 +480,10 @@ impl WebState {
             subagents: primecortex_core::SubagentManager::new(),
             a2a: Arc::new(primecortex_a2a::A2aServer::new()),
             pending_oauth: Arc::new(Mutex::new(HashMap::new())),
-            live_tickets: Arc::new(Mutex::new(HashMap::new())),
+            ws_tickets: Arc::new(Mutex::new(HashMap::new())),
+            bind_addr: None,
+            pair_limiter: Arc::new(super::ratelimit::IpRateLimiter::new()),
+            allow_privileged: std::env::var("PRIMECORTEX_ALLOW_FULL_AUTO").as_deref() == Ok("1"),
             proactive: Arc::new(primecortex_orchestrate::ProactiveStore::in_memory()),
             auth: Arc::new(auth::AuthManager::disabled()),
         }
@@ -424,6 +493,21 @@ impl WebState {
     #[must_use]
     pub fn with_auth(mut self, auth: Arc<auth::AuthManager>) -> Self {
         self.auth = auth;
+        self
+    }
+
+    /// Allow privileged step-up actions without re-authentication
+    /// (test/operator opt-in; see `allow_privileged`).
+    #[must_use]
+    pub fn with_allow_privileged(mut self, allow: bool) -> Self {
+        self.allow_privileged = allow;
+        self
+    }
+
+    /// Record the bind address (Host allowlist input).
+    #[must_use]
+    pub fn with_bind_addr(mut self, addr: SocketAddr) -> Self {
+        self.bind_addr = Some(addr);
         self
     }
 

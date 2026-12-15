@@ -26,9 +26,20 @@ pub(crate) struct InstallMcpBody {
 
 pub(crate) async fn install_mcp_preset_handler(
     State(state): State<Arc<WebState>>,
+    peer: PeerAddr,
+    headers: HeaderMap,
     Json(body): Json<InstallMcpBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let dir = web_data_dir(&state);
+    let peer_ip = peer.0;
+    // Installing an MCP preset persists a stdio command the agent
+    // will spawn: step-up re-auth, audited.
+    if !step_up_satisfied(&state, &headers, peer_ip).await {
+        return Err(err_json(
+            StatusCode::FORBIDDEN,
+            "installing an MCP server requires step-up authentication (POST /api/auth/step-up)",
+        ));
+    }
     let srv = crate::integrations::install_mcp_preset(
         &dir,
         &body.preset,
@@ -36,6 +47,10 @@ pub(crate) async fn install_mcp_preset_handler(
         if body.direct { Some(false) } else { None },
     )
     .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    let actor = current_user_id(&state, &headers, peer_ip)
+        .await
+        .unwrap_or_else(|| "-".to_owned());
+    super::security::audit_web_event(&state, "mcp_install_preset", &actor, &body.preset);
     Ok(Json(serde_json::json!({
         "installed": srv.name,
         "transport": srv.transport.as_str(),
@@ -57,9 +72,20 @@ pub(crate) struct AddCustomMcpBody {
 
 pub(crate) async fn add_custom_mcp_handler(
     State(state): State<Arc<WebState>>,
+    peer: PeerAddr,
+    headers: HeaderMap,
     Json(body): Json<AddCustomMcpBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let dir = web_data_dir(&state);
+    let peer_ip = peer.0;
+    // A custom MCP entry persists a stdio command + args the agent
+    // will execute: step-up re-auth, audited.
+    if !step_up_satisfied(&state, &headers, peer_ip).await {
+        return Err(err_json(
+            StatusCode::FORBIDDEN,
+            "adding an MCP server requires step-up authentication (POST /api/auth/step-up)",
+        ));
+    }
     let srv = crate::integrations::add_custom_mcp(
         &dir,
         &body.name,
@@ -69,6 +95,10 @@ pub(crate) async fn add_custom_mcp_handler(
         body.deferred,
     )
     .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    let actor = current_user_id(&state, &headers, peer_ip)
+        .await
+        .unwrap_or_else(|| "-".to_owned());
+    super::security::audit_web_event(&state, "mcp_add", &actor, &body.name);
     Ok(Json(serde_json::json!({
         "added": srv.name,
         "transport": srv.transport.as_str(),

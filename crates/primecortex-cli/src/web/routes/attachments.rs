@@ -27,12 +27,37 @@ pub(crate) fn is_valid_attachment_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-pub(crate) fn decode_std_base64(input: &str) -> Result<Vec<u8>, String> {
+/// Maximum decoded attachment size (30 MiB).
+pub(crate) const MAX_ATTACHMENT_BYTES: usize = 30 * 1024 * 1024;
+
+/// Estimated decoded length of a base64 payload without decoding:
+/// counts data characters (6 bits each), ignoring whitespace and
+/// padding. Used to reject oversized uploads BEFORE base64 decode.
+#[must_use]
+pub fn estimated_decoded_len(input: &str) -> usize {
     let trimmed = input
         .split_once(";base64,")
         .map_or(input, |(_, rhs)| rhs)
         .trim();
-    let mut out = Vec::with_capacity(trimmed.len() * 3 / 4);
+    let data_chars = trimmed
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace() && *b != b'=')
+        .count();
+    data_chars * 6 / 8
+}
+
+/// Decode standard (or URL-safe) base64 with a hard decoded-size cap:
+/// rejects as soon as the output would exceed `max_bytes`, instead
+/// of materializing the whole payload first.
+pub fn decode_std_base64_limited(input: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let trimmed = input
+        .split_once(";base64,")
+        .map_or(input, |(_, rhs)| rhs)
+        .trim();
+    if estimated_decoded_len(trimmed) > max_bytes {
+        return Err("base64 payload exceeds the decoded size limit".into());
+    }
+    let mut out = Vec::with_capacity(trimmed.len().min(max_bytes.saturating_add(1)) * 3 / 4);
     let mut buf: u32 = 0;
     let mut bits: u8 = 0;
     for b in trimmed.bytes() {
@@ -52,6 +77,9 @@ pub(crate) fn decode_std_base64(input: &str) -> Result<Vec<u8>, String> {
         if bits >= 8 {
             bits -= 8;
             out.push(((buf >> bits) & 0xff) as u8);
+            if out.len() > max_bytes {
+                return Err("base64 payload exceeds the decoded size limit".into());
+            }
         }
     }
     Ok(out)
@@ -71,17 +99,24 @@ pub(crate) async fn upload_attachment_handler(
     State(state): State<Arc<WebState>>,
     Json(body): Json<UploadAttachmentBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    const MAX_UPLOAD_BYTES: usize = 30 * 1024 * 1024;
     let dir = state
         .data_dir
         .as_ref()
         .ok_or_else(|| err_json(StatusCode::SERVICE_UNAVAILABLE, "data_dir not configured"))?;
-    let bytes =
-        decode_std_base64(&body.data_base64).map_err(|e| err_json(StatusCode::BAD_REQUEST, &e))?;
+    // Reject oversized payloads BEFORE base64 decoding completes:
+    // the estimate is computed from the still-encoded string.
+    if estimated_decoded_len(&body.data_base64) > MAX_ATTACHMENT_BYTES {
+        return Err(err_json(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "attachment exceeds 30 MiB upload limit",
+        ));
+    }
+    let bytes = decode_std_base64_limited(&body.data_base64, MAX_ATTACHMENT_BYTES)
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e))?;
     if bytes.is_empty() {
         return Err(err_json(StatusCode::BAD_REQUEST, "empty attachment"));
     }
-    if bytes.len() > MAX_UPLOAD_BYTES {
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
         return Err(err_json(
             StatusCode::PAYLOAD_TOO_LARGE,
             "attachment exceeds 30 MiB upload limit",

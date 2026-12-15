@@ -86,21 +86,40 @@ pub(crate) struct SetApprovalModeRequest {
 
 pub(crate) async fn set_approval_mode_handler(
     State(state): State<Arc<WebState>>,
+    peer: PeerAddr,
+    headers: HeaderMap,
     Json(body): Json<SetApprovalModeRequest>,
-) -> Json<serde_json::Value> {
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let parsed = ApprovalMode::from_str_lossy(&body.mode);
-    state.approvals.set_mode(parsed);
-    if parsed == ApprovalMode::FullAuto {
-        state.approvals.approve_all_pending();
+    let peer_ip = peer.0;
+    // `full_auto` auto-approves every gated tool call from any
+    // source: it requires a fresh step-up re-authentication (or the
+    // operator env PRIMECORTEX_ALLOW_FULL_AUTO=1), is never granted
+    // from the chat body, and never force-answers pending approvals.
+    if parsed == ApprovalMode::FullAuto && !step_up_satisfied(&state, &headers, peer_ip).await {
+        return Err(err_json(
+            StatusCode::FORBIDDEN,
+            "full_auto requires step-up authentication (POST /api/auth/step-up) or PRIMECORTEX_ALLOW_FULL_AUTO=1",
+        ));
     }
+    state.approvals.set_mode(parsed);
     if let Some(ref dir) = state.data_dir {
         let _ = std::fs::create_dir_all(dir);
         let _ = std::fs::write(dir.join("approval-mode.txt"), parsed.as_str());
     }
-    Json(serde_json::json!({
+    let actor = current_user_id(&state, &headers, peer_ip)
+        .await
+        .unwrap_or_else(|| "-".to_owned());
+    super::security::audit_web_event(
+        &state,
+        &format!("approval_mode_{}", parsed.as_str()),
+        &actor,
+        "approval mode changed via API",
+    );
+    Ok(Json(serde_json::json!({
         "ok": true,
         "mode": parsed.as_str(),
-    }))
+    })))
 }
 
 pub(crate) async fn list_native_plugins_handler(
@@ -286,6 +305,77 @@ pub(crate) struct OAuthCallbackQuery {
     pub(crate) error_description: Option<String>,
 }
 
+/// Constant bootstrap script of the OAuth callback page: reads the
+/// JSON data block and posts it to the opener at this origin. It
+/// contains no interpolated data, so its sha256 hash is stable and
+/// pinned in the response CSP (no `'unsafe-inline'` needed).
+const OAUTH_CALLBACK_SCRIPT: &str = "try{var p=JSON.parse(document.getElementById('oauth-payload').textContent);if(window.opener){window.opener.postMessage(p,location.origin);}}catch(e){}setTimeout(()=>window.close(),1200);";
+
+/// Escape a JSON document for embedding in a
+/// `<script type="application/json">` block: `<`, `>`, `&`,
+/// U+2028 and U+2029 become `\uXXXX` so no sequence can terminate
+/// the element or the script string.
+fn escape_json_for_script_block(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for ch in json.chars() {
+        match ch {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// HTML-escape text for the callback page (element and attribute
+/// contexts): `& < > " '` all become entities.
+fn escape_html_text(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+/// base64 (standard alphabet, padded) of bytes — for CSP hashes.
+fn base64_standard(bytes: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// CSP for the callback page: the only inline script is the
+/// constant [`OAUTH_CALLBACK_SCRIPT`], pinned by hash.
+fn oauth_callback_csp() -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(OAUTH_CALLBACK_SCRIPT.as_bytes());
+    format!(
+        "default-src 'none'; script-src 'sha256-{}'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+        base64_standard(&hash)
+    )
+}
+
 pub(crate) async fn plugin_oauth_callback_handler(
     State(state): State<Arc<WebState>>,
     Query(q): Query<OAuthCallbackQuery>,
@@ -346,15 +436,13 @@ pub(crate) async fn plugin_oauth_callback_handler(
             )
         }
     };
-    let safe_title = title
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
-    let safe_msg = msg
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
+    let safe_title = escape_html_text(&title);
+    let safe_msg = escape_html_text(&msg);
     let accent = if ok { "#3fb950" } else { "#f87171" };
+    // Attacker-controlled error text lives ONLY inside the JSON
+    // data block (script-context escaped); the bootstrap script
+    // below is a constant with no interpolation.
+    let payload_escaped = escape_json_for_script_block(&payload_json);
     let html = format!(
         r#"<!doctype html><html lang="de"><head><meta charset="utf-8"><title>{safe_title}</title>
 <style>body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f0f11;color:#f2f2f5;font-family:Inter,system-ui,sans-serif;padding:24px;}}
@@ -362,13 +450,10 @@ pub(crate) async fn plugin_oauth_callback_handler(
 .dot{{width:42px;height:42px;border-radius:999px;background:{accent}22;color:{accent};display:inline-flex;align-items:center;justify-content:center;font-size:20px;font-weight:700;margin-bottom:12px;}}
 h1{{margin:0 0 8px;font-size:18px;}}p{{margin:0;color:#a1a1aa;font-size:13.5px;line-height:1.5;}}</style></head>
 <body><div class="card"><div class="dot">{icon}</div><h1>{safe_title}</h1><p>{safe_msg}</p></div>
-<script>try{{if(window.opener){{window.opener.postMessage({payload_json},"*");}}}}catch(e){{}}{auto_close}</script></body></html>"#,
+<script type="application/json" id="oauth-payload">{payload_escaped}</script>
+<script>{script}</script></body></html>"#,
         icon = if ok { "✓" } else { "!" },
-        auto_close = if ok {
-            "setTimeout(()=>window.close(),1200);"
-        } else {
-            ""
-        },
+        script = OAUTH_CALLBACK_SCRIPT,
     );
     Response::builder()
         .status(if ok {
@@ -377,6 +462,13 @@ h1{{margin:0 0 8px;font-size:18px;}}p{{margin:0;color:#a1a1aa;font-size:13.5px;l
             StatusCode::BAD_REQUEST
         })
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        // This page's own CSP: hash-pinned constant script only, so
+        // it stays valid when the global CSP drops 'unsafe-inline'.
+        .header(
+            header::HeaderName::from_static("content-security-policy"),
+            header::HeaderValue::from_str(&oauth_callback_csp())
+                .unwrap_or_else(|_| header::HeaderValue::from_static("default-src 'none'")),
+        )
         .body(Body::from(html))
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }

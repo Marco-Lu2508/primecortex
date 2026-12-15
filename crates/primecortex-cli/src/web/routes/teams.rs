@@ -71,10 +71,14 @@ pub(crate) struct TeamSinceQuery {
     pub(crate) limit: Option<usize>,
 }
 
+/// Authenticate a team-sync request: resolves the presented bearer
+/// token to its peer identity (per-peer tokens bind author/node;
+/// the shared token resolves unbound). `None` (unknown token, or no
+/// token configured = sync disabled) is 401.
 pub(crate) fn check_team_auth(
     ts: &primecortex_vault::TeamSyncStore,
     headers: &axum::http::HeaderMap,
-) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+) -> Result<primecortex_vault::PeerIdentity, (StatusCode, Json<serde_json::Value>)> {
     let presented = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -83,14 +87,12 @@ pub(crate) fn check_team_auth(
                 .or_else(|| s.strip_prefix("bearer "))
         })
         .map(str::trim);
-    if ts.verify_token(presented) {
-        Ok(())
-    } else {
-        Err(err_json(
+    ts.authenticate_token(presented).ok_or_else(|| {
+        err_json(
             StatusCode::UNAUTHORIZED,
             "invalid or missing team sync bearer token",
-        ))
-    }
+        )
+    })
 }
 
 pub(crate) async fn team_knowledge_get_handler(
@@ -126,10 +128,12 @@ pub(crate) async fn team_knowledge_post_handler(
     Json(req): Json<TeamKnowledgePostBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let ts = get_team_store(&state)?;
-    check_team_auth(&ts, &headers)?;
+    let identity = check_team_auth(&ts, &headers)?;
     let my_node = ts.status().node_id;
     let accepted = if let Some(batch) = req.entries {
-        ts.ingest_entries(&batch)
+        // Authenticated ingest: a bound per-peer identity rejects
+        // entries authored by anyone else (hash recomputed inside).
+        ts.ingest_entries_as(&batch, Some(&identity))
             .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?
     } else if let (Some(title), Some(body)) = (req.title, req.body) {
         let entry = ts

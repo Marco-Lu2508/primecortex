@@ -87,11 +87,12 @@ pub(crate) async fn resize_terminal_session_handler(
 }
 
 pub(crate) async fn ws_terminal_handler(
+    State(state): State<Arc<WebState>>,
     AxPath(id): AxPath<String>,
     headers: HeaderMap,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
-    validate_ws_origin(&headers)?;
+    validate_ws_origin(&state, &headers).await?;
     let (initial, mut rx) = primecortex_tools::web_subscribe_session(&id)
         .map_err(|e| err_json(StatusCode::NOT_FOUND, &e.to_string()))?;
     Ok(ws.on_upgrade(move |socket| async move {

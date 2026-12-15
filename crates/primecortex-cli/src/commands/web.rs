@@ -74,6 +74,39 @@ pub(crate) async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
         .unwrap_or_else(primecortex_cli::web::delegation_depth_from_env);
     let skills_root = skills_dir(&dir);
     let _ = primecortex_skills::SkillRegistry::seed_builtin_skills(&skills_root);
+    let auth_mgr = Arc::new(primecortex_cli::web::auth::AuthManager::from_env());
+    let has_auth = token.is_some() || auth_mgr.is_auth_required(None);
+    let port = flags.port.unwrap_or(8765);
+    let host = flags
+        .host
+        .clone()
+        .unwrap_or_else(|| primecortex_cli::web::web_default_bind().to_owned());
+    let bind_ip =
+        primecortex_cli::web::web_validate_bind(&host).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let addr = std::net::SocketAddr::new(bind_ip, port);
+    // Fail closed: a non-loopback bind without any auth method would
+    // expose the agent (PTY terminal, provider keys, MCP installs)
+    // to the network. Refuse to start (exit 2) unless the operator
+    // passes the explicit --insecure-no-auth override.
+    let insecure_no_auth = args.iter().any(|a| a == "--insecure-no-auth");
+    if !addr.ip().is_loopback() && !has_auth && !insecure_no_auth {
+        eprintln!(
+            "REFUSED: primecortex web would bind {addr} (not loopback) with no authentication \
+             configured. Set PRIMECORTEX_WEB_TOKEN (or PRIMECORTEX_ADMIN_USER/PASSWORD_HASH, \
+             or OIDC) to require authentication, bind 127.0.0.1 instead, or pass \
+             --insecure-no-auth to override explicitly (unsafe: anyone who can reach the \
+             port gets full agent access)."
+        );
+        std::process::exit(2);
+    }
+    if !addr.ip().is_loopback() && !has_auth {
+        eprintln!(
+            "WARNING: --insecure-no-auth is set and no authentication is configured — \
+             primecortex web binds {addr} (NOT loopback) and EVERYONE who can reach it \
+             can use the agent with full tool access. This is unsafe; set \
+             PRIMECORTEX_WEB_TOKEN."
+        );
+    }
     let state = Arc::new(
         primecortex_cli::web::WebState::new(
             store,
@@ -96,13 +129,9 @@ pub(crate) async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
         .with_inbox(inbox_store)
         .with_team_sync(team_sync_store)
         .with_remote_hub(remote_hub)
-        .with_auth(Arc::new(primecortex_cli::web::auth::AuthManager::from_env())),
+        .with_auth(auth_mgr)
+        .with_bind_addr(addr),
     );
-    let port = flags.port.unwrap_or(8765);
-    let host = flags.host.clone().unwrap_or_else(|| "127.0.0.1".to_owned());
-    let addr: std::net::SocketAddr = format!("{host}:{port}")
-        .parse()
-        .map_err(|e| anyhow::anyhow!("bad --host/--port {host}:{port}: {e}"))?;
     if !addr.ip().is_loopback() {
         eprintln!(
             "WARNING: primecortex web binds {addr} (NOT loopback). Anyone who can reach it can use the agent \
@@ -110,13 +139,13 @@ pub(crate) async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
              this binary serves plain HTTP only."
         );
     }
-    if token.is_none() {
+    if !has_auth {
         eprintln!(
-            "WARNING: PRIMECORTEX_WEB_TOKEN is not set — the web API is open to anyone who can reach {addr} \
-             (loopback containment only). Set the token env var to gate /api and /v1 with a Bearer token."
+            "WARNING: no web authentication is configured — the web API is open to anyone who can reach {addr} \
+             (loopback containment only). Set PRIMECORTEX_WEB_TOKEN to gate /api and /v1 with a Bearer token."
         );
     } else {
-        eprintln!("primecortex web: token gate on (PRIMECORTEX_WEB_TOKEN set)");
+        eprintln!("primecortex web: authentication gate on");
     }
     eprintln!(
         "primecortex web serving http://{addr}/ (provider={}, model={}, data-dir={}) — Ctrl-C to stop",

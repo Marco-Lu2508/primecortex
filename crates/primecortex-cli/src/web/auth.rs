@@ -27,16 +27,26 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
-use super::{WebState, constant_time_eq};
+use super::{PeerAddr, WebState, constant_time_eq};
 
 /// Session cookie name (`HttpOnly; SameSite=Lax; Path=/`).
 pub const SESSION_COOKIE_NAME: &str = "pc_session";
-/// Default session lifetime (7 days).
-const SESSION_TTL: Duration = Duration::from_secs(7 * 86_400);
+/// OIDC state binding cookie name (binds the PKCE flow to the browser).
+pub const OIDC_STATE_COOKIE_NAME: &str = "pc_oidc_state";
+/// Session lifetime (12 hours; rotated on every login).
+const SESSION_TTL: Duration = Duration::from_secs(12 * 3_600);
 /// Pending OIDC PKCE state TTL (10 minutes).
 const OIDC_STATE_TTL: Duration = Duration::from_secs(600);
+/// Step-up freshness window for privileged actions (5 minutes).
+const STEP_UP_TTL: Duration = Duration::from_secs(300);
 /// OWASP-recommended PBKDF2-HMAC-SHA256 iteration count.
 const PBKDF2_ITERATIONS: u32 = 600_000;
+/// Well-formed PBKDF2 hash of an unguessable throwaway value (16 zero
+/// salt bytes, 32 zero derived bytes): verifying against it costs the
+/// same PBKDF2 work as a real hash, so unknown-user logins take the
+/// same time as wrong-password logins.
+pub(crate) const DUMMY_PASSWORD_HASH: &str =
+    "$pbkdf2-sha256$i=600000$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 /// Authenticated user identity stored in a web session or extracted from SSO.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -61,6 +71,9 @@ struct PendingOidcState {
     code_verifier: String,
     nonce: String,
     created_at: Instant,
+    /// Random binding value mirrored into the `pc_oidc_state` cookie;
+    /// the callback must present it (browser-bound state).
+    browser_binding: String,
 }
 
 /// Optional local username + PBKDF2-HMAC-SHA256 password hash config.
@@ -88,6 +101,10 @@ pub struct OidcConfig {
 pub struct TrustedProxyConfig {
     pub header_name: String,
     pub allowed_cidrs: Vec<CidrRange>,
+    /// Shared secret the proxy must present in
+    /// `x-primecortex-proxy-secret` (constant-time compared). Without
+    /// it the identity header is never trusted.
+    pub secret: Option<String>,
 }
 
 /// Simple IPv4/IPv6 CIDR matcher (zero extra dependencies).
@@ -163,6 +180,9 @@ pub struct AuthManager {
     oidc_states: Mutex<HashMap<String, PendingOidcState>>,
     discovery_cache: Mutex<Option<OidcDiscoveryDoc>>,
     jwks_cache: Mutex<Option<(Instant, JwksDoc)>>,
+    jwks_last_fetch: Mutex<Option<Instant>>,
+    step_ups: Mutex<HashMap<String, Instant>>,
+    login_limiter: super::ratelimit::IpRateLimiter,
     http: reqwest::Client,
 }
 
@@ -178,6 +198,9 @@ impl AuthManager {
             oidc_states: Mutex::new(HashMap::new()),
             discovery_cache: Mutex::new(None),
             jwks_cache: Mutex::new(None),
+            jwks_last_fetch: Mutex::new(None),
+            step_ups: Mutex::new(HashMap::new()),
+            login_limiter: super::ratelimit::IpRateLimiter::new(),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(15))
                 .build()
@@ -224,6 +247,7 @@ impl AuthManager {
             mgr.trusted_proxy = Some(TrustedProxyConfig {
                 header_name,
                 allowed_cidrs,
+                secret: env_nonempty("PRIMECORTEX_TRUSTED_PROXY_SECRET"),
             });
         }
         mgr
@@ -279,6 +303,9 @@ impl AuthManager {
     }
 
     /// Validate optional trusted reverse-proxy SSO header against `peer_ip`.
+    /// The proxy must additionally present the shared secret
+    /// (`PRIMECORTEX_TRUSTED_PROXY_SECRET`) in `x-primecortex-proxy-secret`;
+    /// without a configured secret the header is never trusted.
     /// When `peer_ip` is unknown (e.g. unit test `oneshot`), only loopback headers
     /// without a remote peer are rejected unless `peer_ip` matches `allowed_cidrs`.
     #[must_use]
@@ -288,8 +315,16 @@ impl AuthManager {
         peer_ip: Option<IpAddr>,
     ) -> Option<AuthUser> {
         let cfg = self.trusted_proxy.as_ref()?;
+        let secret = cfg.secret.as_deref()?;
         let ip = peer_ip?;
         if !cfg.allowed_cidrs.iter().any(|c| c.contains(ip)) {
+            return None;
+        }
+        let presented = headers
+            .get("x-primecortex-proxy-secret")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)?;
+        if !constant_time_eq(presented.as_bytes(), secret.as_bytes()) {
             return None;
         }
         let val = headers
@@ -305,6 +340,37 @@ impl AuthManager {
             method: "trusted_proxy".to_owned(),
             groups: Vec::new(),
         })
+    }
+
+    /// Record a fresh step-up (re-auth) for `user_id` (5 min window).
+    pub async fn record_step_up(&self, user_id: &str) {
+        let now = Instant::now();
+        let mut map = self.step_ups.lock().await;
+        map.retain(|_, t| now.duration_since(*t) < STEP_UP_TTL);
+        map.insert(user_id.to_owned(), now);
+    }
+
+    /// Whether `user_id` step-up-authenticated within the last 5 minutes.
+    pub async fn step_up_fresh(&self, user_id: &str) -> bool {
+        let mut map = self.step_ups.lock().await;
+        let now = Instant::now();
+        map.retain(|_, t| now.duration_since(*t) < STEP_UP_TTL);
+        map.contains_key(user_id)
+    }
+
+    /// Whether login attempts for `key` (peer IP) are locked out.
+    pub async fn login_limited(&self, key: &str) -> bool {
+        self.login_limiter.is_locked(key).await
+    }
+
+    /// Record a failed login attempt for `key`.
+    pub async fn record_login_failure(&self, key: &str) {
+        self.login_limiter.record_failure(key).await;
+    }
+
+    /// Clear login failure state for `key` after a successful login.
+    pub async fn record_login_success(&self, key: &str) {
+        self.login_limiter.record_success(key).await;
     }
 
     /// Fetch and cache the OIDC discovery document (`/.well-known/openid-configuration`).
@@ -330,13 +396,24 @@ impl AuthManager {
         Ok(doc)
     }
 
-    /// Fetch and cache JWKS keys (10-minute TTL; force refresh on unknown `kid`).
+    /// Fetch and cache JWKS keys (10-minute TTL; force refresh on unknown
+    /// `kid` is throttled to one fetch per 60 s so a stream of bad tokens
+    /// cannot turn the IdP into an amplifier).
     async fn oidc_jwks(&self, jwks_uri: &str, force_refresh: bool) -> Result<JwksDoc, String> {
         if !force_refresh
             && let Some((ts, doc)) = self.jwks_cache.lock().await.as_ref()
             && ts.elapsed() < Duration::from_secs(600)
         {
             return Ok(doc.clone());
+        }
+        if force_refresh
+            && let Some(last) = *self.jwks_last_fetch.lock().await
+            && last.elapsed() < Duration::from_secs(60)
+        {
+            return match self.jwks_cache.lock().await.as_ref() {
+                Some((_, doc)) => Ok(doc.clone()),
+                None => Err("OIDC JWKS refresh throttled (retry shortly)".to_owned()),
+            };
         }
         let resp = self
             .http
@@ -352,6 +429,7 @@ impl AuthManager {
             .await
             .map_err(|e| format!("OIDC JWKS parse error: {e}"))?;
         *self.jwks_cache.lock().await = Some((Instant::now(), doc.clone()));
+        *self.jwks_last_fetch.lock().await = Some(Instant::now());
         Ok(doc)
     }
 }
@@ -575,6 +653,11 @@ pub fn verify_oidc_id_token(
     if now_unix > exp.saturating_add(60) {
         return Err("OIDC ID token has expired".to_owned());
     }
+    if let Some(nbf) = claims.get("nbf").and_then(|v| v.as_u64())
+        && now_unix.saturating_add(60) < nbf
+    {
+        return Err("OIDC ID token is not yet valid (`nbf`)".to_owned());
+    }
     let nonce = claims
         .get("nonce")
         .and_then(|v| v.as_str())
@@ -653,10 +736,20 @@ pub fn check_oidc_allowlists(
     })
 }
 
+/// Whether cookies must carry `Secure`: server configuration only —
+/// `PRIMECORTEX_WEB_SECURE_COOKIES=1` or an https
+/// `PRIMECORTEX_WEB_PUBLIC_URL`. Never derived from the spoofable
+/// `x-forwarded-proto` request header.
+#[must_use]
+pub fn secure_cookies_enabled() -> bool {
+    std::env::var("PRIMECORTEX_WEB_SECURE_COOKIES").as_deref() == Ok("1")
+        || std::env::var("PRIMECORTEX_WEB_PUBLIC_URL")
+            .is_ok_and(|u| u.trim_start().starts_with("https://"))
+}
+
 /// Build `Set-Cookie` header value for an `HttpOnly` session cookie.
 #[must_use]
-pub fn build_session_cookie(sid: &str, headers: &HeaderMap) -> String {
-    let secure = is_https_request(headers);
+pub fn build_session_cookie(sid: &str, secure: bool) -> String {
     let mut cookie = format!(
         "{SESSION_COOKIE_NAME}={sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
         SESSION_TTL.as_secs()
@@ -669,8 +762,7 @@ pub fn build_session_cookie(sid: &str, headers: &HeaderMap) -> String {
 
 /// Build `Set-Cookie` header value that immediately expires the session cookie.
 #[must_use]
-pub fn build_clear_cookie(headers: &HeaderMap) -> String {
-    let secure = is_https_request(headers);
+pub fn build_clear_cookie(secure: bool) -> String {
     let mut cookie = format!("{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
     if secure {
         cookie.push_str("; Secure");
@@ -678,15 +770,28 @@ pub fn build_clear_cookie(headers: &HeaderMap) -> String {
     cookie
 }
 
-fn is_https_request(headers: &HeaderMap) -> bool {
-    headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("https"))
-        || headers
-            .get(header::ORIGIN)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.starts_with("https://"))
+/// Build the OIDC state-binding cookie (`pc_oidc_state`, 10 min).
+#[must_use]
+pub fn build_oidc_state_cookie(binding: &str, secure: bool) -> String {
+    let mut cookie = format!(
+        "{OIDC_STATE_COOKIE_NAME}={binding}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
+        OIDC_STATE_TTL.as_secs()
+    );
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    cookie
+}
+
+/// Build the cookie value that clears the OIDC state binding.
+#[must_use]
+pub fn build_clear_oidc_state_cookie(secure: bool) -> String {
+    let mut cookie =
+        format!("{OIDC_STATE_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    cookie
 }
 
 /// Extract a named cookie from the `Cookie` header.
@@ -762,12 +867,31 @@ pub struct LoginPayload {
 
 /// `POST /api/auth/login` — authenticates via `PRIMECORTEX_WEB_TOKEN` or
 /// `PRIMECORTEX_ADMIN_USER` + `PRIMECORTEX_ADMIN_PASSWORD_HASH` and issues an
-/// `HttpOnly; SameSite=Lax` session cookie.
+/// `HttpOnly; SameSite=Lax` session cookie. Per-IP rate-limited
+/// (10 failures = lockout with exponential backoff); the password
+/// PBKDF2 always runs (dummy hash for unknown users) so response
+/// timing does not reveal whether the username exists; any previous
+/// session cookie is revoked (rotation).
 pub async fn auth_login_handler(
     State(state): State<Arc<WebState>>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Json(payload): Json<LoginPayload>,
 ) -> Response {
+    let peer_key = peer
+        .0
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "unknown".to_owned());
+    if state.auth.login_limited(&peer_key).await {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "too many failed login attempts — retry later"
+            })),
+        )
+            .into_response();
+    }
     let mut authed_user: Option<AuthUser> = None;
 
     // 1. Token login
@@ -789,26 +913,39 @@ pub async fn auth_login_handler(
         });
     }
 
-    // 2. Local username + PBKDF2-HMAC-SHA256 password login
+    // 2. Local username + PBKDF2-HMAC-SHA256 password login. The
+    //    username compare never short-circuits the PBKDF2 verify, and
+    //    unknown users verify against a dummy hash (equal work).
     if authed_user.is_none()
-        && let (Some(cfg), Some(user_in), Some(pass_in)) = (
-            state.auth.password.as_ref(),
-            payload.username.as_deref().map(str::trim),
-            payload.password.as_deref(),
-        )
-        && constant_time_eq(user_in.as_bytes(), cfg.username.as_bytes())
-        && verify_password(pass_in, &cfg.password_hash)
+        && let Some(pass_in) = payload.password.as_deref()
     {
-        authed_user = Some(AuthUser {
-            id: cfg.username.clone(),
-            name: cfg.username.clone(),
-            email: None,
-            method: "password".to_owned(),
-            groups: Vec::new(),
-        });
+        match state.auth.password.as_ref() {
+            Some(cfg) => {
+                let user_in = payload
+                    .username
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default();
+                let user_ok = constant_time_eq(user_in.as_bytes(), cfg.username.as_bytes());
+                let pass_ok = verify_password(pass_in, &cfg.password_hash);
+                if user_ok && pass_ok {
+                    authed_user = Some(AuthUser {
+                        id: cfg.username.clone(),
+                        name: cfg.username.clone(),
+                        email: None,
+                        method: "password".to_owned(),
+                        groups: Vec::new(),
+                    });
+                }
+            }
+            None => {
+                let _ = verify_password(pass_in, DUMMY_PASSWORD_HASH);
+            }
+        }
     }
 
     let Some(user) = authed_user else {
+        state.auth.record_login_failure(&peer_key).await;
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({
@@ -818,9 +955,14 @@ pub async fn auth_login_handler(
         )
             .into_response();
     };
+    state.auth.record_login_success(&peer_key).await;
 
+    // Rotation: revoke any pre-login session carried by this browser.
+    if let Some(old_sid) = extract_cookie(&headers, SESSION_COOKIE_NAME) {
+        state.auth.delete_session(&old_sid).await;
+    }
     let sid = state.auth.create_session(user.clone()).await;
-    let cookie = build_session_cookie(&sid, &headers);
+    let cookie = build_session_cookie(&sid, secure_cookies_enabled());
     let mut resp = Json(serde_json::json!({
         "ok": true,
         "authenticated": true,
@@ -833,6 +975,86 @@ pub async fn auth_login_handler(
     resp
 }
 
+#[derive(Debug, Deserialize)]
+pub struct StepUpPayload {
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+}
+
+/// `POST /api/auth/step-up` — fresh re-authentication for privileged
+/// actions (enabling `full_auto`, provider `base_url` changes, MCP
+/// stdio commands). Succeeds with the global token or the local
+/// admin password; the resulting 5-minute freshness window is keyed
+/// by the acting user id and recorded in the audit log. Rate-limited
+/// per peer IP like login.
+pub async fn auth_step_up_handler(
+    State(state): State<Arc<WebState>>,
+    peer: PeerAddr,
+    headers: HeaderMap,
+    Json(payload): Json<StepUpPayload>,
+) -> Response {
+    let peer_ip = peer.0;
+    let peer_key = peer_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "unknown".to_owned());
+    let limiter_key = format!("stepup:{peer_key}");
+    if state.auth.login_limited(&limiter_key).await {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({"ok": false, "error": "too many failed step-up attempts — retry later"})),
+        )
+            .into_response();
+    }
+    let mut credential_id: Option<String> = None;
+    if let (Some(expected), Some(provided)) = (
+        state.token.as_deref(),
+        payload
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) && constant_time_eq(provided.as_bytes(), expected.as_bytes())
+    {
+        credential_id = Some("token".to_owned());
+    }
+    if credential_id.is_none()
+        && let Some(pass_in) = payload.password.as_deref()
+    {
+        match state.auth.password.as_ref() {
+            Some(cfg) => {
+                if verify_password(pass_in, &cfg.password_hash) {
+                    credential_id = Some(cfg.username.clone());
+                }
+            }
+            None => {
+                let _ = verify_password(pass_in, DUMMY_PASSWORD_HASH);
+            }
+        }
+    }
+    let Some(cred_id) = credential_id else {
+        state.auth.record_login_failure(&limiter_key).await;
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"ok": false, "error": "step-up authentication failed"})),
+        )
+            .into_response();
+    };
+    state.auth.record_login_success(&limiter_key).await;
+    let uid = super::current_user_id(&state, &headers, peer_ip)
+        .await
+        .unwrap_or(cred_id);
+    state.auth.record_step_up(&uid).await;
+    super::security::audit_web_event(&state, "step_up", &uid, "fresh re-authentication");
+    Json(serde_json::json!({
+        "ok": true,
+        "user_id": uid,
+        "step_up_expires_in_secs": STEP_UP_TTL.as_secs(),
+    }))
+    .into_response()
+}
+
 /// `POST /api/auth/logout` — revokes the active session and clears the cookie.
 pub async fn auth_logout_handler(
     State(state): State<Arc<WebState>>,
@@ -841,7 +1063,7 @@ pub async fn auth_logout_handler(
     if let Some(sid) = extract_cookie(&headers, SESSION_COOKIE_NAME) {
         state.auth.delete_session(&sid).await;
     }
-    let clear = build_clear_cookie(&headers);
+    let clear = build_clear_cookie(secure_cookies_enabled());
     let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
     if let Ok(hv) = HeaderValue::from_str(&clear) {
         resp.headers_mut().append(header::SET_COOKIE, hv);
@@ -872,6 +1094,7 @@ pub async fn auth_oidc_start_handler(State(state): State<Arc<WebState>>) -> Resp
     let nonce = random_urlsafe_token(24);
     let verifier = random_urlsafe_token(48);
     let challenge = pkce_s256_challenge(&verifier);
+    let browser_binding = random_urlsafe_token(24);
 
     {
         let mut map = state.auth.oidc_states.lock().await;
@@ -882,6 +1105,7 @@ pub async fn auth_oidc_start_handler(State(state): State<Arc<WebState>>) -> Resp
                 code_verifier: verifier,
                 nonce: nonce.clone(),
                 created_at: Instant::now(),
+                browser_binding: browser_binding.clone(),
             },
         );
     }
@@ -901,7 +1125,14 @@ pub async fn auth_oidc_start_handler(State(state): State<Arc<WebState>>) -> Resp
         url_encode(&nonce),
         url_encode(&challenge),
     );
-    Redirect::temporary(&redirect_url).into_response()
+    // Bind the flow to this browser: the callback must present the
+    // matching `pc_oidc_state` cookie.
+    let mut resp = Redirect::temporary(&redirect_url).into_response();
+    let binding_cookie = build_oidc_state_cookie(&browser_binding, secure_cookies_enabled());
+    if let Ok(hv) = HeaderValue::from_str(&binding_cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, hv);
+    }
+    resp
 }
 
 #[derive(Debug, Deserialize)]
@@ -950,6 +1181,15 @@ pub async fn auth_oidc_callback_handler(
     let Some(pending) = pending else {
         return Redirect::temporary("/?auth_error=invalid_or_expired_oidc_state").into_response();
     };
+    // Browser binding: the callback must carry the `pc_oidc_state`
+    // cookie issued by the start handler for this exact flow.
+    let presented_binding = extract_cookie(&headers, OIDC_STATE_COOKIE_NAME).unwrap_or_default();
+    if !constant_time_eq(
+        presented_binding.as_bytes(),
+        pending.browser_binding.as_bytes(),
+    ) {
+        return Redirect::temporary("/?auth_error=oidc_state_binding_mismatch").into_response();
+    }
     let doc = match state.auth.oidc_discovery(cfg).await {
         Ok(d) => d,
         Err(e) => {
@@ -1061,10 +1301,19 @@ pub async fn auth_oidc_callback_handler(
         }
     };
 
+    // Rotation: revoke any pre-login session; clear the OIDC binding.
+    if let Some(old_sid) = extract_cookie(&headers, SESSION_COOKIE_NAME) {
+        state.auth.delete_session(&old_sid).await;
+    }
     let sid = state.auth.create_session(user).await;
-    let cookie = build_session_cookie(&sid, &headers);
+    let secure = secure_cookies_enabled();
+    let cookie = build_session_cookie(&sid, secure);
     let mut resp = Redirect::temporary("/").into_response();
     if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, hv);
+    }
+    let clear_binding = build_clear_oidc_state_cookie(secure);
+    if let Ok(hv) = HeaderValue::from_str(&clear_binding) {
         resp.headers_mut().append(header::SET_COOKIE, hv);
     }
     resp
@@ -1282,9 +1531,9 @@ mod tests {
 
     #[test]
     fn cidr_and_cookie_helpers_work() {
-        let c4 = CidrRange::parse("10.7.0.0/24").expect("v4");
-        assert!(c4.contains("10.7.0.6".parse().expect("ip")));
-        assert!(!c4.contains("10.8.0.6".parse().expect("ip")));
+        let c4 = CidrRange::parse("192.0.2.0/24").expect("v4");
+        assert!(c4.contains("192.0.2.6".parse().expect("ip")));
+        assert!(!c4.contains("192.0.3.6".parse().expect("ip")));
         let c6 = CidrRange::parse("::1/128").expect("v6");
         assert!(c6.contains("::1".parse().expect("ip")));
 
@@ -1296,6 +1545,77 @@ mod tests {
         assert_eq!(
             extract_cookie(&hm, SESSION_COOKIE_NAME).as_deref(),
             Some("abc123")
+        );
+    }
+
+    #[test]
+    fn constant_time_eq_has_no_length_early_return() {
+        // Different lengths never compare equal, including the
+        // all-zero-bytes corner where a truncated length fold would
+        // wrongly claim equality.
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+        assert!(!constant_time_eq(b"abcd", b"abc"));
+        assert!(!constant_time_eq(&[0u8; 256], &[]));
+        assert!(!constant_time_eq(&[0u8; 512], &[0u8; 256]));
+        assert!(constant_time_eq(&[], &[]));
+    }
+
+    #[test]
+    fn oidc_nbf_in_future_is_rejected() {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+            .expect("gen es256");
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+            .expect("from_pkcs8");
+        let pub_bytes = kp.public_key().as_ref();
+        let jwks = JwksDoc {
+            keys: vec![JwkKey {
+                kty: "EC".into(),
+                kid: Some("k1".into()),
+                alg: Some("ES256".into()),
+                n: None,
+                e: None,
+                crv: Some("P-256".into()),
+                x: Some(b64url_encode(&pub_bytes[1..33])),
+                y: Some(b64url_encode(&pub_bytes[33..65])),
+            }],
+        };
+        let header_b64 = b64url_encode(br#"{"alg":"ES256","kid":"k1","typ":"JWT"}"#);
+        let payload = serde_json::json!({
+            "iss": "https://idp.example.com",
+            "sub": "u-123",
+            "aud": "pc-client",
+            "exp": 2_000_000_000u64,
+            "nbf": 1_900_000_000u64,
+            "nonce": "n-xyz"
+        });
+        let payload_b64 = b64url_encode(&serde_json::to_vec(&payload).expect("json"));
+        let signing_input = format!("{header_b64}.{payload_b64}");
+        let sig = kp.sign(&rng, signing_input.as_bytes()).expect("sign");
+        let jwt = format!("{signing_input}.{}", b64url_encode(sig.as_ref()));
+        // now is 1000 s before nbf (beyond the 60 s leeway) -> rejected.
+        let err = verify_oidc_id_token(
+            &jwt,
+            &jwks,
+            "https://idp.example.com",
+            "pc-client",
+            "n-xyz",
+            1_899_999_000,
+        )
+        .expect_err("nbf future token");
+        assert!(err.contains("nbf"), "err: {err}");
+        // After nbf the same token verifies.
+        assert!(
+            verify_oidc_id_token(
+                &jwt,
+                &jwks,
+                "https://idp.example.com",
+                "pc-client",
+                "n-xyz",
+                1_900_000_100,
+            )
+            .is_ok()
         );
     }
 }

@@ -116,8 +116,6 @@ pub fn router(state: Arc<WebState>) -> Router {
             "/api/media/artifacts/{session_id}/{filename}",
             get(media_api::get_media_artifact_handler),
         )
-        .route("/api/media/tts", post(media_api::post_media_tts_handler))
-        .route("/api/media/stt", post(media_api::post_media_stt_handler))
         .route(
             "/api/media/config",
             get(media_api::get_media_config_handler).post(media_api::set_media_config_handler),
@@ -188,7 +186,6 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/inbox/read-all", post(read_all_inbox_handler))
         .route("/api/inbox/{id}/read", post(read_inbox_item_handler))
         .route("/api/inbox/{id}", delete(delete_inbox_item_handler))
-        .route("/api/attachments", post(upload_attachment_handler))
         .route("/api/attachments/{id}", get(download_attachment_handler))
         .route("/api/team/status", get(team_status_handler))
         .route("/api/team/config", post(team_config_handler))
@@ -239,7 +236,23 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/v1/models", get(openai_models))
         .route("/v1/chat/completions", post(openai_chat_completions))
         .route("/a2a", post(a2a_rpc_handler))
+        .route("/api/ws-ticket", post(ratelimit::ws_ticket_handler))
+        .route("/api/auth/step-up", post(auth::auth_step_up_handler))
+        .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), token_gate));
+    // Upload/media payloads carry base64 bodies: explicit larger
+    // limit (64 MiB transport; the decoded-size cap is enforced in
+    // the handlers before/at decode time).
+    let uploads = Router::new()
+        .route("/api/attachments", post(upload_attachment_handler))
+        .route("/api/media/tts", post(media_api::post_media_tts_handler))
+        .route("/api/media/stt", post(media_api::post_media_stt_handler))
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(state.clone(), token_gate));
+    // Webhook bodies are HMAC-authenticated small JSON payloads.
+    let webhooks = Router::new()
+        .route("/api/webhooks/{id}", post(trigger_webhook))
+        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024));
     Router::new()
         .route("/health", get(health))
         .route("/", get(index))
@@ -251,7 +264,6 @@ pub fn router(state: Arc<WebState>) -> Router {
             get(plugin_oauth_callback_handler),
         )
         .route("/.well-known/agent.json", get(a2a_agent_card))
-        .route("/api/webhooks/{id}", post(trigger_webhook))
         .route("/api/auth/me", get(auth::auth_me_handler))
         .route("/api/auth/login", post(auth::auth_login_handler))
         .route("/api/auth/logout", post(auth::auth_logout_handler))
@@ -261,6 +273,21 @@ pub fn router(state: Arc<WebState>) -> Router {
             get(auth::auth_oidc_callback_handler),
         )
         .merge(api)
+        .merge(uploads)
+        .merge(webhooks)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security::request_timeout,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security::origin_check,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security::host_check,
+        ))
+        .layer(middleware::from_fn(security::security_headers))
         .with_state(state)
 }
 
