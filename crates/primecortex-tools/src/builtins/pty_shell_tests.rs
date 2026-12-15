@@ -353,3 +353,48 @@ async fn agent_can_list_read_and_write_shared_web_pty_terminal_without_stealing_
     let _ = web_kill_session(&web_id);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Idle-TTL pruning (B16): a session untouched past the TTL is
+/// terminated and forgotten at the next open; a touched session is
+/// kept. Constants are pinned so the limits cannot silently vanish.
+#[tokio::test]
+async fn idle_expired_pty_sessions_are_pruned_on_open() {
+    assert_eq!(MAX_PTY_SESSIONS, 32);
+    assert_eq!(PTY_SESSION_IDLE_TTL, Duration::from_secs(30 * 60));
+    let dir = temp_cwd("ttl");
+    let context = ctx(&dir, "pty-ttl-owner");
+    let stale_id = "pty-ttl-stale";
+    let fresh_id = "pty-ttl-fresh";
+
+    ShellOpenTool
+        .run(&context, serde_json::json!({"session": stale_id}))
+        .await
+        .expect("open stale");
+    ShellOpenTool
+        .run(&context, serde_json::json!({"session": fresh_id}))
+        .await
+        .expect("open fresh");
+
+    // Age only the stale session past the TTL.
+    with_sessions(|table| {
+        let stale = table.get_mut(stale_id).expect("stale session present");
+        stale.last_activity = Instant::now() - PTY_SESSION_IDLE_TTL - Duration::from_secs(1);
+        Ok(())
+    })
+    .expect("age stale session");
+
+    // Opening a third session prunes the expired one (and only it).
+    ShellOpenTool
+        .run(&context, serde_json::json!({"session": "pty-ttl-third"}))
+        .await
+        .expect("open third");
+
+    let remaining = web_list_sessions().expect("list sessions");
+    let ids: Vec<&str> = remaining.iter().map(|s| s.id.as_str()).collect();
+    assert!(!ids.contains(&stale_id), "expired session pruned: {ids:?}");
+    assert!(ids.contains(&fresh_id), "fresh session kept: {ids:?}");
+
+    let _ = web_kill_session(fresh_id);
+    let _ = web_kill_session("pty-ttl-third");
+    let _ = std::fs::remove_dir_all(&dir);
+}

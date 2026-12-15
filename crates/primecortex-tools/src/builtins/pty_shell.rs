@@ -32,7 +32,7 @@ use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Hard cap on buffered (unread) output per session, in characters.
 const MAX_BUFFER_CHARS: usize = 200_000;
@@ -42,6 +42,14 @@ const DEFAULT_READ_WAIT_MS: u64 = 500;
 const MAX_READ_WAIT_MS: u64 = 30_000;
 /// Grace period between SIGTERM and SIGKILL on `shell.kill` (Unix).
 const KILL_GRACE: Duration = Duration::from_millis(500);
+/// Max live PTY sessions across all owners (agent + web terminals).
+/// Opening beyond the cap is refused; expired sessions are pruned
+/// first, so the cap only bites when every slot is genuinely in use.
+pub(crate) const MAX_PTY_SESSIONS: usize = 32;
+/// Idle TTL for a PTY session: untouched sessions older than this are
+/// terminated and forgotten at the next open (their shells may be
+/// killed; reads/writes through `owned` refresh the timestamp).
+pub(crate) const PTY_SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// Reaped-child record: `(exit_code, signal_name)`.
 type ExitRecord = (u32, Option<String>);
@@ -75,6 +83,8 @@ struct PtySession {
     eof: Arc<Mutex<bool>>,
     /// Exit status once reaped (`exit_code` + `signal` text).
     exit: ExitSlot,
+    /// Last read/write/open touching this session (idle-TTL pruning).
+    last_activity: Instant,
 }
 
 impl PtySession {
@@ -148,24 +158,13 @@ fn wait_reaped(child: &mut Option<PtyChild>, budget: Duration) -> bool {
 }
 
 /// Signal the child's process group (Unix) or the child itself.
+/// Delegates to `proc::signal_process_group`: the `pid > 1` guard
+/// lives there, so `None`/0/1 pids can never signal init or
+/// broadcast, and Windows gets the `taskkill /T` fallback.
 fn kill_group(pid: Option<u32>, graceful: bool) {
-    #[cfg(unix)]
-    {
-        let Some(pid) = pid else { return };
-        let sig = if graceful { 15 } else { 9 }; // SIGTERM, then SIGKILL
-        // SAFETY: plain FFI kill with constant args; ESRCH tolerated.
-        unsafe extern "C" {
-            fn kill(pid: i32, sig: i32) -> i32;
-        }
-        unsafe {
-            let _ = kill(-(pid as i32), sig);
-            let _ = kill(pid as i32, sig);
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (pid, graceful);
-    }
+    let Some(pid) = pid else { return };
+    let sig = if graceful { 15 } else { 9 }; // SIGTERM, then SIGKILL
+    super::proc::signal_process_group(pid as i32, sig);
 }
 
 /// Spawn the platform shell on a fresh PTY inside `workdir`.
@@ -275,6 +274,7 @@ fn spawn_shell_with_term(
         live_tx,
         eof,
         exit: Arc::new(Mutex::new(None)),
+        last_activity: Instant::now(),
     })
 }
 
@@ -317,6 +317,21 @@ fn with_sessions<R>(f: impl FnOnce(&mut HashMap<String, PtySession>) -> Result<R
     f(guard.get_or_insert_with(HashMap::new))
 }
 
+/// Remove sessions idle past [`PTY_SESSION_IDLE_TTL`] from the table.
+/// The caller terminates the returned sessions AFTER releasing the
+/// table lock (terminate blocks on reap grace periods).
+fn prune_expired_sessions(table: &mut HashMap<String, PtySession>) -> Vec<PtySession> {
+    let expired: Vec<String> = table
+        .iter()
+        .filter(|(_, s)| s.last_activity.elapsed() > PTY_SESSION_IDLE_TTL)
+        .map(|(k, _)| k.clone())
+        .collect();
+    expired
+        .iter()
+        .filter_map(|key| table.remove(key))
+        .collect()
+}
+
 /// Resolve the session id argument, defaulting to the owning agent session.
 fn session_key(ctx: &ToolContext, arguments: &serde_json::Value) -> Result<String> {
     match optional_string(arguments, "session")? {
@@ -342,6 +357,8 @@ fn owned<'a>(
             "shell session {key:?} belongs to a different agent session"
         )));
     }
+    // Any authorized touch counts as activity for idle-TTL pruning.
+    session.last_activity = Instant::now();
     Ok(session)
 }
 
@@ -397,7 +414,14 @@ pub fn web_open_session(
     sess.cwd_display = cwd_display.clone();
     sess.cwd_full = cwd_full.clone();
     let pid = sess.pid;
-    with_sessions(|table| {
+    let mut pruned: Vec<PtySession> = Vec::new();
+    let result = with_sessions(|table| {
+        pruned = prune_expired_sessions(table);
+        if !table.contains_key(session_id) && table.len() >= MAX_PTY_SESSIONS {
+            return Err(PrimeCortexError::Tool(format!(
+                "shell session limit ({MAX_PTY_SESSIONS}) reached; kill a session first"
+            )));
+        }
         table.insert(session_id.to_owned(), sess);
         Ok(PtySessionInfo {
             id: session_id.to_owned(),
@@ -408,7 +432,12 @@ pub fn web_open_session(
             buffered_chars: 0,
             alive: true,
         })
-    })
+    });
+    // Terminate pruned sessions outside the table lock.
+    for mut old in pruned {
+        old.terminate();
+    }
+    result
 }
 
 /// Resize a live PTY session (rows x cols) for interactive web terminal & TUI apps.
@@ -449,6 +478,7 @@ pub fn web_write_session(session_id: &str, input: &str) -> Result<usize> {
         let s = table.get_mut(session_id).ok_or_else(|| {
             PrimeCortexError::NotFound(format!("terminal session {session_id:?} not found"))
         })?;
+        s.last_activity = Instant::now();
         s.writer
             .write_all(input.as_bytes())
             .map_err(|e| PrimeCortexError::Tool(format!("pty write: {e}")))?;
@@ -469,6 +499,7 @@ pub async fn web_read_session(
             let s = table.get_mut(session_id).ok_or_else(|| {
                 PrimeCortexError::NotFound(format!("terminal session {session_id:?} not found"))
             })?;
+            s.last_activity = Instant::now();
             let exit = s.poll_exit();
             let text = s
                 .buffer
@@ -551,11 +582,23 @@ impl Tool for ShellOpenTool {
         session.owner = owner;
         session.cwd_display = display.clone();
         let pid = session.pid;
-        with_sessions(|table| {
+        let mut pruned: Vec<PtySession> = Vec::new();
+        let insert_result = with_sessions(|table| {
+            pruned = prune_expired_sessions(table);
+            if !table.contains_key(&key) && table.len() >= MAX_PTY_SESSIONS {
+                return Err(PrimeCortexError::Tool(format!(
+                    "shell session limit ({MAX_PTY_SESSIONS}) reached; kill a session first"
+                )));
+            }
             // Re-opening replaces the old shell; its Drop terminates it.
             let _old = table.insert(key.clone(), session);
             Ok(())
-        })?;
+        });
+        // Terminate pruned sessions outside the table lock.
+        for mut old in pruned {
+            old.terminate();
+        }
+        insert_result?;
         Ok(ToolOutput::ok(serde_json::json!({
             "session": key,
             "cwd": display,
