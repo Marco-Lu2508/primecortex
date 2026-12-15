@@ -54,6 +54,7 @@ impl Drop for BrowserCleanupGuard {
 pub mod acp;
 pub mod auth;
 pub mod batch;
+pub mod bench_fixtures;
 pub mod bench_harness;
 pub mod daemon;
 pub mod doctor;
@@ -85,6 +86,7 @@ pub mod web;
 pub(crate) use acp::*;
 pub(crate) use auth::*;
 pub(crate) use batch::*;
+pub(crate) use bench_fixtures::*;
 pub(crate) use bench_harness::*;
 pub(crate) use daemon::*;
 pub(crate) use doctor::*;

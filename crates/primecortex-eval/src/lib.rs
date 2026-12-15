@@ -36,11 +36,13 @@ pub use cross_bench::{
     run_fake_bench, which_binary,
 };
 pub use harness_bench::{
-    ApprovalPolicy, BenchMode, BenchRow, EST_TOKENS_PER_TASK, FixtureServer, HarnessBank,
-    HarnessTask, RunBankOpts, SCHEMA_VERSION, TaskKind, append_spend_rows, budget_cap_usd,
-    chromium_configured, effective_prices, estimate_cost_usd, estimate_tokens, format_estimate,
-    format_tools_note, git_sha_and_source, load_bank, model_price_per_1m, pilot_record_to_row,
-    read_spend_file, render_report, resolve_mode, run_bank, summarise_spend,
+    ApprovalPolicy, BenchMode, BenchRow, EST_TOKENS_PER_TASK, FixtureRoute, FixtureServer,
+    HarnessBank, HarnessTask, LearningArm, PristineDir, RoutesToml, RunBankOpts, SCHEMA_VERSION,
+    TaskKind, append_spend_rows, budget_cap_usd, chromium_configured, confirmation_code,
+    effective_prices, estimate_cost_usd, estimate_tokens, format_estimate, format_tools_note,
+    git_sha_and_source, learning_families, load_bank, model_price_per_1m, note_field,
+    pilot_record_to_row, read_spend_file, render_learning_summary, render_report, resolve_mode,
+    run_bank, run_bank_learning, serve_task_fixtures, summarise_spend,
 };
 pub use perf::{
     TokenScenario, measure_cold_start, measure_cold_start_median, measure_latency,

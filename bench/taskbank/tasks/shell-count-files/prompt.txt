@@ -1,1 +1,1 @@
-Count the files in `data/` (there are 2) and write the count as a single number to `count.txt`.
+Count the files in `data/` and write the count as a single number to `count.txt`.

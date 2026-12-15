@@ -51,6 +51,8 @@ pub(crate) const VALUE_FLAGS: &[&str] = &[
     "gate-cmd",
     "output",
     "bank",
+    "task",
+    "seed",
     "runs",
     "approval",
     "budget-usd",

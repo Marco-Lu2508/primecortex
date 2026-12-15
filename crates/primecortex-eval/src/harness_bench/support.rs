@@ -27,6 +27,59 @@ pub(crate) fn evaluate_checks(
         .collect()
 }
 
+/// Clone `checks`, substituting the per-seed confirmation-code
+/// placeholder (`__BENCH_CODE__`, bank_validate) in
+/// `file_contains` needles with the code derived from `seed`
+/// (routes::confirmation_code — the exact value the fixture
+/// server issued for this run).
+pub(crate) fn substitute_seed_code(checks: &[ArtifactCheck], seed: u64) -> Vec<ArtifactCheck> {
+    let code = super::routes::confirmation_code(seed);
+    checks
+        .iter()
+        .map(|c| match c {
+            ArtifactCheck::FileContains { path, needle } => ArtifactCheck::FileContains {
+                path: path.clone(),
+                needle: needle.replace(super::bank_validate::SEED_CODE_PLACEHOLDER, &code),
+            },
+            other => other.clone(),
+        })
+        .collect()
+}
+
+/// Restore every pristine dir of `task` over the workspace (T30
+/// code tasks): the destination tree is removed and replaced
+/// byte-for-byte from the bank copy, so agent edits to tests or
+/// harness scripts cannot reach the checks. Failures are silent
+/// here by design — a missing pristine file then fails its check
+/// honestly instead of passing.
+pub(crate) fn restore_pristine(task: &HarnessTask, root: &Path) {
+    for dir in &task.pristine {
+        let Some(dest) = safe_join(root, &dir.rel) else {
+            continue;
+        };
+        let _ = std::fs::remove_dir_all(&dest);
+        let _ = copy_tree(&dir.abs, &dest);
+    }
+}
+
+/// Copy a directory tree (files only; symlinks not followed into
+/// new locations — `copy_seed`'s walk shape).
+fn copy_tree(src: &Path, dest: &Path) -> Option<()> {
+    std::fs::create_dir_all(dest).ok()?;
+    for entry in std::fs::read_dir(src).ok()? {
+        let entry = entry.ok()?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let target = dest.join(&name);
+        if path.is_dir() {
+            copy_tree(&path, &target)?;
+        } else {
+            std::fs::copy(&path, &target).ok()?;
+        }
+    }
+    Some(())
+}
+
 /// `command_exit0` with the bank's 60s cap (the shared rig evaluator
 /// applies no timeout; bench tasks must not hang a run forever).
 fn evaluate_command_capped(command: &str, args: &[String], root: &Path) -> CheckResult {
