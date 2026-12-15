@@ -1,6 +1,7 @@
 //! Turn execution seam: `TurnRunner` trait, UI events, the production
 //! `AgentTurnRunner`, and its SSE observer.
 
+use super::routes::attachments::{decode_std_base64, load_uploaded_attachment_bytes};
 use super::*;
 
 

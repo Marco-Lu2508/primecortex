@@ -1,6 +1,7 @@
 //! Approval gating (3-stage tool approvals over the SSE/browser
 //! channel) and the bearer-token gate for `/api/*`.
 
+use super::routes::remote::device_credential;
 use super::*;
 
 
