@@ -35,7 +35,9 @@ each row's `note` field.
    resulting `answer.txt` in the workspace, exactly like the
    automated checks.
 4. Run the Hermes harness by your normal procedure with the prompt
-   text (after substitution for browser tasks). One run per task
+   text (after substitution for browser tasks). The Hermes arm also
+   runs unattended (no interactive approver in the loop), matching
+   the PrimeCortex bench arm's `--approval auto` default. One run per task
    per repetition the comparison calls for; no retries — a failed
    run is a failed row.
 5. Score the post-run workspace with the same check definitions

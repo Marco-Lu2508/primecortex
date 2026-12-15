@@ -5,12 +5,12 @@
 //! the repository checkout (results go to temp dirs).
 
 use primecortex_eval::harness_bench::{
-    BenchRow, SCHEMA_VERSION, TaskKind, estimate_cost_usd, load_bank, pilot_record_to_row,
-    render_report, resolve_mode, run_bank, summarise_spend,
+    ApprovalPolicy, BenchRow, SCHEMA_VERSION, TaskKind, estimate_cost_usd, load_bank,
+    pilot_record_to_row, render_report, resolve_mode, run_bank, summarise_spend,
 };
 use primecortex_eval::suite::{PilotArm, PilotRecord, PilotReport, PilotValidity};
 use primecortex_provider::Provider;
-use primecortex_provider::fake::FakeProvider;
+use primecortex_provider::fake::{FakeProvider, ScriptedToolProvider};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -440,4 +440,67 @@ async fn fake_dry_run_over_committed_bank() {
         .collect();
     assert_eq!(parsed.len(), 12);
     let _ = std::fs::remove_dir_all(&out);
+}
+
+/// One-task bank whose only solution is a gated `shell.run` call
+/// (T25 item 3): seeded into a fresh temp dir per run.
+fn shell_bank_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "pc-harness-approval-{}-{uuid_like}",
+        std::process::id(),
+        uuid_like = uuid_like()
+    ));
+    std::fs::create_dir_all(dir.join("seed")).expect("mkdir seed");
+    std::fs::write(
+        dir.join("prompt.txt"),
+        "Create count.txt containing the digit 2.\n",
+    )
+    .expect("prompt");
+    std::fs::write(
+        dir.join("bank.toml"),
+        "version = 1\nname = \"approval-test\"\n\n[[tasks]]\nid = \"shell-write\"\n\
+         kind = \"artifact\"\nprompt = \"prompt.txt\"\nseed = \"seed\"\ntimeout_secs = 60\n\n\
+         [[tasks.checks]]\ntype = \"file_exists\"\npath = \"count.txt\"\n\n\
+         [[tasks.checks]]\ntype = \"file_contains\"\npath = \"count.txt\"\ntext = \"2\"\n",
+    )
+    .expect("toml");
+    dir
+}
+
+#[tokio::test]
+async fn approval_auto_runs_gated_shell_and_deny_records_denial() {
+    let dir = shell_bank_dir();
+    let bank = load_bank(&dir).expect("temp bank loads");
+    let scripted = || -> Arc<dyn Provider> {
+        Arc::new(ScriptedToolProvider::one_call(
+            "shell.run",
+            serde_json::json!({"command": "printf 2 > count.txt"}),
+        ))
+    };
+    // auto: the gated call runs in the throwaway workspace, the
+    // checks pass, and the row note carries approval=auto.
+    let opts = primecortex_eval::RunBankOpts {
+        approval: ApprovalPolicy::Auto,
+        ..Default::default()
+    };
+    let rows = run_bank(&bank, scripted(), &opts).await;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].passed, "auto must pass: {rows:?}");
+    let note = rows[0].note.clone().unwrap_or_default();
+    assert!(note.contains("approval=auto"), "note: {note}");
+    // deny: the gated call is denied headless, the file never
+    // lands, the row fails and records the denial in its note.
+    let opts = primecortex_eval::RunBankOpts {
+        approval: ApprovalPolicy::Deny,
+        ..Default::default()
+    };
+    let rows = run_bank(&bank, scripted(), &opts).await;
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].passed, "deny must fail the shell task: {rows:?}");
+    let note = rows[0].note.clone().unwrap_or_default();
+    assert!(
+        note.contains("approval=deny") && note.contains("approval denied"),
+        "denial must be recorded in the note: {note}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
