@@ -536,7 +536,7 @@ pub fn derive_verification_evidence(
         }
     }
     match (last_passing_check, last_mutation) {
-        (Some(check_seq), None) => Some(VerificationEvidence::TestsPassedAfterLastMutation),
+        (Some(_check_seq), None) => Some(VerificationEvidence::TestsPassedAfterLastMutation),
         (Some(check_seq), Some(mut_seq)) if check_seq > mut_seq => {
             Some(VerificationEvidence::TestsPassedAfterLastMutation)
         }

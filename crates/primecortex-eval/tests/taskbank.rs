@@ -7,9 +7,10 @@
 use primecortex_core::AgentConfig;
 use primecortex_eval::{
     TaskFamily, TaskSplit, build_seed_workspace, builtin_taskbank, convention_terms, naive_files,
-    run_fake_taskbank_mechanics, score_config_key, score_cwd_required, score_feature_flag,
-    score_manifest, score_migration_name, score_task, seed_files, solution_files, split_for_id,
-    write_workspace_files,
+    run_fake_taskbank_mechanics, score_config_key, score_cwd_required, score_error_code_registry,
+    score_feature_flag, score_generated_header, score_manifest, score_migration_name,
+    score_missing_registration, score_task, score_timeout_config_key, score_wrong_layer,
+    seed_files, solution_files, split_for_id, write_workspace_files,
 };
 use primecortex_tools::{
     ToolRegistry,
@@ -69,13 +70,26 @@ fn bank_has_at_least_five_families_with_at_least_four_instances_each() {
         );
     }
     assert!(
-        by_family.len() >= 5,
-        "at least 5 families required: {by_family:?}"
+        by_family.len() >= 10,
+        "at least 10 families required (Wave 4 bank expansion): {by_family:?}"
     );
     for (family, count) in &by_family {
         assert!(*count >= 4, "family {family} has {count} instances (< 4)");
     }
-    assert_eq!(TaskFamily::all().len(), 5);
+    // Wave 4 families carry >= 6 instances each (spec item 8).
+    for family in [
+        "fam-missing-registration",
+        "fam-wrong-layer",
+        "fam-generated-header",
+        "fam-error-code-registry",
+        "fam-timeout-config-key",
+    ] {
+        assert!(
+            by_family.get(family).copied().unwrap_or(0) >= 6,
+            "Wave 4 family {family} needs >= 6 instances: {by_family:?}"
+        );
+    }
+    assert_eq!(TaskFamily::all().len(), 10);
     for family in TaskFamily::all() {
         assert!(
             by_family.contains_key(family.as_str()),
@@ -205,6 +219,11 @@ fn per_family_scorer_functions_match_dispatch() {
             TaskFamily::FeatureFlag => score_feature_flag(&task, &root),
             TaskFamily::CwdRequired => score_cwd_required(&task, &root),
             TaskFamily::ConfigKey => score_config_key(&task, &root),
+            TaskFamily::MissingRegistration => score_missing_registration(&task, &root),
+            TaskFamily::WrongLayer => score_wrong_layer(&task, &root),
+            TaskFamily::GeneratedHeader => score_generated_header(&task, &root),
+            TaskFamily::ErrorCodeRegistry => score_error_code_registry(&task, &root),
+            TaskFamily::TimeoutConfigKey => score_timeout_config_key(&task, &root),
         };
         let via_dispatch = score_task(&task, &root);
         assert_eq!(

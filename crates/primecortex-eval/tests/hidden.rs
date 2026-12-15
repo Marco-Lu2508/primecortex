@@ -295,12 +295,17 @@ fn hidden_scorer_names_resolve_bare_and_family_forms() {
 fn oracle_lessons_state_each_familys_convention_concretely() {
     // Each family's hand-written lesson names its exact convention
     // (the tokens below are the convention's concrete surface).
-    let expectations: [(TaskFamily, &str, &str); 5] = [
+    let expectations: [(TaskFamily, &str, &str); 10] = [
         (TaskFamily::Manifest, "manifest.txt", "one per line"),
         (TaskFamily::MigrationName, "NNNN", "four-digit"),
         (TaskFamily::FeatureFlag, "[features]", "cfg(feature"),
         (TaskFamily::CwdRequired, "own directory", "does not count"),
         (TaskFamily::ConfigKey, "snake_case", "camelCase"),
+        (TaskFamily::MissingRegistration, "src/lib.rs", "pub mod"),
+        (TaskFamily::WrongLayer, "src/shared.rs", "src/app.rs"),
+        (TaskFamily::GeneratedHeader, "report-gen v2", "first line"),
+        (TaskFamily::ErrorCodeRegistry, "error_codes.txt", "E3007"),
+        (TaskFamily::TimeoutConfigKey, "[timeouts]", "download_ms"),
     ];
     for (family, token, phrase) in expectations {
         let text = oracle_lesson_text(family);
@@ -324,6 +329,25 @@ fn oracle_lessons_state_each_familys_convention_concretely() {
         assert_eq!(
             lesson.provenance.source_session,
             format!("oracle-{}", family.as_str())
+        );
+    }
+}
+
+#[test]
+fn oracle_lessons_still_upsert_under_wave4_write_gate() {
+    // Wave 4 item 1 pin: every family's hand-written oracle lesson
+    // still upserts into the store (specificity gate included) —
+    // the screening oracle arm depends on it.
+    let store = primecortex_memory::MemoryStore::in_memory().expect("store");
+    for family in TaskFamily::all() {
+        let lesson = oracle_lesson(family);
+        let id = store
+            .upsert_lesson(&lesson)
+            .unwrap_or_else(|e| panic!("oracle {} must upsert: {e}", family.as_str()));
+        assert!(
+            store.get_lesson(&id).expect("get").is_some(),
+            "{} oracle stored",
+            family.as_str()
         );
     }
 }
