@@ -1,6 +1,7 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { pollBackground } from "./audit.js";
 import { loadMentions } from "./mentions.js";
+import { safeUrl } from "./sanitize.js";
 import { loadSessions } from "./sessions.js";
 import { $, pendingAttachments } from "./state.js";
 
@@ -26,7 +27,7 @@ function renderAttachmentPreviewBar() {
     chip.className = "attach-chip";
     if (att.preview_kind === "image" && att.download_url) {
       const img = document.createElement("img");
-      img.src = att.download_url;
+      img.src = safeUrl(att.download_url);
       img.alt = att.filename;
       chip.appendChild(img);
     }
@@ -61,13 +62,13 @@ function renderMessageAttachmentCards(msgNode, atts) {
   for (const att of atts) {
     const link = document.createElement("a");
     link.className = "msg-attach-card";
-    link.href = att.download_url;
+    link.href = safeUrl(att.download_url);
     link.target = "_blank";
     link.rel = "noopener";
     if (att.preview_kind === "image") {
       const img = document.createElement("img");
       img.className = "msg-attach-thumb";
-      img.src = att.download_url;
+      img.src = safeUrl(att.download_url);
       img.alt = att.filename;
       link.appendChild(img);
     } else {

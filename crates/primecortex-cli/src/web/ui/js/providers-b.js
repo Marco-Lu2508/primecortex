@@ -1,5 +1,6 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { escapeHtml } from "./markdown.js";
+import { safeUrl } from "./sanitize.js";
 import { modelSourceLabel, renderAllowedChips, switchModelQuick } from "./modelpicker.js";
 import { PROV_CODES, filterModelsForTier, loadProviders } from "./providers-a.js";
 import { $, modelTierMode, picker, provOnlyConfigured, providersCache, setEditingAllowedModels, setModelTierMode, setProvOnlyConfigured } from "./state.js";
@@ -171,7 +172,7 @@ $("prov-oauth-start")?.addEventListener("click", async () => {
   });
   const d = await res.json().catch(() => ({}));
   if (!res.ok) { $("prov-status").textContent = d.error || "OAuth start failed"; return; }
-  if ($("prov-oauth-link")) { $("prov-oauth-link").href = d.authorize_url; $("prov-oauth-link").textContent = d.authorize_url; }
+  if ($("prov-oauth-link")) { $("prov-oauth-link").href = safeUrl(d.authorize_url); $("prov-oauth-link").textContent = d.authorize_url; }
   if ($("prov-oauth-step2")) $("prov-oauth-step2").style.display = "flex";
   $("prov-status").textContent = "Open the authorization URL, approve access, and paste the returned code.";
 });

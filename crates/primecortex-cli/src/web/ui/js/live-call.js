@@ -177,30 +177,10 @@ import { $, currentId, transcript } from "./state.js";
       audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
       micStream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
 
-      // Inline AudioWorklet processor downsampling mic Float32 -> 16 kHz PCM16 Mono
-      const workletCode = `
-        class Pcm16Downsampler extends AudioWorkletProcessor {
-          constructor() { super(); this._buf = []; }
-          process(inputs) {
-            const inp = inputs[0]?.[0];
-            if (!inp) return true;
-            const ratio = sampleRate / 16000;
-            for (let i = 0; i < inp.length; i += ratio) {
-              const s = Math.max(-1, Math.min(1, inp[Math.floor(i)] || 0));
-              this._buf.push(s < 0 ? s * 0x8000 : s * 0x7fff);
-            }
-            if (this._buf.length >= 1600) {
-              const pcm = new Int16Array(this._buf.splice(0, 1600));
-              this.port.postMessage(pcm.buffer, [pcm.buffer]);
-            }
-            return true;
-          }
-        }
-        registerProcessor("pcm16-downsampler", Pcm16Downsampler);
-      `;
-      const blobUrl = URL.createObjectURL(new Blob([workletCode], { type: "application/javascript" }));
-      await audioCtx.audioWorklet.addModule(blobUrl);
-      URL.revokeObjectURL(blobUrl);
+      // AudioWorklet processor (pcm16-downsampler) downsamples mic
+      // Float32 -> 16 kHz PCM16 Mono; served as a same-origin asset so
+      // script-src 'self' suffices (no blob: script source needed).
+      await audioCtx.audioWorklet.addModule("/ui/js/pcm-worklet.js");
       const srcNode = audioCtx.createMediaStreamSource(micStream);
       const workletNode = new AudioWorkletNode(audioCtx, "pcm16-downsampler");
       workletNode.port.onmessage = (ev) => {

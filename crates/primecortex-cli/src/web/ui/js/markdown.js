@@ -1,26 +1,9 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
+import { escapeHtml, safeUrl } from "./sanitize.js";
 import { $, transcript } from "./state.js";
 
-function escapeHtml(s) {
-  return String(s ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;")
-    .replace(/`/g, "&#96;");
-}
-
-// Only http(s) or path-relative URLs may reach href/src attributes (C11).
-function safeUrl(url) {
-  const u = String(url ?? "").trim();
-  if (!u) return "#";
-  if (/^(?:https?:)?\/\//i.test(u)) return u; // absolute http(s) or protocol-relative
-  if (u.startsWith("/") && !u.startsWith("//")) return u; // root-relative
-  if (/^(?:\.\.?\/|#|\?)/.test(u)) return u; // relative / fragment / query
-  if (/^[a-z][a-z0-9+.-]*:/i.test(u)) return "#"; // any other scheme
-  return u; // plain relative path
-}
+// escapeHtml and safeUrl live in ./sanitize.js (DOM-free, Node-testable)
+// and are re-exported below so existing imports from markdown.js hold.
 
 function highlightCode(escaped) {
   return escaped.replace(

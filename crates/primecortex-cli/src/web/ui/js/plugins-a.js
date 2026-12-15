@@ -1,4 +1,5 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
+import { safeUrl } from "./sanitize.js";
 import { $ } from "./state.js";
 
 // ---- Native Pure-Rust Plugins UI (OAuth 2.0 + PKCE + 64 Native Plugins) ----
@@ -15,7 +16,7 @@ function openOAuthSetupModal(info, targetId, connectFamily) {
       : `Einmalige OAuth-App-Verbindung für ${info.display_name}. Danach meldest du dich direkt mit 1 Klick per Browser-Login an.`;
   }
   if ($("oauth-modal-redirect")) $("oauth-modal-redirect").value = info.redirect_uri || (window.location.origin + "/api/plugins/oauth/callback");
-  if ($("oauth-modal-console")) $("oauth-modal-console").href = info.console_url || "#";
+  if ($("oauth-modal-console")) $("oauth-modal-console").href = safeUrl(info.console_url);
   if ($("oauth-modal-env-hint")) $("oauth-modal-env-hint").textContent = info.env_prefix ? `Oder als Docker-Env setzen: ${info.env_prefix}_CLIENT_ID & ${info.env_prefix}_CLIENT_SECRET` : "";
   if ($("oauth-modal-cid")) $("oauth-modal-cid").value = "";
   if ($("oauth-modal-csec")) $("oauth-modal-csec").value = "";

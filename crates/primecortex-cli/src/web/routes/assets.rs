@@ -41,12 +41,14 @@ const ASSET_JS_PLUGINS_A_JS: &str = include_str!("../ui/js/plugins-a.js");
 const ASSET_JS_PLUGINS_B_JS: &str = include_str!("../ui/js/plugins-b.js");
 const ASSET_JS_PLUGINS_OAUTH_DONE_JS: &str = include_str!("../ui/js/plugins-oauth-done.js");
 const ASSET_JS_PLUGINS_VIEW_JS: &str = include_str!("../ui/js/plugins-view.js");
+const ASSET_JS_PCM_WORKLET_JS: &str = include_str!("../ui/js/pcm-worklet.js");
 const ASSET_JS_PROACTIVE_CARDS_JS: &str = include_str!("../ui/js/proactive-cards.js");
 const ASSET_JS_PROVIDERS_A_JS: &str = include_str!("../ui/js/providers-a.js");
 const ASSET_JS_PROVIDERS_B_JS: &str = include_str!("../ui/js/providers-b.js");
 const ASSET_JS_REMOTE_JS: &str = include_str!("../ui/js/remote.js");
 const ASSET_JS_ROUTINES_JS: &str = include_str!("../ui/js/routines.js");
 const ASSET_JS_RULES_JS: &str = include_str!("../ui/js/rules.js");
+const ASSET_JS_SANITIZE_JS: &str = include_str!("../ui/js/sanitize.js");
 const ASSET_JS_SCHEDULES_JS: &str = include_str!("../ui/js/schedules.js");
 const ASSET_JS_SESSIONS_JS: &str = include_str!("../ui/js/sessions.js");
 const ASSET_JS_SETTINGS_UI_JS: &str = include_str!("../ui/js/settings-ui.js");
@@ -111,6 +113,7 @@ pub(crate) async fn ui_asset(AxPath(asset): AxPath<String>) -> Response {
             "text/javascript; charset=utf-8",
         ),
         "js/plugins-view.js" => (ASSET_JS_PLUGINS_VIEW_JS, "text/javascript; charset=utf-8"),
+        "js/pcm-worklet.js" => (ASSET_JS_PCM_WORKLET_JS, "text/javascript; charset=utf-8"),
         "js/proactive-cards.js" => (
             ASSET_JS_PROACTIVE_CARDS_JS,
             "text/javascript; charset=utf-8",
@@ -120,6 +123,7 @@ pub(crate) async fn ui_asset(AxPath(asset): AxPath<String>) -> Response {
         "js/remote.js" => (ASSET_JS_REMOTE_JS, "text/javascript; charset=utf-8"),
         "js/routines.js" => (ASSET_JS_ROUTINES_JS, "text/javascript; charset=utf-8"),
         "js/rules.js" => (ASSET_JS_RULES_JS, "text/javascript; charset=utf-8"),
+        "js/sanitize.js" => (ASSET_JS_SANITIZE_JS, "text/javascript; charset=utf-8"),
         "js/schedules.js" => (ASSET_JS_SCHEDULES_JS, "text/javascript; charset=utf-8"),
         "js/sessions.js" => (ASSET_JS_SESSIONS_JS, "text/javascript; charset=utf-8"),
         "js/settings-ui.js" => (ASSET_JS_SETTINGS_UI_JS, "text/javascript; charset=utf-8"),

@@ -72,22 +72,23 @@ import { $ } from "./state.js";
           wrap.style.cssText = "display:flex;flex-wrap:wrap;gap:10px;margin-top:10px;";
           for (const url of [...new Set(matches)]) {
             const lower = url.toLowerCase();
+            const safe = escapeHtml(safeUrl(url));
             if (lower.endsWith(".mp4") || lower.endsWith(".webm")) {
               const card = document.createElement("div");
               card.style.cssText = "display:flex;flex-direction:column;gap:4px;max-width:480px;";
-              card.innerHTML = `<video controls playsinline src="${escapeHtml(url)}" style="width:100%;border-radius:10px;border:1px solid var(--border);"></video><a href="${escapeHtml(url)}" download style="font-size:11px;color:var(--text-2);">⬇ Video herunterladen</a>`;
+              card.innerHTML = `<video controls playsinline src="${safe}" style="width:100%;border-radius:10px;border:1px solid var(--border);"></video><a href="${safe}" download style="font-size:11px;color:var(--text-2);">⬇ Video herunterladen</a>`;
               wrap.appendChild(card);
             } else if (lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".webp")) {
               const card = document.createElement("div");
               card.style.cssText = "display:flex;flex-direction:column;gap:4px;";
-              card.innerHTML = `<img src="${escapeHtml(url)}" style="max-width:340px;max-height:280px;border-radius:10px;border:1px solid var(--border);cursor:zoom-in;" alt="Generated image"><a href="${escapeHtml(url)}" download style="font-size:11px;color:var(--text-2);">⬇ Bild herunterladen</a>`;
+              card.innerHTML = `<img src="${safe}" style="max-width:340px;max-height:280px;border-radius:10px;border:1px solid var(--border);cursor:zoom-in;" alt="Generated image"><a href="${safe}" download style="font-size:11px;color:var(--text-2);">⬇ Bild herunterladen</a>`;
               const lbImg = card.querySelector("img");
               if (lbImg) lbImg.addEventListener("click", () => window.openMediaLightbox(url));
               wrap.appendChild(card);
             } else if (lower.endsWith(".wav") || lower.endsWith(".mp3") || lower.endsWith(".ogg")) {
               const card = document.createElement("div");
               card.style.cssText = "display:flex;flex-direction:column;gap:4px;min-width:260px;";
-              card.innerHTML = `<audio controls src="${escapeHtml(url)}"></audio><a href="${escapeHtml(url)}" download style="font-size:11px;color:var(--text-2);">⬇ Audio herunterladen</a>`;
+              card.innerHTML = `<audio controls src="${safe}"></audio><a href="${safe}" download style="font-size:11px;color:var(--text-2);">⬇ Audio herunterladen</a>`;
               wrap.appendChild(card);
             }
           }
