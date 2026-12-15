@@ -162,11 +162,10 @@ fn collect_blobs(inner: &DbInner) -> Vec<(String, u64, Vec<u8>)> {
         let ordinal = *ordinals.entry(name.clone()).or_insert(0);
         // DB-1: a panicking snapshot callback simply stores no
         // blob; loaders rebuild from values as when absent.
-        let bytes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            maintainer.snapshot(name)
-        }))
-        .ok()
-        .flatten();
+        let bytes =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| maintainer.snapshot(name)))
+                .ok()
+                .flatten();
         if let Some(bytes) = bytes {
             blobs.push((name.clone(), ordinal, bytes));
         }

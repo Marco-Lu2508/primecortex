@@ -246,9 +246,8 @@ impl Db {
             // which runs the leader for queued followers or ends
             // the tenure and releases the flock. Ids it allocated
             // before panicking simply become gaps.
-            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                f(&mut tx)
-            })) {
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut tx)))
+            {
                 Ok(result) => result,
                 Err(_) => Err(Error::Codec("write closure panicked".into())),
             };

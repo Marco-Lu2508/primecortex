@@ -412,10 +412,9 @@ fn typed_table_new_preserves_registered_fts() {
     // empty def that drops the registered FTS/index definitions.
     let dir = temp_dir("table-new-fts");
     let db = Db::open(&dir, Options::default()).unwrap();
-    db.define(
-        TableDef::new("docs")
-            .with_fts(FtsDef::new(|v: &[u8]| String::from_utf8_lossy(v).into_owned())),
-    )
+    db.define(TableDef::new("docs").with_fts(FtsDef::new(|v: &[u8]| {
+        String::from_utf8_lossy(v).into_owned()
+    })))
     .unwrap();
     db.put("docs", b"d1", b"silver balloon").unwrap();
     assert_eq!(
@@ -443,8 +442,6 @@ fn manifest_trash_traversal_is_rejected_and_victim_survives() {
     let segments: Vec<String> = {
         let db = Db::open(&db_dir, Options::default()).unwrap();
         db.put("t", b"k", b"v").unwrap();
-        let m = db.stats().unwrap();
-        drop(m);
         // Recover the segment list from the on-disk manifest via a
         // fresh load would need internals; list seg files instead.
         let mut names: Vec<String> = std::fs::read_dir(&db_dir)
@@ -535,8 +532,8 @@ fn panicking_write_closure_ends_tenure_and_releases_lock() {
     let dir2 = dir.clone();
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let opened = Db::open(&dir2, Options::default())
-            .and_then(|peer| peer.put("t", b"peer", b"ok"));
+        let opened =
+            Db::open(&dir2, Options::default()).and_then(|peer| peer.put("t", b"peer", b"ok"));
         let _ = sender.send(opened);
     });
     let peer_outcome = receiver.recv_timeout(Duration::from_secs(15)).ok();
@@ -559,12 +556,7 @@ impl Maintainer for PanicMaintainer {
         panic!("maintainer boom");
     }
 
-    fn rebuild(
-        &self,
-        _table: &str,
-        _iter: Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + Send>,
-    ) {
-    }
+    fn rebuild(&self, _table: &str, _iter: Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + Send>) {}
 }
 
 #[test]
@@ -621,9 +613,8 @@ fn panicking_io_hook_fails_generation_and_releases_lock() {
     let db = Db::open(&dir, Options::default().io_hook(hook_dyn)).unwrap();
     db.put("t", b"k", b"v0").unwrap();
     hook.armed.store(true, Ordering::SeqCst);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        db.put("t", b"k", b"v1")
-    }));
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| db.put("t", b"k", b"v1")));
     assert!(
         matches!(result, Ok(Err(_))),
         "hook panic must become a write Err, got {result:?}"
@@ -749,14 +740,18 @@ fn follower_never_commits_on_failed_generation_overlay() {
     let leader_result = leader.join().unwrap();
     let follower_result = follower.join().unwrap();
     assert!(entered, "leader reached the sync gate");
-    assert!(leader_result.is_err(), "leader sync failure must fail its write");
+    assert!(
+        leader_result.is_err(),
+        "leader sync failure must fail its write"
+    );
     let final_value = db
         .get("t", b"n")
         .unwrap()
         .map(|b| u64::from_le_bytes(b[..8].try_into().unwrap()))
         .unwrap_or(0);
     assert_ne!(
-        final_value, 100,
+        final_value,
+        100,
         "follower committed on the failed generation (observed {:?}, result {follower_result:?})",
         observed.lock().unwrap()
     );

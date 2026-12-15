@@ -821,10 +821,7 @@ impl IoHook for PartialWriteHook {
         }
         let head = &data[..data.len().min(6)];
         let write_result = (|| {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .open(segment)
-                .map_err(std::io::Error::from)?;
+            let mut file = std::fs::OpenOptions::new().write(true).open(segment)?;
             file.seek(SeekFrom::Start(offset))?;
             file.write_all(head)?;
             file.sync_all()?;
@@ -859,15 +856,15 @@ fn seq_less_repair_reader_reload_never_truncates_live_segment() {
         )
         .unwrap();
         for i in 0..48u64 {
-            db.put("t", format!("k{i:02}").as_bytes(), &vec![i as u8; 150])
+            db.put("t", format!("k{i:02}").as_bytes(), &[i as u8; 150])
                 .unwrap();
         }
         for i in 0..6u64 {
-            db.put("t", format!("k{i:02}").as_bytes(), &vec![0xEEu8; 150])
+            db.put("t", format!("k{i:02}").as_bytes(), &[0xEEu8; 150])
                 .unwrap();
         }
         for i in 12..15u64 {
-            db.put("t", format!("k{i:02}").as_bytes(), &vec![0xDDu8; 150])
+            db.put("t", format!("k{i:02}").as_bytes(), &[0xDDu8; 150])
                 .unwrap();
         }
         drop(db);
@@ -898,15 +895,8 @@ fn seq_less_repair_reader_reload_never_truncates_live_segment() {
             .io_hook(hook_dyn),
     )
     .unwrap();
-    let reader = Db::open(
-        &dir,
-        Options::default().segment_bytes(2048).repair(true),
-    )
-    .unwrap();
-    assert_eq!(
-        reader.get("t", b"k00").unwrap(),
-        Some(vec![0xEEu8; 150])
-    );
+    let reader = Db::open(&dir, Options::default().segment_bytes(2048).repair(true)).unwrap();
+    assert_eq!(reader.get("t", b"k00").unwrap(), Some(vec![0xEEu8; 150]));
     // Peer selective compaction bumps the generation; the reader
     // has not caught up yet.
     writer.put("t", b"probe", b"trigger").unwrap();
@@ -926,7 +916,7 @@ fn seq_less_repair_reader_reload_never_truncates_live_segment() {
     hook.armed_once.store(true, Ordering::SeqCst);
     let writer_thread = {
         let w = writer.clone();
-        std::thread::spawn(move || w.put("t", b"partial", &vec![7u8; 50]))
+        std::thread::spawn(move || w.put("t", b"partial", &[7u8; 50]))
     };
     let entered = gate.wait_entered();
     // Reader reloads now (generation changed), racing the paused
@@ -977,9 +967,6 @@ fn seq_less_repair_reader_reload_never_truncates_live_segment() {
     .unwrap();
     assert_eq!(reopened.get("t", b"partial").unwrap(), None);
     assert_eq!(reopened.get("t", b"after").unwrap(), Some(b"ok".to_vec()));
-    assert_eq!(
-        reopened.get("t", b"k00").unwrap(),
-        Some(vec![0xEEu8; 150])
-    );
+    assert_eq!(reopened.get("t", b"k00").unwrap(), Some(vec![0xEEu8; 150]));
     cleanup(&dir);
 }

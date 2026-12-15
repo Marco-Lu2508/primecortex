@@ -170,16 +170,18 @@ pub fn apply_hint(
                 let new_value = if entry.kind == OpKind::Put {
                     match &system_value {
                         Some(value) => Some(value.clone()),
-                        None => {
-                            Some(read_at(dir, segment, entry.value_offset, entry.value_len)?)
-                        }
+                        None => Some(read_at(dir, segment, entry.value_offset, entry.value_len)?),
                     }
                 } else {
                     None
                 };
-                tail.push(
-                    state.capture_op(dir, entry.table_id, entry.kind, &entry.key, new_value)?,
-                );
+                tail.push(state.capture_op(
+                    dir,
+                    entry.table_id,
+                    entry.kind,
+                    &entry.key,
+                    new_value,
+                )?);
             }
             // Record the pre-image before mutating data.
             let map_existed = state.data.contains_key(&entry.table_id);
@@ -248,9 +250,7 @@ pub fn apply_hint(
                             }
                         }
                     }
-                    if !map_existed
-                        && state.data.get(&table_id).is_some_and(|m| m.is_empty())
-                    {
+                    if !map_existed && state.data.get(&table_id).is_some_and(|m| m.is_empty()) {
                         state.data.remove(&table_id);
                     }
                 }
@@ -265,15 +265,13 @@ pub fn apply_hint(
                             map.insert(key, old_ref);
                         }
                     }
-                    if !map_existed
-                        && state.data.get(&table_id).is_some_and(|m| m.is_empty())
-                    {
+                    if !map_existed && state.data.get(&table_id).is_some_and(|m| m.is_empty()) {
                         state.data.remove(&table_id);
                     }
                 }
             }
         }
-        if let Some(tail) = tail.as_deref_mut() {
+        if let Some(tail) = tail {
             tail.truncate(tail_start_len);
         }
     }
