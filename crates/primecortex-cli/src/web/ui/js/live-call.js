@@ -156,7 +156,7 @@ import { $, currentId, transcript } from "./state.js";
     };
     const [vadStart, vadEnd, sil, vadLabel] = vadMap[s.live_vad_profile || "fast"] || vadMap.fast;
     if ($("live-defaults-badge")) {
-      $("live-defaults-badge").textContent = `${backend === "vertex" ? "Vertex" : "Gemini"} · ${voice} · ${vadLabel}`;
+      $("live-defaults-badge").textContent = `${backend === "vertex" ? "Vertex" : "Gemini"}, ${voice}, ${vadLabel}`;
     }
     return { backend, model, voice, vadStart, vadEnd, sil };
   };

@@ -186,7 +186,7 @@ function renderModelPickerList() {
         <span>${escapeHtml(p.name || p.id)}</span>
         <span style="font-weight:500;opacity:0.75;text-transform:none;">${escapeHtml(srcLabel)}</span>
       </span>
-      <button type="button" class="mp-edit-prov" title="Meine Modelle für ${escapeHtml(p.name || p.id)} bearbeiten" style="border:0;background:transparent;color:var(--muted);cursor:pointer;font-size:11px;padding:1px 5px;border-radius:5px;">⚙ Bearbeiten</button>
+      <button type="button" class="mp-edit-prov" title="Meine Modelle für ${escapeHtml(p.name || p.id)} bearbeiten" style="border:0;background:transparent;color:var(--muted);cursor:pointer;font-size:11px;padding:1px 5px;border-radius:5px;">Bearbeiten</button>
     `;
     hdr.querySelector(".mp-edit-prov").onclick = (ev) => {
       ev.stopPropagation();
@@ -204,8 +204,8 @@ function renderModelPickerList() {
       btn.setAttribute("role", "option");
       btn.setAttribute("aria-selected", isCur ? "true" : "false");
       const ctxBadge = m.context_limit ? `${Math.round(m.context_limit / 1000)}k` : "";
-      const reasBadge = Array.isArray(m.reasoning_levels) && m.reasoning_levels.length ? "⚡" : "";
-      const visBadge = m.vision ? "👁" : "";
+      const reasBadge = Array.isArray(m.reasoning_levels) && m.reasoning_levels.length ? "Reasoning" : "";
+      const visBadge = m.vision ? "Vision" : "";
       const showSubId = m.name && m.name !== m.id;
       btn.innerHTML = `
         <span class="mp-item-main">

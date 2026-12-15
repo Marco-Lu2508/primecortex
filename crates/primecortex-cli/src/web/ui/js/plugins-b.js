@@ -244,7 +244,7 @@ async function loadNativePlugins() {
     setOauthFamiliesCache(d.oauth_families || []);
     const connectedCount = nativePluginsCache.filter((p) => p.connected).length;
     if ($("sidebar-plugins-badge")) $("sidebar-plugins-badge").textContent = String(connectedCount || d.enabled_count || nativePluginsCache.length);
-    if ($("native-plugins-count")) $("native-plugins-count").textContent = `${connectedCount} verbunden · ${nativePluginsCache.length} Apps`;
+    if ($("native-plugins-count")) $("native-plugins-count").textContent = `${connectedCount} verbunden, ${nativePluginsCache.length} Apps`;
 
     const catsBox = $("native-plugin-cats");
     if (catsBox && nativePluginsCache.length) {

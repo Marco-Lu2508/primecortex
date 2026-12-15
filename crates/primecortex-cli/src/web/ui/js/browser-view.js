@@ -25,7 +25,7 @@ function applyBrowserFrame(frame) {
     urlInp.value = frame.url;
   }
   if ($("browser-status-badge")) {
-    $("browser-status-badge").textContent = `shared · ${activeBrowserId || "live"}`;
+    $("browser-status-badge").textContent = `shared, ${activeBrowserId || "live"}`;
   }
 }
 let browserBlobUrl = null;
