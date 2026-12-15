@@ -11,7 +11,7 @@ Hermes Agent, Prime Agent, Claude Code, Codex and pi can do — and learn better
 
 - **Rust only** for the runtime. No Python sidecars, no Node processes in the
   shipped binary. Tests may use local fixtures only.
-- **Edition 2024**, MSRV 1.85. No `unsafe` without a documented safety proof
+- **Edition 2024**, MSRV 1.89. No `unsafe` without a documented safety proof
   and a reviewer-approved reason.
 - No `unwrap`/`expect` outside tests. Every public item documented.
   Files stay under ~300 lines; split modules early.
