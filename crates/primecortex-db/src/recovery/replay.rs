@@ -8,7 +8,7 @@ use crate::error::{Error, Result};
 use crate::hint::remove_hint;
 use crate::manifest::Manifest;
 use crate::options::Options;
-use crate::segment::{ScanEnd, scan_frames};
+use crate::segment::ScanEnd;
 use crate::state::State;
 
 pub(super) fn truncate_segment(dir: &Path, name: &str, at: u64) -> Result<()> {
@@ -70,7 +70,9 @@ pub(super) fn replay_scanned(
 ) -> Result<Option<usize>> {
     let outcome = match upto {
         Some(upto) => crate::segment::scan_frames_upto(&dir.join(name), from, upto)?,
-        None => scan_frames(&dir.join(name), from)?,
+        // Fast zero-tail check: strict scans stay with verify and
+        // repair-mode validation (see `scan_frames_fast`).
+        None => crate::segment::scan_frames_fast(&dir.join(name), from)?,
     };
     let mut drop_from: Option<usize> = None;
     let bad_at = match outcome.end {

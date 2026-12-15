@@ -13,7 +13,7 @@ use super::{DbInner, DbShared, FrameOp, GroupInner};
 use crate::error::{Error, Result};
 use crate::maintainer::Maintainer;
 use crate::manifest::Manifest;
-use crate::segment::{scan_frames, scan_frames_upto};
+use crate::segment::scan_frames_upto;
 
 impl DbShared {
     /// Apply peer-appended frames when `read_catch_up` is enabled.
@@ -180,7 +180,7 @@ fn catch_up_inner_once(
             Some((_, _, _, head_len)) => {
                 scan_frames_upto(&shared.dir.join(&name), offset, head_len)?
             }
-            None => scan_frames(&shared.dir.join(&name), offset)?,
+            None => crate::segment::scan_frames_fast(&shared.dir.join(&name), offset)?,
         };
         let crate::segment::ScanOutcome {
             frames: scanned_frames,
