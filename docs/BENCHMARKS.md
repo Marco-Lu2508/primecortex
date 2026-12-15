@@ -333,7 +333,7 @@ back-derived from them. The first cost-per-verified-success numbers
 can only come from live runs whose records report usage on every
 side — until then this section deliberately carries no values.
 
-## CortexDB vs SQLite (T1D baseline, T1E re-measured)
+## CortexDB vs SQLite (T1D baseline, T1E + T1F re-measured)
 
 T1D measured 2026-12-15 on a shared Linux host (`Linux 6.8.0-151-generic
 x86_64`, Intel Core Ultra 5 235U, 14 cores, rustc 1.100.1
@@ -367,6 +367,38 @@ commit bodies). Per-row subsets without the full matrix:
 `cargo run --release --bin cortexdb-bench -- --only
 single|bulk|gets|scan|fts|open|contention`.
 
+**T1F re-measurement (2026-12-15, same host/method; 1-minute load
+6.95–9.20, median 7.99 — a heavily loaded host, higher than both
+earlier runs, so absolute numbers are not comparable across runs;
+every ratio below is from interleaved repeats in its own run):**
+preallocated segments with positioned writes and `sync_data`
+rotation syncs, mmap'd closed segments, batched scan
+materialization, the `4 * last snapshot size` snapshot cadence and
+the put existence fast path; see the commit log on
+`feat/pcx4-dbperf2`. `results/bench.jsonl` now holds the second of
+two full T1F matrix runs (load median 7.99; the first, median
+8.79, agreed in direction on every row — its headline medians are
+quoted per row below where they differ materially), and
+`results/torture.jsonl` appends the T1F run after the T1D/T1E runs
+with identical tallies (fuzz categories 52 corruption-at-open /
+48 lazy / 100 tail). Phase splits: `examples/profile_t1f.rs`
+(new; `profile.rs` is at the ~300-line cap) reports per-row phase
+costs — Full commit is ~99% sync (`profile_micro`: preallocated
+write+`sync_data` 157 µs vs append-grown 314 µs at load ~7.4),
+bulk is closure/overlay-dominated (1,419 ns/op at load ~7.7 vs
+478 ns/op encode+CRC; exactly one periodic snapshot lands inside
+a fresh bulk `db.write`, after apply), gets split first-touch CRC
+vs warm passes, scans split count-only iteration (6.6 µs/1k) from
+materialization (~99 µs/1k derived).
+
+**Load caveat for T1F ratios:** SQLite `NORMAL` single-put
+collapsed host-wide in both T1F matrix runs (interleaved medians
+11,465 and 42,106 ops/s at 200 B vs T1E's 67,860 at load ~2.2;
+target 2 stayed met by a wide margin either way). The `Full`,
+bulk, get and scan ratios are interleaved within-run and are the
+honest T1F verdicts, but their absolute levels carry more host
+noise than T1D/T1E; a quiet-host rerun can only move them.
+
 Commands (with the host build-env wrapper prefix per PC-BRIEF):
 
 ```
@@ -396,79 +428,88 @@ for 20 B/200 B/2 KB/20 KB; bulk 1,000,000; point gets
 200 × 1000 rows at 200 B; FTS 300 queries over 100,000 docs;
 open 1,000,000 keys at 200 B; contention 4 processes × 500.
 
-### Targets (DB-SPEC, verbatim) and verdicts (T1D → T1E)
+### Targets (DB-SPEC, verbatim) and verdicts (T1D → T1E → T1F)
 
-| # | Target | T1D (CortexDB / SQLite default, ratio) | T1E (CortexDB / SQLite default, ratio) | Verdict |
-| --- | --- | --- | --- | --- |
-| 1 | durable (`Full`) single-put ≥ SQLite `synchronous=FULL` | 2,676 / 3,635 ops/s (0.74×) | 3,125 / 3,952 ops/s (**0.79×**) | **missed** |
-| 2 | `Normal` single-put ≥ 3× SQLite `NORMAL` | 61,979 / 82,313 (0.75×) | 328,637 / 67,860 (**4.84×**) | **met** |
-| 3 | 1M puts in one tx ≥ 2× | 221,691 / 539,196 (0.41×) | 274,200 / 783,289 (**0.35×**) | **missed** |
-| 4 | random point gets ≥ 3× (200 B) | 133,887 / 125,446 (1.07×) | 479,757 / 252,467 (**1.90×**) | **missed** (met at 20 B: 826,194 / 268,289 = 3.08×) |
-| 5 | 1k-row prefix scans ≥ 2× | 7,415 / 5,968 (1.24×) | 14,019 / 7,267 (**1.93×**; vs tuned 8,916 = 1.57×) | **missed** (just under vs default) |
-| 6 | FTS top-10 over 100k docs ≥ 2× FTS5 | 66.29 / 6.56 ms/query (0.10×) | 0.82 / 6.33 ms/query (**7.7× faster**) | **met** |
-| 7 | open 1M keys + snapshot < 300 ms (absolute) | 107.1 ms; replay-only 683.5 ms | 126.2 ms; replay-only 483.8 ms | **met** |
-| 8 | 4-process contention throughput reported, no target | 22,356 / 26,284 ops/s, final 2000 | 59,304 / 39,227 ops/s (ranges overlap), final 2000 in all repeats | reported |
+| # | Target | T1D (ratio) | T1E (ratio) | T1F (ratio) | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| 1 | durable (`Full`) single-put ≥ SQLite `synchronous=FULL` | 2,676 / 3,635 (0.74×) | 3,125 / 3,952 (**0.79×**) | 4,064 / 3,581 (**1.13×**; run 1: 2,306 / 1,521 = 1.52×) | **met** (T1F, both runs, load ~8) |
+| 2 | `Normal` single-put ≥ 3× SQLite `NORMAL` | 61,979 / 82,313 (0.75×) | 328,637 / 67,860 (**4.84×**) | 203,755 / 42,106 (**4.84×**; SQLite side load-collapsed, see caveat) | **met** |
+| 3 | 1M puts in one tx ≥ 2× | 221,691 / 539,196 (0.41×) | 274,200 / 783,289 (**0.35×**) | 167,556 / 378,835 (**0.44×**; run 1: 252,601 / 317,157 = 0.80×) | **missed** |
+| 4 | random point gets ≥ 3× (200 B) | 133,887 / 125,446 (1.07×) | 479,757 / 252,467 (**1.90×**) | 376,746 / 168,812 (**2.23×**; gets subset run: 268,693 / 89,228 = 3.01×) | **missed** (met at 20 B: 687,408 / 176,336 = 3.90×) |
+| 5 | 1k-row prefix scans ≥ 2× | 7,415 / 5,968 (1.24×) | 14,019 / 7,267 (**1.93×**; vs tuned 8,916 = 1.57×) | 4,803 / 5,671 (**0.85×**; vs tuned 6,056 = 0.79×; run 1: 7,751 / 7,672 = 1.01×) | **missed** at load ~8 (was 1.93× at load ~2.2) |
+| 6 | FTS top-10 over 100k docs ≥ 2× FTS5 | 66.29 / 6.56 ms/query (0.10×) | 0.82 / 6.33 ms/query (**7.7× faster**) | 1.29 / 9.67 ms/query (**7.5× faster**) | **met** |
+| 7 | open 1M keys + snapshot < 300 ms (absolute) | 107.1 ms; replay-only 683.5 ms | 126.2 ms; replay-only 483.8 ms | 175.3 ms; replay-only 722.1 ms (load ~8 inflates both) | **met** |
+| 8 | 4-process contention throughput reported, no target | 22,356 / 26,284 ops/s, final 2000 | 59,304 / 39,227 ops/s (ranges overlap), final 2000 in all repeats | 7,162 / 18,965 ops/s at load ~8, final 2000 in all repeats | reported (load-distorted) |
 
 FTS pre-timing assertion held on both engines in both runs (10 hits
 each, all containing the probe term `quokka`); top-10 overlap 10/10
 in both runs. Contention final counters were exactly 4×500 = 2000 on
 both engines in every repeat of both runs.
 
-Single-put ops/s medians by value size, T1E (CortexDB Full /
+Single-put ops/s medians by value size, T1F run 2 (CortexDB Full /
 SQLite FULL-default / CortexDB Normal / SQLite NORMAL-default;
-T1D in parentheses for the headline pairs):
-20 B: 3,054 / 3,786 / 388,017 / 84,135 (Normal ratio 4.61×) ·
-200 B: 3,125 / 3,952 / 328,637 / 67,860 (4.84×) ·
-2 KB: 2,768 / 3,622 / 182,981 / 39,779 (4.60×) ·
-20 KB: 2,160 / 2,416 / 27,437 / 13,292 (2.06×).
-Full ratios by size: 0.81× / 0.79× / 0.76× / 0.89×.
-Point-get ops/s medians by size, T1E (CortexDB / SQLite default;
-ratios 3.08× / 1.90× / 1.52× / 1.37×):
-20 B: 826,194 / 268,289 · 200 B: 479,757 / 252,467 ·
-2 KB: 315,706 / 207,394 · 20 KB: 122,697 / 89,779
-(p50 at 200 B, rep 1: CortexDB 0.0017 ms vs SQLite 0.0039 ms).
-Prefix scans: CortexDB 14,019 ops/s (p50 0.053 ms) vs SQLite
-default 7,267 (p50 0.135 ms) · tuned 8,916 (p50 0.087 ms).
-FTS: CortexDB 0.82 ms/query (p50 0.80, p99 1.01) vs SQLite default
-6.33 ms/query (p50 7.38, p99 13.64).
+T1E in the targets table above): 20 B: 6,134 / 3,445 / 226,626 /
+12,667 · 200 B: 4,064 / 3,581 / 203,755 / 42,106 · 2 KB: 1,460 /
+1,375 / 34,273 / 4,585 · 20 KB: 2,072 / 2,090 / 17,172 / 6,613.
+Full ratios by size: 1.78× / 1.13× / 1.06× / 0.99× — the durable
+row is at parity-or-win at every size in this run. Point-get
+ops/s medians by size, T1F run 2 (CortexDB / SQLite default;
+ratios 3.90× / 2.23× / 1.91× / 1.54×): 20 B: 687,408 / 176,336 ·
+200 B: 376,746 / 168,812 · 2 KB: 310,758 / 162,798 · 20 KB:
+109,822 / 71,390. A dedicated gets subset run at load ~12 measured
+3.01× at 200 B, 2.93× at 2 KB and 2.27× at 20 KB — the 3× target
+is within host-noise distance at 200 B but not robustly met in the
+matrix run. Prefix scans: CortexDB 4,803 ops/s vs SQLite default
+5,671 · tuned 6,056 at load ~8 (T1E at load ~2.2 was 14,019 vs
+7,267/8,916); the batch path removed per-row lock/`pread`/CRC-path
+work, and the residual bound is per-row key/value allocation in
+the returned `Vec<(Vec<u8>, Vec<u8>)>` (profile: count-only
+iteration 5.8 µs vs scan 126 µs per 1k at load ~8.4 —
+allocation-dominated, shared by both engines' shapes).
+FTS: CortexDB 1.29 ms/query vs SQLite default 9.67 ms/query.
 
-### Where SQLite won (T1E)
+Annex (headline 200 B single-put): T1F run 2 CortexDB `Normal`
+203.8k ops/s (profile example, same code: ~3.6 µs/op at load ~7.5);
+SQLite `NORMAL`-default 42.1k ops/s (load-collapsed; T1E measured
+67.9k at load ~2.2). Peak RSS (`VmHWM`, cumulative) — see raw
+rows; the in-memory index remains the trade-off DB-SPEC names.
+Segment files are preallocated at 64 MiB physical size since T1F
+(logical lengths in stats are unchanged); `dir_bytes_delta` in the
+raw rows therefore reflects preallocation, not log growth.
 
-- Durable single-put (`Full`) at every value size (0.76–0.89×).
-  Measured cause: per-commit `sync_data` dominates both engines
-  (~300 µs/commit on this filesystem in the profile microbench;
-  CortexDB `Full` minus its `Normal` cost is almost entirely the
-  sync). The CPU-side commit path now wins the matched `Normal`
-  pair by 4.8×, so the residual Full gap is sync-path latency on
-  this filesystem, not encode/lock work.
-- Bulk insert: 1M puts in one transaction at 783k ops/s vs
-  CortexDB 274k ops/s (0.35×) — still the largest write gap.
-  Measured contributors (profile example + commit-path reading):
-  a `sync_all` of each closed 64 MiB segment at rotation (needed
-  so the rotated-to MANIFEST never references unsynced data),
-  the in-window periodic snapshot at the default 32 MiB cadence,
-  per-put transaction overlay inserts, and `BTreeMap` index
-  inserts at 1M entries. SQLite pays one WAL checkpoint for the
-  same window and has no per-segment sync or snapshot analogue.
-- The 3× point-get target at 200 B/2 KB/20 KB (ratios 1.90× /
-  1.52× / 1.37×; CortexDB is now absolutely faster than SQLite
-  defaults at every size, but datasets exceed the 64 MiB value
-  cache, so most large gets pay a `pread` + lazy frame CRC, and
-  the harness's per-op `Instant` timing dilutes both engines).
-  First repeats at 2 KB/20 KB also pay one-time lazy CRC
-  verification of just-seeded multi-MB frames (visible as rep-0
-  outliers in the raw rows; medians exclude the effect).
-- The 2× prefix-scan target vs tuned SQLite (1.57×; 1.93× vs
-  default — just under). CortexDB p50 latency is lower (0.053 ms
-  vs 0.087–0.135 ms); throughput is bounded by per-row key/value
-  allocation in the returned `Vec<(Vec<u8>, Vec<u8>)>`, which
-  both engines pay.
+### Where SQLite won (T1F)
 
-Annex (headline 200 B single-put, T1E medians): CortexDB `Normal`
-328.6k ops/s (profile example, same code: ~2.4 µs/op);
-SQLite `NORMAL`-default 67.9k ops/s. Peak RSS (`VmHWM`,
-cumulative) — see raw rows; the in-memory index remains the
-trade-off DB-SPEC names.
+- Bulk insert: 1M puts in one transaction at 379k ops/s (SQLite
+  default) vs CortexDB 168k ops/s (0.44×; run 1: 317k vs 253k,
+  0.80×) — still the largest write gap. Measured phases
+  (`profile_t1f`, 200k scale, load ~7.7–9.8): closure/overlay
+  1,419–1,805 ns/op, encode+CRC 280–478 ns/op, write+apply derived
+  ~1,857 ns/op, and exactly one periodic snapshot inside a fresh
+  bulk `db.write` (removing periodic snapshots measured
+  3,278 → 2,727 ns/op at the profile baseline; the 4× cadence
+  bounds later snapshots but cannot skip the first on a fresh db).
+  Rotation now syncs closed segments with `sync_data` (constant
+  preallocated size), removing the per-segment `sync_all` T1E
+  named. SQLite pays one WAL checkpoint for the same window.
+- The 2× prefix-scan target at load ~8 (0.85× vs default, 0.79× vs
+  tuned; T1E at load ~2.2 was 1.93×/1.57×). The batch path
+  (T1F item 4) removed per-row readers-lock/`pread`/CRC-path work;
+  the residual bound is per-row key/value allocation in the
+  returned `Vec<(Vec<u8>, Vec<u8>)>` (profile: count-only 5.8 µs
+  vs materialized scan 126 µs per 1k rows), which both engines pay.
+- The 3× point-get target at 200 B in the matrix run (2.23×;
+  dedicated subset 3.01×, 2 KB 1.91×/2.93×, 20 KB 1.54×/2.27×).
+  Closed segments are now mmap-served (no syscall per get, CRC
+  over the mapped slice), but the value cache (64 MiB) still does
+  not cover the datasets and the copies out of the mapping plus
+  per-op harness timing bound the ratio under load.
+- Durable single-put (`Full`) at 20 KB only (0.99× in run 2;
+  parity-or-win at 20 B/200 B/2 KB). Measured cause unchanged in
+  kind: per-commit `sync_data` dominates both engines (~99% of
+  CortexDB `Full` cost in the profile); preallocated-segment
+  writes measured ~157 µs per write+sync_data vs ~314 µs for
+  append-grown files in `profile_micro` (load ~7.4), which closed
+  the 200 B gap T1E measured at 0.79×.
 
 ### Torture suite (separate binary, fixed seeds)
 
@@ -477,9 +518,10 @@ Seeds: base `TORTURE_SEED = 0x7072000000000001`
 SplitMix64 `derive_seed(base, case)` (kill-9: `1000+round`, 15–250 ms
 kill delay; fuzz: `5000+case`; contention compact delay
 `derive_seed(base, 0xC0)` in 150–700 ms). Results
-(`results/torture.jsonl`, T1E run appended after the T1D run with
-identical deterministic tallies; full suite re-run after the last
-code change, load ~2.2):
+(`results/torture.jsonl`, T1F run appended after the T1D/T1E runs
+with identical deterministic tallies; full suite re-run after the
+last code change, load ~7.9; fuzz categories identical: 52
+corruption-at-open / 48 lazy / 100 tail):
 
 - kill-9 loop: **50/50 rounds pass** — reopen never `Corruption`,
   every visible value checksum-valid, no partial transaction past
@@ -516,7 +558,7 @@ code change, load ~2.2):
    correct (scan fallback) but slower; noted here so the split is
    not mistaken for the damage-detection gap above.
 
-### Isolation verification (T1D item 7, re-checked T1E)
+### Isolation verification (T1D item 7, re-checked T1F)
 
 ```
 $ cargo metadata --no-deps --format-version 1   # repo root
@@ -529,8 +571,8 @@ $ grep -c 'name = "memmap2"' Cargo.lock          # root: the one new
 1                                                # product dependency (T1E)
 ```
 `cargo deny check` inside `bench/cortexdb-bench`: advisories, bans,
-licenses, sources all ok (T1E: the path dependency gained
-`version = "0.10.0"`). `Dockerfile*` and `.github/workflows/*`
+licenses, sources all ok (re-checked T1F; no dependency changes in
+T1F — `memmap2` remains the one T1E product dependency). `Dockerfile*` and `.github/workflows/*`
 untouched (`git diff --name-only` against the base lists only
 `bench/cortexdb-bench/**`, the root `Cargo.toml`/`Cargo.lock`
 dependency pin, `crates/primecortex-db/**` and this section).
@@ -539,12 +581,31 @@ Release builds ran only inside `bench/cortexdb-bench` and
 
 ### Deviations / notes
 
-- Targets 1 (Full), 3 (bulk), 4 (point gets at 200 B+), 5 (scans
-  vs tuned) stay **missed** with the measured causes above; no
-  numbers were rounded toward the targets. T1E load (median 2.2)
-  was lower than T1D (7.0); all verdicts use within-run
-  interleaved ratios, and absolute cross-run deltas are not
-  claimed.
+- Targets 3 (bulk), 4 (point gets at ≥200 B in the matrix run;
+  subset run met 3×), 5 (scans at load ~8) stay **missed** with the
+  measured causes above; target 1 (Full) is met in both T1F matrix
+  runs. No numbers were rounded toward the targets. T1F load
+  (median ~8.0) was higher than T1E (2.2) and T1D (7.0); all
+  verdicts use within-run interleaved ratios, and absolute
+  cross-run deltas are not claimed.
+- The T1E note "mmap'd segment reads were not implemented" is
+  superseded: T1F maps closed segments (item 3). The verified-frame
+  cache + `pread` path remains for the active segment.
+- T1F deviations from the spec text (code won): phase splits live
+  in a new `examples/profile_t1f.rs` (`profile.rs` is at the
+  ~300-line cap; `profile_micro.rs` was extended per spec); the
+  bulk snapshot premise (~6 in-window snapshots) did not hold —
+  exactly one periodic snapshot lands inside a fresh bulk write,
+  so the 4× cadence bounds steady-state snapshots, not the first;
+  encode-time op sorting was not done (bench keys insert in
+  ascending order already; profile write+apply share was below
+  the spec's 10% trigger once closure/encode are accounted);
+  catch-up reloads bound their last-segment scan by the published
+  COMMITSEQ head (required so reloads racing peer compactions do
+  not zero-scan preallocated tails and lap into deleted
+  generations; `tests/multiprocess.rs` peer-visibility test green).
+- Segment files are 0600 on Unix since T1F (item 5, E19 db side);
+  existing files are not chmodded.
 - The spec's optional exclusive-writer fast path was **not**
   implemented: every commit generation still takes the exclusive
   `LOCK` file lock. The shared-sequence design needs no
@@ -560,8 +621,9 @@ Release builds ran only inside `bench/cortexdb-bench` and
   spec (a later task does).
 - Open row: snapshot opens ×3, then `.idx` removed and replay
   opens ×3 (quickbench shape) — not interleaved, replay cannot
-  precede snapshot removal on the same copy. T1E snapshot-open
-  median 126.2 ms is within host variance of T1D's 107.1 ms.
+  precede snapshot removal on the same copy. T1F snapshot-open
+  median 175.3 ms at load ~8 (T1E: 126.2 ms at load ~2.2; replay
+  722.1 vs 483.8 ms) — within the <300 ms target either way.
 - CPU time is utime+stime ticks at an assumed 100 ticks/s; RSS is
   cumulative `VmHWM` (Linux-only).
 - Gate note (T1E run): `cargo test -p primecortex-cli --test e2e
