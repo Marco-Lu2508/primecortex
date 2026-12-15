@@ -1,0 +1,243 @@
+//! Learning-layer builder tests (env wiring, profile resolution, flag forms).
+
+use super::*;
+
+#[test]
+fn attach_learning_env_and_wiring_serial() {
+    // Single serial test: env vars are process-global.
+    for (value, expected) in [
+        (Some("0"), true),
+        (Some("false"), true),
+        (Some("OFF"), true),
+        (Some("no"), true),
+        (Some("1"), false),
+        (Some("true"), false),
+        (Some("on"), false),
+        (None, false),
+    ] {
+        unsafe {
+            match value {
+                Some(v) => std::env::set_var("PRIMECORTEX_LEARNING", v),
+                None => std::env::remove_var("PRIMECORTEX_LEARNING"),
+            }
+        }
+        assert_eq!(learning_disabled(), expected, "value={value:?}");
+    }
+    unsafe {
+        std::env::remove_var("PRIMECORTEX_LEARNING");
+        std::env::remove_var("PRIMECORTEX_PAGE_BUDGET");
+        std::env::remove_var("PRIMECORTEX_SIDE_MODEL");
+    }
+    let dir = data_dir(&Flags::default());
+    let sessions = primecortex_cli::open_session_store(&dir).expect("sessions");
+    let memory = primecortex_cli::open_memory_store(&dir).expect("memory");
+    let mut seeded = primecortex_types::MemoryEntry::new(
+        primecortex_types::MemoryKind::Lesson,
+        "Testing: reproduce first [helpful=1 harmful=0]",
+    );
+    seeded.tags = vec!["playbook".to_owned()];
+    memory.upsert(&seeded).expect("seed");
+    // Seed one ACTIVE skill where the `skills` commands read it
+    // (`<data>/skills/<name>/SKILL.md`): attach_learning must
+    // wire the registry for turn-start injection.
+    let skill_root = dir.join("skills").join("flaky-helper");
+    std::fs::create_dir_all(&skill_root).expect("mkdir skill");
+    std::fs::write(
+        skill_root.join("SKILL.md"),
+        "---\nname: flaky-helper\ndescription: stabilize flaky tests\nwhen_to_use: flaky\nversion: 1\nstatus: active\neval_score: 0.9\n---\nReproduce races before patching.\n",
+    )
+    .expect("write skill");
+    let mut cfg = primecortex_core::AgentConfig::default();
+    let flags = Flags {
+        page_budget: Some(321),
+        ..Flags::default()
+    };
+    attach_learning(
+        &mut cfg,
+        &flags,
+        &sessions,
+        &dir,
+        Arc::new(FakeProvider::text_only("ready")),
+    );
+    assert!(cfg.reflections.is_some());
+    assert!(cfg.reflector_provider.is_some());
+    assert!(
+        cfg.profile_store.is_some(),
+        "learning on -> profile store attached (same memory open as playbook)"
+    );
+    assert_eq!(cfg.paging_budget, Some(321));
+    let playbook = cfg.playbook.expect("playbook loaded");
+    assert_eq!(playbook.len(), 1);
+    assert_eq!(playbook[0].heading, "Testing");
+    assert!(
+        cfg.side_provider.is_none(),
+        "PRIMECORTEX_SIDE_MODEL unset -> no side provider (previous behaviour)"
+    );
+    assert!(
+        cfg.skill_registry.is_some(),
+        "learning on -> skill registry attached (same data dir as `skills` commands)"
+    );
+    // Side-call routing (2.3): non-empty PRIMECORTEX_SIDE_MODEL
+    // attaches a side provider built on the existing live path
+    // (dummy key: building a provider never touches network and
+    // the provider is never called here); empty = unset = None.
+    unsafe {
+        std::env::set_var("PRIMECORTEX_API_KEY", "test-key-never-used");
+        std::env::set_var("PRIMECORTEX_SIDE_MODEL", "");
+    }
+    let mut cfg_empty_side = primecortex_core::AgentConfig::default();
+    attach_learning(
+        &mut cfg_empty_side,
+        &flags,
+        &sessions,
+        &dir,
+        Arc::new(FakeProvider::text_only("ready")),
+    );
+    assert!(
+        cfg_empty_side.side_provider.is_none(),
+        "PRIMECORTEX_SIDE_MODEL='' -> no side provider (previous behaviour)"
+    );
+    unsafe {
+        std::env::set_var("PRIMECORTEX_SIDE_MODEL", "cheap-side-model");
+    }
+    let mut cfg_side = primecortex_core::AgentConfig::default();
+    attach_learning(
+        &mut cfg_side,
+        &flags,
+        &sessions,
+        &dir,
+        Arc::new(FakeProvider::text_only("ready")),
+    );
+    let side = cfg_side
+        .side_provider
+        .expect("PRIMECORTEX_SIDE_MODEL set -> side provider attached");
+    assert!(
+        side.default_model() == "cheap-side-model" || side.slug() == "fake",
+        "side provider must carry the side model (fake wire ignores model ids), got slug={} model={}",
+        side.slug(),
+        side.default_model()
+    );
+    // Opt-out in same serial test (SIDE_MODEL still set: learning
+    // off must still leave the side provider unset).
+    unsafe {
+        std::env::set_var("PRIMECORTEX_LEARNING", "0");
+    }
+    let mut cfg2 = primecortex_core::AgentConfig::default();
+    attach_learning(
+        &mut cfg2,
+        &flags,
+        &sessions,
+        &dir,
+        Arc::new(FakeProvider::text_only("ready")),
+    );
+    assert!(cfg2.reflections.is_none());
+    assert!(cfg2.reflector_provider.is_none());
+    assert!(cfg2.side_provider.is_none());
+    assert!(cfg2.playbook.is_none());
+    assert!(
+        cfg2.profile_store.is_none(),
+        "PRIMECORTEX_LEARNING=0 -> no profile store (no extraction)"
+    );
+    assert!(
+        cfg2.skill_registry.is_none(),
+        "PRIMECORTEX_LEARNING=0 -> no skill registry (no injection)"
+    );
+    assert_eq!(cfg2.paging_budget, None);
+    unsafe {
+        std::env::remove_var("PRIMECORTEX_LEARNING");
+        std::env::remove_var("PRIMECORTEX_SIDE_MODEL");
+        std::env::remove_var("PRIMECORTEX_API_KEY");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lesson_store_env_and_costly_p50_parse_pure() {
+    // Pure value parsing (no env mutation): the env spellings
+    // attach_learning wires in.
+    use primecortex_memory::lessons::LessonStoreMode;
+    assert_eq!(lesson_store_mode_from_value(None), None);
+    assert_eq!(lesson_store_mode_from_value(Some("")), None);
+    assert_eq!(lesson_store_mode_from_value(Some("bogus")), None);
+    assert_eq!(
+        lesson_store_mode_from_value(Some("off")),
+        Some(LessonStoreMode::Off)
+    );
+    assert_eq!(
+        lesson_store_mode_from_value(Some("readonly")),
+        Some(LessonStoreMode::ReadOnly)
+    );
+    assert_eq!(
+        lesson_store_mode_from_value(Some("READWRITE")),
+        Some(LessonStoreMode::ReadWrite)
+    );
+    // Costly p50: digits only, positive.
+    assert_eq!(costly_p50_override_from_value(None), None);
+    assert_eq!(costly_p50_override_from_value(Some("")), None);
+    assert_eq!(costly_p50_override_from_value(Some("42")), Some(42));
+    assert_eq!(costly_p50_override_from_value(Some(" 7 ")), Some(7));
+    assert_eq!(costly_p50_override_from_value(Some("0")), None);
+    assert_eq!(costly_p50_override_from_value(Some("-3")), None);
+    assert_eq!(costly_p50_override_from_value(Some("+3")), None);
+    assert_eq!(costly_p50_override_from_value(Some("3.5")), None);
+    assert_eq!(costly_p50_override_from_value(Some("abc")), None);
+}
+
+#[test]
+fn profile_resolution_precedence_and_unknown() {
+    // Pure resolution: flag > env > smart; unknown = Err with list.
+    assert_eq!(resolve_profile_from(None, None), Ok(HarnessProfile::Smart));
+    assert_eq!(
+        resolve_profile_from(None, Some("rich")),
+        Ok(HarnessProfile::Rich)
+    );
+    assert_eq!(
+        resolve_profile_from(None, Some("minimal")),
+        Ok(HarnessProfile::Minimal)
+    );
+    assert_eq!(
+        resolve_profile_from(None, Some("smart")),
+        Ok(HarnessProfile::Smart)
+    );
+    assert_eq!(
+        resolve_profile_from(Some("bash-only"), Some("minimal")),
+        Ok(HarnessProfile::BashOnly),
+        "flag wins over env"
+    );
+    let err = resolve_profile_from(Some("bogus"), None).expect_err("unknown must fail");
+    assert!(err.contains("unsupported --profile"), "{err}");
+    assert!(err.contains("rich, smart, minimal, bash-only"), "{err}");
+    let err = resolve_profile_from(None, Some("nope")).expect_err("unknown env must fail");
+    assert!(err.contains("unsupported"), "{err}");
+}
+
+#[test]
+fn parse_flags_accepts_profile_forms() {
+    let spaced = parse_flags(&[
+        "--profile".to_owned(),
+        "minimal".to_owned(),
+        "hi".to_owned(),
+    ])
+    .expect("parse spaced");
+    assert_eq!(spaced.profile.as_deref(), Some("minimal"));
+
+    let equals =
+        parse_flags(&["--profile=bash-only".to_owned(), "hi".to_owned()]).expect("parse equals");
+    assert_eq!(equals.profile.as_deref(), Some("bash-only"));
+
+    // Unknown VALUES parse (raw storage); validation is the
+    // command's job (exit 2 / unsupported text), never a parser
+    // bail or panic — this is the stable eval-facing contract.
+    let bogus = parse_flags(&["--profile".to_owned(), "bogus".to_owned()])
+        .expect("bogus value still parses");
+    assert_eq!(bogus.profile.as_deref(), Some("bogus"));
+    assert!(resolve_profile_from(bogus.profile.as_deref(), None).is_err());
+
+    // flags_agent_config carries the resolved profile (env-free
+    // here because the flag is explicit).
+    let cfg = flags_agent_config(&Flags {
+        profile: Some("minimal".to_owned()),
+        ..Flags::default()
+    });
+    assert_eq!(cfg.profile, HarnessProfile::Minimal);
+}
