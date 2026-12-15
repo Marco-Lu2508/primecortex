@@ -1,5 +1,5 @@
 use super::*;
-use crate::builtins::browser_allowlist::PrivateOriginAllowlist;
+use crate::builtins::browser_allowlist::{PrivateOriginAllowlist, allow_private_fetch_flag};
 use crate::builtins::web_http::DnsResolver;
 use primecortex_types::Result;
 use std::net::SocketAddr;
@@ -127,7 +127,7 @@ async fn read_until_contains(stream: &mut TcpStream, needle: &str) -> String {
 async fn connect_tunnel_echoes_bytes_with_allow_private() {
     let (origin_addr, _origin_task) = echo_origin().await;
     let (proxy_addr, _handle) = BrowserProxy::start_with_resolver(
-        true,
+        allow_private_fetch_flag(true),
         Arc::new(EmptyResolver),
         Arc::new(PrivateOriginAllowlist::default()),
     )
@@ -159,7 +159,7 @@ async fn connect_tunnel_echoes_bytes_with_allow_private() {
 async fn connect_refused_without_allow_private() {
     let (origin_addr, _origin_task) = echo_origin().await;
     let (proxy_addr, _handle) = BrowserProxy::start_with_resolver(
-        false,
+        allow_private_fetch_flag(false),
         Arc::new(EmptyResolver),
         Arc::new(PrivateOriginAllowlist::default()),
     )
@@ -181,7 +181,7 @@ async fn connect_refused_without_allow_private() {
 async fn absolute_uri_get_forwarded_with_host_preserved() {
     let (origin_addr, captured, _origin_task) = http_capture_origin().await;
     let (proxy_addr, _handle) = BrowserProxy::start_with_resolver(
-        true,
+        allow_private_fetch_flag(true),
         Arc::new(EmptyResolver),
         Arc::new(PrivateOriginAllowlist::default()),
     )
@@ -239,9 +239,12 @@ async fn proxy_honours_exact_origin_allowlist() {
         PrivateOriginAllowlist::from_origin(&format!("http://{origin_addr}"))
             .expect("origin allowlist parses"),
     );
-    let (proxy_addr, _handle) =
-        BrowserProxy::start_with_resolver(false, Arc::new(EmptyResolver), allowlist)
-            .expect("proxy starts");
+    let (proxy_addr, _handle) = BrowserProxy::start_with_resolver(
+        allow_private_fetch_flag(false),
+        Arc::new(EmptyResolver),
+        allowlist,
+    )
+    .expect("proxy starts");
 
     // Wrong port first: refused before any dialling (no listener
     // needed there), so the capture origin still serves below.
