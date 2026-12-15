@@ -79,7 +79,10 @@ async fn ui_shell_and_assets_served_with_content_types() {
     assert!(md.contains("&#39;"), "escapeHtml escapes single quote");
     assert!(md.contains("&#96;"), "escapeHtml escapes backtick");
     assert!(md.contains("function safeUrl"), "safeUrl present");
-    assert!(!md.contains("onclick="), "no inline handlers in markdown.js");
+    assert!(
+        !md.contains("onclick="),
+        "no inline handlers in markdown.js"
+    );
 
     // Unknown asset / traversal: allowlist match only -> 404.
     for path in ["/ui/js/nope.js", "/ui/%2e%2e%2fmod.rs", "/ui/../mod.rs"] {

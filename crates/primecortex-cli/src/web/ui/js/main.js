@@ -26,6 +26,7 @@ import "./modals.js";
 import "./providers-a.js";
 import "./providers-b.js";
 import "./vault.js";
+import "./terminal-core.js";
 import "./browser-view.js";
 import "./terminal-ws.js";
 import "./workspace.js";

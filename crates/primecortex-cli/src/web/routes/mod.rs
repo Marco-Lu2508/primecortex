@@ -135,13 +135,13 @@ pub(crate) use mcp::*;
 pub(crate) use remote::*;
 pub(crate) use sessions::*;
 
-pub mod attachments;
 pub mod assets;
+pub mod attachments;
 pub mod chat;
 pub mod delegations;
 
-pub(crate) use attachments::*;
 pub(crate) use assets::*;
+pub(crate) use attachments::*;
 pub(crate) use chat::*;
 pub(crate) use delegations::*;
 
