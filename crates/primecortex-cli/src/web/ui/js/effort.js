@@ -48,6 +48,9 @@ function syncEffortUi() {
   const wrap = $("effort-wrap");
   const btn = $("effort-cycle");
   if (!btn) return;
+  // The chip label follows the language even before a provider load
+  // fills activeReasoningLevels, so update it before the early return.
+  if ($("effort-label")) $("effort-label").textContent = formatEffortLabel(currentReasoningLevel);
   if (!activeReasoningLevels || activeReasoningLevels.length === 0) {
     if (wrap) wrap.style.display = "none";
     btn.style.display = "none";
@@ -57,8 +60,8 @@ function syncEffortUi() {
   btn.style.display = "inline-flex";
   if (!activeReasoningLevels.includes(currentReasoningLevel)) {
     setCurrentReasoningLevel(activeReasoningLevels[Math.min(activeReasoningLevels.length - 1, Math.floor(activeReasoningLevels.length / 2))]);
+    if ($("effort-label")) $("effort-label").textContent = formatEffortLabel(currentReasoningLevel);
   }
-  if ($("effort-label")) $("effort-label").textContent = formatEffortLabel(currentReasoningLevel);
   renderEffortPopover();
 }
 $("effort-cycle")?.addEventListener("click", (ev) => {
