@@ -100,21 +100,29 @@ impl Agent {
     }
 
     /// Collect one model reply as joined text (no tools, no history
-    /// mutation) for Self-Refine feedback/refine rounds. Returns
-    /// `Ok(None)` when the cancel token fired mid-stream. Observer
-    /// text deltas still stream live.
+    /// mutation) for Self-Refine feedback/refine rounds. The caller
+    /// passes the EFFECTIVE system prompt (personality + context
+    /// files, spec T7B item 5 — the raw `cfg.system` used here
+    /// before) and a caller-owned `usage` accumulator so refine
+    /// sub-calls count toward the turn/session budgets exactly like
+    /// main-loop calls. `messages` is taken by value (the caller
+    /// builds a temporary probe history; the durable session
+    /// history is never touched). Returns `Ok(None)` when the cancel
+    /// token fired mid-stream. Observer text deltas still stream live.
     pub(super) async fn collect_model_text(
         &self,
-        history: &[Message],
+        messages: Vec<Message>,
         ctx: &ToolContext,
         cancel: &CancellationToken,
+        system: &str,
+        usage: &mut UsageAccounting,
     ) -> Result<Option<String>> {
         let req = CompletionRequest {
-            system: self.cfg.system.clone(),
-            messages: history.to_vec(),
+            system: system.to_owned(),
+            messages,
             tools: Vec::new(),
             reasoning_effort: self.cfg.reasoning_effort.clone(),
-            max_tokens: None,
+            max_tokens: self.cfg.max_output_tokens,
             response_format: None,
         };
         let mut stream = match tokio::select! {
@@ -135,7 +143,9 @@ impl Agent {
             _ = cancel.cancelled() => None,
             next = stream.next() => next,
         } {
-            match event? {
+            let event = event?;
+            usage.observe(&event);
+            match event {
                 ProviderEvent::TextDelta(t) => {
                     if let Some(observer) = &self.observer {
                         observer.on_text_delta(&t);

@@ -14,6 +14,8 @@ use super::common::*;
 pub(super) struct ScriptedProvider {
     pub(super) replies: Vec<String>,
     pub(super) next: std::sync::atomic::AtomicUsize,
+    /// Every request's system prompt, in call order (item-5 test).
+    pub(super) systems: std::sync::Mutex<Vec<String>>,
 }
 
 impl ScriptedProvider {
@@ -21,6 +23,7 @@ impl ScriptedProvider {
         Self {
             replies: replies.into_iter().map(ToOwned::to_owned).collect(),
             next: std::sync::atomic::AtomicUsize::new(0),
+            systems: std::sync::Mutex::new(Vec::new()),
         }
     }
 }
@@ -35,8 +38,11 @@ impl Provider for ScriptedProvider {
     }
     async fn stream(
         &self,
-        _req: CompletionRequest,
+        req: CompletionRequest,
     ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>> {
+        if let Ok(mut g) = self.systems.lock() {
+            g.push(req.system.clone());
+        }
         let idx = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let text = self.replies.get(idx).cloned().unwrap_or_default();
         let mut events = Vec::new();
@@ -99,24 +105,76 @@ async fn self_refine_feedback_drives_visible_second_iteration() {
     assert_eq!(out.text, "refined answer with the missing detail");
     assert_eq!(out.self_refine_rounds, 1, "exactly one refine round ran");
     assert!(out.finished_cleanly);
+    // Item 5: every sub-call's usage counts (4 calls x 2 tokens).
+    assert_eq!(out.usage.total(), 8, "refine sub-calls must count usage");
     let seen = recorder.feedback.lock().expect("lock").clone();
     assert_eq!(seen.len(), 2, "two feedback rounds observed: {seen:?}");
     assert_eq!(seen[0].0, 1);
     assert!(seen[0].2, "first feedback must continue the loop");
     assert_eq!(seen[1].0, 2);
     assert!(!seen[1].2, "stop marker must end the loop");
-    // History keeps the whole loop visible and resumable.
+    // Item 5: only the final refined answer is persisted — the
+    // feedback exchange (and the replaced draft) never enter the
+    // durable history.
     let joined = history
         .iter()
         .map(|m| m.plain_text())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(joined.contains("draft answer"), "{joined}");
-    assert!(joined.contains("feedback: too vague"), "{joined}");
     assert!(
         joined.contains("refined answer with the missing detail"),
         "{joined}"
     );
+    assert!(
+        !joined.contains("feedback: too vague"),
+        "feedback must not be persisted: {joined}"
+    );
+    assert!(
+        !joined.contains("feedback: solid now"),
+        "feedback must not be persisted: {joined}"
+    );
+    assert!(
+        !joined.contains("draft answer"),
+        "the draft is replaced by the final answer: {joined}"
+    );
+    assert_eq!(history.len(), 2, "user + final answer only: {joined}");
+}
+
+#[tokio::test]
+async fn self_refine_uses_the_effective_system_prompt_on_every_sub_call() {
+    // SOUL.md in the cwd joins the effective system prompt; refine
+    // sub-calls must see that same prompt, not the raw cfg.system.
+    let ws = temp_dir("refine-system");
+    std::fs::write(ws.join("SOUL.md"), "SOUL-MARKER identity").expect("soul");
+    let provider = ScriptedProvider::new(vec![
+        "draft",
+        "needs work",
+        "refined",
+        "final. no further changes needed",
+    ]);
+    let provider_arc = Arc::new(provider);
+    let cfg = AgentConfig {
+        system: "BASE-SYSTEM-MARKER".to_owned(),
+        self_refine_rounds: 2,
+        ..AgentConfig::default()
+    };
+    let agent = Agent::new(provider_arc.clone(), registry(), cfg);
+    let ctx = ToolContext {
+        cwd: ws.to_string_lossy().into_owned(),
+        session_id: "s-refine-sys".into(),
+    };
+    let mut history = Vec::new();
+    let out = agent.run_turn(&mut history, "go", &ctx).await.expect("turn");
+    assert_eq!(out.text, "refined");
+    let seen = provider_arc.systems.lock().expect("systems").clone();
+    assert_eq!(seen.len(), 4, "main + feedback + refine + feedback: {seen:?}");
+    for system in &seen {
+        assert!(
+            system.contains("BASE-SYSTEM-MARKER") && system.contains("SOUL-MARKER"),
+            "every sub-call must use the effective prompt: {system}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&ws);
 }
 
 #[tokio::test]

@@ -782,12 +782,19 @@ impl Agent {
                 let model_stopped_cleanly = saw_done && finish_reason == "stop";
                 // Self-Refine (Hermes FEEDBACK→REFINE): the same model
                 // reviews its own answer and either declares it final
-                // (stop marker in the feedback) or refines it. Each
-                // round appends feedback + refined answer to the
-                // history so the transcript stays honest and resumable.
-                // Only clean finishes refine; tool turns never do.
+                // (stop marker in the feedback) or refines it. Spec
+                // T7B item 5: sub-calls run on the EFFECTIVE system
+                // prompt (the `system` built at turn start, incl.
+                // context files), their usage folds into the
+                // turn/session budgets after every sub-call, and the
+                // feedback exchange stays in temporary probe
+                // histories — only the final refined answer is
+                // persisted (it replaces the draft assistant message
+                // below). Only clean finishes refine; tool turns
+                // never do.
                 let mut refined_text = turn_text.clone();
                 let mut refine_rounds = 0usize;
+                let mut refine_budget_hit = false;
                 let refine_budget = self.cfg.self_refine_rounds.min(MAX_SELF_REFINE_ROUNDS);
                 if model_stopped_cleanly && refine_budget > 0 && !cancel.is_cancelled() {
                     for round in 1..=refine_budget {
@@ -799,40 +806,78 @@ impl Agent {
                              completeness. Reply with concise feedback only. If the answer \
                              is final, end with exactly: {SELF_REFINE_STOP_MARKER}."
                         );
-                        history.push(Message::user(feedback_prompt));
-                        let feedback = match self.collect_model_text(history, ctx, &cancel).await {
-                            Ok(Some(text)) => text,
-                            Ok(None) => break, // cancelled mid-feedback
-                            Err(e) => return Err(e),
-                        };
+                        let mut probe = history.clone();
+                        probe.push(Message::user(feedback_prompt));
+                        let feedback =
+                            match self.collect_model_text(probe, ctx, &cancel, &system, &mut usage).await {
+                                Ok(Some(text)) => text,
+                                Ok(None) => break, // cancelled mid-feedback
+                                Err(e) => return Err(e),
+                            };
                         let continue_ = self_refine_continues(&feedback);
                         if let Some(observer) = &self.observer {
                             observer.on_self_refine_feedback(round, &feedback, continue_);
                         }
-                        history.push(Message {
-                            role: Role::Assistant,
-                            content: vec![ContentPart::Text { text: feedback }],
-                        });
+                        if self.record_turn_usage(&usage.usage(), &mut folded_usage) {
+                            refine_budget_hit = true;
+                            break;
+                        }
                         if !continue_ {
                             break;
                         }
-                        history.push(Message::user(
+                        let mut probe = history.clone();
+                        probe.push(Message {
+                            role: Role::Assistant,
+                            content: vec![ContentPart::Text { text: feedback }],
+                        });
+                        probe.push(Message::user(
                             "Refine your previous answer using that feedback. Reply with \
                              the improved answer only.",
                         ));
-                        let refined = match self.collect_model_text(history, ctx, &cancel).await {
-                            Ok(Some(text)) => text,
-                            Ok(None) => break,
-                            Err(e) => return Err(e),
-                        };
+                        let refined =
+                            match self.collect_model_text(probe, ctx, &cancel, &system, &mut usage).await {
+                                Ok(Some(text)) => text,
+                                Ok(None) => break,
+                                Err(e) => return Err(e),
+                            };
+                        refined_text = refined;
+                        refine_rounds = round;
+                        if self.record_turn_usage(&usage.usage(), &mut folded_usage) {
+                            refine_budget_hit = true;
+                            break;
+                        }
+                    }
+                }
+                if refine_rounds > 0 {
+                    // Persist ONLY the final refined answer (item 5):
+                    // it replaces the draft assistant message pushed
+                    // for this step; the feedback never entered
+                    // `history`. If the draft message has an
+                    // unexpected shape, append the final answer once
+                    // instead of silently dropping it.
+                    let replaced = match history.last_mut() {
+                        Some(last)
+                            if last.role == Role::Assistant
+                                && !turn_text.is_empty()
+                                && last.plain_text() == turn_text =>
+                        {
+                            *last = Message {
+                                role: Role::Assistant,
+                                content: vec![ContentPart::Text {
+                                    text: refined_text.clone(),
+                                }],
+                            };
+                            true
+                        }
+                        _ => false,
+                    };
+                    if !replaced {
                         history.push(Message {
                             role: Role::Assistant,
                             content: vec![ContentPart::Text {
-                                text: refined.clone(),
+                                text: refined_text.clone(),
                             }],
                         });
-                        refined_text = refined;
-                        refine_rounds = round;
                     }
                 }
                 let steps = step + 1;
@@ -860,8 +905,10 @@ impl Agent {
                 // cancelled flag is passed to reflection honestly, so
                 // no success is pooled and nothing is learned from a
                 // turn the user aborted mid-refine.
-                let finished_cleanly =
-                    model_stopped_cleanly && !quiet_stop && !cancel.is_cancelled();
+                let finished_cleanly = model_stopped_cleanly
+                    && !quiet_stop
+                    && !cancel.is_cancelled()
+                    && !refine_budget_hit;
                 if quiet_stop && let Some(observer) = &self.observer {
                     observer.on_quiet_stop();
                 }
@@ -903,7 +950,7 @@ impl Agent {
                     stall_aborted: false,
                     stall_would_nudge,
                     stall_would_abort,
-                    budget_exhausted: false,
+                    budget_exhausted: refine_budget_hit,
                     persist_error,
                 });
             }
