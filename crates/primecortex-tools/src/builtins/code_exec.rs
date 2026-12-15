@@ -24,7 +24,11 @@
 //!      unsandboxed. `allow_net = true` on the fallback path is an
 //!      explicit operator-approved risk downgrade (still rlimited,
 //!      timeout-bound, env-scrubbed, temp-CWD-confined) and is reported
-//!      as such in the tool output (`isolation: "rlimit_fallback"`).
+//!      as such in the tool output (`isolation: "rlimit_fallback"`);
+//!      it additionally requires
+//!      `PRIMECORTEX_CODE_EXEC_ALLOW_UNSANDBOXED=1` in the operator
+//!      environment — a model-supplied `allow_net=true` alone never
+//!      suffices to run code with no kernel isolation.
 //! - With no backend at all the tool returns `Unsupported` *before*
 //!   writing or spawning anything — the same honest pattern as
 //!   `browser.fetch` (`PRIMECORTEX_CHROMIUM`). A bare subprocess is
@@ -49,11 +53,16 @@ use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Env var naming the operator-configured sandbox launcher binary.
 pub(crate) const SANDBOX_ENV: &str = "PRIMECORTEX_CODE_SANDBOX";
+/// Operator opt-in for the unsandboxed rlimit fallback: only the
+/// exact value `1` permits `allow_net=true` snippets to run without
+/// a kernel-isolating backend. Read from the harness environment,
+/// never from tool arguments (the model controls `allow_net`, the
+/// operator controls this).
+pub(crate) const UNSANDBOXED_ENV: &str = "PRIMECORTEX_CODE_EXEC_ALLOW_UNSANDBOXED";
 /// Default per-run timeout (seconds).
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// Hard cap on the per-run timeout (seconds).
@@ -73,8 +82,6 @@ const FALLBACK_FSIZE_BYTES: u64 = 64 * 1024 * 1024;
 /// the operator UID; lenient so interpreters that spawn workers still
 /// run, tight enough to bound fork bombs relative to the host count).
 const FALLBACK_NPROC: u64 = 256;
-
-static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Languages with a built-in local interpreter (name -> argv head).
 /// Unknown languages are rejected, never guessed at.
@@ -203,7 +210,8 @@ fn unsupported_launcher(path: &str) -> PrimeCortexError {
 ///
 /// `allow_net = false` (default) requires a network-isolating backend
 /// (launcher, probed `unshare`, probed `bwrap`); the rlimit fallback
-/// refuses. `allow_net = true` additionally permits the fallback.
+/// refuses. `allow_net = true` additionally permits the fallback —
+/// but only when the operator set [`UNSANDBOXED_ENV`] to `1`.
 pub(crate) fn resolve_backend(allow_net: bool) -> SandboxBackend {
     let unshare = find_on_path("unshare");
     let unshare_probe = unshare.as_deref().is_some_and(probe_namespace_helper);
@@ -216,7 +224,14 @@ pub(crate) fn resolve_backend(allow_net: bool) -> SandboxBackend {
         unshare_probe,
         bwrap_probe,
         allow_net,
+        unsandboxed_fallback_allowed(std::env::var(UNSANDBOXED_ENV).ok().as_deref()),
     )
+}
+
+/// Whether an operator env value permits the unsandboxed rlimit
+/// fallback. Only the exact value `1` (trimmed) counts.
+fn unsandboxed_fallback_allowed(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1"))
 }
 
 /// Pure resolution core (discovery + probe outcomes injected for tests:
@@ -228,6 +243,7 @@ fn resolve_backend_inner(
     unshare_probe: bool,
     bwrap_probe: bool,
     allow_net: bool,
+    unsandboxed_allowed: bool,
 ) -> SandboxBackend {
     if let Some(value) = launcher_env
         && !value.trim().is_empty()
@@ -259,7 +275,7 @@ fn resolve_backend_inner(
             allow_net,
         };
     }
-    if allow_net && cfg!(unix) {
+    if allow_net && unsandboxed_allowed && cfg!(unix) {
         return SandboxBackend::FallbackRlimit { allow_net };
     }
     let unshare_note = match &unshare {
@@ -275,7 +291,13 @@ fn resolve_backend_inner(
         Some(p) => format!("bwrap at {} is unusable", p.display()),
         None => "bwrap not found on PATH".to_owned(),
     };
-    let net_note = if allow_net {
+    let net_note = if allow_net && cfg!(unix) && !unsandboxed_allowed {
+        format!(
+            "rlimit fallback refused: allow_net=true without a kernel-isolating \
+             backend would run the snippet unsandboxed (rlimits only); the \
+             operator must set {UNSANDBOXED_ENV}=1 to permit that downgrade"
+        )
+    } else if allow_net {
         "rlimit fallback unavailable on this platform".to_owned()
     } else {
         "rlimit fallback refused because allow_net=false needs a \
@@ -343,10 +365,13 @@ impl Tool for CodeExecTool {
         ToolDefinition {
             name: "code.exec".to_owned(),
             description: "Run a code snippet (python/sh/node) inside a real OS sandbox in a \
-                 fresh temporary directory. Requires approval. Sandbox backends (probed at \
+                 fresh private temporary directory (unique, mode 0700). Requires approval. \
+                 Sandbox backends (probed at \
                  runtime, in order): an operator launcher named by PRIMECORTEX_CODE_SANDBOX, \
                  built-in Linux unshare namespaces (user+mount+pid+net), built-in bwrap when \
-                 present, or — only with allow_net=true — an rlimit-limited fallback \
+                 present, or — only with allow_net=true AND \
+                 PRIMECORTEX_CODE_EXEC_ALLOW_UNSANDBOXED=1 set by the \
+                 operator — an rlimit-limited fallback \
                  (CPU/file-size/process caps, temp CWD, scrubbed env; no kernel namespaces, \
                  reported as isolation=rlimit_fallback). With no usable backend (or \
                  allow_net=false without a network-isolating backend) this tool honestly \
@@ -359,7 +384,7 @@ impl Tool for CodeExecTool {
                     "code": {"type": "string", "description": "Snippet source to run."},
                     "language": {"type": "string", "description": "python (default), sh, or node."},
                     "timeout_seconds": {"type": "integer", "description": "Timeout in seconds (default 30, max 300)."},
-                    "allow_net": {"type": "boolean", "description": "Allow network access (default false). False requires a network-isolating sandbox backend; true also permits the rlimit fallback backend."}
+                    "allow_net": {"type": "boolean", "description": "Allow network access (default false). False requires a network-isolating sandbox backend; true also permits the rlimit fallback backend when the operator set PRIMECORTEX_CODE_EXEC_ALLOW_UNSANDBOXED=1."}
                 },
                 "required": ["code"],
                 "additionalProperties": false
@@ -398,12 +423,11 @@ impl Tool for CodeExecTool {
         // resolve (and probe) the backend first.
         let backend = backend_or_unsupported(resolve_backend(allow_net))?;
 
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        // Unique private temp workdir (mode 0700, collision-retrying):
+        // a predictable name in a shared temp dir could be pre-planted
+        // (symlink) by another local user.
         let workdir: PathBuf =
-            std::env::temp_dir().join(format!("primecortex-codeexec-{}-{seq}", std::process::id()));
-        tokio::fs::create_dir_all(&workdir)
-            .await
-            .map_err(|e| PrimeCortexError::Tool(format!("code.exec: create workdir: {e}")))?;
+            super::proc::create_private_temp_dir_mapped("primecortex-codeexec", "code.exec")?;
 
         let result = run_sandboxed(&backend, &workdir, &argv, timeout_secs).await;
 
@@ -504,8 +528,8 @@ async fn run_sandboxed(
         .stderr(Stdio::piped())
         .env_clear()
         // Cancel path: see shell.run — kill_on_drop kills the leader
-        // when the awaiting future is dropped; the ProcessGroupGuard
-        // below SIGKILLs the whole group (grandchildren included).
+        // when the awaiting future is dropped; collect_capped's
+        // ProcessGroupGuard SIGKILLs the whole group.
         .kill_on_drop(true);
     for (key, value) in sandbox_env(workdir) {
         cmd.env(key, value);
@@ -514,12 +538,13 @@ async fn run_sandboxed(
     {
         use std::os::unix::process::CommandExt;
         // SAFETY (process-group + optional rlimits): `pre_exec` only
-        // calls `setpgid` and, for the fallback backend, `setrlimit`
-        // with stack-local constant structs — all async-signal-safe
-        // syscalls; no Rust object state is touched.
+        // calls `setpgid` (via `proc::setpgid_self`) and, for the
+        // fallback backend, `setrlimit` with stack-local constant
+        // structs — all async-signal-safe syscalls; no Rust object
+        // state is touched.
         unsafe {
             cmd.as_std_mut().pre_exec(move || {
-                if libc_setpgid() != 0 {
+                if super::proc::setpgid_self() != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 if apply_rlimits {
@@ -533,48 +558,42 @@ async fn run_sandboxed(
     let child = cmd
         .spawn()
         .map_err(|e| PrimeCortexError::Tool(format!("code.exec spawn failed: {e}")))?;
-    let pid: Option<i32> = child.id().map(|v| v as i32);
-    // Cancel/Drop guard (see shell.run): dropping the awaiting
-    // future SIGKILLs the whole process group, leaving no orphan
-    // grandchildren behind.
-    let mut group_guard = ProcessGroupGuard(pid);
+    // Capped concurrent drain (proc::collect_capped): timeout kills
+    // the whole process tree and returns the partial head+tail
+    // capture; dropping this future (cancel) trips the internal
+    // group guard plus kill_on_drop.
+    let capped = match super::proc::collect_capped(
+        child,
+        super::proc::CapConfig::new(Duration::from_secs(timeout_secs)),
+    )
+    .await
+    {
+        Ok(capped) => capped,
+        Err(super::proc::ProcError::Spawn(e)) => {
+            return Err(PrimeCortexError::Tool(format!(
+                "code.exec spawn failed: {e}"
+            )));
+        }
+        Err(super::proc::ProcError::Wait(e)) => {
+            return Err(PrimeCortexError::Tool(format!("code.exec failed: {e}")));
+        }
+    };
 
-    let output =
-        match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
-            .await
-        {
-            Ok(Ok(output)) => output,
-            Ok(Err(e)) => {
-                return Err(PrimeCortexError::Tool(format!("code.exec failed: {e}")));
-            }
-            Err(_elapsed) => {
-                if let Some(pid) = pid {
-                    kill_process_tree(pid);
-                }
-                return Ok(ToolOutput::ok(serde_json::json!({
-                    "exit_code": serde_json::Value::Null,
-                    "timed_out": true,
-                    "stdout": "",
-                    "stderr": format!("snippet timed out after {timeout_secs}s and was killed"),
-                    "truncated": false,
-                    "sandbox": sandbox_label(backend),
-                    "isolation": backend.kind(),
-                })));
-            }
-        };
-    // Child exited and was reaped: disarm the drop guard.
-    group_guard.0 = None;
-
-    let stdout_text = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
+    let stdout_text = String::from_utf8_lossy(&capped.stdout).into_owned();
+    let stderr_text = String::from_utf8_lossy(&capped.stderr).into_owned();
     let (stdout, stdout_cut) = super::shape_stream_output(&stdout_text);
     let (stderr, stderr_cut) = super::shape_stream_output(&stderr_text);
+    let stderr = if capped.timed_out && stderr.is_empty() {
+        format!("snippet timed out after {timeout_secs}s and was killed")
+    } else {
+        stderr
+    };
     Ok(ToolOutput::ok(serde_json::json!({
-        "exit_code": output.status.code(),
-        "timed_out": false,
+        "exit_code": capped.status.code(),
+        "timed_out": capped.timed_out,
         "stdout": stdout,
         "stderr": stderr,
-        "truncated": stdout_cut || stderr_cut,
+        "truncated": stdout_cut || stderr_cut || capped.truncated(),
         "sandbox": sandbox_label(backend),
         "isolation": backend.kind(),
     })))
@@ -595,15 +614,6 @@ fn sandbox_label(backend: &SandboxBackend) -> String {
         }
         SandboxBackend::None { .. } => "none".to_owned(),
     }
-}
-
-#[cfg(unix)]
-fn libc_setpgid() -> i32 {
-    unsafe extern "C" {
-        fn setpgid(pid: i32, pgid: i32) -> i32;
-    }
-    // SAFETY: plain FFI call with constant args; no Rust state touched.
-    unsafe { setpgid(0, 0) }
 }
 
 /// Apply fallback rlimits in the child (`pre_exec` context; only plain
@@ -648,45 +658,6 @@ fn apply_fallback_rlimits() -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     set(RLIMIT_NPROC, FALLBACK_NPROC)?;
     Ok(())
-}
-
-/// Kills the child's process group when dropped (cancel path). The
-/// `pid > 1` guard in [`kill_process_tree`] keeps a missing pid from
-/// ever signalling init/a broadcast (`kill(-1)`).
-#[cfg(unix)]
-struct ProcessGroupGuard(Option<i32>);
-
-#[cfg(unix)]
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        if let Some(pid) = self.0 {
-            kill_process_tree(pid);
-        }
-    }
-}
-
-#[cfg(not(unix))]
-#[allow(dead_code)]
-struct ProcessGroupGuard(Option<i32>);
-
-#[cfg(unix)]
-fn kill_process_tree(pid: i32) {
-    if pid <= 1 {
-        return;
-    }
-    unsafe extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    // SAFETY: FFI kill with constant signal numbers; ESRCH tolerated.
-    unsafe {
-        let _ = kill(-pid, 9);
-        let _ = kill(pid, 9);
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_process_tree(pid: i32) {
-    let _ = pid;
 }
 
 #[cfg(test)]

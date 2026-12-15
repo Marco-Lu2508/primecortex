@@ -62,21 +62,24 @@ fn backend_resolution_prefers_launcher_then_unshare_then_bwrap() {
         true,
         true,
         false,
+        true,
     );
     assert_eq!(got.kind(), "launcher");
     let _ = std::fs::remove_dir_all(&launcher_dir);
     // No launcher: probed unshare wins over probed bwrap.
     assert_eq!(
-        resolve_backend_inner(None, unshare.clone(), bwrap.clone(), true, true, false).kind(),
+        resolve_backend_inner(None, unshare.clone(), bwrap.clone(), true, true, false, true)
+            .kind(),
         "unshare_namespaces"
     );
     // Unshare probe failed: bwrap wins.
     assert_eq!(
-        resolve_backend_inner(None, unshare.clone(), bwrap.clone(), false, true, false).kind(),
+        resolve_backend_inner(None, unshare.clone(), bwrap.clone(), false, true, false, true)
+            .kind(),
         "bwrap"
     );
     // Both probes failed + allow_net=false: honest None naming every check.
-    let got = resolve_backend_inner(None, unshare.clone(), bwrap.clone(), false, false, false);
+    let got = resolve_backend_inner(None, unshare.clone(), bwrap.clone(), false, false, false, false);
     assert_eq!(got.kind(), "none");
     if let SandboxBackend::None { reason } = &got {
         assert!(reason.contains("unshare"), "reason: {reason}");
@@ -84,20 +87,39 @@ fn backend_resolution_prefers_launcher_then_unshare_then_bwrap() {
         assert!(reason.contains("allow_net=false"), "reason: {reason}");
         assert!(reason.contains(SANDBOX_ENV), "reason: {reason}");
     }
-    // Both probes failed + allow_net=true on unix: rlimit fallback.
+    // Both probes failed + allow_net=true + operator unsandboxed opt-in:
+    // rlimit fallback.
     if cfg!(unix) {
         assert_eq!(
-            resolve_backend_inner(None, unshare, bwrap, false, false, true).kind(),
+            resolve_backend_inner(None, unshare, bwrap, false, false, true, true).kind(),
             "rlimit_fallback"
         );
     }
-    // No helpers at all + allow_net=true on unix: still fallback.
+    // No helpers at all + allow_net=true + operator opt-in: still fallback.
     if cfg!(unix) {
         assert_eq!(
-            resolve_backend_inner(None, None, None, false, false, true).kind(),
+            resolve_backend_inner(None, None, None, false, false, true, true).kind(),
             "rlimit_fallback"
         );
     }
+    // Regression (B9): allow_net=true WITHOUT the operator opt-in must
+    // NOT reach the unsandboxed rlimit fallback — the model controls
+    // allow_net, only the operator may permit no-isolation runs.
+    let refused =
+        resolve_backend_inner(None, None, None, false, false, true, false);
+    assert_eq!(refused.kind(), "none");
+    if let SandboxBackend::None { reason } = &refused {
+        assert!(
+            reason.contains(UNSANDBOXED_ENV),
+            "refusal must name the operator opt-in: {reason}"
+        );
+    }
+    // Only the exact value "1" counts as the operator opt-in.
+    assert!(unsandboxed_fallback_allowed(Some("1")));
+    assert!(unsandboxed_fallback_allowed(Some(" 1 ")));
+    assert!(!unsandboxed_fallback_allowed(Some("true")));
+    assert!(!unsandboxed_fallback_allowed(Some("0")));
+    assert!(!unsandboxed_fallback_allowed(None));
 }
 
 #[test]
@@ -268,6 +290,74 @@ async fn code_exec_without_net_cannot_reach_loopback_listener() {
     }
 }
 
+/// Regression (B9), live: with no sandbox helpers discoverable (empty
+/// PATH) and no operator opt-in, `allow_net=true` must be refused —
+/// the model alone cannot reach the unsandboxed rlimit fallback.
+#[cfg(unix)]
+#[tokio::test]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "holding the env lock across the awaited run() is the point"
+)]
+async fn code_exec_allow_net_without_operator_optin_is_refused() {
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let previous_sandbox = std::env::var(SANDBOX_ENV).ok();
+    let previous_unsandboxed = std::env::var(UNSANDBOXED_ENV).ok();
+    let previous_path = std::env::var_os("PATH");
+    // SAFETY: guarded by ENV_LOCK; restored before the lock drops.
+    unsafe { std::env::remove_var(SANDBOX_ENV) };
+    // SAFETY: guarded by ENV_LOCK; restored before the lock drops.
+    unsafe { std::env::remove_var(UNSANDBOXED_ENV) };
+    // Empty PATH: unshare/bwrap cannot be discovered or probed.
+    // SAFETY: guarded by ENV_LOCK; restored before the lock drops.
+    unsafe { std::env::set_var("PATH", "") };
+    let result = CodeExecTool
+        .run(
+            &ctx(),
+            serde_json::json!({"code": "print('must-not-run')", "language": "python", "allow_net": true, "timeout_seconds": 10}),
+        )
+        .await;
+    match previous_sandbox {
+        Some(value) => {
+            // SAFETY: still under ENV_LOCK; restoring the original value.
+            unsafe { std::env::set_var(SANDBOX_ENV, value) };
+        }
+        None => {
+            // SAFETY: still under ENV_LOCK; clearing our own test value.
+            unsafe { std::env::remove_var(SANDBOX_ENV) };
+        }
+    }
+    match previous_unsandboxed {
+        Some(value) => {
+            // SAFETY: still under ENV_LOCK; restoring the original value.
+            unsafe { std::env::set_var(UNSANDBOXED_ENV, value) };
+        }
+        None => {
+            // SAFETY: still under ENV_LOCK; clearing our own test value.
+            unsafe { std::env::remove_var(UNSANDBOXED_ENV) };
+        }
+    }
+    match previous_path {
+        Some(value) => {
+            // SAFETY: still under ENV_LOCK; restoring the original value.
+            unsafe { std::env::set_var("PATH", value) };
+        }
+        None => {
+            // SAFETY: still under ENV_LOCK; clearing our own test value.
+            unsafe { std::env::remove_var("PATH") };
+        }
+    }
+    let err = result.expect_err("allow_net=true without operator opt-in must be refused");
+    assert!(
+        matches!(err, PrimeCortexError::Unsupported(_)),
+        "got: {err:?}"
+    );
+    assert!(
+        format!("{err}").contains(UNSANDBOXED_ENV),
+        "refusal must name the operator opt-in: {err}"
+    );
+}
+
 /// With `allow_net = true` on a host without namespace backends, the
 /// rlimit fallback runs the snippet (and the run is labelled
 /// `rlimit_fallback` — never dressed up as full isolation). On hosts
@@ -281,8 +371,11 @@ async fn code_exec_without_net_cannot_reach_loopback_listener() {
 async fn code_exec_allow_net_runs_with_honest_isolation_label() {
     let _guard = ENV_LOCK.lock().expect("env lock");
     let previous = std::env::var(SANDBOX_ENV).ok();
+    let previous_unsandboxed = std::env::var(UNSANDBOXED_ENV).ok();
     // SAFETY: guarded by ENV_LOCK; restored before the lock drops.
     unsafe { std::env::remove_var(SANDBOX_ENV) };
+    // SAFETY: guarded by ENV_LOCK; restored before the lock drops.
+    unsafe { std::env::set_var(UNSANDBOXED_ENV, "1") };
     let out = CodeExecTool
         .run(
             &ctx(),
@@ -295,6 +388,16 @@ async fn code_exec_allow_net_runs_with_honest_isolation_label() {
     } else {
         // SAFETY: still under ENV_LOCK; clearing our own test value.
         unsafe { std::env::remove_var(SANDBOX_ENV) };
+    }
+    match previous_unsandboxed {
+        Some(value) => {
+            // SAFETY: still under ENV_LOCK; restoring the original value.
+            unsafe { std::env::set_var(UNSANDBOXED_ENV, value) };
+        }
+        None => {
+            // SAFETY: still under ENV_LOCK; clearing our own test value.
+            unsafe { std::env::remove_var(UNSANDBOXED_ENV) };
+        }
     }
     let out = out.expect("allow_net=true must run on unix (namespace or fallback)");
     assert!(!out.is_error, "got: {}", out.content);
@@ -319,8 +422,11 @@ async fn code_exec_allow_net_runs_with_honest_isolation_label() {
 async fn code_exec_shapes_cargo_like_output_without_changing_exit_code() {
     let _guard = ENV_LOCK.lock().expect("env lock");
     let previous = std::env::var(SANDBOX_ENV).ok();
+    let previous_unsandboxed = std::env::var(UNSANDBOXED_ENV).ok();
     // SAFETY: guarded by ENV_LOCK; restored before the lock drops.
     unsafe { std::env::remove_var(SANDBOX_ENV) };
+    // SAFETY: guarded by ENV_LOCK; restored before the lock drops.
+    unsafe { std::env::set_var(UNSANDBOXED_ENV, "1") };
     let line = serde_json::json!({
         "reason": "compiler-message",
         "message": {
@@ -348,6 +454,16 @@ async fn code_exec_shapes_cargo_like_output_without_changing_exit_code() {
     } else {
         // SAFETY: still under ENV_LOCK; clearing our own test value.
         unsafe { std::env::remove_var(SANDBOX_ENV) };
+    }
+    match previous_unsandboxed {
+        Some(value) => {
+            // SAFETY: still under ENV_LOCK; restoring the original value.
+            unsafe { std::env::set_var(UNSANDBOXED_ENV, value) };
+        }
+        None => {
+            // SAFETY: still under ENV_LOCK; clearing our own test value.
+            unsafe { std::env::remove_var(UNSANDBOXED_ENV) };
+        }
     }
     let out = out.expect("allow_net=true must run on unix (namespace or fallback)");
     assert!(!out.is_error, "got: {}", out.content);
