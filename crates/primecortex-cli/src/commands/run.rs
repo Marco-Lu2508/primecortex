@@ -122,6 +122,10 @@ pub(crate) fn build_agent(
             Arc::new(primecortex_core::ConfigHooks::new(hooks_cfg)),
         ])));
     }
+    // Code Mode gate (finding A3): inner codemode.execute calls run
+    // through this agent's rules/guardrails/hooks/approvers. After
+    // hooks+approver above so the gate captures the real pipeline.
+    let agent = attach_codemode_gate(agent, &session.id.to_string());
     // Compaction service (token budget) attaches here so run/repl share
     // it; TUI/ACP attach the same way at their construction sites.
     match build_compactor(flags) {

@@ -217,6 +217,7 @@ mod approval;
 mod config;
 mod core;
 mod dynamic_context;
+pub mod gate;
 mod guards;
 mod learning;
 mod lessons;
@@ -227,6 +228,7 @@ mod turn_setup;
 mod vision;
 
 use approval::dispatch_tool_speculative;
+pub use gate::AgentCallGate;
 pub use config::{AgentConfig, ConfigHashInputs, compute_config_hash};
 use config::{MAX_PROFILE_PREFS_IN_PROMPT, verify_filter_enabled_from_env};
 pub use core::Agent;

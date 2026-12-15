@@ -132,6 +132,13 @@ impl HookNotifier {
         self.hooks.session_start(session_id);
     }
 
+    /// The wrapped pipeline (the Code Mode gate captures the same
+    /// pipeline the turn loop runs).
+    #[must_use]
+    pub fn pipeline(&self) -> Arc<dyn HookPipeline> {
+        Arc::clone(&self.hooks)
+    }
+
     /// Forward `pre_model_call`.
     #[must_use]
     pub fn pre_model_call(&self, step: usize, message_count: usize) -> HookVerdict {

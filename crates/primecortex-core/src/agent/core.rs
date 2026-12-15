@@ -202,6 +202,51 @@ impl Agent {
         self
     }
 
+    /// Attach the Code Mode [`primecortex_tools::CallGate`] (finding
+    /// A3): replaces `codemode.execute` in this agent's registry with
+    /// a gated instance whose inner calls run through this agent's
+    /// real pipeline (rules + guardrails + trifecta + `pre_tool_use`
+    /// hooks + approval through this agent's approvers, fail-closed
+    /// without one — see `agent::gate`). No-op when the registry has
+    /// no `codemode.execute` (minimal/bash-only profiles filter it
+    /// out). Deferred (Smart-profile) wrapping is preserved: a
+    /// hidden deferred `codemode.execute` stays hidden until
+    /// `tool_search` activates it, then runs gated.
+    ///
+    /// `session_id` stamps hook payloads and async-approver asks for
+    /// inner calls; hosts building one agent per session pass that
+    /// session's id (the CLI central builder does).
+    #[must_use]
+    pub fn with_codemode_gate(mut self, session_id: impl Into<String>) -> Self {
+        let Some(existing) = self.tools.get("codemode.execute") else {
+            return self;
+        };
+        let was_deferred = existing.is_deferred_proxy();
+        let defer_store = if was_deferred {
+            self.tools.get("tool_search").and_then(|t| t.deferred_store())
+        } else {
+            None
+        };
+        // Snapshot BEFORE replacing: inner calls resolve through the
+        // pre-gate registry (inner `codemode.execute` recursion is
+        // refused by name in the tools crate regardless).
+        let snapshot = Arc::clone(&self.tools);
+        let gate: Arc<dyn primecortex_tools::CallGate> =
+            Arc::new(crate::agent::gate::AgentCallGate::new(&self, session_id));
+        let gated: Arc<dyn primecortex_tools::Tool> = Arc::new(
+            primecortex_tools::CodeModeExecuteTool::new(snapshot).with_gate(gate),
+        );
+        let gated = match defer_store {
+            Some(store) => Arc::new(primecortex_tools::DeferredBuiltinTool::new(gated, store))
+                as Arc<dyn primecortex_tools::Tool>,
+            None => gated,
+        };
+        let mut next = (*self.tools).clone();
+        next.register_replacing("codemode.execute", gated);
+        self.tools = Arc::new(next);
+        self
+    }
+
     /// Pre-grant an object-bound approval for exactly one proposed call
     /// (`sha256(tool + canonical args)`, single-use, 120s TTL): the loop
     /// consumes it at dispatch time without asking again. Any change to

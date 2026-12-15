@@ -122,6 +122,8 @@ async fn main() -> anyhow::Result<()> {
         "vault" => cmd_vault(args)?,
         "a2a" => cmd_a2a(args).await?,
         "audit" => cmd_audit(args)?,
+        "trust" => cmd_trust(args)?,
+        "untrust" => cmd_untrust(args)?,
         "bench" => cmd_bench(args).await?,
         "--help" | "-h" | "help" => println!("{USAGE}"),
         other => {
