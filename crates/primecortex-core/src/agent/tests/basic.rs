@@ -710,3 +710,34 @@ fn agent_new_applies_profile_to_registry() {
 }
 
 // --- pc27: verified sub-trajectory mining (fake providers only) ---
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_during_streaming_aborts_turn() {
+    let agent = Arc::new(Agent::new(
+        Arc::new(HangingProvider),
+        registry(),
+        AgentConfig::default(),
+    ));
+    let ctx = ToolContext {
+        cwd: "/tmp".into(),
+        session_id: "s".into(),
+    };
+    let token = CancellationToken::new();
+    let fire = token.clone();
+    let agent2 = Arc::clone(&agent);
+    let handle = tokio::spawn(async move {
+        let mut history = Vec::new();
+        agent2
+            .run_turn_cancellable(&mut history, "hi", &ctx, token)
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    fire.cancel();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+        .await
+        .expect("turn must return after cancel")
+        .expect("join")
+        .expect("turn ok");
+    assert!(out.cancelled);
+    assert_eq!(out.stop_reason(), "cancelled");
+}
