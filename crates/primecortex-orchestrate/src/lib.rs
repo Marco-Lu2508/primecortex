@@ -14,6 +14,34 @@
 //! Personal Assistants (`@agent:`/`@assistant:`), [`catalog`] probes
 //! installed agent binaries, [`handoff`] detaches a session to a local
 //! daemon process, and [`assistants`] stores reusable assistant specs.
+//!
+//! # Multi-agent inventory (one row per mechanism)
+//!
+//! Spawn turns built by the orchestrate crate go through the one
+//! child-turn substrate in [`delegation`] (`spawn_child_turn` for
+//! provider-built agents, `spawn_child_turn_on` for a caller-owned
+//! agent); stores listed with `store_json` write via
+//! `store_json::save_json_file_atomic`.
+//!
+//! | Mechanism | Owner file | Spawn path | Store file | Status model | Substrate after T14 |
+//! |---|---|---|---|---|---|
+//! | core subagents | `primecortex-core/src/subagent.rs` | `subagent.delegate` → `SubagentManager::spawn` turns | in-memory registry (+ session transcripts) | `SubagentStatus` snapshots | core substrate itself (approver/token/budget rules reused, not re-implemented) |
+//! | ACP server | `primecortex-acp/src/server.rs` | `session/prompt` agent turns | session store | ACP `stopReason` | unchanged (server split is a later task) |
+//! | wave | `wave.rs` | `run_wave_spawned` workers | none (join outcomes) | `ChildStatus` | `spawn_child_turn` |
+//! | teams | `teams.rs` | members via `run_wave_with`, then coordinator turn | `teams.json` (`store_json`) | per-member `ChildOutcome` | `spawn_child_turn` (both steps) |
+//! | delegation | `delegation.rs` | `handoff`: self via wave, foreign over ACP stdio | in-memory `DelegationHub` | `DelegationStatus` | `spawn_child_turn` (self); foreign process unchanged |
+//! | assistants | `assistants.rs` | no own execution; `@assistant:` → `delegation::handoff` | `assistants.json` (`store_json`) | — (store only) | delegation → wave → `spawn_child_turn` |
+//! | local handoff | `handoff.rs` | detached `primecortex handoff daemon` process drains the queue | `handoffs.json`, `handoff-daemon.json` (`store_json` writes) | `queued`/`running`/`done`/`failed` strings | unchanged process model |
+//! | catalog | `catalog.rs` | `probe_acp` (`initialize` only, no turns) | none | installed flag + `AcpProbe` | unchanged (discovery, not spawning) |
+//! | messaging | `messaging.rs` | none; in-process bus steering wave children | none | `BusSend` | unchanged (the one bus) |
+//! | RLM bridge | `rlm_bridge.rs` | `rlm.spawn`/`rlm.send` turns | in-memory agent map | `stop_reason` string + depth | `spawn_child_turn` |
+//! | autonomous | `autonomous.rs` | successive turns on the caller's agent | none | `AutonomousStop` | `spawn_child_turn_on` (caller-agent seam) |
+//! | cron/schedule | `schedule/{registry,cron,heartbeat}.rs` | ticker fires prompts as turns (CLI) | `schedule.json` (CLI-owned `FileJobStore`) | `JobState` + run records | unchanged |
+//! | daemon heartbeats | `daemon.rs` | detached keep-alive process | `daemon-heartbeats.json` | `DaemonHeartbeat` records | unchanged |
+//! | routines | `routines.rs` | webhook/interval triggers run by CLI/web hosts | `routines.json` | `RoutineSpec` state | unchanged |
+//! | proactive | `proactive.rs` (→ `proactive/` in T13) | ticker evaluates responsibilities, delivers action cards | `proactive.json` | `ActionCardStatus` | unchanged by this task |
+//! | A2A | `primecortex-a2a/src/lib.rs` | client tools call external agents; server-side tasks | in-memory task store | A2A task state | unchanged (external protocol) |
+//! | vault team-sync | `primecortex-vault/src/{team_sync,vcs,db}.rs` | cross-container sync over HTTP/JSON, own VCS | own DB/VCS dirs | `TeamKnowledgeStatus` | unchanged (external sync protocol) |
 
 pub mod assistants;
 pub mod autonomous;
