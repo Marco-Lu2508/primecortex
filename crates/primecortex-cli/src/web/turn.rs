@@ -638,7 +638,8 @@ impl TurnRunner for AgentTurnRunner {
                 && let Ok(ref turn_out) = res
                 && let Some(store) = &self.store
             {
-                let assistant_snippet: String = turn_out.text.chars().take(240).collect();
+                let assistant_snippet =
+                    primecortex_types::truncate_preview(&turn_out.text, TITLE_SNIPPET_CHARS);
                 spawn_ai_session_title(
                     Arc::clone(&active_provider),
                     Arc::clone(store),
@@ -651,6 +652,10 @@ impl TurnRunner for AgentTurnRunner {
         })
     }
 }
+
+/// Max chars of the assistant reply fed to the AI title generator
+/// (word-boundary preview via `truncate_preview`).
+pub(crate) const TITLE_SNIPPET_CHARS: usize = 240;
 
 /// One-shot turn timeout guard for tests/callers that want it.
 #[must_use]
