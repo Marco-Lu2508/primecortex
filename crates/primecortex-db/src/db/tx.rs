@@ -17,6 +17,15 @@ use crate::state::State;
 pub struct Tx<'a> {
     pub(crate) shared: &'a DbShared,
     pub(crate) state: &'a State,
+    /// Tables with maintainers to notify, by id and by
+    /// pre-registration name (see `DbInner`): when neither names
+    /// this put's table, no pre-image is captured — apply's
+    /// notification gate would skip it anyway. Exactness: the
+    /// sets cannot change during the closure (state write lock
+    /// held) nor between closure and apply within the generation
+    /// (writer gate held; `define` queues behind it).
+    pub(crate) observed_tables: &'a std::collections::HashSet<u64>,
+    pub(crate) observed_names: &'a std::collections::HashSet<String>,
     pub(crate) group_overlay: &'a OverlayMap,
     pub(crate) group_new_tables: &'a [(u64, String, u64)],
     pub(crate) next_table_id: &'a mut u64,
@@ -133,7 +142,16 @@ impl<'a> Tx<'a> {
     /// Insert or replace a value (creating the table on first write).
     pub fn put(&mut self, table: &str, key: &[u8], value: &[u8]) -> Result<()> {
         let tid = self.ensure_table(table)?;
-        let old = self.put_old(tid, key)?;
+        // The pre-image is consumed only by maintainer
+        // notification, which apply gates on the observed sets
+        // (see the Tx field doc): for plain KV tables skip the
+        // overlay/state probes and record no pre-image.
+        let watched = self.observed_tables.contains(&tid) || self.observed_names.contains(table);
+        let old = if watched {
+            self.put_old(tid, key)?
+        } else {
+            None
+        };
         self.own_put(tid, key, Some(value.to_vec()));
         self.ops.push(FrameOp {
             op: Op::put(tid, key.to_vec(), value.to_vec()),

@@ -125,6 +125,8 @@ impl Db {
             let mut tx = Tx {
                 shared,
                 state: &inner.state,
+                observed_tables: &inner.observed_tables,
+                observed_names: &inner.observed_names,
                 group_overlay: overlay,
                 group_new_tables,
                 next_table_id,

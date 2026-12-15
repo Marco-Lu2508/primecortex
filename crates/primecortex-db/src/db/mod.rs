@@ -893,7 +893,7 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
+    use std::hash::{BuildHasher, BuildHasherDefault};
 
     use super::FastHasher;
 
@@ -907,9 +907,7 @@ mod tests {
         let mut buckets = HashSet::new();
         for i in 0..100_000u64 {
             let key = format!("k{i:08}").into_bytes();
-            let mut h = hasher.build_hasher();
-            key.hash(&mut h);
-            buckets.insert(h.finish() & 0x1F_FFFF);
+            buckets.insert(hasher.hash_one(&key) & 0x1F_FFFF);
         }
         assert!(
             buckets.len() > 90_000,
