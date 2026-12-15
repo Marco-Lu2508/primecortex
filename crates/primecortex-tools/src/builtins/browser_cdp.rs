@@ -270,8 +270,12 @@ pub(crate) fn ephemeral_profile_dir() -> PathBuf {
 /// in-process filtering proxy, and `--disable-quic` is added:
 /// QUIC runs over UDP, which a TCP proxy cannot see, so leaving
 /// QUIC enabled would let the renderer bypass the proxy (and its
-/// connect-time IP validation) entirely. Without a proxy neither
-/// flag is emitted.
+/// connect-time IP validation) entirely. `--proxy-bypass-list=<-loopback>`
+/// removes Chromium's implicit bypass rules: without it, requests to
+/// `localhost`, `127.0.0.1/8`, `[::1]`, `169.254/16` (cloud metadata) and
+/// `[fe80::]/10` go direct and never reach the proxy, so a hostile page
+/// could open `ws://127.0.0.1:<port>` (WebSocket handshakes are not seen
+/// by the CDP Fetch guard). Without a proxy none of these flags is emitted.
 pub(crate) fn chromium_argv(
     binary: &str,
     port: u16,
@@ -287,11 +291,16 @@ pub(crate) fn chromium_argv(
         argv.push("--no-sandbox".to_owned());
     }
     argv.push("--mute-audio".to_owned());
+    // Puppeteer's defaults: no component updates, no background
+    // networking (time sync, update pings) from an agent-driven browser.
+    argv.push("--disable-background-networking".to_owned());
+    argv.push("--disable-component-update".to_owned());
     argv.push(format!("--remote-debugging-port={port}"));
     argv.push("--remote-debugging-address=127.0.0.1".to_owned());
     argv.push(format!("--user-data-dir={}", profile_dir.to_string_lossy()));
     if let Some(addr) = proxy {
         argv.push(format!("--proxy-server=http://{addr}"));
+        argv.push("--proxy-bypass-list=<-loopback>".to_owned());
         argv.push("--disable-quic".to_owned());
     }
     argv.push("about:blank".to_owned());

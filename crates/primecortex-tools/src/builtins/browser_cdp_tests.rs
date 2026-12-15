@@ -345,8 +345,22 @@ fn chromium_argv_adds_proxy_and_disables_quic_only_when_proxied() {
         argv.iter().any(|a| a == "--disable-quic"),
         "QUIC/UDP would bypass the TCP proxy: {argv:?}"
     );
+    // Chromium bypasses proxies for loopback and link-local hosts
+    // (127.0.0.1/8, [::1], 169.254/16, [fe80::]/10) unless the implicit
+    // rules are removed; without this flag ws://127.0.0.1:<port> and the
+    // metadata address would go direct, around the proxy.
+    assert!(
+        argv.iter().any(|a| a == "--proxy-bypass-list=<-loopback>"),
+        "implicit loopback/link-local proxy bypass must be removed: {argv:?}"
+    );
     // Flags sit before the trailing about:blank target.
     assert_eq!(argv.last().map(String::as_str), Some("about:blank"));
+    for flag in [
+        "--disable-background-networking",
+        "--disable-component-update",
+    ] {
+        assert!(argv.iter().any(|a| a == flag), "missing {flag}: {argv:?}");
+    }
 
     let plain = chromium_argv("/usr/bin/chromium", 9222, &profile, None);
     assert!(
@@ -356,5 +370,9 @@ fn chromium_argv_adds_proxy_and_disables_quic_only_when_proxied() {
     assert!(
         !plain.iter().any(|a| a == "--disable-quic"),
         "no quic flag without a proxy: {plain:?}"
+    );
+    assert!(
+        !plain.iter().any(|a| a.starts_with("--proxy-bypass-list")),
+        "no bypass-list flag without a proxy: {plain:?}"
     );
 }
