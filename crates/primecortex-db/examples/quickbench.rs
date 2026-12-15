@@ -9,6 +9,61 @@ use primecortex_db::codec::crc::crc32c;
 use primecortex_db::fts::FtsMode;
 use primecortex_db::{Db, Durability, FtsDef, Key, Options, TableDef, VectorDef};
 
+/// Release-only: snapshot vs replay open at 1M keys (DB-SPEC target:
+/// snapshot open under 300 ms). Compiled out in debug builds.
+#[cfg(not(debug_assertions))]
+fn measure_open_1m() {
+    let dir = std::env::temp_dir().join(format!("pcx2-quickbench-1m-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let keys = 1_000_000u64;
+    {
+        let db = Db::open(&dir, Options::default().auto_compact(false)).expect("open 1m db");
+        let mut done = 0u64;
+        while done < keys {
+            let end = (done + 5_000).min(keys);
+            let from = done;
+            db.write(|tx| {
+                for i in from..end {
+                    tx.put("bench", format!("k{i:08}").as_bytes(), &[b'v'; 200])?;
+                }
+                Ok(())
+            })
+            .expect("seed 1m");
+            done = end;
+        }
+        db.snapshot().expect("snapshot 1m");
+    }
+    let snapshot_open = {
+        let start = Instant::now();
+        let db = Db::open(&dir, Options::default().auto_compact(false)).expect("1m snapshot open");
+        let elapsed = start.elapsed();
+        assert_eq!(db.stats().expect("stats").keys, keys as usize + 1);
+        elapsed
+    };
+    for entry in std::fs::read_dir(&dir).expect("read 1m dir") {
+        let path = entry.expect("entry").path();
+        if path.to_string_lossy().ends_with(".idx") {
+            std::fs::remove_file(&path).expect("remove 1m snapshot");
+        }
+    }
+    let replay_open = {
+        let start = Instant::now();
+        let db = Db::open(&dir, Options::default().auto_compact(false)).expect("1m replay open");
+        let elapsed = start.elapsed();
+        assert_eq!(db.stats().expect("stats").keys, keys as usize + 1);
+        elapsed
+    };
+    println!(
+        "open_snapshot(1m): {:.1} ms",
+        snapshot_open.as_secs_f64() * 1000.0
+    );
+    println!(
+        "open_replay(1m): {:.1} ms",
+        replay_open.as_secs_f64() * 1000.0
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn main() {
     let dir = std::env::temp_dir().join(format!("pcx1-quickbench-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -94,6 +149,51 @@ fn main() {
         }
         db.snapshot().expect("snapshot 100k");
     }
+    // Breakdown: what snapshot open spends time on vs replay scan.
+    {
+        let snap_path = std::fs::read_dir(&open_dir)
+            .expect("read open dir")
+            .filter_map(|e| e.ok().map(|en| en.path()))
+            .find(|p| p.to_string_lossy().ends_with(".idx"))
+            .expect("snapshot file present");
+        let manifest = primecortex_db::manifest::Manifest::load(&open_dir)
+            .expect("manifest load")
+            .expect("manifest present");
+        let start = Instant::now();
+        let bytes = std::fs::read(&snap_path).expect("read snapshot");
+        let read_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let start = Instant::now();
+        let _ = crc32c(&bytes);
+        let crc_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let start = Instant::now();
+        let parsed = primecortex_db::snapshot::parse_snapshot(&bytes).expect("parse snapshot");
+        let parse_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let start = Instant::now();
+        let (state, _) = primecortex_db::snapshot::state_from_snapshot(&parsed, &manifest.segments)
+            .expect("build state from snapshot");
+        let build_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let start = Instant::now();
+        let mut scan_bytes = 0u64;
+        for name in &manifest.segments {
+            scan_bytes += primecortex_db::segment::scan_frames(&open_dir.join(name), 0)
+                .expect("scan segment")
+                .file_len;
+        }
+        let scan_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "breakdown_snapshot(100k): read {:.1} ms, crc {:.1} ms, parse {:.1} ms, build {:.1} ms ({} entries, {} bytes)",
+            read_ms,
+            crc_ms,
+            parse_ms,
+            build_ms,
+            state.key_count(),
+            bytes.len()
+        );
+        println!(
+            "breakdown_replay_scan(100k): scan {:.1} ms ({} segment bytes)",
+            scan_ms, scan_bytes
+        );
+    }
     let snapshot_open = {
         let start = Instant::now();
         let db =
@@ -124,6 +224,8 @@ fn main() {
         replay_open.as_secs_f64() * 1000.0
     );
     let _ = std::fs::remove_dir_all(&open_dir);
+    #[cfg(not(debug_assertions))]
+    measure_open_1m();
 
     // CRC-32C throughput (slicing-by-8).
     let mut buffer = vec![0u8; 16 * 1024 * 1024];

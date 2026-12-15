@@ -279,11 +279,25 @@ fn compact_child_entry() {
         "reader" => {
             let out = std::env::var("PCX2_COMPACT_OUT").expect("child out");
             let stop = std::env::var("PCX2_COMPACT_STOP").expect("stop path");
-            let mut prev_gen = db.stats().unwrap().generation;
-            for iter in 0..1_000_000u64 {
-                if Path::new(&stop).exists() {
-                    break;
-                }
+            let ready = std::env::var("PCX2_COMPACT_READY").expect("ready path");
+            let initial_gen = db.stats().unwrap().generation;
+            let mut prev_gen = initial_gen;
+            // Signal readiness only after a first successful read round.
+            assert_eq!(
+                db.get("t", b"k000000").unwrap(),
+                Some(mp_value(0)),
+                "first reader read"
+            );
+            std::fs::write(&ready, b"ready").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(180);
+            let mut seen_new_at: Option<u64> = None;
+            let mut iter = 0u64;
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "reader never observed a generation newer than {initial_gen} \
+                     (last seen {prev_gen}) -- compaction not visible to this process"
+                );
                 for skip in 0..3u64 {
                     let i = (iter * 3 + skip) % MP_KEYS;
                     let key = format!("k{i:06}");
@@ -294,7 +308,20 @@ fn compact_child_entry() {
                     let generation = db.stats().unwrap().generation;
                     assert!(generation >= prev_gen, "generation went backwards");
                     prev_gen = generation;
+                    if generation > initial_gen && seen_new_at.is_none() {
+                        seen_new_at = Some(iter);
+                    }
                 }
+                // Exit only after the writer signalled completion AND
+                // this process observed the new generation itself,
+                // then keep reading for a few more rounds.
+                if let Some(first_seen) = seen_new_at
+                    && Path::new(&stop).exists()
+                    && iter >= first_seen + 30
+                {
+                    break;
+                }
+                iter += 1;
                 std::thread::sleep(Duration::from_millis(1));
             }
             let mut file = std::fs::File::create(&out).unwrap();
@@ -305,7 +332,7 @@ fn compact_child_entry() {
     }
 }
 
-fn spawn_reader(dir: &Path, out: &Path, stop: &Path) -> Child {
+fn spawn_reader(dir: &Path, out: &Path, stop: &Path, ready: &Path) -> Child {
     let exe = std::env::current_exe().expect("current exe");
     Command::new(exe)
         .arg("--exact")
@@ -315,6 +342,7 @@ fn spawn_reader(dir: &Path, out: &Path, stop: &Path) -> Child {
         .env("PCX2_COMPACT_DIR", dir)
         .env("PCX2_COMPACT_OUT", out)
         .env("PCX2_COMPACT_STOP", stop)
+        .env("PCX2_COMPACT_READY", ready)
         .spawn()
         .expect("spawn reader")
 }
@@ -339,8 +367,21 @@ fn second_process_sees_new_generation_while_first_compacts() {
     let generation = db.stats().unwrap().generation;
     let out = dir.join("reader-generation.txt");
     let stop = dir.join("reader-stop.txt");
-    let child = spawn_reader(&dir, &out, &stop);
-    std::thread::sleep(Duration::from_millis(50));
+    let ready = dir.join("reader-ready.txt");
+    let mut child = spawn_reader(&dir, &out, &stop, &ready);
+    // Event-driven start: wait for the reader's ready file (bounded),
+    // never a fixed sleep.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ready.exists() {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("reader exited before ready with {status}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "reader never became ready within 60s"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     // Twenty compactions back to back while the reader reads: any
     // stale-generation race window is hit repeatedly.
     for _ in 0..20 {

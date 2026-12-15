@@ -73,15 +73,26 @@ fn mp_child_entry() {
             }
         }
         "reader" => {
-            let reads: u64 = std::env::var("PCX1_DB_ITERS")
-                .unwrap_or_else(|_| "300".into())
+            // Event-driven: read until the counter reaches the target
+            // (PCX1_DB_ITERS carries the target value for this role),
+            // bounded by a generous deadline with a clear message.
+            let target: u64 = std::env::var("PCX1_DB_ITERS")
+                .unwrap_or_else(|_| "900".into())
                 .parse()
                 .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(180);
             let mut prev = 0u64;
-            for _ in 0..reads {
+            loop {
                 let cur = read_counter(&db);
                 assert!(cur >= prev, "non-monotonic read: {cur} < {prev}");
                 prev = cur;
+                if cur >= target {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "reader never observed counter >= {target} (last {cur})"
+                );
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
@@ -135,7 +146,9 @@ fn mixed_readers_see_monotonic_values() {
     for _ in 0..3 {
         children.push(spawn_child(&dir, "inc", 300, &[]));
     }
-    children.push(spawn_child(&dir, "reader", 250, &[]));
+    // Reader target = 3 writers x 300 increments: it reads until it
+    // has observed the final counter value itself.
+    children.push(spawn_child(&dir, "reader", 900, &[]));
     for child in children {
         wait_success(child);
     }
