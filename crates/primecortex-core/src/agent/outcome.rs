@@ -551,9 +551,10 @@ async fn maybe_distill_pair_lesson(
         return;
     };
     let touched = state_signature_for_turn(history, cwd, signal).touched_paths;
-    let scope_glob = mechanism.scope_hint.clone().unwrap_or_else(|| {
-        lesson_scope_from_touched(&touched)
-    });
+    let scope_glob = mechanism
+        .scope_hint
+        .clone()
+        .unwrap_or_else(|| lesson_scope_from_touched(&touched));
     let probe = touched
         .first()
         .cloned()

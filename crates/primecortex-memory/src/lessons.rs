@@ -775,11 +775,8 @@ impl MemoryStore {
             .map(normalize_error_string)
             .filter(|s| !s.is_empty());
         if !lesson.force {
-            let verdict = check_lesson_specificity(
-                &lesson.text,
-                &scope_glob,
-                error_signature.as_deref(),
-            );
+            let verdict =
+                check_lesson_specificity(&lesson.text, &scope_glob, error_signature.as_deref());
             if !verdict.passed {
                 return Err(PrimeCortexError::InvalidInput(format!(
                     "lesson refused: specificity check failed ({})",
@@ -1580,9 +1577,7 @@ mod tests {
         edit.id = id.clone();
         store.upsert_lesson(&edit).expect("replace");
         let row = store.get_lesson(&id).expect("get").expect("row");
-        assert_eq!(
-            row.text, "probation candidate, revised `crates/foo/bar.rs`"
-        );
+        assert_eq!(row.text, "probation candidate, revised `crates/foo/bar.rs`");
         assert_eq!((row.helpful, row.harmful, row.injections), (20, 0, 20));
         assert!(
             !row.probation,
@@ -2069,7 +2064,10 @@ mod tests {
             "refusal names the verdict reason: {err}"
         );
         assert!(
-            store.lessons_for_scope("anything.rs").expect("scope").is_empty(),
+            store
+                .lessons_for_scope("anything.rs")
+                .expect("scope")
+                .is_empty(),
             "refused lessons never enter the store"
         );
         // Force twin: placebo/oracle seeding paths stay exempt.
@@ -2189,8 +2187,8 @@ mod tests {
             .expect("missing id is a no-op");
         let row = store.get_lesson(&id).expect("get").expect("row");
         assert_eq!(row.shadow_eligible, 2);
-        let back: Lesson = serde_json::from_value(serde_json::to_value(&row).expect("ser"))
-            .expect("roundtrip");
+        let back: Lesson =
+            serde_json::from_value(serde_json::to_value(&row).expect("ser")).expect("roundtrip");
         assert_eq!(back.shadow_eligible, 2, "counter round-trips serde");
         let mut edit = lesson("shadow evidence lesson, revised", "");
         edit.id = id.clone();

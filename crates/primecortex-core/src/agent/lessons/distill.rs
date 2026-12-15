@@ -40,13 +40,10 @@ pub(in crate::agent) fn rule_grounded_in_digests(
         return false;
     }
     let lowered: Vec<String> = digests.iter().map(|d| d.to_ascii_lowercase()).collect();
-    verdict
-        .grounded_tokens
-        .iter()
-        .any(|tok| {
-            let needle = tok.to_ascii_lowercase();
-            !needle.is_empty() && lowered.iter().any(|d| d.contains(&needle))
-        })
+    verdict.grounded_tokens.iter().any(|tok| {
+        let needle = tok.to_ascii_lowercase();
+        !needle.is_empty() && lowered.iter().any(|d| d.contains(&needle))
+    })
 }
 
 /// Distill one mechanism lesson from a success/failure pair: ONE

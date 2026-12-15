@@ -7,8 +7,8 @@
 //! accepted and the harmful lesson kept being retrieved. Verified by
 //! stashing `lessons.rs`, running this file red, and restoring.
 
-use primecortex_memory::lessons::{Lesson, LessonProvenance, LessonTrigger};
 use primecortex_memory::MemoryStore;
+use primecortex_memory::lessons::{Lesson, LessonProvenance, LessonTrigger};
 use primecortex_types::PrimeCortexError;
 
 const BASE: i64 = 1_700_000_000;

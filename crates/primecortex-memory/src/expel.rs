@@ -830,8 +830,7 @@ pub async fn extract_insight_from_pair(
         (drafted.chars().take(500).collect::<String>(), false)
     };
     if is_template {
-        let verdict =
-            crate::lessons::check_lesson_specificity(&text, "", None);
+        let verdict = crate::lessons::check_lesson_specificity(&text, "", None);
         if !verdict.passed {
             eprintln!(
                 "primecortex: DEBUG expel template insight skipped for {task} \

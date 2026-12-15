@@ -450,9 +450,7 @@ async fn pilot_same_order_seed_reproduces_execution_sequence() {
         bootstrap_resamples: 200,
         bootstrap_seed: 42,
         provider_label: "fake".to_owned(),
-        frozen_lessons: vec![lesson(
-            "Train lesson (global): also update manifest.txt.",
-        )],
+        frozen_lessons: vec![lesson("Train lesson (global): also update manifest.txt.")],
         placebo_lessons: Vec::new(),
     };
     let first = run_pilot_paired(

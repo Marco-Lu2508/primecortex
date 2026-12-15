@@ -1980,11 +1980,7 @@ fn clustered_bootstrap_ci(
                 count += 1;
             }
         }
-        means.push(if count == 0 {
-            0.0
-        } else {
-            sum / count as f64
-        });
+        means.push(if count == 0 { 0.0 } else { sum / count as f64 });
     }
     means.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
     (percentile(&means, 0.025), percentile(&means, 0.975))
@@ -2059,20 +2055,16 @@ fn pilot_validity(records: &[PilotRecord], leading: &[LeadingIndicator]) -> Pilo
         Some(with_included as f64 / placebo.len() as f64)
     };
     let placebo_gate_passed = placebo_inclusion_rate.is_some_and(|r| r >= PLACEBO_INCLUSION_GATE);
-    let treatment: Vec<&LeadingIndicator> = leading
-        .iter()
-        .filter(|l| l.arm != PilotArm::Off)
-        .collect();
-    let leading_indicator_passed = !treatment.is_empty()
-        && treatment.iter().all(|l| l.share >= LEADING_INDICATOR_GATE);
+    let treatment: Vec<&LeadingIndicator> =
+        leading.iter().filter(|l| l.arm != PilotArm::Off).collect();
+    let leading_indicator_passed =
+        !treatment.is_empty() && treatment.iter().all(|l| l.share >= LEADING_INDICATOR_GATE);
     let token_coverage = if records.is_empty() {
         0.0
     } else {
-        records.iter().filter(|r| r.prompt_tokens.is_some()).count() as f64
-            / records.len() as f64
+        records.iter().filter(|r| r.prompt_tokens.is_some()).count() as f64 / records.len() as f64
     };
-    let batch_valid =
-        placebo_gate_passed && leading_indicator_passed && token_coverage >= 1.0;
+    let batch_valid = placebo_gate_passed && leading_indicator_passed && token_coverage >= 1.0;
     PilotValidity {
         placebo_inclusion_rate,
         placebo_gate_passed,
@@ -2822,11 +2814,8 @@ fn paired_deltas(
         let pairs = diffs.len();
         let discriminant = u64::from(arm as u8);
         let (lo, hi) = bootstrap_ci(&diffs, resamples, bootstrap_seed ^ (discriminant + 1));
-        let (cl_lo, cl_hi) = clustered_bootstrap_ci(
-            &by_task,
-            resamples,
-            bootstrap_seed ^ (discriminant + 101),
-        );
+        let (cl_lo, cl_hi) =
+            clustered_bootstrap_ci(&by_task, resamples, bootstrap_seed ^ (discriminant + 101));
         deltas.push(PairedDelta {
             arm,
             baseline: PilotArm::Off,
@@ -4610,7 +4599,13 @@ mod tests {
         );
     }
 
-    fn validity_record(arm: PilotArm, task: &str, seed: u64, passed: bool, included: bool) -> PilotRecord {
+    fn validity_record(
+        arm: PilotArm,
+        task: &str,
+        seed: u64,
+        passed: bool,
+        included: bool,
+    ) -> PilotRecord {
         PilotRecord {
             task: task.to_owned(),
             arm,
@@ -4656,7 +4651,10 @@ mod tests {
         let never = mk(false, true);
         assert_eq!(never.placebo_inclusion_rate, Some(0.0));
         assert!(!never.placebo_gate_passed, "never-included placebo fails");
-        assert!(!never.batch_valid, "batch invalid when placebo never included");
+        assert!(
+            !never.batch_valid,
+            "batch invalid when placebo never included"
+        );
         assert!(
             never.failed_gates().contains(&"placebo_inclusion"),
             "{never:?}"
@@ -4708,7 +4706,13 @@ mod tests {
         // the honest degenerate [1, 1], McNemar p = 2/16 = 0.125.
         let mut records = Vec::new();
         for seed in 1..=4u64 {
-            records.push(validity_record(PilotArm::Frozen, "task-a", seed, true, true));
+            records.push(validity_record(
+                PilotArm::Frozen,
+                "task-a",
+                seed,
+                true,
+                true,
+            ));
             records.push(validity_record(PilotArm::Off, "task-a", seed, false, false));
         }
         let arms = vec![PilotArm::Off, PilotArm::Frozen];
@@ -4724,9 +4728,21 @@ mod tests {
         // [-1, 1] and spans across the pooled mean honestly.
         let mut records2 = Vec::new();
         for seed in 1..=3u64 {
-            records2.push(validity_record(PilotArm::Frozen, "task-a", seed, true, true));
+            records2.push(validity_record(
+                PilotArm::Frozen,
+                "task-a",
+                seed,
+                true,
+                true,
+            ));
             records2.push(validity_record(PilotArm::Off, "task-a", seed, false, false));
-            records2.push(validity_record(PilotArm::Frozen, "task-b", seed, false, true));
+            records2.push(validity_record(
+                PilotArm::Frozen,
+                "task-b",
+                seed,
+                false,
+                true,
+            ));
             records2.push(validity_record(PilotArm::Off, "task-b", seed, true, false));
         }
         let (deltas2, _n2) = paired_deltas(&records2, &arms, 500, 7);
@@ -4734,8 +4750,7 @@ mod tests {
         assert_eq!(d2.mean_delta, 0.0, "{d2:?}");
         assert_eq!(d2.mcnemar_p_value, 1.0, "3 vs 3 discordant: {d2:?}");
         assert!(
-            d2.clustered_ci95_low <= d2.mean_delta
-                && d2.mean_delta <= d2.clustered_ci95_high,
+            d2.clustered_ci95_low <= d2.mean_delta && d2.mean_delta <= d2.clustered_ci95_high,
             "clustered CI brackets the mean: {d2:?}"
         );
         assert!(

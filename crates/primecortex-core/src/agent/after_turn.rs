@@ -163,7 +163,11 @@ impl Agent {
         admitted.truncate(LESSON_INJECTION_TOP_K);
         shadow.truncate(LESSON_SHADOW_LOG_CAP);
         stale.truncate(LESSON_SHADOW_LOG_CAP);
-        let shadow_store = self.cfg.lesson_store_mode.allows_writes().then_some(&*guard);
+        let shadow_store = self
+            .cfg
+            .lesson_store_mode
+            .allows_writes()
+            .then_some(&*guard);
         append_lesson_injections(
             admitted,
             shadow,
@@ -286,7 +290,11 @@ impl Agent {
         admitted.truncate(cap);
         shadow.truncate(LESSON_SHADOW_LOG_CAP);
         stale.truncate(LESSON_SHADOW_LOG_CAP);
-        let shadow_store = self.cfg.lesson_store_mode.allows_writes().then_some(&*guard);
+        let shadow_store = self
+            .cfg
+            .lesson_store_mode
+            .allows_writes()
+            .then_some(&*guard);
         append_lesson_injections(
             admitted,
             shadow,
