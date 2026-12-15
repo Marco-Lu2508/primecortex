@@ -187,10 +187,13 @@ pub(crate) async fn chat(
 
     // Pump mpsc events into the detached replay+broadcast handle so closing the browser
     // window NEVER stalls or drops events from the running agent turn!
+    // The same pump feeds the idle-watchdog tap channel.
     let live_pump = Arc::clone(&live);
+    let (tap_tx, tap_rx) = mpsc::channel::<TurnUiEvent>(64);
     tokio::spawn(async move {
         let mut rx = rx;
         while let Some(event) = rx.recv().await {
+            let _ = tap_tx.try_send(event.clone());
             live_pump.push_frame(sse_frame(&event));
         }
         live_pump.finish();
@@ -202,30 +205,25 @@ pub(crate) async fn chat(
         let _guard = lock.lock().await;
         running.lock().await.insert(id);
         let started = tokio::time::Instant::now();
-        // Transport backstop: the agent's own step/token budget is
-        // the primary bound; this caps a wedged turn at the web
-        // turn timeout (360 s, was an unbounded 1 h allowance).
+        // Idle watchdog + absolute cap (env-tunable, defaults
+        // 600 s idle / 3600 s absolute): the agent's own step/token
+        // budget stays the primary bound. Long coding turns and
+        // turns waiting on a human approval are never hard-killed
+        // by a fixed clock.
         let turn_fut = runner.run_turn_with_attachments(
             id,
             &mut history,
             text,
             attachments,
             tx.clone(),
-            approvals,
+            approvals.clone(),
             &cwd,
             true,
         );
-        let result = match tokio::time::timeout(
-            Duration::from_secs(web_turn_timeout_secs()),
-            turn_fut,
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(_) => Err(format!(
-                "turn exceeded the {}s web budget and was stopped",
-                web_turn_timeout_secs()
-            )),
+        let result = match run_turn_watched(turn_fut, tap_rx, &approvals).await {
+            Ok(outcome) => Ok(outcome),
+            Err(TurnWatchdogError::Turn(e)) => Err(e),
+            Err(TurnWatchdogError::Stopped(s)) => Err(s.message()),
         };
         running.lock().await.remove(&id);
         match result {

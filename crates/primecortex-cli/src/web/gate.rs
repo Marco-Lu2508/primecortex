@@ -93,6 +93,12 @@ impl ApprovalHub {
         (id, rx)
     }
 
+    /// Number of approvals currently waiting for a user answer.
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        self.pending.try_lock().map_or(0, |m| m.len())
+    }
+
     /// Answer a pending approval. `false` when unknown/expired.
     pub fn answer(&self, approval_id: &str, approved: bool) -> bool {
         let sender = match self.pending.try_lock() {

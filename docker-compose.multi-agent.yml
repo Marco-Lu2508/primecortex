@@ -9,6 +9,12 @@
 # reverse proxy in front of the loopback port; do not publish on
 # 0.0.0.0 without a token and TLS.
 #
+# Host allowlist: each service's PRIMECORTEX_PUBLIC_URL host is
+# allowed automatically (no extra config). To additionally reach a
+# service by LAN IP or reverse-proxy hostname, add it to
+# PRIMECORTEX_WEB_ALLOWED_HOSTS (comma-separated) — unknown Host
+# values get HTTP 421 naming the rejected host.
+#
 # No `command:` override: both services use the image ENTRYPOINT
 # (`primecortex web --host 0.0.0.0 --port 8765 --data-dir /data
 # --cwd /workspace`). Binding 0.0.0.0 inside the container is safe

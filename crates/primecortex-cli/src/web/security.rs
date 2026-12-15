@@ -39,23 +39,35 @@ pub fn host_of_authority(authority: &str) -> String {
     a.split(':').next().unwrap_or_default().to_ascii_lowercase()
 }
 
-/// Allowed `Host` values: loopback names, the bind address, and
+/// Allowed `Host` values: loopback names, the bind address, the
+/// host of `PRIMECORTEX_PUBLIC_URL` (when set — compose topologies
+/// reach containers by service name), and
 /// `PRIMECORTEX_WEB_ALLOWED_HOSTS` (comma-separated, may carry ports).
 #[must_use]
 pub fn allowed_hosts(state: &WebState) -> Vec<String> {
     let mut out: Vec<String> = vec!["localhost".into(), "127.0.0.1".into(), "::1".into()];
-    if let Some(addr) = state.bind_addr {
-        let h = addr.ip().to_string().to_ascii_lowercase();
-        if !out.contains(&h) {
+    let push_unique = |out: &mut Vec<String>, h: String| {
+        if !h.is_empty() && !out.contains(&h) {
             out.push(h);
         }
+    };
+    if let Some(addr) = state.bind_addr {
+        push_unique(&mut out, addr.ip().to_string().to_ascii_lowercase());
+    }
+    if let Ok(raw) = std::env::var("PRIMECORTEX_PUBLIC_URL") {
+        let authority = raw
+            .trim()
+            .strip_prefix("https://")
+            .or_else(|| raw.trim().strip_prefix("http://"))
+            .unwrap_or(raw.trim())
+            .split('/')
+            .next()
+            .unwrap_or_default();
+        push_unique(&mut out, host_of_authority(authority));
     }
     if let Ok(raw) = std::env::var("PRIMECORTEX_WEB_ALLOWED_HOSTS") {
         for part in raw.split(',') {
-            let h = host_of_authority(part);
-            if !h.is_empty() && !out.contains(&h) {
-                out.push(h);
-            }
+            push_unique(&mut out, host_of_authority(part));
         }
     }
     out
@@ -83,7 +95,13 @@ pub(crate) async fn host_check(
     if !allowed_hosts(&state).contains(&host) {
         return (
             StatusCode::MISDIRECTED_REQUEST,
-            Json(serde_json::json!({"error": format!("Host `{host}` is not in the allowed-hosts list")})),
+            Json(serde_json::json!({
+                "error": format!(
+                    "Host `{host}` is not in the allowed-hosts list; allow it via PRIMECORTEX_WEB_ALLOWED_HOSTS (comma-separated) or set PRIMECORTEX_PUBLIC_URL to its public URL"
+                ),
+                "host": host,
+                "env": "PRIMECORTEX_WEB_ALLOWED_HOSTS",
+            })),
         )
             .into_response();
     }
@@ -147,19 +165,33 @@ pub(crate) async fn origin_check(
     next.run(req).await
 }
 
-/// CSP for the embedded UI. `script-src 'unsafe-inline'` is a known
-/// debt: T6 removes inline scripts/event handlers from the shell;
-/// until then the inline allowance stays (documented in the brief).
-const CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; style-src-elem 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
-
-/// Security headers on every response.
+/// Security headers on every response. The CSP is built per
+/// response because `connect-src` pins WebSocket schemes to the
+/// already-validated request `Host` authority (never bare any-host
+/// `ws:`/`wss:`). A handler-set CSP (the OAuth callback's
+/// hash-pinned page) is preserved, never overwritten.
 pub(crate) async fn security_headers(req: Request<Body>, next: Next) -> Response {
+    let host_authority = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("127.0.0.1")
+        .to_owned();
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
-    h.insert(
-        header::HeaderName::from_static("content-security-policy"),
-        header::HeaderValue::from_static(CSP),
+    let csp = format!(
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; style-src-elem 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' ws://{host_authority} wss://{host_authority}; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
     );
+    match h.entry(header::HeaderName::from_static("content-security-policy")) {
+        axum::http::header::Entry::Vacant(e) => {
+            if let Ok(v) = header::HeaderValue::from_str(&csp) {
+                e.insert(v);
+            }
+        }
+        axum::http::header::Entry::Occupied(_) => {}
+    }
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         header::HeaderValue::from_static("nosniff"),

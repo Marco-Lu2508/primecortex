@@ -260,9 +260,15 @@ async fn mcp_add_requires_step_up() {
 /// default step budget 25 (was 1000 setting), 1 h turn timeout gone.
 #[test]
 fn builder_defaults_are_hardened() {
+    let _env_guard = super::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        std::env::remove_var("PRIMECORTEX_WEB_TURN_IDLE_SECS");
+        std::env::remove_var("PRIMECORTEX_WEB_TURN_TIMEOUT_SECS");
+    }
     assert_eq!(web_default_bind(), "127.0.0.1");
     assert!(web_validate_bind("not-an-address").is_err());
-    assert_eq!(web_turn_timeout_secs(), 360);
+    assert_eq!(web_turn_timeout_secs(), 3600);
+    assert_eq!(web_turn_idle_secs(), 600);
     let d = AppSettings::default();
     assert_eq!(d.approval_mode, "ask");
     assert_eq!(d.max_steps_per_turn, 25);

@@ -651,6 +651,134 @@ pub fn turn_timeout() -> Duration {
     Duration::from_secs(TURN_TIMEOUT_SECS)
 }
 
+/// Why a watched turn was stopped by the web watchdog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnStop {
+    /// No event for the whole idle window (approval waits excluded).
+    Idle,
+    /// The absolute turn cap elapsed.
+    AbsoluteCap,
+}
+
+impl TurnStop {
+    /// Human-readable stop message for the SSE error frame / 408.
+    #[must_use]
+    pub fn message(self) -> String {
+        match self {
+            Self::Idle => format!(
+                "turn stopped: no activity for {}s (idle watchdog; set PRIMECORTEX_WEB_TURN_IDLE_SECS=0 to disable)",
+                web_turn_idle_secs()
+            ),
+            Self::AbsoluteCap => format!(
+                "turn stopped: exceeded the {}s web cap (PRIMECORTEX_WEB_TURN_TIMEOUT_SECS)",
+                web_turn_timeout_secs()
+            ),
+        }
+    }
+}
+
+/// Whether an event counts as turn activity for the idle watchdog
+/// (stream deltas, tool boundaries, approval requests).
+#[must_use]
+pub fn turn_event_is_activity(event: &TurnUiEvent) -> bool {
+    matches!(
+        event,
+        TurnUiEvent::TextDelta(_)
+            | TurnUiEvent::ThinkingDelta(_)
+            | TurnUiEvent::ToolStarted { .. }
+            | TurnUiEvent::ToolFinished { .. }
+            | TurnUiEvent::ToolResult { .. }
+            | TurnUiEvent::ApprovalRequested { .. }
+            | TurnUiEvent::SelfRefineFeedback { .. }
+    )
+}
+
+/// Run one turn future under the web watchdog: the absolute cap
+/// (`PRIMECORTEX_WEB_TURN_TIMEOUT_SECS`) plus an idle window
+/// (`PRIMECORTEX_WEB_TURN_IDLE_SECS`, `0` = disabled) reset by
+/// every activity event on `activity_rx`. Time with a pending user
+/// approval (`approvals.pending` non-empty) does not count toward
+/// the idle window. Events are forwarded to `forward_rx`'s
+/// consumers by the caller (this helper only observes a clone
+/// tap channel). Returns the turn result or a [`TurnStop`].
+pub async fn run_turn_watched<F>(
+    turn_fut: F,
+    mut activity_rx: mpsc::Receiver<TurnUiEvent>,
+    approvals: &Arc<ApprovalHub>,
+) -> Result<TurnOutcome, TurnWatchdogError>
+where
+    F: std::future::Future<Output = Result<TurnOutcome, String>>,
+{
+    let cap = Duration::from_secs(web_turn_timeout_secs());
+    let idle_secs = web_turn_idle_secs();
+    tokio::pin!(turn_fut);
+    let started = tokio::time::Instant::now();
+    let mut last_activity = started;
+    loop {
+        // Pending-approval time extends the idle deadline: while
+        // the user is being asked, the clock effectively pauses.
+        let approval_waiting = approvals.pending_count() > 0;
+        let idle_deadline = if idle_secs == 0 || approval_waiting {
+            cap
+        } else {
+            Duration::from_secs(idle_secs)
+        };
+        let next_deadline = last_activity + idle_deadline;
+        let now = tokio::time::Instant::now();
+        if now >= started + cap {
+            return Err(TurnWatchdogError::Stopped(TurnStop::AbsoluteCap));
+        }
+        if idle_secs > 0 && !approval_waiting && now >= next_deadline {
+            return Err(TurnWatchdogError::Stopped(TurnStop::Idle));
+        }
+        let wake_in = (started + cap).min(next_deadline).saturating_duration_since(now);
+        tokio::select! {
+            res = &mut turn_fut => {
+                return res.map_err(TurnWatchdogError::Turn);
+            }
+            ev = activity_rx.recv() => {
+                match ev {
+                    Some(event) => {
+                        if turn_event_is_activity(&event) {
+                            last_activity = tokio::time::Instant::now();
+                        }
+                    }
+                    None => {
+                        // Tap closed (turn channel dropped): keep
+                        // waiting on the turn future itself.
+                        match turn_fut.await {
+                            Ok(o) => return Ok(o),
+                            Err(e) => return Err(TurnWatchdogError::Turn(e)),
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep(wake_in) => {}
+        }
+    }
+}
+
+/// Error returned by [`run_turn_watched`]: the turn itself failed,
+/// or the watchdog stopped it.
+#[derive(Debug)]
+pub enum TurnWatchdogError {
+    /// The turn runner returned this error.
+    Turn(String),
+    /// The watchdog stopped the turn.
+    Stopped(TurnStop),
+}
+
+impl std::fmt::Display for TurnWatchdogError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Turn(e) => write!(f, "{e}"),
+            Self::Stopped(s) => write!(f, "{}", s.message()),
+        }
+    }
+}
+
+impl std::error::Error for TurnWatchdogError {}
+
 /// Provider streaming convenience used by tests that drive the
 /// runner directly (keeps the `ProviderEvent` import honest).
 #[cfg(test)]

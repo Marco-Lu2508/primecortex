@@ -44,17 +44,36 @@ impl LiveTurnStream {
     }
 }
 
-/// Hard cap on one chat turn inside the web server (seconds). The
-/// turn runner enforces this around `run_turn`; the agent's own
-/// step/token budget (core) is the primary bound, this is the
-/// transport backstop so a wedged turn cannot hold a session lock
-/// forever (was 3600 s).
-pub(crate) const TURN_TIMEOUT_SECS: u64 = 360;
+/// Web turn budgets (transport backstops; the agent's own
+/// step/token budget is the primary bound):
+/// - absolute cap `PRIMECORTEX_WEB_TURN_TIMEOUT_SECS` (default
+///   3600 s — long coding turns run to completion),
+/// - idle watchdog `PRIMECORTEX_WEB_TURN_IDLE_SECS` (default
+///   600 s): a turn that emits no event (stream delta, tool
+///   start/end, approval request) for this long is stopped; time
+///   spent waiting on a pending user approval does not count.
+pub(crate) const TURN_TIMEOUT_SECS: u64 = 3600;
+/// Default idle window for the web turn watchdog (seconds).
+pub(crate) const TURN_IDLE_SECS: u64 = 600;
 
-/// Web turn timeout in seconds (6 minutes backstop).
+/// Absolute web turn cap in seconds (`PRIMECORTEX_WEB_TURN_TIMEOUT_SECS`, default 3600).
 #[must_use]
 pub fn web_turn_timeout_secs() -> u64 {
-    TURN_TIMEOUT_SECS
+    std::env::var("PRIMECORTEX_WEB_TURN_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(TURN_TIMEOUT_SECS)
+}
+
+/// Idle window for the web turn watchdog in seconds
+/// (`PRIMECORTEX_WEB_TURN_IDLE_SECS`, default 600; `0` disables).
+#[must_use]
+pub fn web_turn_idle_secs() -> u64 {
+    std::env::var("PRIMECORTEX_WEB_TURN_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(TURN_IDLE_SECS)
 }
 
 /// Env var for the delegation depth cap (`1..=8`, default 1).

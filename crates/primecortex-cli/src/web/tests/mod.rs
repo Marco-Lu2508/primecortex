@@ -2,10 +2,16 @@ use super::*;
 
 pub mod audit;
 pub mod auth_providers;
+pub mod host_csp;
 pub mod memory;
+pub mod oauth_callback;
 pub mod security_headers;
 pub mod security_limits;
 pub mod security_privileged;
+pub mod turn_watchdog;
+
+/// Serializes tests that mutate process env vars.
+pub(super) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Test helper: hex HMAC-SHA256 for webhook signature cases.
 pub(super) fn hmac_sha256(secret: &str, msg: &[u8]) -> String {
     use hmac::{Hmac, Mac};
