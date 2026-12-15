@@ -1,0 +1,181 @@
+use super::*;
+use crate::builtins::web_http::DnsResolver;
+use primecortex_types::PrimeCortexError;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
+use std::pin::Pin;
+
+/// Fake resolver: static host -> IPs map, requested port applied.
+struct FakeResolver {
+    map: HashMap<String, Vec<IpAddr>>,
+}
+
+impl FakeResolver {
+    fn new(pairs: &[(&str, &[IpAddr])]) -> Self {
+        Self {
+            map: pairs
+                .iter()
+                .map(|(h, ips)| ((*h).to_owned(), (*ips).to_vec()))
+                .collect(),
+        }
+    }
+}
+
+impl DnsResolver for FakeResolver {
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<Vec<SocketAddr>>> + Send + 'a>> {
+        let ips = self.map.get(host).cloned().unwrap_or_default();
+        Box::pin(async move { Ok(ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect()) })
+    }
+}
+
+fn loopback() -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))
+}
+
+#[test]
+fn connect_decision_allows_public_80_and_443() {
+    assert_eq!(
+        decide("CONNECT", "example.com:443", false),
+        Ok(Decision::Connect {
+            host: "example.com".to_owned(),
+            port: 443,
+        })
+    );
+    assert_eq!(
+        decide("CONNECT", "example.com:80", false),
+        Ok(Decision::Connect {
+            host: "example.com".to_owned(),
+            port: 80,
+        })
+    );
+}
+
+#[test]
+fn connect_decision_blocks_metadata_and_loopback_literals() {
+    // Cloud metadata endpoint (link-local) and loopback literals are
+    // refused by the guard before any DNS or dialling happens.
+    assert_eq!(decide("CONNECT", "169.254.169.254:80", false), Err(403));
+    assert_eq!(decide("CONNECT", "127.0.0.1:443", false), Err(403));
+    assert_eq!(decide("CONNECT", "127.0.0.1:18080", false), Err(403));
+}
+
+#[test]
+fn connect_decision_blocks_nonstandard_ports() {
+    assert_eq!(decide("CONNECT", "example.com:8443", false), Err(403));
+    assert_eq!(decide("CONNECT", "example.com:22", false), Err(403));
+    assert_eq!(decide("CONNECT", "example.com:0", false), Err(403));
+}
+
+#[test]
+fn connect_decision_allow_private_allows_loopback_fixture() {
+    assert_eq!(
+        decide("CONNECT", "127.0.0.1:18080", true),
+        Ok(Decision::Connect {
+            host: "127.0.0.1".to_owned(),
+            port: 18080,
+        })
+    );
+}
+
+#[test]
+fn absolute_decision_maps_ws_and_wss_onto_http_policies() {
+    assert_eq!(
+        decide("GET", "ws://example.com/chat", false),
+        Ok(Decision::Forward {
+            host: "example.com".to_owned(),
+            port: 80,
+            origin_form: "/chat".to_owned(),
+        })
+    );
+    assert_eq!(
+        decide("GET", "wss://example.com/chat", false),
+        Ok(Decision::Forward {
+            host: "example.com".to_owned(),
+            port: 443,
+            origin_form: "/chat".to_owned(),
+        })
+    );
+    assert_eq!(
+        decide("GET", "http://example.com/a?b=1", false),
+        Ok(Decision::Forward {
+            host: "example.com".to_owned(),
+            port: 80,
+            origin_form: "/a?b=1".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn absolute_decision_rejects_origin_form_and_private_literals() {
+    // Origin-form without CONNECT is not a forward-proxy request.
+    assert_eq!(decide("GET", "/path", false), Err(400));
+    // Private/loopback absolute targets are policy refusals.
+    assert_eq!(decide("GET", "http://127.0.0.1:8080/x", false), Err(403));
+    assert_eq!(decide("GET", "http://10.0.0.5/x", false), Err(403));
+}
+
+#[tokio::test]
+async fn hostname_resolving_to_private_ip_is_blocked() {
+    // The rebinding case URL-level checks cannot see: a public
+    // looking name whose DNS answer is loopback. The syntactic
+    // decision passes; resolve+validate must refuse it whole.
+    let fake = FakeResolver::new(&[("rebind.example", &[loopback()][..])]);
+    assert!(decide("CONNECT", "rebind.example:443", false).is_ok());
+    let err = resolve_and_validate("rebind.example", 443, false, &fake)
+        .await
+        .expect_err("loopback answer must be refused");
+    assert!(
+        matches!(err, PrimeCortexError::PermissionDenied(_)),
+        "got: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn mixed_public_and_private_answer_is_blocked_whole() {
+    let fake = FakeResolver::new(&[(
+        "mixed.example",
+        &[IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), loopback()][..],
+    )]);
+    let err = resolve_and_validate("mixed.example", 443, false, &fake)
+        .await
+        .expect_err("one private address poisons the whole answer");
+    assert!(
+        matches!(err, PrimeCortexError::PermissionDenied(_)),
+        "got: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn public_hostname_resolves_and_allow_private_skips_validation() {
+    let public =
+        FakeResolver::new(&[("example.com", &[IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))][..])]);
+    let addrs = resolve_and_validate("example.com", 443, false, &public)
+        .await
+        .expect("public answer passes");
+    assert_eq!(
+        addrs,
+        vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 443)]
+    );
+
+    let private = FakeResolver::new(&[("rebind.example", &[loopback()][..])]);
+    let addrs = resolve_and_validate("rebind.example", 443, true, &private)
+        .await
+        .expect("allow_private seam skips validation");
+    assert_eq!(addrs, vec![SocketAddr::new(loopback(), 443)]);
+}
+
+#[test]
+fn rewrite_request_line_replaces_only_the_target() {
+    let raw = b"GET http://example.com/a?b=1 HTTP/1.1\r\nHost: example.com\r\nX-Test: yes\r\n\r\n";
+    let out = rewrite_request_line(raw, "/a?b=1");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.starts_with("GET /a?b=1 HTTP/1.1\r\n"), "got: {text:?}");
+    assert!(text.contains("Host: example.com\r\n"));
+    assert!(text.contains("X-Test: yes\r\n"));
+    assert!(text.ends_with("\r\n\r\n"));
+    assert!(!text.contains("http://example.com/a?b=1 HTTP"));
+}

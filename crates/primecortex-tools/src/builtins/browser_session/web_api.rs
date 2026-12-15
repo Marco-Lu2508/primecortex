@@ -97,7 +97,8 @@ pub async fn web_browser_open(
         reclaim_stale_profile_locks(&profile_path).await;
     }
     let chromium_str = chromium.to_string_lossy().into_owned();
-    let mut argv = chromium_argv(&chromium_str, port, &profile_path);
+    let (proxy_addr, proxy_handle) = BrowserProxy::start(false)?;
+    let mut argv = chromium_argv(&chromium_str, port, &profile_path, Some(proxy_addr));
     let tail_url = argv.pop();
     if x11_display.is_some() {
         // Real non-headless desktop Chrome on Xvfb/X11 — eliminates Chrome 159 headless SVG
@@ -159,6 +160,7 @@ pub async fn web_browser_open(
         false,
     );
     let mut sess = BrowserSession {
+        proxy: Some(proxy_handle),
         owner: "shared".to_owned(),
         child,
         conn,

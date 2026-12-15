@@ -2,6 +2,13 @@
 use super::*;
 
 pub(crate) struct BrowserSession {
+    /// Filtering forward proxy for this session's Chromium, started
+    /// before launch and dropped with the session (which aborts the
+    /// proxy accept loop and any established tunnels). `None` only
+    /// for the fake test session. Held for its `Drop` side effect;
+    /// never read directly.
+    #[allow(dead_code)]
+    pub(crate) proxy: Option<crate::builtins::browser_proxy::ProxyHandle>,
     pub(crate) owner: String,
     pub(crate) child: Child,
     pub(crate) conn: Arc<CdpConn>,
@@ -242,6 +249,7 @@ pub(crate) async fn plant_fake_shared_session(ws_url: &str) -> Result<()> {
         false,
     );
     let sess = BrowserSession {
+        proxy: None,
         owner: "shared".to_owned(),
         child,
         conn,

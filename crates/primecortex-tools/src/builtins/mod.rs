@@ -25,6 +25,7 @@ pub mod attachments;
 pub(crate) mod browser_cdp;
 pub(crate) mod browser_cua;
 pub(crate) mod browser_guard;
+pub(crate) mod browser_proxy;
 pub mod browser_session;
 pub mod code_exec;
 pub mod codemode;

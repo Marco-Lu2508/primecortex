@@ -17,7 +17,8 @@ pub(crate) async fn fetch_rendered_via_session(
     std::fs::create_dir_all(&profile_dir).map_err(|e| {
         PrimeCortexError::Tool(format!("browser.fetch: create ephemeral profile: {e}"))
     })?;
-    let argv = chromium_argv(binary, port, &profile_dir);
+    let (proxy_addr, proxy_handle) = BrowserProxy::start(allow_private)?;
+    let argv = chromium_argv(binary, port, &profile_dir, Some(proxy_addr));
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .env_clear()
@@ -68,6 +69,7 @@ pub(crate) async fn fetch_rendered_via_session(
         allow_private,
     );
     let mut sess = BrowserSession {
+        proxy: Some(proxy_handle),
         owner: "browser.fetch".to_owned(),
         child,
         conn,

@@ -43,6 +43,7 @@ pub(crate) use super::browser_cdp::{
     free_port,
 };
 pub(crate) use super::browser_guard::{box_from_content_quad, strip_control_chars};
+pub(crate) use super::browser_proxy::BrowserProxy;
 pub(crate) use super::path::{
     optional_bool, optional_string, optional_usize, required_string, resolve_confined,
 };

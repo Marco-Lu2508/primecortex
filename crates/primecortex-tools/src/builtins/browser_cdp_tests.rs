@@ -197,7 +197,7 @@ fn chromium_argv_pins_ephemeral_profile_and_dirs_are_unique() {
     // which the opt-in test mutates under the same lock.
     let _guard = ENV_LOCK.lock().expect("env lock");
     let profile = ephemeral_profile_dir();
-    let argv = chromium_argv("/usr/bin/chromium", 9222, &profile);
+    let argv = chromium_argv("/usr/bin/chromium", 9222, &profile, None);
     let expected = format!("--user-data-dir={}", profile.to_string_lossy());
     assert!(
         argv.iter().any(|a| a == &expected),
@@ -305,14 +305,14 @@ fn chromium_argv_adds_no_sandbox_only_with_explicit_opt_in() {
     let profile = ephemeral_profile_dir();
     // SAFETY: ENV_LOCK held; restored before it drops.
     unsafe { std::env::set_var(CHROMIUM_NO_SANDBOX_ENV, "1") };
-    let argv = chromium_argv("/usr/bin/chromium", 9222, &profile);
+    let argv = chromium_argv("/usr/bin/chromium", 9222, &profile, None);
     assert!(
         argv.iter().any(|a| a == "--no-sandbox"),
         "explicit opt-in must add --no-sandbox: {argv:?}"
     );
     // SAFETY: still under ENV_LOCK.
     unsafe { std::env::remove_var(CHROMIUM_NO_SANDBOX_ENV) };
-    let argv = chromium_argv("/usr/bin/chromium", 9222, &profile);
+    let argv = chromium_argv("/usr/bin/chromium", 9222, &profile, None);
     assert_eq!(
         argv.iter().any(|a| a == "--no-sandbox"),
         running_as_root(),
@@ -329,4 +329,32 @@ fn decode_base64_roundtrip_handles_padding() {
     // Moved from the deleted browser_dom tools (media.rs caller kept).
     assert_eq!(decode_base64("SGVsbG8=").expect("b64"), b"Hello");
     assert_eq!(decode_base64("AQID").expect("b64"), &[1, 2, 3]);
+}
+
+#[test]
+fn chromium_argv_adds_proxy_and_disables_quic_only_when_proxied() {
+    let profile = ephemeral_profile_dir();
+    let proxy_addr: std::net::SocketAddr = "127.0.0.1:18080".parse().expect("proxy addr");
+    let argv = chromium_argv("/usr/bin/chromium", 9222, &profile, Some(proxy_addr));
+    assert!(
+        argv.iter()
+            .any(|a| a == "--proxy-server=http://127.0.0.1:18080"),
+        "argv must carry the proxy server: {argv:?}"
+    );
+    assert!(
+        argv.iter().any(|a| a == "--disable-quic"),
+        "QUIC/UDP would bypass the TCP proxy: {argv:?}"
+    );
+    // Flags sit before the trailing about:blank target.
+    assert_eq!(argv.last().map(String::as_str), Some("about:blank"));
+
+    let plain = chromium_argv("/usr/bin/chromium", 9222, &profile, None);
+    assert!(
+        !plain.iter().any(|a| a.starts_with("--proxy-server")),
+        "no proxy flag without a proxy: {plain:?}"
+    );
+    assert!(
+        !plain.iter().any(|a| a == "--disable-quic"),
+        "no quic flag without a proxy: {plain:?}"
+    );
 }

@@ -27,6 +27,7 @@ use crate::{Tool, ToolContext};
 use async_trait::async_trait;
 use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -263,7 +264,20 @@ pub(crate) fn ephemeral_profile_dir() -> PathBuf {
 /// is the boundary there). For ordinary desktop users the sandbox
 /// stays on — disabling it would strip a real isolation boundary
 /// for no reason.
-pub(crate) fn chromium_argv(binary: &str, port: u16, profile_dir: &Path) -> Vec<String> {
+///
+/// When `proxy` is `Some`, `--proxy-server=http://<addr>` routes
+/// all Chromium TCP traffic (http/https/ws/wss) through the
+/// in-process filtering proxy, and `--disable-quic` is added:
+/// QUIC runs over UDP, which a TCP proxy cannot see, so leaving
+/// QUIC enabled would let the renderer bypass the proxy (and its
+/// connect-time IP validation) entirely. Without a proxy neither
+/// flag is emitted.
+pub(crate) fn chromium_argv(
+    binary: &str,
+    port: u16,
+    profile_dir: &Path,
+    proxy: Option<SocketAddr>,
+) -> Vec<String> {
     let mut argv = vec![
         binary.to_owned(),
         "--headless=new".to_owned(),
@@ -276,6 +290,10 @@ pub(crate) fn chromium_argv(binary: &str, port: u16, profile_dir: &Path) -> Vec<
     argv.push(format!("--remote-debugging-port={port}"));
     argv.push("--remote-debugging-address=127.0.0.1".to_owned());
     argv.push(format!("--user-data-dir={}", profile_dir.to_string_lossy()));
+    if let Some(addr) = proxy {
+        argv.push(format!("--proxy-server=http://{addr}"));
+        argv.push("--disable-quic".to_owned());
+    }
     argv.push("about:blank".to_owned());
     argv
 }

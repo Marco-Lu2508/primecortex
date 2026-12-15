@@ -3,6 +3,13 @@
 //! snapshot geometry. Everything here is deterministic and unit-tested
 //! without a browser; the CDP reader task and the `browser.cua`
 //! executor only apply these decisions.
+//!
+//! The Fetch verdicts below are defence-in-depth: proxied Chromium
+//! traffic (http/https/ws/wss) is primarily connect-time IP-validated
+//! by the in-process filtering proxy (`browser_proxy`), which resolves
+//! and pins addresses before dialling. Fetch interception remains for
+//! traffic the proxy cannot see — non-proxied schemes such as
+//! `data:`/`blob:` — and for no-Chromium paths.
 
 use super::web_http::{guard_url, parse_http_url};
 
@@ -25,8 +32,16 @@ pub(crate) enum FetchVerdict {
 /// guard's current scheme policy is "http/https only", and this fn
 /// deliberately invents no second policy for other schemes.
 ///
-/// Honest residual: this is a URL-level guard only. A public hostname
-/// resolving to a private IP is not pinned (no DNS pinning here).
+/// Residual: this verdict alone is URL-level only, but live Chromium
+/// sessions route http/https/ws/wss traffic through the filtering
+/// forward proxy (`browser_proxy`), which resolves each hostname and
+/// refuses the connection when any resolved address is non-global
+/// before dialling a validated IP — so a public hostname resolving
+/// to a private address no longer reaches the renderer. Direct-IP
+/// public hosts are still allowed by policy (a literal public IP is
+/// validated exactly like a resolved one). This verdict remains as
+/// defence-in-depth for non-proxied schemes (`data:`/`blob:`) and
+/// no-Chromium paths.
 #[must_use]
 pub(crate) fn fetch_verdict(url: &str) -> FetchVerdict {
     fetch_verdict_with(url, false)

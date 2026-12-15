@@ -160,7 +160,8 @@ pub(crate) async fn launch_isolated_session(
     let chromium = find_chromium_binary()?;
     let profile_path = std::fs::canonicalize(&profile_path).unwrap_or(profile_path);
     let chromium_str = chromium.to_string_lossy().into_owned();
-    let mut argv = chromium_argv(&chromium_str, port, &profile_path);
+    let (proxy_addr, proxy_handle) = BrowserProxy::start(false)?;
+    let mut argv = chromium_argv(&chromium_str, port, &profile_path, Some(proxy_addr));
     let tail_url = argv.pop();
     if stealth {
         argv.push("--disable-blink-features=AutomationControlled".to_owned());
@@ -204,6 +205,7 @@ pub(crate) async fn launch_isolated_session(
         false,
     );
     let mut sess = BrowserSession {
+        proxy: Some(proxy_handle),
         owner: ctx.session_id.clone(),
         child,
         conn,
