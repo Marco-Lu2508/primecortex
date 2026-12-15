@@ -323,3 +323,10 @@ fn chromium_argv_adds_no_sandbox_only_with_explicit_opt_in() {
         unsafe { std::env::set_var(CHROMIUM_NO_SANDBOX_ENV, value) };
     }
 }
+
+#[test]
+fn decode_base64_roundtrip_handles_padding() {
+    // Moved from the deleted browser_dom tools (media.rs caller kept).
+    assert_eq!(decode_base64("SGVsbG8=").expect("b64"), b"Hello");
+    assert_eq!(decode_base64("AQID").expect("b64"), &[1, 2, 3]);
+}

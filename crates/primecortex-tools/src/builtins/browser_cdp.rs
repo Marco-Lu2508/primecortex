@@ -12,9 +12,11 @@
 //! Honest limits: one page per call (fresh browser process, killed and
 //! reaped after the call); no screenshots, no interaction, no cookie
 //! persistence (scrubbed env + ephemeral `--user-data-dir` profile per
-//! call). The start URL is SSRF-guarded before launch, but Chromium
-//! resolves DNS itself and browser-internal redirects/subresources
-//! are **not** re-guarded or pinned like `web.fetch` — a public
+//! call). Rendering runs on the shared session core
+//! (`browser_session::fetch_rendered_via_session`): the start URL is
+//! SSRF-guarded before launch and every in-renderer request
+//! (redirects, subresources) is re-decided by the CDP Fetch guard.
+//! Chromium still resolves DNS itself with no pinning — a public
 //! hostname resolving to a private address remains a documented
 //! residual risk (see the tool description).
 
@@ -23,13 +25,11 @@ use super::scrubbed_env;
 use super::web_http::{guard_url, parse_http_url};
 use crate::{Tool, ToolContext};
 use async_trait::async_trait;
-use futures::{SinkExt, StreamExt};
 use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio_tungstenite::tungstenite::Message;
 
 /// Env var naming the local Chromium/Chrome binary to drive.
 pub(crate) const CHROMIUM_ENV: &str = "PRIMECORTEX_CHROMIUM";
@@ -91,11 +91,11 @@ pub(crate) fn page_ws_url(list: &serde_json::Value) -> Option<String> {
 ///
 /// Honest residual DNS risk (unlike `web.fetch`, which pins DNS):
 /// Chromium resolves hostnames itself, so a *public-looking* name
-/// that resolves to a private/loopback address, and any redirect,
-/// subresource or script-initiated request inside the renderer,
-/// are **not** re-checked. The env scrub + ephemeral profile below
-/// limit what a hostile page can reach, but browser.fetch is not
-/// equivalent to web.fetch's pinned SSRF posture.
+/// that resolves to a private/loopback address is **not** pinned.
+/// Redirects, subresources and script-initiated requests inside the
+/// renderer are re-checked per-request by the Fetch guard. The env
+/// scrub + ephemeral profile limit what a hostile page can reach,
+/// but browser.fetch is not equivalent to web.fetch's pinned posture.
 pub struct BrowserFetchTool;
 
 impl BrowserFetchTool {
@@ -126,9 +126,11 @@ fn browser_fetch_definition() -> ToolDefinition {
              returns Unsupported — use web.fetch for static pages. The start URL is \
              SSRF-guarded before launch (private/loopback hostnames and IP literals \
              and non-80/443 ports are refused); there is no argument to lift this. \
-             RESIDUAL RISK: Chromium resolves DNS itself and redirects/subresources \
-             inside the page are not re-guarded — a public hostname resolving to a \
-             private address can still be reached by the renderer, unlike the \
+             Every request inside the renderer (redirects and subresources \\
+             included) is re-checked by the CDP Fetch SSRF guard before it \\
+             proceeds. RESIDUAL RISK: Chromium resolves DNS itself and \\
+             hostnames are not pinned — a public hostname resolving to a \\
+             private address can still be reached by the renderer, unlike the \\
              DNS pinning of web.fetch. Chromium runs with a scrubbed environment \
              and an ephemeral per-call profile (no operator cookies/logins)."
             .to_owned(),
@@ -164,18 +166,21 @@ async fn run_browser_fetch(
 
     let binary = configured_chromium()?;
     let budget = Duration::from_secs(timeout_secs);
-    let rendered = tokio::time::timeout(budget, fetch_rendered(&binary, &target, budget))
-        .await
-        .map_err(|_| {
-            PrimeCortexError::Tool(format!(
-                "browser.fetch: timed out after {timeout_secs}s rendering {url}"
-            ))
-        })??;
+    let (title, text) = tokio::time::timeout(
+        budget,
+        super::browser_session::fetch_rendered_via_session(&binary, &target, allow_private, budget),
+    )
+    .await
+    .map_err(|_| {
+        PrimeCortexError::Tool(format!(
+            "browser.fetch: timed out after {timeout_secs}s rendering {url}"
+        ))
+    })??;
 
-    let (content, truncated) = truncate_middle(&rendered.text, MAX_CONTENT_CHARS);
+    let (content, truncated) = truncate_middle(&text, MAX_CONTENT_CHARS);
     Ok(ToolOutput::ok(serde_json::json!({
         "url": target,
-        "title": rendered.title,
+        "title": title,
         "content": content,
         "truncated": truncated,
         "engine": "chromium-cdp",
@@ -225,11 +230,6 @@ pub(crate) fn configured_chromium() -> Result<String> {
              Chromium/Chrome binary (headless CDP rendering); use web.fetch for static pages"
         ))),
     }
-}
-
-struct Rendered {
-    title: Option<String>,
-    text: String,
 }
 
 static PROFILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -349,39 +349,6 @@ pub(crate) fn chromium_env(profile_dir: &Path) -> HashMap<String, String> {
     env
 }
 
-/// Spawn Chromium headless on a free loopback debugging port, discover
-/// the page target, navigate, wait for load, extract text, and kill +
-/// reap the browser process (always, via the guard below). The
-/// browser gets a scrubbed environment and an ephemeral per-call
-/// profile that is removed afterwards.
-async fn fetch_rendered(binary: &str, target: &str, budget: Duration) -> Result<Rendered> {
-    let port = free_port().await?;
-    let profile_dir = ephemeral_profile_dir();
-    tokio::fs::create_dir_all(&profile_dir).await.map_err(|e| {
-        PrimeCortexError::Tool(format!("browser.fetch: create ephemeral profile: {e}"))
-    })?;
-    let argv = chromium_argv(binary, port, &profile_dir);
-    let mut cmd = tokio::process::Command::new(&argv[0]);
-    cmd.args(&argv[1..])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .env_clear()
-        .kill_on_drop(true);
-    for (key, value) in chromium_env(&profile_dir) {
-        cmd.env(key, value);
-    }
-    let mut child = cmd.spawn().map_err(|e| {
-        PrimeCortexError::Tool(format!("browser.fetch: cannot spawn {binary:?}: {e}"))
-    })?;
-
-    let result = render_over_cdp(port, target, budget).await;
-    let _ = child.kill().await;
-    let _ = child.wait().await; // reap: no zombie Chromium
-    let _ = tokio::fs::remove_dir_all(&profile_dir).await;
-    result
-}
-
 /// Pick a currently-free loopback port (bind 0, read it back, drop).
 pub(crate) async fn free_port() -> Result<u16> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -424,155 +391,39 @@ pub(crate) async fn discover_page(port: u16, budget: Duration) -> Result<String>
     }
 }
 
-/// One CDP session: enable Page/Runtime, navigate, await Page.loadEventFired
-/// (or fall back to evaluating after a short settle), extract text.
-async fn render_over_cdp(port: u16, target: &str, budget: Duration) -> Result<Rendered> {
-    let ws_url = discover_page(port, budget).await?;
-    let (mut socket, _) = tokio_tungstenite::connect_async(ws_url.as_str())
-        .await
-        .map_err(|e| PrimeCortexError::Tool(format!("browser.fetch: CDP connect failed: {e}")))?;
-
-    let mut next_id: i64 = 0;
-    let mut call = |method: &str, params: serde_json::Value| {
-        next_id += 1;
-        let frame = serde_json::json!({"id": next_id, "method": method, "params": params});
-        (next_id, frame.to_string())
+/// Strict base64 decode (length must be a multiple of 4; moved here
+/// from the deleted `browser_dom` stateless tools — `media.rs` is the
+/// remaining caller).
+pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>> {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !clean.len().is_multiple_of(4) {
+        return Err(PrimeCortexError::Tool("invalid base64 length".into()));
+    }
+    let val = |b: u8| -> Result<u8> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(PrimeCortexError::Tool(format!("invalid base64 byte {b}"))),
+        }
     };
-
-    // Await one response by id, skipping events; bounded by budget.
-    async fn await_id<S>(socket: &mut S, want: i64, budget: Duration) -> Result<serde_json::Value>
-    where
-        S: StreamExt<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>
-            + Unpin,
-    {
-        let deadline = std::time::Instant::now() + budget;
-        loop {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(PrimeCortexError::Tool(
-                    "browser.fetch: CDP call timed out".to_owned(),
-                ));
-            }
-            match tokio::time::timeout(remaining, socket.next()).await {
-                Ok(Some(Ok(Message::Text(text)))) => {
-                    let value: serde_json::Value = match serde_json::from_str(text.as_ref()) {
-                        Ok(v) => v,
-                        Err(_) => continue,
-                    };
-                    if value.get("id").and_then(serde_json::Value::as_i64) == Some(want) {
-                        if let Some(err) = value.get("error") {
-                            return Err(PrimeCortexError::Tool(format!(
-                                "browser.fetch: CDP error: {err}"
-                            )));
-                        }
-                        return Ok(value
-                            .get("result")
-                            .cloned()
-                            .unwrap_or(serde_json::Value::Null));
-                    }
-                    // Events (Page.loadEventFired etc.) are skipped here;
-                    // the caller waits for load separately.
-                }
-                Ok(Some(Ok(_))) => continue,
-                Ok(Some(Err(e))) => {
-                    return Err(PrimeCortexError::Tool(format!(
-                        "browser.fetch: CDP socket error: {e}"
-                    )));
-                }
-                Ok(None) => {
-                    return Err(PrimeCortexError::Tool(
-                        "browser.fetch: CDP socket closed".to_owned(),
-                    ));
-                }
-                Err(_) => {
-                    return Err(PrimeCortexError::Tool(
-                        "browser.fetch: CDP call timed out".to_owned(),
-                    ));
-                }
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for chunk in clean.as_chunks::<4>().0 {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
             }
         }
     }
-
-    for (method, params) in [
-        ("Page.enable", serde_json::json!({})),
-        ("Runtime.enable", serde_json::json!({})),
-    ] {
-        let (id, frame) = call(method, params);
-        socket
-            .send(Message::Text(frame.into()))
-            .await
-            .map_err(|e| PrimeCortexError::Tool(format!("browser.fetch: CDP send: {e}")))?;
-        let _ = await_id(&mut socket, id, budget).await?;
-    }
-
-    // Navigate, then wait (bounded) for the load event or settle delay.
-    let (nav_id, frame) = call("Page.navigate", serde_json::json!({"url": target}));
-    socket
-        .send(Message::Text(frame.into()))
-        .await
-        .map_err(|e| PrimeCortexError::Tool(format!("browser.fetch: score send: {e}")))?;
-    let nav = await_id(&mut socket, nav_id, budget).await?;
-    if let Some(err_text) = nav.get("errorText").and_then(serde_json::Value::as_str)
-        && !err_text.is_empty()
-    {
-        return Err(PrimeCortexError::Tool(format!(
-            "browser.fetch: navigation failed: {err_text}"
-        )));
-    }
-    wait_for_load(&mut socket, Duration::from_secs(10)).await;
-
-    let expression = "(() => ({title: document.title || '', \
-         text: (document.body ? document.body.innerText : '')}))()";
-    let (eval_id, frame) = call(
-        "Runtime.evaluate",
-        serde_json::json!({
-            "expression": expression,
-            "returnByValue": true,
-        }),
-    );
-    socket
-        .send(Message::Text(frame.into()))
-        .await
-        .map_err(|e| PrimeCortexError::Tool(format!("browser.fetch: CDP send: {e}")))?;
-    let result = await_id(&mut socket, eval_id, budget).await?;
-    let value = result
-        .get("result")
-        .and_then(|r| r.get("value"))
-        .cloned()
-        .unwrap_or(serde_json::Value::Null);
-    let (title, text) = extract_rendered_text(&value).ok_or_else(|| {
-        PrimeCortexError::Tool(
-            "browser.fetch: Runtime.evaluate returned no rendered text".to_owned(),
-        )
-    })?;
-    let _ = socket.send(Message::Close(None)).await;
-    Ok(Rendered { title, text })
-}
-
-/// Drain events until `Page.loadEventFired` or the budget expires
-/// (whichever comes first). Never hangs the fetch: timeout is fine,
-/// the subsequent evaluate still runs on whatever rendered.
-pub(crate) async fn wait_for_load<S>(socket: &mut S, budget: Duration)
-where
-    S: StreamExt<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>
-        + Unpin,
-{
-    let deadline = std::time::Instant::now() + budget;
-    loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            return;
-        }
-        match tokio::time::timeout(remaining, socket.next()).await {
-            Ok(Some(Ok(Message::Text(text)))) => {
-                if text.as_str().contains("Page.loadEventFired") {
-                    return;
-                }
-            }
-            Ok(Some(Ok(_))) => continue,
-            _ => return,
-        }
-    }
+    Ok(out)
 }
 
 #[cfg(test)]

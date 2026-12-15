@@ -57,7 +57,7 @@ fn speculative_dispatch_uses_the_idempotent_read_capability() {
     // when their definitions claim to be read-only.
     for name in [
         "browser.open",
-        "browser.click",
+        "browser.cua",
         "shell.run",
         "web.fetch",
         "web.search",

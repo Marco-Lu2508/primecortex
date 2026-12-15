@@ -10,6 +10,7 @@
 //!   `reload`, `new_tab`, `switch_tab`, `close_tab`, `list_tabs`, `dismiss_cookies`,
 //!   `mark_handoff`, `wait`, `get_state`, `screenshot`), always gliding the visible Bezier mouse.
 
+use super::browser_guard::{ActionGate, gate_click, not_executed_entries, strip_control_chars};
 use super::path::resolve_confined;
 use super::web_http::{guard_url, parse_http_url};
 use crate::{Tool, ToolContext};
@@ -1137,6 +1138,8 @@ impl Tool for BrowserCuaTool {
                 - **STAY IN THE UI:** Complete interactive tasks, forms, and workflows directly via `browser.cua` \
                 without trying to reverse-engineer internal site APIs with `browser.eval`, and keep commentary minimal.\n\
                 - **CONFIRMATION POLICY:** Cookie/GDPR consent popups require NO confirmation (auto-dismissed). \
+                Clicks/submits whose target label matches submit/pay/delete/send/publish/grant return \
+                `needs_confirmation` WITHOUT executing and halt the batch (later actions `not_executed`). \
                 For passwords/2FA/payments/security warnings/CAPTCHAs call `mark_handoff`."
                 .to_owned(),
             parameters: serde_json::json!({
@@ -1217,6 +1220,7 @@ impl Tool for BrowserCuaTool {
         let mut console_logs_out: Option<serde_json::Value> = None;
         let mut table_out: Option<serde_json::Value> = None;
         let mut tabs_output: Option<serde_json::Value> = None;
+        let mut needs_confirmation_label: Option<String> = None;
 
         for (idx, act) in actions.iter().enumerate() {
             let kind = act.get("type").and_then(|v| v.as_str()).ok_or_else(|| {
@@ -1308,6 +1312,7 @@ impl Tool for BrowserCuaTool {
 
             let arc = lookup_web_browser("shared")?;
             let mut sess = arc.lock().await;
+            let mut gate_halt = false;
 
             match kind {
                 "open" | "goto" => {
@@ -1370,28 +1375,39 @@ impl Tool for BrowserCuaTool {
                         )
                     })?;
                     let (x, y, lbl) = resolve_cua_target(&mut sess, tgt).await?;
-                    let btn = match act.get("button").and_then(|v| v.as_str()).unwrap_or("left") {
-                        "right" | "r" => "right",
-                        "middle" | "m" => "middle",
-                        _ => "left",
-                    };
-                    let count = act
-                        .get("click_count")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(1)
-                        .clamp(1, 3) as u32;
-                    let dur = act
-                        .get("duration_ms")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(40)
-                        .clamp(20, 2000);
-                    let mod_mask = act
-                        .get("key")
-                        .and_then(|v| v.as_str())
-                        .map_or(0, |k| parse_key_combo(&format!("{k}+a")).modifiers);
-                    human_click_opts(&mut sess, x, y, &lbl, btn, count, dur, mod_mask).await?;
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    action_log.push(serde_json::json!({"type": "click", "x": x.round(), "y": y.round(), "label": lbl}));
+                    if gate_click(&lbl) == ActionGate::NeedsConfirmation {
+                        action_log.push(serde_json::json!({
+                            "type": "click",
+                            "status": "needs_confirmation",
+                            "label": lbl,
+                        }));
+                        needs_confirmation_label = Some(lbl);
+                        gate_halt = true;
+                    } else {
+                        let btn = match act.get("button").and_then(|v| v.as_str()).unwrap_or("left")
+                        {
+                            "right" | "r" => "right",
+                            "middle" | "m" => "middle",
+                            _ => "left",
+                        };
+                        let count = act
+                            .get("click_count")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(1)
+                            .clamp(1, 3) as u32;
+                        let dur = act
+                            .get("duration_ms")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(40)
+                            .clamp(20, 2000);
+                        let mod_mask = act
+                            .get("key")
+                            .and_then(|v| v.as_str())
+                            .map_or(0, |k| parse_key_combo(&format!("{k}+a")).modifiers);
+                        human_click_opts(&mut sess, x, y, &lbl, btn, count, dur, mod_mask).await?;
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        action_log.push(serde_json::json!({"type": "click", "x": x.round(), "y": y.round(), "label": lbl}));
+                    }
                 }
                 "drag" => {
                     let from_val = action_field(act, "from").ok_or_else(|| {
@@ -1634,8 +1650,19 @@ impl Tool for BrowserCuaTool {
                     }
                     if let Some(sub) = action_field(act, "submit").filter(|v| !v.is_null()) {
                         let (sx, sy, slbl) = resolve_cua_target(&mut sess, sub).await?;
-                        human_click_opts(&mut sess, sx, sy, &slbl, "left", 1, 75, 0).await?;
-                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        if gate_click(&slbl) == ActionGate::NeedsConfirmation {
+                            action_log.push(serde_json::json!({
+                                "type": "fill_form",
+                                "status": "needs_confirmation",
+                                "label": slbl,
+                                "filled": filled,
+                            }));
+                            needs_confirmation_label = Some(slbl);
+                            gate_halt = true;
+                        } else {
+                            human_click_opts(&mut sess, sx, sy, &slbl, "left", 1, 75, 0).await?;
+                            tokio::time::sleep(Duration::from_millis(600)).await;
+                        }
                     }
                     action_log.push(serde_json::json!({"type": "fill_form", "filled": filled}));
                 }
@@ -1839,7 +1866,7 @@ impl Tool for BrowserCuaTool {
                         })
                         .unwrap_or_default();
                     let chars = res.chars().count();
-                    transcript_out = Some(res);
+                    transcript_out = Some(strip_control_chars(&res));
                     action_log
                         .push(serde_json::json!({"type": "youtube_transcript", "chars": chars}));
                 }
@@ -2026,14 +2053,22 @@ impl Tool for BrowserCuaTool {
                     )));
                 }
             }
+            if gate_halt {
+                drop(sess);
+                action_log.extend(not_executed_entries(&actions[idx + 1..]));
+                break;
+            }
         }
 
         // Capture fresh Accessibility Tree + compact diff automatically after the batch!
         let arc = lookup_web_browser("shared")?;
         let mut sess = arc.lock().await;
         let snapshot = build_ax_snapshot(&mut sess, 180).await;
-        let state_text =
-            diff_ax_snapshots(sess.last_ax_snapshot.as_ref(), &snapshot, disable_diffing);
+        let state_text = strip_control_chars(&diff_ax_snapshots(
+            sess.last_ax_snapshot.as_ref(),
+            &snapshot,
+            disable_diffing,
+        ));
         let body_text = eval_string(
             &mut sess,
             "document.body ? document.body.innerText.slice(0, 1200) : ''",
@@ -2117,7 +2152,12 @@ impl Tool for BrowserCuaTool {
             "actions_executed": action_log,
             "state": state_text,
             "captcha_detected": captcha,
+            "untrusted_page_content": true,
         });
+        if let Some(ref lbl) = needs_confirmation_label {
+            result["needs_confirmation"] = serde_json::json!(true);
+            result["needs_confirmation_label"] = serde_json::json!(lbl);
+        }
         if !recent_errors.is_empty() {
             result["recent_errors"] = serde_json::json!(recent_errors);
         }
@@ -2213,7 +2253,7 @@ mod tests {
         assert_eq!(def.name, "browser.cua");
         assert!(
             def.requires_approval,
-            "browser.cua types/clicks in a persistent logged-in profile and must be approval-gated like browser.click/type/act/eval"
+            "browser.cua types/clicks in a persistent logged-in profile and must be approval-gated like browser.eval"
         );
         assert!(def.mutates);
     }

@@ -576,7 +576,7 @@ mod tests {
             assert!(!caps(name).egress, "{name} must not classify as egress");
         }
         // Interactive surfaces.
-        for name in ["browser.click", "shell.open", "shell.run", "programmatic"] {
+        for name in ["browser.cua", "shell.open", "shell.run", "programmatic"] {
             assert!(caps(name).interactive, "{name} must be interactive");
         }
         assert!(!caps("fs.read").interactive);

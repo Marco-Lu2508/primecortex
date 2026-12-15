@@ -109,7 +109,7 @@ Under `--profile smart` (default for TUI), heavy tools are deferred behind `tool
 | --- | --- | --- |
 | Filesystem & Git | `fs.read`, `fs.write`, `fs.edit`, `fs.ls`, `fs.grep`, `repo.map`, `diff.view`, `git.status`, `git.diff`, `git.log`, `git.commit` | Workspace-confined; checkpoints before mutating tools (`primecortex rollback`) |
 | Shell & PTY | `shell.run`, `shell.open`, `shell.write`, `shell.read`, `shell.kill` | Secret scrubbing & redaction; `PRIMECORTEX_SANDBOX_BACKEND=local\|docker\|remote` |
-| Web & Browser | `web.fetch`, `web.search`, `browser.fetch`, `browser.click`, `browser.type`, `browser.screenshot` | DNS-pinned SSRF guard; Chromium CDP via `PRIMECORTEX_CHROMIUM` |
+| Web & Browser | `web.fetch`, `web.search`, `browser.fetch`, `browser.open`, `browser.open_profile`, `browser.snapshot`, `browser.cua`, `browser.screenshot`, `browser.eval`, `browser.close` | DNS-pinned SSRF guard; Chromium CDP via `PRIMECORTEX_CHROMIUM` |
 | Code & Diagnostics | `code.exec`, `programmatic`, `lsp.diagnostics`, `todo.list`, `tool_search` | `unshare`/`bwrap` OS sandbox for `code.exec`; persistent RLM `python3` REPL |
 | Media & Voice | `image.read`, `image.generate`, `vision.analyze`, `voice.transcribe`, `voice.speak` | Local binaries (`whisper.cpp`, `espeak`/`piper`/`flite`) or OpenAI-compatible HTTP endpoints |
 | Desktop Automation | `computer.screenshot`, `computer.click`, `computer.type` | Local `grim`/`scrot`/`import` + `xdotool` (returns honest `Unsupported` if absent) |
