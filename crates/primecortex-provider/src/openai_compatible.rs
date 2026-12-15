@@ -11,7 +11,11 @@
 //! has started, mid-stream failures surface as stream errors (no replay),
 //! so a turn is never silently duplicated.
 
-use super::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper, retry};
+use super::effort::{openai_effort, parse_effort};
+use super::http_client::{ClientSlot, with_idle_timeout};
+use super::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper};
+use super::sse::sse_frames;
+use super::wire_error::{ProviderHttpError, retry_http, status_error_internal};
 use super::{
     CompletionRequest, ModelInfo, Provider, ProviderEvent, ToolCallRequest,
     canonical_finish_reason, parse_tool_arguments,
@@ -19,13 +23,12 @@ use super::{
 use async_trait::async_trait;
 use futures::stream::{self, Stream, StreamExt};
 use primecortex_types::{ContentPart, Message, PrimeCortexError, Result, Role};
-use reqwest::{Client, StatusCode};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
 
 /// Config for an OpenAI-compatible endpoint.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OpenAiCompatibleConfig {
     /// Base URL without trailing slash, e.g. `https://router.example/v1`.
     pub base_url: String,
@@ -51,10 +54,22 @@ impl Default for OpenAiCompatibleConfig {
     }
 }
 
+impl std::fmt::Debug for OpenAiCompatibleConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAiCompatibleConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &super::redacted_debug(&self.api_key))
+            .field("model", &self.model)
+            .field("slug", &self.slug)
+            .field("retry", &self.retry)
+            .finish()
+    }
+}
+
 /// Streaming OpenAI-compatible provider.
 pub struct OpenAiCompatibleProvider {
     cfg: OpenAiCompatibleConfig,
-    client: Client,
+    client: ClientSlot,
     sleeper: Arc<dyn Sleeper>,
     jitter: Arc<dyn JitterSource>,
     /// `PRIMECORTEX_PROMPT_CACHE_KEY` captured at construction (`None`
@@ -76,25 +91,7 @@ impl OpenAiCompatibleProvider {
         sleeper: Arc<dyn Sleeper>,
         jitter: Arc<dyn JitterSource>,
     ) -> Self {
-        let mut builder = Client::builder();
-        if let Some(timeout) = cfg.retry.request_timeout {
-            builder = builder.timeout(timeout);
-        }
-        // Supplemental CA bundle: when SSL_CERT_FILE names a PEM
-        // bundle, trust it in addition to the bundled roots (rustls
-        // does not read SSL_CERT_FILE by itself). This is the
-        // standard environment variable every operator knows; the
-        // path is never hardcoded. Unreadable/invalid files are
-        // ignored — the request then fails honestly at TLS time
-        // instead of silently disabling verification.
-        if let Ok(ca) = std::env::var("SSL_CERT_FILE")
-            && !ca.trim().is_empty()
-            && let Ok(pem) = std::fs::read(&ca)
-            && let Ok(cert) = reqwest::Certificate::from_pem(&pem)
-        {
-            builder = builder.add_root_certificate(cert);
-        }
-        let client = builder.build().unwrap_or_else(|_| Client::new());
+        let client = ClientSlot::from_retry_config(&cfg.retry);
         Self {
             cfg,
             client,
@@ -104,7 +101,7 @@ impl OpenAiCompatibleProvider {
         }
     }
 
-    fn build_body(&self, req: &CompletionRequest) -> serde_json::Value {
+    fn build_body(&self, req: &CompletionRequest) -> Result<serde_json::Value> {
         let mut messages: Vec<serde_json::Value> = Vec::new();
         if !req.system.is_empty() {
             messages.push(serde_json::json!({ "role": "system", "content": req.system }));
@@ -171,8 +168,8 @@ impl OpenAiCompatibleProvider {
         if !tools.is_empty() {
             body["tools"] = serde_json::json!(tools);
         }
-        if !req.reasoning_effort.is_empty() && req.reasoning_effort != "none" {
-            body["reasoning_effort"] = serde_json::json!(req.reasoning_effort);
+        if let Some(level) = parse_effort(&req.reasoning_effort)? {
+            body["reasoning_effort"] = serde_json::json!(openai_effort(level));
         }
         if let Some(max) = req.max_tokens {
             body["max_tokens"] = serde_json::json!(max);
@@ -188,52 +185,43 @@ impl OpenAiCompatibleProvider {
         if let Some(key) = &self.prompt_cache_key {
             body["prompt_cache_key"] = serde_json::json!(key);
         }
-        body
+        Ok(body)
     }
 
     /// One HTTP attempt for `POST /chat/completions`; returns the response
     /// on 2xx, `ProviderDetailed` (with status) otherwise.
-    async fn post_once(&self, url: &str, body: &serde_json::Value) -> Result<reqwest::Response> {
-        let send = self
+    async fn post_once(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+    ) -> std::result::Result<reqwest::Response, ProviderHttpError> {
+        let client = self
             .client
-            .post(url)
-            .bearer_auth(&self.cfg.api_key)
-            .json(body)
-            .send();
+            .clone_client()
+            .map_err(|e| ProviderHttpError::new(None, e.to_string()))?;
+        let send = client.post(url).bearer_auth(&self.cfg.api_key).json(body).send();
         let resp = match self.cfg.retry.request_timeout {
             Some(timeout) => match tokio::time::timeout(timeout, send).await {
                 Ok(r) => r,
                 Err(_) => {
-                    return Err(PrimeCortexError::ProviderDetailed {
-                        status: None,
-                        message: format!("request timed out after {timeout:?}"),
-                    });
+                    return Err(ProviderHttpError::new(
+                        None,
+                        format!("request timed out after {timeout:?}"),
+                    ));
                 }
             },
             None => send.await,
         }
-        .map_err(|e| PrimeCortexError::ProviderDetailed {
+        .map_err(|e| ProviderHttpError {
             status: e.status().map(|s| s.as_u16()),
             message: format!("request failed: {e}"),
+            retry_after: None,
         })?;
         if resp.status().is_success() {
             Ok(resp)
         } else {
-            Err(status_error(resp).await)
+            Err(status_error_internal(resp, "provider").await)
         }
-    }
-}
-
-/// Map a non-2xx response to `ProviderDetailed` (status + body excerpt).
-async fn status_error(resp: reqwest::Response) -> PrimeCortexError {
-    let status: StatusCode = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    PrimeCortexError::ProviderDetailed {
-        status: Some(status.as_u16()),
-        message: format!(
-            "provider returned {status}: {}",
-            text.chars().take(300).collect::<String>()
-        ),
     }
 }
 
@@ -436,15 +424,17 @@ impl PendingDone {
 /// duplicate terminal/usage chunks from double-counting).
 #[derive(Debug, Default)]
 struct ChunkParserState {
-    assembling: HashMap<i64, (String, String, String)>,
+    // BTreeMap (D20): tool calls drain in deterministic index
+    // order, never HashMap iteration order.
+    assembling: BTreeMap<i64, (String, String, String)>,
     pending_done: Option<PendingDone>,
     done_emitted: bool,
 }
 
 impl ChunkParserState {
     fn drain_tool_calls(&mut self) -> Vec<Result<ProviderEvent>> {
-        self.assembling
-            .drain()
+        std::mem::take(&mut self.assembling)
+            .into_iter()
             .map(|(_, (id, name, args))| {
                 Ok(ProviderEvent::ToolCall(ToolCallRequest {
                     id,
@@ -560,10 +550,19 @@ fn parse_chunk(payload: &str, state: &mut ChunkParserState) -> Vec<Result<Provid
         return Vec::new();
     };
     let mut events = Vec::new();
+    // D11: read BOTH `reasoning_content` (DeepSeek-style) and
+    // `reasoning` (OpenRouter-style); content on either key is
+    // thinking, never dropped.
     if let Some(reasoning) = choice
         .pointer("/delta/reasoning_content")
         .and_then(|x| x.as_str())
-        && !reasoning.is_empty()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            choice
+                .pointer("/delta/reasoning")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+        })
     {
         events.push(Ok(ProviderEvent::ThinkingDelta(reasoning.to_owned())));
     }
@@ -582,11 +581,15 @@ fn parse_chunk(payload: &str, state: &mut ChunkParserState) -> Vec<Result<Provid
                 .assembling
                 .entry(idx)
                 .or_insert_with(|| (String::new(), String::new(), String::new()));
+            // id/name are SET, not appended (D20): repeated
+            // fragments carrying the full id/name must not glue
+            // copies together. Arguments are the only fragment
+            // stream that appends.
             if let Some(id) = call.pointer("/id").and_then(|x| x.as_str()) {
-                entry.0.push_str(id);
+                entry.0 = id.to_owned();
             }
             if let Some(name) = call.pointer("/function/name").and_then(|x| x.as_str()) {
-                entry.1.push_str(name);
+                entry.1 = name.to_owned();
             }
             if let Some(args) = call.pointer("/function/arguments").and_then(|x| x.as_str()) {
                 entry.2.push_str(args);
@@ -614,63 +617,42 @@ fn parse_models(body: &serde_json::Value) -> Vec<ModelInfo> {
         .collect()
 }
 
-type ByteStreamItem = std::result::Result<bytes::Bytes, reqwest::Error>;
-
-type SseState = (
-    Pin<Box<dyn Stream<Item = ByteStreamItem> + Send>>,
-    String,
-    ChunkParserState,
-    std::collections::VecDeque<Result<ProviderEvent>>,
-);
-
+/// Event stream over the shared byte-buffered SSE parser (D3):
+/// CRLF frames, split multi-byte characters and multi-line data
+/// all behave exactly as on every other wire. `parse_chunk`
+/// keeps the deferred-`Done` semantics; EOF flushes it.
 fn sse_stream(
-    byte_stream: impl Stream<Item = ByteStreamItem> + Send + 'static,
+    byte_stream: impl Stream<Item = std::result::Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
+    idle: std::time::Duration,
 ) -> Pin<Box<dyn Stream<Item = Result<ProviderEvent>> + Send>> {
+    let frames = sse_frames(with_idle_timeout(byte_stream, idle));
     Box::pin(stream::unfold(
         (
-            Box::pin(byte_stream) as Pin<Box<dyn Stream<Item = ByteStreamItem> + Send>>,
-            String::new(),
+            frames,
             ChunkParserState::default(),
-            std::collections::VecDeque::new(),
+            std::collections::VecDeque::<Result<ProviderEvent>>::new(),
         ),
-        |(mut inner, mut buffer, mut parser, mut pending): SseState| async move {
+        |(mut inner, mut parser, mut pending)| async move {
             loop {
                 if let Some(ev) = pending.pop_front() {
-                    return Some((ev, (inner, buffer, parser, pending)));
-                }
-                if let Some(pos) = buffer.find("\n\n") {
-                    let frame = buffer[..pos].to_owned();
-                    buffer.drain(..pos + 2);
-                    for line in frame.lines() {
-                        if let Some(data) = line.strip_prefix("data:") {
-                            pending.extend(parse_chunk(data.trim(), &mut parser));
-                        }
-                    }
-                    continue;
+                    return Some((ev, (inner, parser, pending)));
                 }
                 match inner.next().await {
-                    Some(Ok(bytes)) => {
-                        buffer.push_str(&String::from_utf8_lossy(&bytes));
+                    Some(Ok(frame)) => {
+                        if !frame.data.is_empty() {
+                            pending.extend(parse_chunk(frame.data.trim(), &mut parser));
+                        }
                     }
                     Some(Err(e)) => {
                         return Some((
                             Err(PrimeCortexError::ProviderDetailed {
                                 status: None,
-                                message: format!("stream error: {e}"),
+                                message: e,
                             }),
-                            (inner, buffer, parser, pending),
+                            (inner, parser, pending),
                         ));
                     }
                     None => {
-                        if !buffer.trim().is_empty() {
-                            let rest = std::mem::take(&mut buffer);
-                            for line in rest.lines() {
-                                if let Some(data) = line.strip_prefix("data:") {
-                                    pending.extend(parse_chunk(data.trim(), &mut parser));
-                                }
-                            }
-                            continue;
-                        }
                         if pending.is_empty() {
                             // EOF flush: a stream that ends without
                             // `[DONE]` (or without the usage chunk)
@@ -708,22 +690,25 @@ impl Provider for OpenAiCompatibleProvider {
             "{}/chat/completions",
             self.cfg.base_url.trim_end_matches('/')
         );
-        let body = self.build_body(&req);
-        let resp = retry(&self.cfg.retry, &self.sleeper, &self.jitter, |_attempt| {
+        let body = self.build_body(&req)?;
+        let resp = retry_http(&self.cfg.retry, &self.sleeper, &self.jitter, |_attempt| {
             let body = body.clone();
             let url = url.clone();
             async move { self.post_once(&url, &body).await }
         })
         .await?;
-        Ok(sse_stream(resp.bytes_stream()))
+        Ok(sse_stream(
+            resp.bytes_stream(),
+            self.cfg.retry.idle_timeout,
+        ))
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>> {
         let url = format!("{}/models", self.cfg.base_url.trim_end_matches('/'));
-        let client = self.client.clone();
+        let client = self.client.clone_client()?;
         let api_key = self.cfg.api_key.clone();
         let timeout = self.cfg.retry.request_timeout;
-        let resp = retry(&self.cfg.retry, &self.sleeper, &self.jitter, |_attempt| {
+        let resp = retry_http(&self.cfg.retry, &self.sleeper, &self.jitter, |_attempt| {
             let client = client.clone();
             let api_key = api_key.clone();
             let url = url.clone();
@@ -733,22 +718,23 @@ impl Provider for OpenAiCompatibleProvider {
                     Some(t) => match tokio::time::timeout(t, send).await {
                         Ok(r) => r,
                         Err(_) => {
-                            return Err(PrimeCortexError::ProviderDetailed {
-                                status: None,
-                                message: format!("request timed out after {t:?}"),
-                            });
+                            return Err(ProviderHttpError::new(
+                                None,
+                                format!("request timed out after {t:?}"),
+                            ));
                         }
                     },
                     None => send.await,
                 }
-                .map_err(|e| PrimeCortexError::ProviderDetailed {
+                .map_err(|e| ProviderHttpError {
                     status: e.status().map(|s| s.as_u16()),
                     message: format!("request failed: {e}"),
+                    retry_after: None,
                 })?;
                 if resp.status().is_success() {
                     Ok(resp)
                 } else {
-                    Err(status_error(resp).await)
+                    Err(status_error_internal(resp, "provider").await)
                 }
             }
         })
@@ -841,8 +827,11 @@ mod tests {
             max_tokens: None,
             response_format: None,
         };
-        let body = p.build_body(&req);
+        let body = p.build_body(&req).expect("body");
         assert_eq!(body["stream"], serde_json::json!(true));
+        // D4 regression: effort "max" must NOT reach the wire
+        // verbatim (no `max` value there); it maps to `xhigh`.
+        assert_eq!(body["reasoning_effort"], serde_json::json!("xhigh"));
         assert_eq!(
             body["stream_options"],
             serde_json::json!({ "include_usage": true })
@@ -1017,12 +1006,12 @@ mod tests {
         };
         // Opt-ins off: no fields at all (bit-stable default body).
         p.prompt_cache_key = None;
-        let body = p.build_body(&req);
+        let body = p.build_body(&req).expect("body");
         assert_eq!(body["response_format"], format);
         assert!(body.get("prompt_cache_key").is_none());
         // Cache key on: written verbatim, format untouched.
         p.prompt_cache_key = Some("route-a".to_owned());
-        let body = p.build_body(&req);
+        let body = p.build_body(&req).expect("body");
         assert_eq!(body["response_format"], format);
         assert_eq!(body["prompt_cache_key"], serde_json::json!("route-a"));
         // No format requested: field stays absent.
@@ -1030,7 +1019,7 @@ mod tests {
             response_format: None,
             ..req
         };
-        let body = p.build_body(&bare);
+        let body = p.build_body(&bare).expect("body");
         assert!(body.get("response_format").is_none());
     }
 
@@ -1243,5 +1232,91 @@ mod tests {
         let models = p.list_models().await.expect("models after retry");
         assert_eq!(models[0].id, "m1");
         assert_eq!(*hits.lock().expect("lock"), 2);
+    }
+
+    #[test]
+    fn reasoning_delta_key_is_read_as_thinking() {
+        // D11 regression: OpenRouter sends delta.reasoning (not
+        // reasoning_content); it must surface as ThinkingDelta.
+        let mut state = ChunkParserState::default();
+        let evts = parse_chunk(
+            r#"{"choices":[{"delta":{"reasoning":"think-or"},"finish_reason":null}]}"#,
+            &mut state,
+        );
+        assert!(evts.iter().any(|e| matches!(
+            e,
+            Ok(ProviderEvent::ThinkingDelta(t)) if t == "think-or"
+        )));
+    }
+
+    #[test]
+    fn tool_id_and_name_are_set_not_appended_and_order_is_deterministic() {
+        // D20 regression: repeated id/name fragments must not glue
+        // (`call_1call_1`); BTreeMap drains in index order.
+        let mut state = ChunkParserState::default();
+        for payload in [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_b","function":{"name":"b.tool","arguments":"{}"}}]},"finish_reason":null}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"a.tool","arguments":"{}"}}]},"finish_reason":null}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"a.tool","arguments":""}}]},"finish_reason":null}]}"#,
+        ] {
+            parse_chunk(payload, &mut state);
+        }
+        let evts = parse_chunk("[DONE]", &mut state);
+        let calls: Vec<&ToolCallRequest> = evts
+            .iter()
+            .filter_map(|e| match e {
+                Ok(ProviderEvent::ToolCall(c)) => Some(c),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "call_a", "index order, not arrival order");
+        assert_eq!(calls[0].name, "a.tool", "name set, not appended twice");
+        assert_eq!(calls[1].id, "call_b");
+    }
+
+    #[tokio::test]
+    async fn crlf_frames_and_split_utf8_stream_through_sse_stream() {
+        // D3 regression at this wire: CRLF-separated frames with a
+        // multi-byte character split across byte chunks used to
+        // stall (LF-only split) or corrupt (lossy per-chunk).
+        use futures::StreamExt;
+        let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"ä\"},\"finish_reason\":null}]}\r\n\r\ndata: [DONE]\r\n\r\n";
+        let chunks: Vec<std::result::Result<bytes::Bytes, reqwest::Error>> = payload
+            .as_bytes()
+            .chunks(3)
+            .map(|c| Ok(bytes::Bytes::copy_from_slice(c)))
+            .collect();
+        let mut stream = sse_stream(
+            futures::stream::iter(chunks),
+            StdDuration::from_secs(5),
+        );
+        let mut texts = Vec::new();
+        while let Some(ev) = stream.next().await {
+            if let Ok(ProviderEvent::TextDelta(t)) = ev {
+                texts.push(t);
+            }
+        }
+        assert_eq!(texts, vec!["ä".to_owned()]);
+    }
+
+    #[test]
+    fn unknown_effort_errors_and_debug_redacts_key() {
+        let p = test_provider("http://127.0.0.1:9/v1".to_owned());
+        let req = CompletionRequest {
+            system: String::new(),
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            reasoning_effort: "ludicrous".to_owned(),
+            max_tokens: None,
+            response_format: None,
+        };
+        assert!(p.build_body(&req).is_err(), "unknown effort must error");
+        let secret = "sk-test-secret-999";
+        let cfg = OpenAiCompatibleConfig {
+            api_key: secret.to_owned(),
+            ..OpenAiCompatibleConfig::default()
+        };
+        assert!(!format!("{cfg:?}").contains(secret));
     }
 }
