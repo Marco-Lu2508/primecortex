@@ -704,7 +704,7 @@ pub(crate) fn fresh_temp_dir(prefix: &str) -> Option<PathBuf> {
 /// 12 random bytes as hex: `/dev/urandom` when available, else a
 /// SplitMix64 stream seeded from time/pid/sequence (still
 /// unpredictable enough to defeat pid-recycling reuse).
-fn random_hex() -> String {
+pub(crate) fn random_hex() -> String {
     let mut buf = [0u8; 12];
     if let Ok(mut f) = std::fs::File::open("/dev/urandom")
         && std::io::Read::read_exact(&mut f, &mut buf).is_ok()

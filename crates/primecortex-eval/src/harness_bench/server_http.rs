@@ -5,6 +5,14 @@
 use std::io::{Read as _, Write as _};
 use std::path::Path;
 
+/// Largest accepted request body (PROV-15).
+pub(crate) const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+
+/// Overall head-read deadline (PROV-15): the socket timeout is
+/// re-armed to the REMAINING budget per chunk, so a slow drip
+/// cannot reset the clock forever.
+const HEAD_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Parsed request head: method, path (query stripped), body length.
 pub(crate) struct RequestHead {
     /// HTTP method (uppercase as sent).
@@ -20,7 +28,13 @@ pub(crate) fn read_head(
     buf: &mut [u8],
 ) -> Option<(RequestHead, Vec<u8>)> {
     let mut data: Vec<u8> = Vec::new();
+    let deadline = std::time::Instant::now() + HEAD_READ_DEADLINE;
     loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
         let n = stream.read(buf).ok()?;
         if n == 0 {
             return None;
@@ -77,13 +91,15 @@ pub(crate) fn read_body(
 ) -> Vec<u8> {
     let mut body = buffered;
     let mut buf = [0u8; 8192];
-    while body.len() < content_length {
+    // PROV-15: never buffer past the cap, whatever the header said.
+    let target = content_length.min(MAX_REQUEST_BODY_BYTES);
+    while body.len() < target {
         match stream.read(&mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => body.extend_from_slice(&buf[..n]),
         }
     }
-    body.truncate(content_length);
+    body.truncate(target);
     body
 }
 

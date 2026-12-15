@@ -313,10 +313,11 @@ async fn run_one(
     // never copied into the workspace (T25 add-on): the agent can
     // only reach the page through the fixture-server URL.
     let server = if task.kind == TaskKind::Browser {
-        // Per-run seed drives any declarative POST route's
-        // confirmation code (T30): the same seed flows into the
-        // check-needle substitution below.
-        FixtureServer::start_with(task.site_path.clone(), 0, seed).ok()
+        // PROV-23: per-run RANDOM confirmation code issued by the
+        // server (unknowable without the POST round-trip); the
+        // runner records it below for the scorer. The deterministic
+        // per-seed derivation remains only on the manual parity path.
+        FixtureServer::start_with_random_code(task.site_path.clone(), 0).ok()
     } else {
         None
     };
@@ -442,7 +443,14 @@ async fn run_one(
     // per-seed confirmation-code placeholder in check needles
     // becomes the exact code this run's fixture server issued.
     super::support::restore_pristine(task, &root);
-    let effective_checks = super::support::substitute_seed_code(&task.checks, seed);
+    // PROV-23: substitute the code THIS server issued (random per
+    // run); without a server (non-browser task) falls back to the
+    // deterministic per-seed derivation, which no browser proof
+    // depends on in that case.
+    let effective_checks = match &server {
+        Some(srv) => super::support::substitute_code(&task.checks, srv.confirmation_code()),
+        None => super::support::substitute_seed_code(&task.checks, seed),
+    };
     let results = evaluate_checks(&effective_checks, &root, &trace);
     let passed_checks = results.iter().filter(|r| r.passed).count();
     let total = results.len();

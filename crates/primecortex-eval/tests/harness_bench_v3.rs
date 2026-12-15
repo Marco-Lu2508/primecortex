@@ -451,3 +451,37 @@ async fn learning_track_rows_and_summary() {
     assert!(summary.contains("| persist | 1 |"), "{summary}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn random_code_server_issues_unknowable_code_and_caps_body() {
+    // PROV-23 + PROV-15 regression.
+    let bank = load_bank(&committed_bank()).expect("committed bank loads");
+    let task = bank
+        .tasks
+        .iter()
+        .find(|t| t.id == "browser-form-reserve")
+        .expect("form task");
+    let server = primecortex_eval::FixtureServer::start_with_random_code(
+        task.site_path.clone(),
+        0,
+    )
+    .expect("random-code server");
+    let code = server.confirmation_code().to_owned();
+    assert!(code.starts_with("BNCH"), "code shape: {code}");
+    assert_eq!(code.len(), 12, "BNCH + 8 digits: {code}");
+    assert!(code[4..].chars().all(|c| c.is_ascii_digit()), "{code}");
+    for seed in [0u64, 1, 7, 42] {
+        assert_ne!(
+            code,
+            confirmation_code(seed),
+            "random code must not equal the public seed-{seed} derivation"
+        );
+    }
+    let reserve_url = format!("{}/reserve", server.origin());
+    let ok = http_exchange(&reserve_url, "POST", Some("name=Demo+Visitor&seat=A7"));
+    assert!(ok.contains(&code), "issued code expected in response: {ok}");
+    let big = "x".repeat(2 * 1024 * 1024);
+    let oversize = http_exchange(&reserve_url, "POST", Some(&big));
+    assert!(oversize.contains("413"), "oversize body must 413: {}", &oversize[..oversize.len().min(120)]);
+    server.stop();
+}

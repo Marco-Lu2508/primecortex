@@ -34,12 +34,19 @@ pub(crate) fn evaluate_checks(
 /// server issued for this run).
 pub(crate) fn substitute_seed_code(checks: &[ArtifactCheck], seed: u64) -> Vec<ArtifactCheck> {
     let code = super::routes::confirmation_code(seed);
+    substitute_code(checks, &code)
+}
+
+/// Substitute an explicit issued code (PROV-23: the random code
+/// the fixture server generated for this run) into `__BENCH_CODE__`
+/// check needles.
+pub(crate) fn substitute_code(checks: &[ArtifactCheck], code: &str) -> Vec<ArtifactCheck> {
     checks
         .iter()
         .map(|c| match c {
             ArtifactCheck::FileContains { path, needle } => ArtifactCheck::FileContains {
                 path: path.clone(),
-                needle: needle.replace(super::bank_validate::SEED_CODE_PLACEHOLDER, &code),
+                needle: needle.replace(super::bank_validate::SEED_CODE_PLACEHOLDER, code),
             },
             other => other.clone(),
         })
