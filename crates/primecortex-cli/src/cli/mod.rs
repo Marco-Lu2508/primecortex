@@ -27,6 +27,7 @@ use std::sync::Arc;
 
 pub mod agent_build;
 pub mod flags;
+pub mod flags_strict;
 pub mod provider;
 pub mod usage;
 
