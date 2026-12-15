@@ -20,7 +20,9 @@ Hermes Agent, Prime Agent, Claude Code, Codex and pi can do — and learn better
 - Tests never call real models or the real network: use fake providers,
   local `127.0.0.1` servers and synthetic fixtures only.
 - **Eval-driven learning:** a skill, prompt or memory-promotion change ships
-  only with a measured eval win (see `crates/primecortex-eval`). "Not
+  only with a measured eval win from a recorded eval run (see
+  `crates/primecortex-eval`; contract/fake-provider scenarios measure
+  harness mechanics only and are labelled `contract`). "Not
   supported" is returned as `Unsupported` — never faked.
 - Dependencies: check the latest version on crates.io first, pin deliberately
   with a one-line reason comment in `[workspace.dependencies]`, name it in the

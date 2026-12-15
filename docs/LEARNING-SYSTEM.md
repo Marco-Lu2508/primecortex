@@ -169,7 +169,7 @@ paging budget when explicitly requested (below).
 - **Paging**: `--page-budget N` / `$PRIMECORTEX_PAGE_BUDGET`
   (estimated tokens, > 0). Composes BEFORE compaction folding;
   compaction signatures are unchanged.
-- **Opt-out**: `PRIMECORTEX_LEARNING=0|false|off|no` (case-insensitive)
+- **Opt-in (default off)**: `--learning`, `PRIMECORTEX_LEARNING=1|true|on|yes`, or config `learning = true`; `PRIMECORTEX_LEARNING=0|false|off|no` forces off. Reflection fires only on verified signals and never persists fake/heuristic text.
   disables reflections, playbook, skills injection, ExpeL pooling,
   curation and paging for the invocation.
 - **Eval exception**: `primecortex eval` stays bit-stable by default
@@ -609,8 +609,9 @@ lesson-signature map is built from what this session's
 transcript can still resolve.
 
 Pre-registered split and decision rules (Opus Q4, also in the
-`primecortex_core::agent` module docs): H = 50 for the first
-~400 sessions, then drop to 20. At n = 200, if the repeat-rate
+`primecortex_core::agent` module docs): the default split is now
+0% (holdout is opt-in via `PRIMECORTEX_HOLDOUT_PCT`, T9); when an
+operator enables a split, read it with `primecortex learning report`. At n = 200, if the repeat-rate
 CI includes zero: point estimate ≤ 0 (or new-signature rate up
 by more than 2 points) → learning layer off by default (writes
 and shadow retrieval keep running; stop building on it);

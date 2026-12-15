@@ -28,6 +28,40 @@ fn attach_learning_env_and_wiring_serial() {
         std::env::remove_var("PRIMECORTEX_PAGE_BUDGET");
         std::env::remove_var("PRIMECORTEX_SIDE_MODEL");
     }
+    // T9 opt-in: no env, no flag, no config -> learning OFF.
+    let dir0 = data_dir(&Flags::default());
+    let sessions0 = primecortex_cli::open_session_store(&dir0).expect("sessions0");
+    let mut cfg_off = primecortex_core::AgentConfig::default();
+    attach_learning(
+        &mut cfg_off,
+        &Flags::default(),
+        &sessions0,
+        &dir0,
+        Arc::new(FakeProvider::text_only("ready")),
+    );
+    assert!(cfg_off.reflections.is_none(), "default off: no reflections");
+    assert!(
+        cfg_off.profile_store.is_none(),
+        "default off: no profile store"
+    );
+    assert!(cfg_off.skill_registry.is_none(), "default off: no skills");
+    // --learning flag opts in even with env unset.
+    let mut cfg_flag = primecortex_core::AgentConfig::default();
+    attach_learning(
+        &mut cfg_flag,
+        &Flags {
+            learning: true,
+            ..Flags::default()
+        },
+        &sessions0,
+        &dir0,
+        Arc::new(FakeProvider::text_only("ready")),
+    );
+    assert!(cfg_flag.reflections.is_some(), "--learning flag attaches");
+    let _ = std::fs::remove_dir_all(&dir0);
+    unsafe {
+        std::env::set_var("PRIMECORTEX_LEARNING", "1");
+    }
     let dir = data_dir(&Flags::default());
     let sessions = primecortex_cli::open_session_store(&dir).expect("sessions");
     let memory = primecortex_cli::open_memory_store(&dir).expect("memory");
@@ -240,4 +274,21 @@ fn parse_flags_accepts_profile_forms() {
         ..Flags::default()
     });
     assert_eq!(cfg.profile, HarnessProfile::Minimal);
+}
+
+#[test]
+fn learning_precedence_and_config_key_pure() {
+    // Config key parsing.
+    assert_eq!(learning_from_config_text("learning = true\n"), Some(true));
+    assert_eq!(learning_from_config_text("learning = false\n"), Some(false));
+    assert_eq!(learning_from_config_text("other = 1\n"), None);
+    assert_eq!(learning_from_config_text("learning = \"yes\"\n"), None);
+    assert_eq!(learning_from_config_text("not toml [[["), None);
+    // Precedence: flag > env-off > env-on > config > off.
+    assert!(learning_enabled_from(true, false, true, Some(false)));
+    assert!(!learning_enabled_from(false, true, true, Some(true)));
+    assert!(learning_enabled_from(false, true, false, Some(false)));
+    assert!(learning_enabled_from(false, false, false, Some(true)));
+    assert!(!learning_enabled_from(false, false, false, Some(false)));
+    assert!(!learning_enabled_from(false, false, false, None));
 }

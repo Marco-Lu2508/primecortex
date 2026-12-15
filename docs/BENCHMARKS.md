@@ -11,7 +11,7 @@ model and the same tasks (Blueprint §2.8, §3 Phase 3).
 
 | Measurement | Command / entry point | What it proves |
 | --- | --- | --- |
-| Harness contract (offline) | `primecortex eval` (fake provider, deterministic scenarios in `primecortex-eval`) | Loop correctness, tool use, guardrails. **Not** model quality. |
+| Harness contract (offline) | `primecortex eval` (fake provider, deterministic scenarios in `primecortex-eval`, labelled `contract` in output) | Loop correctness, tool use, guardrails. **Not** model quality. |
 | Cold start | `primecortex_eval::perf::measure_cold_start_median` (binary start → REPL ready; `repl` with EOF stdin) | Startup latency of our own binary. Unit test only asserts sanity (< 30 s); budgets below are targets. |
 | Turn latency (harness overhead) | `primecortex_eval::perf::measure_latency` (fake provider through the real loop) | Loop/stream overhead excluding provider TTFT. |
 | Tokens per scenario | `primecortex_eval::perf::measure_token_scenario` (+ `TurnOutcome::usage`) | Usage accounting path. Fake-provider tokens are nominal (1/1) — live numbers need a live run. |

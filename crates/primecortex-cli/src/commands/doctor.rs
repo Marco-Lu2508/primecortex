@@ -134,6 +134,37 @@ pub(crate) async fn cmd_doctor(args: &[String], online: bool) -> anyhow::Result<
         }
     );
     println!("  data_dir:  {}", dir.display());
+    // Learning mode + holdout arms (T9): opt-in state and persisted
+    // arm counts from the session store (read-side only).
+    println!(
+        "  learning:  {}",
+        if learning_enabled(&flags) {
+            "on (opt-in)"
+        } else {
+            "off (default; --learning / PRIMECORTEX_LEARNING=1 / config learning=true)"
+        }
+    );
+    match open_session_store(&dir) {
+        Ok(sessions) => match sessions.holdout_session_inputs(&std::collections::HashMap::new()) {
+            Ok(inputs) => {
+                let on = inputs
+                    .iter()
+                    .filter(|i| i.arm == Some(primecortex_core::HoldoutArm::On))
+                    .count();
+                let holdout = inputs
+                    .iter()
+                    .filter(|i| i.arm == Some(primecortex_core::HoldoutArm::Holdout))
+                    .count();
+                let unassigned = inputs.iter().filter(|i| i.arm.is_none()).count();
+                println!(
+                    "  holdout:   arms on={on} holdout={holdout} unassigned={unassigned} (default split {}%; PRIMECORTEX_HOLDOUT_PCT overrides)",
+                    primecortex_core::DEFAULT_HOLDOUT_PCT
+                );
+            }
+            Err(e) => println!("  holdout:   unavailable ({e})"),
+        },
+        Err(e) => println!("  holdout:   unavailable ({e})"),
+    }
     println!(
         "  api_key:   {}",
         if key_set {

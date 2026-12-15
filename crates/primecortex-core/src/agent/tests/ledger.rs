@@ -398,7 +398,7 @@ async fn side_provider_takes_reflection_and_profile_reviewer_without_it() {
     };
     let mut history = Vec::new();
     agent
-        .run_turn(&mut history, "Host Side betreibt Stack Side", &ctx)
+        .run_turn(&mut history, "no, Host Side betreibt Stack Side", &ctx)
         .await
         .expect("turn");
     assert!(
@@ -446,7 +446,7 @@ async fn side_provider_takes_reflection_and_profile_reviewer_without_it() {
     };
     let mut history = Vec::new();
     agent
-        .run_turn(&mut history, "Host Side betreibt Stack Side", &ctx)
+        .run_turn(&mut history, "no, Host Side betreibt Stack Side", &ctx)
         .await
         .expect("turn");
     assert!(

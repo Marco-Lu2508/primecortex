@@ -120,7 +120,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn candidate_extracts_evals_and_promotes() {
+    async fn candidate_extracts_pipeline_promotes() {
         let outcome = extract_eval_promote(
             "fix-flaky-tests",
             &good_transcript(),

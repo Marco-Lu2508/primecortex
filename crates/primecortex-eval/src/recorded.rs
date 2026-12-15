@@ -150,10 +150,8 @@ mod tests {
     use super::*;
 
     fn tmpdir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "pcx2-learn-evalruns-{tag}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pcx2-learn-evalruns-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         dir
@@ -163,8 +161,8 @@ mod tests {
     fn record_load_round_trip_and_tamper_detected() {
         let dir = tmpdir("roundtrip");
         let scores = BTreeMap::from([("s1".to_owned(), 0.9_f32), ("s2".to_owned(), 0.8)]);
-        let rec = record_eval_run(&dir, "run-1", 1_700_000_000, "fake-scripted", scores)
-            .expect("record");
+        let rec =
+            record_eval_run(&dir, "run-1", 1_700_000_000, "fake-scripted", scores).expect("record");
         assert!((rec.mean - 0.85).abs() < 1e-6);
         let loaded = load_eval_run(&dir, "run-1").expect("load");
         assert_eq!(loaded.hash, rec.hash);
@@ -175,7 +173,10 @@ mod tests {
         value["scores"]["s1"] = serde_json::json!(0.1);
         value["mean"] = serde_json::json!(0.45);
         std::fs::write(&path, value.to_string()).expect("tamper");
-        assert!(load_eval_run(&dir, "run-1").is_err(), "tampered run rejected");
+        assert!(
+            load_eval_run(&dir, "run-1").is_err(),
+            "tampered run rejected"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

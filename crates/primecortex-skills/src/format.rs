@@ -251,12 +251,12 @@ pub fn render(doc: &SkillDocument) -> String {
             ),
         );
     }
+    put(&mut map, "version", Value::Number(doc.version.into()));
     put(
         &mut map,
-        "version",
-        Value::Number(doc.version.into()),
+        "status",
+        Value::String(status_str(doc.status).into()),
     );
-    put(&mut map, "status", Value::String(status_str(doc.status).into()));
     if doc.unverified {
         put(&mut map, "unverified", Value::Bool(true));
     }
@@ -429,9 +429,7 @@ pub fn parse(text: &str) -> Result<SkillDocument> {
                 .as_u64()
                 .map(|u| u32::try_from(u).unwrap_or(u32::MAX))
                 .ok_or_else(|| {
-                    PrimeCortexError::InvalidInput(format!(
-                        "SKILL.md: bad version {v:?}"
-                    ))
+                    PrimeCortexError::InvalidInput(format!("SKILL.md: bad version {v:?}"))
                 }),
             other => parse_skill_version(&yaml_scalar_string(other)),
         })
@@ -459,14 +457,9 @@ pub fn parse(text: &str) -> Result<SkillDocument> {
     );
     let eval_score = take(&mut meta, "eval_score")
         .map(|v| match &v {
-            serde_yaml_ng::Value::Number(n) => n
-                .as_f64()
-                .map(|f| f as f32)
-                .ok_or_else(|| {
-                    PrimeCortexError::InvalidInput(format!(
-                        "SKILL.md: bad eval_score {v:?}"
-                    ))
-                }),
+            serde_yaml_ng::Value::Number(n) => n.as_f64().map(|f| f as f32).ok_or_else(|| {
+                PrimeCortexError::InvalidInput(format!("SKILL.md: bad eval_score {v:?}"))
+            }),
             other => yaml_scalar_string(other).parse::<f32>().map_err(|_| {
                 PrimeCortexError::InvalidInput(format!(
                     "SKILL.md: bad eval_score {:?}",
@@ -607,8 +600,13 @@ fn reject_duplicate_top_level_keys(fm_lines: &[&str]) -> Result<()> {
             continue;
         }
         let rest = rest.trim();
-        if rest == "|" || rest == ">" || rest.starts_with("|-") || rest.starts_with(">-")
-            || rest.starts_with("|+") || rest.starts_with(">+") {
+        if rest == "|"
+            || rest == ">"
+            || rest.starts_with("|-")
+            || rest.starts_with(">-")
+            || rest.starts_with("|+")
+            || rest.starts_with(">+")
+        {
             in_block = true;
         }
         if seen.iter().any(|k| k == key) {
@@ -720,16 +718,23 @@ mod tests {
         let text = "---\nname: foreign-skill\ndescription: >\n  Multi\n  line\nwhen_to_use:\n  - flaky tests\n  - ci flakes\nmetadata:\n  author: someone\n  tags: [a, b]\nstatus: active\n---\nBody text.\n";
         let doc = parse(text).expect("foreign yaml parses");
         assert_eq!(doc.name, "foreign-skill");
-        assert_eq!(doc.when_to_use, vec!["flaky tests".to_owned(), "ci flakes".to_owned()]);
+        assert_eq!(
+            doc.when_to_use,
+            vec!["flaky tests".to_owned(), "ci flakes".to_owned()]
+        );
         assert!(doc.description.contains("Multi"), "{:?}", doc.description);
         assert_eq!(doc.status, SkillStatus::Active);
-        assert!(doc.unverified, "no eval_score -> active-unverified, not demoted");
+        assert!(
+            doc.unverified,
+            "no eval_score -> active-unverified, not demoted"
+        );
     }
 
     #[test]
     fn unicode_skill_names_are_path_safe() {
         assert!(validate_skill_name("café-日本").is_ok());
-        let doc = parse("---\nname: café-日本\nstatus: active\n---\nBody.\n").expect("unicode name parses");
+        let doc = parse("---\nname: café-日本\nstatus: active\n---\nBody.\n")
+            .expect("unicode name parses");
         assert_eq!(doc.name, "café-日本");
         assert!(parse("---\nname: a/b\n---\nBody.\n").is_err());
     }

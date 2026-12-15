@@ -77,6 +77,10 @@ pub(crate) struct Flags {
     /// MemGPT paging budget in estimated tokens (`--page-budget N`
     /// / `$PRIMECORTEX_PAGE_BUDGET`); `0`/unset = paging off.
     pub(crate) page_budget: Option<usize>,
+    /// Learning opt-in (`--learning`): attaches reflections/profile/
+    /// playbook/skills. Default off (T9); also via
+    /// `PRIMECORTEX_LEARNING=1` or routing-config `learning = true`.
+    pub(crate) learning: bool,
     /// Session id for `goal` subcommands (`--session ID`).
     pub(crate) session: Option<String>,
     /// Latest-checkpoint rollback for `rollback` (`--latest`).
@@ -239,6 +243,7 @@ pub(crate) fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
                 flags.session = args.get(i).cloned();
             }
             "--latest" => flags.latest = true,
+            "--learning" => flags.learning = true,
             "--force" => flags.force = true,
             "--external" => flags.external = true,
             "--probe-only" => flags.probe_only = true,

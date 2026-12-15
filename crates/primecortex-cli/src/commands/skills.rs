@@ -6,14 +6,45 @@ use super::*;
 pub(crate) async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("");
     let rest_all: &[String] = if args.is_empty() { &[] } else { &args[1..] };
-    // `--force` is scoped to `promote` here (audit-high override);
-    // peel it before the shared Flags parser rejects unknown flags.
+    // `--force`, `--force-unverified` and `--run <id>` are scoped to
+    // `promote` here; peel them before the shared Flags parser
+    // rejects unknown flags.
     let force_promote = rest_all.iter().any(|a| a == "--force");
-    let rest_owned: Vec<String> = rest_all
-        .iter()
-        .filter(|a| *a != "--force")
-        .cloned()
-        .collect();
+    let force_unverified = rest_all.iter().any(|a| a == "--force-unverified");
+    let mut eval_run_id: Option<String> = None;
+    let mut rest_owned: Vec<String> = Vec::new();
+    let mut skip_next = false;
+    for a in rest_all {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if a == "--force" || a == "--force-unverified" {
+            continue;
+        }
+        if a == "--run" || a == "--eval-run" {
+            skip_next = true;
+            continue;
+        }
+        if let Some(v) = a
+            .strip_prefix("--run=")
+            .or_else(|| a.strip_prefix("--eval-run="))
+        {
+            eval_run_id = Some(v.to_owned());
+            continue;
+        }
+        rest_owned.push(a.clone());
+    }
+    // Value-taking --run form: recover the id from the raw args.
+    if eval_run_id.is_none() {
+        let mut it = rest_all.iter();
+        while let Some(a) = it.next() {
+            if a == "--run" || a == "--eval-run" {
+                eval_run_id = it.next().cloned();
+                break;
+            }
+        }
+    }
     let rest: &[String] = &rest_owned;
     let flags = parse_flags(rest)?;
     let dir = data_dir(&flags);
@@ -31,10 +62,15 @@ pub(crate) async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
             for name in reg.names() {
                 if let Some(doc) = reg.get(&name) {
                     println!(
-                        "{} [{}] {}",
+                        "{} [{}] {}{}",
                         doc.name,
                         status_label(doc.status),
-                        doc.description
+                        doc.description,
+                        if doc.unverified {
+                            " (active-unverified)"
+                        } else {
+                            ""
+                        }
                     );
                 }
             }
@@ -58,10 +94,14 @@ pub(crate) async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "promote" => {
-            // Usage: skills promote <name> [--eval-score E|--score E]
-            // Promotes a candidate to active when the given score clears
-            // the strict lifecycle threshold (fail-closed, same rule as
-            // primecortex-skills::promote_if_better without an incumbent).
+            // Usage: skills promote <name> --run <eval-run-id> [--force]
+            //   | skills promote <name> --score E --force-unverified [--force]
+            // Verified path: score comes from a recorded eval run
+            // (`primecortex eval` writes `<data>/eval-runs/<id>.json`
+            // with a content hash; tampered records fail promotion).
+            // A manual `--score` alone NEVER promotes verified anymore;
+            // with `--force-unverified` it promotes as active-unverified,
+            // marked in front matter.
             let name = flags
                 .positional
                 .first()
@@ -73,9 +113,34 @@ pub(crate) async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
                 eprintln!("{e}");
                 std::process::exit(2);
             }
-            let score = flags.score.or_else(|| scan_score(rest));
-            let Some(score) = score else {
-                eprintln!("pass --score <0..1> (eval score); promotion is refused without one");
+            // Evidence resolution (T9/E14): recorded run wins; manual
+            // score only behind --force-unverified.
+            let (score, verified_run): (f32, Option<String>) = if let Some(run_id) = &eval_run_id {
+                match primecortex_eval::load_eval_run(&dir, run_id) {
+                    Ok(record) => (record.mean, Some(run_id.clone())),
+                    Err(e) => {
+                        eprintln!("promotion refused: {e}");
+                        eprintln!(
+                            "record a run first (primecortex eval), then promote with --run <id>"
+                        );
+                        std::process::exit(2);
+                    }
+                }
+            } else if let Some(manual) = flags.score.or_else(|| scan_score(rest)) {
+                if !force_unverified {
+                    eprintln!(
+                        "promotion refused: a manual --score is not promotion evidence anymore; \
+                         use --run <eval-run-id> (recorded eval run) or --score E --force-unverified \
+                         to promote as active-unverified"
+                    );
+                    std::process::exit(2);
+                }
+                (manual, None)
+            } else {
+                eprintln!(
+                    "usage: skills promote <name> --run <eval-run-id> [--force] | \
+                     skills promote <name> --score E --force-unverified [--force]"
+                );
                 std::process::exit(2);
             };
             // The claimed score alone is never trusted: it must be a
@@ -135,8 +200,24 @@ pub(crate) async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
             let mut doc = existing.clone();
             doc.status = SkillStatus::Active;
             doc.eval_score = Some(score);
+            match &verified_run {
+                Some(run_id) => {
+                    doc.unverified = false;
+                    doc.extra.insert("eval_run".to_owned(), run_id.clone());
+                }
+                None => {
+                    doc.unverified = true;
+                }
+            }
             reg.save(&root, &doc).map_err(|e| anyhow::anyhow!("{e}"))?;
-            println!("promoted {name} to active (score {score:.2})");
+            match &verified_run {
+                Some(run_id) => {
+                    println!("promoted {name} to active (score {score:.2}, eval run {run_id})")
+                }
+                None => println!(
+                    "promoted {name} to active-unverified (manual score {score:.2}, --force-unverified)"
+                ),
+            }
             Ok(())
         }
         "show" => {
@@ -237,7 +318,7 @@ pub(crate) async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
             println!("id: {}", skill.name);
             println!("path: {}", path.display());
             println!(
-                "promote with: primecortex skills promote {} --score E (eval-gated, >= {:.2})",
+                "promote with: primecortex skills promote {} --run <eval-run-id> (recorded eval run, >= {:.2}); or --score E --force-unverified for unverified",
                 skill.name,
                 primecortex_skills::PROMOTION_THRESHOLD
             );
@@ -427,7 +508,7 @@ pub(crate) async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
         }
         other => {
             eprintln!(
-                "unknown skills subcommand: {other}\nusage: primecortex skills list|catalog|install <name|path>|create <name> \"<desc>\"|remove <name>|select \"<prompt>\"|promote <name> --score E [--force]|show <name>|extract <name> [--text TEXT|--file PATH]|audit [<name>|all] [--context]"
+                "unknown skills subcommand: {other}\nusage: primecortex skills list|catalog|install <name|path>|create <name> \"<desc>\"|remove <name>|select \"<prompt>\"|promote <name> --run <eval-run-id> [--force]|show <name>|extract <name> [--text TEXT|--file PATH]|audit [<name>|all] [--context]"
             );
             std::process::exit(2);
         }

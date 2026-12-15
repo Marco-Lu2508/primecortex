@@ -1,6 +1,7 @@
 //! Agent tests: context_injection.
 
 use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
 
 use primecortex_tools::ToolContext;
 
@@ -128,12 +129,11 @@ async fn soul_and_context_files_reach_the_system_prompt() {
 
 #[tokio::test]
 async fn reflection_from_previous_turn_reaches_next_turn_prompt() {
-    // Turn 1 is a QUIET turn (empty reply): reflection fires only
-    // on real signal now, and a quiet stop is one. Turn 2's worker
-    // prompt (captured) must contain the reflection. The SAME
+    // Turn 1 is a QUIET turn (empty reply) opened by a user
+    // correction (verified signal, T9): reflection fires and
+    // turn 2's worker prompt (captured) must contain it. The SAME
     // agent config carries the store, so this exercises the real
     // production path (attach via AgentConfig in the CLI).
-    use primecortex_provider::fake::FakeProvider;
     let store =
         Arc::new(crate::session_store::SessionStore::in_memory().expect("reflection store"));
     let captured = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -180,9 +180,10 @@ async fn reflection_from_previous_turn_reaches_next_turn_prompt() {
     }
     let cfg = AgentConfig {
         reflections: Some(Arc::clone(&store)),
-        reflector_provider: Some(Arc::new(FakeProvider::text_only(
-            "REFLECT-MARKER: reproduce races before patching.",
-        ))),
+        reflector_provider: Some(Arc::new(CountingProvider {
+            text: "REFLECT-MARKER: reproduce races before patching.".to_owned(),
+            calls: AtomicUsize::new(0),
+        }) as Arc<dyn primecortex_provider::Provider>),
         ..AgentConfig::default()
     };
     let agent = Agent::new(
@@ -199,7 +200,7 @@ async fn reflection_from_previous_turn_reaches_next_turn_prompt() {
     };
     let mut history = Vec::new();
     agent
-        .run_turn(&mut history, "fix the flaky test", &ctx)
+        .run_turn(&mut history, "no, fix the flaky test differently", &ctx)
         .await
         .expect("turn 1");
     // Reflector ran post-turn (fake text persisted).

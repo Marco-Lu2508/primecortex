@@ -133,21 +133,13 @@ pub(super) async fn run_learning_after_turn(
     } else {
         "success"
     };
-    // Reflection ONLY on real signal — a normal clean turn (even a
-    // verified success) makes no Reviewer call. A user correction
-    // opening a NON-costly success turn still downgrades the label
-    // for the reflection text (the user just told us the previous
-    // approach was wrong); a costly success keeps its honest
-    // success classification and is marked by its trigger instead.
+    // Reflection ONLY on verified signal (T9) AND only with a real
+    // reviewer configured: no provider -> no call, nothing persisted
+    // (the previous FakeProvider fallback persisted fake text).
     if crate::reflect::reflection_needed(&signal)
-        && let Some(store) = &reflections_store
+        && let (Some(store), Some(provider_ref)) = (&reflections_store, &reflector_provider)
     {
-        let provider = match &reflector_provider {
-            Some(p) => Arc::clone(p),
-            None => Arc::new(primecortex_provider::fake::FakeProvider::text_only(
-                "review the turn; repeat what worked.",
-            )),
-        };
+        let provider = Arc::clone(provider_ref);
         let reflector = crate::reflect::Reflector::new(provider)
             .with_reasoning_effort(reflector_effort.clone());
         // pc16 write path: a costly-success reflection distils into a

@@ -1519,7 +1519,11 @@ mod tests {
         .expect("write");
         let reg = SkillRegistry::load_dir(&dir).expect("load");
         let doc = reg.get("sneaky").expect("loaded");
-        assert_eq!(doc.status, SkillStatus::Active, "foreign active stays active");
+        assert_eq!(
+            doc.status,
+            SkillStatus::Active,
+            "foreign active stays active"
+        );
         assert!(doc.unverified, "but labelled unverified");
         assert!(
             !reg.select("sneaky helper").is_empty(),
