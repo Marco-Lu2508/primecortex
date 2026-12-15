@@ -46,10 +46,19 @@ fn git_output(root: &Path, args: &[&str]) -> String {
 #[must_use]
 pub fn read_file_preview(root: &Path, rel: &str) -> (String, String, String) {
     let content = match confined_preview_path(root, rel) {
-        Ok(full) => match std::fs::read(&full) {
-            Ok(bytes) => {
-                let slice = &bytes[..bytes.len().min(PREVIEW_MAX_BYTES)];
-                String::from_utf8_lossy(slice).into_owned()
+        Ok(full) => match std::fs::File::open(&full) {
+            // CLI-32: bounded read — at most the preview cap ever
+            // enters memory (never the whole file).
+            Ok(file) => {
+                use std::io::Read as _;
+                let mut bytes = Vec::new();
+                match file
+                    .take(u64::try_from(PREVIEW_MAX_BYTES).unwrap_or(u64::MAX))
+                    .read_to_end(&mut bytes)
+                {
+                    Ok(_) => String::from_utf8_lossy(&bytes).into_owned(),
+                    Err(e) => format!("failed to read {}: {e}", root.join(rel).display()),
+                }
             }
             Err(e) => format!("failed to read {}: {e}", root.join(rel).display()),
         },
@@ -80,7 +89,16 @@ pub fn read_git_diff(root: &Path) -> (String, String) {
 pub fn collect_workspace_files(root: &Path, limit: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
+    // CLI-32: visited canonical dirs (cycle-safe) and never descend
+    // into symlinked directories (names outside the root, unbounded
+    // path growth on link cycles).
+    let mut visited: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     while let Some(dir) = stack.pop() {
+        if let Ok(canon) = std::fs::canonicalize(&dir)
+            && !visited.insert(canon)
+        {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -90,7 +108,23 @@ pub fn collect_workspace_files(root: &Path, limit: usize) -> Vec<String> {
             if matches!(name, ".git" | "target" | "node_modules" | ".venv" | "dist") {
                 continue;
             }
-            if p.is_dir() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                if p.is_dir() {
+                    continue;
+                }
+                if let Ok(rel) = p.strip_prefix(root) {
+                    out.push(rel.to_string_lossy().into_owned());
+                    if out.len() >= limit {
+                        out.sort();
+                        return out;
+                    }
+                }
+                continue;
+            }
+            if file_type.is_dir() {
                 stack.push(p);
             } else if let Ok(rel) = p.strip_prefix(root) {
                 out.push(rel.to_string_lossy().into_owned());
@@ -173,5 +207,29 @@ mod tests {
         assert!(!content.contains("linked secret"), "{content}");
         let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod symlink_collect_tests {
+    use super::collect_workspace_files;
+
+    /// CLI-32: symlinked directories are never descended (no
+    /// outside-root names, no cycle hang).
+    #[test]
+    fn collect_skips_symlinked_dirs_and_cycles() {
+        let base =
+            std::env::temp_dir().join(format!("pc-cli32-{}", uuid::Uuid::new_v4()));
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::fs::write(root.join("real.txt"), "real").expect("real");
+        std::fs::write(outside.join("secret.txt"), "secret").expect("secret");
+        std::os::unix::fs::symlink(&outside, root.join("linkdir")).expect("linkdir");
+        std::os::unix::fs::symlink(&root, root.join("loop")).expect("loop");
+        let files = collect_workspace_files(&root, 100);
+        assert_eq!(files, vec!["real.txt".to_owned()], "files: {files:?}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

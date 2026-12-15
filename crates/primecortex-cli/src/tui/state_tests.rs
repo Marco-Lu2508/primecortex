@@ -878,3 +878,36 @@ fn undo_without_checkpoint_and_while_running_are_system_lines() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// CLI-6: Esc-cancel keeps the turn `running`+`cancelling` until
+/// its TurnDone lands; Enter in between must NOT submit a second
+/// turn (which would run on the taken history and clobber state).
+/// The typed text survives and submits after the turn finishes.
+#[test]
+fn esc_cancel_blocks_resubmit_until_turn_done() {
+    let mut st = TuiState::new();
+    type_str(&mut st, "first");
+    let fx = st.apply_key(Key::Enter);
+    assert!(matches!(fx.first(), Some(Effect::SubmitTurn(_))), "{fx:?}");
+    assert!(st.running);
+    let fx = st.apply_key(Key::Esc);
+    assert!(
+        fx.iter().any(|e| matches!(e, Effect::CancelTurn)),
+        "{fx:?}"
+    );
+    assert!(st.running, "cancelled turn is still stopping");
+    assert!(st.cancelling);
+    type_str(&mut st, "second");
+    let fx = st.apply_key(Key::Enter);
+    assert!(fx.is_empty(), "submit blocked while cancelling: {fx:?}");
+    assert_eq!(st.composer, "second", "typed text is kept");
+    st.apply_event(TurnEvent::TurnFinished {
+        summary: "[cancelled]".to_owned(),
+    });
+    assert!(!st.running && !st.cancelling);
+    let fx = st.apply_key(Key::Enter);
+    assert!(
+        matches!(fx.first(), Some(Effect::SubmitTurn(t)) if t == "second"),
+        "{fx:?}"
+    );
+}
