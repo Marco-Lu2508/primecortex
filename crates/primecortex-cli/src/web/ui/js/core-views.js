@@ -12,7 +12,7 @@ import { loadRoutines } from "./routines.js";
 import { loadRules } from "./rules.js";
 import { loadSchedules } from "./schedules.js";
 import { loadSkills } from "./skills.js";
-import { $, setCurrentView, transcript } from "./state.js";
+import { $, lastSettingsView, lastWorkspaceView, setCurrentView, setLastSettingsView, setLastWorkspaceView, transcript } from "./state.js";
 import { loadSubagentsTree } from "./subagents.js";
 import { loadTeams } from "./teams.js";
 import { loadTerminalSessions, startTerminalPolling, stopTerminalPolling } from "./terminal-ws.js";

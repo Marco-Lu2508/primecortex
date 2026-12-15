@@ -1,7 +1,7 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { connectSplitBrowserWs } from "./split-browser-b.js";
 import { openSplitPane } from "./split-pane.js";
-import { $, activeSplitTab, currentLang, setSplitBrowserId, setSplitNaturalH, setSplitNaturalW, splitBannerHideTimer, splitBrowserId, splitBrowserWs, splitCursorHideTimer, splitNaturalH, splitNaturalW, splitResizeDebounce, splitWsAutoRetryTimer } from "./state.js";
+import { $, activeSplitTab, currentLang, setSplitBannerHideTimer, setSplitBrowserId, setSplitCursorHideTimer, setSplitNaturalH, setSplitNaturalW, setSplitResizeDebounce, setSplitWsAutoRetryTimer, splitBannerHideTimer, splitBrowserId, splitBrowserWs, splitCursorHideTimer, splitNaturalH, splitNaturalW, splitResizeDebounce, splitWsAutoRetryTimer } from "./state.js";
 
 // Animated Agent Mouse Cursor inside Shared Browser
 function activeSplitBrowserSurface() {
@@ -23,9 +23,9 @@ function setSplitAgentBanner(mode, text) {
   t.textContent = text;
   b.classList.add(mode, "visible");
   if (mode === "done") {
-    splitBannerHideTimer = setTimeout(() => {
+    setSplitBannerHideTimer(setTimeout(() => {
       b.classList.remove("visible");
-    }, 6500);
+    }, 6500));
   }
 }
 
@@ -37,7 +37,7 @@ function ensureSplitBrowserStreamConnected(attempt = 0) {
     setSplitBrowserId("shared");
     connectSplitBrowserWs("shared");
   }
-  splitWsAutoRetryTimer = setTimeout(() => ensureSplitBrowserStreamConnected(attempt + 1), 350);
+  setSplitWsAutoRetryTimer(setTimeout(() => ensureSplitBrowserStreamConnected(attempt + 1), 350));
 }
 
 function notifyBrowserAgentState(mode, toolName, args) {
@@ -96,7 +96,7 @@ function showAgentCursor(ev) {
     cur.classList.add("clicking");
   }
   clearTimeout(splitCursorHideTimer);
-  splitCursorHideTimer = setTimeout(() => cur.classList.remove("visible", "moving"), 5000);
+  setSplitCursorHideTimer(setTimeout(() => cur.classList.remove("visible", "moving"), 5000));
 }
 
 function sendSplitBrowserWs(payload) {
@@ -108,7 +108,7 @@ function sendSplitBrowserWs(payload) {
 }
 function scheduleSplitBrowserResize() {
   clearTimeout(splitResizeDebounce);
-  splitResizeDebounce = setTimeout(() => {
+  setSplitResizeDebounce(setTimeout(() => {
     if (!splitBrowserId || activeSplitTab !== "browser") return;
     const stage = $("split-browser-stage");
     if (!stage) return;
@@ -120,7 +120,7 @@ function scheduleSplitBrowserResize() {
       setSplitNaturalH(h);
       sendSplitBrowserWs({ type: "resize", width: w, height: h, dpr });
     }
-  }, 120);
+  }, 120));
 }
 if (typeof ResizeObserver !== "undefined" && $("split-browser-stage")) {
   new ResizeObserver(scheduleSplitBrowserResize).observe($("split-browser-stage"));

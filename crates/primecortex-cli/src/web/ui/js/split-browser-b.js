@@ -1,6 +1,6 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { activeSplitBrowserSurface, scheduleSplitBrowserResize, sendSplitBrowserWs, showAgentCursor } from "./split-browser-a.js";
-import { $, activeSplitTab, getSyncSplitBrowserHook, setSplitBrowserId, setSplitBrowserWs, setSplitCanvasDecoding, setSplitCanvasQueuedBuf, setSplitNaturalH, setSplitNaturalW, splitBrowserId, splitBrowserWs, splitCanvasDecoding, splitCanvasQueuedBuf, splitNaturalH, splitNaturalW } from "./state.js";
+import { $, activeSplitTab, getSyncSplitBrowserHook, setSplitBrowserId, setSplitBrowserLaunching, setSplitBrowserWs, setSplitCanvasDecoding, setSplitCanvasQueuedBuf, setSplitNaturalH, setSplitNaturalW, splitBrowserId, splitBrowserLaunching, splitBrowserWs, splitCanvasDecoding, splitCanvasQueuedBuf, splitNaturalH, splitNaturalW } from "./state.js";
 
 // GPU-accelerated 60-FPS Binary JPEG Screencast renderer (drops stale frames during decode -> zero backlog!)
 function renderSplitBinaryFrame(arrayBuf) {

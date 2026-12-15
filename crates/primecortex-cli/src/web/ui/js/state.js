@@ -80,6 +80,10 @@ export function setInspTab(v) { inspTab = v; }
 export function setCurrentLang(v) { currentLang = v; }
 export function setLastHarnessRev(v) { lastHarnessRev = v; }
 export function setCurrentView(v) { currentView = v; }
+export function setLastWorkspaceView(v) { lastWorkspaceView = v; }
+export function setLastSettingsView(v) { lastSettingsView = v; }
+export function setMpSelectedIdx(v) { mpSelectedIdx = v; }
+export function setSplitBrowserLaunching(v) { splitBrowserLaunching = v; }
 export function setActiveTermId(v) { activeTermId = v; }
 export function setTermWs(v) { termWs = v; }
 export function setTermPollTimer(v) { termPollTimer = v; }
@@ -112,7 +116,7 @@ export function setMcpLastServers(v) { mcpLastServers = v; }
 // Extra setters for the two localStorage-backed filter flags.
 export function setProvOnlyConfigured(v) { provOnlyConfigured = v; }
 export function setModelTierMode(v) { modelTierMode = v; }
-export { $, transcript, providersCache, currentId, sessionsCache, busy, promptEl, picker, openToolCards, activeProviderId, activeModelId, editingAllowedModels, provOnlyConfigured, modelTierMode, userPickedTheme, currentApprovalMode, currentReasoningLevel, activeReasoningLevels, inspTab, currentLang, lastHarnessRev, currentView, activeTermId, termWs, termPollTimer, termHistory, termHistoryIdx, activeBrowserId, browserWs, activeSplitTab, splitBrowserWs, splitBrowserId, splitNaturalW, splitNaturalH, splitCursorHideTimer, splitResizeDebounce, splitBannerHideTimer, splitWsAutoRetryTimer, splitCanvasDecoding, splitCanvasQueuedBuf, pendingAttachments, inboxItemsCache, nativePluginsCache, oauthFamiliesCache, nativePluginFilterCat, canvasArtifactsCache, workspaceFiles, selectedWorkspaceFile, mcpPresetFilter, mcpLastPresets, mcpLastServers };
+export { $, transcript, providersCache, currentId, sessionsCache, busy, promptEl, picker, openToolCards, activeProviderId, activeModelId, editingAllowedModels, provOnlyConfigured, modelTierMode, userPickedTheme, currentApprovalMode, currentReasoningLevel, activeReasoningLevels, inspTab, currentLang, lastHarnessRev, currentView, lastWorkspaceView, lastSettingsView, mpSelectedIdx, splitBrowserLaunching, activeTermId, termWs, termPollTimer, termHistory, termHistoryIdx, activeBrowserId, browserWs, activeSplitTab, splitBrowserWs, splitBrowserId, splitNaturalW, splitNaturalH, splitCursorHideTimer, splitResizeDebounce, splitBannerHideTimer, splitWsAutoRetryTimer, splitCanvasDecoding, splitCanvasQueuedBuf, pendingAttachments, inboxItemsCache, nativePluginsCache, oauthFamiliesCache, nativePluginFilterCat, canvasArtifactsCache, workspaceFiles, selectedWorkspaceFile, mcpPresetFilter, mcpLastPresets, mcpLastServers };
 
 // Hook slots replacing cross-module function rebinding (split-tabs and
 // split-mirror in the monolith reassigned functions declared elsewhere).
