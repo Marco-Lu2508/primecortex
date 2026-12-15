@@ -20,7 +20,7 @@ pub mod write;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, RwLock};
 
 pub use tx::Tx;
@@ -224,6 +224,10 @@ pub struct DbShared {
     /// a layout change without a clear reopens instead of reading
     /// the wrong file).
     pub seg_readers: Mutex<Vec<Option<(String, File)>>>,
+    /// Segment count the reader slots were last ensured for (0 =
+    /// not ensured / just cleared): lets the read path skip the
+    /// reader mutex entirely when slots already cover the state.
+    pub seg_reader_slots: AtomicUsize,
     /// Bytes dropped by recovery during `open` (torn tail or repair).
     pub repaired_bytes: u64,
     /// Commits delayed by the hard-watermark writer throttle.
@@ -538,6 +542,13 @@ impl DbShared {
     /// the unlinked file readable, and on Windows the delete fails
     /// while held open and lands in the trash list instead.
     pub(crate) fn ensure_segment_readers(&self, state: &State) {
+        if self
+            .seg_reader_slots
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == state.segments.len()
+        {
+            return;
+        }
         let mut readers = self.seg_readers.lock().unwrap_or_else(|e| e.into_inner());
         readers.resize_with(state.segments.len(), || None);
         for (idx, meta) in state.segments.iter().enumerate() {
@@ -547,6 +558,18 @@ impl DbShared {
                 *slot = Some((meta.name.clone(), file));
             }
         }
+        self.seg_reader_slots
+            .store(state.segments.len(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Drop all cached segment readers and mark them unensured
+    /// (segment layout changed meaning).
+    pub(crate) fn clear_segment_readers(&self) {
+        let mut readers = self.seg_readers.lock().unwrap_or_else(|e| e.into_inner());
+        readers.clear();
+        drop(readers);
+        self.seg_reader_slots
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether this frame's CRC was already verified by this process.
@@ -672,6 +695,7 @@ impl Db {
             seq_seen_valid: AtomicBool::new(seq_seen.is_some()),
             writer_file: Mutex::new(None),
             seg_readers: Mutex::new(Vec::new()),
+            seg_reader_slots: AtomicUsize::new(0),
             repaired_bytes: outcome.repaired_bytes,
             throttled_commits: AtomicU64::new(0),
             compactions: AtomicU64::new(0),

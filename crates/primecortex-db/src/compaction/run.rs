@@ -101,11 +101,7 @@ pub(crate) fn compact_locked(shared: &DbShared, inner: &mut DbInner) -> Result<(
     inner.manifest = new_manifest;
     shared.cache.clear();
     shared.clear_verified_frames();
-    shared
-        .seg_readers
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
+    shared.clear_segment_readers();
     inner.last_snapshot_size = snap_bytes.len() as u64;
     inner.appended_since_snapshot = 0;
     inner.snapshot_ignored = false;

@@ -296,10 +296,7 @@ fn reload(shared: &DbShared, inner: &mut DbInner, group: &mut GroupInner) -> Res
     inner.maintainer_restore_head = restore_head;
     shared.cache.clear();
     shared.clear_verified_frames();
-    {
-        let mut readers = shared.seg_readers.lock().unwrap_or_else(|e| e.into_inner());
-        readers.clear();
-    }
+    shared.clear_segment_readers();
     shared.ensure_segment_readers(&inner.state);
     group.overlay.clear();
     group.new_tables.clear();
