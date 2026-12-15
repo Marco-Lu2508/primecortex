@@ -153,7 +153,7 @@ impl Tool for ShellRunTool {
             .env_clear()
             // Cancel path: dropping this future (agent cancel) drops
             // the child, and tokio then kills the leader. The
-            // ProcessGroupGuard below additionally SIGKILLs the whole
+            // proc::run_capped guard additionally SIGKILLs the whole
             // group (grandchildren included) on drop.
             .kill_on_drop(true);
         // Shared cargo target is set on the child ONLY when the operator
@@ -166,79 +166,46 @@ impl Tool for ShellRunTool {
         for (key, value) in child_env {
             cmd.env(key, value);
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            // SAFETY (process-group): `pre_exec` only calls `setpgid`,
-            // which is async-signal-safe; no Rust object state is touched.
-            unsafe {
-                cmd.as_std_mut().pre_exec(|| {
-                    if libc_setpgid() != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-        }
-
-        let child = cmd
-            .spawn()
-            .map_err(|e| PrimeCortexError::Tool(format!("shell.run spawn failed: {e}")))?;
-        let pid: Option<i32> = child.id().map(|v| v as i32);
-        // Cancel/Drop guard: if the awaiting future is dropped
-        // (operator cancel), this guard SIGKILLs the child's whole
-        // process group — `kill_on_drop` alone only reaches the
-        // leader, and grandchildren would survive as orphans.
-        let mut group_guard = ProcessGroupGuard(pid);
-
-        let (output, timed_out) = match tokio::time::timeout(
-            Duration::from_secs(timeout_secs),
-            child.wait_with_output(),
+        // Capped concurrent drain (proc::run_capped): process-group
+        // spawn, head+tail byte cap enforced while reading, timeout
+        // kills the whole tree; dropping this future (agent cancel)
+        // trips the internal ProcessGroupGuard + kill_on_drop.
+        let capped = match super::proc::run_capped(
+            cmd,
+            super::proc::CapConfig::new(Duration::from_secs(timeout_secs)),
         )
         .await
         {
-            Ok(Ok(output)) => (output, false),
-            Ok(Err(e)) => {
+            Ok(capped) => capped,
+            Err(super::proc::ProcError::Spawn(e)) => {
+                return Err(PrimeCortexError::Tool(format!(
+                    "shell.run spawn failed: {e}"
+                )));
+            }
+            Err(super::proc::ProcError::Wait(e)) => {
                 return Err(PrimeCortexError::Tool(format!("shell.run failed: {e}")));
             }
-            Err(_elapsed) => {
-                if let Some(pid) = pid {
-                    kill_process_tree(pid);
-                }
-                let content = with_verify_fields(
-                    serde_json::json!({
-                        "command": effective_command,
-                        "cwd": super::path::relative_display(&base, &workdir),
-                        "exit_code": serde_json::Value::Null,
-                        "timed_out": true,
-                        "stdout": "",
-                        "stderr": format!("command timed out after {timeout_secs}s and was killed"),
-                        "truncated": false,
-                    }),
-                    &command,
-                    &plan,
-                );
-                return Ok(ToolOutput::ok(content));
-            }
         };
-        // Child exited and was reaped by wait_with_output: disarm so
-        // the drop guard can never signal a recycled pid.
-        group_guard.0 = None;
 
-        let stdout_text = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stdout_text = String::from_utf8_lossy(&capped.stdout).into_owned();
+        let stderr_text = String::from_utf8_lossy(&capped.stderr).into_owned();
         let (stdout, stdout_cut) = super::shape_stream_output(&stdout_text);
         let (stderr, stderr_cut) = super::shape_stream_output(&stderr_text);
-        let exit_code = output.status.code();
+        let stderr = if capped.timed_out && stderr.is_empty() {
+            format!("command timed out after {timeout_secs}s and was killed")
+        } else {
+            stderr
+        };
+        let exit_code = capped.status.code();
         let content = with_verify_fields(
             serde_json::json!({
                 "command": effective_command,
                 "cwd": super::path::relative_display(&base, &workdir),
                 "exit_code": exit_code,
-                "timed_out": timed_out,
+                "timed_out": capped.timed_out,
                 "stdout": stdout,
                 "stderr": stderr,
-                "truncated": stdout_cut || stderr_cut,
+                "truncated": stdout_cut || stderr_cut || capped.truncated(),
             }),
             &command,
             &plan,
@@ -279,13 +246,32 @@ where
         .filter_map(|(k, v)| {
             let key = k.to_string_lossy().into_owned();
             let value = v.to_string_lossy().into_owned();
-            if is_secret_key(&key) {
+            if is_secret_key(&key) || value_has_credentialed_url(&value) {
                 None
             } else {
                 Some((key, value))
             }
         })
         .collect()
+}
+
+/// Whether a value embeds credentials as `scheme://user:password@host`
+/// (any `://` authority whose userinfo contains a `:` password part).
+/// Passwordless URLs (`https://user@host/…`) are not secret-bearing.
+fn value_has_credentialed_url(value: &str) -> bool {
+    let mut search = 0usize;
+    while let Some(pos) = value[search..].find("://") {
+        let rest = &value[search + pos + 3..];
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..end];
+        if let Some(at) = authority.find('@')
+            && authority[..at].contains(':')
+        {
+            return true;
+        }
+        search += pos + 3;
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -545,26 +531,89 @@ fn is_executable_file(path: &std::path::Path) -> bool {
     path.is_file()
 }
 
-/// Whether an environment variable name looks secret-bearing.
+/// Whether an environment variable name must be scrubbed before a
+/// child inherits the environment. Covers:
+///
+/// - harness-internal prefixes (`PRIMECORTEX_`, `DIRIGENT_`);
+/// - loader/interpreter injection vars (`LD_PRELOAD`,
+///   `LD_LIBRARY_PATH`, `LD_AUDIT`, `DYLD_*`, `BASH_ENV`, `ENV`,
+///   `NODE_OPTIONS`, `PYTHONSTARTUP`, `PYTHONPATH`, `PERL5OPT`,
+///   `RUBYOPT`) — a child-controlled loader/interpreter hook must
+///   never ride along with the scrubbed environment;
+/// - connection-string names: `DATABASE_URL`, `*_DSN`, `PGPASSWORD`,
+///   `MYSQL_PWD`, `REDIS_URL`, `KUBECONFIG`, `SSH_AUTH_SOCK`,
+///   `GOOGLE_APPLICATION_CREDENTIALS`, any `AWS_*`, and
+///   `npm_config_*authtoken`;
+/// - substring needles `PASSWORD` / `PASSWD` / `SECRET` / `TOKEN` /
+///   `CREDENTIAL` / `PRIVATE` anywhere in the name;
+/// - word-bounded needles `KEY` / `AUTH` / `SESSION` (delimited by
+///   `_` or string edges), so `MONKEY` / `TURKEY` / `KEYBOARD_LAYOUT`
+///   stay false positives-free.
+///
+/// Values carrying `scheme://user:password@` URLs are dropped by
+/// [`scrubbed_env_from`] on top of this name check.
 pub fn is_secret_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     if upper.starts_with("PRIMECORTEX_") || upper.starts_with("DIRIGENT_") {
         return true;
     }
-    const NEEDLES: &[&str] = &[
-        "KEY",
-        "TOKEN",
-        "SECRET",
+    // Loader/interpreter injection: exact names plus the DYLD_ family.
+    if upper.starts_with("DYLD_")
+        || matches!(
+            upper.as_str(),
+            "LD_PRELOAD"
+                | "LD_LIBRARY_PATH"
+                | "LD_AUDIT"
+                | "BASH_ENV"
+                | "ENV"
+                | "NODE_OPTIONS"
+                | "PYTHONSTARTUP"
+                | "PYTHONPATH"
+                | "PERL5OPT"
+                | "RUBYOPT"
+        )
+    {
+        return true;
+    }
+    // Explicit connection-string / credential-file names.
+    if matches!(
+        upper.as_str(),
+        "DATABASE_URL"
+            | "PGPASSWORD"
+            | "MYSQL_PWD"
+            | "REDIS_URL"
+            | "KUBECONFIG"
+            | "SSH_AUTH_SOCK"
+            | "GOOGLE_APPLICATION_CREDENTIALS"
+            | "DSN"
+    ) || upper.ends_with("_DSN")
+        || upper.ends_with("DATABASE_URL")
+        || upper.starts_with("AWS_")
+        || (upper.starts_with("NPM_CONFIG_") && upper.contains("AUTHTOKEN"))
+    {
+        return true;
+    }
+    // Substring needles: any occurrence counts (PGPASSWORD, …).
+    const SUBSTRING_NEEDLES: &[&str] = &[
         "PASSWORD",
         "PASSWD",
+        "SECRET",
+        "TOKEN",
         "CREDENTIAL",
         "PRIVATE",
-        "AUTH",
-        "SESSION",
     ];
-    // Guard against false positives like `MONKEY` / `TURKEY`: a needle
-    // only counts when delimited by `_` or at a word boundary.
-    NEEDLES.iter().any(|needle| contains_word(&upper, needle))
+    if SUBSTRING_NEEDLES
+        .iter()
+        .any(|needle| upper.contains(needle))
+    {
+        return true;
+    }
+    // Word-bounded needles: guard against false positives like
+    // `MONKEY` / `TURKEY` / `KEYBOARD_LAYOUT`.
+    const WORD_NEEDLES: &[&str] = &["KEY", "AUTH", "SESSION"];
+    WORD_NEEDLES
+        .iter()
+        .any(|needle| contains_word(&upper, needle))
 }
 
 /// Whether `haystack` contains `needle` bounded by `_` or string edges.
@@ -581,56 +630,6 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
         search = start + 1;
     }
     false
-}
-
-#[cfg(unix)]
-fn libc_setpgid() -> i32 {
-    // Direct syscall wrapper: setpgid(0, 0) puts the child in its own
-    // process group so a timeout kill reaches grandchildren too.
-    unsafe extern "C" {
-        fn setpgid(pid: i32, pgid: i32) -> i32;
-    }
-    // SAFETY: plain FFI call with constant args; no Rust state touched.
-    unsafe { setpgid(0, 0) }
-}
-
-/// Kills the child's process group when dropped (cancel path). The
-/// `pid > 1` guard in [`kill_process_tree`] keeps a missing pid from
-/// ever signalling init/a broadcast (`kill(-1)`).
-#[cfg(unix)]
-struct ProcessGroupGuard(Option<i32>);
-
-#[cfg(unix)]
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        if let Some(pid) = self.0 {
-            kill_process_tree(pid);
-        }
-    }
-}
-
-#[cfg(not(unix))]
-#[allow(dead_code)]
-struct ProcessGroupGuard(Option<i32>);
-
-#[cfg(unix)]
-fn kill_process_tree(pid: i32) {
-    if pid <= 1 {
-        return;
-    }
-    unsafe extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    // SAFETY: FFI kill with constant signal numbers; ESRCH tolerated.
-    unsafe {
-        let _ = kill(-pid, 9);
-        let _ = kill(pid, 9);
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_process_tree(pid: i32) {
-    let _ = pid;
 }
 
 #[cfg(test)]

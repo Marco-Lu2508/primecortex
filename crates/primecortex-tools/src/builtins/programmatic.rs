@@ -35,7 +35,7 @@ use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -49,8 +49,26 @@ const MAX_OUTPUT_CHARS: usize = 30_000;
 const MAX_CODE_BYTES: usize = 256 * 1024;
 /// Max queued `rlm.spawn` requests drained per call (host-side bound).
 const MAX_SPAWNS_PER_CALL: usize = 8;
-
-static COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Max live REPL sessions (python processes) retained at once; a new
+/// session beyond the cap is refused instead of growing without bound.
+pub(crate) const MAX_REPL_SESSIONS: usize = 32;
+/// Idle TTL for a REPL session: a session unused for this long is
+/// killed and forgotten (its variables are lost; the next call
+/// respawns and says so in `restart_note`).
+pub(crate) const REPL_SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+/// Retained stderr tail per REPL session (bytes); older stderr bytes
+/// are dropped while draining, never buffered unboundedly.
+const MAX_REPL_STDERR_BYTES: usize = 64 * 1024;
+/// Max stdout bytes retained per call; further lines are drained and
+/// discarded (counted in the `truncated` flag).
+const MAX_REPL_OUTPUT_BYTES: usize = 1024 * 1024;
+/// Max bytes of one REPL stdout line retained by the reader thread;
+/// excess bytes of an over-long line are discarded while reading.
+const MAX_REPL_LINE_BYTES: usize = 1024 * 1024;
+/// Max harness value size accepted through the REPL CRUD shim (bytes).
+const MAX_HARNESS_VALUE_BYTES: usize = 1024 * 1024;
+/// Max harness key length (slug, see `validate_harness_key`).
+const MAX_HARNESS_KEY_BYTES: usize = 128;
 
 /// Host bridge for real recursive subagent execution from the `programmatic`
 /// Python REPL (Prime Agent RLM parity).
@@ -158,9 +176,12 @@ while True:
     try:
         with contextlib.redirect_stdout(_buf):
             exec(compile(_code, "<programmatic>", "exec"), _g)
-    except Exception:
+    except Exception as _exc:
         traceback.print_exc(file=_buf)
-    _REAL_OUT.write(_buf.getvalue())
+        _REAL_OUT.write(_buf.getvalue())
+        _REAL_OUT.write("__PC_ERROR__:" + str(_exc).replace(chr(10), " ") + "\\n")
+    else:
+        _REAL_OUT.write(_buf.getvalue())
     _REAL_OUT.write(json.dumps({"spawns": rlm.spawns}) + "\n")
     rlm.spawns.clear()
     _REAL_OUT.write("__PC_END_%d__\n" % _n)
@@ -195,8 +216,85 @@ struct ReplSession {
     marker_seq: u64,
     spawn_log: Vec<SpawnRequest>,
     dead: Arc<AtomicBool>,
-    /// Stderr bytes drained by a reader thread (best-effort report).
+    /// Stderr bytes drained by a reader thread (bounded tail report).
     stderr_buf: Arc<Mutex<Vec<u8>>>,
+    /// Last call that used this session (idle-TTL pruning).
+    last_used: Instant,
+}
+
+/// Assemble REPL stdout lines from raw chunks with a per-line byte
+/// cap: excess bytes of an over-long line are discarded while
+/// reading, so one endless line cannot grow host memory.
+struct LineAssembler {
+    buf: Vec<u8>,
+}
+
+impl LineAssembler {
+    fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    /// Feed one chunk, emitting each completed line (newline-free).
+    fn push(&mut self, chunk: &[u8], mut emit: impl FnMut(String)) {
+        for &byte in chunk {
+            if byte == b'\n' {
+                emit(String::from_utf8_lossy(&self.buf).into_owned());
+                self.buf.clear();
+            } else if self.buf.len() < MAX_REPL_LINE_BYTES {
+                self.buf.push(byte);
+            }
+            // else: over-long line — discard bytes until the newline.
+        }
+    }
+
+    /// Emit any trailing partial line at EOF.
+    fn finish(&mut self, mut emit: impl FnMut(String)) {
+        if !self.buf.is_empty() {
+            emit(String::from_utf8_lossy(&self.buf).into_owned());
+            self.buf.clear();
+        }
+    }
+}
+
+/// Append `chunk` to a bounded tail buffer, dropping the oldest
+/// bytes past `cap` (stderr drain stays memory-bounded).
+fn push_bounded_tail(buf: &mut Vec<u8>, chunk: &[u8], cap: usize) {
+    buf.extend_from_slice(chunk);
+    if buf.len() > cap {
+        let excess = buf.len() - cap;
+        buf.drain(..excess);
+    }
+}
+
+/// Explicit REPL error marker (`__PC_ERROR__:<message>` emitted by
+/// the prelude after the traceback): the host exit code comes from
+/// this marker (or a disconnect/timeout), never from whether stderr
+/// happened to be nonempty.
+fn repl_error_message(line: &str) -> Option<&str> {
+    line.trim_end_matches(['\n', '\r'])
+        .strip_prefix("__PC_ERROR__:")
+}
+
+/// Validate a harness key as a slug: 1..=128 bytes of
+/// `[A-Za-z0-9._-]`, not starting with `.`, no `..`, no path
+/// separators. Keys become file paths for prompt notes/skills, so
+/// traversal (`../`, `a/b`) must never reach the filesystem layer.
+fn validate_harness_key(key: &str) -> Result<()> {
+    let valid = !key.is_empty()
+        && key.len() <= MAX_HARNESS_KEY_BYTES
+        && !key.starts_with('.')
+        && !key.contains("..")
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if valid {
+        Ok(())
+    } else {
+        Err(PrimeCortexError::InvalidInput(format!(
+            "programmatic: harness key {key:?} must be a slug of [A-Za-z0-9._-] \
+             (1..={MAX_HARNESS_KEY_BYTES} bytes, no leading '.', no '..', no '/')"
+        )))
+    }
 }
 
 /// Registry of live REPL sessions (one process per agent session).
@@ -242,24 +340,9 @@ fn spawn_repl(python: &PathBuf, workdir: &PathBuf) -> Result<ReplSession> {
     for (k, v) in repl_env(workdir) {
         cmd.env(k, v);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY (process-group): `pre_exec` only calls `setpgid`,
-        // which is async-signal-safe; same pattern as code.exec.
-        unsafe {
-            cmd.pre_exec(|| {
-                unsafe extern "C" {
-                    fn setpgid(pid: i32, pgid: i32) -> i32;
-                }
-                // SAFETY: plain FFI call with constant args.
-                if setpgid(0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
+    // Own process group (proc helper): timeout/restart kills reach
+    // the REPL's children too, not just the python3 leader.
+    super::proc::configure_process_group_std(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| {
         PrimeCortexError::Tool(format!("programmatic: spawn python3 REPL failed: {e}"))
     })?;
@@ -276,21 +359,29 @@ fn spawn_repl(python: &PathBuf, workdir: &PathBuf) -> Result<ReplSession> {
 
     // Reader threads own the pipes: the host never blocks unboundedly
     // on stdout (timeout via recv_timeout) or stderr (drained live).
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    // Both drains are memory-bounded: stdout lines are capped per
+    // line by LineAssembler over a bounded channel, stderr keeps
+    // only a bounded tail.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(256);
     std::thread::spawn(move || {
-        use std::io::BufRead as _;
-        let mut reader = std::io::BufReader::new(stdout);
+        let mut stdout = stdout;
+        let mut chunk = [0u8; 8192];
+        let mut assembler = LineAssembler::new();
         loop {
-            let mut line = String::new();
-            match reader.read_line(&mut line) {
+            match stdout.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    if tx.send(line).is_err() {
-                        break;
-                    }
+                Ok(n) => {
+                    let tx = &tx;
+                    assembler.push(&chunk[..n], |line| {
+                        let _ = tx.send(line);
+                    });
                 }
             }
         }
+        let tx = &tx;
+        assembler.finish(|line| {
+            let _ = tx.send(line);
+        });
     });
     let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let stderr_thread_buf = Arc::clone(&stderr_buf);
@@ -302,7 +393,7 @@ fn spawn_repl(python: &PathBuf, workdir: &PathBuf) -> Result<ReplSession> {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     if let Ok(mut buf) = stderr_thread_buf.lock() {
-                        buf.extend_from_slice(&chunk[..n]);
+                        push_bounded_tail(&mut buf, &chunk[..n], MAX_REPL_STDERR_BYTES);
                     }
                 }
             }
@@ -327,10 +418,14 @@ fn spawn_repl(python: &PathBuf, workdir: &PathBuf) -> Result<ReplSession> {
         spawn_log: Vec::new(),
         dead: Arc::new(AtomicBool::new(false)),
         stderr_buf,
+        last_used: Instant::now(),
     })
 }
 
+/// Kill the REPL process group (not just the python3 leader), then
+/// reap. The group kill is pid-guarded inside `proc::kill_tree`.
 fn kill_child(child: &mut Child) {
+    super::proc::kill_tree(child.id() as i32);
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -466,15 +561,35 @@ impl Tool for BridgedProgrammaticTool {
 
 /// Harness dir for REPL CRUD: the harness lives beside the session
 /// data dir. The tool context only carries `cwd` + `session_id`, so
-/// the REPL harness root resolves via `PRIMECORTEX_DATA_DIR` (or the
-/// default data dir) — the same resolution the CLI uses. The Python
-/// shim never touches the filesystem itself; the Rust host applies
-/// every request (audited) against this dir.
-fn harness_dir_for(_ctx: &ToolContext) -> PathBuf {
-    let base = std::env::var_os("PRIMECORTEX_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("primecortex-harness-default"));
-    base.join("harness")
+/// the data dir resolves explicitly, mirroring the CLI's
+/// `resolve_data_dir` chain: `$PRIMECORTEX_DATA_DIR`, then
+/// `$XDG_DATA_HOME/primecortex`, then `<cwd>/primecortex-data`.
+/// There is deliberately no shared temp-dir fallback (a predictable
+/// world-writable harness root would mix every local user's data).
+/// The Python shim never touches the filesystem itself; the Rust
+/// host applies every request (audited) against this dir.
+fn harness_dir_for(ctx: &ToolContext) -> PathBuf {
+    resolve_harness_data_dir(
+        std::env::var_os("PRIMECORTEX_DATA_DIR"),
+        std::env::var_os("XDG_DATA_HOME"),
+        Path::new(&ctx.cwd),
+    )
+}
+
+/// Pure resolution core for [`harness_dir_for`] (env values injected
+/// for tests). Returns the `<data>/harness` directory.
+fn resolve_harness_data_dir(
+    data_env: Option<std::ffi::OsString>,
+    xdg_home: Option<std::ffi::OsString>,
+    cwd: &Path,
+) -> PathBuf {
+    if let Some(dir) = data_env.filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir).join("harness");
+    }
+    if let Some(base) = xdg_home.filter(|v| !v.is_empty()) {
+        return PathBuf::from(base).join("primecortex").join("harness");
+    }
+    cwd.join("primecortex-data").join("harness")
 }
 
 /// Evaluate `code` in the session's REPL (blocking; runs on the
@@ -494,7 +609,36 @@ fn run_in_repl(
     let session_key = ctx.session_id.as_str();
     let mut restart_note = String::new();
     let session = {
-        let mut sessions = SESSIONS.lock().expect("repl sessions lock");
+        let mut sessions = SESSIONS.lock().map_err(|_| {
+            PrimeCortexError::Tool("programmatic: repl sessions lock poisoned".to_owned())
+        })?;
+        // Prune idle-expired sessions (killed here, under the table
+        // lock; kill_child is bounded group-kill + reap).
+        let expired: Vec<String> = sessions
+            .iter()
+            .filter(|(_, s)| {
+                s.lock()
+                    .map(|g| g.last_used.elapsed() > REPL_SESSION_IDLE_TTL)
+                    .unwrap_or(false)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut expired_self = false;
+        for key in &expired {
+            if key == session_key {
+                expired_self = true;
+            }
+            if let Some(old) = sessions.remove(key)
+                && let Ok(mut s) = old.lock()
+            {
+                kill_child(&mut s.child);
+            }
+        }
+        if expired_self && restart_note.is_empty() {
+            restart_note =
+                "REPL session expired (idle TTL) and was restarted (previous variables lost)"
+                    .to_owned();
+        }
         if restart && let Some(old) = sessions.remove(session_key) {
             if let Ok(mut s) = old.lock() {
                 kill_child(&mut s.child);
@@ -507,6 +651,7 @@ fn run_in_repl(
             if guard.child.try_wait().ok().flatten().is_some() {
                 None
             } else {
+                guard.last_used = Instant::now();
                 Some(Arc::clone(s))
             }
         });
@@ -514,12 +659,14 @@ fn run_in_repl(
             Some(s) => s,
             None => {
                 sessions.remove(session_key);
-                let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-                let workdir = std::env::temp_dir()
-                    .join(format!("primecortex-rlm-{}-{seq}", std::process::id()));
-                std::fs::create_dir_all(&workdir).map_err(|e| {
-                    PrimeCortexError::Tool(format!("programmatic: create workdir: {e}"))
-                })?;
+                if sessions.len() >= MAX_REPL_SESSIONS {
+                    return Err(PrimeCortexError::Tool(format!(
+                        "programmatic: REPL session limit ({MAX_REPL_SESSIONS}) reached; \
+                         restart or finish an existing session first"
+                    )));
+                }
+                let workdir =
+                    super::proc::create_private_temp_dir_mapped("primecortex-rlm", "programmatic")?;
                 let fresh = Arc::new(Mutex::new(spawn_repl(python, &workdir)?));
                 sessions.insert(session_key.to_owned(), Arc::clone(&fresh));
                 if !restart_note.is_empty() {
@@ -531,7 +678,10 @@ fn run_in_repl(
     };
 
     let started = Instant::now();
-    let mut guard = session.lock().expect("repl session lock");
+    let mut guard = session.lock().map_err(|_| {
+        PrimeCortexError::Tool("programmatic: repl session lock poisoned".to_owned())
+    })?;
+    guard.last_used = Instant::now();
     guard.marker_seq += 1;
     let n = guard.marker_seq;
     let end = format!("__PC_END_{n}__");
@@ -557,7 +707,10 @@ fn run_in_repl(
     let data_root: &Path = harness_dir.parent().unwrap_or(harness_dir);
     let harness = LocalHarness::open(data_root)?;
     let mut out_lines: Vec<String> = Vec::new();
+    let mut out_bytes: usize = 0;
+    let mut output_dropped = false;
     let mut err_text = String::new();
+    let mut call_error: Option<String> = None;
     let mut timed_out = false;
     loop {
         let Some(remaining) = timeout
@@ -580,6 +733,12 @@ fn run_in_repl(
                 if trimmed == end {
                     break;
                 }
+                if let Some(message) = repl_error_message(trimmed) {
+                    // Explicit snippet error from the prelude: this
+                    // (not stderr emptiness) drives exit_code below.
+                    call_error = Some(message.trim().to_owned());
+                    continue;
+                }
                 if line.starts_with("{\"spawns\"") {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed)
                         && let Some(arr) = v.get("spawns").and_then(|s| s.as_array())
@@ -592,14 +751,24 @@ fn run_in_repl(
                     }
                     continue;
                 }
-                out_lines.push(trimmed.to_owned());
+                // Bounded retained output: lines past the cap are
+                // drained (protocol stays in sync) but discarded.
+                let line_bytes = trimmed.len() + 1;
+                if out_bytes + line_bytes <= MAX_REPL_OUTPUT_BYTES {
+                    out_bytes += line_bytes;
+                    out_lines.push(trimmed.to_owned());
+                } else {
+                    output_dropped = true;
+                }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 timed_out = true;
                 break;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                err_text = "REPL exited before completing the call".to_owned();
+                if call_error.is_none() {
+                    call_error = Some("REPL exited before completing the call".to_owned());
+                }
                 break;
             }
         }
@@ -609,10 +778,11 @@ fn run_in_repl(
         kill_child(&mut guard.child);
         return Ok(ToolOutput::ok(serde_json::json!({
             "exit_code": serde_json::Value::Null,
+            "error": format!("programmatic call timed out after {}s; REPL session was killed and will respawn on the next call", timeout.as_secs()),
             "timed_out": true,
             "stdout": out_lines.join("\n"),
             "stderr": format!("programmatic call timed out after {}s; REPL session was killed and will respawn on the next call", timeout.as_secs()),
-            "truncated": false,
+            "truncated": output_dropped,
             "isolation": "none",
             "spawns": [],
             "restart_note": restart_note,
@@ -630,11 +800,16 @@ fn run_in_repl(
     let spawns: Vec<SpawnRequest> = std::mem::take(&mut guard.spawn_log);
     drop(guard);
     Ok(ToolOutput::ok(serde_json::json!({
-        "exit_code": if err_text.trim().is_empty() { serde_json::json!(0) } else { serde_json::json!(1) },
+        // Explicit error semantics: exit_code is 1 iff the snippet
+        // raised (prelude __PC_ERROR__ marker) or the REPL died —
+        // stderr bytes alone (warnings, sys.stderr writes) do not
+        // fail the call. The message rides in `error`.
+        "exit_code": if call_error.is_some() { serde_json::json!(1) } else { serde_json::json!(0) },
+        "error": call_error,
         "timed_out": false,
         "stdout": stdout,
         "stderr": stderr,
-        "truncated": stdout_cut || stderr_cut,
+        "truncated": stdout_cut || stderr_cut || output_dropped,
         "isolation": "none",
         "spawns": serde_json::to_value(&spawns).unwrap_or(serde_json::json!([])),
         "restart_note": restart_note,
@@ -854,6 +1029,18 @@ impl LocalHarness {
                     .to_owned(),
             ));
         }
+        // Keys become filesystem paths (prompt notes, skills): slug
+        // validation here is the traversal barrier for every op.
+        if op != "list" {
+            validate_harness_key(key)?;
+        }
+        if matches!(op, "create" | "update") && value.len() > MAX_HARNESS_VALUE_BYTES {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "programmatic: harness value for {kind_tag} key {key:?} is {} bytes, \
+                 over the {MAX_HARNESS_VALUE_BYTES}-byte cap",
+                value.len()
+            )));
+        }
         match op {
             "read" => Ok(self
                 .read_raw(kind_tag, key)?
@@ -1033,3 +1220,116 @@ fn apply_host_request(
 #[cfg(test)]
 #[path = "programmatic_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    fn temp_data_root(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("pc-rlm-sec-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    #[test]
+    fn harness_key_slug_validation_rejects_traversal() {
+        for bad in [
+            "../escape",
+            "a/b",
+            "..",
+            ".hidden",
+            "a\\b",
+            "",
+            "two words",
+            "a/../b",
+        ] {
+            assert!(
+                validate_harness_key(bad).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+        for good in ["rlm-key", "note_1", "v1.2", "ABC"] {
+            assert!(validate_harness_key(good).is_ok(), "{good:?} must pass");
+        }
+    }
+
+    #[test]
+    fn harness_apply_refuses_traversal_key_and_writes_nothing() {
+        let root = temp_data_root("traversal");
+        let harness = LocalHarness::open(&root).expect("open harness");
+        for op in ["create", "read", "update", "delete"] {
+            let err = harness
+                .apply(op, "prompt_notes", "../escape", "pwned")
+                .expect_err("traversal key must be refused");
+            assert!(matches!(err, PrimeCortexError::InvalidInput(_)), "{err:?}");
+        }
+        // Nothing written outside (or inside) the prompts dir.
+        assert!(!root.join("escape.md").exists());
+        assert!(!root.join("harness").join("escape.md").exists());
+        let prompts = root.join("harness").join("prompts");
+        let entries: Vec<_> = std::fs::read_dir(&prompts).expect("prompts dir").collect();
+        assert!(entries.is_empty(), "traversal attempts wrote files");
+        // Legitimate slug keys still round-trip.
+        harness
+            .apply("create", "prompt_notes", "good-note", "hello")
+            .expect("create good key");
+        let read = harness
+            .apply("read", "prompt_notes", "good-note", "")
+            .expect("read good key");
+        assert_eq!(read, "hello");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn harness_data_dir_resolution_has_no_temp_fallback() {
+        let cwd = Path::new("/work/ws");
+        assert_eq!(
+            resolve_harness_data_dir(Some("data-x".into()), None, cwd),
+            Path::new("data-x/harness")
+        );
+        assert_eq!(
+            resolve_harness_data_dir(Some(String::new().into()), Some("xdg-x".into()), cwd),
+            Path::new("xdg-x/primecortex/harness")
+        );
+        assert_eq!(
+            resolve_harness_data_dir(None, None, cwd),
+            Path::new("/work/ws/primecortex-data/harness")
+        );
+    }
+
+    #[test]
+    fn bounded_stderr_tail_keeps_last_bytes() {
+        let mut buf: Vec<u8> = Vec::new();
+        push_bounded_tail(&mut buf, b"0123456789", 6);
+        assert_eq!(buf, b"456789");
+        push_bounded_tail(&mut buf, b"abc", 6);
+        assert_eq!(buf, b"789abc");
+    }
+
+    #[test]
+    fn line_assembler_caps_single_line_and_splits() {
+        let mut assembler = LineAssembler::new();
+        let mut lines: Vec<String> = Vec::new();
+        let big = "x".repeat(MAX_REPL_LINE_BYTES + 16);
+        assembler.push(big.as_bytes(), |line| lines.push(line));
+        assembler.push(b"\nnext\n", |line| lines.push(line));
+        assembler.finish(|line| lines.push(line));
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].len(), MAX_REPL_LINE_BYTES);
+        assert_eq!(lines[1], "next");
+    }
+
+    #[test]
+    fn repl_error_marker_is_explicit() {
+        assert_eq!(
+            repl_error_message("__PC_ERROR__:boom happened"),
+            Some("boom happened")
+        );
+        assert_eq!(repl_error_message("regular output"), None);
+        assert_eq!(repl_error_message("__PC_ERROR__"), None);
+    }
+}

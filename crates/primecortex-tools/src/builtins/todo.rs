@@ -108,7 +108,9 @@ impl Tool for TodoListTool {
         };
 
         if mode == "read" {
-            let guard = TODOS.lock().expect("todo lock");
+            // Poisoned lock: the map is plain data, recovering the
+            // inner value keeps the tool usable instead of panicking.
+            let guard = TODOS.lock().unwrap_or_else(|e| e.into_inner());
             let items = guard.get(&ctx.session_id).cloned().unwrap_or_default();
             return Ok(ToolOutput::ok(summary_json(&items)));
         }
@@ -169,7 +171,8 @@ impl Tool for TodoListTool {
             .get("merge")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let mut guard = TODOS.lock().expect("todo lock");
+        // Poisoned-lock recovery as in the read path above.
+        let mut guard = TODOS.lock().unwrap_or_else(|e| e.into_inner());
         let list = guard.entry(ctx.session_id.clone()).or_default();
         if merge {
             for incoming in parsed {

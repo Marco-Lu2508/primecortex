@@ -34,6 +34,84 @@ fn secret_key_detection_covers_common_shapes_without_monkey_panic() {
     assert!(!is_secret_key("KEYBOARD_LAYOUT"));
 }
 
+#[test]
+fn secret_key_detection_covers_connection_strings_and_aws_prefix() {
+    // Substring needles: no word boundary required.
+    assert!(is_secret_key("DATABASE_URL"));
+    assert!(is_secret_key("PGPASSWORD"));
+    assert!(is_secret_key("MYSQL_PWD"));
+    assert!(is_secret_key("REDIS_URL"));
+    assert!(is_secret_key("MYAPP_DATABASE_URL"));
+    assert!(is_secret_key("SOME_DSN"));
+    assert!(is_secret_key("DSN"));
+    // Explicit names.
+    assert!(is_secret_key("KUBECONFIG"));
+    assert!(is_secret_key("SSH_AUTH_SOCK"));
+    assert!(is_secret_key("GOOGLE_APPLICATION_CREDENTIALS"));
+    assert!(is_secret_key("AWS_REGION"));
+    assert!(is_secret_key("AWS_PROFILE"));
+    assert!(is_secret_key("npm_config_myregistry_authtoken"));
+    // Word-bounded needles stay bounded (false-positive guards).
+    assert!(!is_secret_key("AUTHOR"));
+    assert!(!is_secret_key("SESSIONLESS_FLAG"));
+    assert!(!is_secret_key("KEYNOTE_SLIDES"));
+}
+
+#[test]
+fn secret_key_detection_drops_loader_and_interpreter_injection_vars() {
+    for key in [
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "BASH_ENV",
+        "ENV",
+        "NODE_OPTIONS",
+        "PYTHONSTARTUP",
+        "PYTHONPATH",
+        "PERL5OPT",
+        "RUBYOPT",
+    ] {
+        assert!(is_secret_key(key), "{key} must be scrubbed");
+    }
+    // Unrelated variables survive.
+    assert!(!is_secret_key("HOME"));
+    assert!(!is_secret_key("CARGO_TARGET_DIR"));
+}
+
+#[test]
+fn scrubbed_env_from_drops_credentialed_url_values() {
+    let password = ["p", "w"].concat();
+    let url = format!("postgres://alice:{password}@db.example.invalid:5432/app");
+    let vars = [
+        (
+            std::ffi::OsString::from("MY_ENDPOINT"),
+            std::ffi::OsString::from(url),
+        ),
+        (
+            std::ffi::OsString::from("PLAIN_URL"),
+            std::ffi::OsString::from("https://user@example.invalid/path"),
+        ),
+        (
+            std::ffi::OsString::from("DATABASE_URL"),
+            std::ffi::OsString::from("sqlite:///local.db"),
+        ),
+        (
+            std::ffi::OsString::from("LD_PRELOAD"),
+            std::ffi::OsString::from("/tmp/evil.so"),
+        ),
+    ];
+    let env = scrubbed_env_from(vars);
+    assert!(!env.contains_key("MY_ENDPOINT"), "credentialed URL leaked");
+    assert!(
+        env.contains_key("PLAIN_URL"),
+        "passwordless URL must survive"
+    );
+    assert!(!env.contains_key("DATABASE_URL"));
+    assert!(!env.contains_key("LD_PRELOAD"));
+}
+
 #[tokio::test]
 async fn runs_command_and_reports_exit_code() {
     let dir = temp_cwd("run");
@@ -719,4 +797,116 @@ async fn stub_shared_cargo_target_reaches_child_only_when_opted_in() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// proc::run_capped / HeadTailBuffer regression tests (B7/B14/B17)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn head_tail_buffer_caps_during_reading_and_keeps_head_and_tail() {
+    use crate::builtins::proc::HeadTailBuffer;
+    let mut buf = HeadTailBuffer::new(10);
+    buf.push(b"01234");
+    buf.push(b"56789ABCDEF"); // 16 bytes total, cap 10
+    let (out, truncated, total) = buf.finish();
+    assert_eq!(total, 16);
+    assert!(truncated);
+    assert_eq!(out.len(), 10);
+    // Head = first 5 bytes; tail = last 5 bytes.
+    assert_eq!(&out[..5], b"01234");
+    assert_eq!(&out[5..], b"BCDEF");
+}
+
+#[test]
+fn head_tail_buffer_under_cap_is_byte_identical() {
+    use crate::builtins::proc::HeadTailBuffer;
+    let mut buf = HeadTailBuffer::new(64);
+    buf.push(b"hello ");
+    buf.push(b"world");
+    let (out, truncated, total) = buf.finish();
+    assert_eq!(out, b"hello world");
+    assert!(!truncated);
+    assert_eq!(total, 11);
+}
+
+#[test]
+fn pid_guard_never_signals_init_or_broadcast() {
+    use crate::builtins::proc::pid_is_killable;
+    assert!(!pid_is_killable(0));
+    assert!(!pid_is_killable(1));
+    assert!(!pid_is_killable(-1));
+    assert!(pid_is_killable(2));
+    // kill_tree on unkillable pids must be a no-op (and return).
+    crate::builtins::proc::kill_tree(1);
+    crate::builtins::proc::kill_tree(0);
+}
+
+#[cfg(unix)]
+#[test]
+fn private_temp_dir_is_unique_and_mode_0700() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let a =
+        crate::builtins::proc::create_private_temp_dir("pc-proc-test").expect("create private dir");
+    let b = crate::builtins::proc::create_private_temp_dir("pc-proc-test")
+        .expect("create second private dir");
+    assert_ne!(a, b, "temp dirs must be unique per call");
+    for dir in [&a, &b] {
+        let mode = std::fs::metadata(dir)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "dir {} mode {mode:o}", dir.display());
+    }
+    let _ = std::fs::remove_dir_all(&a);
+    let _ = std::fs::remove_dir_all(&b);
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn run_capped_bounds_memory_on_loud_child() {
+    // ~2 MiB of stdout with a 64 KiB cap: retained bytes stay bounded,
+    // head and tail survive, totals count every byte, exit code kept.
+    let mut cmd = tokio::process::Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg("printf 'HEADMARK'; head -c 2000000 /dev/zero | tr '\\0' 'x'; printf 'TAILMARK'")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let capped = crate::builtins::proc::run_capped(
+        cmd,
+        crate::builtins::proc::CapConfig::with_max_bytes(
+            std::time::Duration::from_secs(10),
+            64 * 1024,
+        ),
+    )
+    .await
+    .expect("run_capped");
+    assert!(capped.success(), "status: {}", capped.status);
+    assert!(!capped.timed_out);
+    assert!(capped.stdout_truncated);
+    assert_eq!(capped.stdout.len(), 64 * 1024);
+    assert!(capped.stdout.starts_with(b"HEADMARK"), "head retained");
+    assert!(capped.stdout.ends_with(b"TAILMARK"), "tail retained");
+    assert_eq!(capped.stdout_total_bytes, 2_000_016);
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn run_capped_timeout_kills_and_returns_partial() {
+    let mut cmd = tokio::process::Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg("printf before-sleep; sleep 30")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let capped = crate::builtins::proc::run_capped(
+        cmd,
+        crate::builtins::proc::CapConfig::new(std::time::Duration::from_secs(1)),
+    )
+    .await
+    .expect("run_capped timeout must report, not hang");
+    assert!(capped.timed_out);
+    assert_eq!(capped.exit_code(), None);
+    assert_eq!(capped.stdout, b"before-sleep");
 }

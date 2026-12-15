@@ -7,10 +7,12 @@
 //! - `remote`: delegates command execution over HTTP `POST /exec` to
 //!   `PRIMECORTEX_SANDBOX_URL` (Modal/Daytona/E2B-style runner).
 
+use super::proc;
 use primecortex_types::{PrimeCortexError, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Env var selecting the shell execution sandbox backend.
@@ -81,15 +83,14 @@ impl SandboxBackend {
                             "sandbox=remote requires {SANDBOX_URL_ENV} to be set"
                         ))
                     })?;
+                let url = url.trim().trim_end_matches('/').to_owned();
+                validate_remote_url(&url)?;
                 let token = std::env::var(SANDBOX_TOKEN_ENV_VAR)
                     .ok()
                     .filter(|v| !v.trim().is_empty())
                     .and_then(|env_name| std::env::var(env_name.trim()).ok())
                     .filter(|t| !t.trim().is_empty());
-                Ok(Self::RemoteHttp {
-                    url: url.trim_end_matches('/').to_owned(),
-                    token,
-                })
+                Ok(Self::RemoteHttp { url, token })
             }
             other => Err(PrimeCortexError::Unsupported(format!(
                 "unknown {SANDBOX_BACKEND_ENV}={other:?}; expected local, docker, or remote"
@@ -98,11 +99,19 @@ impl SandboxBackend {
     }
 
     /// Build the exact `docker run` argv for one command (pure, unit-tested).
+    ///
+    /// `--cidfile <path>` makes docker write the container id to
+    /// `path` once started, so a timeout can `docker kill` the exact
+    /// container (`run_capped` killing the docker client process is
+    /// not enough — `--rm` only removes the container when the
+    /// client exits cleanly and the container actually stops).
     #[must_use]
-    pub fn docker_argv(image: &str, workdir: &Path, command: &str) -> Vec<String> {
+    pub fn docker_argv(image: &str, workdir: &Path, command: &str, cidfile: &Path) -> Vec<String> {
         vec![
             "run".to_owned(),
             "--rm".to_owned(),
+            "--cidfile".to_owned(),
+            cidfile.to_string_lossy().into_owned(),
             "--network=none".to_owned(),
             "--read-only".to_owned(),
             "--tmpfs".to_owned(),
@@ -139,47 +148,126 @@ impl SandboxBackend {
     }
 }
 
+/// Validate a remote sandbox base URL: `https` everywhere, plain
+/// `http` only on loopback (local test/dev runners). Commands and an
+/// optional bearer token are sent to this URL, so a plain-http remote
+/// would expose both on the wire.
+fn validate_remote_url(raw: &str) -> Result<()> {
+    let url = reqwest::Url::parse(raw).map_err(|e| {
+        PrimeCortexError::InvalidInput(format!(
+            "remote sandbox URL {raw:?} is not a valid URL: {e}"
+        ))
+    })?;
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if is_loopback_host(url.host_str()) => Ok(()),
+        "http" => Err(PrimeCortexError::Unsupported(format!(
+            "remote sandbox URL must use https (plain http is only allowed \
+             for loopback runners): {raw}"
+        ))),
+        other => Err(PrimeCortexError::Unsupported(format!(
+            "remote sandbox URL scheme {other:?} is not supported (expected https, \
+             or http on loopback): {raw}"
+        ))),
+    }
+}
+
+/// Whether `host` names the local machine (`localhost`, `127.0.0.1`,
+/// `::1` — `Url::host_str` yields the bracketed IPv6 form).
+fn is_loopback_host(host: Option<&str>) -> bool {
+    matches!(host, Some("localhost" | "127.0.0.1" | "::1" | "[::1]"))
+}
+
+static CIDFILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Unique per-run cidfile path in the temp dir (docker writes the
+/// container id there; a stale file is removed before spawn).
+fn unique_cidfile_path() -> std::path::PathBuf {
+    let seq = CIDFILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    std::env::temp_dir().join(format!(
+        "primecortex-docker-{}-{nanos}-{seq}.cid",
+        std::process::id()
+    ))
+}
+
+/// `docker kill <id>` for the container recorded in `cidfile`
+/// (best-effort, bounded): the timeout cleanup for a container whose
+/// docker client was already killed by `run_capped`.
+async fn docker_kill_cidfile(cidfile: &Path) {
+    let Ok(text) = tokio::fs::read_to_string(cidfile).await else {
+        return;
+    };
+    let id = text.trim();
+    if id.is_empty() {
+        return;
+    }
+    let mut cmd = tokio::process::Command::new("docker");
+    cmd.arg("kill")
+        .arg(id)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _ = tokio::time::timeout(Duration::from_secs(10), cmd.status()).await;
+}
+
 async fn run_docker(
     image: &str,
     workdir: &Path,
     command: &str,
     timeout: Duration,
 ) -> Result<SandboxOutput> {
-    let argv = SandboxBackend::docker_argv(image, workdir, command);
+    let cidfile = unique_cidfile_path();
+    // A stale cidfile from a crashed earlier run must never be
+    // mistaken for this run's container id.
+    let _ = tokio::fs::remove_file(&cidfile).await;
+    let argv = SandboxBackend::docker_argv(image, workdir, command, &cidfile);
     let mut cmd = tokio::process::Command::new("docker");
     cmd.args(&argv)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let child = cmd.spawn().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            PrimeCortexError::Unsupported(
+    let capped = match proc::run_capped(cmd, proc::CapConfig::new(timeout)).await {
+        Ok(capped) => capped,
+        Err(proc::ProcError::Spawn(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            let _ = tokio::fs::remove_file(&cidfile).await;
+            return Err(PrimeCortexError::Unsupported(
                 "docker sandbox backend selected, but `docker` binary is not on PATH".into(),
-            )
-        } else {
-            PrimeCortexError::Tool(format!("docker sandbox spawn failed: {e}"))
+            ));
         }
-    })?;
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(out)) => Ok(SandboxOutput {
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            exit_code: out.status.code(),
-            timed_out: false,
-            backend: format!("docker:{image}"),
-        }),
-        Ok(Err(e)) => Err(PrimeCortexError::Tool(format!(
-            "docker sandbox failed: {e}"
-        ))),
-        Err(_) => Ok(SandboxOutput {
-            stdout: String::new(),
-            stderr: format!("docker sandbox timed out after {}s", timeout.as_secs()),
-            exit_code: None,
-            timed_out: true,
-            backend: format!("docker:{image}"),
-        }),
+        Err(proc::ProcError::Spawn(e)) => {
+            let _ = tokio::fs::remove_file(&cidfile).await;
+            return Err(PrimeCortexError::Tool(format!(
+                "docker sandbox spawn failed: {e}"
+            )));
+        }
+        Err(proc::ProcError::Wait(e)) => {
+            let _ = tokio::fs::remove_file(&cidfile).await;
+            return Err(PrimeCortexError::Tool(format!(
+                "docker sandbox failed: {e}"
+            )));
+        }
+    };
+    if capped.timed_out {
+        // Killing the docker client does not stop its container:
+        // kill the exact container recorded in the cidfile.
+        docker_kill_cidfile(&cidfile).await;
     }
+    let _ = tokio::fs::remove_file(&cidfile).await;
+    Ok(SandboxOutput {
+        stdout: String::from_utf8_lossy(&capped.stdout).into_owned(),
+        stderr: if capped.timed_out {
+            format!("docker sandbox timed out after {}s", timeout.as_secs())
+        } else {
+            String::from_utf8_lossy(&capped.stderr).into_owned()
+        },
+        exit_code: capped.status.code(),
+        timed_out: capped.timed_out,
+        backend: format!("docker:{image}"),
+    })
 }
 
 async fn run_remote_http(
@@ -189,6 +277,10 @@ async fn run_remote_http(
     command: &str,
     timeout: Duration,
 ) -> Result<SandboxOutput> {
+    // Re-validate here too: the enum can be constructed directly,
+    // bypassing from_env, and must never send the bearer over plain
+    // http to a non-loopback host.
+    validate_remote_url(base_url)?;
     let client = reqwest::Client::builder()
         .timeout(timeout + Duration::from_secs(5))
         .build()
@@ -249,11 +341,58 @@ mod tests {
 
     #[test]
     fn docker_argv_enforces_network_none_and_read_only() {
-        let argv = SandboxBackend::docker_argv("alpine:3.20", Path::new("/tmp/ws"), "echo hi");
+        let argv = SandboxBackend::docker_argv(
+            "alpine:3.20",
+            Path::new("/tmp/ws"),
+            "echo hi",
+            Path::new("/tmp/pc-run.cid"),
+        );
         assert!(argv.contains(&"--network=none".to_owned()));
         assert!(argv.contains(&"--read-only".to_owned()));
         assert!(argv.contains(&"/tmp/ws:/workspace:rw".to_owned()));
+        // --cidfile <path> directly after --rm, so a timeout can
+        // docker-kill the exact container.
+        let cid_pos = argv
+            .iter()
+            .position(|a| a == "--cidfile")
+            .expect("cidfile flag");
+        assert_eq!(argv[cid_pos + 1], "/tmp/pc-run.cid");
+        assert_eq!(argv[1], "--rm");
         assert_eq!(argv.last().map(String::as_str), Some("echo hi"));
+    }
+
+    #[test]
+    fn remote_url_requires_https_except_loopback() {
+        assert!(validate_remote_url("https://sandbox.example.com").is_ok());
+        assert!(validate_remote_url("https://sandbox.example.com:8443").is_ok());
+        assert!(validate_remote_url("http://127.0.0.1:9000").is_ok());
+        assert!(validate_remote_url("http://localhost:9000").is_ok());
+        assert!(validate_remote_url("http://[::1]:9000").is_ok());
+        let plain = validate_remote_url("http://sandbox.example.com")
+            .expect_err("plain http to a remote host must be refused");
+        assert!(
+            matches!(plain, PrimeCortexError::Unsupported(_)),
+            "{plain:?}"
+        );
+        assert!(format!("{plain}").contains("https"), "{plain}");
+        assert!(validate_remote_url("ftp://sandbox.example.com").is_err());
+        assert!(validate_remote_url("not a url").is_err());
+        // Lookalike hosts are not loopback.
+        assert!(validate_remote_url("http://localhost.example.com").is_err());
+        assert!(validate_remote_url("http://127.0.0.1.example.com").is_err());
+    }
+
+    #[tokio::test]
+    async fn remote_backend_refuses_plain_http_before_sending() {
+        let backend = SandboxBackend::RemoteHttp {
+            url: "http://sandbox.example.com".to_owned(),
+            token: Some("test-tok".into()),
+        };
+        let err = backend
+            .execute("echo hi", Path::new("/tmp"), Duration::from_secs(5))
+            .await
+            .expect_err("plain http remote must be refused before any request");
+        assert!(matches!(err, PrimeCortexError::Unsupported(_)), "{err:?}");
     }
 
     #[tokio::test]

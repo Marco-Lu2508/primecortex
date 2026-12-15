@@ -25,6 +25,10 @@ use std::time::Duration;
 
 /// Timeout for every `git` invocation.
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Retained-output cap per stream for `git` output (bounded during
+/// reading via `proc::run_capped`; diffs/status/logs are truncated
+/// for display far below this).
+const GIT_MAX_BYTES_PER_STREAM: usize = 4 * 1024 * 1024;
 /// Output cap (characters) for `git.diff` / `git.log` text.
 const MAX_TEXT_CHARS: usize = 30_000;
 /// Default cap on `git.log` entries.
@@ -105,101 +109,32 @@ async fn run_git(cwd: &Path, args: &[String]) -> Result<(i32, String, String)> {
     if let Some(path) = std::env::var_os("PATH") {
         cmd.env("PATH", path);
     }
-    #[cfg(unix)]
+    let capped = match super::proc::run_capped(
+        cmd,
+        super::proc::CapConfig::with_max_bytes(GIT_TIMEOUT, GIT_MAX_BYTES_PER_STREAM),
+    )
+    .await
     {
-        use std::os::unix::process::CommandExt;
-        // SAFETY (process-group): `pre_exec` only calls `setpgid`,
-        // which is async-signal-safe; no Rust object state is touched.
-        unsafe {
-            cmd.as_std_mut().pre_exec(|| {
-                if libc_setpgid() != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
+        Ok(capped) => capped,
+        Err(super::proc::ProcError::Spawn(e)) => {
+            return Err(PrimeCortexError::Tool(format!("failed to spawn git: {e}")));
         }
-    }
-    let child = cmd
-        .spawn()
-        .map_err(|e| PrimeCortexError::Tool(format!("failed to spawn git: {e}")))?;
-    let pid: Option<i32> = child.id().map(|v| v as i32);
-    // Drop guard: cancelling the awaiting future drops this stack,
-    // and the guard SIGKILLs the whole process group (not just the
-    // leader `kill_on_drop` reaches).
-    let mut _guard = ProcessGroupGuard(pid);
-    let wait = child.wait_with_output();
-    let output = match tokio::time::timeout(GIT_TIMEOUT, wait).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(e)) => {
+        Err(super::proc::ProcError::Wait(e)) => {
             return Err(PrimeCortexError::Tool(format!("git failed: {e}")));
         }
-        Err(_elapsed) => {
-            if let Some(pid) = pid {
-                kill_process_tree(pid);
-            }
-            return Err(PrimeCortexError::Tool(format!(
-                "git {:?} timed out after {}s",
-                args.first().map(String::as_str).unwrap_or(""),
-                GIT_TIMEOUT.as_secs()
-            )));
-        }
     };
-    // Child exited and was reaped: disarm so the drop guard can never
-    // signal a recycled pid.
-    _guard.0 = None;
+    if capped.timed_out {
+        return Err(PrimeCortexError::Tool(format!(
+            "git {:?} timed out after {}s",
+            args.first().map(String::as_str).unwrap_or(""),
+            GIT_TIMEOUT.as_secs()
+        )));
+    }
     Ok((
-        output.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
+        capped.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&capped.stdout).into_owned(),
+        String::from_utf8_lossy(&capped.stderr).into_owned(),
     ))
-}
-
-#[cfg(unix)]
-fn libc_setpgid() -> i32 {
-    unsafe extern "C" {
-        fn setpgid(pid: i32, pgid: i32) -> i32;
-    }
-    // SAFETY: plain FFI call with constant args; no Rust state touched.
-    unsafe { setpgid(0, 0) }
-}
-
-/// Kills the child's process group when dropped (cancel path). The
-/// `pid > 1` guard in [`kill_process_tree`] keeps a missing pid from
-/// ever signalling init/a broadcast.
-#[cfg(unix)]
-struct ProcessGroupGuard(Option<i32>);
-
-#[cfg(unix)]
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        if let Some(pid) = self.0 {
-            kill_process_tree(pid);
-        }
-    }
-}
-
-#[cfg(not(unix))]
-#[allow(dead_code)]
-struct ProcessGroupGuard(Option<i32>);
-
-#[cfg(unix)]
-fn kill_process_tree(pid: i32) {
-    if pid <= 1 {
-        return;
-    }
-    unsafe extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    // SAFETY: FFI kill with constant signal numbers; ESRCH tolerated.
-    unsafe {
-        let _ = kill(-pid, 9);
-        let _ = kill(pid, 9);
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_process_tree(pid: i32) {
-    let _ = pid;
 }
 
 /// Workspace root as `PathBuf` plus canonical base for display.

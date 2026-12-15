@@ -44,6 +44,7 @@ pub mod media_suite;
 pub mod native_plugins;
 pub(crate) mod path;
 pub mod plugin_oauth;
+pub mod proc;
 pub mod programmatic;
 pub mod pty_shell;
 pub mod repo_map;
