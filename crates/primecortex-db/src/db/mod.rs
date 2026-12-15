@@ -254,8 +254,11 @@ pub struct Stats {
 }
 
 /// Validate a user table name (system tables use the `__` prefix).
+/// The migration marker table `__migration` is the one reserved name
+/// embedders may write (additive: it was rejected before, existing
+/// names keep their validation).
 pub(crate) fn validate_table_name(name: &str) -> Result<()> {
-    if name.is_empty() || name.starts_with("__") {
+    if name.is_empty() || (name.starts_with("__") && name != "__migration") {
         return Err(Error::InvalidTable(name.to_string()));
     }
     Ok(())

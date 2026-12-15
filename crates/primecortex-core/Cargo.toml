@@ -12,6 +12,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+primecortex-db.workspace = true # CortexDB-backed stores (T11)
 primecortex-types.workspace = true
 primecortex-provider.workspace = true
 primecortex-tools.workspace = true

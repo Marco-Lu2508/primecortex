@@ -123,6 +123,7 @@ impl Db {
                 own_overlay: BTreeMap::new(),
                 ops: Vec::new(),
                 new_tables: Vec::new(),
+                index_maintainer: inner.index_maintainer.clone(),
             };
             let result = f(&mut tx);
             let Tx {
