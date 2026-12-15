@@ -1398,7 +1398,12 @@ mod tests {
         // model's own entities (any script) must survive verbatim
         // (lowercased) into the fact and its entity tags.
         let reply = r#"{"facts":[{"kind":"fact","text":"ユーザーは東京の PrimeCortex プロジェクトで働く","entities":["東京","PrimeCortex","東京"],"importance":7,"supersedes":null}]}"#;
-        let extractor = ProfileExtractor::new(Arc::new(FakeProvider::text_only(reply)));
+        // Recorder (slug != "fake") carries the scripted reply —
+        // the LEARN-14 fake guard must not block the parse path.
+        let extractor = ProfileExtractor::new(Arc::new(RecorderProvider {
+            reply: reply.to_owned(),
+            captured: Arc::new(Mutex::new(Vec::new())),
+        }));
         let existing = vec![ExistingProfileFact::new("id-9", "Alte Notiz")];
         let facts = extractor
             .extract("[user] ユーザーは東京で働く", &existing)
