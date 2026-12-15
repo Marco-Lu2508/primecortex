@@ -1,0 +1,1411 @@
+//! Session-store tests (moved from the pre-split single file).
+
+mod tests {
+    use super::super::*;
+    use primecortex_types::{ContentPart, Role};
+    use primecortex_types::{Message, PrimeCortexError, Session};
+
+    fn session() -> Session {
+        Session::new_draft("fake", "fake-model", "/tmp")
+    }
+
+    fn transcript() -> Vec<Message> {
+        use serde_json::json;
+        vec![
+            Message::user("hello"),
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentPart::Text {
+                        text: "hi there".into(),
+                    },
+                    ContentPart::ToolCall {
+                        id: "c1".into(),
+                        name: "fs.read".into(),
+                        arguments: json!({"path": "a.txt"}),
+                    },
+                    ContentPart::Thinking {
+                        text: "reasoning".into(),
+                    },
+                ],
+            },
+            Message {
+                role: Role::Tool,
+                content: vec![ContentPart::ToolResult {
+                    tool_call_id: "c1".into(),
+                    name: "fs.read".into(),
+                    content: json!({"ok": true}),
+                    is_error: false,
+                }],
+            },
+            Message::user("thanks"),
+        ]
+    }
+
+    #[test]
+    fn roundtrip_preserves_exact_messages() {
+        let store = SessionStore::in_memory().expect("store");
+        let s = session();
+        let msgs = transcript();
+        store.save(&s, &msgs).expect("save");
+        let (loaded, back) = store.load(s.id).expect("load");
+        assert_eq!(loaded.id, s.id);
+        assert_eq!(loaded.provider, "fake");
+        assert_eq!(back, msgs, "message JSON must round-trip exactly");
+    }
+
+    #[test]
+    fn save_replaces_transcript() {
+        let store = SessionStore::in_memory().expect("store");
+        let s = session();
+        store.save(&s, &transcript()).expect("save1");
+        store
+            .save(&s, &[Message::user("only this")])
+            .expect("save2");
+        let (_, back) = store.load(s.id).expect("load");
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].plain_text(), "only this");
+    }
+
+    #[test]
+    fn list_orders_newest_first_and_delete_removes() {
+        let store = SessionStore::in_memory().expect("store");
+        let a = session();
+        let mut b = session();
+        b.updated_at = a.updated_at + 10;
+        store.save(&a, &[]).expect("save a");
+        store.save(&b, &[]).expect("save b");
+        let listed = store.list().expect("list");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, b.id);
+        store.delete(a.id).expect("delete");
+        assert_eq!(store.list().expect("list").len(), 1);
+        assert!(matches!(
+            store.load(a.id),
+            Err(PrimeCortexError::NotFound(_))
+        ));
+        assert!(matches!(
+            store.delete(a.id),
+            Err(PrimeCortexError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn fork_copies_prefix_and_leaves_parent_untouched() {
+        let store = SessionStore::in_memory().expect("store");
+        let s = session();
+        let msgs = transcript();
+        store.save(&s, &msgs).expect("save");
+        let (child, copied) = store.fork(s.id, Some(1)).expect("fork");
+        assert_ne!(child.id, s.id);
+        assert_eq!(copied.len(), 2);
+        assert_eq!(copied, msgs[..2].to_vec());
+        let (_, parent_back) = store.load(s.id).expect("load parent");
+        assert_eq!(parent_back, msgs, "parent must be untouched");
+        let (_, child_back) = store.load(child.id).expect("load child");
+        assert_eq!(child_back, copied);
+        // Fork without index copies everything.
+        let (_, full) = store.fork(s.id, None).expect("fork full");
+        assert_eq!(full.len(), msgs.len());
+        // Index past the end clamps to the full transcript.
+        let (_, clamped) = store.fork(s.id, Some(999)).expect("fork clamp");
+        assert_eq!(clamped.len(), msgs.len());
+    }
+
+    #[test]
+    fn resume_unknown_is_not_found() {
+        let store = SessionStore::in_memory().expect("store");
+        assert!(matches!(
+            store.resume(uuid::Uuid::new_v4()),
+            Err(PrimeCortexError::NotFound(_))
+        ));
+    }
+
+    fn injection_row(
+        session: &str,
+        turn: i64,
+        step: i64,
+        kind: &str,
+        item: &str,
+        chars: i64,
+        included: bool,
+    ) -> TurnInjection {
+        TurnInjection {
+            seq: 0,
+            session_id: session.to_owned(),
+            turn_index: turn,
+            step,
+            kind: kind.to_owned(),
+            item_id: item.to_owned(),
+            chars,
+            provenance: INJECTION_PROVENANCE_STORE.to_owned(),
+            included,
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn turn_injections_roundtrip_filter_and_drop_rows() {
+        let store = SessionStore::in_memory().expect("store");
+        assert!(
+            store.turn_injections("s-unknown").expect("read").is_empty(),
+            "unknown session reads empty, never errors"
+        );
+        assert_eq!(
+            store.record_turn_injections(&[]).expect("empty batch"),
+            0,
+            "empty batch writes nothing"
+        );
+        let rows = vec![
+            injection_row("s-1", 1, 0, "preference", "pref-1", 42, true),
+            injection_row("s-1", 1, 0, "playbook", "pb-1", 30, false),
+            injection_row("s-2", 3, 2, "skill", "deploy", 99, true),
+        ];
+        assert_eq!(store.record_turn_injections(&rows).expect("write"), 3);
+        let back = store.turn_injections("s-1").expect("read s-1");
+        assert_eq!(back.len(), 2, "only the session's own rows: {back:?}");
+        assert_eq!(back[0].item_id, "pref-1");
+        assert!(back[0].included && back[0].chars == 42 && back[0].step == 0);
+        assert_eq!(back[0].provenance, INJECTION_PROVENANCE_STORE);
+        assert!(back[0].seq > 0 && back[0].created_at > 0, "store-assigned");
+        assert!(
+            !back[1].included && back[1].kind == "playbook",
+            "budget-dropped row round-trips as not included: {back:?}"
+        );
+        assert_eq!(store.turn_injections("s-2").expect("read s-2").len(), 1);
+        // Validation: empty ids and negative coordinates are refused
+        // before anything is written.
+        let mut bad = injection_row("s-1", 1, 0, "skill", "", 1, true);
+        assert!(store.record_turn_injections(&[bad.clone()]).is_err());
+        bad.item_id = "x".to_owned();
+        bad.step = -1;
+        assert!(store.record_turn_injections(&[bad]).is_err());
+        assert_eq!(
+            store.turn_injections("s-1").expect("reread").len(),
+            2,
+            "rejected batches wrote nothing"
+        );
+    }
+
+    #[test]
+    fn turn_injections_persist_across_reopen_and_delete_cleans() {
+        let dir = std::env::temp_dir().join(format!(
+            "pc-inject-test-{}-{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let s = session();
+        let sid = s.id.to_string();
+        {
+            let store = SessionStore::open(&dir).expect("open");
+            store.save(&s, &transcript()).expect("save");
+            let rows = vec![
+                injection_row(&sid, 1, 0, "recall", "mem-1", 17, true),
+                injection_row(&sid, 1, 1, "recall", "mem-1", 17, true),
+            ];
+            assert_eq!(store.record_turn_injections(&rows).expect("write"), 2);
+        }
+        {
+            let store = SessionStore::open(&dir).expect("reopen");
+            let back = store.turn_injections(&sid).expect("read after reopen");
+            assert_eq!(back.len(), 2, "per-call rows survive reopen: {back:?}");
+            assert_eq!((back[0].step, back[1].step), (0, 1));
+            assert!(back.iter().all(|r| r.item_id == "mem-1" && r.included));
+            store.delete(s.id).expect("delete");
+            assert!(
+                store
+                    .turn_injections(&sid)
+                    .expect("read after delete")
+                    .is_empty(),
+                "delete removes the session's injection rows"
+            );
+        }
+        {
+            let _ = std::fs::remove_file(&dir);
+            let _ = std::fs::remove_dir_all(format!("{}.cdb", dir.display()));
+        }
+    }
+
+    #[test]
+    fn persists_across_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "pc-session-test-{}-{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let s = session();
+        let msgs = transcript();
+        {
+            let store = SessionStore::open(&dir).expect("open");
+            store.save(&s, &msgs).expect("save");
+        }
+        {
+            let store = SessionStore::open(&dir).expect("reopen");
+            let (_, back) = store.load(s.id).expect("load");
+            assert_eq!(back, msgs);
+        }
+        {
+            let _ = std::fs::remove_file(&dir);
+            let _ = std::fs::remove_dir_all(format!("{}.cdb", dir.display()));
+        }
+    }
+
+    #[test]
+    fn wire_id_index_roundtrip_and_empty_session() {
+        let store = SessionStore::in_memory().expect("store");
+        // Unknown wire id -> Ok(None), not an error.
+        assert!(store.find_by_wire_id("nope").expect("lookup").is_none());
+
+        // Empty marker session (session/new before any prompt).
+        let template = session();
+        let created = store
+            .ensure_wire_session("pc-empty", &template)
+            .expect("ensure");
+        let (back, msgs) = store
+            .find_by_wire_id("pc-empty")
+            .expect("lookup")
+            .expect("mapped");
+        assert_eq!(back.id, created.id);
+        assert!(msgs.is_empty(), "empty session has no transcript yet");
+
+        // Idempotent: second ensure returns the same row, no truncation.
+        store.save(&created, &[Message::user("hi")]).expect("save");
+        let again = store
+            .ensure_wire_session("pc-empty", &session())
+            .expect("ensure again");
+        assert_eq!(again.id, created.id);
+        let (_, msgs) = store.load(created.id).expect("load");
+        assert_eq!(msgs.len(), 1, "ensure must never truncate history");
+
+        // set_wire_id re-points the mapping (persist_turn path).
+        let other = session();
+        store.save(&other, &[]).expect("save other");
+        store.set_wire_id("pc-empty", other.id).expect("repoint");
+        let (back, _) = store
+            .find_by_wire_id("pc-empty")
+            .expect("lookup")
+            .expect("mapped");
+        assert_eq!(back.id, other.id);
+    }
+
+    #[test]
+    fn legacy_sqlite_file_is_backed_up_and_starts_fresh() {
+        // Legacy SQLite bytes at the store path: open must back the
+        // file up to `<path>.pre-cortexdb.bak` and start fresh cleanly
+        // (never misread, never error).
+        let dir = std::env::temp_dir().join(format!(
+            "pc-session-legacy-{}-{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let legacy_bytes = b"SQLite format 3\0legacy-bytes-here";
+        std::fs::write(&dir, legacy_bytes).expect("write legacy");
+        let store = SessionStore::open(&dir).expect("open fresh after backup");
+        assert!(
+            store
+                .find_by_wire_id("pc-legacy")
+                .expect("lookup")
+                .is_none(),
+            "legacy rows are not migrated into the pure-Rust store"
+        );
+        let bak = std::path::PathBuf::from(format!("{}.pre-cortexdb.bak", dir.display()));
+        assert!(bak.exists(), "legacy file backed up to {bak:?}");
+        assert_eq!(
+            std::fs::read(&bak).expect("read bak"),
+            legacy_bytes.to_vec()
+        );
+        // And the fresh store persists normally afterwards.
+        let s = session();
+        store.save(&s, &[Message::user("hi")]).expect("save");
+        assert_eq!(store.load(s.id).expect("load").1.len(), 1);
+        {
+            let _ = std::fs::remove_file(&dir);
+            let _ = std::fs::remove_dir_all(format!("{}.cdb", dir.display()));
+        }
+        let _ = std::fs::remove_file(&bak);
+    }
+}
+
+#[cfg(test)]
+mod goal_tests {
+    use super::super::*;
+    use primecortex_types::{Message, PrimeCortexError, Role, Session};
+
+    fn goal_session() -> Session {
+        Session::new_draft("fake", "fake-model", "/tmp")
+    }
+
+    #[test]
+    fn goal_persists_show_and_clear() {
+        let store = SessionStore::in_memory().expect("store");
+        let s = goal_session();
+        store.save(&s, &[Message::user("hi")]).expect("save");
+        assert_eq!(store.goal_of(s.id).expect("goal").as_deref(), None);
+        store
+            .set_goal(s.id, Some("ship the release checklist".to_owned()))
+            .expect("set goal");
+        assert_eq!(
+            store.goal_of(s.id).expect("goal").as_deref(),
+            Some("ship the release checklist")
+        );
+        let (loaded, _) = store.load(s.id).expect("load");
+        assert_eq!(loaded.goal.as_deref(), Some("ship the release checklist"));
+        store.set_goal(s.id, None).expect("clear");
+        assert_eq!(store.goal_of(s.id).expect("goal"), None);
+        // Unknown session is a loud NotFound, never a silent create.
+        assert!(
+            store
+                .set_goal(uuid::Uuid::new_v4(), Some("x".to_owned()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn goal_survives_reopen_and_fork_copies_it() {
+        let dir = std::env::temp_dir().join(format!("pc-goal-test-{}.db", std::process::id()));
+        let s = goal_session();
+        {
+            let store = SessionStore::open(&dir).expect("open");
+            store.save(&s, &[Message::user("hi")]).expect("save");
+            store
+                .set_goal(s.id, Some("durable goal".to_owned()))
+                .expect("set goal");
+            let (child, _) = store.fork(s.id, None).expect("fork");
+            assert_eq!(child.goal.as_deref(), Some("durable goal"));
+        }
+        {
+            let store = SessionStore::open(&dir).expect("reopen");
+            assert_eq!(
+                store.goal_of(s.id).expect("goal").as_deref(),
+                Some("durable goal")
+            );
+        }
+        {
+            let _ = std::fs::remove_file(&dir);
+            let _ = std::fs::remove_dir_all(format!("{}.cdb", dir.display()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod fts_tests {
+    use super::super::*;
+    use primecortex_types::ContentPart;
+    use primecortex_types::{Message, PrimeCortexError, Role, Session};
+
+    fn titled(title: &str) -> Session {
+        let mut s = Session::new_draft("fake", "fake-model", "/tmp");
+        s.title = Some(title.to_owned());
+        s
+    }
+
+    fn assistant(text: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentPart::Text {
+                text: text.to_owned(),
+            }],
+        }
+    }
+
+    #[test]
+    fn search_finds_second_session_with_highlight_role_filter_and_safe_query() {
+        let store = SessionStore::in_memory().expect("store");
+        let a = titled("alpha");
+        let b = titled("beta");
+        store
+            .save(
+                &a,
+                &[
+                    Message::user("plain opening"),
+                    assistant("the lantern is lit"),
+                ],
+            )
+            .expect("save a");
+        store
+            .save(
+                &b,
+                &[
+                    Message::user("follow the zenith lantern"),
+                    assistant("zenith noted"),
+                ],
+            )
+            .expect("save b");
+
+        // The zenith hits live in the second session only.
+        let hits = store.search_messages("zenith", 10, None).expect("search");
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|h| h.session_id == b.id));
+        assert!(hits.iter().all(|h| h.title.as_deref() == Some("beta")));
+        let user_hit = hits
+            .iter()
+            .find(|h| h.role == Role::User)
+            .expect("user hit");
+        assert_eq!(user_hit.message_id, 0);
+        assert!(
+            user_hit.snippet.contains("[zenith]"),
+            "snippet must carry highlight markers, got: {}",
+            user_hit.snippet
+        );
+        assert!(user_hit.updated_at >= b.updated_at);
+        assert!(hits.iter().any(|h| h.role == Role::Assistant));
+
+        // Role filter narrows to exactly one role.
+        let only_user = store
+            .search_messages("zenith", 10, Some(&[Role::User]))
+            .expect("search user");
+        assert_eq!(only_user.len(), 1);
+        assert_eq!(only_user[0].role, Role::User);
+        let only_asst = store
+            .search_messages("lantern", 10, Some(&[Role::Assistant]))
+            .expect("search assistant");
+        assert_eq!(only_asst.len(), 1);
+        assert_eq!(only_asst[0].session_id, a.id);
+        assert_eq!(only_asst[0].message_id, 1);
+
+        // Effectively-empty queries and limit 0 yield nothing.
+        assert!(
+            store
+                .search_messages("", 10, None)
+                .expect("empty query")
+                .is_empty()
+        );
+        assert!(
+            store
+                .search_messages("   ", 10, None)
+                .expect("blank query")
+                .is_empty()
+        );
+        assert!(
+            store
+                .search_messages("zenith", 0, None)
+                .expect("zero limit")
+                .is_empty()
+        );
+
+        // FTS5-shaped injection input stays literal quoted terms: no
+        // error, no bare-operator semantics.
+        let inj = store
+            .search_messages("\" OR session_id:*", 10, None)
+            .expect("injection-shaped query must not error");
+        assert!(inj.iter().all(|h| !h.snippet.is_empty()));
+    }
+
+    #[test]
+    fn fts_rows_follow_transcript_replace_and_delete() {
+        let store = SessionStore::in_memory().expect("store");
+        let s = titled("replaceable");
+        store
+            .save(&s, &[Message::user("quixotic first draft")])
+            .expect("save1");
+        assert_eq!(
+            store
+                .search_messages("quixotic", 10, None)
+                .expect("s1")
+                .len(),
+            1
+        );
+        // Transcript replace: old terms die, new terms index at seq 0.
+        store
+            .save(&s, &[Message::user("replaced entirely")])
+            .expect("save2");
+        assert!(
+            store
+                .search_messages("quixotic", 10, None)
+                .expect("s2")
+                .is_empty()
+        );
+        let hits = store.search_messages("replaced", 10, None).expect("s3");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message_id, 0);
+        // Delete removes the session's FTS rows too.
+        store.delete(s.id).expect("delete");
+        assert!(
+            store
+                .search_messages("replaced", 10, None)
+                .expect("s4")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn search_survives_reopen_without_a_separate_index() {
+        // The pure-Rust store derives search hits directly from the
+        // stored transcripts, so there is no separate index a disk
+        // edit could desync: after dropping the store and reopening
+        // the file, hits are found again (and a second reopen is
+        // equally stable — no duplication, no loss).
+        let dir = std::env::temp_dir().join(format!(
+            "pc-fts-backfill-{}-{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let s = titled("backfill");
+        {
+            let store = SessionStore::open(&dir).expect("open");
+            store
+                .save(&s, &[Message::user("backfillme please")])
+                .expect("save");
+            assert_eq!(
+                store
+                    .search_messages("backfillme", 10, None)
+                    .expect("search before reopen")
+                    .len(),
+                1
+            );
+        }
+        {
+            let store = SessionStore::open(&dir).expect("reopen");
+            let hits = store
+                .search_messages("backfillme", 10, None)
+                .expect("search after reopen");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].session_id, s.id);
+        }
+        {
+            let store = SessionStore::open(&dir).expect("second reopen");
+            assert_eq!(
+                store
+                    .search_messages("backfillme", 10, None)
+                    .expect("search again")
+                    .len(),
+                1
+            );
+        }
+        {
+            let _ = std::fs::remove_file(&dir);
+            let _ = std::fs::remove_dir_all(format!("{}.cdb", dir.display()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod ledger_tests {
+    use super::super::*;
+    use primecortex_types::{Message, PrimeCortexError, Role, Session};
+
+    fn ledger_session() -> Session {
+        Session::new_draft("fake", "fake-model", "/tmp")
+    }
+
+    fn begin(
+        store: &SessionStore,
+        s: &Session,
+        turn: i64,
+        idx: i64,
+        tool: &str,
+    ) -> (LedgerEntry, bool) {
+        let key = format!("{}:{turn}:{idx}", s.id);
+        let args = ledger_text_hash(&format!(r#"{{"path":"{tool}-{idx}"}}"#));
+        store
+            .ledger_begin(&s.id.to_string(), turn, &key, tool, &args)
+            .expect("ledger_begin")
+    }
+
+    #[test]
+    fn chain_begin_complete_verify_ok_and_pending_visible() {
+        let store = SessionStore::in_memory().expect("store");
+        let s = ledger_session();
+        store.save(&s, &[Message::user("hi")]).expect("save");
+
+        // Empty chain verifies clean.
+        let report = store.ledger_verify(s.id).expect("verify empty");
+        assert!(report.chain_ok && report.checked == 0 && report.pending_seqs.is_empty());
+
+        let (e1, created) = begin(&store, &s, 1, 0, "fs.write");
+        assert!(created);
+        assert_eq!(e1.status, TOOL_EFFECT_PENDING);
+        assert_eq!(e1.prev_hash, LEDGER_GENESIS_HASH);
+        assert_eq!(e1.hash.len(), 64);
+        assert!(e1.hash.chars().all(|c| c.is_ascii_hexdigit()));
+
+        // Kill-9 simulation: writer dies after pending, before complete.
+        // Chain is intact but the entry must surface as pending.
+        let report = store.ledger_verify(s.id).expect("verify pending");
+        assert!(report.chain_ok, "pending does not break the chain");
+        assert_eq!(report.checked, 1);
+        assert_eq!(report.pending_seqs, vec![e1.seq]);
+
+        let done = store
+            .ledger_complete(
+                &e1.effect_key,
+                TOOL_EFFECT_COMPLETED,
+                &ledger_text_hash("ok-1"),
+            )
+            .expect("complete 1");
+        assert_ne!(done.hash, e1.hash, "finalization recomputes the hash");
+
+        let (e2, created) = begin(&store, &s, 1, 1, "fs.edit");
+        assert!(created);
+        assert_eq!(e2.prev_hash, done.hash, "chain links to finalized hash");
+        store
+            .ledger_complete(
+                &e2.effect_key,
+                TOOL_EFFECT_FAILED,
+                &ledger_text_hash("boom"),
+            )
+            .expect("complete 2");
+
+        let entries = store.ledger_entries(s.id, 10).expect("entries");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].seq, e1.seq);
+        assert_eq!(entries[1].prev_hash, entries[0].hash);
+        assert_eq!(entries[1].status, TOOL_EFFECT_FAILED);
+        assert!(entries[1].result_hash.is_some());
+
+        let report = store.ledger_verify(s.id).expect("verify final");
+        assert!(report.chain_ok && report.broken_seq.is_none());
+        assert!(report.pending_seqs.is_empty());
+
+        // Limit semantics: 0 = empty, cap keeps chain order.
+        assert!(store.ledger_entries(s.id, 0).expect("entries 0").is_empty());
+        assert_eq!(store.ledger_entries(s.id, 1).expect("entries 1").len(), 1);
+    }
+
+    #[test]
+    fn duplicate_begin_is_idempotent_refusal_and_complete_conflicts() {
+        let store = SessionStore::in_memory().expect("store");
+        let s = ledger_session();
+        store.save(&s, &[]).expect("save");
+        let (e1, created) = begin(&store, &s, 1, 0, "fs.write");
+        assert!(created);
+        // Retry regenerating the same deterministic key: existing row
+        // returned, nothing written (caller refuses re-execution).
+        let (again, created) = begin(&store, &s, 1, 0, "fs.write");
+        assert!(!created);
+        assert_eq!(again.seq, e1.seq);
+        assert_eq!(again.hash, e1.hash);
+        assert_eq!(
+            store.ledger_entries(s.id, 10).expect("entries").len(),
+            1,
+            "duplicate begin must not append"
+        );
+
+        let result = ledger_text_hash("ok-1");
+        store
+            .ledger_complete(&e1.effect_key, TOOL_EFFECT_COMPLETED, &result)
+            .expect("complete");
+        // Identical re-finalization is a no-op; a conflicting one errors.
+        let again = store
+            .ledger_complete(&e1.effect_key, TOOL_EFFECT_COMPLETED, &result)
+            .expect("idempotent complete");
+        assert_eq!(again.status, TOOL_EFFECT_COMPLETED);
+        assert!(
+            store
+                .ledger_complete(&e1.effect_key, TOOL_EFFECT_FAILED, &ledger_text_hash("x"))
+                .is_err(),
+            "conflicting finalization must error"
+        );
+        // Unknown key / bad status / bad input are loud errors.
+        assert!(
+            store
+                .ledger_complete("nope:1:0", TOOL_EFFECT_COMPLETED, &result)
+                .is_err()
+        );
+        assert!(
+            store
+                .ledger_complete(&e1.effect_key, "pending", &result)
+                .is_err()
+        );
+        assert!(
+            store
+                .ledger_begin(&s.id.to_string(), 1, "", "fs.write", &result)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn tampered_row_breaks_chain_at_its_seq() {
+        // Tamper with the pure-Rust persisted file on disk: edit one
+        // stored ledger field (tool name) in the JSON payload, then
+        // reopen — ledger_verify must catch it at exactly that seq.
+        let dir = std::env::temp_dir().join(format!(
+            "pc-ledger-tamper-{}-{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let s = ledger_session();
+        let (e1_key, e1_seq);
+        {
+            let store = SessionStore::open(&dir).expect("open");
+            store.save(&s, &[]).expect("save");
+            let (e1, _) = begin(&store, &s, 1, 0, "fs.write");
+            e1_key = e1.effect_key.clone();
+            e1_seq = e1.seq;
+            store
+                .ledger_complete(
+                    &e1.effect_key,
+                    TOOL_EFFECT_COMPLETED,
+                    &ledger_text_hash("ok"),
+                )
+                .expect("complete 1");
+            let (e2, _) = begin(&store, &s, 2, 0, "fs.edit");
+            store
+                .ledger_complete(
+                    &e2.effect_key,
+                    TOOL_EFFECT_COMPLETED,
+                    &ledger_text_hash("ok2"),
+                )
+                .expect("complete 2");
+        }
+        // Disk tamper: flip the first entry's tool name in the db row.
+        {
+            let cdb = std::path::PathBuf::from(format!("{}.cdb", dir.display()));
+            let db = primecortex_db::Db::open(&cdb, primecortex_db::Options::default())
+                .expect("open db for tamper");
+            let key = primecortex_db::Key::new()
+                .u64(u64::try_from(e1_seq).unwrap_or(0))
+                .into_bytes();
+            let bytes = db
+                .get("ledger", &key)
+                .expect("get row")
+                .expect("row present");
+            let mut entry: LedgerEntry = serde_json::from_slice(&bytes).expect("decode row");
+            assert_eq!(
+                entry.effect_key, e1_key,
+                "store db must carry the ledger row"
+            );
+            entry.tool = "evil.tool".to_owned();
+            db.put(
+                "ledger",
+                &key,
+                &serde_json::to_vec(&entry).expect("encode row"),
+            )
+            .expect("write tampered");
+        }
+        let store = SessionStore::open(&dir).expect("reopen tampered");
+        let report = store.ledger_verify(s.id).expect("verify tampered");
+        assert!(!report.chain_ok);
+        assert_eq!(report.broken_seq, Some(e1_seq));
+        {
+            let _ = std::fs::remove_file(&dir);
+            let _ = std::fs::remove_dir_all(format!("{}.cdb", dir.display()));
+        }
+
+        // Status flip pending->completed without hash update also
+        // breaks the chain, at exactly that seq.
+        let store2 = SessionStore::in_memory().expect("store2");
+        let s2 = ledger_session();
+        store2.save(&s2, &[]).expect("save2");
+        let (p1, _) = begin(&store2, &s2, 1, 0, "fs.write");
+        {
+            // Direct db tamper: flip status/result without rehashing.
+            let db = store2.db_handle().clone();
+            let key = primecortex_db::Key::new()
+                .u64(u64::try_from(p1.seq).unwrap_or(0))
+                .into_bytes();
+            let bytes = db
+                .get("ledger", &key)
+                .expect("get row")
+                .expect("row present");
+            let mut entry: LedgerEntry = serde_json::from_slice(&bytes).expect("decode row");
+            entry.status = TOOL_EFFECT_COMPLETED.to_owned();
+            entry.result_hash = Some("forged".to_owned());
+            db.put(
+                "ledger",
+                &key,
+                &serde_json::to_vec(&entry).expect("encode row"),
+            )
+            .expect("write forged");
+        }
+        let report = store2.ledger_verify(s2.id).expect("verify forged");
+        assert!(!report.chain_ok);
+        assert_eq!(report.broken_seq, Some(p1.seq));
+        assert!(
+            report.pending_seqs.is_empty(),
+            "forged row is no longer pending"
+        );
+    }
+    #[test]
+    fn verify_unknown_session_is_not_found_and_delete_retains_ledger() {
+        let store = SessionStore::in_memory().expect("store");
+        assert!(matches!(
+            store.ledger_verify(uuid::Uuid::new_v4()),
+            Err(PrimeCortexError::NotFound(_))
+        ));
+        assert!(matches!(
+            store.ledger_entries(uuid::Uuid::new_v4(), 10),
+            Err(PrimeCortexError::NotFound(_))
+        ));
+        let s = ledger_session();
+        store.save(&s, &[]).expect("save");
+        let (e1, _) = begin(&store, &s, 1, 0, "fs.write");
+        store.delete(s.id).expect("delete");
+        // New semantics: ledger rows are retained for audit, but the
+        // session-scoped reads still fail closed (session is gone).
+        assert!(matches!(
+            store.ledger_entries(s.id, 10),
+            Err(PrimeCortexError::NotFound(_))
+        ));
+        let rows = store
+            .db_handle()
+            .index_scan("ledger", "effect_key", e1.effect_key.as_bytes())
+            .expect("effect index scan");
+        assert_eq!(rows.len(), 1, "session delete retains its ledger rows");
+    }
+
+    #[test]
+    fn ledger_survives_reopen_and_chains_continue() {
+        let dir = std::env::temp_dir().join(format!(
+            "pc-ledger-test-{}-{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let s = ledger_session();
+        {
+            let store = SessionStore::open(&dir).expect("open");
+            store.save(&s, &[Message::user("hi")]).expect("save");
+            let (e1, _) = begin(&store, &s, 1, 0, "fs.write");
+            store
+                .ledger_complete(
+                    &e1.effect_key,
+                    TOOL_EFFECT_COMPLETED,
+                    &ledger_text_hash("ok"),
+                )
+                .expect("complete");
+            // Second entry left pending across the reopen (crash sim).
+            let (_e2, _) = begin(&store, &s, 1, 1, "git.commit");
+        }
+        let store = SessionStore::open(&dir).expect("reopen");
+        let report = store.ledger_verify(s.id).expect("verify after reopen");
+        assert!(report.chain_ok);
+        assert_eq!(report.checked, 2);
+        assert_eq!(report.pending_seqs.len(), 1);
+        let entries = store.ledger_entries(s.id, 10).expect("entries");
+        assert_eq!(entries[1].prev_hash, entries[0].hash);
+        {
+            let _ = std::fs::remove_file(&dir);
+            let _ = std::fs::remove_dir_all(format!("{}.cdb", dir.display()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod persistence_repair_tests {
+    use super::super::*;
+    use crate::reflect::{Reflection, ReflectionTrigger};
+    use primecortex_types::{Message, PrimeCortexError, Role, Session};
+
+    fn repair_session() -> Session {
+        Session::new_draft("fake", "fake-model", "/tmp")
+    }
+
+    // The pure-Rust store has no SQL surface to count through; tests
+    // assert on the observable state instead (empty reads after
+    // delete, gone search hits). These helpers keep that intent:
+    fn reflection_count(store: &SessionStore, sid: &str) -> i64 {
+        store.list_reflections(sid, 200).expect("reflections").len() as i64
+    }
+
+    fn ledger_count(store: &SessionStore, sid: &str) -> i64 {
+        store
+            .db_handle()
+            .index_scan("ledger", "session_id", sid.as_bytes())
+            .expect("ledger scan")
+            .len() as i64
+    }
+
+    #[test]
+    fn save_failure_mid_transaction_leaves_old_transcript_intact() {
+        // Fault injection: an IoHook that fails every write while
+        // armed. The failed save must leave the old transcript fully
+        // intact (the transaction never applies).
+        struct FailWrites(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl primecortex_db::IoHook for FailWrites {
+            fn on_write(
+                &self,
+                _segment: &std::path::Path,
+                _offset: u64,
+                _data: &[u8],
+            ) -> Option<std::io::Result<()>> {
+                if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                    Some(Err(std::io::Error::new(
+                        std::io::ErrorKind::StorageFull,
+                        "injected write failure",
+                    )))
+                } else {
+                    None
+                }
+            }
+        }
+        let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let options = primecortex_db::Options::default()
+            .io_hook(std::sync::Arc::new(FailWrites(armed.clone())));
+        let dir = std::env::temp_dir().join(format!(
+            "pc-save-fail-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let path = dir.join("store.json");
+        let store = SessionStore::open_with_options(&path, options).expect("open");
+        let mut s = repair_session();
+        s.title = Some("v1 title".to_owned());
+        store
+            .save(&s, &[Message::user("stable original")])
+            .expect("save v1");
+        armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut s2 = s.clone();
+        s2.title = Some("v2 title".to_owned());
+        let err = store.save(
+            &s2,
+            &[
+                Message::user("replacement first"),
+                Message::user("boom second"),
+            ],
+        );
+        armed.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(err.is_err(), "broken persist must fail the save: {err:?}");
+        let (loaded, msgs) = store.load(s.id).expect("load after failed save");
+        assert_eq!(loaded.title.as_deref(), Some("v1 title"));
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].plain_text(), "stable original");
+        assert_eq!(
+            store
+                .search_messages("stable", 10, None)
+                .expect("search old")
+                .len(),
+            1
+        );
+        assert!(
+            store
+                .search_messages("boom", 10, None)
+                .expect("search new")
+                .is_empty(),
+            "no part of the failed save may be visible"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_removes_reflections_and_retains_ledger_rows() {
+        let store = SessionStore::in_memory().expect("store");
+        let s = repair_session();
+        store.save(&s, &[Message::user("hi")]).expect("save");
+        store
+            .add_reflection(&Reflection {
+                session_id: s.id.to_string(),
+                trigger: ReflectionTrigger::Manual,
+                text: "a lesson".to_owned(),
+                evidence_ids: vec!["ev-1".to_owned()],
+                created_at: 7,
+            })
+            .expect("add reflection");
+        let sid = s.id.to_string();
+        store
+            .ledger_begin(
+                &sid,
+                1,
+                &format!("{sid}:1:0"),
+                "fs.write",
+                &ledger_text_hash("{}"),
+            )
+            .expect("ledger begin");
+        assert_eq!(
+            store.list_reflections(&sid, 10).expect("reflections").len(),
+            1
+        );
+        store.delete(s.id).expect("delete");
+        assert!(
+            store
+                .list_reflections(&sid, 10)
+                .expect("reflections after")
+                .is_empty(),
+            "delete must remove the session's reflections"
+        );
+        assert!(
+            store
+                .list_reflections("", 10)
+                .expect("all reflections")
+                .is_empty()
+        );
+        assert_eq!(
+            reflection_count(&store, &sid),
+            0,
+            "delete must remove the session's reflections"
+        );
+        assert_eq!(
+            ledger_count(&store, &sid),
+            1,
+            "delete retains ledger rows for audit (new semantics)"
+        );
+    }
+
+    #[test]
+    fn search_has_no_separate_index_to_desync_or_orphan() {
+        let dir = std::env::temp_dir().join(format!(
+            "pc-fts-repair-{}-{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let a = repair_session();
+        let b = repair_session();
+        {
+            let store = SessionStore::open(&dir).expect("open");
+            store
+                .save(&a, &[Message::user("zeppelin alpha")])
+                .expect("save a");
+            store
+                .save(&b, &[Message::user("zeppelin beta")])
+                .expect("save b");
+        }
+        // No index table exists to partially desync or orphan: a
+        // fresh open derives hits from the transcripts themselves,
+        // and a ghost term planted in no transcript finds nothing.
+        let store = SessionStore::open(&dir).expect("reopen");
+        let hits = store.search_messages("zeppelin", 10, None).expect("search");
+        assert_eq!(hits.len(), 2, "both sessions must be searchable");
+        assert!(hits.iter().any(|h| h.session_id == a.id));
+        assert!(hits.iter().any(|h| h.session_id == b.id));
+        assert!(
+            store
+                .search_messages("ghostterm", 10, None)
+                .expect("ghost search")
+                .is_empty(),
+            "no orphan rows: only stored transcripts are searched"
+        );
+        {
+            let _ = std::fs::remove_file(&dir);
+            let _ = std::fs::remove_dir_all(format!("{}.cdb", dir.display()));
+        }
+    }
+    #[test]
+    fn ledger_resolve_pending_rechains_and_validates() {
+        let store = SessionStore::in_memory().expect("store");
+        let s = repair_session();
+        store.save(&s, &[]).expect("save");
+        let sid = s.id.to_string();
+        let begin = |turn: i64, idx: i64, tool: &str| {
+            store
+                .ledger_begin(
+                    &sid,
+                    turn,
+                    &format!("{sid}:{turn}:{idx}"),
+                    tool,
+                    &ledger_text_hash(tool),
+                )
+                .expect("begin")
+                .0
+        };
+        let e1 = begin(1, 0, "fs.write"); // stays pending (crash sim)
+        let e2 = begin(1, 1, "fs.edit"); // chains onto e1's pending hash
+        store
+            .ledger_complete(
+                &e2.effect_key,
+                TOOL_EFFECT_COMPLETED,
+                &ledger_text_hash("ok"),
+            )
+            .expect("complete e2");
+        let report = store.ledger_verify(s.id).expect("verify pending");
+        assert_eq!(report.pending_seqs, vec![e1.seq]);
+
+        // Operator resolves the orphaned pending entry; the
+        // successor must be re-chained so verify stays green.
+        let resolved = store
+            .ledger_resolve_pending(e1.seq, TOOL_EFFECT_COMPLETED)
+            .expect("resolve e1");
+        assert_eq!(resolved.status, TOOL_EFFECT_COMPLETED);
+        assert_eq!(
+            resolved.result_hash.as_deref(),
+            Some(format!("operator-resolved:completed:seq={}", e1.seq).as_str())
+        );
+        let entries = store.ledger_entries(s.id, 10).expect("entries");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries[1].prev_hash, entries[0].hash,
+            "successor re-chained"
+        );
+        let report = store.ledger_verify(s.id).expect("verify resolved");
+        assert!(report.chain_ok && report.pending_seqs.is_empty());
+        // Identical re-resolution is idempotent.
+        let again = store
+            .ledger_resolve_pending(e1.seq, TOOL_EFFECT_COMPLETED)
+            .expect("idempotent resolve");
+        assert_eq!(again.hash, resolved.hash);
+        // Unknown seq = NotFound; final entries refuse resolution;
+        // bogus outcomes are rejected.
+        assert!(matches!(
+            store.ledger_resolve_pending(999_999, TOOL_EFFECT_COMPLETED),
+            Err(PrimeCortexError::NotFound(_))
+        ));
+        assert!(
+            store
+                .ledger_resolve_pending(e2.seq, TOOL_EFFECT_FAILED)
+                .is_err()
+        );
+        let e3 = begin(2, 0, "git.commit");
+        assert!(store.ledger_resolve_pending(e3.seq, "pending").is_err());
+        assert!(store.ledger_resolve_pending(e3.seq, "ran").is_err());
+        let failed = store
+            .ledger_resolve_pending(e3.seq, TOOL_EFFECT_FAILED)
+            .expect("resolve e3 failed");
+        assert_eq!(failed.status, TOOL_EFFECT_FAILED);
+        let report = store.ledger_verify(s.id).expect("verify final");
+        assert!(report.chain_ok && report.pending_seqs.is_empty());
+    }
+
+    #[test]
+    fn schema_version_cdb_layout_and_legacy_backup_on_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "pc-schema-version-{}-{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let cdb = std::path::PathBuf::from(format!("{}.cdb", dir.display()));
+        let s = repair_session();
+        {
+            let store = SessionStore::open(&dir).expect("open fresh");
+            assert_eq!(store.legacy_path.as_deref(), Some(dir.as_path()));
+            store.save(&s, &[Message::user("hi")]).expect("save");
+        }
+        assert!(cdb.is_dir(), "cortexdb dir created next to the legacy path");
+        assert!(!dir.exists(), "no legacy PCSES01 file is written any more");
+        // Reopening the db keeps the data.
+        let store = SessionStore::open(&dir).expect("reopen");
+        assert_eq!(store.load(s.id).expect("load").1.len(), 1);
+        drop(store);
+        // A legacy SQLite file at the path is preserved byte-identical
+        // at `<path>.pre-cortexdb.bak`, the original name is freed,
+        // and the fresh store starts cleanly.
+        let legacy = std::env::temp_dir().join(format!(
+            "pc-schema-legacy-{}-{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let legacy_cdb = std::path::PathBuf::from(format!("{}.cdb", legacy.display()));
+        let legacy_id = uuid::Uuid::new_v4();
+        let legacy_bytes = b"SQLite format 3\0legacy";
+        std::fs::write(&legacy, legacy_bytes).expect("write legacy");
+        let store = SessionStore::open(&legacy).expect("migrating open");
+        let bak = std::path::PathBuf::from(format!("{}.pre-cortexdb.bak", legacy.display()));
+        assert!(bak.exists(), "legacy sqlite backed up");
+        assert_eq!(
+            std::fs::read(&bak).expect("read bak"),
+            legacy_bytes.to_vec()
+        );
+        assert!(!legacy.exists(), "legacy path freed after backup rename");
+        assert!(matches!(
+            store.load(legacy_id),
+            Err(PrimeCortexError::NotFound(_))
+        ));
+        let s2 = repair_session();
+        store
+            .save(&s2, &[Message::user("hi")])
+            .expect("save after legacy backup");
+        store
+            .set_goal(s2.id, Some("migrated goal".to_owned()))
+            .expect("set goal works after legacy backup");
+        assert_eq!(
+            store.goal_of(s2.id).expect("goal").as_deref(),
+            Some("migrated goal")
+        );
+        store
+            .add_reflection(&Reflection {
+                session_id: s2.id.to_string(),
+                trigger: ReflectionTrigger::Manual,
+                text: "post-migration".to_owned(),
+                evidence_ids: vec![],
+                created_at: 1,
+            })
+            .expect("add_reflection works after legacy backup");
+        drop(store);
+        // Idempotent: reopening keeps the data.
+        let store = SessionStore::open(&legacy).expect("second open");
+        assert_eq!(store.load(s2.id).expect("load").1.len(), 1);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&cdb);
+        let _ = std::fs::remove_file(&bak);
+        let _ = std::fs::remove_dir_all(&legacy_cdb);
+    }
+
+    fn sig_any() -> MistakeSignature {
+        MistakeSignature::from_error_parts("not_found", "fs.read", "ENOENT missing", None)
+    }
+
+    /// `total` assigned sessions in one arm, of which the first
+    /// `eligible` carry one eligible signature and the first
+    /// `repeat` of those see it again (later turn); `new_sig` of
+    /// all sessions additionally see an unrelated occurred
+    /// signature. Occurrence data present everywhere, so rates are
+    /// exact k/eligible (repeat) and k/total (new).
+    fn arm_sessions(
+        arm: HoldoutArm,
+        prefix: &str,
+        total: usize,
+        eligible: usize,
+        repeat: usize,
+        new_sig: usize,
+    ) -> Vec<HoldoutSessionInput> {
+        let other = MistakeSignature::from_error_parts("timeout", "shell.run", "timed out", None);
+        let mut out = Vec::with_capacity(total);
+        for i in 0..total {
+            let elig: Vec<MistakeSignature> = if i < eligible {
+                vec![sig_any()]
+            } else {
+                vec![]
+            };
+            let repeated = i < repeat;
+            let is_new = i >= repeat && i < repeat + new_sig;
+            let occurred = Some(vec![if repeated { sig_any() } else { other.clone() }]);
+            let occurred = if !repeated && !is_new {
+                Some(vec![])
+            } else {
+                occurred
+            };
+            out.push(HoldoutSessionInput {
+                session_id: format!("{prefix}-{i}"),
+                arm: Some(arm),
+                eligible_signatures: elig,
+                occurred_signatures: occurred,
+            });
+        }
+        out
+    }
+
+    fn synthetic_report(
+        on: (usize, usize, usize, usize),
+        ho: (usize, usize, usize, usize),
+    ) -> HoldoutReport {
+        let mut sessions = arm_sessions(HoldoutArm::On, "on", on.0, on.1, on.2, on.3);
+        sessions.extend(arm_sessions(
+            HoldoutArm::Holdout,
+            "ho",
+            ho.0,
+            ho.1,
+            ho.2,
+            ho.3,
+        ));
+        holdout_report(&sessions)
+    }
+
+    #[test]
+    #[test]
+    fn holdout_power_check_r7_worked_example_and_high_zero_fraction() {
+        // R7 worked example: 30% -> 15% needs ~120 eligible/arm
+        // unsmoothed. With 30 eligible/arm the smoothed formula
+        // must land in (90, 180) eligible — and /0.6 eligible
+        // fraction as sessions-per-arm.
+        let r = synthetic_report((50, 30, 4, 0), (50, 30, 9, 0));
+        let pc = &r.power_check;
+        assert_eq!(pc.current_sessions_per_arm, 50);
+        assert_eq!(pc.current_eligible_per_arm, (30, 30));
+        assert_eq!(pc.eligible_fraction, Some(0.6));
+        assert_eq!(pc.zero_eligible_fraction, Some(0.4));
+        let req = pc.required_sessions_per_arm.expect("sized");
+        assert!((150..=200).contains(&req), "required {req} ~174");
+        assert_eq!(pc.verdict, HoldoutPowerVerdict::Underpowered);
+        let d = pc.repeat_rate_reduction.expect("reduction");
+        assert!((d - 1.0 / 6.0).abs() < 1e-9, "9/30 - 4/30 = 5/30, got {d}");
+        let (lo, hi) = pc.repeat_rate_reduction_ci95.expect("ci");
+        assert!(lo < 0.0 && hi > 0.3, "wide CI at n=30/arm: ({lo}, {hi})");
+
+        // High zero-eligible fraction (80%) at the SAME rates
+        // inflates the required sessions ~3x => underpowered.
+        let r2 = synthetic_report((100, 20, 3, 0), (100, 20, 6, 0));
+        assert_eq!(r2.power_check.verdict, HoldoutPowerVerdict::Underpowered);
+        let req2 = r2.power_check.required_sessions_per_arm.expect("sized");
+        assert!(req2 > 500, "80% zero-eligible inflates n, got {req2}");
+        assert!(req2 > req);
+    }
+
+    #[test]
+    fn holdout_decision_extend_spans_band_at_first_look() {
+        // n=200, ~equal rates: CI spans -5pp..+5pp => extend once.
+        let r = synthetic_report((100, 50, 16, 0), (100, 50, 15, 0));
+        let (lo, hi) = r.power_check.repeat_rate_reduction_ci95.expect("ci");
+        assert!(lo < -0.05 && hi > 0.05, "spans band: ({lo}, {hi})");
+        assert_eq!(r.decision_hint, HoldoutDecision::ExtendTo400);
+        assert_eq!(holdout_decision(&r), HoldoutDecision::ExtendTo400);
+
+        // Same shape at n=400: extension exhausted, point estimate
+        // <= 0 => Kill (stop regardless).
+        let r400 = synthetic_report((200, 200, 64, 0), (200, 200, 60, 0));
+        assert_eq!(r400.assigned_sessions, 400);
+        assert_eq!(
+            r400.power_check.repeat_rate_reduction,
+            Some(60.0 / 200.0 - 64.0 / 200.0)
+        );
+        assert_eq!(holdout_decision(&r400), HoldoutDecision::Kill);
+    }
+
+    #[test]
+    fn holdout_decision_powered_keep_and_negative_kill() {
+        // Powered + positive reduction at n>=200 => Keep.
+        let keep = synthetic_report((200, 200, 20, 0), (200, 200, 60, 0));
+        assert_eq!(keep.power_check.verdict, HoldoutPowerVerdict::Powered);
+        assert_eq!(holdout_decision(&keep), HoldoutDecision::Keep);
+
+        // Powered-size data, negative point estimate => Kill.
+        let kill = synthetic_report((200, 200, 60, 0), (200, 200, 50, 0));
+        assert!(kill.power_check.repeat_rate_reduction.expect("d") < 0.0);
+        assert_eq!(holdout_decision(&kill), HoldoutDecision::Kill);
+        assert_eq!(
+            HoldoutDecision::DISABLED_RECOMMENDED,
+            HoldoutDecision::Kill,
+            "R7 'disabled recommended' alias"
+        );
+    }
+
+    #[test]
+    fn holdout_decision_harm_new_signature_kills_first() {
+        // Treatment new-signature 10% vs holdout 2% (+8pp > +2pp):
+        // Kill wins even before the first look and even with a
+        // favourable repeat reduction.
+        let r = synthetic_report((100, 40, 6, 10), (100, 40, 12, 2));
+        let inc = r.power_check.new_signature_increase.expect("inc");
+        assert!((inc - 0.08).abs() < 1e-9, "got {inc}");
+        assert_eq!(holdout_decision(&r), HoldoutDecision::Kill);
+        assert_eq!(r.decision_hint, HoldoutDecision::DISABLED_RECOMMENDED);
+    }
+
+    #[test]
+    fn holdout_decision_coverage_problem_below_15_percent() {
+        // 4/60 eligible (6.7% < 15%) at >= 50 assigned.
+        let r = synthetic_report((30, 2, 1, 0), (30, 2, 1, 0));
+        assert_eq!(r.power_check.verdict, HoldoutPowerVerdict::CoverageProblem);
+        assert_eq!(r.power_check.verdict.as_str(), "coverage_problem");
+        assert_eq!(holdout_decision(&r), HoldoutDecision::CoverageProblem);
+        // Below 50 assigned the same fraction is just noise:
+        // Continue, not a coverage verdict.
+        let small = synthetic_report((10, 1, 0, 0), (10, 1, 0, 0));
+        assert_ne!(
+            small.power_check.verdict,
+            HoldoutPowerVerdict::CoverageProblem
+        );
+        assert_eq!(holdout_decision(&small), HoldoutDecision::Continue);
+    }
+
+    #[test]
+    fn holdout_power_check_empty_and_zero_effect_are_honest_inconclusive() {
+        let empty = holdout_report(&[]);
+        assert_eq!(empty.power_check.eligible_fraction, None);
+        assert_eq!(empty.power_check.required_sessions_per_arm, None);
+        assert_eq!(empty.power_check.verdict, HoldoutPowerVerdict::Inconclusive);
+        assert_eq!(empty.power_check.verdict.as_str(), "inconclusive");
+        assert_eq!(holdout_decision(&empty), HoldoutDecision::Continue);
+        assert_eq!(empty.decision_hint, HoldoutDecision::Continue);
+
+        // Zero observed reduction: no finite n powers a null effect.
+        let flat = synthetic_report((100, 50, 15, 0), (100, 50, 15, 0));
+        assert_eq!(flat.power_check.repeat_rate_reduction, Some(0.0));
+        assert_eq!(flat.power_check.required_sessions_per_arm, None);
+        assert_eq!(flat.power_check.verdict, HoldoutPowerVerdict::Inconclusive);
+        // and small-n data never decides:
+        let early = synthetic_report((25, 15, 2, 0), (25, 15, 5, 0));
+        assert_eq!(holdout_decision(&early), HoldoutDecision::Continue);
+    }
+
+    #[test]
+    fn holdout_decision_names_are_stable() {
+        assert_eq!(HoldoutDecision::Continue.as_str(), "continue");
+        assert_eq!(HoldoutDecision::ExtendTo400.as_str(), "extend_to_400");
+        assert_eq!(HoldoutDecision::Kill.as_str(), "kill");
+        assert_eq!(HoldoutDecision::Keep.as_str(), "keep");
+        assert_eq!(HoldoutPowerVerdict::Powered.as_str(), "powered");
+        assert_eq!(HoldoutPowerVerdict::Underpowered.as_str(), "underpowered");
+        assert_eq!(HOLDOUT_MIN_ELIGIBLE_FRACTION, 0.15);
+        assert_eq!(HOLDOUT_REDUCTION_EPSILON, 0.05);
+        assert_eq!(HOLDOUT_FIRST_LOOK_SESSIONS, 200);
+        assert_eq!(HOLDOUT_EXTENSION_TOTAL_SESSIONS, 400);
+    }
+}
