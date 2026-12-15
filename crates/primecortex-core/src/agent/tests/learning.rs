@@ -726,6 +726,8 @@ fn costly_p50_override_beats_history_p50() {
         tools_executed: 2,
         steps: 11,
         task_p50_steps: history_p50,
+        // Wave 4 item 10: costly reasons require verification evidence.
+        verification: Some(crate::reflect::VerificationEvidence::CheckerPassed),
         ..Default::default()
     };
     // History p50=10: 11 steps fires without an override.

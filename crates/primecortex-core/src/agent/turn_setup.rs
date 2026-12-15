@@ -51,6 +51,29 @@ pub(super) struct TurnSetup {
 }
 
 impl Agent {
+    /// Verification evidence of the turn slice so far (Wave 4
+    /// item 10): derived from the transcript + tool-definition
+    /// `mutates` bits via
+    /// [`crate::reflect::derive_verification_evidence`]. Called at
+    /// every `TurnSignal` construction site in `turn.rs`.
+    pub(super) fn turn_verification(
+        &self,
+        history: &[Message],
+    ) -> Option<crate::reflect::VerificationEvidence> {
+        let mutating: std::collections::HashSet<String> = self
+            .tools
+            .definitions()
+            .into_iter()
+            .filter(|d| d.mutates)
+            .map(|d| d.name)
+            .collect();
+        crate::reflect::derive_verification_evidence(
+            history,
+            self.cfg.explicit_outcome_signal,
+            &|name| mutating.contains(name),
+        )
+    }
+
     /// Build the pre-loop state for one turn: expand the user text,
     /// push the user message, seed provenance and assemble the budgeted
     /// learned-context suffix (see module docs of the parent `agent`

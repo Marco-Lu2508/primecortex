@@ -331,6 +331,34 @@ pub struct TurnSignal {
     /// history, so [`costly_success_reasons`] falls back to
     /// [`COSTLY_SUCCESS_FALLBACK_MIN_STEPS`].
     pub task_p50_steps: Option<usize>,
+    /// Verification evidence for this turn (Wave 4 item 10,
+    /// additive): `Some` only when a check actually passed (see
+    /// [`derive_verification_evidence`]). This — never
+    /// `tools_executed > 0` — is what [`Self::verified_success`]
+    /// requires: executing tools is activity, not evidence the
+    /// goal was reached. `None` = no evidence → not verified →
+    /// nothing is learned as a success from the turn.
+    pub verification: Option<VerificationEvidence>,
+}
+
+/// Evidence that a turn actually reached its goal (Wave 4 item 10),
+/// derived from facts that exist — never from the model's own
+/// say-so. Produced by [`derive_verification_evidence`] at signal
+/// construction time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationEvidence {
+    /// An explicit outcome signal from a checker/eval/feedback path
+    /// (`explicit_outcome == Some(true)` at signal construction).
+    CheckerPassed,
+    /// A recognised test/build/check command (small allowlist in
+    /// [`is_verification_call`]) exited 0 AFTER the turn's last
+    /// mutating tool call.
+    TestsPassedAfterLastMutation,
+    /// An explicit user confirmation that the result is correct.
+    /// Reserved: no caller produces this today (no user-confirm
+    /// channel exists on the signal), kept so a future honest
+    /// channel lands without an enum break.
+    UserConfirmed,
 }
 
 impl TurnSignal {
@@ -348,14 +376,18 @@ impl TurnSignal {
     }
 
     /// Verified-success evidence for the costly-success trigger
-    /// (pc12): clean finish, not cancelled / steps-exhausted /
-    /// loop-guard-aborted / quiet, no explicit failure signal, and
-    /// positive substance evidence (≥1 executed tool or an explicit
-    /// success signal). Tool errors DURING the turn do not
-    /// disqualify — on a clean finish they were recovered from and
-    /// are reported separately as costly reasons; an error *end
-    /// state* is excluded by `finished_cleanly` itself. The signal
-    /// is tool/provider-based only, never a model self-assessment.
+    /// (pc12, Wave 4 item 10 semantics): clean finish, not
+    /// cancelled / steps-exhausted / loop-guard-aborted / quiet, no
+    /// explicit failure signal, and REAL verification evidence
+    /// ([`Self::verification`] — an explicit checker outcome, or a
+    /// recognised test/build/check command that exited 0 after the
+    /// turn's last mutation). Running tools alone is NOT evidence
+    /// (pre-Wave-4 `tools_executed > 0` counted any executed tool as
+    /// substance — replaced because activity is not goal evidence).
+    /// Tool errors DURING the turn do not disqualify — on a clean
+    /// finish they were recovered from and are reported separately
+    /// as costly reasons; an error *end state* is excluded by
+    /// `finished_cleanly` itself. Never a model self-assessment.
     #[must_use]
     pub fn verified_success(&self) -> bool {
         self.finished_cleanly
@@ -364,7 +396,138 @@ impl TurnSignal {
             && !self.loop_guard_stopped
             && !self.quiet_stop
             && self.explicit_outcome != Some(false)
-            && (self.tools_executed > 0 || self.explicit_outcome == Some(true))
+            && self.verification.is_some()
+    }
+}
+
+/// Whether one tool call is a recognised verification (test/build/
+/// check) dispatch (Wave 4 item 10 allowlist): shell-like tools
+/// (`shell.run`/`code.exec`/`shell.*`) whose `command` parses to an
+/// allowlisted check — `cargo test|check|clippy|build`, `pytest`/
+/// `py.test`, `npm|pnpm|yarn|bun test`, `go test`, `make test|check`
+/// (a leading `verify:` marker is stripped, mirroring the shell
+/// tool's semantics) — plus non-shell tools whose name contains
+/// `verify`/`check`/`test`/`lint` (the subtraj miner's name rule).
+/// Exit status is judged by the caller from the result fact.
+#[must_use]
+pub fn is_verification_call(name: &str, arguments: &serde_json::Value) -> bool {
+    let lower_name = name.to_ascii_lowercase();
+    let shell_like =
+        lower_name == "shell.run" || lower_name == "code.exec" || lower_name.starts_with("shell.");
+    if shell_like {
+        let command = arguments
+            .get("command")
+            .or_else(|| arguments.get("cmd"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        return command_is_verification(command);
+    }
+    lower_name.contains("verify")
+        || lower_name.contains("check")
+        || lower_name.contains("test")
+        || lower_name.contains("lint")
+}
+
+/// Allowlist parse for shell command strings (see
+/// [`is_verification_call`]): binary basename + subcommand shape.
+fn command_is_verification(command: &str) -> bool {
+    let stripped = command
+        .trim()
+        .strip_prefix("verify:")
+        .map_or(command.trim(), str::trim_start);
+    let mut tokens = stripped.split_whitespace();
+    let Some(first) = tokens.next() else {
+        return false;
+    };
+    let binary = first.rsplit('/').next().unwrap_or(first);
+    let rest: Vec<&str> = tokens.collect();
+    match binary {
+        "cargo" => matches!(
+            rest.first().copied(),
+            Some("test" | "check" | "clippy" | "build")
+        ),
+        "pytest" | "py.test" => true,
+        "npm" | "pnpm" | "yarn" | "bun" => rest.first().copied() == Some("test"),
+        "go" => rest.first().copied() == Some("test"),
+        "make" => rest.iter().any(|t| *t == "test" || *t == "check"),
+        _ => false,
+    }
+}
+
+/// Derive the turn's [`VerificationEvidence`] from facts that exist
+/// (Wave 4 item 10), at signal-construction time:
+///
+/// - `explicit_outcome == Some(true)` (the caller/checker/eval
+///   outcome channel) → [`VerificationEvidence::CheckerPassed`].
+/// - Else scan the turn slice (last user message on, same slice as
+///   [`render_episode_digest`]) pairing tool calls with their
+///   results by id: a [`is_verification_call`] dispatch whose
+///   result is NOT an error, positioned AFTER the last mutating
+///   dispatch (`is_mutating(name)` — the caller passes the tool
+///   definitions' `mutates` bits), →
+///   [`VerificationEvidence::TestsPassedAfterLastMutation`]. A
+///   passing check with no mutation at all also counts (nothing
+///   was left unverified by a later edit).
+/// - Otherwise `None`: tools ran but nothing was verified — the
+///   turn is not a verified success and nothing is learned as one.
+#[must_use]
+pub fn derive_verification_evidence(
+    history: &[Message],
+    explicit_outcome: Option<bool>,
+    is_mutating: &dyn Fn(&str) -> bool,
+) -> Option<VerificationEvidence> {
+    if explicit_outcome == Some(true) {
+        return Some(VerificationEvidence::CheckerPassed);
+    }
+    let start = history
+        .iter()
+        .rposition(|m| m.role == primecortex_types::Role::User)
+        .unwrap_or(0);
+    // Pending calls by id: (is_mutating, is_verification).
+    let mut pending: std::collections::HashMap<String, (bool, bool)> =
+        std::collections::HashMap::new();
+    let mut last_mutation: Option<usize> = None;
+    let mut last_passing_check: Option<usize> = None;
+    let mut seq = 0usize;
+    for message in &history[start..] {
+        for part in &message.content {
+            match part {
+                primecortex_types::ContentPart::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                    ..
+                } => {
+                    pending.insert(
+                        id.clone(),
+                        (is_mutating(name), is_verification_call(name, arguments)),
+                    );
+                }
+                primecortex_types::ContentPart::ToolResult {
+                    tool_call_id,
+                    is_error,
+                    ..
+                } => {
+                    seq += 1;
+                    if let Some((mutating, check)) = pending.remove(tool_call_id) {
+                        if mutating {
+                            last_mutation = Some(seq);
+                        }
+                        if check && !*is_error {
+                            last_passing_check = Some(seq);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    match (last_passing_check, last_mutation) {
+        (Some(check_seq), None) => Some(VerificationEvidence::TestsPassedAfterLastMutation),
+        (Some(check_seq), Some(mut_seq)) if check_seq > mut_seq => {
+            Some(VerificationEvidence::TestsPassedAfterLastMutation)
+        }
+        _ => None,
     }
 }
 
@@ -1313,6 +1476,9 @@ mod tests {
             finished_cleanly: true,
             tools_executed: 2,
             steps: 3,
+            // Wave 4 item 10: verified means evidence-backed, not
+            // merely tool-running (fixture names the evidence).
+            verification: Some(VerificationEvidence::TestsPassedAfterLastMutation),
             ..Default::default()
         }
     }
@@ -1444,6 +1610,179 @@ mod tests {
             ..verified_signal()
         };
         assert!(costly_success_reasons(&explicit_fail).is_empty());
+    }
+
+    fn call_msg(id: &str, name: &str, arguments: serde_json::Value) -> Message {
+        Message {
+            role: primecortex_types::Role::Assistant,
+            content: vec![primecortex_types::ContentPart::ToolCall {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                arguments,
+            }],
+        }
+    }
+
+    fn result_msg(id: &str, name: &str, is_error: bool) -> Message {
+        Message {
+            role: primecortex_types::Role::Tool,
+            content: vec![primecortex_types::ContentPart::ToolResult {
+                tool_call_id: id.to_owned(),
+                name: name.to_owned(),
+                content: serde_json::json!("ok"),
+                is_error,
+            }],
+        }
+    }
+
+    fn mutating(name: &str) -> bool {
+        name == "fs.edit" || name == "fs.write"
+    }
+
+    // Wave 4 item 10: running tools is not verification. (This test
+    // is the old-code proof: under the pre-existing
+    // `tools_executed > 0` arm it asserted false against a rule
+    // that returned true — verified by reverting the arm locally.)
+    #[test]
+    fn tools_ran_without_check_is_not_verified() {
+        let history = vec![
+            Message::user("fix the widget"),
+            call_msg(
+                "c1",
+                "fs.read",
+                serde_json::json!({"path": "src/widget.rs"}),
+            ),
+            result_msg("c1", "fs.read", false),
+            call_msg(
+                "c2",
+                "fs.edit",
+                serde_json::json!({"path": "src/widget.rs"}),
+            ),
+            result_msg("c2", "fs.edit", false),
+        ];
+        assert_eq!(
+            derive_verification_evidence(&history, None, &mutating),
+            None,
+            "edit ran but no check passed"
+        );
+        let signal = TurnSignal {
+            finished_cleanly: true,
+            tools_executed: 2,
+            verification: derive_verification_evidence(&history, None, &mutating),
+            ..Default::default()
+        };
+        assert!(
+            !signal.verified_success(),
+            "tools ran, no check -> not verified"
+        );
+    }
+
+    #[test]
+    fn passing_test_after_last_edit_verifies_turn() {
+        let history = vec![
+            Message::user("fix the widget"),
+            call_msg(
+                "c1",
+                "fs.edit",
+                serde_json::json!({"path": "src/widget.rs"}),
+            ),
+            result_msg("c1", "fs.edit", false),
+            call_msg(
+                "c2",
+                "shell.run",
+                serde_json::json!({"command": "cargo test"}),
+            ),
+            result_msg("c2", "shell.run", false),
+        ];
+        assert_eq!(
+            derive_verification_evidence(&history, None, &mutating),
+            Some(VerificationEvidence::TestsPassedAfterLastMutation)
+        );
+        let signal = TurnSignal {
+            finished_cleanly: true,
+            tools_executed: 2,
+            verification: derive_verification_evidence(&history, None, &mutating),
+            ..Default::default()
+        };
+        assert!(signal.verified_success());
+    }
+
+    #[test]
+    fn passing_test_before_last_edit_does_not_verify() {
+        let history = vec![
+            Message::user("fix the widget"),
+            call_msg(
+                "c1",
+                "shell.run",
+                serde_json::json!({"command": "cargo test"}),
+            ),
+            result_msg("c1", "shell.run", false),
+            call_msg(
+                "c2",
+                "fs.edit",
+                serde_json::json!({"path": "src/widget.rs"}),
+            ),
+            result_msg("c2", "fs.edit", false),
+        ];
+        assert_eq!(
+            derive_verification_evidence(&history, None, &mutating),
+            None,
+            "the passing check predates the last mutation"
+        );
+    }
+
+    #[test]
+    fn failing_test_after_edit_does_not_verify() {
+        let history = vec![
+            Message::user("fix the widget"),
+            call_msg(
+                "c1",
+                "fs.edit",
+                serde_json::json!({"path": "src/widget.rs"}),
+            ),
+            result_msg("c1", "fs.edit", false),
+            call_msg(
+                "c2",
+                "shell.run",
+                serde_json::json!({"command": "cargo test"}),
+            ),
+            result_msg("c2", "shell.run", true),
+        ];
+        assert_eq!(
+            derive_verification_evidence(&history, None, &mutating),
+            None,
+            "error exit is not a passing check"
+        );
+    }
+
+    #[test]
+    fn explicit_checker_outcome_verifies_without_tools() {
+        let history = vec![Message::user("check the release")];
+        assert_eq!(
+            derive_verification_evidence(&history, Some(true), &mutating),
+            Some(VerificationEvidence::CheckerPassed)
+        );
+        let signal = TurnSignal {
+            finished_cleanly: true,
+            tools_executed: 0,
+            explicit_outcome: Some(true),
+            verification: derive_verification_evidence(&history, Some(true), &mutating),
+            ..Default::default()
+        };
+        assert!(signal.verified_success());
+        // Allowlist shape pins (cargo subcommands, verify: marker).
+        assert!(is_verification_call(
+            "shell.run",
+            &serde_json::json!({"command": "verify: cargo clippy -- -D warnings"})
+        ));
+        assert!(!is_verification_call(
+            "shell.run",
+            &serde_json::json!({"command": "cargo publish"})
+        ));
+        assert!(!is_verification_call(
+            "fs.read",
+            &serde_json::json!({"path": "src/widget.rs"})
+        ));
     }
 
     #[test]

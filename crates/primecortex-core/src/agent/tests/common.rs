@@ -232,6 +232,10 @@ pub(super) fn costly_cfg(
     AgentConfig {
         reflections: Some(store),
         reflector_provider: Some(reviewer),
+        // Wave 4 item 10: costly rigs attest verification through the
+        // explicit checker channel (their scripts run tools but no
+        // test command, which is no longer success evidence).
+        explicit_outcome_signal: Some(true),
         ..AgentConfig::default()
     }
 }

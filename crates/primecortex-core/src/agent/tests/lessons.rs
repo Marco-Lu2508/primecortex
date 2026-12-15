@@ -365,6 +365,9 @@ async fn lesson_first_touch_injects_once_per_scope_and_attributes() {
     let cfg = AgentConfig {
         reflections: Some(Arc::clone(&store)),
         profile_store: Some(Arc::clone(&memory)),
+        // Wave 4 item 10: attribution task_passed needs verification
+        // evidence — attested via the explicit checker channel.
+        explicit_outcome_signal: Some(true),
         ..AgentConfig::default()
     };
     let agent = Agent::new(
@@ -794,7 +797,9 @@ async fn lesson_renders_from_dedicated_budget_when_shared_pool_full() {
         "dedicated 1_200-char lesson budget renders despite full shared pool: {rows:?}"
     );
     assert!(
-        !rows.iter().any(|r| r.item_id == lesson_id && r.provenance == "store:budget"),
+        !rows
+            .iter()
+            .any(|r| r.item_id == lesson_id && r.provenance == "store:budget"),
         "no shared-pool budget drop under the dedicated budget: {rows:?}"
     );
 }
@@ -1032,7 +1037,9 @@ async fn lesson_force_stale_scope_renders_from_dedicated_budget() {
         "force lesson renders from the dedicated budget (not stale, not shared-pool dropped): {rows:?}"
     );
     assert!(
-        !rows.iter().any(|r| r.item_id == lesson_id && r.provenance == "store:budget"),
+        !rows
+            .iter()
+            .any(|r| r.item_id == lesson_id && r.provenance == "store:budget"),
         "no shared-pool budget drop under the dedicated budget: {rows:?}"
     );
     assert!(
@@ -1134,10 +1141,7 @@ async fn lesson_force_renders_from_dedicated_budget_when_pool_full() {
     std::fs::write(dir.join("crates/foo/widget.rs"), "widget body").expect("fixture");
     let lesson_id = seed_lesson(
         &memory,
-        &format!(
-            "FORCEBUDGETMARKER crates/foo/widget.rs {}",
-            "x".repeat(200)
-        ),
+        &format!("FORCEBUDGETMARKER crates/foo/widget.rs {}", "x".repeat(200)),
         "crates/foo/**",
         primecortex_memory::LessonTrigger::FirstTouch,
         None,
@@ -1182,7 +1186,9 @@ async fn lesson_force_renders_from_dedicated_budget_when_pool_full() {
         "force lesson renders from the dedicated budget despite full shared pool: {rows:?}"
     );
     assert!(
-        !rows.iter().any(|r| r.item_id == lesson_id && r.provenance == "store:budget"),
+        !rows
+            .iter()
+            .any(|r| r.item_id == lesson_id && r.provenance == "store:budget"),
         "no shared-pool budget drop under the dedicated budget: {rows:?}"
     );
 }
