@@ -326,7 +326,7 @@ fn compact_child_entry() {
                     let value = db.get("t", key.as_bytes()).unwrap();
                     assert_eq!(value, Some(mp_value(i)), "key {key} iter {iter}");
                 }
-                if iter % 20 == 0 {
+                if iter.is_multiple_of(20) {
                     let generation = db.stats().unwrap().generation;
                     assert!(generation >= prev_gen, "generation went backwards");
                     prev_gen = generation;
