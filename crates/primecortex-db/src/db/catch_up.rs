@@ -17,13 +17,31 @@ use crate::segment::scan_frames;
 
 impl DbShared {
     /// Apply peer-appended frames when `read_catch_up` is enabled.
+    /// Fast path: when the shared commit sequence still matches
+    /// what this handle applied, nothing was committed or changed
+    /// layout anywhere — return without locks or syscalls. The
+    /// pair is captured before the slow path and only marked seen
+    /// when the slow path fully synced (not when a reload was
+    /// deferred behind an in-flight local generation), so a peer
+    /// commit landing mid-catch-up is picked up by the next read.
     pub(crate) fn catch_up(&self) -> Result<()> {
         if !self.options.read_catch_up {
             return Ok(());
         }
+        if self.seq_matches_seen() {
+            return Ok(());
+        }
+        let captured = self.seq_snapshot();
         let mut group = self.lock_group();
         let mut inner = self.lock_state_write();
-        catch_up_inner(self, &mut inner, &mut group)
+        let result = catch_up_inner(self, &mut inner, &mut group);
+        if result.is_ok()
+            && !group.catch_up_deferred
+            && let Some((epoch, seq)) = captured
+        {
+            self.seq_mark_seen(epoch, seq);
+        }
+        result
     }
 }
 
@@ -47,10 +65,16 @@ pub(crate) fn catch_up_inner(
     inner: &mut DbInner,
     group: &mut GroupInner,
 ) -> Result<()> {
+    group.catch_up_deferred = false;
     let mut result = catch_up_inner_once(shared, inner, group);
     for _ in 0..3 {
         match result {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                if group.file_held && !group.catch_up_deferred {
+                    group.caught_up_in_flock = true;
+                }
+                return Ok(());
+            }
             Err(error) => {
                 if !is_stale_generation_error(&error) {
                     return Err(error);
@@ -70,6 +94,9 @@ pub(crate) fn catch_up_inner(
                 result = reload(shared, inner, group);
             }
         }
+    }
+    if result.is_ok() && group.file_held && !group.catch_up_deferred {
+        group.caught_up_in_flock = true;
     }
     result
 }
@@ -102,6 +129,7 @@ fn catch_up_inner_once(
         if !group.frames.is_empty() || group.leader_active {
             // A local generation is in flight; applying it on top of a
             // reloaded state would corrupt positions. Retry next time.
+            group.catch_up_deferred = true;
             shared.ensure_segment_readers(&inner.state);
             return Ok(());
         }

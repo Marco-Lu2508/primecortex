@@ -143,6 +143,7 @@ pub(crate) fn retry_trash_persist(shared: &DbShared, inner: &mut DbInner) -> Vec
         inner.manifest.trash = trash.clone();
         let _ = inner.manifest.store(&shared.dir, shared.hook());
         shared.refresh_stamp(inner);
+        shared.note_epoch_bump(inner.state.last_txid);
     }
     trash
 }
@@ -215,6 +216,9 @@ pub(crate) fn write_snapshot_locked(shared: &DbShared, inner: &mut DbInner) -> R
         .snapshots_taken
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     shared.refresh_stamp(inner);
+    // The MANIFEST changed without a commit advancing the
+    // sequence: peers must not trust their mirrored snapshot name.
+    shared.note_epoch_bump(inner.state.last_txid);
     Ok(())
 }
 

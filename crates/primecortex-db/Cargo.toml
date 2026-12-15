@@ -17,3 +17,5 @@ serde.workspace = true
 serde_json.workspace = true
 # Error enum ergonomics for Db errors.
 thiserror.workspace = true
+# Shared-memory commit sequence file for lock-free catch-up checks (T1E).
+memmap2.workspace = true

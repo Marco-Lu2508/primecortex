@@ -134,6 +134,9 @@ pub(crate) fn compact_locked(shared: &DbShared, inner: &mut DbInner) -> Result<(
         let _ = inner.manifest.store(dir, hook);
         shared.refresh_stamp(inner);
     }
+    // Generation swapped: peers must reload instead of trusting
+    // their mirrored segment list.
+    shared.note_epoch_bump(inner.state.last_txid);
     Ok(())
 }
 

@@ -38,6 +38,11 @@ pub(crate) fn rotate(shared: &DbShared, created: &mut Vec<String>, current: &str
                 inner.state.register_segment(name.clone());
                 inner.manifest = new_manifest;
                 shared.refresh_stamp(&mut inner);
+                // The manifest grew a segment without a commit
+                // advancing the sequence: bump the layout epoch so
+                // peer readers re-check instead of trusting their
+                // mirrored segment list.
+                shared.note_epoch_bump(inner.state.last_txid);
                 // The previous segment is now closed: write its hint
                 // (best effort — a failed hint just means scan-on-open).
                 let _ = crate::hint::write_hint(&shared.dir, current);
@@ -92,4 +97,6 @@ pub(crate) fn rollback(
     let _group = shared.lock_group();
     let mut inner = shared.lock_state_write();
     shared.refresh_stamp(&mut inner);
+    // The manifest was rewritten back; peers must re-check layout.
+    shared.note_epoch_bump(inner.state.last_txid);
 }

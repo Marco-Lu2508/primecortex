@@ -37,6 +37,8 @@ pub(crate) fn end_generation(shared: &DbShared, group: &mut GroupInner) {
     group.leader_active = false;
     group.generation_open = false;
     group.file_held = false;
+    group.caught_up_in_flock = false;
+    group.catch_up_deferred = false;
     let _ = shared.lock_file.unlock();
     shared.gen_cond.notify_all();
 }
@@ -137,9 +139,24 @@ fn encode_generation(
     frames: &mut [PreparedFrame],
 ) -> Result<()> {
     let mut group = shared.lock_group();
-    let mut inner = shared.lock_state_write();
-    super::catch_up::catch_up_inner(shared, &mut inner, &mut group)?;
-    let base_txid = inner.state.last_txid + 1;
+    let base_txid = if group.caught_up_in_flock {
+        // Synced during this file-lock tenure (every queued
+        // writer's Phase B caught up before queueing, and no peer
+        // can commit while the lock is held): only the table-id
+        // allocator needs re-syncing here.
+        let inner = shared.lock_state_write();
+        if group.next_table_id < inner.state.next_table_id {
+            group.next_table_id = inner.state.next_table_id;
+        }
+        inner.state.last_txid + 1
+    } else {
+        let mut inner = shared.lock_state_write();
+        super::catch_up::catch_up_inner(shared, &mut inner, &mut group)?;
+        if group.next_table_id < inner.state.next_table_id {
+            group.next_table_id = inner.state.next_table_id;
+        }
+        inner.state.last_txid + 1
+    };
     write_buf.clear();
     for (idx, frame) in frames.iter_mut().enumerate() {
         let txid = base_txid + idx as u64;
@@ -277,4 +294,9 @@ fn apply_frames(shared: &DbShared, frames: &[PreparedFrame]) {
         group.overlay.retain(|_, (old, _)| *old != gen_id);
         group.new_tables.retain(|(_, _, old)| *old != gen_id);
     }
+    // Publish before the generation's writers are released (the
+    // leader signals completions after this, still under the file
+    // lock): any peer reader that observes the new sequence and
+    // catches up will find these frames complete on disk.
+    shared.note_commit_seq(inner.state.last_txid);
 }

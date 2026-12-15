@@ -211,3 +211,59 @@ fn kill_writer_mid_loop_reopens_consistent() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Poll `db` (opened before any writer started) until the counter
+/// reaches `target`; returns the last value seen. Monotonicity is
+/// asserted along the way.
+fn poll_counter(db: &Db, target: u64) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut prev = 0u64;
+    loop {
+        let cur = read_counter(db);
+        assert!(cur >= prev, "non-monotonic read: {cur} < {prev}");
+        prev = cur;
+        if cur >= target {
+            return cur;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "never observed counter {target} (last {cur})"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn peer_sees_commit_right_after_writer_returns() {
+    // The parent handle is opened before the writer child starts
+    // and reads through the sequence fast path: every commit the
+    // child returns from must become visible to the parent's next
+    // reads (the sequence mismatch triggers catch-up).
+    let dir = temp_dir("peer-visible");
+    let db = Db::open(&dir, Options::default()).unwrap();
+    assert_eq!(read_counter(&db), 0);
+    let child = spawn_child(&dir, "inc", 50, &[]);
+    let seen = poll_counter(&db, 50);
+    assert_eq!(seen, 50);
+    wait_success(child);
+    assert_eq!(read_counter(&db), 50);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn second_writer_appearing_mid_run_loses_nothing() {
+    // A second writer process joins while the first is still
+    // running (any single-writer fast path must disable itself in
+    // favour of the file lock): the final counter must be the
+    // exact sum, observed through a handle opened at the start.
+    let dir = temp_dir("second-writer");
+    let db = Db::open(&dir, Options::default()).unwrap();
+    let first = spawn_child(&dir, "inc", 100, &[]);
+    let midway = poll_counter(&db, 10);
+    assert!(midway >= 10);
+    let second = spawn_child(&dir, "inc", 100, &[]);
+    wait_success(first);
+    wait_success(second);
+    assert_eq!(poll_counter(&db, 200), 200);
+    let _ = std::fs::remove_dir_all(&dir);
+}

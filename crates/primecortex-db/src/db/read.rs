@@ -10,25 +10,33 @@ use crate::state::{State, ValueRef};
 
 impl DbShared {
     /// Read raw value bytes from a segment at absolute `offset`.
+    /// The cached reader slot is name-checked: a segment layout
+    /// change that reused this index reopens instead of reading
+    /// the wrong file.
     pub(crate) fn read_segment_value(
         &self,
+        segment_idx: usize,
         segment_name: &str,
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>> {
         let len = usize::try_from(len).map_err(|_| Error::Codec("value length overflow".into()))?;
         let mut buf = vec![0u8; len];
+        let mut readers = self.seg_readers.lock().unwrap_or_else(|e| e.into_inner());
+        if readers.len() <= segment_idx {
+            readers.resize_with(segment_idx + 1, || None);
+        }
+        let slot = &mut readers[segment_idx];
+        if slot.as_ref().is_none_or(|(name, _)| name != segment_name) {
+            let file = File::open(self.dir.join(segment_name))?;
+            *slot = Some((segment_name.to_string(), file));
+        }
+        let Some((_, file)) = slot.as_ref() else {
+            return Err(Error::Codec("segment reader missing".into()));
+        };
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
-            let mut readers = self.seg_readers.lock().unwrap_or_else(|e| e.into_inner());
-            if !readers.contains_key(segment_name) {
-                let file = File::open(self.dir.join(segment_name))?;
-                readers.insert(segment_name.to_string(), file);
-            }
-            let Some(file) = readers.get(segment_name) else {
-                return Err(Error::Codec("segment reader missing".into()));
-            };
             let mut done = 0usize;
             while done < len {
                 let n = file.read_at(&mut buf[done..], offset + done as u64)?;
@@ -41,9 +49,9 @@ impl DbShared {
         #[cfg(not(unix))]
         {
             use std::io::{Read, Seek, SeekFrom};
-            let mut file = File::open(self.dir.join(segment_name))?;
-            file.seek(SeekFrom::Start(offset))?;
-            file.read_exact(&mut buf)?;
+            let mut file_ref = file;
+            file_ref.seek(SeekFrom::Start(offset))?;
+            file_ref.read_exact(&mut buf)?;
         }
         Ok(buf)
     }
@@ -82,9 +90,9 @@ impl DbShared {
         // straight to their bytes via the verified-frame set.
         let frame_key = (*segment, *frame_offset, *frame_len);
         let bytes = if *frame_len > 0 && self.frame_verified(&frame_key) {
-            self.read_segment_value(&meta.name, *offset, *len)?
+            self.read_segment_value(*segment, &meta.name, *offset, *len)?
         } else if *frame_len > 0 {
-            let frame = self.read_segment_value(&meta.name, *frame_offset, *frame_len)?;
+            let frame = self.read_segment_value(*segment, &meta.name, *frame_offset, *frame_len)?;
             let corrupt = || Error::Corruption {
                 segment: meta.name.clone(),
                 offset: *frame_offset,
@@ -108,7 +116,7 @@ impl DbShared {
             let end = rel.checked_add(*len as usize).ok_or_else(corrupt)?;
             frame.get(rel..end).ok_or_else(corrupt)?.to_vec()
         } else {
-            self.read_segment_value(&meta.name, *offset, *len)?
+            self.read_segment_value(*segment, &meta.name, *offset, *len)?
         };
         if (*len as usize) > self.options.inline_max {
             self.cache.put(cache_key, bytes.clone());
