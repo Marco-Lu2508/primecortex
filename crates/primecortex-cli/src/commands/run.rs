@@ -2,7 +2,6 @@
 //! (`new_session`, `PersistingSink`, `build_agent`, `print_turn`).
 
 use super::*;
-use crate::WebFetchUrlFetcher;
 
 
 /// Session identity used by the sink: title derives from the first user
