@@ -92,6 +92,14 @@ impl DeferredStore {
             .insert(entry.exposed_name.clone(), entry);
     }
 
+    /// Drop one held-back entry and any activation for it (rollback of a
+    /// partially registered server, EXT-21).
+    pub fn remove(&self, exposed_name: &str) {
+        let mut inner = self.lock();
+        inner.entries.remove(exposed_name);
+        inner.activated.remove(exposed_name);
+    }
+
     /// Hold back one tool definition, failing with `false` (and
     /// keeping the existing entry) when `exposed_name` is already
     /// held — collision-checked variant of [`Self::register`].

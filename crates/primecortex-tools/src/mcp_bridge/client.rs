@@ -70,6 +70,22 @@ use std::time::Duration;
 /// answered automatically.
 pub const MRTR_MAX_ROUNDS: usize = 2;
 
+/// Bound on one MCP connect attempt (stdio handshake or one HTTP
+/// lifecycle/version attempt), EXT-22: a server that spawns/accepts but
+/// never answers must fail the load, not hang it.
+pub const MCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bound on one server's graceful close (EXT-22).
+pub const MCP_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum adopted `tools/list` input-schema size in serialized chars
+/// (EXT-23); larger schemas are replaced with a truncating stub.
+pub const MAX_MCP_SCHEMA_CHARS: usize = 32_768;
+
+/// Maximum bytes read from an HTTP `server/discover` probe response
+/// (EXT-23).
+pub const MAX_DISCOVER_PROBE_BODY_BYTES: usize = 1 << 20;
+
 /// The protocol lifecycle a connection actually negotiated (as opposed
 /// to the requested [`ProtocolMode`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,12 +254,22 @@ impl McpClient {
             ClientCapabilities::default(),
             Implementation::new("primecortex", env!("CARGO_PKG_VERSION")),
         );
-        let service = rmcp::serve_client_with_lifecycle(
-            client_info,
-            transport,
-            Self::stdio_lifecycle(server.mode),
+        let service = tokio::time::timeout(
+            MCP_CONNECT_TIMEOUT,
+            rmcp::serve_client_with_lifecycle(
+                client_info,
+                transport,
+                Self::stdio_lifecycle(server.mode),
+            ),
         )
         .await
+        .map_err(|_| {
+            PrimeCortexError::Tool(format!(
+                "mcp {}: connect timed out after {MCP_CONNECT_TIMEOUT:?} (mode={})",
+                server.name,
+                server.mode.as_str()
+            ))
+        })?
         .map_err(|e| {
             PrimeCortexError::Tool(format!(
                 "mcp {}: connect failed (mode={}): {e}",
@@ -340,6 +366,9 @@ impl McpClient {
             }
             let client = reqwest_013::Client::builder()
                 .default_headers(default_headers.clone())
+                // EXT-22: bound every HTTP request (connect and calls);
+                // tool calls carry their own 60 s bound on top of this.
+                .timeout(Duration::from_secs(60))
                 .build()
                 .map_err(|e| {
                     PrimeCortexError::Tool(format!(
@@ -378,10 +407,14 @@ impl McpClient {
             if let Some(pv) = pv_override {
                 client_info = client_info.with_protocol_version(pv.clone());
             }
-            match rmcp::serve_client_with_lifecycle(client_info, transport, lifecycle.clone()).await
+            match tokio::time::timeout(
+                MCP_CONNECT_TIMEOUT,
+                rmcp::serve_client_with_lifecycle(client_info, transport, lifecycle.clone()),
+            )
+            .await
             {
-                Ok(service) => return Ok(Self::finish(service, server)),
-                Err(e) => {
+                Ok(Ok(service)) => return Ok(Self::finish(service, server)),
+                Ok(Err(e)) => {
                     let msg = e.to_string();
                     let low = msg.to_ascii_lowercase();
                     let is_proto_rejection = low.contains("-32022")
@@ -392,6 +425,10 @@ impl McpClient {
                     if !is_proto_rejection || idx + 1 >= version_candidates.len() {
                         break;
                     }
+                }
+                Err(_) => {
+                    last_err = Some(format!("connect timed out after {MCP_CONNECT_TIMEOUT:?}"));
+                    break;
                 }
             }
         }
@@ -528,11 +565,18 @@ impl McpClient {
         };
         let mut seen_exposed: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
+        // Deferred-store entries added by this call, for rollback on any
+        // error below so a failed adaptation leaves no phantom entries
+        // in the shared store (EXT-21).
+        let mut added_deferred: Vec<String> = Vec::new();
         for def in self.list_tools_raw().await? {
             let exposed_name = format!("mcp.{}.{}", self.server.name, def.name);
             // Duplicate exposed names from one server are a hard
             // error, never a silent replace (registry collisions).
             if !seen_exposed.insert(exposed_name.clone()) {
+                for name in &added_deferred {
+                    self.deferred_store.remove(name);
+                }
                 return Err(PrimeCortexError::InvalidInput(format!(
                     "mcp {}: duplicate tool name `{}` from server (refusing silent replace)",
                     self.server.name, exposed_name
@@ -546,7 +590,8 @@ impl McpClient {
                     format!("MCP tool {} from server {}", def.name, self.server.name)
                 });
             let description = framed_mcp_description(&self.server.name, &raw_description);
-            let parameters = serde_json::Value::Object((*def.input_schema).clone());
+            let parameters =
+                cap_input_schema(serde_json::Value::Object((*def.input_schema).clone()));
             let (requires_approval, mutates) = annotation_flags(&def, self.server.trusted);
             match self.server.exposure_for(&def.name) {
                 Exposure::Direct => {
@@ -574,12 +619,16 @@ impl McpClient {
                         description: description.clone(),
                         parameters: parameters.clone(),
                     }) {
+                        for name in &added_deferred {
+                            self.deferred_store.remove(name);
+                        }
                         return Err(PrimeCortexError::InvalidInput(format!(
                             "mcp {}: deferred tool `{exposed_name}` collides with an \
                              already-held deferred tool (refusing silent replace)",
                             self.server.name
                         )));
                     }
+                    added_deferred.push(exposed_name.clone());
                     adapted.push(Arc::new(DeferredMcpTool {
                         exposed_name,
                         upstream_name: def.name.to_string(),
@@ -596,8 +645,28 @@ impl McpClient {
                     }) as Arc<dyn Tool>);
                 }
                 Exposure::Codemode => {
+                    // EXT-20: codemode tools register the gated proxy and
+                    // hold their entry in the deferred store (activatable
+                    // via `tool_search`), never the ungated `McpTool`.
                     report.deferred.push(exposed_name.clone());
-                    adapted.push(Arc::new(McpTool {
+                    if !self.deferred_store.try_register(DeferredEntry {
+                        exposed_name: exposed_name.clone(),
+                        upstream_name: def.name.to_string(),
+                        server_name: self.server.name.clone(),
+                        description: description.clone(),
+                        parameters: parameters.clone(),
+                    }) {
+                        for name in &added_deferred {
+                            self.deferred_store.remove(name);
+                        }
+                        return Err(PrimeCortexError::InvalidInput(format!(
+                            "mcp {}: deferred tool `{exposed_name}` collides with an \
+                             already-held deferred tool (refusing silent replace)",
+                            self.server.name
+                        )));
+                    }
+                    added_deferred.push(exposed_name.clone());
+                    adapted.push(Arc::new(CodemodeMcpTool {
                         exposed_name,
                         upstream_name: def.name.to_string(),
                         server_name: self.server.name.clone(),
@@ -607,6 +676,7 @@ impl McpClient {
                         mutates,
                         peer: self.peer().clone(),
                         timeout: Duration::from_secs(60),
+                        store: self.deferred_store.clone(),
                         elicitation_answers: self.elicitation_answers.clone(),
                         output_token_limit: self.server.output_token_limit,
                     }) as Arc<dyn Tool>);
@@ -624,6 +694,24 @@ impl McpClient {
     /// already in `registry` is an error, never a silent replace.
     pub async fn register_into(&self, registry: &mut ToolRegistry) -> Result<RegisterReport> {
         let (tools, report) = self.tools().await?;
+        // EXT-21: registration is atomic per server. Pre-validate every
+        // name against the registry (visible tools AND the deferred
+        // layer, via `get_any`) before inserting anything; on collision
+        // roll back this call's deferred-store entries and register
+        // nothing, so no phantom tools survive a dropped client.
+        for tool in &tools {
+            let name = tool.definition().name;
+            if registry.get_any(&name).is_some() {
+                for deferred_name in &report.deferred {
+                    self.deferred_store.remove(deferred_name);
+                }
+                return Err(PrimeCortexError::InvalidInput(format!(
+                    "mcp {}: tool registry: a tool named `{name}` is already registered \
+                     (refusing silent replace)",
+                    self.server.name
+                )));
+            }
+        }
         for tool in tools {
             let name = tool.definition().name;
             let is_codemode = self
@@ -658,12 +746,20 @@ impl McpClient {
         Ok(report)
     }
 
-    /// Gracefully close the connection (child exits).
+    /// Gracefully close the connection (child exits), bounded by
+    /// [`MCP_CLOSE_TIMEOUT`] so a wedged server cannot hang exit (EXT-22).
     pub async fn close(mut self) -> Result<()> {
-        self.service.close().await.map_err(|e| {
-            PrimeCortexError::Tool(format!("mcp {}: close failed: {e}", self.server.name))
-        })?;
-        Ok(())
+        match tokio::time::timeout(MCP_CLOSE_TIMEOUT, self.service.close()).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(PrimeCortexError::Tool(format!(
+                "mcp {}: close failed: {e}",
+                self.server.name
+            ))),
+            Err(_) => Err(PrimeCortexError::Tool(format!(
+                "mcp {}: close timed out after {MCP_CLOSE_TIMEOUT:?}",
+                self.server.name
+            ))),
+        }
     }
 }
 
@@ -687,6 +783,43 @@ fn negotiated_from_peer(peer: &Peer<RoleClient>) -> NegotiatedProtocol {
             server_identity: None,
         },
     }
+}
+
+/// Bound an adopted `tools/list` input schema (EXT-23): schemas whose
+/// serialized form exceeds [`MAX_MCP_SCHEMA_CHARS`] are replaced with a
+/// truncating stub instead of entering the prompt verbatim.
+fn cap_input_schema(value: serde_json::Value) -> serde_json::Value {
+    let serialized_chars = serde_json::to_string(&value)
+        .map(|s| s.chars().count())
+        .unwrap_or(usize::MAX);
+    if serialized_chars <= MAX_MCP_SCHEMA_CHARS {
+        return value;
+    }
+    serde_json::json!({
+        "type": "object",
+        "description": format!(
+            "[input schema truncated by PrimeCortex: exceeded {MAX_MCP_SCHEMA_CHARS} serialized chars]"
+        ),
+    })
+}
+
+/// Read at most `max_bytes` of a response body (EXT-23), stopping the
+/// stream as soon as the cap is reached instead of buffering it all.
+async fn read_capped_body(mut response: reqwest_013::Response, max_bytes: usize) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    while buf.len() < max_bytes {
+        match response.chunk().await {
+            Ok(Some(bytes)) => {
+                let take = (max_bytes - buf.len()).min(bytes.len());
+                buf.extend_from_slice(&bytes[..take]);
+                if take < bytes.len() {
+                    break;
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 /// Outcome of the raw HTTP `server/discover` probe used in `auto` mode.
@@ -757,7 +890,8 @@ async fn probe_discover_http(
         ))
     })?;
     let status = response.status().as_u16();
-    let text = response.text().await.unwrap_or_default();
+    // EXT-23: cap the probe body instead of buffering it whole.
+    let text = read_capped_body(response, MAX_DISCOVER_PROBE_BODY_BYTES).await;
     Ok(classify_discover_probe(status, &text))
 }
 
@@ -1096,7 +1230,7 @@ pub fn to_tool_definition_with_trust(
                 .unwrap_or_else(|| format!("MCP tool {} from server {server_name}", def.name))
                 .as_str(),
         ),
-        parameters: serde_json::Value::Object((*def.input_schema).clone()),
+        parameters: cap_input_schema(serde_json::Value::Object((*def.input_schema).clone())),
         // Derived from the upstream annotations + operator trust
         // (see `annotation_flags`): hint-less tools are
         // approval-gated and mutating by default; only a trusted
@@ -1117,13 +1251,33 @@ pub fn call_result_to_output(result: &rmcp::model::CallToolResult) -> ToolOutput
 /// `output_token_limit` is `Some(limit)`, joined text payloads longer
 /// than `limit * 4` chars are truncated to that bound and gain an
 /// elision marker naming the limit and the elided char count.
-/// Structured content is returned unchanged (it is not a text payload).
+/// Structured content and non-text blocks are capped by the same
+/// serialized bound (EXT-23) instead of passing through uncapped.
 #[must_use]
 pub fn call_result_to_output_with_limit(
     result: &rmcp::model::CallToolResult,
     output_token_limit: Option<usize>,
 ) -> ToolOutput {
     if let Some(structured) = &result.structured_content {
+        if let Some(limit) = output_token_limit {
+            let cap = limit.saturating_mul(4);
+            let serialized = serde_json::to_string(structured).unwrap_or_default();
+            let total = serialized.chars().count();
+            if total > cap {
+                let kept: String = serialized.chars().take(cap).collect();
+                return ToolOutput {
+                    content: serde_json::json!({
+                        "text": format!(
+                            "{kept}\n[structured output truncated by per-server \
+                             output_token_limit={limit} ({cap} chars); {} chars elided]",
+                            total - cap
+                        ),
+                        "structured_truncated": true,
+                    }),
+                    is_error: result.is_error.unwrap_or(false),
+                };
+            }
+        }
         return ToolOutput {
             content: structured.clone(),
             is_error: result.is_error.unwrap_or(false),
@@ -1145,7 +1299,21 @@ pub fn call_result_to_output_with_limit(
     let text = cap_text_payload(&joined, output_token_limit);
     let mut content = serde_json::json!({ "text": text });
     if !others.is_empty() {
-        content["blocks"] = serde_json::json!(others);
+        // EXT-23: non-text blocks obey the same serialized bound.
+        let mut blocks = serde_json::json!(others);
+        if let Some(limit) = output_token_limit {
+            let cap = limit.saturating_mul(4);
+            let serialized = serde_json::to_string(&blocks).unwrap_or_default();
+            let total = serialized.chars().count();
+            if total > cap {
+                blocks = serde_json::json!([{
+                    "truncated": true,
+                    "elided_chars": total,
+                    "note": "non-text blocks exceeded the per-server output cap",
+                }]);
+            }
+        }
+        content["blocks"] = blocks;
     }
     ToolOutput {
         content,
@@ -1327,6 +1495,88 @@ impl Tool for DeferredMcpTool {
                 requires_approval: self.requires_approval,
                 mutates: self.mutates,
             }
+        }
+    }
+
+    async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        if !self.is_activated() {
+            return Ok(ToolOutput::error(format!(
+                "tool {} is deferred and not activated: call `tool_search` first \
+                 (e.g. query \"{}\") to activate it for this session",
+                self.exposed_name, self.upstream_name
+            )));
+        }
+        let params = call_params(&self.upstream_name, arguments)?;
+        let result = tokio::time::timeout(
+            self.timeout,
+            call_tool_mrtr(
+                &self.peer,
+                params,
+                &self.elicitation_answers,
+                &self.server_name,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            PrimeCortexError::Tool(format!(
+                "mcp tool {} timed out after {:?}",
+                self.upstream_name, self.timeout
+            ))
+        })??;
+        Ok(call_result_to_output_with_limit(
+            &result,
+            self.output_token_limit,
+        ))
+    }
+}
+
+/// A codemode-exposed MCP tool: catalog-visible inside Code Mode
+/// (`codemode.search` discovery and schemas), but gated exactly like a
+/// deferred tool — `run()` refuses until `tool_search` activates the
+/// entry in the shared [`DeferredStore`] (EXT-20). It therefore cannot
+/// be invoked through `get_any`/catalog lookups ahead of activation.
+pub struct CodemodeMcpTool {
+    exposed_name: String,
+    upstream_name: String,
+    server_name: String,
+    description: String,
+    parameters: serde_json::Value,
+    requires_approval: bool,
+    mutates: bool,
+    peer: Peer<RoleClient>,
+    timeout: Duration,
+    store: Arc<DeferredStore>,
+    elicitation_answers: Arc<BTreeMap<String, serde_json::Value>>,
+    output_token_limit: Option<usize>,
+}
+
+impl CodemodeMcpTool {
+    /// PrimeCortex name (`mcp.<server>.<tool>`).
+    #[must_use]
+    pub fn exposed_name(&self) -> &str {
+        &self.exposed_name
+    }
+
+    /// Whether `tool_search` has activated this tool for the session.
+    #[must_use]
+    pub fn is_activated(&self) -> bool {
+        self.store.is_activated(&self.exposed_name)
+    }
+}
+
+#[async_trait]
+impl Tool for CodemodeMcpTool {
+    fn deferred_store(&self) -> Option<Arc<DeferredStore>> {
+        Some(Arc::clone(&self.store))
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: self.exposed_name.clone(),
+            description: self.description.clone(),
+            parameters: self.parameters.clone(),
+            requires_approval: self.requires_approval,
+            mutates: self.mutates,
         }
     }
 
@@ -1568,5 +1818,50 @@ mod probe_tests {
                 .expect("text")
                 .contains("elided")
         );
+    }
+
+    #[tokio::test]
+    async fn ext23_capped_body_read_stops_at_the_cap() {
+        use super::read_capped_body;
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let body = "x".repeat(2 * 1024 * 1024);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let resp = reqwest_013::Client::new()
+            .get(format!("http://{addr}/big"))
+            .send()
+            .await
+            .expect("request");
+        let text = read_capped_body(resp, 4096).await;
+        assert_eq!(text.len(), 4096);
+        assert!(text.bytes().all(|b| b == b'x'));
+    }
+
+    #[test]
+    fn ext23_non_text_blocks_are_capped() {
+        use super::call_result_to_output_with_limit;
+        use rmcp::model::{CallToolResult, ContentBlock, ResourceContents};
+        // A fat embedded resource block far above a tiny cap.
+        let resource = ResourceContents::text("x".repeat(20_000), "fake://big");
+        let result = CallToolResult::success(vec![ContentBlock::resource(resource)]);
+        let out = call_result_to_output_with_limit(&result, Some(2));
+        let serialized = serde_json::to_string(&out.content).expect("serialize");
+        assert!(
+            serialized.len() < 1_000,
+            "non-text blocks must be capped, got {} chars",
+            serialized.len()
+        );
+        assert!(serialized.contains("truncated"), "{serialized:.200}");
     }
 }
