@@ -109,6 +109,7 @@ async fn in_process_fake_registers_and_calls_through_loader() {
         transport: McpTransport::Stdio,
         exposure: Exposure::Direct,
         mode: ProtocolMode::Auto,
+        trusted: false,
         tools: HashMap::new(),
     };
     let client = connect_in_process(server).await;
@@ -166,6 +167,7 @@ async fn loader_keeps_clients_alive_for_registered_tools() {
                 transport: McpTransport::Stdio,
                 exposure: Exposure::Direct,
                 mode: ProtocolMode::Auto,
+                trusted: false,
                 tools: HashMap::new(),
             },
         )]),

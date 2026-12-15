@@ -293,6 +293,7 @@ pub fn install_mcp_preset(
         env,
         exposure,
         mode: ProtocolMode::Auto,
+        trusted: false,
         tools: HashMap::new(),
     };
     cfg.servers.insert(server.name.clone(), server.clone());
@@ -361,6 +362,7 @@ pub fn add_custom_mcp(
             Exposure::Direct
         },
         mode: ProtocolMode::Auto,
+        trusted: false,
         tools: HashMap::new(),
     };
     let mut cfg = load_mcp_config(data_dir)?;

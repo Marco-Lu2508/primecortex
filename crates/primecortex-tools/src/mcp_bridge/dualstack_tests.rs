@@ -344,6 +344,7 @@ fn http_config(name: &str, url: String, mode: ProtocolMode) -> McpServerConfig {
         env: HashMap::new(),
         exposure: Exposure::Direct,
         mode,
+        trusted: false,
         tools: HashMap::new(),
     }
 }

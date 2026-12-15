@@ -146,6 +146,12 @@ pub struct McpServerConfig {
     /// Tool exposure mode.
     #[serde(default)]
     pub exposure: Exposure,
+    /// Operator trust in this server (default `false`). Only for a
+    /// trusted server may upstream hints lower approval: a
+    /// `readOnlyHint` from an untrusted server never makes a tool
+    /// approval-free/non-mutating (see `annotation_flags`).
+    #[serde(default)]
+    pub trusted: bool,
     /// Protocol lifecycle mode (`auto` default: discover-first dual-stack).
     #[serde(default)]
     pub mode: ProtocolMode,
@@ -438,5 +444,15 @@ X-Custom-Key = "static-val"
         unsafe {
             std::env::remove_var("PC_MCP_TEST_TOKEN");
         }
+    }
+
+    #[test]
+    fn trusted_defaults_false_and_parses_true() {
+        let cfg = McpConfig::from_toml(
+            "[servers.plain]\nname=\"plain\"\ncommand=\"c\"\n[servers.trusted]\nname=\"trusted\"\ncommand=\"c\"\ntrusted=true\n",
+        )
+        .expect("parse");
+        assert!(!cfg.servers.get("plain").expect("plain").trusted);
+        assert!(cfg.servers.get("trusted").expect("trusted").trusted);
     }
 }
