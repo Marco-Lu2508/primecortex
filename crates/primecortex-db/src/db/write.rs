@@ -131,6 +131,7 @@ impl Db {
                 group_new_tables,
                 next_table_id,
                 own_overlay: BTreeMap::new(),
+                generation,
                 table_cache: None,
                 ops: Vec::new(),
                 new_tables: Vec::new(),
@@ -181,9 +182,20 @@ impl Db {
             });
             group.est_bytes += est;
             for (tid, entries) in own_overlay {
-                let group_entries = group.overlay.entry(tid).or_default();
-                for (key, value) in entries {
-                    group_entries.insert(key, (generation, value));
+                // Own-overlay entries are generation-stamped at
+                // insert time (same shape as the group overlay),
+                // so a table with no group entries yet moves its
+                // whole map across in O(1) instead of re-inserting
+                // every key; occupied tables merge per entry.
+                match group.overlay.entry(tid) {
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert(entries);
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut slot) => {
+                        for (key, value) in entries {
+                            slot.get_mut().insert(key, value);
+                        }
+                    }
                 }
             }
             for (id, name) in new_tables {

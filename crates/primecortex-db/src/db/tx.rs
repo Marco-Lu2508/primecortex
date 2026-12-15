@@ -1,11 +1,11 @@
 //! Transaction closure handle: reads see own writes, queued
 //! generations, then applied state.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use super::{DbShared, FastMap, FrameOp, OverlayMap, validate_table_name};
+use super::{DbShared, FrameOp, OverlayMap, validate_table_name};
 use crate::codec::frame::Op;
 use crate::error::{Error, Result};
 use crate::maintainer::IndexMaintainer;
@@ -29,7 +29,12 @@ pub struct Tx<'a> {
     pub(crate) group_overlay: &'a OverlayMap,
     pub(crate) group_new_tables: &'a [(u64, String, u64)],
     pub(crate) next_table_id: &'a mut u64,
-    pub(crate) own_overlay: BTreeMap<u64, FastMap<Vec<u8>, Option<Vec<u8>>>>,
+    pub(crate) own_overlay: OverlayMap,
+    /// This transaction's group generation, stamped on every
+    /// own-overlay entry at insert time so the group merge in
+    /// `write` can move whole per-table maps across when the
+    /// group overlay has no entry for the table yet.
+    pub(crate) generation: u64,
     /// Last table resolved by `ensure_table` (name -> id): bulk
     /// closures put to one table repeatedly, and name->id is
     /// immutable within a transaction, so the cache is exact.
@@ -79,7 +84,7 @@ impl<'a> Tx<'a> {
     }
 
     fn visible(&self, table_id: u64, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        if let Some(value) = self
+        if let Some((_, value)) = self
             .own_overlay
             .get(&table_id)
             .and_then(|entries| entries.get(key))
@@ -103,7 +108,7 @@ impl<'a> Tx<'a> {
     /// `visible` does (maintainer notification in `apply` needs
     /// the old bytes for overwrites).
     fn put_old(&self, table_id: u64, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        if let Some(value) = self
+        if let Some((_, value)) = self
             .own_overlay
             .get(&table_id)
             .and_then(|entries| entries.get(key))
@@ -128,7 +133,7 @@ impl<'a> Tx<'a> {
         self.own_overlay
             .entry(table_id)
             .or_default()
-            .insert(key.to_vec(), value);
+            .insert(key.to_vec(), (self.generation, value));
     }
 
     /// Fetch the visible value for `(table, key)`.
@@ -224,7 +229,7 @@ impl<'a> Tx<'a> {
             }
         }
         if let Some(entries) = self.own_overlay.get(&tid) {
-            for (key, value) in entries {
+            for (key, (_, value)) in entries {
                 if value.is_some() && key.starts_with(prefix) {
                     candidates.insert(key.clone());
                 }
@@ -274,7 +279,7 @@ impl<'a> Tx<'a> {
             }
         }
         if let Some(entries) = self.own_overlay.get(&tid) {
-            for (key, value) in entries {
+            for (key, (_, value)) in entries {
                 if key.starts_with(prefix) {
                     if value.is_some() {
                         keys.insert(key.clone());
@@ -345,7 +350,7 @@ impl<'a> Tx<'a> {
             }
         }
         if let Some(entries) = self.own_overlay.get(&tid) {
-            for (key, value) in entries {
+            for (key, (_, value)) in entries {
                 if value.is_some() {
                     candidates.insert(key.clone());
                 }

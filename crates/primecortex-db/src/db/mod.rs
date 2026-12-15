@@ -116,10 +116,6 @@ impl std::hash::Hasher for FastHasher {
     }
 }
 
-/// Hash map with [`FastHasher`] (transaction overlays only; see
-/// the hasher doc for the threat-model note).
-pub(crate) type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
-
 /// Visible unapplied writes for queued generations, grouped by
 /// table: `table_id -> key -> (generation, value)`. Per-table
 /// inner maps let transaction reads probe with a borrowed key
