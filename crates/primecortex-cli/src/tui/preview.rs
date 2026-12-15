@@ -160,20 +160,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[test]
     fn preview_refuses_symlink_escape() {
         let root = temp_root("symlink");
         let outside =
             std::env::temp_dir().join(format!("pc-tui-link-target-{}.txt", uuid::Uuid::new_v4()));
         std::fs::write(&outside, "linked secret").expect("write target");
-        #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, root.join("link.txt")).expect("symlink");
-        #[cfg(unix)]
-        {
-            let (_p, content, _s) = read_file_preview(&root, "link.txt");
-            assert!(content.contains("escapes the workspace"), "{content}");
-            assert!(!content.contains("linked secret"), "{content}");
-        }
+        let (_p, content, _s) = read_file_preview(&root, "link.txt");
+        assert!(content.contains("escapes the workspace"), "{content}");
+        assert!(!content.contains("linked secret"), "{content}");
         let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&root);
     }
