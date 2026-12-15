@@ -2,7 +2,7 @@
 //! the task only when the skill text is in its context.
 
 use super::*;
-use crate::recorded::{check_skill_promotion, load_eval_run, record_skill_eval_run};
+use crate::recorded::{check_skill_promotion, load_eval_run, record_skill_eval_run, skill_sha256};
 use async_trait::async_trait;
 use futures::stream::{self, Stream};
 use primecortex_provider::{CompletionRequest, Provider, ProviderEvent, ToolCallRequest};
@@ -99,18 +99,19 @@ async fn skill_bench_ab_produces_bound_live_record_that_promotes() {
         marker: "SKILL-MARKER-777".to_owned(),
         wrote: AtomicBool::new(false),
     });
-    let report = run_skill_bench(
+    let scenarios = ArtifactScenario::builtin_v2();
+    let report = run_skill_bench(SkillBenchInput {
         provider,
-        Arc::new(tools),
-        AgentConfig::default(),
-        Some(root.to_string_lossy().as_ref()),
-        &registry,
-        "greeting-helper",
-        &sha,
-        &ArtifactScenario::builtin_v2(),
-        false,
-        HarnessProfile::Rich,
-    )
+        tools: Arc::new(tools),
+        base_cfg: AgentConfig::default(),
+        selection_cwd: Some(root.to_string_lossy().into_owned()),
+        registry: &registry,
+        skill_name: "greeting-helper",
+        skill_sha256: &sha,
+        scenarios: &scenarios,
+        include_held_out: false,
+        profile: HarnessProfile::Rich,
+    })
     .await
     .expect("skill applies to the greeting task");
     assert_eq!(report.task_ids, vec!["write-file-content".to_owned()]);
@@ -165,21 +166,22 @@ async fn skill_bench_no_applicable_task_records_nothing() {
     .expect("write skill");
     let registry = SkillRegistry::load_dir(&skills_root).expect("load skills");
     let sha = skill_sha256(b"cooking");
-    let report = run_skill_bench(
-        Arc::new(MarkerProvider {
+    let scenarios = ArtifactScenario::builtin_v2();
+    let report = run_skill_bench(SkillBenchInput {
+        provider: Arc::new(MarkerProvider {
             marker: "SKILL-MARKER-777".to_owned(),
             wrote: AtomicBool::new(false),
         }),
-        Arc::new(ToolRegistry::new()),
-        AgentConfig::default(),
-        Some(root.to_string_lossy().as_ref()),
-        &registry,
-        "cooking-helper",
-        &sha,
-        &ArtifactScenario::builtin_v2(),
-        false,
-        HarnessProfile::Rich,
-    )
+        tools: Arc::new(ToolRegistry::new()),
+        base_cfg: AgentConfig::default(),
+        selection_cwd: Some(root.to_string_lossy().into_owned()),
+        registry: &registry,
+        skill_name: "cooking-helper",
+        skill_sha256: &sha,
+        scenarios: &scenarios,
+        include_held_out: false,
+        profile: HarnessProfile::Rich,
+    })
     .await;
     assert!(
         report.is_none(),

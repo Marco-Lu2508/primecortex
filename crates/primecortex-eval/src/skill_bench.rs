@@ -102,34 +102,47 @@ fn mean_of(values: &[f32]) -> f32 {
     }
 }
 
-/// Run the skill A/B over `scenarios` and return the report, or
-/// `None` when the skill applies to no (in-split) task — the caller
-/// records nothing in that case and says so. `skill_sha256` must be
-/// the recorded module's `skill_sha256` of the exact `SKILL.md` file
-/// bytes for `skill_name`; `selection_cwd` scopes selection.
-pub async fn run_skill_bench(
-    provider: Arc<dyn Provider>,
-    tools: Arc<ToolRegistry>,
-    base_cfg: AgentConfig,
-    selection_cwd: Option<&str>,
-    registry: &SkillRegistry,
-    skill_name: &str,
-    skill_sha256: &str,
-    scenarios: &[ArtifactScenario],
-    include_held_out: bool,
-    profile: HarnessProfile,
-) -> Option<SkillBenchReport> {
-    let doc = registry.get(skill_name)?.clone();
+/// Inputs for [`run_skill_bench`] (one struct so the call stays
+/// explicit about which provider/config/skill bytes it binds).
+pub struct SkillBenchInput<'a> {
+    /// Provider driving both arms (same instance, same seeds).
+    pub provider: Arc<dyn Provider>,
+    /// Tool registry for both arms.
+    pub tools: Arc<ToolRegistry>,
+    /// Base agent config (arm A clears its skill registry; arm B
+    /// replaces it with only the skill under test).
+    pub base_cfg: AgentConfig,
+    /// Cwd scoping selection ("applies to"); `None` = unscoped.
+    pub selection_cwd: Option<String>,
+    /// Registry the skill is selected/loaded from.
+    pub registry: &'a SkillRegistry,
+    /// Name of the skill under test.
+    pub skill_name: &'a str,
+    /// SHA-256 of the skill's exact `SKILL.md` file bytes.
+    pub skill_sha256: &'a str,
+    /// Bench tasks to select over.
+    pub scenarios: &'a [ArtifactScenario],
+    /// Include held-out tasks in selection/runs.
+    pub include_held_out: bool,
+    /// Harness profile for both arms.
+    pub profile: HarnessProfile,
+}
+
+/// Run the skill A/B over the selected scenarios and return the
+/// report, or `None` when the skill applies to no (in-split) task
+/// — the caller records nothing in that case and says so.
+pub async fn run_skill_bench(input: SkillBenchInput<'_>) -> Option<SkillBenchReport> {
+    let doc = input.registry.get(input.skill_name)?.clone();
     let presented = only_skill_registry(&doc);
     let mut selected: Vec<ArtifactScenario> = Vec::new();
-    for scenario in scenarios {
-        if scenario.split == Split::HeldOut && !include_held_out {
+    for scenario in input.scenarios {
+        if scenario.split == Split::HeldOut && !input.include_held_out {
             continue;
         }
         let applies = presented
-            .select_for_project(&scenario.prompt, selection_cwd)
+            .select_for_project(&scenario.prompt, input.selection_cwd.as_deref())
             .iter()
-            .any(|(name, _)| name == skill_name);
+            .any(|(name, _)| name == input.skill_name);
         if applies {
             let mut stripped = scenario.clone();
             stripped.fake_script = None;
@@ -141,21 +154,28 @@ pub async fn run_skill_bench(
     }
     let opts = ArtifactBenchOpts {
         include_held_out: true,
-        profile,
+        profile: input.profile,
     };
-    let mut cfg_a = base_cfg.clone();
+    let mut cfg_a = input.base_cfg.clone();
     cfg_a.skill_registry = None;
     let report_a = run_artifact_scenarios(
-        Arc::clone(&provider),
-        Arc::clone(&tools),
+        Arc::clone(&input.provider),
+        Arc::clone(&input.tools),
         cfg_a,
         &selected,
         &opts,
     )
     .await;
-    let mut cfg_b = base_cfg;
+    let mut cfg_b = input.base_cfg;
     cfg_b.skill_registry = Some(Arc::new(std::sync::Mutex::new(presented)));
-    let report_b = run_artifact_scenarios(provider.clone(), tools, cfg_b, &selected, &opts).await;
+    let report_b = run_artifact_scenarios(
+        Arc::clone(&input.provider),
+        input.tools,
+        cfg_b,
+        &selected,
+        &opts,
+    )
+    .await;
     let scores_a: BTreeMap<String, f32> = report_a
         .runs
         .iter()
@@ -176,9 +196,9 @@ pub async fn run_skill_bench(
         )
     };
     Some(SkillBenchReport {
-        skill_name: skill_name.to_owned(),
-        skill_sha256: skill_sha256.to_owned(),
-        provider_mode: provider_mode_for_slug(provider.slug()).to_owned(),
+        skill_name: input.skill_name.to_owned(),
+        skill_sha256: input.skill_sha256.to_owned(),
+        provider_mode: provider_mode_for_slug(input.provider.slug()).to_owned(),
         arm_a_mean: arm(&scores_a),
         arm_b_mean: arm(&scores_b),
         task_ids,

@@ -60,7 +60,7 @@ pub use scenario::{
     ScenarioKind, Split, TraceInfo, collect_glob_matches, evaluate_check, fingerprint, glob_match,
     max_consecutive_repeat, safe_join, walk_relative_files,
 };
-pub use skill_bench::{SkillBenchReport, provider_mode_for_slug, run_skill_bench};
+pub use skill_bench::{SkillBenchInput, SkillBenchReport, provider_mode_for_slug, run_skill_bench};
 pub use specificity::{LessonAuditRow, SpecificityGateSummary, evaluate_lesson_specificity_batch};
 pub use suite::{
     ArmEfficiency, PilotArm, RecordEfficiency, SeedObservation, SuiteOpts, SuiteReport, SuiteTask,

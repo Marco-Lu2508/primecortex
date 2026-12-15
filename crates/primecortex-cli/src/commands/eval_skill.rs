@@ -48,18 +48,19 @@ pub(crate) async fn cmd_eval_bench_skill(
         pick_provider_for_role(&flags, flags_role(&flags))?
     };
     let selection_cwd = cwd(&flags);
-    let report = primecortex_eval::run_skill_bench(
+    let scenarios = primecortex_eval::ArtifactScenario::builtin_v2();
+    let report = primecortex_eval::run_skill_bench(primecortex_eval::SkillBenchInput {
         provider,
-        registry(),
-        flags_agent_config(&flags),
-        Some(&selection_cwd),
-        &skill_registry,
-        &skill_name,
-        &sha,
-        &primecortex_eval::ArtifactScenario::builtin_v2(),
+        tools: registry(),
+        base_cfg: flags_agent_config(&flags),
+        selection_cwd: Some(selection_cwd),
+        registry: &skill_registry,
+        skill_name: &skill_name,
+        skill_sha256: &sha,
+        scenarios: &scenarios,
         include_held_out,
         profile,
-    )
+    })
     .await;
     let Some(report) = report else {
         println!(

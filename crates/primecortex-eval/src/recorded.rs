@@ -205,7 +205,7 @@ pub fn check_skill_promotion(
             binding.task_count
         ));
     }
-    if !(binding.arm_b_mean > binding.arm_a_mean) {
+    if binding.arm_b_mean.partial_cmp(&binding.arm_a_mean) != Some(std::cmp::Ordering::Greater) {
         return Err(format!(
             "promotion refused: arm B mean {:.3} is not strictly above arm A mean {:.3} \
              ({} task(s)); the skill showed no measured win",
