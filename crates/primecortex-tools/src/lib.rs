@@ -66,14 +66,14 @@ pub use builtins::{
     ReadFileTool, RepoMapTool, RlmSpawnBridge, SandboxBackend, SandboxOutput, ScreenshotBackend,
     ShellKillTool, ShellListTool, ShellOpenTool, ShellReadTool, ShellRunTool, ShellWaitTool,
     ShellWriteTool, TodoListTool, VisionAnalyzeTool, VoiceSpeakTool, VoiceStatus,
-    VoiceTranscribeTool, WebFetchTool, WebSearchTool, WriteFileTool, register_codemode_tools,
-    voice_status,
+    VoiceTranscribeTool, WebFetchTool, WebSearchTool, WriteFileTool,
+    register_codemode_tools, register_codemode_tools_with_gate, voice_status,
 };
 pub use mcp_bridge::{
     DeferredBuiltinTool, DeferredStore, LoadedMcp, McpConfig, McpServerConfig, ToolSearchTool,
     load_mcp_config, load_mcp_into, mcp_config_path,
 };
-pub use registry::ToolRegistry;
+pub use registry::{CallGate, GateVerdict, ToolRegistry};
 
 /// Build a [`ToolRegistry`] pre-populated with every built-in:
 /// `fs.read`, `fs.write`, `fs.edit`, `fs.ls`, `fs.grep`, `shell.run`,

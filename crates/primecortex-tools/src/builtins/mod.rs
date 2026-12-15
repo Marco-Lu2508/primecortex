@@ -756,7 +756,10 @@ pub use browser_session::{
     BrowserNewTabTool, BrowserOpenTool, BrowserSnapshotTool, BrowserSwitchTabTool, BrowserTabsTool,
 };
 pub use code_exec::CodeExecTool;
-pub use codemode::{CodeModeExecuteTool, CodeModeSearchTool, register_codemode_tools};
+pub use codemode::{
+    CodeModeExecuteTool, CodeModeSearchTool, register_codemode_tools,
+    register_codemode_tools_with_gate,
+};
 pub use computer::{
     ComputerClickTool, ComputerScreenshotTool, ComputerTypeTool, ScreenshotBackend,
 };
