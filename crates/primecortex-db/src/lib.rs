@@ -1,0 +1,26 @@
+//! CortexDB (`primecortex-db`): pure-Rust log-structured embedded database.
+//!
+//! Segments of CRC-checked transaction frames, in-memory ordered indexes,
+//! multi-process safety via a file lock, group commit, and a typed JSON
+//! table layer over raw byte tables.
+
+pub mod cache;
+pub mod codec;
+pub mod db;
+pub mod error;
+pub mod key;
+pub mod lock;
+pub mod maintainer;
+pub mod manifest;
+pub mod options;
+pub mod recovery;
+pub mod segment;
+pub mod state;
+pub mod table;
+
+pub use db::{Db, Stats};
+pub use error::{Error, Result};
+pub use key::{Key, KeyReader};
+pub use maintainer::{IndexDef, Maintainer, TableDef};
+pub use options::{Durability, IoHook, Options};
+pub use table::Table;

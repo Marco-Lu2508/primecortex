@@ -1961,6 +1961,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "primecortex-db"
+version = "0.9.3"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "primecortex-eval"
 version = "0.9.3"
 dependencies = [

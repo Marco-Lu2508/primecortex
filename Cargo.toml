@@ -13,6 +13,7 @@ members = [
     "crates/primecortex-vault",
     "crates/primecortex-eval",
     "crates/primecortex-cli",
+    "crates/primecortex-db",
 ]
 
 [workspace.package]
@@ -40,6 +41,7 @@ primecortex-acp = { path = "crates/primecortex-acp", version = "0.9.3" }
 primecortex-a2a = { path = "crates/primecortex-a2a", version = "0.9.3" }
 primecortex-vault = { path = "crates/primecortex-vault", version = "0.9.3" }
 primecortex-eval = { path = "crates/primecortex-eval", version = "0.9.3" }
+primecortex-db = { path = "crates/primecortex-db", version = "0.9.3" }
 
 # Shared
 serde = { version = "1", features = ["derive"] }

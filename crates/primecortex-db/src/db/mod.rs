@@ -1,0 +1,312 @@
+//! Database handle, shared state, and administrative operations.
+//!
+//! Lock order (never inverted): `admin` → `writer_gate` → file lock
+//! (`LOCK`) → `commit_serial` → `group` (Mutex) → `state` (RwLock).
+//! Readers take only `group` + `state` (inside catch-up). Group commit
+//! details live in `write`/`commit`; catch-up in `catch_up`; the read
+//! view in `read`.
+
+pub mod admin;
+pub mod apply;
+pub mod catch_up;
+pub mod commit;
+pub mod read;
+pub mod rotate;
+pub mod tx;
+pub mod view;
+pub mod write;
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+
+pub use tx::Tx;
+
+use crate::cache::ShardedCache;
+use crate::codec::frame::{Op, OpLoc};
+use crate::error::{Error, Result};
+use crate::lock::ExclusiveLock;
+use crate::maintainer::{IndexMaintainer, Maintainer, TableDef};
+use crate::manifest::Manifest;
+use crate::options::{IoHook, Options};
+use crate::state::State;
+
+/// One prepared op inside a group-commit frame, with the pre-image
+/// captured at transaction time for maintainer notification.
+#[derive(Debug, Clone)]
+pub struct FrameOp {
+    /// The frame op to encode/apply.
+    pub op: Op,
+    /// Value before this op (put/delete), if any.
+    pub old: Option<Vec<u8>>,
+    /// `(key, old value)` pairs removed by a delete-prefix, in key order.
+    pub removed: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// One encoded transaction frame awaiting group write/apply.
+#[derive(Debug)]
+pub struct PreparedFrame {
+    /// Start offset of this frame inside the group buffer.
+    pub start: usize,
+    /// Frame length in bytes.
+    pub len: usize,
+    /// Global monotonic txid (order check only; identity is position).
+    pub txid: u64,
+    /// Buffer generation this frame belongs to.
+    pub generation: u64,
+    /// Ops with pre-images.
+    pub ops: Vec<FrameOp>,
+    /// Estimated encoded size (group cap accounting).
+    pub est: usize,
+    /// Per-op payload locations from encoding.
+    pub locs: Vec<OpLoc>,
+    /// Segment name chosen at write time.
+    pub seg_name: String,
+    /// Frame offset within its segment, chosen at write time.
+    pub frame_offset: u64,
+    /// Completion channel notified once the group commits or rolls back.
+    pub completed: Option<std::sync::mpsc::Sender<std::result::Result<(), String>>>,
+}
+
+/// Visible unapplied writes for queued generations:
+/// `(table_id, key) -> (generation, value)`.
+pub type OverlayMap = BTreeMap<(u64, Vec<u8>), (u64, Option<Vec<u8>>)>;
+
+/// In-flight group-commit accumulation (writers encode under this lock).
+#[derive(Debug)]
+pub struct GroupInner {
+    /// Visible-but-unapplied writes: `(table_id, key) -> (generation, value)`.
+    pub overlay: OverlayMap,
+    /// Tables created by not-yet-applied frames: `(id, name, generation)`.
+    pub new_tables: Vec<(u64, String, u64)>,
+    /// Next table id to allocate (monotonic, gaps allowed). Allocated
+    /// only while this process holds the file lock for a generation, so
+    /// ids cannot collide across processes.
+    pub next_table_id: u64,
+    /// Estimated encoded bytes of queued frames (group size cap).
+    pub est_bytes: usize,
+    /// Reusable leader write buffer (encoded frames of one generation).
+    pub buf: Vec<u8>,
+    /// Reusable payload staging buffer for frame encoding.
+    pub scratch: Vec<u8>,
+    /// Prepared frames of the current generation.
+    pub frames: Vec<PreparedFrame>,
+    /// Current buffer generation id.
+    pub generation: u64,
+    /// A leader is currently writing/applying a taken generation.
+    pub leader_active: bool,
+    /// A generator thread owns the current file-lock generation
+    /// (between writer-gate acquisition and loop end). Followers may
+    /// encode only while this is set.
+    pub generation_open: bool,
+    /// The generator has acquired the exclusive file lock. Followers
+    /// wait on the condvar until this is set, guaranteeing their
+    /// catch-up + closure run while no peer can commit.
+    pub file_held: bool,
+}
+
+/// Database state behind the `state` RwLock.
+pub struct DbInner {
+    /// Replayed/applied in-memory state.
+    pub state: State,
+    /// Manifest mirror (segment list + generation).
+    pub manifest: Manifest,
+    /// `(len, mtime)` of MANIFEST as last seen; catch-up re-reads the
+    /// file only when this stamp changes.
+    pub manifest_stamp: Option<(u64, std::time::SystemTime)>,
+    /// Built-in secondary-index maintainer.
+    pub index_maintainer: Arc<IndexMaintainer>,
+    /// Custom maintainers by table name.
+    pub maintainers: Vec<(String, Arc<dyn Maintainer>)>,
+    /// Registered table definitions (for rebuilds after reload).
+    pub table_defs: HashMap<String, TableDef>,
+}
+
+/// All shared database state. `Db` clones are cheap `Arc` handles.
+pub struct DbShared {
+    /// Database directory.
+    pub dir: PathBuf,
+    /// Open options for this handle.
+    pub options: Options,
+    /// In-memory state (reads under read lock, writes under write lock).
+    pub state: RwLock<DbInner>,
+    /// Group-commit accumulation.
+    pub group: Mutex<GroupInner>,
+    /// Serializes physical write+apply of generations.
+    pub commit_serial: Mutex<()>,
+    /// Serializes admin operations (define/flush/backup).
+    pub admin: Mutex<()>,
+    /// Held by the generator thread for a whole file-lock generation
+    /// (flock acquisition → encode → write → apply → unlock). Followers
+    /// never take it; they encode under the generator's flock instead.
+    pub writer_gate: Mutex<()>,
+    /// Signalled when `file_held` / generation flags change.
+    pub gen_cond: std::sync::Condvar,
+    /// Sharded LRU value cache keyed by `ValueRef` identity.
+    pub cache: ShardedCache,
+    /// `LOCK` file handle for inter-process locking.
+    pub lock_file: File,
+    /// Read handles for segment files, by name.
+    pub seg_readers: Mutex<HashMap<String, File>>,
+    /// Bytes dropped by recovery during `open` (torn tail or repair).
+    pub repaired_bytes: u64,
+}
+
+/// CortexDB handle. Cloneable; all clones share one database.
+#[derive(Clone)]
+pub struct Db {
+    shared: Arc<DbShared>,
+}
+
+impl std::fmt::Debug for Db {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Db").field("dir", &self.shared.dir).finish()
+    }
+}
+
+/// Point-in-time counters returned by [`Db::stats`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Current generation.
+    pub generation: u64,
+    /// Number of segment files.
+    pub segments: usize,
+    /// Total valid segment bytes.
+    pub total_bytes: u64,
+    /// Encoded bytes belonging to live records.
+    pub live_bytes: u64,
+    /// `total_bytes - live_bytes`.
+    pub dead_bytes: u64,
+    /// Live keys across all tables (including `__tables`).
+    pub keys: usize,
+    /// Registered tables (including `__tables` once created).
+    pub tables: usize,
+    /// Highest txid applied by this process.
+    pub last_txid: u64,
+    /// Active segment length in bytes.
+    pub active_segment_bytes: u64,
+    /// Cached file-backed values.
+    pub cache_entries: usize,
+    /// Cached value bytes.
+    pub cache_bytes: u64,
+    /// Bytes dropped by recovery at open.
+    pub repaired_bytes: u64,
+}
+
+/// Validate a user table name (system tables use the `__` prefix).
+pub(crate) fn validate_table_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.starts_with("__") {
+        return Err(Error::InvalidTable(name.to_string()));
+    }
+    Ok(())
+}
+
+/// `(len, mtime)` stamp of the MANIFEST file, if present.
+pub(crate) fn manifest_stamp_of(dir: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let meta = std::fs::metadata(dir.join("MANIFEST")).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+impl DbShared {
+    pub(crate) fn lock_state_write(&self) -> std::sync::RwLockWriteGuard<'_, DbInner> {
+        self.state.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn lock_state_read(&self) -> std::sync::RwLockReadGuard<'_, DbInner> {
+        self.state.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn lock_group(&self) -> std::sync::MutexGuard<'_, GroupInner> {
+        self.group.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn lock_serial(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.commit_serial.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn lock_admin(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.admin.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn lock_gate(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.writer_gate.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn hook(&self) -> Option<&dyn IoHook> {
+        self.options.io_hook.as_deref()
+    }
+
+    /// Refresh the cheap MANIFEST stamp after a load/store.
+    pub(crate) fn refresh_stamp(&self, inner: &mut DbInner) {
+        inner.manifest_stamp = manifest_stamp_of(&self.dir);
+    }
+}
+
+impl Db {
+    /// Open (creating if needed) the database at `dir`.
+    ///
+    /// Recovery runs under the exclusive `LOCK` file lock so a torn tail
+    /// is truncated only while no peer writer is mid-append.
+    pub fn open(dir: impl AsRef<Path>, options: Options) -> Result<Db> {
+        let dir = dir.as_ref().to_path_buf();
+        std::fs::create_dir_all(&dir)?;
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("LOCK"))?;
+        let outcome = {
+            let _guard = ExclusiveLock::acquire(&lock_file)?;
+            crate::recovery::load(&dir, &options, true)?
+        };
+        let stamp = manifest_stamp_of(&dir);
+        let shared = Arc::new(DbShared {
+            group: Mutex::new(GroupInner {
+                overlay: BTreeMap::new(),
+                new_tables: Vec::new(),
+                next_table_id: outcome.state.next_table_id,
+                est_bytes: 0,
+                buf: Vec::new(),
+                scratch: Vec::new(),
+                frames: Vec::new(),
+                generation: 0,
+                leader_active: false,
+                generation_open: false,
+                file_held: false,
+            }),
+            state: RwLock::new(DbInner {
+                state: outcome.state,
+                manifest: outcome.manifest,
+                manifest_stamp: stamp,
+                index_maintainer: Arc::new(IndexMaintainer::new()),
+                maintainers: Vec::new(),
+                table_defs: HashMap::new(),
+            }),
+            commit_serial: Mutex::new(()),
+            admin: Mutex::new(()),
+            writer_gate: Mutex::new(()),
+            gen_cond: std::sync::Condvar::new(),
+            cache: ShardedCache::new(options.cache_bytes),
+            seg_readers: Mutex::new(HashMap::new()),
+            repaired_bytes: outcome.repaired_bytes,
+            dir,
+            options,
+            lock_file,
+        });
+        Ok(Self { shared })
+    }
+
+    /// Database directory.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.shared.dir
+    }
+
+    /// Bytes dropped by recovery during `open`.
+    #[must_use]
+    pub fn repaired_bytes(&self) -> u64 {
+        self.shared.repaired_bytes
+    }
+}

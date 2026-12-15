@@ -1,0 +1,228 @@
+//! Catch-up: apply frames other processes appended.
+//!
+//! Cheap path first: the MANIFEST is re-read only when its `(len, mtime)`
+//! stamp changed, and when the active segment length matches what we
+//! applied, catch-up is a single `metadata()` call. Otherwise frames are
+//! (re)played from `applied_upto = (generation, segment, offset)`;
+//! `txid` is checked only for strict increase. A generation change
+//! (wholesale segment-set rewrite by a peer) triggers a full reload and
+//! maintainer rebuild; while a local commit generation is in flight the
+//! reload is deferred until it drains.
+
+use super::{DbInner, DbShared, FrameOp, GroupInner};
+use crate::error::{Error, Result};
+use crate::maintainer::Maintainer;
+use crate::manifest::Manifest;
+use crate::segment::scan_frames;
+
+impl DbShared {
+    /// Apply peer-appended frames when `read_catch_up` is enabled.
+    pub(crate) fn catch_up(&self) -> Result<()> {
+        if !self.options.read_catch_up {
+            return Ok(());
+        }
+        let mut group = self.lock_group();
+        let mut inner = self.lock_state_write();
+        catch_up_inner(self, &mut inner, &mut group)
+    }
+}
+
+/// Catch up with locks already held (state write + group).
+pub(crate) fn catch_up_inner(
+    shared: &DbShared,
+    inner: &mut DbInner,
+    group: &mut GroupInner,
+) -> Result<()> {
+    let stamp = super::manifest_stamp_of(&shared.dir);
+    let manifest_changed = inner.manifest_stamp.is_none() || stamp != inner.manifest_stamp;
+    let disk_manifest = if manifest_changed {
+        match Manifest::load(&shared.dir)? {
+            Some(manifest) => manifest,
+            None => {
+                return Err(Error::Corruption {
+                    segment: "MANIFEST".into(),
+                    offset: 0,
+                });
+            }
+        }
+    } else {
+        inner.manifest.clone()
+    };
+
+    if disk_manifest.generation != inner.manifest.generation
+        || !is_prefix(&inner.state.segments_names(), &disk_manifest.segments)
+    {
+        if !group.frames.is_empty() || group.leader_active {
+            // A local generation is in flight; applying it on top of a
+            // reloaded state would corrupt positions. Retry next time.
+            return Ok(());
+        }
+        return reload(shared, inner, group);
+    }
+
+    // Same generation, append-only: extend our segment mirror, then
+    // apply anything past applied_upto.
+    while inner.state.segments.len() < disk_manifest.segments.len() {
+        let idx = inner.state.segments.len();
+        inner
+            .state
+            .register_segment(disk_manifest.segments[idx].clone());
+    }
+
+    let seg_count = disk_manifest.segments.len();
+    if seg_count == 0 {
+        return Ok(());
+    }
+    let active_idx = seg_count - 1;
+    if inner.state.applied_segment == active_idx {
+        let active_len = std::fs::metadata(shared.dir.join(&disk_manifest.segments[active_idx]))
+            .map(|m| m.len())
+            .unwrap_or_default();
+        if active_len == inner.state.applied_offset {
+            inner.manifest = disk_manifest;
+            shared.refresh_stamp(inner);
+            sync_allocators(inner, group);
+            return Ok(());
+        }
+    }
+
+    let mut seg_idx = inner.state.applied_segment;
+    let mut offset = inner.state.applied_offset;
+    while seg_idx < seg_count {
+        let name = disk_manifest.segments[seg_idx].clone();
+        let outcome = scan_frames(&shared.dir.join(&name), offset)?;
+        for frame in &outcome.frames {
+            if frame.txid <= inner.state.last_txid {
+                return Err(Error::Corruption {
+                    segment: name,
+                    offset: frame.offset,
+                });
+            }
+            apply_peer_frame(shared, inner, frame, seg_idx)?;
+            inner.state.last_txid = frame.txid;
+            offset = frame.offset + frame.frame_len;
+            inner.state.applied_segment = seg_idx;
+            inner.state.applied_offset = offset;
+            if let Some(meta) = inner.state.segments.get_mut(seg_idx) {
+                meta.len = offset;
+            }
+        }
+        match outcome.end {
+            crate::segment::ScanEnd::Eof => {
+                if let Some(meta) = inner.state.segments.get_mut(seg_idx) {
+                    meta.len = outcome.file_len;
+                }
+                seg_idx += 1;
+                offset = 0;
+            }
+            crate::segment::ScanEnd::TornTail { .. } => {
+                // A concurrent writer is mid-append (or a crashed peer
+                // left a torn tail a later open will truncate). Nothing
+                // past applied_upto is applied yet.
+                break;
+            }
+            crate::segment::ScanEnd::Corrupt { at } => {
+                return Err(Error::Corruption {
+                    segment: name,
+                    offset: at,
+                });
+            }
+        }
+    }
+
+    inner.manifest = disk_manifest;
+    shared.refresh_stamp(inner);
+    sync_allocators(inner, group);
+    Ok(())
+}
+
+fn is_prefix(known: &[String], full: &[String]) -> bool {
+    full.len() >= known.len() && full[..known.len()] == *known
+}
+
+fn sync_allocators(inner: &DbInner, group: &mut GroupInner) {
+    if group.next_table_id < inner.state.next_table_id {
+        group.next_table_id = inner.state.next_table_id;
+    }
+}
+
+/// Apply one peer frame, materializing pre-images sequentially (each op's
+/// old value reflects all earlier ops of the frame).
+fn apply_peer_frame(
+    shared: &DbShared,
+    inner: &mut DbInner,
+    frame: &crate::segment::ScannedFrame,
+    seg_idx: usize,
+) -> Result<()> {
+    use crate::codec::frame::OpKind as Kind;
+    for (op, loc) in frame.ops.iter().zip(frame.locs.iter()) {
+        let fop = match op.kind {
+            Kind::Put | Kind::Delete => FrameOp {
+                old: shared.materialize(&inner.state, op.table_id, &op.key)?,
+                removed: Vec::new(),
+                op: op.clone(),
+            },
+            Kind::DeletePrefix => {
+                let mut removed = Vec::new();
+                if let Some(map) = inner.state.data.get(&op.table_id) {
+                    for (key, value_ref) in map.range(op.key.clone()..) {
+                        if !key.starts_with(&op.key) {
+                            break;
+                        }
+                        let value = shared.materialize_ref(&inner.state, value_ref)?;
+                        removed.push((key.clone(), value));
+                    }
+                }
+                FrameOp {
+                    old: None,
+                    removed,
+                    op: op.clone(),
+                }
+            }
+        };
+        super::apply::apply_one(shared, inner, &fop, loc, seg_idx, frame.offset);
+    }
+    Ok(())
+}
+
+/// Full state reload after a peer generation change, with maintainer
+/// rebuilds. Only runs when no local generation is in flight.
+fn reload(shared: &DbShared, inner: &mut DbInner, group: &mut GroupInner) -> Result<()> {
+    let outcome = crate::recovery::load(&shared.dir, &shared.options, false)?;
+    inner.state = outcome.state;
+    inner.manifest = outcome.manifest;
+    shared.cache.clear();
+    {
+        let mut readers = shared.seg_readers.lock().unwrap_or_else(|e| e.into_inner());
+        readers.clear();
+    }
+    group.overlay.clear();
+    group.new_tables.clear();
+    group.next_table_id = inner.state.next_table_id;
+
+    let defs: Vec<(String, crate::maintainer::TableDef)> = inner
+        .table_defs
+        .iter()
+        .map(|(name, def)| (name.clone(), def.clone()))
+        .collect();
+    for (name, def) in &defs {
+        inner.index_maintainer.register_table(name, &def.indexes);
+        if let Some(tid) = inner.state.table_id(name) {
+            let entries = shared.table_entries(&inner.state, tid)?;
+            inner
+                .index_maintainer
+                .rebuild(name, Box::new(entries.into_iter()));
+        }
+    }
+    let maintainers: Vec<(String, std::sync::Arc<dyn crate::maintainer::Maintainer>)> =
+        inner.maintainers.clone();
+    for (name, maintainer) in &maintainers {
+        let entries = match inner.state.table_id(name) {
+            Some(tid) => shared.table_entries(&inner.state, tid)?,
+            None => Vec::new(),
+        };
+        maintainer.rebuild(name, Box::new(entries.into_iter()));
+    }
+    shared.refresh_stamp(inner);
+    Ok(())
+}
