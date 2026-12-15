@@ -98,6 +98,14 @@ fn media_placeholder(mime_type: &str, filename: Option<&str>, data_base64: &str)
 /// Clone `messages`, replacing every media part with its placeholder
 /// text part (see module docs). Roles, order and non-media parts are
 /// untouched; the input is never mutated.
+///
+/// CORE-15: browser screenshots ride in history as
+/// `_vision_image_data_url` inside ToolResult JSON (and the vision
+/// pruner keeps the NEWEST one), so ToolResult object content gets
+/// the same treatment: the data URL is removed and replaced by a
+/// `vision_image_data_url_stripped: true` marker. Without this a
+/// Strip-policy store persisted the latest full base64 frame at
+/// rest on every save.
 #[must_use]
 pub fn strip_media_for_storage(messages: &[Message]) -> Vec<Message> {
     messages
@@ -114,6 +122,28 @@ pub fn strip_media_for_storage(messages: &[Message]) -> Vec<Message> {
                     } => ContentPart::Text {
                         text: media_placeholder(mime_type, filename.as_deref(), data_base64),
                     },
+                    ContentPart::ToolResult {
+                        tool_call_id,
+                        name,
+                        content,
+                        is_error,
+                    } => {
+                        let mut cleaned = content.clone();
+                        if let Some(obj) = cleaned.as_object_mut()
+                            && obj.remove("_vision_image_data_url").is_some()
+                        {
+                            obj.insert(
+                                "vision_image_data_url_stripped".to_owned(),
+                                serde_json::Value::Bool(true),
+                            );
+                        }
+                        ContentPart::ToolResult {
+                            tool_call_id: tool_call_id.clone(),
+                            name: name.clone(),
+                            content: cleaned,
+                            is_error: *is_error,
+                        }
+                    }
                     other => other.clone(),
                 })
                 .collect();
@@ -206,5 +236,44 @@ mod tests {
         let once = strip_media_for_storage(&[media_message()]);
         let twice = strip_media_for_storage(&once);
         assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn strip_removes_vision_data_url_from_tool_result_json() {
+        // CORE-15 regression: browser screenshots ride as
+        // `_vision_image_data_url` in ToolResult JSON; Strip must
+        // remove the base64 frame from stored transcripts too.
+        let frame = format!("data:image/png;base64,{PAYLOAD}");
+        let msg = Message {
+            role: Role::Tool,
+            content: vec![ContentPart::ToolResult {
+                tool_call_id: "c1".to_owned(),
+                name: "browser.cua".to_owned(),
+                content: serde_json::json!({
+                    "_vision_image_data_url": frame,
+                    "verdict": "clicked",
+                }),
+                is_error: false,
+            }],
+        };
+        let out = strip_media_for_storage(&[msg]);
+        let rendered = serde_json::to_string(&out).expect("render");
+        assert!(
+            !rendered.contains(PAYLOAD),
+            "base64 frame must not persist: {rendered}"
+        );
+        assert!(
+            !rendered.contains("_vision_image_data_url\":"),
+            "data-url key removed (marker key differs): {rendered}"
+        );
+        assert!(
+            rendered.contains("vision_image_data_url_stripped"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("clicked"),
+            "other keys survive: {rendered}"
+        );
+        assert_eq!(strip_media_for_storage(&out), out, "idempotent");
     }
 }

@@ -232,6 +232,13 @@ pub(crate) struct Counters {
     /// Next ledger seq.
     #[serde(default = "one_i64")]
     pub(crate) next_ledger_seq: i64,
+    /// Highest allocated effect-ledger turn index per session
+    /// (CORE-16): monotonic per session independent of transcript
+    /// shape, so in-turn compaction (which shrinks the persisted
+    /// user-message count) can never renumber a later turn onto an
+    /// earlier turn's effect keys.
+    #[serde(default)]
+    pub(crate) turn_index_by_session: std::collections::HashMap<String, i64>,
 }
 
 fn one_i64() -> i64 {
@@ -244,6 +251,7 @@ impl Default for Counters {
             next_reflection_id: 1,
             next_injection_seq: 1,
             next_ledger_seq: 1,
+            turn_index_by_session: std::collections::HashMap::new(),
         }
     }
 }

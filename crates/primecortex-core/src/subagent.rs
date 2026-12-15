@@ -76,8 +76,10 @@ pub struct SubagentBudget {
     /// Max total steps consumed by one parent's whole subtree
     /// (finished children; live children's steps land at finish).
     pub max_total_child_steps: usize,
-    /// Optional cap on summed child tokens (prompt + completion)
-    /// for one parent's subtree; `None` = uncapped.
+    /// Cap on summed child tokens (prompt + completion) for one
+    /// parent's subtree; `None` = uncapped. The default budget sets
+    /// a finite cap (CORE-3) so fan-out cannot burn unbounded tokens
+    /// unless a host explicitly opts out with `None`.
     pub max_total_tokens: Option<u64>,
 }
 
@@ -86,7 +88,8 @@ impl Default for SubagentBudget {
         Self {
             max_live_children: 8,
             max_total_child_steps: 200,
-            max_total_tokens: None,
+            // CORE-3: finite default token cap for one parent subtree.
+            max_total_tokens: Some(2_000_000),
         }
     }
 }
@@ -213,6 +216,16 @@ struct SubagentRecord {
     approvers: SubagentApprovers,
     /// Provider usage reported by this subagent's finished turns.
     usage: Usage,
+    /// Monotonic run generation (CORE-10): incremented by every
+    /// `continue`, captured by the spawned task. A `finish_run` from
+    /// a stale generation (the pre-stop run unwinding after a
+    /// continue) is ignored instead of overwriting the live run.
+    generation: u64,
+    /// Whether a run task is still in flight (CORE-10). `stop()`
+    /// flips `status` to `Stopped` immediately while the task is
+    /// still unwinding; `in_flight` stays `true` until `finish_run`
+    /// lands, and `continue` refuses while it is set.
+    in_flight: bool,
 }
 
 impl SubagentRecord {
@@ -247,7 +260,20 @@ pub struct SubagentManager {
     inner: Mutex<SubagentInner>,
     notify: Notify,
     budget: SubagentBudget,
+    /// Root agent's subagent-usage sink (CORE-11): `finish_run`
+    /// credits every finished child's usage here exactly once (sync
+    /// and background alike), where the owning agent drains it into
+    /// its `TurnOutcome` and session-budget ledger. Set at attach
+    /// time by the root agent; child attaches pass no sink and never
+    /// overwrite it. `None` = snapshots still carry per-child usage.
+    usage_sink: Mutex<Option<Arc<Mutex<Usage>>>>,
 }
+
+/// Max finished subagent records retained per manager (CORE-14):
+/// oldest finished records (full history + registries) are pruned
+/// past this cap in `finish_run`/`spawn` so a long-lived manager
+/// cannot grow without bound.
+pub const MAX_RETAINED_FINISHED_SUBAGENTS: usize = 128;
 
 #[derive(Default)]
 struct SubagentInner {
@@ -276,6 +302,92 @@ impl SubagentManager {
     #[must_use]
     pub fn budget(&self) -> SubagentBudget {
         self.budget
+    }
+
+    /// Install the root agent's usage sink (CORE-11), credited by
+    /// `finish_run` for every finished child. Called by
+    /// `attach_subagent_tools_ex` when the attaching agent supplied
+    /// a sink; child attaches pass `None` there and do not call this.
+    pub fn set_usage_sink(&self, sink: Arc<Mutex<Usage>>) {
+        let mut guard = self
+            .usage_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(sink);
+    }
+
+    /// Descendant ids of `caller_id` in creation order (CORE-2):
+    /// every record reachable by following `parent_id` links down
+    /// from `caller_id` (`None` caller = root-level records and
+    /// their whole subtrees). The caller itself is not included.
+    #[must_use]
+    pub fn subtree_ids(&self, caller_id: Option<&str>) -> Vec<String> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut frontier: Vec<Option<String>> = vec![caller_id.map(str::to_owned)];
+        while let Some(parent) = frontier.pop() {
+            for id in &guard.order {
+                if seen.contains(id) {
+                    continue;
+                }
+                let Some(rec) = guard.records.get(id) else {
+                    continue;
+                };
+                if rec.parent_id == parent {
+                    seen.insert(id.clone());
+                    out.push(id.clone());
+                    frontier.push(Some(id.clone()));
+                }
+            }
+        }
+        // Creation order, regardless of BFS discovery order.
+        out.sort_by_key(|id| {
+            guard
+                .order
+                .iter()
+                .position(|o| o == id)
+                .unwrap_or(usize::MAX)
+        });
+        out
+    }
+
+    /// Whether `target_id` is inside `caller_id`'s subtree (CORE-2).
+    #[must_use]
+    pub fn in_subtree(&self, caller_id: Option<&str>, target_id: &str) -> bool {
+        self.subtree_ids(caller_id).iter().any(|id| id == target_id)
+    }
+
+    /// Prune oldest finished records past the retention cap
+    /// (CORE-14). Running records are never pruned; parent
+    /// `child_ids` are cleaned of removed ids.
+    fn prune_finished(inner: &mut SubagentInner) {
+        let finished: Vec<String> = inner
+            .order
+            .iter()
+            .filter(|id| {
+                inner
+                    .records
+                    .get(*id)
+                    .is_some_and(|r| r.status != SubagentStatus::Running && !r.in_flight)
+            })
+            .cloned()
+            .collect();
+        if finished.len() <= MAX_RETAINED_FINISHED_SUBAGENTS {
+            return;
+        }
+        let excess = finished.len() - MAX_RETAINED_FINISHED_SUBAGENTS;
+        let remove: std::collections::HashSet<String> = finished.into_iter().take(excess).collect();
+        inner.order.retain(|id| !remove.contains(id));
+        for id in &remove {
+            inner.records.remove(id);
+        }
+        for rec in inner.records.values_mut() {
+            rec.child_ids.retain(|c| !remove.contains(c));
+        }
     }
 
     /// List all tracked subagents in creation order (includes parent/child links for tree rendering).
@@ -519,6 +631,8 @@ impl SubagentManager {
             session_id: format!("{session_id}-{id}"),
             approvers: approvers.clone(),
             usage: Usage::default(),
+            generation: 0,
+            in_flight: true,
         };
 
         {
@@ -533,6 +647,7 @@ impl SubagentManager {
             }
             guard.order.push(id.clone());
             guard.records.insert(id.clone(), rec);
+            Self::prune_finished(&mut guard);
         }
 
         let mgr = Arc::clone(self);
@@ -551,7 +666,7 @@ impl SubagentManager {
             let result = agent
                 .run_turn_cancellable(&mut history, prompt, &child_ctx, child_cancel.clone())
                 .await;
-            mgr.finish_run(&run_id, history, result);
+            mgr.finish_run(&run_id, 0, history, result);
         });
 
         Ok(id)
@@ -559,20 +674,32 @@ impl SubagentManager {
 
     /// Budget gate for one spawn under `parent_id` (`None` = a root
     /// parent: its own subtree counters still apply under the
-    /// `None` key). Counts finished steps/tokens plus live direct
-    /// children; live children's steps/tokens land at finish and
-    /// gate the *next* spawn.
+    /// `None` key). Counts finished steps/tokens plus live agents
+    /// over the parent's WHOLE descendant subtree (CORE-3: fan-out
+    /// through grandchildren/great-grandchildren counts too, not
+    /// only direct children); live children's steps/tokens land at
+    /// finish and gate the *next* spawn.
     fn check_budget(&self, parent_id: Option<&str>) -> std::result::Result<(), String> {
         let guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Transitive descendants via parent links.
+        let mut subtree: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut frontier: Vec<Option<String>> = vec![parent_id.map(str::to_owned)];
+        while let Some(parent) = frontier.pop() {
+            for rec in guard.records.values() {
+                if rec.parent_id == parent && subtree.insert(rec.id.clone()) {
+                    frontier.push(Some(rec.id.clone()));
+                }
+            }
+        }
         let mut live_children = 0usize;
         let mut subtree_steps = 0usize;
         let mut subtree_tokens = 0u64;
         for rec in guard.records.values() {
-            if rec.parent_id.as_deref() == parent_id {
-                if rec.status == SubagentStatus::Running {
+            if subtree.contains(&rec.id) {
+                if rec.status == SubagentStatus::Running || rec.in_flight {
                     live_children += 1;
                 }
                 subtree_steps = subtree_steps.saturating_add(rec.steps);
@@ -581,7 +708,7 @@ impl SubagentManager {
         }
         if live_children >= self.budget.max_live_children {
             return Err(format!(
-                "subagent budget exhausted: parent already has {live_children} live children                  (limit {})",
+                "subagent budget exhausted: parent subtree already has {live_children} live agents                  (limit {})",
                 self.budget.max_live_children
             ));
         }
@@ -611,7 +738,26 @@ impl SubagentManager {
         if trimmed.is_empty() {
             return Err("continue message must not be empty".to_owned());
         }
-        let (provider, tools, cfg, history, steer_queue, cancel, child_ctx, approvers) = {
+        // CORE-3: continue is a spawn too — the subtree budget gates
+        // it exactly like a fresh spawn (previously unchecked, so a
+        // finished child could be resumed indefinitely past the caps).
+        let parent_for_budget = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(rec) = guard.records.get(id) else {
+                return Err(format!("subagent `{id}` not found"));
+            };
+            if rec.in_flight || rec.status == SubagentStatus::Running {
+                return Err(format!(
+                    "subagent `{id}` is still running (or its previous run has not finished unwinding after a stop); wait for it to finish before continuing"
+                ));
+            }
+            rec.parent_id.clone()
+        };
+        self.check_budget(parent_for_budget.as_deref())?;
+        let (provider, tools, cfg, history, steer_queue, cancel, child_ctx, approvers, generation) = {
             let mut guard = self
                 .inner
                 .lock()
@@ -619,9 +765,9 @@ impl SubagentManager {
             let Some(rec) = guard.records.get_mut(id) else {
                 return Err(format!("subagent `{id}` not found"));
             };
-            if rec.status == SubagentStatus::Running {
+            if rec.in_flight || rec.status == SubagentStatus::Running {
                 return Err(format!(
-                    "subagent `{id}` is still running; use action `steer` instead"
+                    "subagent `{id}` is still running (or its previous run has not finished unwinding after a stop); wait for it to finish before continuing"
                 ));
             }
             let fresh_cancel = CancellationToken::new();
@@ -630,6 +776,10 @@ impl SubagentManager {
             rec.error = None;
             rec.finished_elapsed_ms = None;
             rec.started_at = Instant::now();
+            // CORE-10: new generation — a stale finish_run from the
+            // previous run can no longer overwrite this run.
+            rec.generation = rec.generation.saturating_add(1);
+            rec.in_flight = true;
             (
                 Arc::clone(&rec.provider),
                 Arc::clone(&rec.tools),
@@ -642,6 +792,7 @@ impl SubagentManager {
                     session_id: rec.session_id.clone(),
                 },
                 rec.approvers.clone(),
+                rec.generation,
             )
         };
 
@@ -659,7 +810,7 @@ impl SubagentManager {
             let result = agent
                 .run_turn_cancellable(&mut history, prompt, &child_ctx, cancel)
                 .await;
-            mgr.finish_run(&run_id, history, result);
+            mgr.finish_run(&run_id, generation, history, result);
         });
         Ok(id.to_owned())
     }
@@ -667,21 +818,33 @@ impl SubagentManager {
     fn finish_run(
         &self,
         id: &str,
+        generation: u64,
         history: Vec<Message>,
         result: Result<crate::agent::TurnOutcome>,
     ) {
+        // CORE-11: credit the root agent's usage sink exactly once
+        // per finished run (sync and background alike) BEFORE the
+        // status flip notifies waiters.
+        let mut credit: Option<Usage> = None;
         {
             let mut guard = self
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(rec) = guard.records.get_mut(id) {
+                // CORE-10: a stale generation's finish must never
+                // overwrite the live run's history/status/usage.
+                if rec.generation != generation {
+                    return;
+                }
+                rec.in_flight = false;
                 let elapsed =
                     u64::try_from(rec.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
                 rec.finished_elapsed_ms = Some(elapsed);
                 rec.history = history;
                 match result {
                     Ok(out) => {
+                        credit = Some(out.usage);
                         rec.steps = rec.steps.saturating_add(out.steps);
                         rec.tools_run.extend(out.tools_run);
                         rec.summary = out.text;
@@ -710,6 +873,32 @@ impl SubagentManager {
                         }
                     }
                 }
+                Self::prune_finished(&mut guard);
+            }
+        }
+        if let Some(usage) = credit {
+            let sink = self
+                .usage_sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(sink) = sink
+                && let Ok(mut guard) = sink.lock()
+            {
+                guard.prompt_tokens = guard.prompt_tokens.saturating_add(usage.prompt_tokens);
+                guard.completion_tokens = guard
+                    .completion_tokens
+                    .saturating_add(usage.completion_tokens);
+                guard.turns_reported = guard.turns_reported.saturating_add(usage.turns_reported);
+                guard.cache_read_input_tokens = guard
+                    .cache_read_input_tokens
+                    .saturating_add(usage.cache_read_input_tokens);
+                guard.cache_creation_input_tokens = guard
+                    .cache_creation_input_tokens
+                    .saturating_add(usage.cache_creation_input_tokens);
+                guard.cache_turns_reported = guard
+                    .cache_turns_reported
+                    .saturating_add(usage.cache_turns_reported);
             }
         }
         self.notify.notify_waiters();
@@ -764,6 +953,13 @@ pub fn attach_subagent_tools_ex(
     usage_sink: Option<Arc<Mutex<Usage>>>,
 ) -> Arc<ToolRegistry> {
     let capped_max = max_depth.min(HARD_SUBAGENT_MAX_DEPTH);
+    // CORE-11: the attaching (root) agent's sink is credited by
+    // `finish_run` for every finished child; child attaches pass
+    // `None` and never overwrite it.
+    if let Some(sink) = &usage_sink {
+        manager.set_usage_sink(Arc::clone(sink));
+    }
+    let manage_caller = parent_id.clone();
     let mut next = (**registry).clone();
     let defer_store = if next.has_deferred_proxies() {
         next.get("tool_search").and_then(|t| t.deferred_store())
@@ -793,7 +989,11 @@ pub fn attach_subagent_tools_ex(
         };
         next.register_replacing("subagent.delegate", wrapped);
     }
-    let manage: Arc<dyn Tool> = Arc::new(SubagentManageTool { manager });
+    let manage: Arc<dyn Tool> = Arc::new(SubagentManageTool {
+        manager,
+        caller_id: manage_caller,
+        caller_read_only: force_read_only,
+    });
     let wrapped_manage = match &defer_store {
         Some(store) => Arc::new(primecortex_tools::DeferredBuiltinTool::new(
             manage,
@@ -842,6 +1042,10 @@ pub struct SubagentDelegateTool {
     force_read_only: bool,
     cancel_source: CancelSource,
     approvers: SubagentApprovers,
+    /// Retained for construction compatibility; child usage is
+    /// credited to this sink via the manager in `finish_run`
+    /// (CORE-11), not folded here.
+    #[allow(dead_code)]
     usage_sink: Option<Arc<Mutex<Usage>>>,
 }
 
@@ -851,17 +1055,10 @@ impl SubagentDelegateTool {
     /// Synchronous waits only: background children fold when a
     /// later synchronous delegate on this agent observes them —
     /// snapshots always carry their own numbers immediately.
-    fn fold_child_usage(&self, snapshots: &[SubagentSnapshot]) {
-        let Some(sink) = &self.usage_sink else {
-            return;
-        };
-        let Ok(mut guard) = sink.lock() else {
-            return;
-        };
-        for snap in snapshots {
-            guard.prompt_tokens += snap.prompt_tokens;
-            guard.completion_tokens += snap.completion_tokens;
-        }
+    fn fold_child_usage(&self, _snapshots: &[SubagentSnapshot]) {
+        // CORE-11: usage now lands in the sink exactly once from
+        // `finish_run` (sync and background alike). Folding snapshot
+        // totals here as well double-counted sync children.
     }
 }
 
@@ -1055,8 +1252,41 @@ impl Tool for SubagentDelegateTool {
 }
 
 /// `subagent.manage` — inspect, wait on, live-steer, continue, or recursively stop subagents.
+///
+/// Scoped to the caller's own subtree (CORE-2): the tool is built
+/// with the owning agent's id (`caller_id`, `None` for the root
+/// agent) and read-only flag. `list`/`wait` only ever see that
+/// subtree, `steer`/`continue`/`stop` refuse out-of-subtree targets,
+/// and a read-only caller can never drive a writable target.
 pub struct SubagentManageTool {
     manager: Arc<SubagentManager>,
+    /// Owning agent id this manage instance belongs to (`None` = root).
+    caller_id: Option<String>,
+    /// Whether the owning agent runs read-only.
+    caller_read_only: bool,
+}
+
+impl SubagentManageTool {
+    fn scope_ids(&self) -> Vec<String> {
+        self.manager.subtree_ids(self.caller_id.as_deref())
+    }
+
+    fn target_error(&self, id: &str) -> Option<String> {
+        if !self.manager.in_subtree(self.caller_id.as_deref(), id) {
+            return Some(format!(
+                "subagent `{id}` is outside this agent's subtree; manage is scoped to the caller's own descendants"
+            ));
+        }
+        if self.caller_read_only
+            && let Some(snap) = self.manager.get(id)
+            && !snap.read_only
+        {
+            return Some(format!(
+                "read-only agent cannot drive writable subagent `{id}` via subagent.manage"
+            ));
+        }
+        None
+    }
 }
 
 #[async_trait]
@@ -1100,7 +1330,10 @@ impl Tool for SubagentManageTool {
                 "required": ["action"]
             }),
             requires_approval: false,
-            mutates: false,
+            // CORE-2: manage drives other agents (steer/continue/stop
+            // mutate their state) — it must declare `mutates: true` so
+            // it never races in parallel dispatch.
+            mutates: true,
         }
     }
 
@@ -1122,15 +1355,43 @@ impl Tool for SubagentManageTool {
 
         match action {
             "list" => {
-                let items = self.manager.list();
+                // CORE-2: only the caller's subtree is visible.
+                let scope: std::collections::HashSet<String> =
+                    self.scope_ids().into_iter().collect();
+                let items: Vec<_> = self
+                    .manager
+                    .list()
+                    .into_iter()
+                    .filter(|s| scope.contains(&s.id))
+                    .collect();
+                let active = items
+                    .iter()
+                    .filter(|s| s.status == SubagentStatus::Running)
+                    .count();
                 Ok(ToolOutput::ok(serde_json::json!({
                     "count": items.len(),
-                    "active": self.manager.active_count(),
+                    "active": active,
                     "subagents": items,
                 })))
             }
             "wait" => {
-                let ids: Vec<String> = subagent_id.map(|s| vec![s.to_owned()]).unwrap_or_default();
+                // CORE-2: waiting is subtree-scoped too; no id = wait
+                // for the caller's whole subtree.
+                let ids: Vec<String> = match subagent_id {
+                    Some(id) => {
+                        if let Some(err) = self.target_error(id) {
+                            // `wait` is read-only observation for
+                            // in-subtree targets; the read-only-vs-
+                            // writable refusal applies to driving
+                            // actions, so only scope matters here.
+                            if !self.manager.in_subtree(self.caller_id.as_deref(), id) {
+                                return Ok(ToolOutput::error(err));
+                            }
+                        }
+                        vec![id.to_owned()]
+                    }
+                    None => self.scope_ids(),
+                };
                 let (items, timed_out) = self
                     .manager
                     .wait(&ids, Duration::from_millis(timeout_ms))
@@ -1145,6 +1406,9 @@ impl Tool for SubagentManageTool {
                 let Some(id) = subagent_id else {
                     return Ok(ToolOutput::error("`subagent_id` is required for `steer`"));
                 };
+                if let Some(err) = self.target_error(id) {
+                    return Ok(ToolOutput::error(err));
+                }
                 let msg = arguments
                     .get("message")
                     .and_then(|v| v.as_str())
@@ -1171,6 +1435,9 @@ impl Tool for SubagentManageTool {
                     .get("background")
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false);
+                if let Some(err) = self.target_error(id) {
+                    return Ok(ToolOutput::error(err));
+                }
                 if let Err(e) = self.manager.continue_subagent(id, msg) {
                     return Ok(ToolOutput::error(e));
                 }
@@ -1195,6 +1462,9 @@ impl Tool for SubagentManageTool {
                 let Some(id) = subagent_id else {
                     return Ok(ToolOutput::error("`subagent_id` is required for `stop`"));
                 };
+                if let Some(err) = self.target_error(id) {
+                    return Ok(ToolOutput::error(err));
+                }
                 match self.manager.stop(id) {
                     Ok(snap) => Ok(ToolOutput::ok(serde_json::json!({
                         "stopped": true,
@@ -1939,5 +2209,210 @@ mod tests {
             rec.tools.get("sneaky.read").is_none(),
             "non-allowlisted tool must be absent from a read-only child"
         );
+    }
+
+    fn fake_record(
+        id: &str,
+        parent_id: Option<&str>,
+        read_only: bool,
+        status: SubagentStatus,
+        steps: usize,
+    ) -> SubagentRecord {
+        SubagentRecord {
+            id: id.to_owned(),
+            parent_id: parent_id.map(str::to_owned),
+            depth: 1,
+            max_depth: 3,
+            read_only,
+            goal: format!("goal-{id}"),
+            status,
+            steps,
+            tools_run: Vec::new(),
+            started_at: Instant::now(),
+            finished_elapsed_ms: None,
+            summary: String::new(),
+            error: None,
+            child_ids: Vec::new(),
+            history: Vec::new(),
+            steer_queue: Arc::new(Mutex::new(VecDeque::new())),
+            cancel: CancellationToken::new(),
+            provider: Arc::new(ScriptedProvider::new(vec![])),
+            tools: Arc::new(ToolRegistry::new()),
+            cfg: AgentConfig::default(),
+            cwd: ".".to_owned(),
+            session_id: format!("sess-{id}"),
+            approvers: SubagentApprovers::default(),
+            usage: Usage::default(),
+            generation: 0,
+            in_flight: false,
+        }
+    }
+
+    fn insert_fake(mgr: &SubagentManager, rec: SubagentRecord) {
+        let mut guard = mgr
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.order.push(rec.id.clone());
+        guard.records.insert(rec.id.clone(), rec);
+    }
+
+    #[test]
+    fn budget_counts_transitive_descendants_not_only_direct_children() {
+        // CORE-3: root -> child -> grandchild(steps=5). With a
+        // steps cap of 5 under the root, the next spawn must be
+        // refused even though the direct child consumed 0 steps.
+        let mgr = SubagentManager::with_budget(SubagentBudget {
+            max_live_children: 8,
+            max_total_child_steps: 5,
+            max_total_tokens: None,
+        });
+        insert_fake(
+            &mgr,
+            fake_record("child", None, false, SubagentStatus::Completed, 0),
+        );
+        insert_fake(
+            &mgr,
+            fake_record("grand", Some("child"), false, SubagentStatus::Completed, 5),
+        );
+        let err = mgr
+            .check_budget(None)
+            .expect_err("transitive steps must gate the root budget");
+        assert!(err.contains("budget exhausted"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn continue_is_budget_checked_and_scoped_manage_refuses_writable() {
+        // CORE-3 + CORE-2: a finished child whose subtree already
+        // burned the step cap cannot be continued past it; and a
+        // read-only caller's manage cannot drive a writable sibling.
+        let mgr = SubagentManager::with_budget(SubagentBudget {
+            max_live_children: 8,
+            max_total_child_steps: 5,
+            max_total_tokens: None,
+        });
+        insert_fake(
+            &mgr,
+            fake_record("ro-child", None, true, SubagentStatus::Completed, 0),
+        );
+        insert_fake(
+            &mgr,
+            fake_record("writable", None, false, SubagentStatus::Completed, 5),
+        );
+        let err = mgr
+            .continue_subagent("writable", "more work")
+            .expect_err("continue past the step cap must be refused");
+        assert!(err.contains("budget exhausted"), "{err}");
+
+        let manage = SubagentManageTool {
+            manager: Arc::clone(&mgr),
+            caller_id: Some("ro-child".to_owned()),
+            caller_read_only: true,
+        };
+        assert!(
+            manage.definition().mutates,
+            "manage must declare mutates:true (CORE-2)"
+        );
+        let out = manage
+            .run(
+                &test_ctx(),
+                serde_json::json!({
+                    "action": "continue",
+                    "subagent_id": "writable",
+                    "message": "run shell",
+                    "background": true
+                }),
+            )
+            .await
+            .expect("manage run");
+        assert!(out.is_error, "RO caller must not drive writable: {out:?}");
+        let listed = manage
+            .run(&test_ctx(), serde_json::json!({"action": "list"}))
+            .await
+            .expect("manage list");
+        assert_eq!(
+            listed.content["count"], 0,
+            "RO child sees only its own (empty) subtree: {:?}",
+            listed.content
+        );
+    }
+
+    #[test]
+    fn continue_refused_while_prior_run_in_flight_and_stale_finish_ignored() {
+        // CORE-10: stop() flips status but the run is still in
+        // flight; continue must refuse, and a stale generation's
+        // finish_run must not overwrite the record.
+        let mgr = SubagentManager::new();
+        let mut rec = fake_record("child", None, false, SubagentStatus::Stopped, 0);
+        rec.in_flight = true;
+        rec.generation = 2;
+        rec.summary = "live-run".to_owned();
+        insert_fake(&mgr, rec);
+
+        let err = mgr
+            .continue_subagent("child", "again")
+            .expect_err("continue during unwinding must be refused");
+        assert!(err.contains("still running"), "{err}");
+
+        mgr.finish_run(
+            "child",
+            1,
+            Vec::new(),
+            Ok(crate::agent::TurnOutcome {
+                text: "stale".to_owned(),
+                tools_run: Vec::new(),
+                steps: 1,
+                finished_cleanly: true,
+                usage: Usage::default(),
+                cancelled: false,
+                self_refine_rounds: 0,
+                quiet_stop: false,
+                loop_guard_stopped: false,
+                stall_aborted: false,
+                stall_would_nudge: false,
+                stall_would_abort: false,
+                budget_exhausted: false,
+                persist_error: false,
+            }),
+        );
+        let snap = mgr.get("child").expect("snapshot");
+        assert_eq!(snap.summary, "live-run", "stale finish must be ignored");
+    }
+
+    #[test]
+    fn finished_records_pruned_beyond_retention_cap() {
+        // CORE-14: 130 finished + 1 running -> prune keeps 128
+        // finished and never touches the running record.
+        let mgr = SubagentManager::new();
+        for i in 0..130 {
+            insert_fake(
+                &mgr,
+                fake_record(
+                    &format!("done-{i}"),
+                    None,
+                    false,
+                    SubagentStatus::Completed,
+                    0,
+                ),
+            );
+        }
+        insert_fake(
+            &mgr,
+            fake_record("live", None, false, SubagentStatus::Running, 0),
+        );
+        {
+            let mut guard = mgr
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            SubagentManager::prune_finished(&mut guard);
+        }
+        assert!(mgr.get("live").is_some(), "running record retained");
+        assert_eq!(
+            mgr.list().len(),
+            MAX_RETAINED_FINISHED_SUBAGENTS + 1,
+            "finished records capped at retention limit"
+        );
+        assert!(mgr.get("done-0").is_none(), "oldest finished pruned first");
     }
 }

@@ -291,7 +291,7 @@ impl PolicyRuleSet {
                 let text = std::fs::read_to_string(&p)
                     .map_err(|e| PrimeCortexError::Storage(format!("read {}: {e}", p.display())))?;
                 let parsed = Self::from_toml(&text)?;
-                if tighten_untrusted && !trusted && data_dir.is_some() {
+                if tighten_untrusted && !trusted {
                     // Tighten-only: keep ask/deny, drop allow with a
                     // notice naming the file and the trust command.
                     let mut dropped = 0usize;

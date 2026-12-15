@@ -194,7 +194,7 @@ impl Agent {
         } {
             Some(Ok(s)) => s,
             Some(Err(e)) => {
-                self.hooks.on_error(&e);
+                self.hooks.on_error_blocking(&e).await;
                 return Err(e);
             }
             None => return Ok(None),
@@ -331,7 +331,7 @@ impl Agent {
     /// `mark_recovered=false` + `nudged=true` reproduces the
     /// loop-guard nudge marks (turn error + nudge, no recovered mark).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn finish_tool_result(
+    pub(super) async fn finish_tool_result(
         &self,
         ctx: &ToolContext,
         call: &ToolCall,
@@ -358,6 +358,7 @@ impl Agent {
         lesson_state: &mut LessonTurnState,
         injection_plan: &mut Vec<InjectionPlanRow>,
         lesson_call_log: &mut Vec<String>,
+        cancel: &CancellationToken,
     ) {
         // Stall detection (Masterplan 2.6): feed the progress
         // tracker with the PRE-hook content and the authoritative
@@ -438,8 +439,13 @@ impl Agent {
         }
         // PostToolUse hooks may replace the content; secrets are
         // redacted regardless (fail-closed default in the notifier).
+        // CORE-5: the hook runs on a blocking thread raced with the
+        // turn cancel token, never on a runtime worker.
         let final_content = if run_post {
-            let final_content = self.hooks.post_tool_use(call, &content, is_error);
+            let final_content = self
+                .hooks
+                .post_tool_use_blocking(call.clone(), content.clone(), is_error, cancel)
+                .await;
             // Provenance marker + turn tracking: results of
             // untrusted-class tools (web/browser/MCP, reads outside
             // the workspace) are labelled as data-not-instructions
@@ -679,16 +685,41 @@ impl Agent {
         base: primecortex_provider::Usage,
     ) -> primecortex_provider::Usage {
         let mut usage = base;
-        let Ok(mut sink) = self.subagent_usage_sink.lock() else {
-            return usage;
+        let drained = {
+            let Ok(mut sink) = self.subagent_usage_sink.lock() else {
+                return usage;
+            };
+            std::mem::take(&mut *sink)
         };
-        let drained = std::mem::take(&mut *sink);
         usage.prompt_tokens += drained.prompt_tokens;
         usage.completion_tokens += drained.completion_tokens;
         usage.turns_reported += drained.turns_reported;
         usage.cache_read_input_tokens += drained.cache_read_input_tokens;
         usage.cache_creation_input_tokens += drained.cache_creation_input_tokens;
         usage.cache_turns_reported += drained.cache_turns_reported;
+        // CORE-11: drained child tokens also debit the session-budget
+        // ledger (previously only the outcome carried them, so a
+        // parent delegating all work never tripped its own cap).
+        {
+            let mut guard = match self.session_usage.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.prompt_tokens = guard.prompt_tokens.saturating_add(drained.prompt_tokens);
+            guard.completion_tokens = guard
+                .completion_tokens
+                .saturating_add(drained.completion_tokens);
+            guard.turns_reported = guard.turns_reported.saturating_add(drained.turns_reported);
+            guard.cache_read_input_tokens = guard
+                .cache_read_input_tokens
+                .saturating_add(drained.cache_read_input_tokens);
+            guard.cache_creation_input_tokens = guard
+                .cache_creation_input_tokens
+                .saturating_add(drained.cache_creation_input_tokens);
+            guard.cache_turns_reported = guard
+                .cache_turns_reported
+                .saturating_add(drained.cache_turns_reported);
+        }
         usage
     }
 }

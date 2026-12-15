@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 pub type Result<T> = std::result::Result<T, PrimeCortexError>;
 
 /// Every failure PrimeCortex surfaces, in one enum.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum PrimeCortexError {
     /// Caller/input problem (bad config, invalid arguments).
     #[error("invalid input: {0}")]

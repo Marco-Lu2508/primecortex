@@ -23,6 +23,42 @@ pub(crate) fn ledger_key(seq: i64) -> Vec<u8> {
 }
 
 impl SessionStore {
+    /// Allocate the effect-ledger turn index for a new turn of
+    /// `session_id` (CORE-16): `max(history_count, previously
+    /// allocated)` persisted in the counters row inside one
+    /// transaction. Monotonic per session independent of transcript
+    /// shape — in-turn compaction shrinks the persisted history but
+    /// never renumbers later turns onto earlier effect keys.
+    /// Crash-retry still dedups: a retry recomputes the same
+    /// `history_count` from the restored transcript and the stored
+    /// allocation equals it, so the same index is allocated again.
+    pub fn allocate_turn_index(&self, session_id: &str, history_count: i64) -> Result<i64> {
+        if session_id.trim().is_empty() {
+            return Err(PrimeCortexError::InvalidInput(
+                "allocate_turn_index: session_id must not be empty".to_owned(),
+            ));
+        }
+        if history_count < 0 {
+            return Err(PrimeCortexError::InvalidInput(
+                "allocate_turn_index: history_count must be >= 0".to_owned(),
+            ));
+        }
+        write_tx(&self.db, |tx| {
+            let mut counters = counters_tx(tx)?;
+            let previous = counters
+                .turn_index_by_session
+                .get(session_id)
+                .copied()
+                .unwrap_or(0);
+            let allocated = previous.max(history_count);
+            counters
+                .turn_index_by_session
+                .insert(session_id.to_owned(), allocated);
+            put_counters_tx(tx, &counters)?;
+            Ok(allocated)
+        })
+    }
+
     /// Begin one tool effect: insert the `pending` ledger row,
     /// chained to the session's previous entry, persisted before
     /// returning. Returns `(entry, true)` for a fresh row; when

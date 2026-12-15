@@ -805,3 +805,35 @@ async fn headless_denial_text_stops_retries_without_approver() {
     assert_eq!(denials[0], denials[1], "repeat returns the same text");
     assert!(out.tools_run.is_empty(), "denied calls never execute");
 }
+
+#[tokio::test]
+async fn session_start_hook_fires_once_per_session_not_per_turn() {
+    // CORE-5 regression: `session_start` fired on EVERY turn
+    // (`prepare_turn`), so side-effecting session hooks repeated per
+    // user message. It must fire once per session.
+    let recorder = Arc::new(Recorder::default());
+    let provider: Arc<dyn Provider> = Arc::new(FakeProvider::text_only("ok"));
+    let agent = Agent::new(provider, registry(), AgentConfig::default())
+        .with_hooks(Arc::clone(&recorder) as Arc<dyn HookPipeline>);
+    let ctx = ToolContext {
+        cwd: "/tmp".into(),
+        session_id: "s-once".into(),
+    };
+    let mut history = Vec::new();
+    agent
+        .run_turn(&mut history, "first", &ctx)
+        .await
+        .expect("turn 1");
+    agent
+        .run_turn(&mut history, "second", &ctx)
+        .await
+        .expect("turn 2");
+    let sessions = recorder
+        .events
+        .lock()
+        .expect("events")
+        .iter()
+        .filter(|e| e.starts_with("session:"))
+        .count();
+    assert_eq!(sessions, 1, "session_start must fire once per session");
+}

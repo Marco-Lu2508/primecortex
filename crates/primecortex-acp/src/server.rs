@@ -739,9 +739,25 @@ impl AcpServer {
                 state: Arc::clone(&state),
             }))
             .with_observer(Arc::new(observer));
-        if let Ok(hooks_cfg) =
-            primecortex_core::HooksConfig::load_default(None, Some(std::path::Path::new(&cwd_str)))
-            && !hooks_cfg.hooks.is_empty()
+        // CORE-1: thread the REAL data dir (same resolution as the
+        // CLI: $PRIMECORTEX_DATA_DIR, else $XDG_DATA_HOME/primecortex,
+        // else ./primecortex-data) so the hook trust gate consults
+        // the operator's trust store. Passing `None` used to load
+        // workspace hooks unconditionally — an attacker repo opened
+        // over ACP got `sh -c` hooks executed in this process.
+        let acp_data_dir = match std::env::var_os("PRIMECORTEX_DATA_DIR") {
+            Some(v) if !v.is_empty() => std::path::PathBuf::from(v),
+            _ => match std::env::var_os("XDG_DATA_HOME") {
+                Some(base) if !base.is_empty() => {
+                    std::path::PathBuf::from(base).join("primecortex")
+                }
+                _ => std::path::PathBuf::from("./primecortex-data"),
+            },
+        };
+        if let Ok(hooks_cfg) = primecortex_core::HooksConfig::load_default(
+            Some(&acp_data_dir),
+            Some(std::path::Path::new(&cwd_str)),
+        ) && !hooks_cfg.hooks.is_empty()
         {
             agent = agent.with_hooks(Arc::new(primecortex_core::CompositeHooks::new(vec![
                 Arc::new(primecortex_core::RedactingHook),

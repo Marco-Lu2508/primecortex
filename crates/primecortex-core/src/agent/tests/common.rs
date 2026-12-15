@@ -390,6 +390,12 @@ impl primecortex_tools::Tool for SleepyReadTool {
             mutates: false,
         }
     }
+    fn capabilities(&self) -> primecortex_tools::ToolCapabilities {
+        // CORE-4: the fake is a pure local read — say so honestly so
+        // capability-gated parallel/speculative dispatch treats it
+        // like the real read tools instead of the name-derived class.
+        primecortex_tools::ToolCapabilities::new(false, false, true)
+    }
     async fn run(
         &self,
         _ctx: &ToolContext,

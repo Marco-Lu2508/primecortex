@@ -555,8 +555,34 @@ pub enum TrifectaAction {
 /// [`TurnProvenance::note_tool_result_with_caps`]). The capability
 /// classification in the tools crate is the single source of truth
 /// for egress; this prefix list only answers "does this result class
-/// carry untrusted content" for name-only call sites.
-const UNTRUSTED_TOOL_PREFIXES: &[&str] = &["web.", "browser.", "mcp."];
+/// carry untrusted content" for name-only call sites. CORE (A6
+/// residual): the native-plugin egress families and `a2a.` carry
+/// external content too — their results must poison provenance just
+/// like web/browser/MCP results, mirroring the egress prefix list
+/// in the tools registry capability derivation.
+const UNTRUSTED_TOOL_PREFIXES: &[&str] = &[
+    "web.",
+    "browser.",
+    "mcp.",
+    "a2a.",
+    "github.",
+    "gmail.",
+    "gdrive.",
+    "gcal.",
+    "gdocs.",
+    "gsheets.",
+    "gcp.",
+    "outlook.",
+    "msteams.",
+    "onedrive.",
+    "sharepoint.",
+    "slack.",
+    "notion.",
+    "discord.",
+    "telegram.",
+    "linear.",
+    "email.",
+];
 
 /// Read-only tools whose results are untrusted when the target path
 /// lies outside the workspace (file contents rule, see task spec).
@@ -1331,6 +1357,16 @@ mod tests {
         assert!(is_untrusted_tool_name("web.search"));
         assert!(is_untrusted_tool_name("browser.fetch"));
         assert!(is_untrusted_tool_name("mcp.fake.echo"));
+        // A6 residual: native-plugin egress families carry external
+        // content and must poison provenance like web/browser/MCP.
+        assert!(is_untrusted_tool_name("github.list_issues"));
+        assert!(is_untrusted_tool_name("gmail.search"));
+        assert!(is_untrusted_tool_name("a2a.send"));
+        assert!(is_untrusted_result_tool(
+            "github.list_issues",
+            None,
+            "/tmp/ws"
+        ));
         assert!(!is_untrusted_tool_name("fs.read"));
         assert!(!is_untrusted_tool_name("shell.run"));
 

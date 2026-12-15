@@ -49,6 +49,10 @@ pub const MAX_SNAPSHOT_FILES: usize = 200;
 pub const MAX_SNAPSHOT_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// Max total bytes per checkpoint.
 pub const MAX_SNAPSHOT_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+/// Max checkpoints retained per session (CORE-12): oldest snapshots
+/// are pruned in [`CheckpointStore::snapshot`] past this count so a
+/// long session cannot accumulate snapshots without bound.
+pub const MAX_CHECKPOINTS_PER_SESSION: usize = 20;
 
 /// One affected path in a checkpoint manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,12 +145,58 @@ impl CheckpointStore {
         // On any copy failure, remove the half-filled snapshot dir
         // best-effort instead of leaving an orphan without manifest.
         match self.snapshot_into(&dir, session, trigger_tool, paths, created_at, &id) {
-            Ok(manifest) => Ok(manifest),
+            Ok(manifest) => {
+                // CORE-12 retention: prune oldest snapshots for this
+                // session past the cap (best-effort — a prune failure
+                // must never block the mutating call about to run;
+                // the new snapshot itself is never pruned).
+                let _ = self.prune_oldest(session, &id, MAX_CHECKPOINTS_PER_SESSION);
+                Ok(manifest)
+            }
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&dir);
                 Err(e)
             }
         }
+    }
+
+    /// Remove oldest checkpoint dirs for `session` until at most
+    /// `keep` remain (CORE-12), never removing `newest_id`. Ordering
+    /// is by directory mtime (oldest first). Returns how many were
+    /// removed.
+    pub fn prune_oldest(&self, session: &str, newest_id: &str, keep: usize) -> Result<usize> {
+        let root = self.root(session);
+        let read = match std::fs::read_dir(&root) {
+            Ok(read) => read,
+            Err(_) => return Ok(0),
+        };
+        let mut dirs: Vec<(std::time::SystemTime, PathBuf, String)> = Vec::new();
+        for entry in read.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            if name == newest_id {
+                continue;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            dirs.push((modified, path, name));
+        }
+        dirs.sort_by_key(|(modified, _, _)| *modified);
+        let removable = (dirs.len() + 1).saturating_sub(keep.max(1));
+        let mut removed = 0usize;
+        for (_, path, _) in dirs.into_iter().take(removable) {
+            if std::fs::remove_dir_all(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     fn snapshot_into(
@@ -1531,6 +1581,36 @@ mod tests {
             std::fs::read_to_string(ws.join("old.txt")).expect("restored"),
             "legacy v1"
         );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn prune_oldest_keeps_newest_and_caps_retention() {
+        // CORE-12: snapshots accumulate forever without pruning.
+        // `prune_oldest` must remove the oldest dirs past the cap
+        // and never the newest snapshot.
+        let ws = temp_workspace("checkpoint-prune");
+        let store = CheckpointStore::new(&ws);
+        std::fs::write(ws.join("a.txt"), "v1").expect("seed");
+        let mut manifests = Vec::new();
+        for _ in 0..3 {
+            manifests.push(
+                store
+                    .snapshot("sess-prune", "fs.write", &["a.txt".to_owned()])
+                    .expect("snapshot"),
+            );
+        }
+        let newest = manifests.last().expect("manifest").id.clone();
+        let removed = store.prune_oldest("sess-prune", &newest, 2).expect("prune");
+        assert_eq!(removed, 1, "one oldest snapshot pruned past cap 2");
+        let root = store.root("sess-prune");
+        let remaining: Vec<String> = std::fs::read_dir(&root)
+            .expect("root")
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+            .collect();
+        assert_eq!(remaining.len(), 2, "cap retained: {remaining:?}");
+        assert!(remaining.contains(&newest), "newest never pruned");
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

@@ -329,6 +329,7 @@ fn migrate_legacy(db: &Db, legacy_path: &Path) -> Result<()> {
         next_reflection_id: state.next_reflection_id,
         next_injection_seq: state.next_injection_seq,
         next_ledger_seq: state.next_ledger_seq,
+        turn_index_by_session: std::collections::HashMap::new(),
     };
     for batch in legacy_rows(&state)?.chunks(BATCH) {
         let batch: Vec<CopyRow> = batch.to_vec();
