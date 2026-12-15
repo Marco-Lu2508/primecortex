@@ -4,9 +4,15 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
+use tokio_util::sync::CancellationToken;
 
 /// Per-address upstream connect timeout.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Overall deadline for reading one request head (TOOLS-14): a
+/// peer trickling partial headers past it is refused instead of
+/// pinning a connection task forever.
+const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One parsed request head plus any tunnel/body bytes already read.
 pub(super) struct ParsedHead {
@@ -50,11 +56,17 @@ pub(super) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// Read one request head (up to and including CRLFCRLF, capped at
-/// [`MAX_HEAD_BYTES`]). Bytes past the head (tunnel bytes or a
-/// request body already in flight) are returned as `leftover`.
-pub(super) async fn read_head(stream: &mut TcpStream) -> std::result::Result<ParsedHead, u16> {
+/// [`MAX_HEAD_BYTES`]), bounded by an overall deadline and the
+/// session cancellation token (TOOLS-14). Bytes past the head
+/// (tunnel bytes or a request body already in flight) are returned
+/// as `leftover`.
+pub(super) async fn read_head(
+    stream: &mut TcpStream,
+    cancel: &CancellationToken,
+) -> std::result::Result<ParsedHead, u16> {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + HEAD_READ_TIMEOUT;
     loop {
         if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
             let head_end = pos + 4;
@@ -79,7 +91,11 @@ pub(super) async fn read_head(stream: &mut TcpStream) -> std::result::Result<Par
         if buf.len() > MAX_HEAD_BYTES {
             return Err(400);
         }
-        let n = stream.read(&mut chunk).await.map_err(|_| 400u16)?;
+        let n = tokio::select! {
+            _ = cancel.cancelled() => return Err(400),
+            _ = tokio::time::sleep_until(deadline) => return Err(400),
+            read = stream.read(&mut chunk) => read.map_err(|_| 400u16)?,
+        };
         if n == 0 {
             return Err(400);
         }
@@ -121,21 +137,41 @@ const HOP_BY_HOP: [&str; 4] = [
 /// keep-alive client could send its next request — possibly for a
 /// different host that was never checked — down the byte tunnel to
 /// the first upstream, which could then answer as that other origin.
+///
+/// Websocket upgrades are the exception (TOOLS-13): an `Upgrade`
+/// handshake must keep its `Connection: Upgrade` / `Upgrade:`
+/// headers and must not gain `Connection: close`, or the handshake
+/// is destroyed before it starts.
 pub(super) fn forward_head(raw_head: &[u8], origin_form: &str) -> Vec<u8> {
     let rewritten = rewrite_request_line(raw_head, origin_form);
     let text = String::from_utf8_lossy(&rewritten);
     let head = text.strip_suffix("\r\n\r\n").unwrap_or(&text);
+    let is_websocket_upgrade = head.split("\r\n").skip(1).any(|line| {
+        let Some((name, value)) = line.split_once(':') else {
+            return false;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        name == "upgrade"
+            || (name == "connection" && value.to_ascii_lowercase().contains("upgrade"))
+    });
     let mut out = String::with_capacity(rewritten.len() + 20);
     for (index, line) in head.split("\r\n").enumerate() {
         if index > 0 {
             let name = line.split(':').next().unwrap_or_default();
-            if HOP_BY_HOP.contains(&name.trim().to_ascii_lowercase().as_str()) {
+            let name = name.trim().to_ascii_lowercase();
+            let preserve_for_upgrade =
+                is_websocket_upgrade && (name == "connection" || name == "upgrade");
+            if !preserve_for_upgrade && HOP_BY_HOP.contains(&name.as_str()) {
                 continue;
             }
         }
         out.push_str(line);
         out.push_str("\r\n");
     }
-    out.push_str("Connection: close\r\n\r\n");
+    if is_websocket_upgrade {
+        out.push_str("\r\n");
+    } else {
+        out.push_str("Connection: close\r\n\r\n");
+    }
     out.into_bytes()
 }

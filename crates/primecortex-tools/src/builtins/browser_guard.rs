@@ -29,9 +29,12 @@ pub(crate) enum FetchVerdict {
 /// redirects and subresources inside Chromium are re-checked.
 ///
 /// A URL `parse_http_url` rejects (non-http(s) schemes such as
-/// `ws`/`wss`/`data`/`blob`, malformed input) maps to `Block`: the
-/// guard's current scheme policy is "http/https only", and this fn
-/// deliberately invents no second policy for other schemes.
+/// `data`/`blob`, malformed input) maps to `Block` — except
+/// `ws`/`wss` (TOOLS-15): the filtering proxy validates those at
+/// connect time, so the verdict applies the same host guard to the
+/// mapped `http`/`https` URL instead of aborting every websocket
+/// handshake Chromium pauses. Private/non-standard-port websocket
+/// targets still block here (defence in depth under the proxy).
 ///
 /// Residual: this verdict alone is URL-level only, but live Chromium
 /// sessions route http/https/ws/wss traffic through the filtering
@@ -54,9 +57,28 @@ pub(crate) fn fetch_verdict(url: &str) -> FetchVerdict {
 /// fixtures); production sessions always pass `false`.
 #[must_use]
 pub(crate) fn fetch_verdict_with(url: &str, allow_private: bool) -> FetchVerdict {
+    if let Some(mapped) = ws_mapped_http_url(url) {
+        return match parse_http_url(&mapped) {
+            Ok(parsed) if guard_url(&parsed, allow_private).is_ok() => FetchVerdict::Allow,
+            _ => FetchVerdict::Block,
+        };
+    }
     match parse_http_url(url) {
         Ok(parsed) if guard_url(&parsed, allow_private).is_ok() => FetchVerdict::Allow,
         _ => FetchVerdict::Block,
+    }
+}
+
+/// Map a `ws://`/`wss://` URL onto its `http://`/`https://` policy
+/// twin (TOOLS-15); `None` for every other scheme.
+fn ws_mapped_http_url(url: &str) -> Option<String> {
+    let lower: String = url.chars().take(6).collect::<String>().to_ascii_lowercase();
+    if lower.starts_with("wss://") {
+        Some(format!("https://{}", &url[6..]))
+    } else if lower.starts_with("ws://") {
+        Some(format!("http://{}", &url[5..]))
+    } else {
+        None
     }
 }
 
@@ -76,6 +98,13 @@ pub(crate) fn fetch_verdict_for(
     allowlist: &PrivateOriginAllowlist,
 ) -> FetchVerdict {
     if let Ok(parsed) = parse_http_url(url)
+        && allowlist.allows_url(&parsed)
+    {
+        return FetchVerdict::Allow;
+    }
+    // ws/wss: the mapped http(s) twin consults the same allowlist.
+    if let Some(mapped) = ws_mapped_http_url(url)
+        && let Ok(parsed) = parse_http_url(&mapped)
         && allowlist.allows_url(&parsed)
     {
         return FetchVerdict::Allow;

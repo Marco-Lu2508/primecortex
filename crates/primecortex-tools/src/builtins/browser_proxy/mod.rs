@@ -30,6 +30,7 @@
 use primecortex_types::{PrimeCortexError, Result};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
@@ -45,6 +46,10 @@ use transport::{connect_validated, forward_head, read_head};
 /// Maximum request-head size (request line + headers) the proxy
 /// reads before deciding; anything larger is refused with `400`.
 const MAX_HEAD_BYTES: usize = 16 * 1024;
+/// Maximum concurrent proxy connections (TOOLS-14): beyond this,
+/// new connections are shed immediately instead of spawning
+/// unbounded per-connection tasks.
+const MAX_PROXY_CONNECTIONS: usize = 64;
 /// Loopback filtering forward proxy (see module docs). One instance
 /// per browser session; construct with [`BrowserProxy::start`].
 pub(crate) struct BrowserProxy;
@@ -100,6 +105,7 @@ impl BrowserProxy {
             PrimeCortexError::Tool(format!("browser proxy: register listener: {e}"))
         })?;
         let cancel = CancellationToken::new();
+        let permits = Arc::new(tokio::sync::Semaphore::new(MAX_PROXY_CONNECTIONS));
         let accept_task = tokio::spawn({
             let cancel = cancel.clone();
             async move {
@@ -108,11 +114,15 @@ impl BrowserProxy {
                         _ = cancel.cancelled() => break,
                         accepted = listener.accept() => match accepted {
                             Ok((stream, _)) => {
+                                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                                    continue;
+                                };
                                 let resolver = Arc::clone(&resolver);
                                 let allowlist = Arc::clone(&allowlist);
                                 let allow_private = Arc::clone(&allow_private);
                                 let conn_cancel = cancel.clone();
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     handle_connection(
                                         stream,
                                         allow_private,
@@ -123,7 +133,12 @@ impl BrowserProxy {
                                     .await;
                                 });
                             }
-                            Err(_) => continue,
+                            Err(_) => {
+                                // Back off briefly instead of spinning
+                                // on a persistent accept error (TOOLS-14).
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -173,10 +188,12 @@ async fn handle_connection(
     allowlist: Arc<PrivateOriginAllowlist>,
     cancel: CancellationToken,
 ) {
-    let parsed = match read_head(&mut client).await {
+    let parsed = match read_head(&mut client, &cancel).await {
         Ok(p) => p,
         Err(status) => {
-            respond(&mut client, status).await;
+            if !cancel.is_cancelled() {
+                respond(&mut client, status).await;
+            }
             return;
         }
     };

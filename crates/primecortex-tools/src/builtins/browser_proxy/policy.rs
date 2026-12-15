@@ -71,7 +71,19 @@ pub(super) fn decide(
         // :80/:443 pass the port policy and every other port is
         // refused (unless allow_private lifts the guard entirely,
         // or the exact origin is allowlisted for this session).
-        let scheme = if port == 443 { "https" } else { "http" };
+        // CONNECT carries no scheme (TOOLS-13): an allowlisted
+        // `https://host:8443` origin must match even though the
+        // port-inferred scheme is http, so consult the allowlist
+        // under both schemes and keep the matching one.
+        let mut scheme = if port == 443 { "https" } else { "http" };
+        for candidate in ["https", "http"] {
+            if let Ok(u) = reqwest::Url::parse(&format!("{candidate}://{target}"))
+                && allowlist.allows_url(&u)
+            {
+                scheme = candidate;
+                break;
+            }
+        }
         let url = reqwest::Url::parse(&format!("{scheme}://{target}")).map_err(|_| 400u16)?;
         guard_url_with_allowlist(&url, allow_private, allowlist).map_err(|_| 403u16)?;
         return Ok(Decision::Connect {
