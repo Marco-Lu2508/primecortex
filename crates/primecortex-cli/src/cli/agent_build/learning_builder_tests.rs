@@ -28,8 +28,17 @@ fn attach_learning_env_and_wiring_serial() {
         std::env::remove_var("PRIMECORTEX_PAGE_BUDGET");
         std::env::remove_var("PRIMECORTEX_SIDE_MODEL");
     }
-    // T9 opt-in: no env, no flag, no config -> learning OFF.
+    // T9 opt-in: no env, no flag, no config -> learning OFF, but
+    // user skills still attach (G1: skills are capabilities, not
+    // learning output). Seed one valid active skill first.
     let dir0 = data_dir(&Flags::default());
+    let off_skill_root = dir0.join("skills").join("off-helper");
+    std::fs::create_dir_all(&off_skill_root).expect("mkdir off skill");
+    std::fs::write(
+        off_skill_root.join("SKILL.md"),
+        "---\nname: off-helper\ndescription: stabilize flaky tests\nwhen_to_use: flaky\nversion: 1\nstatus: active\neval_score: 0.9\n---\nReproduce races before patching.\n",
+    )
+    .expect("write off skill");
     let sessions0 = primecortex_cli::open_session_store(&dir0).expect("sessions0");
     let mut cfg_off = primecortex_core::AgentConfig::default();
     attach_learning(
@@ -44,7 +53,18 @@ fn attach_learning_env_and_wiring_serial() {
         cfg_off.profile_store.is_none(),
         "default off: no profile store"
     );
-    assert!(cfg_off.skill_registry.is_none(), "default off: no skills");
+    assert!(
+        cfg_off.skill_registry.is_some(),
+        "G1: learning off (default) still attaches user skills"
+    );
+    assert!(
+        cfg_off
+            .skill_registry
+            .as_ref()
+            .and_then(|r| r.lock().ok())
+            .is_some_and(|g| g.get("off-helper").is_some()),
+        "G1: attached registry carries the seeded skill"
+    );
     // --learning flag opts in even with env unset.
     let mut cfg_flag = primecortex_core::AgentConfig::default();
     attach_learning(
@@ -173,8 +193,8 @@ fn attach_learning_env_and_wiring_serial() {
         "PRIMECORTEX_LEARNING=0 -> no profile store (no extraction)"
     );
     assert!(
-        cfg2.skill_registry.is_none(),
-        "PRIMECORTEX_LEARNING=0 -> no skill registry (no injection)"
+        cfg2.skill_registry.is_some(),
+        "G1: PRIMECORTEX_LEARNING=0 still attaches user skills (no learning output, skills are capabilities)"
     );
     assert_eq!(cfg2.paging_budget, None);
     unsafe {

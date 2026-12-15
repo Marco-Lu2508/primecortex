@@ -170,8 +170,12 @@ paging budget when explicitly requested (below).
   (estimated tokens, > 0). Composes BEFORE compaction folding;
   compaction signatures are unchanged.
 - **Opt-in (default off)**: `--learning`, `PRIMECORTEX_LEARNING=1|true|on|yes`, or config `learning = true`; `PRIMECORTEX_LEARNING=0|false|off|no` forces off. Reflection fires only on verified signals and never persists fake/heuristic text.
-  disables reflections, playbook, skills injection, ExpeL pooling,
-  curation and paging for the invocation.
+  disables reflections, playbook, ExpeL pooling,
+  curation and paging for the invocation. Skill *injection* is
+  not learning output and stays on regardless: the registry from
+  `<data>/skills` attaches whenever it is non-empty (skill
+  distillation/creation via `skills extract` stays behind the
+  opt-in paths that already gate it).
 - **Eval exception**: `primecortex eval` stays bit-stable by default
   (no reflections/playbook — scores must not depend on run history);
   it only applies a paging budget when one is explicitly configured.
@@ -357,8 +361,10 @@ by fake-provider tests only.
   chars) for all three, full instructions only for a top-1 with
   score ≥ 0.5, whole section hard-capped at 6000 chars. Empty
   selection → no section (bit-stable). The registry comes from
-  `attach_learning` (`<data>/skills`); `PRIMECORTEX_LEARNING=0`
-  leaves it `None`.
+  `attach_learning` (`<data>/skills`) and attaches whenever it is
+  non-empty, independent of the learning opt-in (G1):
+  `PRIMECORTEX_LEARNING=0` leaves the learning layer off but
+  user-installed skills still inject.
 - **`skills extract` (wired)**: `primecortex skills extract
   <name> [--text TEXT|--file PATH]` (transcript from stdin
   otherwise; role-tagged lines `[user]/[assistant]/user:/### …`)

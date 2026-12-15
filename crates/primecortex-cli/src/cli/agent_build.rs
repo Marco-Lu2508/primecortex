@@ -6,12 +6,16 @@ use super::*;
 /// Attach the learning layer (Reflexion buffer + ACE playbook +
 /// MemGPT paging) to an [`AgentConfig`] for one invocation.
 ///
-/// - **Opt-in only (T9)**: learning attaches only when enabled by
+/// - **Opt-in only (T9)**: the learning layer (reflections, profile
+///   extraction, playbook, harness prompt notes, lessons, skill
+///   *distillation/creation*, paging) attaches only when enabled by
 ///   `--learning`, `PRIMECORTEX_LEARNING=1|true|on|yes`, or the
 ///   routing-config key `learning = true` (precedence in that
 ///   order; `PRIMECORTEX_LEARNING=0|false|off|no` forces off).
-///   Default OFF — no reflections, profile extraction, playbook or
-///   skill injection without an explicit opt-in.
+///   Default OFF — no learning output without an explicit opt-in.
+///   The skill *registry* is the exception (see Skills below):
+///   user-installed skills are capabilities, not learning output,
+///   and attach regardless of this opt-in.
 /// - **Reflections**: the invocation's session store (shared with
 ///   persistence) becomes the episodic reflection buffer; the
 ///   reflector provider is the Reviewer role through the SAME
@@ -43,7 +47,9 @@ use super::*;
 ///   bit-stable). A broken SKILL.md is skipped with a stderr
 ///   warning (counted) — valid skills still inject (`skills list`
 ///   reports the same warnings). Attach never fails the turn path.
-///   Opt-out above leaves it `None`.
+///   This attach is independent of the learning opt-in above:
+///   skills are user-provided capabilities, so the registry loads
+///   whenever it is non-empty, learning on or off.
 /// - **Paging**: `--page-budget N` / `$PRIMECORTEX_PAGE_BUDGET`
 ///   (estimated tokens). Composes BEFORE compaction folding and is
 ///   reversible (`memory.page_in`); compaction signatures unchanged.
@@ -81,6 +87,19 @@ pub(crate) fn attach_learning(
         costly_p50_override_from_value(env_nonempty("PRIMECORTEX_COSTLY_P50").as_deref())
     {
         cfg.costly_success_p50_override = Some(p50);
+    }
+    // Skills registry (same unified store as the `skills` commands
+    // and the harness K component: `<data>/skills`). Loaded BEFORE
+    // the learning opt-in gate: skills are user-provided
+    // capabilities, not learning output, so they inject whether
+    // learning is on or off (G1 — moving this below the gate
+    // silently dropped every user skill in default-off surfaces).
+    // Broken files are skipped with warnings (see `load_skills`) —
+    // one bad SKILL.md never disables injection for valid skills.
+    if let Ok(registry) = load_skills(data)
+        && !registry.is_empty()
+    {
+        cfg.skill_registry = Some(Arc::new(std::sync::Mutex::new(registry)));
     }
     if !learning_enabled(flags) {
         return;
@@ -123,15 +142,8 @@ pub(crate) fn attach_learning(
             cfg.playbook = Some(entries);
         }
     }
-    // Skills registry (same unified store as the `skills` commands
-    // and the harness K component: `<data>/skills`). Broken files
-    // are skipped with warnings (see `load_skills`) — one bad
-    // SKILL.md never disables injection for the valid skills.
-    if let Ok(registry) = load_skills(data)
-        && !registry.is_empty()
-    {
-        cfg.skill_registry = Some(Arc::new(std::sync::Mutex::new(registry)));
-    }
+    // (Skill registry already attached above, before the opt-in
+    // gate — user skills inject independent of learning.)
     let paging_budget = flags.page_budget.filter(|b| *b > 0).or_else(|| {
         env_nonempty("PRIMECORTEX_PAGE_BUDGET")
             .and_then(|v| v.parse::<usize>().ok().filter(|b| *b > 0))
