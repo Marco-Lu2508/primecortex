@@ -40,6 +40,7 @@ pub(crate) const VALUE_FLAGS: &[&str] = &[
     "page-budget",
     "personality",
     "profile",
+    "mode",
     "session",
     "days",
     "otel",

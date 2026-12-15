@@ -133,6 +133,10 @@ pub(crate) struct Flags {
     /// (`--insecure-no-auth`): the bind guard refuses to start
     /// without some auth method unless this is set.
     pub(crate) insecure_no_auth: bool,
+    /// Output mode for `run` (`--mode text|json`, default `text`):
+    /// raw string here; validated by `cmd_run` (unknown values
+    /// exit 2 naming `--mode`).
+    pub(crate) mode: Option<String>,
 }
 
 pub(crate) fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
@@ -291,6 +295,10 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
                 i += 1;
                 flags.profile = args.get(i).cloned();
             }
+            "--mode" => {
+                i += 1;
+                flags.mode = args.get(i).cloned();
+            }
             "--session" => {
                 i += 1;
                 flags.session = args.get(i).cloned();
@@ -441,6 +449,8 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
                     flags.otel = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--profile=") {
                     flags.profile = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--mode=") {
+                    flags.mode = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--session=") {
                     flags.session = Some(v.to_owned());
                 } else if other == "--" {

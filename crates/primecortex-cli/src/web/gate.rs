@@ -92,6 +92,7 @@ impl ApprovalHub {
     /// (`null`); production asks use
     /// [`ApprovalHub::register_with_args`] so a remembered answer
     /// can save the exact call.
+    #[cfg(test)]
     pub(crate) fn register(
         &self,
         session_id: &str,

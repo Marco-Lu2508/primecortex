@@ -174,6 +174,16 @@ pub(crate) fn print_turn(out: &primecortex_core::TurnOutcome) {
 
 pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
+    // `--mode` validated before anything runs: unknown values
+    // exit 2 naming the flag (T17A-4).
+    let mode = match resolve_run_mode(flags.mode.as_deref()) {
+        Ok(mode) => mode,
+        Err(message) => {
+            eprintln!("error: {message}");
+            std::process::exit(2);
+        }
+    };
+    let json_mode = mode == RunMode::Json;
     // Unknown --profile/$PRIMECORTEX_PROFILE: exit 2 with the list.
     let profile = profile_or_exit2(&flags);
     if flags.positional.is_empty() {
@@ -193,6 +203,14 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
     let cwd = cwd(&flags);
     let session = new_session(&provider, &cwd);
     let agent = build_agent(provider, tools, &flags, &store, &session).with_reflect_async(false);
+    // JSON mode: stream turn events as JSONL on stdout. Text
+    // mode attaches no observer, so its output is unchanged.
+    let agent = if json_mode {
+        agent
+            .with_observer(Arc::new(JsonRunObserver::new()) as primecortex_core::SharedTurnObserver)
+    } else {
+        agent
+    };
     let ctx = ToolContext {
         cwd: cwd.clone(),
         session_id: session.id.to_string(),
@@ -221,11 +239,6 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
             flags.gate_cmd.clone(),
         )
         .await;
-        if !out.last_text.is_empty() {
-            println!("{}", out.last_text);
-        }
-        print_autonomous(&out);
-        println!("session: {}", session.id);
         // Exit codes stay honest: budget stop / failed gate are not
         // success. Completed without a gate still exits 0 (the run
         // itself finished cleanly; the gate line above says so).
@@ -233,6 +246,15 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
             out.gate,
             primecortex_orchestrate::GateOutcome::Failed { .. }
         );
+        if json_mode {
+            print_json_done_autonomous(out.completed(), gate_failed, &session.id.to_string());
+        } else {
+            if !out.last_text.is_empty() {
+                println!("{}", out.last_text);
+            }
+            print_autonomous(&out);
+            println!("session: {}", session.id);
+        }
         if !out.completed() || gate_failed {
             std::process::exit(1);
         }
@@ -240,8 +262,12 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
     }
     match agent.run_turn(&mut history, prompt, &ctx).await {
         Ok(out) => {
-            print_turn(&out);
-            println!("session: {}", session.id);
+            if json_mode {
+                print_json_done(&out, &session.id.to_string());
+            } else {
+                print_turn(&out);
+                println!("session: {}", session.id);
+            }
             // Honest exit codes: a loop-guard abort or a quiet stop
             // is not a successful run (repl keeps the session alive;
             // one-shot `run` reports the failure to the caller).

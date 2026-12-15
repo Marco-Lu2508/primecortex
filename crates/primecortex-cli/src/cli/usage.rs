@@ -69,7 +69,7 @@ pub(crate) fn usage_for_command(command: &str) -> Option<&'static str> {
 }
 
 pub(crate) const USAGE: &str = "usage: primecortex <command> [options]\n\
-  run \"<prompt>\" [--cwd DIR] [--model M] [--reasoning E] [--role R] [--config FILE] [--profile rich|smart|minimal|bash-only|plan] [--max-context-tokens N] [--keep-recent N] [--approve-all|--deny-gated] [--data-dir DIR] [--fake] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD]\n\
+  run \"<prompt>\" [--cwd DIR] [--model M] [--reasoning E] [--role R] [--config FILE] [--profile rich|smart|minimal|bash-only|plan] [--mode text|json] [--max-context-tokens N] [--keep-recent N] [--approve-all|--deny-gated] [--data-dir DIR] [--fake] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD]\n\
   repl|chat [<session-id>] [--cwd DIR] [--model M] [--role R] [--config FILE] [--profile rich|smart|minimal|bash-only|plan] [--max-context-tokens N] [--data-dir DIR]   (alias: sessions resume <id>)\n\
   tui [<session-id>] [--cwd DIR] [--model M] [--role R] [--config FILE] [--max-context-tokens N] [--data-dir DIR] [--approve-all|--deny-gated] [--fake]   (needs a TTY)\n\
   team|team-sync status|share \"<title>\" \"<body>\" [--topic T] [--tags a,b]|recall \"<q>\"|sync|config [--author A] [--hub URL] [--peers U1,U2] [--token T]\n\
