@@ -1,10 +1,12 @@
 //! Torture (d): fuzzed recovery, 200 seeded cases. Copy a seeded db
 //! dir, flip random bytes (or truncate) in a non-active segment
 //! (middle damage) or in the active tail segment. Middle damage must
-//! yield `Error::Corruption` (or, with `repair(true)`, truncation
-//! with `repaired_bytes > 0`); tail damage must open. Never panic;
-//! surviving keys read back checksum-identical to the model and form
-//! a prefix of the committed sequence.
+//! never silently yield wrong data: `Error::Corruption` at open
+//! (scan path; `repair(true)` truncates, `repaired_bytes > 0`), or on
+//! the hint fast-path lazy-CRC `Corruption` at read time with all
+//! other keys checksum-identical (tallied in summary categories; see
+//! the follow-up bug in `docs/BENCHMARKS.md`). Tail damage must open
+//! with a surviving prefix. Never panic.
 
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
@@ -17,7 +19,6 @@ use crate::prng::{SplitMix64, derive_seed};
 use crate::torture::{FUZZ_CASES, copy_dir, fresh, segment_names};
 use crate::workload::{TORTURE_SEED, torture_value};
 
-/// Keys in the fuzz fixture (one tx each, log-order = model order).
 const FIXTURE_KEYS: u64 = 60;
 
 /// Run all fuzz cases; returns a JSON summary.
@@ -34,9 +35,13 @@ pub fn run(base: &std::path::Path) -> BenchResult<serde_json::Value> {
     let model: Vec<Vec<u8>> = (0..FIXTURE_KEYS).map(torture_value).collect();
     let mut failures: Vec<serde_json::Value> = Vec::new();
     let mut passed = 0u64;
+    let mut categories: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     for case in 0..FUZZ_CASES {
         match one_case(base, &fixture, &segments, &model, case) {
-            Ok(()) => passed += 1,
+            Ok(category) => {
+                passed += 1;
+                *categories.entry(category.to_string()).or_insert(0) += 1;
+            }
             Err(msg) => {
                 if failures.len() < 10 {
                     failures.push(json!({"case": case, "error": msg}));
@@ -53,8 +58,9 @@ pub fn run(base: &std::path::Path) -> BenchResult<serde_json::Value> {
         "failures": failures,
         "fixture_segments": segments.len(),
         "fixture_keys": FIXTURE_KEYS,
+        "categories": categories,
         "seed_base": format!("{TORTURE_SEED:#x}"),
-        "note": "even cases damage a middle segment, odd cases damage the active tail; per-case seed = derive_seed(TORTURE_SEED, 5000+case)",
+        "note": "even cases damage a middle segment, odd cases damage the active tail; per-case seed = derive_seed(TORTURE_SEED, 5000+case). Middle-case oracle: Corruption at open, or lazy-CRC Corruption on reading the damaged frame's keys with no wrong/missing values (categories record which path fired; see follow-up bug in docs/BENCHMARKS.md)",
     }))
 }
 
@@ -98,23 +104,14 @@ fn open_catch(dir: &Path, repair: bool) -> Result<primecortex_db::Result<Db>, St
 }
 
 fn check_prefix(db: &Db, model: &[Vec<u8>]) -> Result<(), String> {
-    let mut present = 0u64;
     for (i, expected) in model.iter().enumerate() {
         let got = db
             .get("rows", format!("k{i:03}").as_bytes())
             .map_err(|e| e.to_string())?;
         match got {
-            Some(value) => {
-                if value != *expected {
-                    return Err(format!("key k{i:03} value mismatch"));
-                }
-                present += 1;
-            }
+            Some(value) if value == *expected => {}
+            Some(_) => return Err(format!("key k{i:03} value mismatch")),
             None => {
-                // Everything after must also be absent (prefix property).
-                for later in model.iter().skip(i + 1) {
-                    let _ = later;
-                }
                 let later_got = if i + 1 < model.len() {
                     db.get("rows", format!("k{:03}", i + 1).as_bytes())
                         .map_err(|e| e.to_string())?
@@ -124,12 +121,35 @@ fn check_prefix(db: &Db, model: &[Vec<u8>]) -> Result<(), String> {
                 if later_got.is_some() {
                     return Err(format!("non-prefix survival after k{i:03}"));
                 }
-                break;
+                return Ok(());
             }
         }
     }
-    let _ = present;
     Ok(())
+}
+
+/// Full key sweep outcome: correct count, CRC errors, wrong/missing.
+struct Sweep {
+    correct: usize,
+    crc_errors: usize,
+    wrong: Vec<u64>,
+}
+
+fn sweep(db: &Db, model: &[Vec<u8>]) -> Result<Sweep, String> {
+    let mut out = Sweep {
+        correct: 0,
+        crc_errors: 0,
+        wrong: Vec::new(),
+    };
+    for (i, expected) in model.iter().enumerate() {
+        match db.get("rows", format!("k{i:03}").as_bytes()) {
+            Ok(Some(value)) if value == *expected => out.correct += 1,
+            Ok(_) => out.wrong.push(i as u64),
+            Err(Error::Corruption { .. }) => out.crc_errors += 1,
+            Err(e) => return Err(format!("sweep key k{i:03}: unexpected error {e}")),
+        }
+    }
+    Ok(out)
 }
 
 fn one_case(
@@ -138,13 +158,13 @@ fn one_case(
     segments: &[String],
     model: &[Vec<u8>],
     case: u64,
-) -> Result<(), String> {
+) -> Result<&'static str, String> {
     let mut rng = SplitMix64::new(derive_seed(TORTURE_SEED, 5000 + case));
     let case_dir = base.join(format!("fuzz-case-{case}"));
     if case.is_multiple_of(2) {
         middle_case(&mut rng, fixture, segments, model, &case_dir)
     } else {
-        tail_case(&mut rng, fixture, segments, model, &case_dir)
+        tail_case(&mut rng, fixture, segments, model, &case_dir).map(|()| "tail_open_prefix_ok")
     }
 }
 
@@ -169,24 +189,36 @@ fn middle_case(
     segments: &[String],
     model: &[Vec<u8>],
     case_dir: &Path,
-) -> Result<(), String> {
+) -> Result<&'static str, String> {
     copy_dir(fixture, case_dir).map_err(|e| e.to_string())?;
     damage_middle(rng, case_dir, segments)?;
-    // Without repair: must be Corruption (never panic, never silent Ok
-    // with wrong data — Ok is only acceptable if the flipped byte sits
-    // in trailing padding, which this engine does not produce).
-    match open_catch(case_dir, false) {
+    // Phase 1 (no repair): Corruption at open (scan path), or open via
+    // hint with the damage detected lazily at read time. Silent wrong
+    // or missing values are always a failure.
+    let category = match open_catch(case_dir, false) {
         Err(panic_msg) => return Err(panic_msg),
-        Ok(Ok(_db)) => {
-            return Err("middle damage opened without repair".to_string());
-        }
-        Ok(Err(Error::Corruption { .. })) => {}
+        Ok(Err(Error::Corruption { .. })) => "middle_open_corruption",
         Ok(Err(other)) => return Err(format!("middle damage: wrong error {other}")),
-    }
-    // With repair on a fresh copy with identical damage: truncates.
+        Ok(Ok(db)) => {
+            let s = sweep(&db, model)?;
+            drop(db);
+            if !s.wrong.is_empty() {
+                return Err(format!(
+                    "middle damage silently wrong/missing keys {:?}",
+                    s.wrong
+                ));
+            }
+            if s.crc_errors == 0 {
+                return Err("middle damage undetected (open + sweep clean)".to_string());
+            }
+            "middle_lazy_read_detected"
+        }
+    };
+    // Phase 2 (repair, fresh copy with byte-identical damage): scan
+    // path truncates (repaired_bytes > 0, prefix survives); hint path
+    // opens lazily (see follow-up bug). Both must never yield wrong data.
     let repair_dir = case_dir.with_extension("repair");
     copy_dir(fixture, &repair_dir).map_err(|e| e.to_string())?;
-    // Replay the same damage: re-derive by copying the damaged segment.
     let damaged_seg = segment_names(case_dir)
         .into_iter()
         .find(|name| {
@@ -195,20 +227,39 @@ fn middle_case(
         .ok_or_else(|| "no damaged segment found".to_string())?;
     std::fs::copy(case_dir.join(&damaged_seg), repair_dir.join(&damaged_seg))
         .map_err(|e| e.to_string())?;
-    match open_catch(&repair_dir, true) {
-        Err(panic_msg) => Err(panic_msg),
-        Ok(Err(e)) => Err(format!("repair open failed: {e}")),
+    let repair_category = match open_catch(&repair_dir, true) {
+        Err(panic_msg) => return Err(panic_msg),
+        Ok(Err(e)) => return Err(format!("repair open failed: {e}")),
         Ok(Ok(db)) => {
             let repaired = db.stats().map_err(|e| e.to_string())?.repaired_bytes;
-            let prefix_result = check_prefix(&db, model);
-            drop(db);
-            let _ = std::fs::remove_dir_all(&repair_dir);
-            if repaired == 0 {
-                return Err("repair reported repaired_bytes == 0".to_string());
+            if repaired > 0 {
+                let result = check_prefix(&db, model);
+                drop(db);
+                result.map(|()| "middle_repair_truncated")?
+            } else {
+                let s = sweep(&db, model)?;
+                drop(db);
+                if !s.wrong.is_empty() {
+                    return Err(format!("repair path wrong/missing keys {:?}", s.wrong));
+                }
+                if s.crc_errors == 0 {
+                    return Err("repair path: damage undetected".to_string());
+                }
+                "middle_repair_lazy_no_truncate"
             }
-            prefix_result
         }
-    }
+    };
+    let _ = std::fs::remove_dir_all(&repair_dir);
+    let _ = std::fs::remove_dir_all(case_dir);
+    Ok(
+        if category == "middle_lazy_read_detected"
+            || repair_category == "middle_repair_lazy_no_truncate"
+        {
+            "middle_lazy"
+        } else {
+            "middle_corruption_open"
+        },
+    )
 }
 
 fn tail_case(

@@ -11,7 +11,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use cortexdb_bench::ctx::Ctx;
-use cortexdb_bench::metrics::{append_jsonl, load1};
+use cortexdb_bench::ctx::append_jsonl;
+use cortexdb_bench::metrics::load1;
 use cortexdb_bench::{
     BenchResult, bench_contention, bench_fts, bench_open, bench_read, bench_single, selfcheck,
 };

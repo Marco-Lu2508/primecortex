@@ -65,11 +65,17 @@ fn one_round(base: &std::path::Path, round: u64) -> Result<(), String> {
     }
     check(reported >= 3, "writer never got going")?;
     std::thread::sleep(Duration::from_millis(delay_ms));
-    if let Ok(text) = std::fs::read_to_string(&progress) {
-        reported = text.trim().parse().unwrap_or(reported);
-    }
     child.kill().map_err(|e| format!("kill: {e}"))?;
     let _ = child.wait();
+    for _ in 0..50 {
+        if let Ok(text) = std::fs::read_to_string(&progress)
+            && let Ok(parsed) = text.trim().parse::<u64>()
+        {
+            reported = parsed;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
     let db = Db::open(&dir, Options::default()).map_err(|e| {
         if matches!(e, Error::Corruption { .. }) {
             format!("reopen after kill returned Corruption: {e}")

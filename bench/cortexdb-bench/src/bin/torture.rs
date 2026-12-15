@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use cortexdb_bench::BenchResult;
-use cortexdb_bench::metrics::append_jsonl;
+use cortexdb_bench::ctx::append_jsonl;
 use cortexdb_bench::torture::{self, FUZZ_CASES, KILL9_ROUNDS, POWER_K};
 use cortexdb_bench::workload::TORTURE_SEED;
 use serde_json::json;

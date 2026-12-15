@@ -64,7 +64,7 @@ pub fn segment_names(dir: &Path) -> Vec<String> {
             rd.flatten()
                 .filter_map(|e| {
                     let name = e.file_name().to_string_lossy().into_owned();
-                    name.starts_with("seg-").then_some(name)
+                    (name.starts_with("seg-") && name.ends_with(".log")).then_some(name)
                 })
                 .collect()
         })
@@ -130,7 +130,9 @@ fn kill_writer_child() -> BenchResult<()> {
             tx.put("counters", b"n", &n.to_le_bytes())?;
             tx.put("rows", key.as_bytes(), &torture_value(n))
         })?;
-        std::fs::write(&progress, n.to_string())?;
+        let tmp = format!("{progress}.tmp");
+        std::fs::write(&tmp, n.to_string())?;
+        std::fs::rename(&tmp, &progress)?;
         std::thread::sleep(Duration::from_millis(1));
     }
 }

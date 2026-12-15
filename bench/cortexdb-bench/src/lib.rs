@@ -7,6 +7,7 @@ pub mod bench_contention;
 pub mod bench_fts;
 pub mod bench_open;
 pub mod bench_read;
+pub mod bench_scan;
 pub mod bench_single;
 pub mod cortex;
 pub mod ctx;

@@ -13,33 +13,19 @@ use serde_json::{Value, json};
 pub struct Row {
     /// Matrix row id, e.g. `single_put`, `bulk_tx`, `point_get`.
     pub row: String,
-    /// `cortexdb` or `sqlite`.
     pub engine: String,
-    /// Variant label (`full`, `normal`, `FULL-default`, ...).
     pub variant: String,
-    /// Value size in bytes (0 when not applicable).
     pub value_size: usize,
-    /// Interleaved repeat index.
     pub repeat: u32,
-    /// Operations in the timed window.
     pub ops: u64,
-    /// Wall time of the timed window.
     pub elapsed_ms: f64,
-    /// p50 per-op latency (rows that time per op).
     pub p50_ms: Option<f64>,
-    /// p99 per-op latency (rows that time per op).
     pub p99_ms: Option<f64>,
-    /// CPU ticks consumed in the window (utime+stime delta).
     pub cpu_ticks: u64,
-    /// Peak RSS so far (`VmHWM` kB, Linux-only; 0 elsewhere).
     pub vmhwm_kb: u64,
-    /// Db dir byte delta over the window (all files).
     pub dir_bytes_delta: i64,
-    /// SQLite `-wal` byte delta over the window (0 for CortexDB).
     pub wal_bytes_delta: i64,
-    /// 1-minute load average at window start.
     pub load1: f64,
-    /// Extra measured facts (counts, overlaps, finals).
     pub extra: Value,
 }
 
@@ -262,22 +248,6 @@ impl Window {
             extra,
         }
     }
-}
-
-/// Append one JSONL line to `path` (creating parent dirs).
-pub fn append_jsonl(path: &Path, value: &Value) -> crate::BenchResult<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut line = serde_json::to_string(value)?;
-    line.push('\n');
-    use std::io::Write as _;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    file.write_all(line.as_bytes())?;
-    Ok(())
 }
 
 #[cfg(test)]

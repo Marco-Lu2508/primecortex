@@ -66,3 +66,19 @@ pub const REPEATS: u32 = 3;
 pub fn swap_order(repeat: u32) -> bool {
     repeat % 2 == 1
 }
+
+/// Append one JSONL line to `path` (creating parent dirs).
+pub fn append_jsonl(path: &Path, value: &serde_json::Value) -> crate::BenchResult<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut line = serde_json::to_string(value)?;
+    line.push('\n');
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    file.write_all(line.as_bytes())?;
+    Ok(())
+}
