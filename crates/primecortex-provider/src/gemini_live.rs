@@ -94,7 +94,7 @@ pub fn resolve_live_model(
 }
 
 /// Target backend for a Gemini Live session.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum GeminiLiveBackend {
     /// Google Cloud Vertex AI (`LlmBidiService/BidiGenerateContent`).
     VertexAi {
@@ -143,7 +143,7 @@ impl VadSensitivity {
 }
 
 /// Configuration for one Gemini Live full-duplex audio/video session.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GeminiLiveConfig {
     pub backend: GeminiLiveBackend,
     pub model: String,
@@ -157,6 +157,44 @@ pub struct GeminiLiveConfig {
     pub tools: Vec<ToolDefinition>,
     /// Optional WebSocket URL override for loopback mock tests or private proxies.
     pub ws_url_override: Option<String>,
+}
+
+impl std::fmt::Debug for GeminiLiveBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::VertexAi {
+                project_id,
+                location,
+                auth,
+            } => f
+                .debug_struct("VertexAi")
+                .field("project_id", project_id)
+                .field("location", location)
+                .field("auth", auth)
+                .finish(),
+            Self::GeminiApi { api_key } => f
+                .debug_struct("GeminiApi")
+                .field("api_key", &crate::redacted_debug(api_key))
+                .finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for GeminiLiveConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeminiLiveConfig")
+            .field("backend", &self.backend)
+            .field("model", &self.model)
+            .field("voice", &self.voice)
+            .field("system_instruction", &self.system_instruction)
+            .field("vad_start_sensitivity", &self.vad_start_sensitivity)
+            .field("vad_silence_duration_ms", &self.vad_silence_duration_ms)
+            .field("enable_input_transcription", &self.enable_input_transcription)
+            .field("enable_output_transcription", &self.enable_output_transcription)
+            .field("tools", &self.tools)
+            .field("ws_url_override", &self.ws_url_override)
+            .finish()
+    }
 }
 
 impl GeminiLiveConfig {

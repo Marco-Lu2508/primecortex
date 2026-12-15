@@ -20,6 +20,15 @@ pub const MODELS_DEV_API_URL: &str = "https://models.dev/api.json";
 pub const MODELS_DEV_CACHE_FILE: &str = "models-dev-cache.json";
 /// Default cache freshness window (24 hours).
 pub const MODELS_DEV_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Maximum accepted `api.json` response size in bytes (32 MiB).
+/// The real catalog is well under this; anything larger is
+/// rejected during download instead of being buffered unbounded
+/// (D14).
+pub const MAX_MODELS_DEV_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum provider entries accepted from one catalog payload.
+pub const MAX_MODELS_DEV_PROVIDERS: usize = 4096;
+/// Maximum model entries accepted per provider.
+pub const MAX_MODELS_DEV_MODELS_PER_PROVIDER: usize = 8192;
 
 /// What reasoning controls a specific model actually supports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,6 +225,10 @@ impl ModelsDevCatalog {
     #[must_use]
     pub fn load_cached(data_dir: &Path) -> Self {
         let path = Self::cache_path(data_dir);
+        // D14: never buffer an unbounded cache file either.
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_MODELS_DEV_RESPONSE_BYTES as u64) {
+            return Self::default();
+        }
         let Ok(raw) = std::fs::read_to_string(&path) else {
             return Self::default();
         };
@@ -254,17 +267,22 @@ impl ModelsDevCatalog {
     }
 
     /// Fetch `models.dev/api.json` from `url`, parse all providers & models, and persist cache.
+    ///
+    /// The response is size-capped WHILE downloading
+    /// ([`MAX_MODELS_DEV_RESPONSE_BYTES`]): a declared or actual
+    /// oversize body is rejected without buffering it whole (D14).
     pub async fn sync_from_url(url: &str, data_dir: &Path) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|e| PrimeCortexError::Provider(format!("http client: {e}")))?;
-        let resp = client
+        use futures::StreamExt as _;
+        let client =
+            crate::http_client::http_client_with_request_timeout(Some(Duration::from_secs(20)))?;
+        let send = client
             .get(url)
             .header("Accept", "application/json")
             .header("User-Agent", "primecortex/0.9")
-            .send()
+            .send();
+        let resp = tokio::time::timeout(Duration::from_secs(20), send)
             .await
+            .map_err(|_| PrimeCortexError::Provider("models.dev fetch timed out".into()))?
             .map_err(|e| PrimeCortexError::Provider(format!("models.dev fetch failed: {e}")))?;
         if !resp.status().is_success() {
             return Err(PrimeCortexError::Provider(format!(
@@ -272,10 +290,26 @@ impl ModelsDevCatalog {
                 resp.status()
             )));
         }
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| PrimeCortexError::Provider(format!("models.dev read failed: {e}")))?;
+        if let Some(len) = resp.content_length()
+            && len > MAX_MODELS_DEV_RESPONSE_BYTES as u64
+        {
+            return Err(PrimeCortexError::Provider(format!(
+                "models.dev response too large: {len} bytes exceeds {MAX_MODELS_DEV_RESPONSE_BYTES}"
+            )));
+        }
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut stream = Box::pin(resp.bytes_stream());
+        while let Some(chunk) = stream.next().await {
+            let chunk =
+                chunk.map_err(|e| PrimeCortexError::Provider(format!("models.dev read failed: {e}")))?;
+            if bytes.len() + chunk.len() > MAX_MODELS_DEV_RESPONSE_BYTES {
+                return Err(PrimeCortexError::Provider(format!(
+                    "models.dev response exceeds {MAX_MODELS_DEV_RESPONSE_BYTES} bytes"
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let body = String::from_utf8_lossy(&bytes).into_owned();
         let catalog = Self::parse_raw_json(&body)?;
         catalog.save_cached(data_dir)?;
         Ok(catalog)
@@ -285,6 +319,13 @@ impl ModelsDevCatalog {
     pub fn parse_raw_json(raw: &str) -> Result<Self> {
         let root: BTreeMap<String, serde_json::Value> = serde_json::from_str(raw)
             .map_err(|e| PrimeCortexError::Provider(format!("models.dev json parse: {e}")))?;
+        // D14 validation: bounded catalog shape, not unbounded trust.
+        if root.len() > MAX_MODELS_DEV_PROVIDERS {
+            return Err(PrimeCortexError::Provider(format!(
+                "models.dev catalog has {} providers, exceeding the {MAX_MODELS_DEV_PROVIDERS} bound",
+                root.len()
+            )));
+        }
         let mut providers = BTreeMap::new();
         for (pid, val) in root {
             let Some(obj) = val.as_object() else {
@@ -330,6 +371,12 @@ impl ModelsDevCatalog {
 
             let mut models = Vec::new();
             if let Some(mobj) = obj.get("models").and_then(|v| v.as_object()) {
+                if mobj.len() > MAX_MODELS_DEV_MODELS_PER_PROVIDER {
+                    return Err(PrimeCortexError::Provider(format!(
+                        "models.dev provider {id} has {} models, exceeding the {MAX_MODELS_DEV_MODELS_PER_PROVIDER} bound",
+                        mobj.len()
+                    )));
+                }
                 for (mid, mval) in mobj {
                     if let Some(info) = parse_model_entry(mid, mval) {
                         models.push(info);
@@ -421,7 +468,13 @@ fn parse_model_entry(fallback_id: &str, val: &serde_json::Value) -> Option<Model
         .get("id")
         .and_then(|v| v.as_str())
         .unwrap_or(fallback_id)
+        .trim()
         .to_owned();
+    // D14 validation: entries without a usable id are skipped,
+    // never indexed under an empty key.
+    if id.is_empty() {
+        return None;
+    }
     let name = obj
         .get("name")
         .and_then(|v| v.as_str())
@@ -432,22 +485,28 @@ fn parse_model_entry(fallback_id: &str, val: &serde_json::Value) -> Option<Model
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_owned();
+    // D14 validation: zero limits and negative/non-finite costs
+    // are treated as unknown (None), never propagated as facts.
     let context_limit = obj
         .get("limit")
         .and_then(|l| l.get("context"))
-        .and_then(|v| v.as_u64());
+        .and_then(|v| v.as_u64())
+        .filter(|n| *n > 0);
     let output_limit = obj
         .get("limit")
         .and_then(|l| l.get("output"))
-        .and_then(|v| v.as_u64());
+        .and_then(|v| v.as_u64())
+        .filter(|n| *n > 0);
     let cost_input = obj
         .get("cost")
         .and_then(|c| c.get("input"))
-        .and_then(|v| v.as_f64());
+        .and_then(|v| v.as_f64())
+        .filter(|n| n.is_finite() && *n >= 0.0);
     let cost_output = obj
         .get("cost")
         .and_then(|c| c.get("output"))
-        .and_then(|v| v.as_f64());
+        .and_then(|v| v.as_f64())
+        .filter(|n| n.is_finite() && *n >= 0.0);
     let tool_call = obj
         .get("tool_call")
         .and_then(|v| v.as_bool())
@@ -836,5 +895,34 @@ mod tests {
         assert_eq!(loaded.provider_count(), 2);
         assert_eq!(loaded.model_count(), 4);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_validates_limits_costs_and_empty_ids() {
+        // D14 regression: zero limits / negative costs become
+        // unknown; empty-id models are skipped, not indexed.
+        let raw = r#"{"p":{"id":"p","models":{"good":{"id":"good","limit":{"context":0,"output":128},"cost":{"input":-1.5,"output":2.0}},"bad":{"id":"  "}}}}"#;
+        let cat = ModelsDevCatalog::parse_raw_json(raw).expect("parse");
+        assert_eq!(cat.model_count(), 1);
+        let m = cat.find_model("p", "good").expect("good model");
+        assert_eq!(m.context_limit, None);
+        assert_eq!(m.output_limit, Some(128));
+        assert_eq!(m.cost_input, None);
+        assert_eq!(m.cost_output, Some(2.0));
+    }
+
+    #[test]
+    fn parse_rejects_provider_flood_beyond_bound() {
+        // D14 regression: an absurd provider count is an error,
+        // not an unbounded in-memory catalog.
+        let mut raw = String::from("{");
+        for i in 0..(MAX_MODELS_DEV_PROVIDERS + 1) {
+            if i > 0 {
+                raw.push(',');
+            }
+            raw.push_str(&format!(r#""p{i}":{{"id":"p{i}","models":{{}}}}"#));
+        }
+        raw.push('}');
+        assert!(ModelsDevCatalog::parse_raw_json(&raw).is_err());
     }
 }
