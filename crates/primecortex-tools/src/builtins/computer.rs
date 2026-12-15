@@ -350,57 +350,49 @@ async fn run_local_command(
     for (key, value) in scrubbed_env() {
         command.env(key, value);
     }
-    #[cfg(unix)]
+    // Capped concurrent drain: timeout kills the whole tree;
+    // dropping the future (cancel) does the same via proc guard.
+    let capped = match super::proc::run_capped(
+        command,
+        super::proc::CapConfig::new(Duration::from_secs(timeout_secs)),
+    )
+    .await
     {
-        use std::os::unix::process::CommandExt;
-        // SAFETY (process-group): `pre_exec` only calls `setpgid`,
-        // which is async-signal-safe; no Rust object state is touched.
-        unsafe {
-            command.as_std_mut().pre_exec(|| {
-                if libc_setpgid() != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
+        Ok(capped) => capped,
+        Err(super::proc::ProcError::Spawn(e)) => {
+            return Err(PrimeCortexError::Tool(format!(
+                "{tool}: cannot run {bin:?}: {e}"
+            )));
         }
-    }
-    let child = command
-        .spawn()
-        .map_err(|e| PrimeCortexError::Tool(format!("{tool}: cannot run {bin:?}: {e}")))?;
-    let pid = child.id().map(|v| v as i32);
-    let output =
-        match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
-            .await
-        {
-            Ok(Ok(o)) => o,
-            Ok(Err(e)) => {
-                return Err(PrimeCortexError::Tool(format!(
-                    "{tool}: backend failed: {e}"
-                )));
-            }
-            Err(_) => {
-                if let Some(pid) = pid {
-                    kill_process_tree(pid);
-                }
-                return Ok(CommandRun {
-                    success: false,
-                    timed_out: true,
-                    stdout: String::new(),
-                    stderr: format!("backend timed out after {timeout_secs}s and was killed"),
-                    truncated: false,
-                });
-            }
-        };
-    let stdout_text = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
+        Err(super::proc::ProcError::Wait(e)) => {
+            return Err(PrimeCortexError::Tool(format!(
+                "{tool}: backend failed: {e}"
+            )));
+        }
+    };
+    let stdout_text = String::from_utf8_lossy(&capped.stdout).into_owned();
+    let stderr_text = String::from_utf8_lossy(&capped.stderr).into_owned();
     let (stdout, stdout_cut) = truncate_middle(&stdout_text, MAX_OUTPUT_CHARS);
     let (stderr, stderr_cut) = truncate_middle(&stderr_text, MAX_OUTPUT_CHARS);
+    if capped.timed_out {
+        return Ok(CommandRun {
+            success: false,
+            timed_out: true,
+            stdout,
+            stderr: if stderr.is_empty() {
+                format!("backend timed out after {timeout_secs}s and was killed")
+            } else {
+                stderr
+            },
+            truncated: stdout_cut || stderr_cut || capped.truncated(),
+        });
+    }
     Ok(CommandRun {
-        success: output.status.success(),
+        success: capped.status.success(),
         timed_out: false,
         stdout,
         stderr,
-        truncated: stdout_cut || stderr_cut,
+        truncated: stdout_cut || stderr_cut || capped.truncated(),
     })
 }
 
@@ -847,35 +839,6 @@ impl Tool for ComputerTypeTool {
             "truncated": run.truncated,
         })))
     }
-}
-
-#[cfg(unix)]
-fn libc_setpgid() -> i32 {
-    unsafe extern "C" {
-        fn setpgid(pid: i32, pgid: i32) -> i32;
-    }
-    // SAFETY: plain FFI call with constant args; no Rust state touched.
-    unsafe { setpgid(0, 0) }
-}
-
-#[cfg(unix)]
-fn kill_process_tree(pid: i32) {
-    if pid <= 1 {
-        return;
-    }
-    unsafe extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    // SAFETY: FFI kill with constant signal numbers; ESRCH tolerated.
-    unsafe {
-        let _ = kill(-pid, 9);
-        let _ = kill(pid, 9);
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_process_tree(pid: i32) {
-    let _ = pid;
 }
 
 #[cfg(test)]

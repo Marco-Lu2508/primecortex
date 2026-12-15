@@ -571,54 +571,34 @@ impl Tool for VoiceTranscribeTool {
         if let Some(lang) = &language {
             command.args(["-l", lang]);
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            // SAFETY (process-group): `pre_exec` only calls `setpgid`,
-            // which is async-signal-safe; no Rust object state is touched.
-            unsafe {
-                command.as_std_mut().pre_exec(|| {
-                    if libc_setpgid() != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-        }
-        let child = command.spawn().map_err(|e| {
-            PrimeCortexError::Tool(format!("voice.transcribe: cannot run whisper binary: {e}"))
-        })?;
-        let pid: Option<i32> = child.id().map(|v| v as i32);
-        let output = match tokio::time::timeout(
-            Duration::from_secs(TRANSCRIBE_TIMEOUT_SECS),
-            child.wait_with_output(),
+        // Capped concurrent drain: timeout kills the whole process
+        // group; dropping the future (cancel) does the same via the
+        // proc guard plus kill_on_drop.
+        let capped = match super::proc::run_capped(
+            command,
+            super::proc::CapConfig::new(Duration::from_secs(TRANSCRIBE_TIMEOUT_SECS)),
         )
         .await
         {
-            Ok(Ok(o)) => o,
-            Ok(Err(e)) => {
+            Ok(capped) => capped,
+            Err(super::proc::ProcError::Spawn(e) | super::proc::ProcError::Wait(e)) => {
                 return Err(PrimeCortexError::Tool(format!(
                     "voice.transcribe: cannot run whisper binary: {e}"
                 )));
             }
-            Err(_) => {
-                // Timeout/cancel: kill the whole process group,
-                // not just the whisper leader, then fail honestly.
-                if let Some(pid) = pid {
-                    kill_process_tree(pid);
-                }
-                let _ = std::fs::remove_file(format!("{tmp_base}.txt"));
-                return Err(PrimeCortexError::Tool(format!(
-                    "voice.transcribe: whisper timed out after {TRANSCRIBE_TIMEOUT_SECS}s and was killed"
-                )));
-            }
         };
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        if capped.timed_out {
+            let _ = std::fs::remove_file(format!("{tmp_base}.txt"));
+            return Err(PrimeCortexError::Tool(format!(
+                "voice.transcribe: whisper timed out after {TRANSCRIBE_TIMEOUT_SECS}s and was killed"
+            )));
+        }
+        if !capped.status.success() {
+            let stderr = String::from_utf8_lossy(&capped.stderr).into_owned();
             let _ = std::fs::remove_file(format!("{tmp_base}.txt"));
             return Err(PrimeCortexError::Tool(format!(
                 "voice.transcribe: whisper exited with {}: {}",
-                output.status,
+                capped.status,
                 stderr.trim()
             )));
         }
@@ -861,28 +841,16 @@ impl Tool for VoiceSpeakTool {
             // carried in the result honesty-wise but not passed as argv.
             command.env("PRIMECORTEX_TTS_VOICE", v);
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            // SAFETY (process-group): `pre_exec` only calls `setpgid`,
-            // which is async-signal-safe; no Rust object state is touched.
-            unsafe {
-                command.as_std_mut().pre_exec(|| {
-                    if libc_setpgid() != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-        }
-        let mut child = command.spawn().map_err(|e| {
+        // Grouped spawn (own process group) so collect_capped's
+        // timeout/cancel kill reaches the whole tree, not just the
+        // backend leader.
+        let mut child = super::proc::spawn_grouped(&mut command).map_err(|e| {
             PrimeCortexError::Tool(format!(
                 "voice.speak: cannot run {} binary {:?}: {e}",
                 backend.kind_label(),
                 backend.bin()
             ))
         })?;
-        let pid = child.id().map(|v| v as i32);
         if matches!(backend, TtsBackend::Piper { .. })
             && let Some(mut stdin) = child.stdin.take()
         {
@@ -894,40 +862,39 @@ impl Tool for VoiceSpeakTool {
                     PrimeCortexError::Tool(format!("voice.speak: write text to piper: {e}"))
                 })?;
         }
-        let output =
-            match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
-                .await
-            {
-                Ok(Ok(o)) => o,
-                Ok(Err(e)) => {
-                    return Err(PrimeCortexError::Tool(format!(
-                        "voice.speak: backend failed: {e}"
-                    )));
-                }
-                Err(_) => {
-                    if let Some(pid) = pid {
-                        kill_process_tree(pid);
-                    }
-                    let _ = tokio::fs::remove_file(&wav_path).await;
-                    // Timeout is an error, never a success-shaped payload
-                    // (the CLI and agent loop key success off is_error).
-                    return Err(PrimeCortexError::Tool(format!(
-                        "voice.speak: synthesis timed out after {timeout_secs}s and was killed; \
-                     no WAV was produced at {}",
-                        wav_path.display()
-                    )));
-                }
-            };
-        let stdout_text = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
+        let capped = match super::proc::collect_capped(
+            child,
+            super::proc::CapConfig::new(Duration::from_secs(timeout_secs)),
+        )
+        .await
+        {
+            Ok(capped) => capped,
+            Err(super::proc::ProcError::Spawn(e) | super::proc::ProcError::Wait(e)) => {
+                return Err(PrimeCortexError::Tool(format!(
+                    "voice.speak: backend failed: {e}"
+                )));
+            }
+        };
+        if capped.timed_out {
+            let _ = tokio::fs::remove_file(&wav_path).await;
+            // Timeout is an error, never a success-shaped payload
+            // (the CLI and agent loop key success off is_error).
+            return Err(PrimeCortexError::Tool(format!(
+                "voice.speak: synthesis timed out after {timeout_secs}s and was killed; \
+             no WAV was produced at {}",
+                wav_path.display()
+            )));
+        }
+        let stdout_text = String::from_utf8_lossy(&capped.stdout).into_owned();
+        let stderr_text = String::from_utf8_lossy(&capped.stderr).into_owned();
         let (stdout_cut_text, stdout_cut) = truncate_middle(&stdout_text, SPEAK_MAX_OUTPUT_CHARS);
         let (stderr_cut_text, stderr_cut) = truncate_middle(&stderr_text, SPEAK_MAX_OUTPUT_CHARS);
-        if !output.status.success() {
+        if !capped.status.success() {
             let _ = tokio::fs::remove_file(&wav_path).await;
             return Err(PrimeCortexError::Tool(format!(
                 "voice.speak: {} exited with {}: {}",
                 backend.kind_label(),
-                output.status,
+                capped.status,
                 stderr_cut_text.trim()
             )));
         }
@@ -976,35 +943,6 @@ impl Tool for VoiceSpeakTool {
             "truncated": stdout_cut || stderr_cut,
         })))
     }
-}
-
-#[cfg(unix)]
-fn libc_setpgid() -> i32 {
-    unsafe extern "C" {
-        fn setpgid(pid: i32, pgid: i32) -> i32;
-    }
-    // SAFETY: plain FFI call with constant args; no Rust state touched.
-    unsafe { setpgid(0, 0) }
-}
-
-#[cfg(unix)]
-fn kill_process_tree(pid: i32) {
-    if pid <= 1 {
-        return;
-    }
-    unsafe extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    // SAFETY: FFI kill with constant signal numbers; ESRCH tolerated.
-    unsafe {
-        let _ = kill(-pid, 9);
-        let _ = kill(pid, 9);
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_process_tree(pid: i32) {
-    let _ = pid;
 }
 
 #[cfg(test)]

@@ -269,60 +269,45 @@ impl Tool for ImageGenerateTool {
         for (key, value) in scrubbed_env() {
             command.env(key, value);
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            // SAFETY (process-group): `pre_exec` only calls `setpgid`,
-            // which is async-signal-safe; no Rust object state is touched.
-            unsafe {
-                command.as_std_mut().pre_exec(|| {
-                    if libc_setpgid() != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-        }
-        let child = command.spawn().map_err(|e| {
-            PrimeCortexError::Tool(format!("image.generate: cannot run {bin:?}: {e}"))
-        })?;
-        let pid = child.id().map(|v| v as i32);
-        let output = match tokio::time::timeout(
-            Duration::from_secs(timeout_secs),
-            child.wait_with_output(),
+        // Capped concurrent drain: timeout kills the whole tree.
+        let capped = match super::proc::run_capped(
+            command,
+            super::proc::CapConfig::new(Duration::from_secs(timeout_secs)),
         )
         .await
         {
-            Ok(Ok(o)) => o,
-            Ok(Err(e)) => {
+            Ok(capped) => capped,
+            Err(super::proc::ProcError::Spawn(e)) => {
+                return Err(PrimeCortexError::Tool(format!(
+                    "image.generate: cannot run {bin:?}: {e}"
+                )));
+            }
+            Err(super::proc::ProcError::Wait(e)) => {
                 return Err(PrimeCortexError::Tool(format!(
                     "image.generate: backend failed: {e}"
                 )));
             }
-            Err(_) => {
-                if let Some(pid) = pid {
-                    kill_process_tree(pid);
-                }
-                let _ = tokio::fs::remove_file(&out_path).await;
-                // A timeout is a failure, never a success-shaped
-                // payload: the caller (and CLI exit code) must see
-                // an error, and no partial file is left behind.
-                return Err(PrimeCortexError::Tool(format!(
-                    "image.generate: generation timed out after {timeout_secs}s and was killed; \
-                     no image was produced at {}",
-                    out_path.display()
-                )));
-            }
         };
-        let stdout_text = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
+        if capped.timed_out {
+            let _ = tokio::fs::remove_file(&out_path).await;
+            // A timeout is a failure, never a success-shaped
+            // payload: the caller (and CLI exit code) must see
+            // an error, and no partial file is left behind.
+            return Err(PrimeCortexError::Tool(format!(
+                "image.generate: generation timed out after {timeout_secs}s and was killed; \
+                 no image was produced at {}",
+                out_path.display()
+            )));
+        }
+        let stdout_text = String::from_utf8_lossy(&capped.stdout).into_owned();
+        let stderr_text = String::from_utf8_lossy(&capped.stderr).into_owned();
         let (stdout, stdout_cut) = truncate_middle(&stdout_text, GEN_MAX_OUTPUT_CHARS);
         let (stderr, stderr_cut) = truncate_middle(&stderr_text, GEN_MAX_OUTPUT_CHARS);
-        if !output.status.success() {
+        if !capped.status.success() {
             let _ = tokio::fs::remove_file(&out_path).await;
             return Err(PrimeCortexError::Tool(format!(
                 "image.generate: backend exited with {}: {}",
-                output.status,
+                capped.status,
                 stderr.trim()
             )));
         }
@@ -362,7 +347,7 @@ impl Tool for ImageGenerateTool {
             "timed_out": false,
             "stdout": stdout,
             "stderr": stderr,
-            "truncated": stdout_cut || stderr_cut,
+            "truncated": stdout_cut || stderr_cut || capped.truncated(),
         })))
     }
 }
@@ -559,35 +544,6 @@ impl Tool for VisionAnalyzeTool {
             "truncated": cut,
         })))
     }
-}
-
-#[cfg(unix)]
-fn libc_setpgid() -> i32 {
-    unsafe extern "C" {
-        fn setpgid(pid: i32, pgid: i32) -> i32;
-    }
-    // SAFETY: plain FFI call with constant args; no Rust state touched.
-    unsafe { setpgid(0, 0) }
-}
-
-#[cfg(unix)]
-fn kill_process_tree(pid: i32) {
-    if pid <= 1 {
-        return;
-    }
-    unsafe extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    // SAFETY: FFI kill with constant signal numbers; ESRCH tolerated.
-    unsafe {
-        let _ = kill(-pid, 9);
-        let _ = kill(pid, 9);
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_process_tree(pid: i32) {
-    let _ = pid;
 }
 
 #[cfg(test)]
