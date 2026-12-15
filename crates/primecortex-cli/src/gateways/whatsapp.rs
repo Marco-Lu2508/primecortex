@@ -1,6 +1,9 @@
 //! Native Meta WhatsApp Cloud API webhook + send gateway (`primecortex whatsapp`).
 
-use super::{Allowlist, GatewayDriver, chunk_text, verify_hmac_sha256_hex};
+use super::{
+    Allowlist, GatewayDriver, GatewayLimits, chunk_text, constant_time_eq_str,
+    verify_hmac_sha256_hex,
+};
 use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -25,8 +28,10 @@ pub struct WhatsAppState {
     pub phone_number_id: String,
     /// Webhook verify token (`PRIMECORTEX_WHATSAPP_VERIFY_TOKEN`).
     pub verify_token: String,
-    /// Optional Meta app secret for `X-Hub-Signature-256` (`PRIMECORTEX_WHATSAPP_APP_SECRET`).
-    pub app_secret: Option<String>,
+    /// Meta app secret for `X-Hub-Signature-256`
+    /// (`PRIMECORTEX_WHATSAPP_APP_SECRET`) — **mandatory**: the
+    /// webhook refuses every POST without a valid signature.
+    pub app_secret: String,
     /// Allowed sender phone numbers (`PRIMECORTEX_WHATSAPP_ALLOWED_NUMBERS`).
     pub allowlist: Allowlist,
     /// Graph API base URL.
@@ -35,6 +40,8 @@ pub struct WhatsAppState {
     pub http: reqwest::Client,
     /// Agent driver.
     pub driver: Arc<dyn GatewayDriver>,
+    /// Per-sender rate + global concurrency limits.
+    pub limits: GatewayLimits,
 }
 
 #[derive(Deserialize)]
@@ -59,6 +66,11 @@ pub fn whatsapp_router(state: WhatsAppState) -> Router {
 
 /// Run the WhatsApp webhook HTTP server.
 pub async fn run_whatsapp_gateway(bind: &str, state: WhatsAppState) -> anyhow::Result<()> {
+    if state.app_secret.trim().is_empty() {
+        anyhow::bail!(
+            "PRIMECORTEX_WHATSAPP_APP_SECRET is unset — refusing to start (webhook HMAC verification is mandatory)"
+        );
+    }
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!("primecortex whatsapp listening on http://{bind}/whatsapp/webhook");
     axum::serve(listener, whatsapp_router(state)).await?;
@@ -69,9 +81,11 @@ async fn verify_webhook(
     State(state): State<Arc<WhatsAppState>>,
     Query(q): Query<VerifyQuery>,
 ) -> (StatusCode, String) {
-    if q.mode.as_deref() == Some("subscribe")
-        && q.token.as_deref() == Some(state.verify_token.as_str())
-    {
+    let token_ok = q
+        .token
+        .as_deref()
+        .is_some_and(|t| constant_time_eq_str(t, &state.verify_token));
+    if q.mode.as_deref() == Some("subscribe") && token_ok {
         (StatusCode::OK, q.challenge.unwrap_or_default())
     } else {
         (StatusCode::FORBIDDEN, "forbidden".into())
@@ -83,18 +97,18 @@ async fn handle_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    if let Some(secret) = state.app_secret.as_deref().filter(|s| !s.is_empty()) {
-        let sig = headers
-            .get("x-hub-signature-256")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("sha256="))
-            .unwrap_or("");
-        if !verify_hmac_sha256_hex(secret, &body, sig) {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"error": "invalid X-Hub-Signature-256"})),
-            );
-        }
+    // App secret is mandatory (enforced at startup): every POST must
+    // carry a valid X-Hub-Signature-256 over the raw body.
+    let sig = headers
+        .get("x-hub-signature-256")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("sha256="))
+        .unwrap_or("");
+    if state.app_secret.is_empty() || !verify_hmac_sha256_hex(&state.app_secret, &body, sig) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "invalid X-Hub-Signature-256"})),
+        );
     }
     let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&body) else {
         return (
@@ -141,6 +155,9 @@ async fn handle_webhook(
                 let _ = send_whatsapp_reply(&st, &from, "Started a fresh session.").await;
                 return;
             }
+            let Some(_permit) = st.limits.try_admit(&from).await else {
+                return;
+            };
             let reply = match st.driver.run_turn(&from, &text).await {
                 Ok(r) => r,
                 Err(e) => format!("error: {e}"),
@@ -228,11 +245,12 @@ mod tests {
             access_token: "wa-tok".into(),
             phone_number_id: "12345".into(),
             verify_token: "verify-me".into(),
-            app_secret: Some("wa-secret".into()),
+            app_secret: "wa-secret".into(),
             allowlist: crate::gateways::parse_allowlist(Some("49170123456")).unwrap(),
             api_base: format!("http://{meta_addr}"),
             http: default_whatsapp_http(),
             driver: Arc::new(FakeDriver),
+            limits: crate::gateways::GatewayLimits::new(),
         };
         let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let gw_addr = gw_listener.local_addr().unwrap();

@@ -1,5 +1,66 @@
 //! The `primecortex --help` usage text (printed verbatim).
 
+/// Extract the usage line for one subcommand from [`USAGE`].
+///
+/// Lines begin with two spaces; the command word(s) may be
+/// `|`-alternatives (`repl|chat`, `serve|acp`, …). The first line
+/// whose alternatives contain `command` wins (the `eval` line also
+/// covers `bench`). Returns the line without the `usage:` prefix —
+/// callers print `usage: <line>`.
+#[must_use]
+pub(crate) fn usage_for_command(command: &str) -> Option<&'static str> {
+    let command = command.strip_prefix("--").unwrap_or(command);
+    for raw in USAGE.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with("Env:") {
+            continue;
+        }
+        // First whitespace-delimited token holds the command word(s)
+        // (possibly `a|b|c`); everything after is its spec.
+        let head = line.split_whitespace().next().unwrap_or("");
+        if head.split('|').any(|alt| alt == command) {
+            return Some(line);
+        }
+    }
+    // Alias spellings whose USAGE line is led by a sibling command.
+    if command == "bench" {
+        return usage_for_command("eval");
+    }
+    if command == "talk" {
+        return usage_for_command("nextcloud-talk");
+    }
+    if command == "onboard" {
+        return usage_for_command("setup");
+    }
+    if command == "chat" {
+        return usage_for_command("repl");
+    }
+    if command == "team-sync" {
+        return usage_for_command("team");
+    }
+    if command == "connect" {
+        return usage_for_command("providers");
+    }
+    None
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::usage_for_command;
+
+    #[test]
+    fn usage_lookup_finds_subcommand_lines() {
+        let run = usage_for_command("run").expect("run line");
+        assert!(run.starts_with("run "), "{run}");
+        assert!(usage_for_command("repl").expect("repl").starts_with("repl|chat"));
+        assert!(usage_for_command("chat").expect("chat alias").starts_with("repl|chat"));
+        assert!(usage_for_command("web").expect("web").contains("[--port"));
+        assert!(usage_for_command("serve").expect("serve").contains("--acp"));
+        assert!(usage_for_command("acp").expect("acp").contains("--acp"));
+        assert!(usage_for_command("bogus-command").is_none());
+    }
+}
+
 pub(crate) const USAGE: &str = "usage: primecortex <command> [options]\n\
   run \"<prompt>\" [--cwd DIR] [--model M] [--reasoning E] [--role R] [--config FILE] [--profile rich|smart|minimal|bash-only] [--max-context-tokens N] [--keep-recent N] [--approve-all|--deny-gated] [--data-dir DIR] [--fake] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD]\n\
   repl|chat [<session-id>] [--cwd DIR] [--model M] [--role R] [--config FILE] [--profile rich|smart|minimal|bash-only] [--max-context-tokens N] [--data-dir DIR]   (alias: sessions resume <id>)\n\
@@ -37,8 +98,10 @@ pub(crate) const USAGE: &str = "usage: primecortex <command> [options]\n\
   eval|bench [--external] [--probe-only]|serve [--acp] [...flags]|acp [...flags]   (ACP stdio server; Dirigent launches `serve --acp`; bench --probe-only reports installed/not-installed per harness and exits 0)\n\
   eval bench [--held-out] [--profile rich|minimal|bash-only] [--json] [--fake]   (artifact-state bench rig v2: fresh temp workspace per scenario, file-state checks only; default train split only, --held-out adds heldout reported separately; profiles filter the scenario toolset; unknown profile exits 2)\n\
   eval bench --pilot [--pilot-tasks N] [--pilot-seeds N] [--pilot-budget-tokens N] [--pilot-out PATH] [--pilot-keep] [--pilot-keep-report PATH] [--pilot-trace] [--pilot-oracle] [--model M] [--provider P] [--fake]   (paired learning proof: per-family train phase in ReadWrite, frozen lesson store, arms off/placebo/frozen over test tasks; hard total token budget (0=unlimited+warning), stall shadow enforced; writes JSONL records to --pilot-out (default pilot-records.jsonl) + pilot-report.json next to it; exit 2 on budget_exceeded; --screen instead screens hidden-checker variants of the test split (off x3 + oracle x2, no train phase) and prints the ScreenReport JSON to stdout + screen-report.json next to --pilot-out; --pilot-keep instead runs only the hidden tasks kept in the screening report (default ./screen-report.json, override --pilot-keep-report; missing report = honest error before any run) and seeds the placebo arm with forced, token-matched foreign lessons; --pilot-trace instead runs only arms off/frozen/trace (one top-1 verified-episode excerpt lesson per family, collected in-memory during the train phase, no persisted traces) and --pilot-oracle adds the oracle arm)\n\
-  telegram [--fake] [--data-dir DIR] [--cwd DIR] [--model M] [--approve-all|--deny-gated]   (Telegram bot gateway: long-poll getUpdates, mandatory PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS allowlist, token only from PRIMECORTEX_TELEGRAM_BOT_TOKEN; Ctrl-C stops)\n\
-  discord [--data-dir DIR] [--cwd DIR] [--model M] [--approve-all|--deny-gated]   (Discord Gateway v10 WebSocket + REST adapter; PRIMECORTEX_DISCORD_BOT_TOKEN, PRIMECORTEX_DISCORD_ALLOWED_CHANNELS)\n\
-  slack [--host H] [--port 8766] [--data-dir DIR] [--cwd DIR]   (Slack Events API HTTP webhook + chat.postMessage; PRIMECORTEX_SLACK_BOT_TOKEN, PRIMECORTEX_SLACK_SIGNING_SECRET, PRIMECORTEX_SLACK_ALLOWED_CHANNELS)\n\
-  whatsapp [--host H] [--port 8767] [--data-dir DIR] [--cwd DIR]   (Meta WhatsApp Cloud API webhook; PRIMECORTEX_WHATSAPP_TOKEN, PRIMECORTEX_WHATSAPP_PHONE_ID, PRIMECORTEX_WHATSAPP_VERIFY_TOKEN, PRIMECORTEX_WHATSAPP_ALLOWED_NUMBERS)\n\
+  telegram [--fake] [--data-dir DIR] [--cwd DIR] [--model M] [--approve-all --i-understand-remote-exec]   (Telegram bot gateway: long-poll getUpdates, mandatory PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS allowlist, token only from PRIMECORTEX_TELEGRAM_BOT_TOKEN; Ctrl-C stops)\n\
+  discord [--data-dir DIR] [--cwd DIR] [--model M] [--approve-all --i-understand-remote-exec] [--allow-any-sender]   (Discord Gateway v10 WebSocket + REST adapter; PRIMECORTEX_DISCORD_BOT_TOKEN, PRIMECORTEX_DISCORD_ALLOWED_CHANNELS, optional PRIMECORTEX_DISCORD_ALLOWED_USERS)\n\
+  slack [--host H] [--port 8766] [--data-dir DIR] [--cwd DIR] [--allow-any-sender]   (Slack Events API HTTP webhook + chat.postMessage, ±300s replay window; PRIMECORTEX_SLACK_BOT_TOKEN, PRIMECORTEX_SLACK_SIGNING_SECRET, PRIMECORTEX_SLACK_ALLOWED_CHANNELS, optional PRIMECORTEX_SLACK_ALLOWED_USERS)\n\
+  whatsapp [--host H] [--port 8767] [--data-dir DIR] [--cwd DIR] [--allow-any-sender]   (Meta WhatsApp Cloud API webhook; app secret PRIMECORTEX_WHATSAPP_APP_SECRET mandatory, PRIMECORTEX_WHATSAPP_TOKEN, PRIMECORTEX_WHATSAPP_PHONE_ID, PRIMECORTEX_WHATSAPP_VERIFY_TOKEN, PRIMECORTEX_WHATSAPP_ALLOWED_NUMBERS)\n\
+  web [--host H] [--port 8765] [--data-dir DIR] [--cwd DIR] [--fake]   (loopback web UI/API server)\n\
+  nextcloud-talk [--host H] [--port 8768] [--data-dir DIR] [--cwd DIR] [--allow-any-sender]   (Nextcloud Talk OCS gateway; PRIMECORTEX_NEXTCLOUD_URL, _ALLOWED_ROOMS, _ALLOWED_USERS)\n\
 Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_PROVIDER, PRIMECORTEX_REASONING, PRIMECORTEX_DATA_DIR, PRIMECORTEX_CONFIG, PRIMECORTEX_ROLE, PRIMECORTEX_MAX_CONTEXT_TOKENS, PRIMECORTEX_KEEP_RECENT, PRIMECORTEX_EMBEDDER, PRIMECORTEX_EMBEDDING_MODEL, PRIMECORTEX_PERSONALITY, PRIMECORTEX_PERSONALITY_FILE, PRIMECORTEX_LEARNING (0=off), PRIMECORTEX_EFFECT_LEDGER (0=off), PRIMECORTEX_PAGE_BUDGET, PRIMECORTEX_PROFILE (smart|rich|minimal|bash-only), PRIMECORTEX_SANDBOX_BACKEND (local|docker|remote), PRIMECORTEX_IMAGE_BASE_URL, PRIMECORTEX_AUDIO_BASE_URL, PRIMECORTEX_TELEGRAM_BOT_TOKEN, PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS, PRIMECORTEX_TELEGRAM_API_BASE, PRIMECORTEX_TRIFECTA=off|confirm|block (lethal-trifecta egress policy; --approve-all is explicit riskier opt-in), AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION";

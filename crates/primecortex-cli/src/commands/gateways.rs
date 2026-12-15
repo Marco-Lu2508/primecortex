@@ -3,6 +3,32 @@
 
 use super::*;
 
+/// Gateway `--approve-all` guard (C9): tool execution for remote
+/// chat senders requires the explicit `--i-understand-remote-exec`
+/// acknowledgement, and the effective allowlist is always printed so
+/// the operator sees exactly who can drive the agent. Returns a
+/// hard error (refuse to start) when the acknowledgement is missing.
+pub(crate) fn gateway_approve_all_gate(
+    cmd: &str,
+    flags: &Flags,
+    allowlist_summary: &str,
+) -> anyhow::Result<()> {
+    if flags.approve_all && !flags.i_understand_remote_exec {
+        anyhow::bail!(
+            "{cmd}: --approve-all gives every allowlisted chat sender tool execution; \
+             pass --i-understand-remote-exec to acknowledge remote execution (allowlist: {allowlist_summary})"
+        );
+    }
+    eprintln!("{cmd}: allowlist: {allowlist_summary}");
+    if flags.approve_all {
+        eprintln!(
+            "{cmd}: WARNING --approve-all is set: allowlisted senders can execute tools without \
+             per-call approval (allowlist: {allowlist_summary})"
+        );
+    }
+    Ok(())
+}
+
 /// `primecortex telegram [--fake] [--data-dir DIR] [--cwd DIR] [--model M] [--approve-all|--deny-gated]`.
 ///
 /// Real Bot API gateway by long-polling (`getUpdates`): every
@@ -26,6 +52,17 @@ pub(crate) async fn cmd_telegram(args: &[String]) -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     let token =
         primecortex_cli::telegram::bot_token_from_env().map_err(|e| anyhow::anyhow!("{e}"))?;
+    if flags.allow_any_sender {
+        anyhow::bail!(
+            "telegram: --allow-any-sender is not supported (PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS must list explicit chat ids)"
+        );
+    }
+    let summary = allowlist
+        .iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    gateway_approve_all_gate("telegram", &flags, &summary)?;
     let api_base = primecortex_cli::telegram::api_base_from_env();
     let dir = data_dir(&flags);
     let store = open_session_store(&dir)?;
@@ -95,10 +132,24 @@ pub(crate) fn build_gateway_driver(
 
 pub(crate) async fn cmd_discord(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
-    let allowlist = primecortex_cli::gateways::parse_allowlist(
+    let allowlist = primecortex_cli::gateways::parse_allowlist_gated(
         env_nonempty("PRIMECORTEX_DISCORD_ALLOWED_CHANNELS").as_deref(),
+        flags.allow_any_sender,
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let user_allowlist = match env_nonempty("PRIMECORTEX_DISCORD_ALLOWED_USERS") {
+        Some(raw) => Some(
+            primecortex_cli::gateways::parse_allowlist_gated(Some(&raw), flags.allow_any_sender)
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+        ),
+        None => None,
+    };
+    if primecortex_cli::gateways::is_wildcard_allowlist(&allowlist) {
+        eprintln!(
+            "discord: WARNING --allow-any-sender with '*' allowlist: ANY channel can drive this bot"
+        );
+    }
+    gateway_approve_all_gate("discord", &flags, &allowlist.describe())?;
     let token = env_nonempty("PRIMECORTEX_DISCORD_BOT_TOKEN")
         .ok_or_else(|| anyhow::anyhow!("PRIMECORTEX_DISCORD_BOT_TOKEN is unset"))?;
     let dir = data_dir(&flags);
@@ -109,21 +160,37 @@ pub(crate) async fn cmd_discord(args: &[String]) -> anyhow::Result<()> {
     let cfg = primecortex_cli::gateways::discord::DiscordConfig {
         token,
         allowlist,
+        user_allowlist,
         ws_url: env_nonempty("PRIMECORTEX_DISCORD_WS_URL")
             .unwrap_or_else(|| primecortex_cli::gateways::discord::DEFAULT_DISCORD_WS.to_owned()),
         api_base: env_nonempty("PRIMECORTEX_DISCORD_API_BASE")
             .unwrap_or_else(|| primecortex_cli::gateways::discord::DEFAULT_DISCORD_API.to_owned()),
         max_events: u64::MAX,
+        limits: primecortex_cli::gateways::GatewayLimits::new(),
     };
     primecortex_cli::gateways::discord::run_discord_gateway(cfg, driver).await
 }
 
 pub(crate) async fn cmd_slack(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
-    let allowlist = primecortex_cli::gateways::parse_allowlist(
+    let allowlist = primecortex_cli::gateways::parse_allowlist_gated(
         env_nonempty("PRIMECORTEX_SLACK_ALLOWED_CHANNELS").as_deref(),
+        flags.allow_any_sender,
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let user_allowlist = match env_nonempty("PRIMECORTEX_SLACK_ALLOWED_USERS") {
+        Some(raw) => Some(
+            primecortex_cli::gateways::parse_allowlist_gated(Some(&raw), flags.allow_any_sender)
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+        ),
+        None => None,
+    };
+    if primecortex_cli::gateways::is_wildcard_allowlist(&allowlist) {
+        eprintln!(
+            "slack: WARNING --allow-any-sender with '*' allowlist: ANY channel can drive this bot"
+        );
+    }
+    gateway_approve_all_gate("slack", &flags, &allowlist.describe())?;
     let bot_token = env_nonempty("PRIMECORTEX_SLACK_BOT_TOKEN")
         .ok_or_else(|| anyhow::anyhow!("PRIMECORTEX_SLACK_BOT_TOKEN is unset"))?;
     let signing_secret = env_nonempty("PRIMECORTEX_SLACK_SIGNING_SECRET")
@@ -140,10 +207,13 @@ pub(crate) async fn cmd_slack(args: &[String]) -> anyhow::Result<()> {
         bot_token,
         signing_secret,
         allowlist,
+        user_allowlist,
         api_base: env_nonempty("PRIMECORTEX_SLACK_API_BASE")
             .unwrap_or_else(|| primecortex_cli::gateways::slack::DEFAULT_SLACK_API.to_owned()),
         http: primecortex_cli::gateways::slack::default_slack_http(),
         driver,
+        limits: primecortex_cli::gateways::GatewayLimits::new(),
+        replay_window_secs: primecortex_cli::gateways::slack::SlackState::REPLAY_WINDOW_SECS,
     };
     primecortex_cli::gateways::slack::run_slack_gateway(&bind, state).await
 }
@@ -166,6 +236,28 @@ pub(crate) async fn cmd_nextcloud_talk(args: &[String]) -> anyhow::Result<()> {
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .collect();
+    // `*` rooms/users are the any-sender opt-in: only with the flag.
+    let wildcard = allowed_rooms.iter().any(|s| s == "*")
+        || allowed_users.iter().any(|s| s == "*");
+    if wildcard && !flags.allow_any_sender {
+        anyhow::bail!(
+            "nextcloud-talk: '*' in PRIMECORTEX_NEXTCLOUD_ALLOWED_ROOMS/USERS rejected: pass --allow-any-sender to open the gateway"
+        );
+    }
+    if wildcard {
+        eprintln!(
+            "nextcloud-talk: WARNING --allow-any-sender with '*' allowlist: ANY room/user can drive this bot"
+        );
+    }
+    gateway_approve_all_gate(
+        "nextcloud-talk",
+        &flags,
+        &format!(
+            "rooms={} users={}",
+            allowed_rooms.join(","),
+            allowed_users.join(",")
+        ),
+    )?;
     let cfg = primecortex_cli::gateways::nextcloud_talk::NextcloudTalkConfig {
         base_url,
         ocs_api_version: env_nonempty("PRIMECORTEX_NEXTCLOUD_OCS_VERSION")
@@ -197,16 +289,30 @@ pub(crate) async fn cmd_nextcloud_talk(args: &[String]) -> anyhow::Result<()> {
 
 pub(crate) async fn cmd_whatsapp(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
-    let allowlist = primecortex_cli::gateways::parse_allowlist(
+    let allowlist = primecortex_cli::gateways::parse_allowlist_gated(
         env_nonempty("PRIMECORTEX_WHATSAPP_ALLOWED_NUMBERS").as_deref(),
+        flags.allow_any_sender,
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if primecortex_cli::gateways::is_wildcard_allowlist(&allowlist) {
+        eprintln!(
+            "whatsapp: WARNING --allow-any-sender with '*' allowlist: ANY number can drive this bot"
+        );
+    }
+    gateway_approve_all_gate("whatsapp", &flags, &allowlist.describe())?;
     let access_token = env_nonempty("PRIMECORTEX_WHATSAPP_TOKEN")
         .ok_or_else(|| anyhow::anyhow!("PRIMECORTEX_WHATSAPP_TOKEN is unset"))?;
     let phone_number_id = env_nonempty("PRIMECORTEX_WHATSAPP_PHONE_ID")
         .ok_or_else(|| anyhow::anyhow!("PRIMECORTEX_WHATSAPP_PHONE_ID is unset"))?;
     let verify_token = env_nonempty("PRIMECORTEX_WHATSAPP_VERIFY_TOKEN")
         .ok_or_else(|| anyhow::anyhow!("PRIMECORTEX_WHATSAPP_VERIFY_TOKEN is unset"))?;
+    // App secret is mandatory (C8): without it webhook POSTs cannot
+    // be authenticated, so refuse to start rather than run open.
+    let app_secret = env_nonempty("PRIMECORTEX_WHATSAPP_APP_SECRET").ok_or_else(|| {
+        anyhow::anyhow!(
+            "PRIMECORTEX_WHATSAPP_APP_SECRET is unset — refusing to start (webhook HMAC verification is mandatory)"
+        )
+    })?;
     let dir = data_dir(&flags);
     let store = open_session_store(&dir)?;
     let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
@@ -219,13 +325,14 @@ pub(crate) async fn cmd_whatsapp(args: &[String]) -> anyhow::Result<()> {
         access_token,
         phone_number_id,
         verify_token,
-        app_secret: env_nonempty("PRIMECORTEX_WHATSAPP_APP_SECRET"),
+        app_secret,
         allowlist,
         api_base: env_nonempty("PRIMECORTEX_WHATSAPP_API_BASE").unwrap_or_else(|| {
             primecortex_cli::gateways::whatsapp::DEFAULT_WHATSAPP_API.to_owned()
         }),
         http: primecortex_cli::gateways::whatsapp::default_whatsapp_http(),
         driver,
+        limits: primecortex_cli::gateways::GatewayLimits::new(),
     };
     primecortex_cli::gateways::whatsapp::run_whatsapp_gateway(&bind, state).await
 }

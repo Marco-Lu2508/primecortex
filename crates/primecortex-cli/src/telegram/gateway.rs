@@ -12,6 +12,7 @@ use super::types::{
     Command, HELP_TEXT, IncomingMessage, NOT_AUTHORIZED_TEXT, OFFSET_FILE_NAME, chunk_for_telegram,
     classify_message, is_allowed, load_offset, store_offset,
 };
+use crate::gateways::GatewayLimits;
 use primecortex_types::{Message, Session};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -51,6 +52,11 @@ pub struct GatewayConfig {
     /// Maximum poll rounds (`u64::MAX` = run until Ctrl-C in tests
     /// that abort the task instead).
     pub max_polls: u64,
+    /// Per-sender rate + global concurrency limits.
+    pub limits: GatewayLimits,
+    /// Per-chat retained history cap in messages (0 = unbounded;
+    /// production defaults to a bounded cap).
+    pub max_history_messages: usize,
 }
 
 impl GatewayConfig {
@@ -63,6 +69,8 @@ impl GatewayConfig {
             poll_timeout_secs: super::types::POLL_TIMEOUT_SECS,
             idle_pause: Duration::from_millis(200),
             max_polls: u64::MAX,
+            limits: GatewayLimits::new(),
+            max_history_messages: crate::gateways::DEFAULT_MAX_HISTORY_MESSAGES,
         }
     }
 
@@ -85,6 +93,20 @@ impl GatewayState {
     #[must_use]
     pub fn history_mut(&mut self, chat_id: i64) -> &mut Vec<Message> {
         self.histories.entry(chat_id).or_default()
+    }
+
+    /// Trim one chat's history to `max_messages` (0 = unbounded),
+    /// dropping the oldest messages from the front.
+    pub fn trim_history(&mut self, chat_id: i64, max_messages: usize) {
+        if max_messages == 0 {
+            return;
+        }
+        if let Some(history) = self.histories.get_mut(&chat_id)
+            && history.len() > max_messages
+        {
+            let drop = history.len() - max_messages;
+            history.drain(..drop);
+        }
     }
 
     /// Drop one chat's history (`/new`); other chats keep theirs.
@@ -150,7 +172,15 @@ pub async fn handle_message(
             send_text(client, msg.chat_id, "New session started.").await;
             Handled::NewSession
         }
-        Command::Turn(prompt) => match driver.run_turn(msg.chat_id, &prompt).await {
+        Command::Turn(prompt) => {
+            state.trim_history(msg.chat_id, cfg.max_history_messages);
+            let Some(_permit) = cfg.limits.try_admit(&msg.chat_id.to_string()).await else {
+                send_text(client, msg.chat_id, "rate limited — try again shortly.").await;
+                return Handled::Failed {
+                    message: "rate limited".to_owned(),
+                };
+            };
+            match driver.run_turn(msg.chat_id, &prompt).await {
             Ok(text) => {
                 let reply = if text.trim().is_empty() {
                     "(the turn produced no text)".to_owned()
@@ -164,7 +194,8 @@ pub async fn handle_message(
                 send_text(client, msg.chat_id, &format!("error running turn: {e}")).await;
                 Handled::Failed { message: e }
             }
-        },
+            }
+        }
     }
 }
 
@@ -281,6 +312,7 @@ pub struct AgentDriver {
     new_session: Box<dyn Fn() -> Session + Send + Sync>,
     cwd: String,
     chats: Mutex<HashMap<i64, ChatSlot>>,
+    max_history_messages: usize,
 }
 
 struct ChatSlot {
@@ -298,11 +330,28 @@ impl AgentDriver {
         new_session: impl Fn() -> Session + Send + Sync + 'static,
         cwd: impl Into<String>,
     ) -> Self {
+        Self::with_limits(
+            build,
+            new_session,
+            cwd,
+            crate::gateways::DEFAULT_MAX_HISTORY_MESSAGES,
+        )
+    }
+
+    /// Build a driver with an explicit per-chat history cap.
+    #[must_use]
+    pub fn with_limits(
+        build: impl Fn(Session) -> primecortex_core::Agent + Send + Sync + 'static,
+        new_session: impl Fn() -> Session + Send + Sync + 'static,
+        cwd: impl Into<String>,
+        max_history_messages: usize,
+    ) -> Self {
         Self {
             build: Box::new(build),
             new_session: Box::new(new_session),
             cwd: cwd.into(),
             chats: Mutex::new(HashMap::new()),
+            max_history_messages,
         }
     }
 }
@@ -336,7 +385,15 @@ impl TurnDriver for AgentDriver {
             .run_turn(&mut slot.history, prompt.to_owned(), &ctx)
             .await
         {
-            Ok(out) => Ok(out.text),
+            Ok(out) => {
+                if self.max_history_messages > 0
+                    && slot.history.len() > self.max_history_messages
+                {
+                    let drop = slot.history.len() - self.max_history_messages;
+                    slot.history.drain(..drop);
+                }
+                Ok(out.text)
+            }
             Err(e) => Err(e.to_string()),
         }
     }

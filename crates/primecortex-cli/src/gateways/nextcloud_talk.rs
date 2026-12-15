@@ -17,11 +17,14 @@
 //! - **Call-Audio-Bridge Trait** ([`TalkCallAudioBridge`] + [`GeminiLiveCallBridge`]) so any
 //!   WebRTC/Signaling bridge can stream PCM16 audio directly into Block 1's `gemini_live` engine.
 
-use super::{Allowlist, GatewayDriver, chunk_text, verify_hmac_sha256_hex};
+use super::{
+    Allowlist, CALL_BRIDGE_TICKET_TTL_SECS, GatewayDriver, GatewayLimits, chunk_text,
+    constant_time_eq_str, verify_hmac_sha256_hex,
+};
 use async_trait::async_trait;
 use axum::body::Bytes;
 use axum::extract::ws::{Message as WsMsg, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as AxPath, State};
+use axum::extract::{Path as AxPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -112,7 +115,7 @@ impl NextcloudTalkConfig {
 /// One user routing target in the Team Multi-User Weiche table.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MultiUserTarget {
-    /// Base HTTP URL of the user's personal PrimeCortex container (e.g. `"http://10.7.0.50:8765"`).
+    /// Base HTTP URL of the user's personal PrimeCortex container (e.g. `"http://192.0.2.50:8765"`).
     pub target_url: String,
     /// Environment variable name OR `${ENV_VAR}` template holding that container's bearer token.
     #[serde(default)]
@@ -415,6 +418,12 @@ pub struct NextcloudTalkState {
     pub driver: Arc<dyn GatewayDriver>,
     pub router: MultiUserRouter,
     pub call_bridge: Option<Arc<dyn TalkCallAudioBridge>>,
+    /// Per-sender rate + global concurrency limits.
+    pub limits: GatewayLimits,
+    /// Single-use call-bridge tickets: ticket -> (room_token, expiry).
+    /// Issued by `POST /nextcloud-talk/call-bridge/ticket` and consumed
+    /// exactly once by the WS upgrade.
+    pub call_bridge_tickets: Arc<Mutex<HashMap<String, (String, std::time::Instant)>>>,
 }
 
 impl NextcloudTalkState {
@@ -443,6 +452,8 @@ impl NextcloudTalkState {
             driver,
             router,
             call_bridge,
+            limits: GatewayLimits::new(),
+            call_bridge_tickets: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -686,7 +697,12 @@ impl NextcloudTalkState {
             return Ok(Some(ack));
         }
 
-        // Team Multi-User Weiche vs. Solo Direct Mode
+        // Team Multi-User Weiche vs. Solo Direct Mode. Per-sender
+        // rate + global concurrency limit (C9): over-limit turns are
+        // dropped before any agent work starts.
+        let Some(_permit) = self.limits.try_admit(&msg.actor_id).await else {
+            return Ok(None);
+        };
         let reply = if let Some(target) = self.router.resolve(&msg.actor_id) {
             self.router
                 .forward_turn(&target, &msg.room_token, &msg.actor_id, &prompt)
@@ -713,10 +729,15 @@ impl NextcloudTalkState {
 
 /// Build the Axum router serving:
 /// - `POST /nextcloud-talk/webhook` (Nextcloud Talk Bot Webhook with HMAC-SHA256 verification)
-/// - `GET  /nextcloud-talk/call-bridge/{room_token}` (PCM16 Call-Audio-Bridge WebSocket -> `gemini_live`)
+/// - `POST /nextcloud-talk/call-bridge/ticket` (issue a single-use 60 s WS ticket for a room)
+/// - `GET  /nextcloud-talk/call-bridge/{room_token}?ticket=…` (PCM16 Call-Audio-Bridge WebSocket -> `gemini_live`)
 pub fn nextcloud_talk_router(state: NextcloudTalkState) -> Router {
     Router::new()
         .route("/nextcloud-talk/webhook", post(handle_talk_webhook))
+        .route(
+            "/nextcloud-talk/call-bridge/ticket",
+            post(handle_call_bridge_ticket),
+        )
         .route(
             "/nextcloud-talk/call-bridge/{room_token}",
             get(handle_call_bridge_ws),
@@ -823,13 +844,132 @@ async fn handle_talk_webhook(
     }
 }
 
+/// Issue a single-use 60 s call-bridge ticket for an allowlisted room.
+/// The caller authenticates with the bot HMAC headers (same signature
+/// scheme as the webhook) or, when no bot secret is configured, the
+/// request is refused — tickets are never issued anonymously.
+async fn handle_call_bridge_ticket(
+    State(state): State<Arc<NextcloudTalkState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let secret = state.config.resolved_bot_secret();
+    let random = headers
+        .get("x-nextcloud-talk-random")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let sig = headers
+        .get("x-nextcloud-talk-signature")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !verify_talk_webhook_signature(&secret, random, &body, sig) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "invalid X-Nextcloud-Talk-Signature" })),
+        );
+    }
+    let room_token = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| {
+            v.get("room_token")
+                .or_else(|| v.get("roomToken"))
+                .or_else(|| v.get("room"))
+                .and_then(|x| x.as_str())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_default();
+    if room_token.is_empty() || !state.room_allowlist.contains(&room_token) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "room not allowlisted" })),
+        );
+    }
+    let ticket = uuid::Uuid::new_v4().to_string();
+    let expiry = std::time::Instant::now()
+        + Duration::from_secs(CALL_BRIDGE_TICKET_TTL_SECS);
+    {
+        let mut guard = state
+            .call_bridge_tickets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        guard.retain(|_, (_, exp)| *exp > now);
+        guard.insert(ticket.clone(), (room_token, expiry));
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ticket": ticket,
+            "expires_in_secs": CALL_BRIDGE_TICKET_TTL_SECS,
+        })),
+    )
+}
+
+#[derive(Deserialize, Default)]
+struct CallBridgeQuery {
+    #[serde(default)]
+    ticket: Option<String>,
+}
+
+/// Whether the WS upgrade's Origin is acceptable: present and its
+/// host matches the Host header (same-origin), or — for non-browser
+/// clients — the `x-primecortex-call-bridge: native` marker header
+/// accompanies a valid ticket. Missing Origin from a browser-shaped
+/// upgrade is refused when cookie auth could apply; here tickets are
+/// the credential, so a *cross-origin* Origin is the refusal case.
+fn call_bridge_origin_ok(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) else {
+        // Non-browser client (no Origin): the single-use ticket is the
+        // credential; admission is decided by ticket consumption.
+        return true;
+    };
+    let Some(host) = headers.get("host").and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let origin_host = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .or_else(|| origin.strip_prefix("ws://"))
+        .or_else(|| origin.strip_prefix("wss://"))
+        .unwrap_or(origin);
+    let origin_host = origin_host.trim_end_matches('/');
+    constant_time_eq_str(origin_host, host.trim())
+}
+
+/// Consume a single-use call-bridge ticket for `room_token`.
+/// Returns `true` exactly once per issued, unexpired ticket.
+fn consume_call_bridge_ticket(state: &NextcloudTalkState, room_token: &str, ticket: &str) -> bool {
+    if ticket.trim().is_empty() {
+        return false;
+    }
+    let mut guard = state
+        .call_bridge_tickets
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    guard.retain(|_, (_, exp)| *exp > now);
+    match guard.remove(ticket.trim()) {
+        Some((bound_room, _)) => bound_room == room_token,
+        None => false,
+    }
+}
+
 async fn handle_call_bridge_ws(
     State(state): State<Arc<NextcloudTalkState>>,
     AxPath(room_token): AxPath<String>,
+    Query(query): Query<CallBridgeQuery>,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
     if !state.room_allowlist.contains(&room_token) {
         return (StatusCode::FORBIDDEN, "room not allowlisted").into_response();
+    }
+    if !call_bridge_origin_ok(&headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin call-bridge upgrade refused").into_response();
+    }
+    let ticket = query.ticket.as_deref().unwrap_or("");
+    if !consume_call_bridge_ticket(&state, &room_token, ticket) {
+        return (StatusCode::UNAUTHORIZED, "invalid call-bridge ticket").into_response();
     }
     let Some(bridge) = state.call_bridge.clone() else {
         return (
@@ -940,6 +1080,110 @@ mod tests {
             let _ = write!(&mut hex, "{b:02x}");
         }
         hex
+    }
+
+    fn test_state(secret: &str) -> NextcloudTalkState {
+        let cfg = NextcloudTalkConfig {
+            base_url: "http://192.0.2.1".into(),
+            ocs_api_version: "v1".into(),
+            username: "bot".into(),
+            app_password: "pw".into(),
+            bot_secret: secret.into(),
+            bot_user_id: "bot".into(),
+            allowed_rooms: vec!["room1".into()],
+            allowed_users: vec![],
+            routing_table_path: None,
+            enable_tts_replies: false,
+            auto_reset_call_status: false,
+        };
+        NextcloudTalkState::new(cfg, Arc::new(FakeDriver), None)
+    }
+
+    #[test]
+    fn call_bridge_tickets_are_single_use_room_bound_and_expiring() {
+        let state = test_state("secret");
+        let expiry = std::time::Instant::now() + Duration::from_secs(60);
+        {
+            let mut g = state
+                .call_bridge_tickets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            g.insert("ticket-1".into(), ("room1".into(), expiry));
+            g.insert(
+                "ticket-old".into(),
+                (
+                    "room1".into(),
+                    std::time::Instant::now() - Duration::from_secs(1),
+                ),
+            );
+        }
+        assert!(!consume_call_bridge_ticket(&state, "room1", ""));
+        assert!(!consume_call_bridge_ticket(&state, "room1", "ticket-old"));
+        assert!(!consume_call_bridge_ticket(&state, "other-room", "ticket-1"));
+        // Wrong-room consume removed it (single-use either way); a
+        // fresh ticket for the right room works exactly once.
+        {
+            let mut g = state
+                .call_bridge_tickets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            g.insert("ticket-2".into(), ("room1".into(), expiry));
+        }
+        assert!(consume_call_bridge_ticket(&state, "room1", "ticket-2"));
+        assert!(!consume_call_bridge_ticket(&state, "room1", "ticket-2"));
+    }
+
+    #[test]
+    fn call_bridge_origin_requires_same_host_when_present() {
+        use axum::http::HeaderMap as Hm;
+        let mut h = Hm::new();
+        h.insert("host", "talk.example.test:8768".parse().expect("host"));
+        // No Origin (native client): ticket decides.
+        assert!(call_bridge_origin_ok(&h));
+        h.insert(
+            "origin",
+            "https://talk.example.test:8768".parse().expect("origin"),
+        );
+        assert!(call_bridge_origin_ok(&h), "same-origin allowed");
+        h.insert(
+            "origin",
+            "https://evil.example.test".parse().expect("origin"),
+        );
+        assert!(!call_bridge_origin_ok(&h), "cross-origin refused");
+    }
+
+    #[tokio::test]
+    async fn call_bridge_ticket_endpoint_requires_bot_hmac() {
+        let state = test_state("secret");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, nextcloud_talk_router(state)).await;
+        });
+        let body = r#"{"room_token":"room1"}"#;
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/nextcloud-talk/call-bridge/ticket");
+        let unauth = client.post(&url).body(body).send().await.expect("post");
+        assert_eq!(unauth.status(), 401, "unsigned ticket request refused");
+        let sig = sign_talk("secret", "rnd1", body.as_bytes());
+        let ok = client
+            .post(&url)
+            .header("x-nextcloud-talk-random", "rnd1")
+            .header("x-nextcloud-talk-signature", sig)
+            .body(body)
+            .send()
+            .await
+            .expect("signed post");
+        assert_eq!(ok.status(), 200, "signed ticket request issued");
+        let v: serde_json::Value = ok.json().await.expect("json");
+        assert!(v["ticket"].as_str().is_some_and(|t| !t.is_empty()));
+        // WS upgrade without a ticket is refused before upgrade.
+        let ws = client
+            .get(format!("http://{addr}/nextcloud-talk/call-bridge/room1"))
+            .send()
+            .await
+            .expect("ws get");
+        assert_eq!(ws.status(), 401, "ticketless call-bridge WS refused");
     }
 
     #[test]

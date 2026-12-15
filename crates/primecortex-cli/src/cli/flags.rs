@@ -7,7 +7,7 @@ use super::*;
 // Tiny flag parsing (no clap: prompt text must allow arbitrary words)
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Flags {
     pub(crate) positional: Vec<String>,
     pub(crate) cwd: Option<String>,
@@ -111,9 +111,204 @@ pub(crate) struct Flags {
     pub(crate) otel: Option<String>,
     /// Custom endpoint base URL (`providers connect --base-url URL`).
     pub(crate) base_url: Option<String>,
+    /// `--help`/`-h` requested for this subcommand (handler prints
+    /// the subcommand usage; `main` intercepts before dispatch too).
+    pub(crate) help: bool,
+    /// Gateway any-sender opt-in (`--allow-any-sender`): admits a `*`
+    /// allowlist on discord/slack/whatsapp/nextcloud gateways.
+    pub(crate) allow_any_sender: bool,
+    /// Gateway remote-execution acknowledgement
+    /// (`--i-understand-remote-exec`): required alongside gateway
+    /// `--approve-all` so chat senders cannot silently get tool
+    /// execution.
+    pub(crate) i_understand_remote_exec: bool,
 }
 
 pub(crate) fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
+    cli_parse_or_exit2(args)
+}
+
+/// Strict parse with process exit code 2 on any invalid invocation.
+///
+/// Every direct caller in `commands/*` gets spec-compliant exit
+/// codes (C12) without changing their `?` plumbing: invalid numeric
+/// values, missing flag values and unknown flags print
+/// `error: <flag-named message>` to stderr and exit 2, matching the
+/// usage-error convention already used across the commands.
+pub(crate) fn cli_parse_or_exit2(args: &[String]) -> anyhow::Result<Flags> {
+    match parse_flags_inner(args) {
+        Ok(flags) => Ok(flags),
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// Value-taking flag names (space and `=` forms) for the strict
+/// pre-scan in [`parse_flags_inner`].
+const VALUE_FLAGS: &[&str] = &[
+    "cwd",
+    "model",
+    "reasoning",
+    "data-dir",
+    "format",
+    "at",
+    "limit",
+    "provider",
+    "kind",
+    "score",
+    "eval-score",
+    "interval",
+    "max-concurrent",
+    "catch-up",
+    "role",
+    "port",
+    "host",
+    "out",
+    "self-refine",
+    "delegation-depth",
+    "config",
+    "max-context-tokens",
+    "keep-recent",
+    "heartbeat",
+    "agents",
+    "page-budget",
+    "personality",
+    "profile",
+    "session",
+    "days",
+    "otel",
+    "base-url",
+    "max-turns",
+    "max-tokens",
+    "max-seconds",
+    "gate-cmd",
+    "output",
+    "focus",
+    "text",
+    "file",
+    "daemon-heartbeat",
+];
+
+/// Boolean flag names for the strict pre-scan.
+const BOOL_FLAGS: &[&str] = &[
+    "acp",
+    "latest",
+    "force",
+    "external",
+    "probe-only",
+    "approve-all",
+    "deny-gated",
+    "vector",
+    "fake",
+    "online",
+    "save",
+    "autonomous",
+    "harness",
+    "context",
+    "allow-any-sender",
+    "i-understand-remote-exec",
+    "help",
+];
+
+fn is_known_flag_token(token: &str) -> bool {
+    if token == "-h" {
+        return true;
+    }
+    let Some(rest) = token.strip_prefix("--") else {
+        return false;
+    };
+    let name = rest.split('=').next().unwrap_or(rest);
+    VALUE_FLAGS.contains(&name) || BOOL_FLAGS.contains(&name)
+}
+
+/// Strict pre-scan: missing values and invalid numeric values are
+/// errors naming the flag (previously they silently became defaults).
+/// String flag values are consumed verbatim (existing behaviour);
+/// numeric values must parse, including the `--flag=value` form.
+fn validate_flag_values(args: &[String]) -> anyhow::Result<()> {
+    fn check_numeric(flag: &str, value: &str) -> anyhow::Result<()> {
+        let bad = |want: &str| anyhow::anyhow!("invalid value for {flag}: {value:?} (expected {want})");
+        match flag {
+            "--at" | "--limit" | "--max-concurrent" | "--self-refine"
+            | "--max-context-tokens" | "--keep-recent" | "--agents" | "--page-budget"
+            | "--max-turns" => {
+                value.parse::<usize>().map_err(|_| bad("a non-negative integer"))?;
+            }
+            "--interval" | "--heartbeat" | "--max-tokens" | "--max-seconds" => {
+                value.parse::<u64>().map_err(|_| bad("a non-negative integer"))?;
+            }
+            "--port" => {
+                value.parse::<u16>().map_err(|_| bad("a port number (0..=65535)"))?;
+            }
+            "--delegation-depth" => {
+                value.parse::<u8>().map_err(|_| bad("an integer (0..=255)"))?;
+            }
+            "--days" => {
+                value.parse::<i64>().map_err(|_| bad("an integer"))?;
+            }
+            "--score" | "--eval-score" => {
+                value.parse::<f32>().map_err(|_| bad("a number"))?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if let Some(eq) = arg.strip_prefix("--").and_then(|s| s.split_once('=')) {
+            let (name, value) = eq;
+            let flag = format!("--{name}");
+            if !VALUE_FLAGS.contains(&name) && !BOOL_FLAGS.contains(&name) {
+                anyhow::bail!("unknown flag: {flag}");
+            }
+            if BOOL_FLAGS.contains(&name) {
+                anyhow::bail!("flag {flag} takes no value");
+            }
+            check_numeric(&flag, value)?;
+            i += 1;
+            continue;
+        }
+        if arg == "-h" || arg == "--help" {
+            i += 1;
+            continue;
+        }
+        if let Some(name) = arg.strip_prefix("--") {
+            let flag = format!("--{name}");
+            if BOOL_FLAGS.contains(&name) {
+                i += 1;
+                continue;
+            }
+            if VALUE_FLAGS.contains(&name) {
+                let Some(value) = args.get(i + 1) else {
+                    anyhow::bail!("flag {flag} requires a value");
+                };
+                // A following known flag means the value is missing
+                // (the main loop would otherwise swallow it silently
+                // for string flags only when it parses as a number —
+                // numeric flags fail below either way).
+                if is_known_flag_token(value) {
+                    anyhow::bail!("flag {flag} requires a value");
+                }
+                check_numeric(&flag, value)?;
+                i += 2;
+                continue;
+            }
+            anyhow::bail!("unknown flag: {flag}");
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
+    validate_flag_values(args)?;
     let mut flags = Flags::default();
     let mut i = 0;
     while i < args.len() {
@@ -166,6 +361,9 @@ pub(crate) fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
                 flags.score = args.get(i).and_then(|v| v.parse().ok());
             }
             "--acp" => flags.acp = true,
+            "--help" | "-h" => flags.help = true,
+            "--allow-any-sender" => flags.allow_any_sender = true,
+            "--i-understand-remote-exec" => flags.i_understand_remote_exec = true,
             "--interval" => {
                 i += 1;
                 flags.interval = args.get(i).and_then(|v| v.parse().ok());
@@ -498,5 +696,154 @@ pub(crate) fn print_autonomous(out: &primecortex_orchestrate::AutonomousOutcome)
                 println!("{}", output_tail.trim_end());
             }
         }
+    }
+}
+
+/// Positional-count contract for commands whose handlers do not
+/// validate counts themselves (the C12 gap: e.g. `web` ignored its
+/// positionals, so a doubled `web web` worked by accident).
+///
+/// Returns `(min, max)`; `usize::MAX` max means unbounded (prompt
+/// words). Commands absent here either validate internally with
+/// exit 2 already (sessions/memory/skills/…) or parse raw args
+/// themselves (`eval bench` pilot flags, `handoff -m`) and are
+/// deliberately not pre-validated in `main`.
+pub(crate) fn positional_bounds(command: &str) -> Option<(usize, usize)> {
+    Some(match command {
+        "run" | "wave" => (1, usize::MAX),
+        "repl" | "chat" | "tui" | "models" => (0, 1),
+        "batch" => (1, 1),
+        "web" | "telegram" | "discord" | "slack" | "whatsapp" | "nextcloud-talk" | "talk"
+        | "doctor" | "setup" | "onboard" | "serve" | "acp" | "version" | "--version" | "-V" => {
+            (0, 0)
+        }
+        _ => return None,
+    })
+}
+
+/// Validate `flags.positional` against [`positional_bounds`].
+/// On mismatch the error names the command and carries its usage
+/// line (when [`super::usage::usage_for_command`] has one).
+pub(crate) fn validate_positional_count(command: &str, flags: &Flags) -> anyhow::Result<()> {
+    let Some((min, max)) = positional_bounds(command) else {
+        return Ok(());
+    };
+    let got = flags.positional.len();
+    if got < min || got > max {
+        let expected = if min == max {
+            format!("exactly {min}")
+        } else if max == usize::MAX {
+            format!("at least {min}")
+        } else {
+            format!("{min}..={max}")
+        };
+        let usage = super::usage::usage_for_command(command).unwrap_or("");
+        anyhow::bail!(
+            "{command}: expected {expected} positional argument(s), got {got}{}",
+            if usage.is_empty() {
+                String::new()
+            } else {
+                format!("\nusage: {usage}")
+            }
+        );
+    }
+    Ok(())
+}
+
+/// Pre-dispatch CLI gate called from `main` before the command match:
+///
+/// - `<cmd> --help`/`-h` (before any `--`) prints that subcommand's
+///   usage line and exits 0; `help <cmd>` does the same.
+/// - Commands in [`positional_bounds`] get a strict [`parse_flags_inner`]
+///   pass here so invalid flags/values and wrong positional counts
+///   exit 2 with the subcommand usage before any handler runs.
+///   All other commands keep their existing handler-side parsing
+///   (which now also exits 2 via [`parse_flags`]).
+pub(crate) fn pre_dispatch(command: &str, args: &[String]) {
+    // `primecortex help <cmd>` -> that subcommand's usage.
+    if command == "help"
+        && let Some(target) = args.first()
+        && let Some(line) = super::usage::usage_for_command(target)
+    {
+        println!("usage: {line}");
+        std::process::exit(0);
+    }
+    // `<cmd> --help` / `<cmd> -h` before the `--` separator.
+    let help_requested = args
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--help" || a == "-h");
+    if help_requested {
+        match super::usage::usage_for_command(command) {
+            Some(line) => println!("usage: {line}"),
+            None => println!("{}", super::usage::USAGE),
+        }
+        std::process::exit(0);
+    }
+    if positional_bounds(command).is_none() {
+        return;
+    }
+    match parse_flags_inner(args) {
+        Ok(flags) => {
+            if let Err(e) = validate_positional_count(command, &flags) {
+                eprintln!("error: {e}");
+                std::process::exit(2);
+            }
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            if let Some(line) = super::usage::usage_for_command(command) {
+                eprintln!("usage: {line}");
+            }
+            std::process::exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod strict_parse_tests {
+    use super::parse_flags_inner;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn invalid_numeric_values_are_errors_naming_the_flag() {
+        let err = parse_flags_inner(&args(&["--port", "abc"])).expect_err("port abc");
+        assert!(err.to_string().contains("--port"), "{err}");
+        let err = parse_flags_inner(&args(&["--port=99999"])).expect_err("port range");
+        assert!(err.to_string().contains("--port"), "{err}");
+        let err = parse_flags_inner(&args(&["--limit", "-1"])).expect_err("limit neg");
+        assert!(err.to_string().contains("--limit"), "{err}");
+        let err = parse_flags_inner(&args(&["--score=high"])).expect_err("score");
+        assert!(err.to_string().contains("--score"), "{err}");
+    }
+
+    #[test]
+    fn missing_and_unknown_flag_values_are_errors() {
+        let err = parse_flags_inner(&args(&["--port"])).expect_err("missing port");
+        assert!(err.to_string().contains("--port"), "{err}");
+        let err = parse_flags_inner(&args(&["--model", "--fake", "hi"])).expect_err("swallowed");
+        assert!(err.to_string().contains("--model"), "{err}");
+        let err = parse_flags_inner(&args(&["--bogus"])).expect_err("unknown");
+        assert!(err.to_string().contains("--bogus"), "{err}");
+        let err = parse_flags_inner(&args(&["--fake=true"])).expect_err("bool value");
+        assert!(err.to_string().contains("--fake"), "{err}");
+    }
+
+    #[test]
+    fn valid_invocations_still_parse() {
+        let f = parse_flags_inner(&args(&["--acp"])).expect("serve --acp");
+        assert!(f.acp);
+        let f = parse_flags_inner(&args(&["--fake", "say ready"])).expect("run fake");
+        assert!(f.fake);
+        assert_eq!(f.positional, vec!["say ready".to_owned()]);
+        let f = parse_flags_inner(&args(&["--port=8765", "--host", "127.0.0.1"])).expect("web");
+        assert_eq!(f.port, Some(8765));
+        let f = parse_flags_inner(&args(&["--", "--help"])).expect("separator");
+        assert_eq!(f.positional, vec!["--help".to_owned()]);
+        let f = parse_flags_inner(&args(&["--allow-any-sender"])).expect("any sender");
+        assert!(f.allow_any_sender);
     }
 }

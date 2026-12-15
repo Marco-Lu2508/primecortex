@@ -1,6 +1,6 @@
 //! Native Discord Gateway v10 WebSocket + REST bot adapter (`primecortex discord`).
 
-use super::{Allowlist, GatewayDriver, chunk_text};
+use super::{Allowlist, GatewayDriver, GatewayLimits, chunk_text};
 use futures::{SinkExt, StreamExt};
 use serde_json::json;
 use std::sync::Arc;
@@ -21,12 +21,17 @@ pub struct DiscordConfig {
     pub token: String,
     /// Allowed channel IDs (`PRIMECORTEX_DISCORD_ALLOWED_CHANNELS`).
     pub allowlist: Allowlist,
+    /// Optional per-user allowlist (`PRIMECORTEX_DISCORD_ALLOWED_USERS`);
+    /// when set, the message author's id must also be listed.
+    pub user_allowlist: Option<Allowlist>,
     /// Gateway WebSocket URL.
     pub ws_url: String,
     /// REST API base URL.
     pub api_base: String,
     /// Optional cap on handled events (tests).
     pub max_events: u64,
+    /// Per-sender rate + global concurrency limits.
+    pub limits: GatewayLimits,
 }
 
 /// Run the Discord Gateway v10 loop until `max_events` is reached or cancelled.
@@ -107,18 +112,42 @@ pub async fn run_discord_gateway(
                         if channel_id.is_empty() || !cfg.allowlist.contains(channel_id) {
                             continue;
                         }
+                        let author_id = d
+                            .pointer("/author/id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        if let Some(users) = &cfg.user_allowlist
+                            && !users.contains(&author_id)
+                        {
+                            continue;
+                        }
+                        // One session per (channel, user).
+                        let session_key = if author_id.is_empty() {
+                            channel_id.to_owned()
+                        } else {
+                            format!("{channel_id}:{author_id}")
+                        };
                         let raw_content = d.get("content").and_then(serde_json::Value::as_str).unwrap_or("").trim();
                         if raw_content.is_empty() {
                             continue;
                         }
                         let cleaned = strip_bot_mention(raw_content, bot_user_id.as_deref());
                         if cleaned.eq_ignore_ascii_case("/new") || cleaned.eq_ignore_ascii_case("/reset") {
-                            driver.reset_session(channel_id).await;
+                            driver.reset_session(&session_key).await;
                             send_discord_chunks(&http, &cfg.api_base, &cfg.token, channel_id, "Started a fresh session.").await?;
                             handled += 1;
                             continue;
                         }
-                        let reply = match driver.run_turn(channel_id, &cleaned).await {
+                        let rate_key = if author_id.is_empty() {
+                            session_key.clone()
+                        } else {
+                            author_id.clone()
+                        };
+                        let Some(_permit) = cfg.limits.try_admit(&rate_key).await else {
+                            continue;
+                        };
+                        let reply = match driver.run_turn(&session_key, &cleaned).await {
                             Ok(r) => r,
                             Err(e) => format!("error: {e}"),
                         };
@@ -257,17 +286,21 @@ mod tests {
         let cfg = DiscordConfig {
             token: "fake-discord-token".into(),
             allowlist: crate::gateways::parse_allowlist(Some("chan-42")).unwrap(),
+            user_allowlist: None,
             ws_url: format!("ws://{ws_addr}"),
             api_base: format!("http://{http_addr}"),
             max_events: 1,
+            limits: crate::gateways::GatewayLimits::new(),
         };
         run_discord_gateway(cfg, Arc::new(FakeDriver))
             .await
             .expect("discord gateway");
         let got = posted.lock().unwrap().clone();
+        // Session key is (channel, user); the fake payload carries
+        // author u1, so the driver key — and its echo — include it.
         assert_eq!(
             got,
-            vec![("chan-42".into(), "echo[chan-42]: hello discord".into())]
+            vec![("chan-42".into(), "echo[chan-42:u1]: hello discord".into())]
         );
     }
 }
