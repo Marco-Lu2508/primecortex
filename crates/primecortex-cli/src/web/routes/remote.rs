@@ -148,11 +148,11 @@ pub(crate) async fn remote_stream(
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     let id = parse_id(&id_text)?;
     let (session, messages) = state.store.load(id).map_err(|e| store_err(&e))?;
-    // Authorization: global token gate already passed (when set).
-    // A device credential, when presented, must be live.
+    // Authorization: *** token gate already passed (when set).
+    // A device credential, when presented, must be live (WEB-1:
+    // no token-present bypass for a revoked device header).
     if let Some(cred) = device_credential(&headers)
-        && !state.remote.credential_valid(&cred).await
-        && state.token.is_none()
+        && state.remote.device_for_credential(&cred).await.is_none()
     {
         return Err(err_json(
             StatusCode::UNAUTHORIZED,
@@ -245,14 +245,25 @@ pub(crate) async fn steer_session(
                 "browser".to_owned()
             }
         });
-    if let Some(cred) = device_credential(&headers)
-        && !state.remote.credential_valid(&cred).await
-        && state.token.is_none()
-    {
-        return Err(err_json(
-            StatusCode::UNAUTHORIZED,
-            "invalid or revoked device credential",
-        ));
+    // WEB-1: a presented device credential must be live AND
+    // allowed to steer (`can_steer`); a stale/revoked header never
+    // rides along on another credential.
+    if let Some(cred) = device_credential(&headers) {
+        match state.remote.device_for_credential(&cred).await {
+            Some(device) if device.can_steer => {}
+            Some(_) => {
+                return Err(err_json(
+                    StatusCode::FORBIDDEN,
+                    "paired device is not allowed to steer sessions",
+                ));
+            }
+            None => {
+                return Err(err_json(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid or revoked device credential",
+                ));
+            }
+        }
     }
     let injected_live = state.remote.push_live_steer(id, &body.text).await;
     if !injected_live {

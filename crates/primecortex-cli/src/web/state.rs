@@ -216,10 +216,18 @@ impl RemoteHub {
         self.devices.lock().await.remove(id).is_some()
     }
 
+    /// The live paired device for `credential`, if any. Compare
+    /// with [`constant_time_eq`] — never a plain `==` scan (WEB-1).
+    pub async fn device_for_credential(&self, credential: &str) -> Option<RemoteDevice> {
+        let map = self.devices.lock().await;
+        map.values()
+            .find(|d| constant_time_eq(d.credential.as_bytes(), credential.as_bytes()))
+            .cloned()
+    }
+
     /// Whether `credential` belongs to a live paired device.
     pub async fn credential_valid(&self, credential: &str) -> bool {
-        let map = self.devices.lock().await;
-        map.values().any(|d| d.credential == credential)
+        self.device_for_credential(credential).await.is_some()
     }
 
     /// Subscribe to live transcript events of one session.

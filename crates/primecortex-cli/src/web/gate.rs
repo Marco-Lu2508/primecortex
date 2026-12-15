@@ -237,6 +237,26 @@ pub fn web_token_from_env() -> Option<String> {
         .filter(|v| !v.trim().is_empty())
 }
 
+/// Whether a paired-device credential may pass the gate for this
+/// request (WEB-1): device credentials are scoped to the remote
+/// surfaces only — the live transcript stream, steer messages,
+/// and the device list. Every other `/api/*` or `/v1/*` route
+/// requires the global token, a session cookie, or a ticket.
+pub(crate) fn device_credential_allowed(method: &axum::http::Method, path: &str) -> bool {
+    if path == "/api/remote/devices" {
+        return *method == axum::http::Method::GET;
+    }
+    let Some(rest) = path.strip_prefix("/api/sessions/") else {
+        return false;
+    };
+    let segment = |suffix: &str| {
+        rest.strip_suffix(suffix)
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+    };
+    (*method == axum::http::Method::GET && segment("/remote-stream"))
+        || (*method == axum::http::Method::POST && segment("/steer"))
+}
+
 /// Bearer-token gate for `/api/*` and `/v1/*`. Open when no token is
 /// configured (loopback containment is the documented posture);
 /// constant-time-ish compare is unnecessary for a local token but
@@ -246,10 +266,11 @@ pub(crate) async fn token_gate(
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    // A live paired-device credential also passes (second device
-    // steers/streams without the global token; pairing itself is
-    // token-gated when a token is set, loopback otherwise).
-    if let Some(cred) = device_credential(req.headers())
+    // A live paired-device credential passes ONLY on its scoped
+    // remote surfaces (WEB-1); everywhere else it is not a
+    // credential at all and the normal proofs below apply.
+    if device_credential_allowed(req.method(), req.uri().path())
+        && let Some(cred) = device_credential(req.headers())
         && state.remote.credential_valid(&cred).await
     {
         return next.run(req).await;
@@ -374,6 +395,20 @@ pub(crate) async fn validate_ws_origin(
             "forbidden: WebSocket Origin is not an allowed host (CSWSH blocked)",
         ));
     }
+    // WEB-7: the Origin authority must also match this request's
+    // Host authority exactly (host + effective port), not merely
+    // name some allowed host on some other local port.
+    let host_hdr = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if !host_hdr.is_some_and(|host| super::security::origin_matches_host(origin_str, host)) {
+        return Err(err_json(
+            StatusCode::FORBIDDEN,
+            "forbidden: WebSocket Origin does not match the request Host (CSWSH blocked)",
+        ));
+    }
     Ok(())
 }
 
@@ -444,6 +479,48 @@ pub(crate) async fn step_up_satisfied(
 mod gate_tests {
     use super::*;
 
+    /// WEB-1: device credentials are scoped to remote surfaces.
+    #[test]
+    fn device_credential_allowed_only_on_remote_surfaces() {
+        use axum::http::Method;
+        let id = "550e8400-e29b-41d4-a716-446655440000";
+        assert!(device_credential_allowed(
+            &Method::GET,
+            &format!("/api/sessions/{id}/remote-stream")
+        ));
+        assert!(device_credential_allowed(
+            &Method::POST,
+            &format!("/api/sessions/{id}/steer")
+        ));
+        assert!(device_credential_allowed(&Method::GET, "/api/remote/devices"));
+        // Everything else (incl. the same paths with wrong verbs or
+        // nested segments) is not a device surface.
+        assert!(!device_credential_allowed(
+            &Method::GET,
+            "/api/terminal/sessions"
+        ));
+        assert!(!device_credential_allowed(
+            &Method::POST,
+            &format!("/api/sessions/{id}/chat")
+        ));
+        assert!(!device_credential_allowed(
+            &Method::POST,
+            &format!("/api/sessions/{id}/approve")
+        ));
+        assert!(!device_credential_allowed(
+            &Method::GET,
+            &format!("/api/sessions/{id}/steer")
+        ));
+        assert!(!device_credential_allowed(
+            &Method::DELETE,
+            "/api/remote/devices"
+        ));
+        assert!(!device_credential_allowed(
+            &Method::GET,
+            &format!("/api/sessions/{id}/extra/remote-stream")
+        ));
+        assert!(!device_credential_allowed(&Method::GET, "/v1/chat/completions"));
+    }
     #[tokio::test]
     async fn remembered_answer_saves_exact_args_rule_and_plain_answer_does_not() {
         use primecortex_core::rules::PolicyRuleSet;

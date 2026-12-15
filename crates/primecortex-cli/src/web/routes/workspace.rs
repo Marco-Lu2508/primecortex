@@ -34,8 +34,9 @@ pub(crate) async fn upsert_canvas_handler(
 /// allow-scripts` keeps it in an opaque origin (no same-origin
 /// access, `connect-src 'none'` blocks `/api`), and the parent
 /// page embeds it with an iframe `sandbox="allow-scripts"` attr.
-/// Served ungated like the other `/ui/*` shell assets (the API
-/// behind the UI stays token-gated); an unknown id is a 404.
+/// Behind the token gate like the rest of the API (WEB-4 — the
+/// iframe rides on the authenticated page and sends the session
+/// cookie); an unknown id is a 404.
 pub(crate) async fn get_canvas_artifact_handler(AxPath(id): AxPath<String>) -> Response {
     match primecortex_tools::list_canvas_artifacts()
         .iter()
@@ -58,36 +59,60 @@ pub(crate) async fn get_canvas_artifact_handler(AxPath(id): AxPath<String>) -> R
     }
 }
 
-pub(crate) async fn workspace_files_handler(
-    State(state): State<Arc<WebState>>,
-) -> Json<serde_json::Value> {
-    let root = std::path::Path::new(&state.cwd);
+/// Walk `root` collecting relative file paths (WEB-11): symlinks
+/// are never followed or listed (`DirEntry::file_type` does not
+/// traverse links, so a symlink cycle cannot spin the handler),
+/// and a total-entries cap bounds the synchronous walk.
+pub(crate) fn collect_workspace_files(root: &std::path::Path) -> Vec<String> {
+    const MAX_FILES: usize = 500;
+    const MAX_ENTRIES: usize = 10_000;
     let mut files = Vec::new();
     let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0usize;
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
+            visited += 1;
+            if visited > MAX_ENTRIES {
+                break;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
             let p = entry.path();
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if matches!(name, ".git" | "target" | "node_modules" | ".venv" | "dist") {
                 continue;
             }
-            if p.is_dir() {
+            if file_type.is_dir() {
                 stack.push(p);
-            } else if let Ok(rel) = p.strip_prefix(root) {
+            } else if file_type.is_file()
+                && let Ok(rel) = p.strip_prefix(root)
+            {
                 files.push(rel.to_string_lossy().into_owned());
-                if files.len() >= 500 {
+                if files.len() >= MAX_FILES {
                     break;
                 }
             }
         }
-        if files.len() >= 500 {
+        if files.len() >= MAX_FILES || visited > MAX_ENTRIES {
             break;
         }
     }
     files.sort();
+    files
+}
+
+pub(crate) async fn workspace_files_handler(
+    State(state): State<Arc<WebState>>,
+) -> Json<serde_json::Value> {
+    let root = std::path::Path::new(&state.cwd);
+    let files = collect_workspace_files(root);
     let git_status = std::process::Command::new("git")
         .args(["status", "-s"])
         .current_dir(root)

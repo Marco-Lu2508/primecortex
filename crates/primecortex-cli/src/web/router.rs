@@ -208,6 +208,10 @@ pub fn router(state: Arc<WebState>) -> Router {
             "/api/canvas",
             get(list_canvas_handler).post(upsert_canvas_handler),
         )
+        // WEB-4: canvas artifact reads sit behind the same token
+        // gate as `/api/canvas` (the iframe rides on the
+        // already-authenticated page and sends the session cookie).
+        .route("/ui/canvas/{id}", get(get_canvas_artifact_handler))
         .route("/api/mcp", get(list_mcp_handler))
         .route("/api/mcp/install", post(install_mcp_preset_handler))
         .route("/api/mcp/add", post(add_custom_mcp_handler))
@@ -259,7 +263,6 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/", get(index))
         .route("/favicon.svg", get(favicon_handler))
         .route("/favicon.ico", get(favicon_handler))
-        .route("/ui/canvas/{id}", get(get_canvas_artifact_handler))
         .route("/ui/{*asset}", get(ui_asset))
         .route(
             "/api/plugins/oauth/callback",

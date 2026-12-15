@@ -11,8 +11,10 @@
 //!   `--insecure-no-auth` override (loud warning).
 //! - When any auth method is configured, every `/api/*` and
 //!   `/v1/*` request must carry it (Bearer/X-PrimeCortex-Token,
-//!   session cookie, trusted-proxy identity, paired-device
-//!   credential, or a single-use scoped WebSocket ticket). The
+//!   session cookie, trusted-proxy identity, or a single-use
+//!   scoped WebSocket ticket). A paired-device credential is NOT
+//!   a general credential: it passes only on the remote
+//!   stream/steer/device-list surfaces (WEB-1). The
 //!   global token is never accepted as a `?token=` query value.
 //! - A `Host` allowlist (loopback names, the bind address,
 //!   `PRIMECORTEX_WEB_ALLOWED_HOSTS`) and same-origin enforcement on
