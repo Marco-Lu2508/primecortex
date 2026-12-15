@@ -334,7 +334,7 @@ fn write_selected_segments(
         }
         if let (Some(file), Some(last)) = (&cur_file, written.last()) {
             if let Some(hook) = hook {
-                hook.on_sync(&dir.join(&last.name.clone()))?;
+                hook.on_sync(&dir.join(&last.name))?;
             }
             file.sync_all()?;
         }

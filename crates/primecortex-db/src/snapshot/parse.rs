@@ -141,17 +141,17 @@ pub fn parse_snapshot(data: &[u8]) -> Result<SnapshotData> {
     })
 }
 
+/// Result of [`parse_and_build`]: `(state, applied_segment_idx,
+/// generation, maintainer_blobs, covered_bytes)`.
+pub(crate) type BuiltSnapshot = (State, usize, u64, Vec<(String, u64, Vec<u8>)>, u64);
+
 /// One-pass parse-and-build used by recovery: validates CRC/version,
 /// then builds the [`State`] directly (entries are stored sorted by
 /// `(table_id, key)`, so per-table maps bulk-build with
 /// `from_iter`) without an intermediate entry list or any cloning
-/// of keys/refs. Returns `(state, applied_segment_idx, generation,
-/// maintainer_blobs)`; `None` on any mismatch (caller falls back to
+/// of keys/refs. `None` on any mismatch (caller falls back to
 /// full replay).
-pub(crate) fn parse_and_build(
-    data: &[u8],
-    manifest_segments: &[String],
-) -> Option<(State, usize, u64, Vec<(String, u64, Vec<u8>)>, u64)> {
+pub(crate) fn parse_and_build(data: &[u8], manifest_segments: &[String]) -> Option<BuiltSnapshot> {
     if data.len() < 4 + 4 + 24 + 4 {
         return None;
     }

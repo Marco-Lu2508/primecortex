@@ -96,8 +96,8 @@ impl VectorTable {
             };
             pos += byte_len;
             let mut vector = Vec::with_capacity(self.dims);
-            for chunk in raw.chunks_exact(4) {
-                let component = f32::from_le_bytes(chunk.try_into().unwrap_or_default());
+            for chunk in raw.as_chunks::<4>().0 {
+                let component = f32::from_le_bytes(*chunk);
                 if !component.is_finite() {
                     return false;
                 }
@@ -132,9 +132,11 @@ mod tests {
                 }
                 Some(
                     value
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .take(3)
-                        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                        .map(|chunk| f32::from_le_bytes(*chunk))
                         .collect(),
                 )
             })),
