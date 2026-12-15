@@ -109,6 +109,11 @@ pub enum Effect {
     NewSession,
     /// Fork the active session in the store.
     ForkSession(SessionId),
+    /// Restore a filesystem checkpoint (`/undo` confirmed).
+    RestoreCheckpoint {
+        session_id: SessionId,
+        checkpoint_id: String,
+    },
     /// Delete a session from the store.
     DeleteSession(SessionId),
     /// Switch the model for subsequent turns (`/model <name>`).
@@ -210,6 +215,16 @@ pub enum TranscriptLine {
 pub struct PendingApproval {
     pub tool: String,
     pub arguments_summary: String,
+}
+
+/// A staged `/undo` waiting for the confirming `y` keypress
+/// (mirrors the `pending_delete` confirm pattern).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingUndo {
+    /// Session whose checkpoint would be restored.
+    pub session_id: SessionId,
+    /// Checkpoint id staged by `/undo`.
+    pub checkpoint_id: String,
 }
 
 /// Which pane the keyboard drives when no modal is open.
@@ -360,6 +375,11 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/personality ", "Set personality preset"),
     ("/tools", "Inspect active tools"),
     ("/permissions", "List loaded permission rules (read-only)"),
+    (
+        "/undo",
+        "Restore latest checkpoint (files only; press y to confirm)",
+    ),
+    ("/redo", "Cancel a staged undo"),
     ("/clear", "Clear chat view"),
     ("/help", "Show all shortcuts & commands"),
     ("/quit", "Quit PrimeCortex"),
@@ -413,6 +433,11 @@ pub struct TuiState {
     pub show_thinking: bool,
     pub show_sidebars: bool,
     pub pending_delete: Option<SessionId>,
+    /// Staged `/undo` awaiting confirmation.
+    pub pending_undo: Option<PendingUndo>,
+    /// Whether the last confirmed `/undo` was already applied
+    /// (drives the `/redo` "undo already applied" line).
+    pub undo_applied: bool,
     pub tool_names: Vec<String>,
     pub provider_slug: String,
     pub provider_key_status: String,
@@ -518,6 +543,8 @@ impl TuiState {
             show_thinking: true,
             show_sidebars: true,
             pending_delete: None,
+            pending_undo: None,
+            undo_applied: false,
             tool_names: Vec::new(),
             provider_slug: "fake".to_owned(),
             provider_key_status: "offline".to_owned(),
@@ -609,6 +636,8 @@ impl TuiState {
         self.history_index = None;
         self.history_draft.clear();
         self.pending_delete = None;
+        self.pending_undo = None;
+        self.undo_applied = false;
     }
 
     pub fn start_new_session(&mut self) {
@@ -622,6 +651,8 @@ impl TuiState {
         self.history_index = None;
         self.history_draft.clear();
         self.pending_delete = None;
+        self.pending_undo = None;
+        self.undo_applied = false;
     }
 
     pub fn open_modal(&mut self, kind: ModalKind) -> Vec<Effect> {
@@ -680,6 +711,7 @@ impl TuiState {
             || self.focus != Focus::Composer
             || self.pending_approval.is_some()
             || self.pending_delete.is_some()
+            || self.pending_undo.is_some()
             || self.running
         {
             return Vec::new();
@@ -895,6 +927,28 @@ impl TuiState {
                 self.lines
                     .push(TranscriptLine::System("delete cancelled".to_owned()));
                 Vec::new()
+            };
+        }
+        // Staged `/undo`: `y` confirms, any other key cancels —
+        // except while typing a slash command (composer starts with
+        // `/`), so `/redo` reaches the normal command path and
+        // cancels the stage there.
+        let typing_slash = self.composer.starts_with('/');
+        if self.pending_undo.is_some() && !typing_slash && !matches!(key, Key::Char('/')) {
+            let staged = self.pending_undo.take();
+            return match (staged, key) {
+                (Some(staged), Key::Char('y' | 'Y')) => {
+                    self.undo_applied = true;
+                    vec![Effect::RestoreCheckpoint {
+                        session_id: staged.session_id,
+                        checkpoint_id: staged.checkpoint_id,
+                    }]
+                }
+                _ => {
+                    self.lines
+                        .push(TranscriptLine::System("undo cancelled".to_owned()));
+                    Vec::new()
+                }
             };
         }
         if self.pending_approval.is_some() {
@@ -2297,6 +2351,66 @@ impl TuiState {
                         Vec::new()
                     }
                 },
+                "undo" => {
+                    state.clear_composer();
+                    match state.active_session {
+                        None => {
+                            state.lines.push(TranscriptLine::System(
+                                "no active session — nothing to undo".to_owned(),
+                            ));
+                        }
+                        Some(id) => {
+                            if state.cwd.is_empty() {
+                                state.lines.push(TranscriptLine::System(
+                                    "no checkpoints for this session yet".to_owned(),
+                                ));
+                            } else {
+                                let store = primecortex_core::CheckpointStore::new(&state.cwd);
+                                match store.latest(&id.to_string()) {
+                                    Ok(Some(manifest)) => {
+                                        state.pending_undo = Some(PendingUndo {
+                                            session_id: id,
+                                            checkpoint_id: manifest.id.clone(),
+                                        });
+                                        state.undo_applied = false;
+                                        state.lines.push(TranscriptLine::System(format!(
+                                            "press y to restore checkpoint {} (files only — the conversation is not rolled back), any other key or /redo cancels",
+                                            manifest.id
+                                        )));
+                                    }
+                                    Ok(None) => {
+                                        state.lines.push(TranscriptLine::System(
+                                            "no checkpoints for this session yet".to_owned(),
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        state.lines.push(TranscriptLine::System(format!(
+                                            "could not read checkpoints: {e}"
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Vec::new()
+                }
+                "redo" => {
+                    state.clear_composer();
+                    if state.pending_undo.take().is_some() {
+                        state
+                            .lines
+                            .push(TranscriptLine::System("staged undo cancelled".to_owned()));
+                    } else if state.undo_applied {
+                        state
+                            .lines
+                            .push(TranscriptLine::System("undo already applied".to_owned()));
+                    } else {
+                        state
+                            .lines
+                            .push(TranscriptLine::System("nothing to redo".to_owned()));
+                    }
+                    Vec::new()
+                }
                 "model" => {
                     state.clear_composer();
                     if arg.is_empty() {
@@ -2456,6 +2570,12 @@ impl TuiState {
                 }
             }
         };
+        // Any slash command other than /redo abandons a staged undo
+        // (confirming/cancelling happens on the next keypress, but a
+        // typed command is a deliberate move away from the stage).
+        if command != "redo" {
+            self.pending_undo = None;
+        }
         if self.running {
             self.clear_composer();
             self.lines.push(TranscriptLine::System(

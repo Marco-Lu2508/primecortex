@@ -628,6 +628,10 @@ impl TuiRuntime {
                     self.state.reasoning_effort = effort;
                 }
                 Effect::ForkSession(id) => self.fork_session(id),
+                Effect::RestoreCheckpoint {
+                    session_id,
+                    checkpoint_id,
+                } => self.restore_checkpoint(session_id, &checkpoint_id),
                 Effect::DeleteSession(id) => self.delete_session(id),
                 Effect::NewSession => {
                     self.current_session = (self.new_session)();
@@ -1294,6 +1298,28 @@ impl TuiRuntime {
             let result = store.delete(id).map_err(|e| e.to_string());
             let _ = tx.blocking_send(WorkerMsg::SessionDeleted { id, result });
         });
+    }
+
+    /// `/undo` confirmed: restore the staged checkpoint's files.
+    /// The manifest carries no message index, so the conversation
+    /// itself is NOT rolled back — files only, stated in the notice
+    /// (same restore the `rollback` command runs).
+    fn restore_checkpoint(&mut self, session_id: SessionId, checkpoint_id: &str) {
+        let store = primecortex_core::CheckpointStore::new(&self.cwd);
+        match store.restore(&session_id.to_string(), checkpoint_id) {
+            Ok(manifest) => {
+                self.state.apply_event(TurnEvent::Notice(format!(
+                    "restored checkpoint {} ({} entries; files only — conversation unchanged)",
+                    manifest.id,
+                    manifest.entries.len()
+                )));
+            }
+            Err(e) => {
+                self.state.apply_event(TurnEvent::Notice(format!(
+                    "could not restore checkpoint {checkpoint_id}: {e}"
+                )));
+            }
+        }
     }
 
     fn load_git_diff(&mut self) {
@@ -2107,5 +2133,69 @@ mod tests {
             }));
             Ok(Box::pin(futures::stream::iter(events)))
         }
+    }
+
+    #[test]
+    fn runtime_undo_restores_checkpointed_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "pc-t17b-runtime-undo-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cwd = dir.to_string_lossy().into_owned();
+        let session = Session::new_draft("fake", "fake-model", cwd.clone());
+        std::fs::write(dir.join("note.txt"), "before\n").expect("seed note");
+        let manifest = primecortex_core::CheckpointStore::new(&dir)
+            .snapshot(
+                &session.id.to_string(),
+                "test-tool",
+                &["note.txt".to_owned()],
+            )
+            .expect("snapshot");
+        std::fs::write(dir.join("note.txt"), "after\n").expect("mutate note");
+
+        let store = Arc::new(SessionStore::in_memory().expect("store"));
+        let store2 = Arc::clone(&store);
+        let session_cwd = cwd.clone();
+        let new_session: NewSessionFactory =
+            Arc::new(move || Session::new_draft("fake", "fake-model", session_cwd.clone()));
+        let mut rt = TuiRuntime::new(
+            Arc::clone(&store),
+            cwd,
+            fake_factory(store2),
+            new_session,
+            Some(session.clone()),
+            Vec::new(),
+        );
+        rt.state_mut().cwd = dir.to_string_lossy().into_owned();
+        for c in "/undo".chars() {
+            rt.handle_key(Key::Char(c));
+        }
+        rt.handle_key(Key::Enter);
+        assert_eq!(
+            rt.state()
+                .pending_undo
+                .as_ref()
+                .map(|p| p.checkpoint_id.as_str()),
+            Some(manifest.id.as_str()),
+            "undo must stage the latest checkpoint"
+        );
+        rt.handle_key(Key::Char('y'));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("note.txt")).expect("read note"),
+            "before\n",
+            "confirmed undo must restore the checkpointed file"
+        );
+        assert!(
+            rt.state().lines.iter().any(|l| matches!(
+                l,
+                super::super::state::TranscriptLine::System(t)
+                    if t.contains("restored checkpoint") && t.contains("files only")
+            )),
+            "restore notice line missing: {:?}",
+            rt.state().lines
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
