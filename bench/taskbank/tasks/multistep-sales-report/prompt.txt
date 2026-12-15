@@ -1,0 +1,1 @@
+From `sales.csv`, total the `amount` per `region`. Write `report.txt` with one line per region in the form `region=total`, sorted by total descending (largest first). Use only the data in the file.

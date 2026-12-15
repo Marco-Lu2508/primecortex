@@ -1,0 +1,1 @@
+Open the page at __BENCH_URL__ in the browser. A consent overlay covers the page; dismiss it by accepting, then write `answer.txt` in the workspace containing the exact notice text the page reveals.

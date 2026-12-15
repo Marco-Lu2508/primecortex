@@ -1,0 +1,1 @@
+Open the page at __BENCH_URL__ in the browser. Browse via Catalogue to the Archive and on to the 2021 list, find the item named Oak Stool, and write `answer.txt` in the workspace containing its price exactly as shown.

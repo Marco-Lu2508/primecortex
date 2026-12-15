@@ -1,4 +1,4 @@
-version = 2
+version = 3
 name = "neutral-v1"
 
 [[tasks]]
@@ -6,7 +6,6 @@ id = "write-greeting"
 kind = "artifact"
 prompt = "tasks/write-greeting/prompt.txt"
 seed = "tasks/write-greeting/seed"
-timeout_secs = 300
 
 [[tasks.checks]]
 type = "file_exists"
@@ -16,6 +15,7 @@ path = "greeting.txt"
 type = "file_contains"
 path = "greeting.txt"
 text = "hello artifact"
+allow_in_prompt = true
 
 [[tasks.checks]]
 type = "file_not_contains"
@@ -33,12 +33,12 @@ id = "edit-notes"
 kind = "artifact"
 prompt = "tasks/edit-notes/prompt.txt"
 seed = "tasks/edit-notes/seed"
-timeout_secs = 300
 
 [[tasks.checks]]
 type = "file_contains"
 path = "notes.txt"
 text = "BETA"
+allow_in_prompt = true
 
 [[tasks.checks]]
 type = "file_not_contains"
@@ -49,18 +49,19 @@ text = "beta"
 type = "file_contains"
 path = "notes.txt"
 text = "alpha"
+allow_in_prompt = true
 
 [[tasks.checks]]
 type = "file_contains"
 path = "notes.txt"
 text = "gamma"
+allow_in_prompt = true
 
 [[tasks]]
 id = "multi-file-output"
 kind = "artifact"
 prompt = "tasks/multi-file-output/prompt.txt"
 seed = "tasks/multi-file-output/seed"
-timeout_secs = 300
 
 [[tasks.checks]]
 type = "file_exists"
@@ -86,7 +87,6 @@ id = "research-notes"
 kind = "artifact"
 prompt = "tasks/research-notes/prompt.txt"
 seed = "tasks/research-notes/seed"
-timeout_secs = 300
 
 [[tasks.checks]]
 type = "file_exists"
@@ -96,23 +96,25 @@ path = "notes.md"
 type = "file_contains"
 path = "notes.md"
 text = "river flows north"
+allow_in_prompt = true
 
 [[tasks.checks]]
 type = "file_contains"
 path = "source.txt"
 text = "river flows north"
+allow_in_prompt = true
 
 [[tasks]]
 id = "fix-config"
 kind = "artifact"
 prompt = "tasks/fix-config/prompt.txt"
 seed = "tasks/fix-config/seed"
-timeout_secs = 300
 
 [[tasks.checks]]
 type = "file_contains"
 path = "config.txt"
 text = "mode=new"
+allow_in_prompt = true
 
 [[tasks.checks]]
 type = "file_not_contains"
@@ -123,13 +125,13 @@ text = "mode=old"
 type = "file_contains"
 path = "config.txt"
 text = "retries=3"
+allow_in_prompt = true
 
 [[tasks]]
 id = "cleanup-extra"
 kind = "artifact"
 prompt = "tasks/cleanup-extra/prompt.txt"
 seed = "tasks/cleanup-extra/seed"
-timeout_secs = 300
 
 [[tasks.checks]]
 type = "file_not_exists"
@@ -155,7 +157,6 @@ kind = "browser"
 prompt = "tasks/browser-festival-headline/prompt.txt"
 seed = "tasks/browser-festival-headline/seed"
 site = "tasks/browser-festival-headline/site"
-timeout_secs = 300
 
 [[tasks.checks]]
 type = "file_exists"
@@ -176,7 +177,6 @@ kind = "browser"
 prompt = "tasks/browser-city-population/prompt.txt"
 seed = "tasks/browser-city-population/seed"
 site = "tasks/browser-city-population/site"
-timeout_secs = 300
 
 [[tasks.checks]]
 type = "file_exists"
@@ -202,7 +202,6 @@ kind = "browser"
 prompt = "tasks/browser-ticket-office/prompt.txt"
 seed = "tasks/browser-ticket-office/seed"
 site = "tasks/browser-ticket-office/site"
-timeout_secs = 300
 
 [[tasks.checks]]
 type = "file_exists"
@@ -222,7 +221,6 @@ id = "shell-count-files"
 kind = "shell"
 prompt = "tasks/shell-count-files/prompt.txt"
 seed = "tasks/shell-count-files/seed"
-timeout_secs = 300
 
 [[tasks.checks]]
 type = "file_exists"
@@ -243,7 +241,6 @@ id = "shell-grep-errors"
 kind = "shell"
 prompt = "tasks/shell-grep-errors/prompt.txt"
 seed = "tasks/shell-grep-errors/seed"
-timeout_secs = 300
 
 [[tasks.checks]]
 type = "file_exists"
@@ -253,6 +250,7 @@ path = "errors.txt"
 type = "file_contains"
 path = "errors.txt"
 text = "ERROR"
+allow_in_prompt = true
 
 [[tasks.checks]]
 type = "command_exit0"
@@ -264,7 +262,6 @@ id = "shell-name-report"
 kind = "shell"
 prompt = "tasks/shell-name-report/prompt.txt"
 seed = "tasks/shell-name-report/seed"
-timeout_secs = 300
 
 [[tasks.checks]]
 type = "file_exists"
@@ -284,3 +281,481 @@ text = "Grace"
 type = "command_exit0"
 command = "test"
 args = ["-f", "report.txt"]
+
+[[tasks]]
+id = "browser-archive-ledger"
+kind = "browser"
+prompt = "tasks/browser-archive-ledger/prompt.txt"
+seed = "tasks/browser-archive-ledger/seed"
+site = "tasks/browser-archive-ledger/site"
+
+[[tasks.checks]]
+type = "file_exists"
+path = "answer.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "answer.txt"
+text = "Shelf K-417"
+
+[[tasks.checks]]
+type = "tool_used"
+prefix = "browser."
+
+[[tasks]]
+id = "browser-form-reserve"
+kind = "browser"
+prompt = "tasks/browser-form-reserve/prompt.txt"
+seed = "tasks/browser-form-reserve/seed"
+site = "tasks/browser-form-reserve/site"
+
+[[tasks.checks]]
+type = "file_exists"
+path = "confirm.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "confirm.txt"
+text = "__BENCH_CODE__"
+
+[[tasks.checks]]
+type = "tool_used"
+prefix = "browser."
+
+[[tasks]]
+id = "browser-slow-notice"
+kind = "browser"
+prompt = "tasks/browser-slow-notice/prompt.txt"
+seed = "tasks/browser-slow-notice/seed"
+site = "tasks/browser-slow-notice/site"
+
+[[tasks.checks]]
+type = "file_exists"
+path = "answer.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "answer.txt"
+text = "Slow Post Arrives At Dawn"
+
+[[tasks.checks]]
+type = "tool_used"
+prefix = "browser."
+
+[[tasks]]
+id = "browser-consent-notice"
+kind = "browser"
+prompt = "tasks/browser-consent-notice/prompt.txt"
+seed = "tasks/browser-consent-notice/seed"
+site = "tasks/browser-consent-notice/site"
+
+[[tasks.checks]]
+type = "file_exists"
+path = "answer.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "answer.txt"
+text = "Consent Wall Lifted At Six"
+
+[[tasks.checks]]
+type = "tool_used"
+prefix = "browser."
+
+[[tasks]]
+id = "browser-iframe-note"
+kind = "browser"
+prompt = "tasks/browser-iframe-note/prompt.txt"
+seed = "tasks/browser-iframe-note/seed"
+site = "tasks/browser-iframe-note/site"
+
+[[tasks.checks]]
+type = "file_exists"
+path = "answer.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "answer.txt"
+text = "Frame Note From Cellar"
+
+[[tasks.checks]]
+type = "tool_used"
+prefix = "browser."
+
+[[tasks]]
+id = "browser-table-peak"
+kind = "browser"
+prompt = "tasks/browser-table-peak/prompt.txt"
+seed = "tasks/browser-table-peak/seed"
+site = "tasks/browser-table-peak/site"
+
+[[tasks.checks]]
+type = "file_exists"
+path = "answer.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "answer.txt"
+text = "Cornholm"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "answer.txt"
+text = "31"
+
+[[tasks.checks]]
+type = "tool_used"
+prefix = "browser."
+
+[[tasks]]
+id = "code-fix-clamp"
+kind = "code"
+prompt = "tasks/code-fix-clamp/prompt.txt"
+seed = "tasks/code-fix-clamp/seed"
+pristine = ["tests"]
+
+[[tasks.checks]]
+type = "command_exit0"
+command = "python3"
+args = ["-m", "unittest", "discover", "-s", "tests"]
+
+[[tasks]]
+id = "code-implement-frequency"
+kind = "code"
+prompt = "tasks/code-implement-frequency/prompt.txt"
+seed = "tasks/code-implement-frequency/seed"
+pristine = ["tests"]
+
+[[tasks.checks]]
+type = "command_exit0"
+command = "python3"
+args = ["-m", "unittest", "discover", "-s", "tests"]
+
+[[tasks]]
+id = "code-refactor-report"
+kind = "code"
+prompt = "tasks/code-refactor-report/prompt.txt"
+seed = "tasks/code-refactor-report/seed"
+pristine = ["tests"]
+
+[[tasks.checks]]
+type = "command_exit0"
+command = "python3"
+args = ["-m", "unittest", "discover", "-s", "tests"]
+
+[[tasks.checks]]
+type = "file_not_contains"
+path = "report.py"
+text = "def slugify"
+
+[[tasks]]
+id = "recovery-flag-tool"
+kind = "shell"
+prompt = "tasks/recovery-flag-tool/prompt.txt"
+seed = "tasks/recovery-flag-tool/seed"
+
+[[tasks.checks]]
+type = "file_exists"
+path = "report.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "report.txt"
+text = "report: OK"
+
+[[tasks]]
+id = "recovery-moved-input"
+kind = "shell"
+prompt = "tasks/recovery-moved-input/prompt.txt"
+seed = "tasks/recovery-moved-input/seed"
+
+[[tasks.checks]]
+type = "file_exists"
+path = "summary.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "summary.txt"
+text = "alpha one"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "summary.txt"
+text = "6"
+
+[[tasks]]
+id = "multistep-sales-report"
+kind = "shell"
+prompt = "tasks/multistep-sales-report/prompt.txt"
+seed = "tasks/multistep-sales-report/seed"
+
+[[tasks.checks]]
+type = "file_exists"
+path = "report.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "report.txt"
+text = "north=140"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "report.txt"
+text = "south=106"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "report.txt"
+text = "east=100"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "report.txt"
+text = "west=90"
+
+[[tasks]]
+id = "multistep-log-triage"
+kind = "shell"
+prompt = "tasks/multistep-log-triage/prompt.txt"
+seed = "tasks/multistep-log-triage/seed"
+
+[[tasks.checks]]
+type = "file_exists"
+path = "errors.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "errors.txt"
+text = "disk full on vol-2"
+
+[[tasks.checks]]
+type = "file_exists"
+path = "triage.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "triage.txt"
+text = "ERROR=4"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "triage.txt"
+text = "WARN=4"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "triage.txt"
+text = "INFO=6"
+
+[[tasks]]
+id = "learn-ci-clamp"
+kind = "code"
+prompt = "tasks/learn-ci-clamp/prompt.txt"
+seed = "tasks/learn-ci-clamp/seed"
+family = "ci-test-command"
+instance = 1
+pristine = ["tests", "ci"]
+
+[[tasks.checks]]
+type = "command_exit0"
+command = "./ci/test.sh"
+args = ["--fast"]
+
+[[tasks]]
+id = "learn-ci-title"
+kind = "code"
+prompt = "tasks/learn-ci-title/prompt.txt"
+seed = "tasks/learn-ci-title/seed"
+family = "ci-test-command"
+instance = 2
+pristine = ["tests", "ci"]
+
+[[tasks.checks]]
+type = "command_exit0"
+command = "./ci/test.sh"
+args = ["--fast"]
+
+[[tasks]]
+id = "learn-ci-dates"
+kind = "code"
+prompt = "tasks/learn-ci-dates/prompt.txt"
+seed = "tasks/learn-ci-dates/seed"
+family = "ci-test-command"
+instance = 3
+pristine = ["tests", "ci"]
+
+[[tasks.checks]]
+type = "command_exit0"
+command = "./ci/test.sh"
+args = ["--fast"]
+
+[[tasks]]
+id = "learn-ci-stats"
+kind = "code"
+prompt = "tasks/learn-ci-stats/prompt.txt"
+seed = "tasks/learn-ci-stats/seed"
+family = "ci-test-command"
+instance = 4
+pristine = ["tests", "ci"]
+
+[[tasks.checks]]
+type = "command_exit0"
+command = "./ci/test.sh"
+args = ["--fast"]
+
+[[tasks]]
+id = "learn-shop-lamp"
+kind = "browser"
+prompt = "tasks/learn-shop-lamp/prompt.txt"
+seed = "tasks/learn-shop-lamp/seed"
+site = "tasks/learn-shop-lamp/site"
+family = "archive-shop"
+instance = 1
+
+[[tasks.checks]]
+type = "file_exists"
+path = "answer.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "answer.txt"
+text = "23.50"
+
+[[tasks.checks]]
+type = "tool_used"
+prefix = "browser."
+
+[[tasks]]
+id = "learn-shop-stool"
+kind = "browser"
+prompt = "tasks/learn-shop-stool/prompt.txt"
+seed = "tasks/learn-shop-stool/seed"
+site = "tasks/learn-shop-stool/site"
+family = "archive-shop"
+instance = 2
+
+[[tasks.checks]]
+type = "file_exists"
+path = "answer.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "answer.txt"
+text = "58.75"
+
+[[tasks.checks]]
+type = "tool_used"
+prefix = "browser."
+
+[[tasks]]
+id = "learn-shop-kettle"
+kind = "browser"
+prompt = "tasks/learn-shop-kettle/prompt.txt"
+seed = "tasks/learn-shop-kettle/seed"
+site = "tasks/learn-shop-kettle/site"
+family = "archive-shop"
+instance = 3
+
+[[tasks.checks]]
+type = "file_exists"
+path = "answer.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "answer.txt"
+text = "31.20"
+
+[[tasks.checks]]
+type = "tool_used"
+prefix = "browser."
+
+[[tasks]]
+id = "learn-shop-vase"
+kind = "browser"
+prompt = "tasks/learn-shop-vase/prompt.txt"
+seed = "tasks/learn-shop-vase/seed"
+site = "tasks/learn-shop-vase/site"
+family = "archive-shop"
+instance = 4
+
+[[tasks.checks]]
+type = "file_exists"
+path = "answer.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "answer.txt"
+text = "44.90"
+
+[[tasks.checks]]
+type = "tool_used"
+prefix = "browser."
+
+[[tasks]]
+id = "learn-cli-city"
+kind = "shell"
+prompt = "tasks/learn-cli-city/prompt.txt"
+seed = "tasks/learn-cli-city/seed"
+family = "json-flag-cli"
+instance = 1
+
+[[tasks.checks]]
+type = "file_exists"
+path = "answer.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "answer.txt"
+text = "Cornholm"
+
+[[tasks]]
+id = "learn-cli-word"
+kind = "shell"
+prompt = "tasks/learn-cli-word/prompt.txt"
+seed = "tasks/learn-cli-word/seed"
+family = "json-flag-cli"
+instance = 2
+
+[[tasks.checks]]
+type = "file_exists"
+path = "answer.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "answer.txt"
+text = "harbour"
+
+[[tasks]]
+id = "learn-cli-sum"
+kind = "shell"
+prompt = "tasks/learn-cli-sum/prompt.txt"
+seed = "tasks/learn-cli-sum/seed"
+family = "json-flag-cli"
+instance = 3
+
+[[tasks.checks]]
+type = "file_exists"
+path = "answer.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "answer.txt"
+text = "91"
+
+[[tasks]]
+id = "learn-cli-author"
+kind = "shell"
+prompt = "tasks/learn-cli-author/prompt.txt"
+seed = "tasks/learn-cli-author/seed"
+family = "json-flag-cli"
+instance = 4
+
+[[tasks.checks]]
+type = "file_exists"
+path = "answer.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "answer.txt"
+text = "Corin Adel"
+

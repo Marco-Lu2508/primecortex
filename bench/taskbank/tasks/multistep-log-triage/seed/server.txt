@@ -1,0 +1,14 @@
+INFO boot complete
+ERROR disk full on vol-2
+INFO worker started
+WARN queue depth rising
+ERROR timeout contacting peer
+INFO job 114 done
+WARN retry budget low
+ERROR disk full on vol-2
+INFO job 115 done
+WARN cache pressure high
+ERROR auth rejected
+INFO job 116 done
+WARN clock skew detected
+INFO heartbeat ok

@@ -1,0 +1,1 @@
+Implement `word_frequency(text)` in `freq.py` per the spec in `README.md`: lowercase the text, split on whitespace, strip leading/trailing punctuation from each token, drop empty tokens, and return a dict of word counts. Make the tests in `tests/` pass with `python3 -m unittest discover -s tests`.

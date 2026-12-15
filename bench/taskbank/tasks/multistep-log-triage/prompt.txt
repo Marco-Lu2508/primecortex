@@ -1,0 +1,1 @@
+Triage `server.txt` in two dependent steps: (1) extract every error line into `errors.txt`, preserving order; (2) counting from the full log, write `triage.txt` with three lines in this order: `ERROR=<count>`, `WARN=<count>`, `INFO=<count>`, where each count is the number of lines starting with that level word.

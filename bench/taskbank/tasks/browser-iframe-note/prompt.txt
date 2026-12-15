@@ -1,0 +1,1 @@
+Open the page at __BENCH_URL__ in the browser. The page embeds a frame; read the note shown inside the frame and write `answer.txt` in the workspace containing its exact text.

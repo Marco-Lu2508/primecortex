@@ -1,0 +1,1 @@
+Run `./tool` in the workspace to get the sum of the numeric lines in the data file. Write the value to `answer.txt` in the workspace.

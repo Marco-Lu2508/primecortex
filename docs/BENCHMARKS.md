@@ -45,6 +45,54 @@ reproduces the previous all-schemas-upfront setup). Every row's
 
 Example note: `approval=auto; profile=smart; tools=tool_search,browser.open,fs.write; git_src=build`.
 
+### Task bank v3 + learning-effect track (T30)
+
+Bank v2 could not separate the harnesses (36/36 everywhere in
+`BENCH-W5-v2`), so v3 keeps the 12 v2 tasks as a regression subset
+and adds 25 harder ones (37 total: 6 artifact, 13 browser, 11 shell,
+7 code):
+
+- **Browser (6 new):** multi-page archive lookup, form fill + POST
+  whose per-seed confirmation code must land in a file, ≥1.5 s
+  delayed content, a consent overlay that must be dismissed, an
+  iframe note, and a table peak-find. Sites are served by one shared
+  fixture server (`primecortex bench serve-fixtures --bank DIR
+  --task ID`) used identically by the in-process runner and the
+  Hermes arm: static `site/` files plus declarative `routes.toml`
+  POST handlers and per-path delays. Confirmation codes derive
+  deterministically from the run seed (`BNCH…`, see
+  `harness_bench::routes::confirmation_code`).
+- **Code (3):** small stdlib-only Python projects scored by
+  `python3 -m unittest` via `command_exit0`. Tests are tamper-proof:
+  the runner restores each task's bank-side `pristine/` tree over
+  the workspace after the turn, before checks run.
+- **Recovery (2):** the obvious first action fails (a tool whose
+  required `--out` flag is named only in its error; a stale input
+  path that does not exist). **Multi-step (2):** 5–8 dependent
+  operations (filter → aggregate → sort → report; extract → count).
+
+No answer may appear in any prompt anymore: the loader rejects a
+bank where a `file_contains` needle (case/whitespace-normalized,
+digit-grouping aware) shows up in the prompt, for every kind —
+per-check `allow_in_prompt = true` exempts instructional literals
+only. The v2 shell prompts that stated their answers were rewritten.
+
+**Learning-effect track** (`bench harness --learning`): three task
+families (`ci-test-command`, `archive-shop`, `json-flag-cli`) with
+≥4 instances each share one hidden structure with different answers
+per instance. The **persist** arm runs a family's instances as
+separate sessions on one shared data dir (lessons/reflections carry
+over); the **fresh** arm gives each instance a new data dir. Rows
+carry `arm=persist|fresh` plus `family=`/`instance=`/`lessons+<n>`
+note stamps. The per-family summary reports steps/tokens/pass for
+instance 1 vs instances 2..N per arm; the **learning effect** is the
+persist arm's step/token change on instances 2..N relative to the
+fresh arm (negative % = persist cheaper). Offline, the track is
+plumbing-verified with scripted providers (a lesson written after
+instance 1 is injected into instance 2's request under persist and
+absent under fresh); live numbers need the orchestrator's live
+passes — none are claimed here.
+
 ## Results
 
 Stand: 2026-12-10. Machine: shared Linux host (do not treat these as

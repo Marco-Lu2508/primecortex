@@ -1,0 +1,1 @@
+In `clamp.py`, fix `clamp(value, lo, hi)` so it returns `lo` when value is below the range, `hi` when above, and the value inside it (inclusive bounds). The tests in `tests/` define the expected behaviour; make them pass. Run them with `python3 -m unittest discover -s tests`.

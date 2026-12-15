@@ -1,0 +1,1 @@
+Open the page at __BENCH_URL__ in the browser. Submit the reservation form with the name `Demo Visitor` and the seat `A7`. Then write `confirm.txt` in the workspace containing the confirmation code shown on the result page, exactly as shown.
