@@ -241,44 +241,86 @@ impl Agent {
                 chars,
             });
         }
-        // -- Reflections (lowest priority; Reflexion buffer) --
-        // Collected separately and appended LAST (after recall and
-        // playbook candidates below) to keep the candidate vec in
-        // strict priority order.
-        let mut reflection_meta: Vec<InjectionCandidate> = Vec::new();
-        let mut reflection_candidates: Vec<crate::reflect::Reflection> = Vec::new();
-        if let Some(store) = &self.cfg.reflections
-            && let Ok(recent) =
-                crate::reflect::recent_reflections_for_prompt(store, &ctx.session_id)
+        // -- Reflections (Wave 4 item 11: lesson rules) --
+        // Reflections obey the same discipline as lessons: injected
+        // only when learning is enabled (lesson-store mode allows
+        // injection; `Off` = empty-store behaviour, no rows), only
+        // trigger-eligible reflections ([`reflection_trigger_eligible`]
+        // — verified-evidence or explicit-failure triggers), at most
+        // 1 per turn ([`MAX_REFLECTIONS_PER_TURN`]), within the last
+        // [`REFLECTION_INJECTION_WINDOW_TURNS`] reflections, charged
+        // against the dedicated 1,200-char lesson budget (NOT the
+        // shared learned pool — decided here, charged into
+        // `lesson_state.rendered_chars` below so mid-turn lessons
+        // plan against the remainder), and logged as injection-plan
+        // rows exactly like lessons (`store` included, `store:budget`
+        // dropped, `store:shadow` for newer ineligible reflections
+        // skipped over). Reflections carry no store id, so the log id
+        // is a synthetic content hash (stable across turns).
+        let mut reflection_rows: Vec<InjectionPlanRow> = Vec::new();
+        let mut reflections_block = String::new();
+        let mut reflections_charged: usize = 0;
+        if self.cfg.lesson_store_mode.allows_injection()
+            && let Some(store) = &self.cfg.reflections
+            && let Ok(recent) = store.list_reflections(
+                &ctx.session_id,
+                crate::reflect::REFLECTION_INJECTION_WINDOW_TURNS,
+            )
         {
-            // Mirror `render_reflections`: last <=3 entries, break
-            // once the byte total reaches the cap (that entry still
-            // renders). Reflections carry no store id, so the log id
-            // is a synthetic content hash (stable across turns).
-            let take = recent.len().min(crate::reflect::MAX_REFLECTIONS_IN_PROMPT);
-            let subset = &recent[recent.len() - take..];
-            let mut out_len = "\n\n## Reflections from earlier turns\n".len();
-            for r in subset {
-                let line = format!("- [{}] {}\n", r.trigger.label(), r.text);
-                out_len += line.len();
-                reflection_meta.push(InjectionCandidate {
-                    kind: "reflection",
-                    item_id: synthetic_injection_id(
-                        "reflection",
-                        &format!(
-                            "{}|{}|{}|{}",
-                            r.session_id,
-                            r.created_at,
-                            r.trigger.label(),
-                            r.text
-                        ),
+            let synthetic_id = |r: &crate::reflect::Reflection| {
+                synthetic_injection_id(
+                    "reflection",
+                    &format!(
+                        "{}|{}|{}|{}",
+                        r.session_id,
+                        r.created_at,
+                        r.trigger.label(),
+                        r.text
                     ),
-                    provenance: crate::session_store::INJECTION_PROVENANCE_STORE,
-                    chars: line.chars().count(),
-                });
-                reflection_candidates.push(r.clone());
-                if out_len >= crate::reflect::MAX_REFLECTION_CHARS {
+                )
+            };
+            let line_chars = |r: &crate::reflect::Reflection| {
+                format!("- [{}] {}\n", r.trigger.label(), r.text)
+                    .chars()
+                    .count()
+            };
+            // Newest-first: walk until the first eligible reflection
+            // (the dose-1 pick); newer ineligible ones log shadow rows.
+            let mut picked: Option<crate::reflect::Reflection> = None;
+            for r in &recent {
+                if picked.is_some() {
                     break;
+                }
+                if crate::reflect::reflection_trigger_eligible(&r.trigger) {
+                    picked = Some(r.clone());
+                } else {
+                    reflection_rows.push((
+                        "reflection".to_owned(),
+                        synthetic_id(r),
+                        i64::try_from(line_chars(r)).unwrap_or(i64::MAX),
+                        crate::session_store::INJECTION_PROVENANCE_STORE_SHADOW.to_owned(),
+                        false,
+                    ));
+                }
+            }
+            if let Some(r) = &picked {
+                let header_chars = "\n\n## Reflections from earlier turns\n".chars().count();
+                let total = header_chars + line_chars(r);
+                let included = total <= LESSON_INJECTION_TURN_BUDGET_CHARS;
+                reflection_rows.push((
+                    "reflection".to_owned(),
+                    synthetic_id(r),
+                    i64::try_from(line_chars(r)).unwrap_or(i64::MAX),
+                    if included {
+                        crate::session_store::INJECTION_PROVENANCE_STORE.to_owned()
+                    } else {
+                        "store:budget".to_owned()
+                    },
+                    included,
+                ));
+                if included {
+                    reflections_block = crate::reflect::render_reflections(std::slice::from_ref(r));
+                    reflections_charged = reflections_block.chars().count();
                 }
             }
         }
@@ -470,19 +512,11 @@ impl Agent {
                 }
             }
         }
-        // Reflections last (lowest priority).
-        let reflections_start = candidates.len();
-        candidates.append(&mut reflection_meta);
-        // Hard budget allocation (priority order = candidate order),
-        // then render the included subsets through the SAME section
-        // renderers as before. The fit loop guarantees the ASSEMBLED
-        // total (shared section headers included) never exceeds the
-        // hard cap: per-item estimates exclude headers, so a
-        // re-render surprise (e.g. a skills full-text shift after
-        // the top-1 skill was dropped) can still overflow by a few
-        // chars — drop the lowest-priority included item and
-        // re-render until it fits. The final flags are what gets
-        // logged, so log and prompt always agree.
+        // Reflections are NOT shared-pool candidates anymore (Wave 4
+        // item 11): they were decided against the dedicated lesson
+        // budget above and render from `reflections_block` directly.
+        // Shared candidates keep the pc12 hard-budget allocation +
+        // fit loop below (headers included, never over the cap).
         let mut included_flags = plan_injection_budget(&candidates, MAX_LEARNED_CONTEXT_CHARS);
         let build_dynamic = |flags: &[bool]| -> String {
             let prefs_block = crate::profile::render_profile_preferences(
@@ -557,14 +591,11 @@ impl Agent {
             {
                 playbook_block = format!("{notes}{playbook_block}");
             }
-            let reflections_block = crate::reflect::render_reflections(
-                &reflection_candidates
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| flags[reflections_start + *i])
-                    .map(|(_, r)| r.clone())
-                    .collect::<Vec<_>>(),
-            );
+            // Wave 4 item 11: the reflection block was decided
+            // against the dedicated lesson budget above (dose 1,
+            // eligible triggers only) and renders verbatim — it is
+            // not part of the shared-pool flags or the fit loop.
+            let reflections_block = reflections_block.clone();
             assemble_dynamic_context(
                 &prefs_block,
                 &skills_block,
@@ -613,10 +644,17 @@ impl Agent {
                 )
             })
             .collect();
+        // Wave 4 item 11: reflection rows ride the same plan
+        // (included / store:budget / store:shadow, logged per call
+        // exactly like lessons).
+        injection_plan.extend(reflection_rows);
         // pc16 lesson state for this turn (first-touch / on-failure
         // injections append plan rows + dynamic-suffix blocks
-        // mid-turn; see `inject_lessons_for_scope`).
+        // mid-turn; see `inject_lessons_for_scope`). The rendered
+        // reflection (if any) pre-charges the dedicated lesson
+        // budget so lessons and reflections share the 1,200 chars.
         let mut lesson_state = LessonTurnState::default();
+        lesson_state.rendered_chars = reflections_charged;
         let lesson_call_log: Vec<String> = Vec::new();
         // pc16 turn-start point: `task_start` lessons scoped to
         // paths named in the prompt ride the tail of the dynamic

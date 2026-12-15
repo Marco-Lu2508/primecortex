@@ -41,6 +41,19 @@ pub const REFLECTION_IMPORTANCE_THRESHOLD: i32 = 100;
 pub const MAX_REFLECTIONS_IN_PROMPT: usize = 3;
 /// Char cap for the injected reflection block.
 pub const MAX_REFLECTION_CHARS: usize = 4_000;
+/// Reflection injection window in turns (Wave 4 item 11): only
+/// reflections among the session's newest this-many reflections are
+/// ever considered for injection. Reflection rows carry no turn
+/// index (schema is `created_at` + autoincrement id), so the window
+/// is measured in reflection-bearing turns — newest-first rank —
+/// which is the honest bound the stored facts support: a reflection
+/// older than this many newer reflections is never injected.
+pub const REFLECTION_INJECTION_WINDOW_TURNS: usize = 20;
+/// Max reflections injected per turn (Wave 4 item 11 dose rule,
+/// mirroring the lesson dose): at most one reflection renders, and
+/// it charges the dedicated lesson budget
+/// (`LESSON_INJECTION_TURN_BUDGET_CHARS`), not the shared pool.
+pub const MAX_REFLECTIONS_PER_TURN: usize = 1;
 /// Absolute step threshold for the costly-success trigger when no
 /// usable task-class history exists (pc12): a verified success with
 /// at least this many model rounds distils even without a p50.
@@ -668,6 +681,28 @@ pub fn reflection_due(
         Some((sum, window.min(entries.len())))
     } else {
         None
+    }
+}
+
+/// Whether a stored reflection may be injected into a later prompt
+/// (Wave 4 item 11): only reflections whose trigger came from
+/// verified evidence or an explicit failure signal at write time.
+/// Both eligible kinds are only persistable through the outcome
+/// pass's verified-signal gates — `CostlySuccess` fires solely on
+/// evidence-backed `verified_success()` turns (item 10), and a
+/// `TurnOutcome{outcome: "failure"}` reflection is written only
+/// when `reflection_needed` held (explicit failure signal, user
+/// correction, or a tool-error turn). `Manual`, `ImportanceSum`,
+/// `PlaybookDistill` and success-outcome reflections carry no such
+/// evidence and never inject.
+#[must_use]
+pub fn reflection_trigger_eligible(trigger: &ReflectionTrigger) -> bool {
+    match trigger {
+        ReflectionTrigger::CostlySuccess { .. } => true,
+        ReflectionTrigger::TurnOutcome { outcome } => *outcome == "failure",
+        ReflectionTrigger::ImportanceSum { .. }
+        | ReflectionTrigger::Manual
+        | ReflectionTrigger::PlaybookDistill => false,
     }
 }
 
