@@ -37,7 +37,9 @@ pub const NOT_AUTHORIZED_TEXT: &str = "not authorized";
 ///
 /// Returns an error naming the variable when the value is empty or any
 /// entry is not a numeric chat id. There is deliberately no
-/// open-mode: an empty allowlist must never start the gateway.
+/// open-mode: an empty allowlist must never start the gateway. The
+/// `*` wildcard is rejected here too — Telegram has no any-sender
+/// mode (use `--allow-any-sender` only on the HTTP gateways).
 pub fn parse_allowlist(raw: Option<&str>) -> Result<Vec<i64>, String> {
     let Some(raw) = raw else {
         return Err(format!(
@@ -45,6 +47,11 @@ pub fn parse_allowlist(raw: Option<&str>) -> Result<Vec<i64>, String> {
              (set it to a comma-separated list of numeric chat ids; there is no open mode)"
         ));
     };
+    if raw.trim() == "*" || raw.split(',').any(|p| p.trim() == "*") {
+        return Err(format!(
+            "{ALLOWED_CHAT_IDS_ENV}: '*' rejected — Telegram requires explicit numeric chat ids (no any-sender mode)"
+        ));
+    }
     let ids: Vec<i64> = parse_allowlist_entries(raw)?;
     if ids.is_empty() {
         return Err(format!(
@@ -317,6 +324,9 @@ mod tests {
         assert!(parse_allowlist(None).is_err());
         assert!(parse_allowlist(Some("")).is_err());
         assert!(parse_allowlist(Some("  , ")).is_err());
+        // `*` is never an open mode for Telegram (C9).
+        assert!(parse_allowlist(Some("*")).is_err());
+        assert!(parse_allowlist(Some("123,*")).is_err());
         let err = parse_allowlist(None).expect_err("unset must fail");
         assert!(err.contains(ALLOWED_CHAT_IDS_ENV), "{err}");
         assert!(err.contains("no open mode"), "{err}");

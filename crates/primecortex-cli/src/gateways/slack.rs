@@ -1,6 +1,9 @@
 //! Native Slack Events API HTTP webhook + `chat.postMessage` gateway (`primecortex slack`).
 
-use super::{Allowlist, GatewayDriver, chunk_text, verify_hmac_sha256_hex};
+use super::{
+    Allowlist, GatewayDriver, GatewayLimits, chunk_text, timestamp_within_window,
+    verify_hmac_sha256_hex,
+};
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -24,12 +27,24 @@ pub struct SlackState {
     pub signing_secret: String,
     /// Channel ID allowlist (`PRIMECORTEX_SLACK_ALLOWED_CHANNELS`).
     pub allowlist: Allowlist,
+    /// Optional per-user allowlist (`PRIMECORTEX_SLACK_ALLOWED_USERS`);
+    /// when set, the event's `user` must also be listed.
+    pub user_allowlist: Option<Allowlist>,
     /// REST base URL.
     pub api_base: String,
     /// Shared HTTP client.
     pub http: reqwest::Client,
     /// Agent driver.
     pub driver: Arc<dyn GatewayDriver>,
+    /// Per-sender rate + global concurrency limits.
+    pub limits: GatewayLimits,
+    /// Replay window for `X-Slack-Request-Timestamp` (seconds).
+    pub replay_window_secs: i64,
+}
+
+impl SlackState {
+    /// Default replay window for Slack request timestamps.
+    pub const REPLAY_WINDOW_SECS: i64 = 300;
 }
 
 /// Build the Axum router serving `POST /slack/events`.
@@ -66,6 +81,13 @@ async fn handle_slack_event(
             Json(json!({"error": "missing X-Slack-Signature"})),
         );
     };
+    let now_unix = chrono::Utc::now().timestamp();
+    if !timestamp_within_window(ts, now_unix, state.replay_window_secs) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "stale Slack request timestamp"})),
+        );
+    }
     let mut base_string = format!("v0:{ts}:").into_bytes();
     base_string.extend_from_slice(&body);
     if !verify_hmac_sha256_hex(&state.signing_secret, &base_string, hex) {
@@ -108,6 +130,28 @@ async fn handle_slack_event(
     if channel.is_empty() || text.is_empty() || !state.allowlist.contains(&channel) {
         return (StatusCode::OK, Json(json!({"ok": true})));
     }
+    let user = ev
+        .get("user")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if let Some(users) = &state.user_allowlist
+        && !users.contains(&user)
+    {
+        return (StatusCode::OK, Json(json!({"ok": true})));
+    }
+    // One session per (channel, user): the driver key carries both so
+    // users sharing a channel never share history.
+    let session_key = if user.is_empty() {
+        channel.clone()
+    } else {
+        format!("{channel}:{user}")
+    };
+    let rate_key = if user.is_empty() {
+        channel.clone()
+    } else {
+        user.clone()
+    };
     let thread_ts = ev
         .get("thread_ts")
         .or_else(|| ev.get("ts"))
@@ -117,7 +161,7 @@ async fn handle_slack_event(
     let st = Arc::clone(&state);
     tokio::spawn(async move {
         if text.eq_ignore_ascii_case("/new") || text.eq_ignore_ascii_case("/reset") {
-            st.driver.reset_session(&channel).await;
+            st.driver.reset_session(&session_key).await;
             let _ = post_slack_reply(
                 &st,
                 &channel,
@@ -127,7 +171,10 @@ async fn handle_slack_event(
             .await;
             return;
         }
-        let reply = match st.driver.run_turn(&channel, &text).await {
+        let Some(_permit) = st.limits.try_admit(&rate_key).await else {
+            return;
+        };
+        let reply = match st.driver.run_turn(&session_key, &text).await {
             Ok(r) => r,
             Err(e) => format!("error: {e}"),
         };
@@ -213,9 +260,12 @@ mod tests {
             bot_token: "xoxb-fake".into(),
             signing_secret: "slack-secret".into(),
             allowlist: crate::gateways::parse_allowlist(Some("C123")).unwrap(),
+            user_allowlist: None,
             api_base: format!("http://{slack_api_addr}"),
             http: default_slack_http(),
             driver: Arc::new(FakeDriver),
+            limits: crate::gateways::GatewayLimits::new(),
+            replay_window_secs: 300,
         };
         let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let gw_addr = gw_listener.local_addr().unwrap();
@@ -225,11 +275,12 @@ mod tests {
 
         let event_body = json!({
             "type": "event_callback",
-            "event": {"type": "app_mention", "channel": "C123", "text": "ping slack", "ts": "1.2"}
+            "event": {"type": "app_mention", "channel": "C123", "user": "U123", "text": "ping slack", "ts": "1.2"}
         })
         .to_string();
+        let now_ts = chrono::Utc::now().timestamp();
         let mut mac = Hmac::<Sha256>::new_from_slice(b"slack-secret").unwrap();
-        mac.update(format!("v0:1700000000:{event_body}").as_bytes());
+        mac.update(format!("v0:{now_ts}:{event_body}").as_bytes());
         let sig: String = mac
             .finalize()
             .into_bytes()
@@ -239,15 +290,40 @@ mod tests {
 
         let resp = reqwest::Client::new()
             .post(format!("http://{gw_addr}/slack/events"))
-            .header("x-slack-request-timestamp", "1700000000")
+            .header("x-slack-request-timestamp", now_ts.to_string())
             .header("x-slack-signature", format!("v0={sig}"))
-            .body(event_body)
+            .body(event_body.clone())
             .send()
             .await
             .unwrap();
         assert_eq!(resp.status(), 200);
         tokio::time::sleep(Duration::from_millis(120)).await;
         let got = posted.lock().unwrap().clone();
-        assert_eq!(got, vec![("C123".into(), "slack[C123]: ping slack".into())]);
+        // Session key is (channel, user) = C123:U123.
+        assert_eq!(
+            got,
+            vec![("C123".into(), "slack[C123:U123]: ping slack".into())]
+        );
+
+        // Replay: a correctly signed but stale (>300 s) timestamp is
+        // refused even though the HMAC itself is valid (C8).
+        let stale_ts = now_ts - 3600;
+        let mut mac = Hmac::<Sha256>::new_from_slice(b"slack-secret").unwrap();
+        mac.update(format!("v0:{stale_ts}:{event_body}").as_bytes());
+        let stale_sig: String = mac
+            .finalize()
+            .into_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let stale = reqwest::Client::new()
+            .post(format!("http://{gw_addr}/slack/events"))
+            .header("x-slack-request-timestamp", stale_ts.to_string())
+            .header("x-slack-signature", format!("v0={stale_sig}"))
+            .body(event_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), 401, "stale Slack timestamp must be refused");
     }
 }

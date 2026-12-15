@@ -51,6 +51,11 @@ async fn main() -> anyhow::Result<()> {
         subscriber.init();
     }
 
+    // Strict CLI gate (T8B/C12): `<cmd> --help` prints the
+    // subcommand usage; bounded commands get flag/positional
+    // validation with exit 2 before any handler runs.
+    cli::flags::pre_dispatch(command, args);
+
     match command {
         "run" => cmd_run(args).await?,
         "repl" | "chat" => cmd_repl(args).await?,

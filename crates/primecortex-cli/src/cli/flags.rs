@@ -3,11 +3,14 @@
 
 use super::*;
 
+/// Pre-dispatch gate re-exported for `main` (`cli::flags::pre_dispatch`).
+pub(crate) use super::flags_strict::pre_dispatch;
+
 // ---------------------------------------------------------------------------
 // Tiny flag parsing (no clap: prompt text must allow arbitrary words)
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Flags {
     pub(crate) positional: Vec<String>,
     pub(crate) cwd: Option<String>,
@@ -111,9 +114,42 @@ pub(crate) struct Flags {
     pub(crate) otel: Option<String>,
     /// Custom endpoint base URL (`providers connect --base-url URL`).
     pub(crate) base_url: Option<String>,
+    /// `--help`/`-h` requested for this subcommand (handler prints
+    /// the subcommand usage; `main` intercepts before dispatch too).
+    pub(crate) help: bool,
+    /// Gateway any-sender opt-in (`--allow-any-sender`): admits a `*`
+    /// allowlist on discord/slack/whatsapp/nextcloud gateways.
+    pub(crate) allow_any_sender: bool,
+    /// Gateway remote-execution acknowledgement
+    /// (`--i-understand-remote-exec`): required alongside gateway
+    /// `--approve-all` so chat senders cannot silently get tool
+    /// execution.
+    pub(crate) i_understand_remote_exec: bool,
 }
 
 pub(crate) fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
+    cli_parse_or_exit2(args)
+}
+
+/// Strict parse with process exit code 2 on any invalid invocation.
+///
+/// Every direct caller in `commands/*` gets spec-compliant exit
+/// codes (C12) without changing their `?` plumbing: invalid numeric
+/// values, missing flag values and unknown flags print
+/// `error: <flag-named message>` to stderr and exit 2, matching the
+/// usage-error convention already used across the commands.
+pub(crate) fn cli_parse_or_exit2(args: &[String]) -> anyhow::Result<Flags> {
+    match parse_flags_inner(args) {
+        Ok(flags) => Ok(flags),
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
+pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
+    super::flags_strict::validate_flag_values(args)?;
     let mut flags = Flags::default();
     let mut i = 0;
     while i < args.len() {
@@ -166,6 +202,9 @@ pub(crate) fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
                 flags.score = args.get(i).and_then(|v| v.parse().ok());
             }
             "--acp" => flags.acp = true,
+            "--help" | "-h" => flags.help = true,
+            "--allow-any-sender" => flags.allow_any_sender = true,
+            "--i-understand-remote-exec" => flags.i_understand_remote_exec = true,
             "--interval" => {
                 i += 1;
                 flags.interval = args.get(i).and_then(|v| v.parse().ok());
@@ -216,7 +255,16 @@ pub(crate) fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
             }
             "--heartbeat" => {
                 i += 1;
-                flags.heartbeat = args.get(i).and_then(|v| v.parse().ok());
+                // Legacy daemon form `--heartbeat "id|prompt|secs"`:
+                // route pipe specs to `daemon_heartbeats` (strictly
+                // validated by the daemon handler); numeric values
+                // stay the schedule-run interval.
+                if let Some(v) = args.get(i) {
+                    match v.parse::<u64>() {
+                        Ok(n) => flags.heartbeat = Some(n),
+                        Err(_) => flags.daemon_heartbeats.push(v.clone()),
+                    }
+                }
             }
             "--agents" => {
                 i += 1;
@@ -367,7 +415,10 @@ pub(crate) fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
                 } else if let Some(v) = other.strip_prefix("--daemon-heartbeat=") {
                     flags.daemon_heartbeats.push(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--heartbeat=") {
-                    flags.heartbeat = v.parse().ok();
+                    match v.parse::<u64>() {
+                        Ok(n) => flags.heartbeat = Some(n),
+                        Err(_) => flags.daemon_heartbeats.push(v.to_owned()),
+                    }
                 } else if let Some(v) = other.strip_prefix("--agents=") {
                     flags.agents = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--page-budget=") {
