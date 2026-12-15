@@ -80,6 +80,7 @@ pub(crate) async fn fetch_rendered_via_session(
     let mut sess = BrowserSession {
         proxy: Some(proxy_handle),
         owner: "browser.fetch".to_owned(),
+        last_used_ms: now_ms(),
         child,
         conn,
         debug_port: port,

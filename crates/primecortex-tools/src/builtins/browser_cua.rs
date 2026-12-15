@@ -12,7 +12,7 @@
 
 use super::browser_allowlist::resolve_browser_allowlist;
 use super::browser_guard::{ActionGate, gate_click, not_executed_entries, strip_control_chars};
-use super::path::resolve_confined;
+use super::path::{resolve_confined, resolve_confined_no_git};
 use super::web_http::{guard_url_with_allowlist, parse_http_url};
 use crate::{Tool, ToolContext};
 use async_trait::async_trait;
@@ -789,16 +789,23 @@ async fn resolve_cua_target(
         )));
     }
 
-    // 2. Coordinate tuple `[x, y]`
+    // 2. Coordinate tuple `[x, y]`: look up the element label at the
+    // point first (TOOLS-5) — a bare "[x, y]" label never matches the
+    // irreversible-action patterns, so gating on it alone let
+    // coordinate clicks on Delete/Pay skip confirmation entirely.
     if let Some(arr) = target.as_array()
         && arr.len() == 2
         && let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64())
     {
-        return Ok((
-            x.clamp(0.0, f64::from(sess.width)),
-            y.clamp(0.0, f64::from(sess.height)),
-            format!("[{}, {}]", x.round() as i64, y.round() as i64),
-        ));
+        let cx = x.clamp(0.0, f64::from(sess.width));
+        let cy = y.clamp(0.0, f64::from(sess.height));
+        let label = label_at_point(sess, cx, cy).await;
+        let label = if label.trim().is_empty() {
+            format!("[{}, {}]", x.round() as i64, y.round() as i64)
+        } else {
+            label
+        };
+        return Ok((cx, cy, label));
     }
 
     // 3. String: numeric string ("42"), CSS selector, or visible clickable text (buttons, links, cards, labels, divs, spans)
@@ -813,6 +820,41 @@ async fn resolve_cua_target(
         "target must be an AX element index (integer), [x, y] coordinate pair, or CSS/text string"
             .into(),
     ))
+}
+
+/// Accessible label of the element at viewport point `(x, y)`
+/// (its closest button/link/input/label ancestor's label, else the
+/// element's own), for the irreversible-action gate (TOOLS-5).
+/// Empty when nothing labelled sits at the point.
+async fn label_at_point(sess: &mut BrowserSession, x: f64, y: f64) -> String {
+    let expr = format!(
+        r#"(() => {{
+          const el = document.elementFromPoint({x}, {y});
+          if (!el) return '';
+          const t = el.closest('button,a,input,select,textarea,label,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="switch"]') || el;
+          return ((t.getAttribute?.('aria-label') || t.innerText || t.textContent || t.value || t.placeholder || t.title || '') + '').replace(/\s+/g, ' ').trim().slice(0, 260);
+        }})()"#
+    );
+    eval_string(sess, &expr).await.unwrap_or_default()
+}
+
+/// Click a resolved target to focus it, honouring the
+/// irreversible-action gate (TOOLS-5): every click the executor
+/// performs goes through [`gate_click`], not only `type: "click"`.
+/// Returns `false` without clicking when the label needs
+/// confirmation (the caller then halts the batch like `click`).
+async fn gated_focus_click(
+    sess: &mut BrowserSession,
+    x: f64,
+    y: f64,
+    lbl: &str,
+    dur_ms: u64,
+) -> Result<bool> {
+    if gate_click(lbl) == ActionGate::NeedsConfirmation {
+        return Ok(false);
+    }
+    human_click_opts(sess, x, y, lbl, "left", 1, dur_ms, 0).await?;
+    Ok(true)
 }
 
 /// Resolve a CSS selector or visible text string across Main DOM + Shadow DOMs
@@ -887,7 +929,7 @@ async fn resolve_dom_string_target(
           if (!el) return '';
           el.scrollIntoView({{block:'center',behavior:'instant'}});
           const r = el.getBoundingClientRect();
-          return JSON.stringify({{x:r.left+r.width/2,y:r.top+r.height/2,label:(el.innerText||el.getAttribute('aria-label')||el.placeholder||q).replace(/\s+/g,' ').trim().slice(0,28)}});
+          return JSON.stringify({{x:r.left+r.width/2,y:r.top+r.height/2,label:(el.innerText||el.getAttribute('aria-label')||el.placeholder||q).replace(/\s+/g,' ').trim().slice(0,260)}});
         }})()"#
     );
     if let Some(raw) = eval_string(sess, &expr).await
@@ -1445,6 +1487,16 @@ impl Tool for BrowserCuaTool {
                     })?;
                     let (fx, fy, from_lbl) = resolve_cua_target(&mut sess, from_val).await?;
                     let (tx, ty, to_lbl) = resolve_cua_target(&mut sess, to_val).await?;
+                    if gate_click(&from_lbl) == ActionGate::NeedsConfirmation {
+                        action_log.push(serde_json::json!({
+                            "type": "drag",
+                            "status": "needs_confirmation",
+                            "label": from_lbl,
+                        }));
+                        needs_confirmation_label = Some(from_lbl);
+                        gate_halt = true;
+                        return Ok(());
+                    }
                     human_drag(&mut sess, fx, fy, tx, ty).await?;
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     action_log.push(serde_json::json!({
@@ -1465,7 +1517,16 @@ impl Tool for BrowserCuaTool {
                     if let Some(tgt) = action_field(act, "target").filter(|v| !v.is_null()) {
                         let (x, y, l) = resolve_cua_target(&mut sess, tgt).await?;
                         lbl = l;
-                        human_click_opts(&mut sess, x, y, &lbl, "left", 1, 70, 0).await?;
+                        if !gated_focus_click(&mut sess, x, y, &lbl, 70).await? {
+                            action_log.push(serde_json::json!({
+                                "type": "type_text",
+                                "status": "needs_confirmation",
+                                "label": lbl,
+                            }));
+                            needs_confirmation_label = Some(lbl);
+                            gate_halt = true;
+                            return Ok(());
+                        }
                         tokio::time::sleep(Duration::from_millis(80)).await;
                     }
                     human_type(&mut sess, text, &lbl).await?;
@@ -1479,7 +1540,16 @@ impl Tool for BrowserCuaTool {
                     })?;
                     if let Some(tgt) = act.get("target").filter(|v| !v.is_null()) {
                         let (x, y, lbl) = resolve_cua_target(&mut sess, tgt).await?;
-                        human_click_opts(&mut sess, x, y, &lbl, "left", 1, 70, 0).await?;
+                        if !gated_focus_click(&mut sess, x, y, &lbl, 70).await? {
+                            action_log.push(serde_json::json!({
+                                "type": "paste",
+                                "status": "needs_confirmation",
+                                "label": lbl,
+                            }));
+                            needs_confirmation_label = Some(lbl);
+                            gate_halt = true;
+                            return Ok(());
+                        }
                         tokio::time::sleep(Duration::from_millis(80)).await;
                     }
                     sess.emit_cursor(sess.cursor_x, sess.cursor_y, "type", "fügt ein…");
@@ -1495,7 +1565,16 @@ impl Tool for BrowserCuaTool {
                     })?;
                     if let Some(tgt) = act.get("target").filter(|v| !v.is_null()) {
                         let (x, y, lbl) = resolve_cua_target(&mut sess, tgt).await?;
-                        human_click_opts(&mut sess, x, y, &lbl, "left", 1, 70, 0).await?;
+                        if !gated_focus_click(&mut sess, x, y, &lbl, 70).await? {
+                            action_log.push(serde_json::json!({
+                                "type": "press_key",
+                                "status": "needs_confirmation",
+                                "label": lbl,
+                            }));
+                            needs_confirmation_label = Some(lbl);
+                            gate_halt = true;
+                            return Ok(());
+                        }
                         tokio::time::sleep(Duration::from_millis(80)).await;
                     }
                     let dur = act
@@ -1539,7 +1618,16 @@ impl Tool for BrowserCuaTool {
                     })?;
                     let needle = act.get("text").and_then(|v| v.as_str()).unwrap_or_default();
                     let (x, y, lbl) = resolve_cua_target(&mut sess, tgt).await?;
-                    human_click_opts(&mut sess, x, y, &lbl, "left", 1, 65, 0).await?;
+                    if !gated_focus_click(&mut sess, x, y, &lbl, 65).await? {
+                        action_log.push(serde_json::json!({
+                            "type": "select_text",
+                            "status": "needs_confirmation",
+                            "label": lbl,
+                        }));
+                        needs_confirmation_label = Some(lbl);
+                        gate_halt = true;
+                        return Ok(());
+                    }
                     let nj = serde_json::to_string(needle).unwrap_or_else(|_| "\"\"".into());
                     let expr = format!(
                         r#"(() => {{
@@ -1563,7 +1651,16 @@ impl Tool for BrowserCuaTool {
                         .and_then(|v| v.as_str())
                         .unwrap_or_default();
                     let (x, y, lbl) = resolve_cua_target(&mut sess, tgt).await?;
-                    human_click_opts(&mut sess, x, y, &lbl, "left", 1, 65, 0).await?;
+                    if !gated_focus_click(&mut sess, x, y, &lbl, 65).await? {
+                        action_log.push(serde_json::json!({
+                            "type": "set_value",
+                            "status": "needs_confirmation",
+                            "label": lbl,
+                        }));
+                        needs_confirmation_label = Some(lbl);
+                        gate_halt = true;
+                        return Ok(());
+                    }
                     // Select all + replace cleanly so React/Vue/Angular inputs pick up the change!
                     human_press_key(&mut sess, "ctrl+a", 40).await;
                     human_press_key(&mut sess, "Backspace", 40).await;
@@ -1613,7 +1710,16 @@ impl Tool for BrowserCuaTool {
                     let currently =
                         eval_string(&mut sess, &check_expr).await.as_deref() == Some("true");
                     if currently != desired {
-                        human_click_opts(&mut sess, x, y, &lbl, "left", 1, 70, 0).await?;
+                        if !gated_focus_click(&mut sess, x, y, &lbl, 70).await? {
+                            action_log.push(serde_json::json!({
+                                "type": "set_checked",
+                                "status": "needs_confirmation",
+                                "label": lbl,
+                            }));
+                            needs_confirmation_label = Some(lbl);
+                            gate_halt = true;
+                            return Ok(());
+                        }
                         tokio::time::sleep(Duration::from_millis(200)).await;
                     }
                     action_log.push(serde_json::json!({"type": "set_checked", "checked": desired, "toggled": currently != desired}));
@@ -1641,8 +1747,18 @@ impl Tool for BrowserCuaTool {
                             );
                             let cur = eval_string(&mut sess, &check_expr).await.as_deref()
                                 == Some("true");
-                            if cur != b {
-                                human_click_opts(&mut sess, x, y, &lbl, "left", 1, 65, 0).await?;
+                            if cur != b
+                                && !gated_focus_click(&mut sess, x, y, &lbl, 65).await?
+                            {
+                                action_log.push(serde_json::json!({
+                                    "type": "fill_form",
+                                    "status": "needs_confirmation",
+                                    "label": lbl,
+                                    "filled": filled,
+                                }));
+                                needs_confirmation_label = Some(lbl);
+                                gate_halt = true;
+                                return Ok(());
                             }
                         } else {
                             let val_str = val
@@ -1662,7 +1778,17 @@ impl Tool for BrowserCuaTool {
                                 );
                                 let _ = eval_string(&mut sess, &sel_js).await;
                             } else {
-                                human_click_opts(&mut sess, x, y, &lbl, "left", 1, 65, 0).await?;
+                                if !gated_focus_click(&mut sess, x, y, &lbl, 65).await? {
+                                    action_log.push(serde_json::json!({
+                                        "type": "fill_form",
+                                        "status": "needs_confirmation",
+                                        "label": lbl,
+                                        "filled": filled,
+                                    }));
+                                    needs_confirmation_label = Some(lbl);
+                                    gate_halt = true;
+                                    return Ok(());
+                                }
                                 human_press_key(&mut sess, "ctrl+a", 35).await;
                                 human_press_key(&mut sess, "BackSpace", 35).await;
                                 human_type(&mut sess, &val_str, &lbl).await?;
@@ -2066,7 +2192,7 @@ impl Tool for BrowserCuaTool {
                     if let Some(b64) = shot.get("data").and_then(|v| v.as_str()) {
                         vision_data_url = Some(format!("data:image/jpeg;base64,{b64}"));
                         if let Some(rel) = act.get("path").and_then(|v| v.as_str()) {
-                            let out_path = resolve_confined(&ctx.cwd, rel)?;
+                            let out_path = resolve_confined_no_git(&ctx.cwd, rel)?;
                             let bytes = super::browser_session::decode_base64_std_pub(b64)?;
                             if let Some(p) = out_path.parent() {
                                 let _ = std::fs::create_dir_all(p);
@@ -2159,7 +2285,7 @@ impl Tool for BrowserCuaTool {
                 vision_data_url = Some(format!("data:image/jpeg;base64,{b64}"));
             }
             if let Some(rel) = arguments.get("screenshot_path").and_then(|v| v.as_str())
-                && let Ok(out_path) = resolve_confined(&ctx.cwd, rel)
+                && let Ok(out_path) = resolve_confined_no_git(&ctx.cwd, rel)
                 && let Ok(bytes) = super::browser_session::decode_base64_std_pub(b64)
             {
                 if let Some(p) = out_path.parent() {
@@ -2495,5 +2621,163 @@ mod tests {
             out.content
         );
         assert_eq!(out.content["untrusted_page_content"], true);
+    }
+
+    /// Fake-CDP cua run (TOOLS-5): the point-label evaluate answers
+    /// `point_label`, the DOM-string resolve answers a long delete
+    /// label; mouse presses and evaluate expressions are recorded.
+    async fn run_cua_gate_case(
+        actions: serde_json::Value,
+        point_label: &str,
+    ) -> (serde_json::Value, usize, Vec<String>) {
+        use futures::{SinkExt, StreamExt};
+        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let _guard = crate::builtins::browser_session::fake_shared_lock()
+            .lock()
+            .await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let pressed = StdArc::new(StdMutex::new(0usize));
+        let exprs = StdArc::new(StdMutex::new(Vec::<String>::new()));
+        let pressed_srv = StdArc::clone(&pressed);
+        let exprs_srv = StdArc::clone(&exprs);
+        let point_label = point_label.to_owned();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let pressed_c = StdArc::clone(&pressed_srv);
+                let exprs_c = StdArc::clone(&exprs_srv);
+                let pl = point_label.clone();
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                        let Ok(req) = serde_json::from_str::<serde_json::Value>(&txt) else {
+                            continue;
+                        };
+                        let Some(id) = req.get("id").and_then(|v| v.as_i64()) else {
+                            continue;
+                        };
+                        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        if method == "Input.dispatchMouseEvent"
+                            && req.pointer("/params/type").and_then(|v| v.as_str())
+                                == Some("mousePressed")
+                            && let Ok(mut g) = pressed_c.lock()
+                        {
+                            *g += 1;
+                        }
+                        let result = match method {
+                            "Runtime.evaluate" => {
+                                let expr = req
+                                    .pointer("/params/expression")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_owned();
+                                if let Ok(mut g) = exprs_c.lock() {
+                                    g.push(expr.clone());
+                                }
+                                let value = if expr.contains("elementFromPoint") {
+                                    pl.clone()
+                                } else if expr.contains("querySelector") {
+                                    serde_json::json!({
+                                        "x": 100.0, "y": 100.0,
+                                        "label": "Are you absolutely sure you want to delete this item?"
+                                    })
+                                    .to_string()
+                                } else {
+                                    String::new()
+                                };
+                                serde_json::json!({"result": {"type": "string", "value": value}})
+                            }
+                            "Accessibility.getFullAXTree" => {
+                                serde_json::json!({"nodes": []})
+                            }
+                            _ => serde_json::json!({}),
+                        };
+                        let _ = ws
+                            .send(Message::Text(
+                                serde_json::json!({"id": id, "result": result})
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                    }
+                });
+            }
+        });
+        let ws_url = format!("ws://{addr}/devtools/page/fake");
+        crate::builtins::browser_session::plant_fake_shared_session(&ws_url)
+            .await
+            .expect("plant fake shared");
+        let ctx = ToolContext {
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            session_id: "cua-gate-test".into(),
+        };
+        let out = tokio::time::timeout(
+            Duration::from_secs(30),
+            BrowserCuaTool.run(&ctx, serde_json::json!({"actions": actions})),
+        )
+        .await
+        .expect("batch must not hang")
+        .expect("gate case must return output");
+        let _ = crate::builtins::browser_session::web_browser_close("shared");
+        let pressed_count = pressed.lock().map(|g| *g).unwrap_or(0);
+        let expr_list = exprs.lock().map(|g| g.clone()).unwrap_or_default();
+        // Hold the serializing guard until the session is closed.
+        drop(_guard);
+        (out.content, pressed_count, expr_list)
+    }
+
+    #[tokio::test]
+    async fn cua_coordinate_click_is_gated_by_element_label() {
+        let (content, pressed, _) = run_cua_gate_case(
+            serde_json::json!([{"type": "click", "target": [100, 100]}]),
+            "Delete everything",
+        )
+        .await;
+        assert_eq!(
+            content["needs_confirmation"],
+            serde_json::json!(true),
+            "coordinate click on a Delete element must gate: {content}"
+        );
+        assert_eq!(pressed, 0, "gated click must not press the mouse");
+    }
+
+    #[tokio::test]
+    async fn cua_focus_click_in_type_text_is_gated() {
+        let (content, pressed, _) = run_cua_gate_case(
+            serde_json::json!([{
+                "type": "type_text", "text": "hello", "target": [100, 100]
+            }]),
+            "Delete everything",
+        )
+        .await;
+        assert_eq!(
+            content["needs_confirmation"],
+            serde_json::json!(true),
+            "focus click on a Delete element must gate: {content}"
+        );
+        assert_eq!(pressed, 0, "gated focus click must not press the mouse");
+    }
+
+    #[tokio::test]
+    async fn cua_dom_label_is_not_truncated_before_gating() {
+        let (content, _pressed, exprs) = run_cua_gate_case(
+            serde_json::json!([{"type": "click", "target": "Delete item"}]),
+            "",
+        )
+        .await;
+        assert_eq!(content["needs_confirmation"], serde_json::json!(true));
+        assert!(
+            exprs.iter().any(|e| e.contains("slice(0,260)")),
+            "DOM resolve must keep a long label for gating: {exprs:?}"
+        );
+        assert!(
+            !exprs.iter().any(|e| e.contains("slice(0,28)")),
+            "the 28-char truncation must be gone: {exprs:?}"
+        );
     }
 }

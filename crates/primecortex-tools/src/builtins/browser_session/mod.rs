@@ -49,7 +49,7 @@ pub(crate) use super::browser_guard::{box_from_content_quad, strip_control_chars
 pub(crate) use super::browser_lang::browser_language;
 pub(crate) use super::browser_proxy::BrowserProxy;
 pub(crate) use super::path::{
-    optional_bool, optional_string, optional_usize, required_string, resolve_confined,
+    optional_bool, optional_string, optional_usize, required_string, resolve_confined_no_git,
 };
 pub(crate) use super::proc::{configure_process_group_std as configure_process_group, kill_tree};
 pub(crate) use super::web_http::{guard_url_with_allowlist, parse_http_url};
@@ -121,8 +121,8 @@ pub(crate) use profile::{
 };
 pub(crate) use render::fetch_rendered_via_session;
 pub(crate) use session::{
-    BrowserSession, apply_authentic_browser_identity, get_owned_session, lookup_web_browser,
-    session_key, sessions_table, stop_session_sync,
+    BrowserSession, apply_authentic_browser_identity, get_owned_session, insert_browser_session,
+    lookup_web_browser, now_ms, session_key, sessions_table, stop_session_sync,
 };
 pub use session::{
     close_all_browser_sessions, close_all_browser_sessions_sync, close_browser_session,

@@ -6,8 +6,13 @@
 //! tmp+rename path as `fs.write`).
 
 use super::path::{
-    atomic_write, optional_bool, relative_display, required_string, resolve_confined,
+    atomic_write, optional_bool, relative_display, required_string, resolve_confined_no_git,
 };
+
+/// Hard cap on the file size `fs.edit` reads into memory (same
+/// 16 MiB order as `fs.read`'s metadata gate), checked before any
+/// read so an arbitrarily large workspace file cannot OOM the tool.
+const MAX_EDIT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 use crate::{Tool, ToolContext};
 use async_trait::async_trait;
 use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
@@ -108,7 +113,21 @@ impl Tool for EditFileTool {
             patches.push((old_string, new_string));
         }
 
-        let full = resolve_confined(&ctx.cwd, &path_arg)?;
+        let full = resolve_confined_no_git(&ctx.cwd, &path_arg)?;
+        let meta = tokio::fs::metadata(&full).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                PrimeCortexError::NotFound(format!("fs.edit file not found: {path_arg}"))
+            } else {
+                PrimeCortexError::Tool(format!("fs.edit {path_arg}: {e}"))
+            }
+        })?;
+        if meta.len() > MAX_EDIT_FILE_BYTES {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "fs.edit {path_arg}: file is {} bytes, over the {MAX_EDIT_FILE_BYTES}-byte cap; \
+                 refusing to read it into memory",
+                meta.len()
+            )));
+        }
         let original = tokio::fs::read_to_string(&full).await.map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 PrimeCortexError::NotFound(format!("fs.edit file not found: {path_arg}"))
@@ -424,6 +443,51 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.join("dup.txt")).unwrap(),
             "qux bar qux baz qux\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refuses_git_paths_and_oversized_files() {
+        let dir = temp_cwd("dotgit");
+        std::fs::create_dir_all(dir.join(".git")).expect("git dir");
+        std::fs::write(dir.join(".git/config"), "token = x\n").expect("fixture");
+        let tool = EditFileTool;
+        let err = tool
+            .run(
+                &ctx(&dir),
+                serde_json::json!({
+                    "path": ".git/config", "old_string": "token", "new_string": "pwned"
+                }),
+            )
+            .await
+            .expect_err("editing inside .git must fail");
+        assert!(
+            matches!(err, PrimeCortexError::PermissionDenied(_)),
+            "got: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".git/config")).expect("read back"),
+            "token = x\n"
+        );
+
+        // TOOLS-8: a sparse over-cap file is refused by metadata
+        // before any read (the error names the cap, not a miss).
+        let big = std::fs::File::create(dir.join("big.txt")).expect("big file");
+        big.set_len(17 * 1024 * 1024).expect("sparse len");
+        drop(big);
+        let err = tool
+            .run(
+                &ctx(&dir),
+                serde_json::json!({
+                    "path": "big.txt", "old_string": "x", "new_string": "y"
+                }),
+            )
+            .await
+            .expect_err("over-cap edit must fail");
+        assert!(
+            err.to_string().contains("cap"),
+            "oversized refusal must name the cap, got: {err}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

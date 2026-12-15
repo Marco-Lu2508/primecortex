@@ -47,19 +47,35 @@ fn fetch_verdict_blocks_non_default_ports() {
     }
 }
 
-/// Non-http(s) schemes follow the guard's current scheme verdict:
-/// `parse_http_url` accepts only http/https, so paused ws/wss/data/
-/// blob requests block (pinned here; no second scheme policy).
+/// Non-network schemes follow the guard's scheme verdict:
+/// `parse_http_url` accepts only http/https, so paused data/blob
+/// requests block. ws/wss are the exception (TOOLS-15): the
+/// filtering proxy validates them at connect time, so the Fetch
+/// verdict applies the same host guard to the mapped http(s) URL
+/// instead of breaking allowed websocket traffic.
 #[test]
 fn fetch_verdict_blocks_non_http_schemes() {
     for url in [
-        "ws://example.com/socket",
-        "wss://example.com/socket",
         "data:text/html,<h1>x</h1>",
         "blob:https://example.com/1234",
         "ftp://example.com/file",
         "not a url",
         "",
+    ] {
+        assert_eq!(fetch_verdict(url), FetchVerdict::Block, "{url}");
+    }
+}
+
+#[test]
+fn fetch_verdict_allows_public_ws_and_wss_but_blocks_private() {
+    for url in ["ws://example.com/socket", "wss://example.com/socket"] {
+        assert_eq!(fetch_verdict(url), FetchVerdict::Allow, "{url}");
+    }
+    for url in [
+        "wss://127.0.0.1/socket",
+        "ws://10.0.0.5/socket",
+        "wss://169.254.169.254/latest/meta-data/",
+        "wss://example.com:8443/socket",
     ] {
         assert_eq!(fetch_verdict(url), FetchVerdict::Block, "{url}");
     }

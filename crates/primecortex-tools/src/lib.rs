@@ -558,9 +558,20 @@ mod tests {
             "open_profile: {open_profile:?}"
         );
         let shot = def("browser.screenshot");
+        // TOOLS-12: screenshot writes a workspace file, so it mutates.
         assert!(
-            !shot.requires_approval && !shot.mutates,
+            !shot.requires_approval && shot.mutates,
             "screenshot: {shot:?}"
+        );
+        let snapshot = def("browser.snapshot");
+        assert!(
+            !snapshot.requires_approval && snapshot.mutates,
+            "snapshot: {snapshot:?}"
+        );
+        let close = def("browser.close");
+        assert!(
+            !close.requires_approval && close.mutates,
+            "close: {close:?}"
         );
         let eval = def("browser.eval");
         assert!(eval.requires_approval && eval.mutates, "eval: {eval:?}");

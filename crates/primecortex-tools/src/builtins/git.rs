@@ -67,9 +67,18 @@ fn checked_arg(value: Option<String>, name: &str) -> Result<Option<String>> {
 /// - `-c` overrides precede every subcommand and outrank all config
 ///   files: `core.fsmonitor=` and `diff.external=` blank the two
 ///   config-driven command channels (`diff` additionally gets
-///   `--no-ext-diff`, see below), `core.hooksPath=/dev/null`
-///   neutralizes repo hooks (including for `git.commit`),
-///   `core.pager=cat` disables pagers.
+///   `--no-ext-diff` and `--no-textconv`, see below),
+///   `core.hooksPath=/dev/null` neutralizes repo hooks (including
+///   for `git.commit`), `core.pager=cat` disables pagers,
+///   `commit.gpgsign=false` plus blanked `gpg.program`/
+///   `gpg.ssh.program` keep repo `commit.gpgsign` config from
+///   running a repo-chosen signing program, and blanked
+///   `credential.helper`/`core.sshCommand`/`core.askPass` remove
+///   the remaining config-driven command channels.
+/// - `GIT_CONFIG_GLOBAL=/dev/null` (with `GIT_CONFIG_NOSYSTEM=1`):
+///   a checked-in `<ws>/.gitconfig` must not act as the global
+///   config (HOME is pinned to the workspace, see below), so only
+///   the repo-local config remains — and it is overridden above.
 /// - Own process group + `kill_on_drop`: a timeout kills the whole
 ///   group (git plus any fsmonitor/hook grandchildren), and a
 ///   dropped/cancelled future kills the leader.
@@ -83,6 +92,18 @@ async fn run_git(cwd: &Path, args: &[String]) -> Result<(i32, String, String)> {
         "diff.external=",
         "-c",
         "core.pager=cat",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "gpg.program=",
+        "-c",
+        "gpg.ssh.program=",
+        "-c",
+        "credential.helper=",
+        "-c",
+        "core.sshCommand=",
+        "-c",
+        "core.askPass=",
     ];
     let mut cmd = tokio::process::Command::new("git");
     cmd.args(GIT_CONFIG_OVERRIDES);
@@ -93,7 +114,10 @@ async fn run_git(cwd: &Path, args: &[String]) -> Result<(i32, String, String)> {
     // a poisoned scratch repo — so poisoned `diff.external` can
     // neither execute nor break the diff.
     if args.first().map(String::as_str) == Some("diff") {
-        cmd.arg("diff").arg("--no-ext-diff").args(&args[1..]);
+        cmd.arg("diff")
+            .arg("--no-ext-diff")
+            .arg("--no-textconv")
+            .args(&args[1..]);
     } else {
         cmd.args(args);
     }
@@ -105,6 +129,7 @@ async fn run_git(cwd: &Path, args: &[String]) -> Result<(i32, String, String)> {
         .env("HOME", cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .kill_on_drop(true);
     if let Some(path) = std::env::var_os("PATH") {
         cmd.env("PATH", path);

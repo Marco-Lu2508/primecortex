@@ -19,7 +19,7 @@
 use super::image::{base64_encode, detect_image};
 use super::path::{
     optional_string, optional_usize, relative_display, required_string, resolve_confined,
-    truncate_middle,
+    resolve_confined_no_git, truncate_middle,
 };
 use super::scrubbed_env;
 use crate::{Tool, ToolContext};
@@ -175,7 +175,7 @@ impl Tool for ImageGenerateTool {
                 ))
             })?;
             let model = env_nonempty(IMAGE_MODEL_ENV).unwrap_or_else(|| "gpt-image-1".to_owned());
-            let out_path = resolve_confined(&ctx.cwd, &output_arg)?;
+            let out_path = resolve_confined_no_git(&ctx.cwd, &output_arg)?;
             if let Some(parent) = out_path.parent() {
                 tokio::fs::create_dir_all(parent).await.map_err(|e| {
                     PrimeCortexError::Tool(format!("image.generate: create output dir: {e}"))
@@ -242,7 +242,7 @@ impl Tool for ImageGenerateTool {
 
         let template = configured_image_cmd()?;
 
-        let out_path = resolve_confined(&ctx.cwd, &output_arg)?;
+        let out_path = resolve_confined_no_git(&ctx.cwd, &output_arg)?;
         if let Some(parent) = out_path.parent() {
             tokio::fs::create_dir_all(parent).await.map_err(|e| {
                 PrimeCortexError::Tool(format!("image.generate: create output dir: {e}"))

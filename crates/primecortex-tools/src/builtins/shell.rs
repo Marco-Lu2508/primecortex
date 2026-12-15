@@ -580,6 +580,7 @@ pub fn is_secret_key(key: &str) -> bool {
         upper.as_str(),
         "DATABASE_URL"
             | "PGPASSWORD"
+            | "PGPASSFILE"
             | "MYSQL_PWD"
             | "REDIS_URL"
             | "KUBECONFIG"
@@ -601,6 +602,12 @@ pub fn is_secret_key(key: &str) -> bool {
         "TOKEN",
         "CREDENTIAL",
         "PRIVATE",
+        // Concatenated API-key names (`*_APIKEY`) miss the
+        // word-bounded KEY needle; askpass/lessopen vars name a
+        // command a child process would execute.
+        "APIKEY",
+        "ASKPASS",
+        "LESSOPEN",
     ];
     if SUBSTRING_NEEDLES
         .iter()
@@ -610,7 +617,7 @@ pub fn is_secret_key(key: &str) -> bool {
     }
     // Word-bounded needles: guard against false positives like
     // `MONKEY` / `TURKEY` / `KEYBOARD_LAYOUT`.
-    const WORD_NEEDLES: &[&str] = &["KEY", "AUTH", "SESSION"];
+    const WORD_NEEDLES: &[&str] = &["KEY", "AUTH", "SESSION", "PASS"];
     WORD_NEEDLES
         .iter()
         .any(|needle| contains_word(&upper, needle))

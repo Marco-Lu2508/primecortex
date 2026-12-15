@@ -358,3 +358,66 @@ fn forward_head_forces_one_request_per_upstream_connection() {
     assert_eq!(lower.matches("connection:").count(), 1, "got: {text:?}");
     assert!(text.ends_with("Connection: close\r\n\r\n"), "got: {text:?}");
 }
+
+#[test]
+fn forward_head_preserves_websocket_upgrade() {
+    let raw = b"GET ws://example.com/socket HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: abc\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    let out = forward_head(raw, "/socket");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(
+        text.starts_with("GET /socket HTTP/1.1\r\n"),
+        "got: {text:?}"
+    );
+    let lower = text.to_ascii_lowercase();
+    assert!(lower.contains("upgrade: websocket"), "got: {text:?}");
+    assert!(lower.contains("connection: upgrade"), "got: {text:?}");
+    assert!(!lower.contains("connection: close"), "got: {text:?}");
+}
+
+#[test]
+fn connect_decision_matches_https_allowlist_on_nonstandard_port() {
+    let allowlist =
+        PrivateOriginAllowlist::from_origin("https://localhost:8443").expect("allowlist");
+    assert_eq!(
+        decide("CONNECT", "localhost:8443", &no_flag(), &allowlist),
+        Ok(Decision::Connect {
+            host: "localhost".to_owned(),
+            port: 8443,
+            scheme: "https".to_owned(),
+        })
+    );
+    let http_allowlist =
+        PrivateOriginAllowlist::from_origin("http://localhost:8443").expect("allowlist");
+    assert_eq!(
+        decide("CONNECT", "localhost:8443", &no_flag(), &http_allowlist),
+        Ok(Decision::Connect {
+            host: "localhost".to_owned(),
+            port: 8443,
+            scheme: "http".to_owned(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn read_head_aborts_promptly_on_cancel() {
+    use super::transport::read_head;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_util::sync::CancellationToken;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            // Hold the peer open without sending a head.
+            let _ = tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(stream);
+        }
+    });
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(2), read_head(&mut stream, &cancel))
+        .await
+        .expect("cancelled read_head must return promptly, not hang");
+    assert_eq!(result.err(), Some(400));
+}

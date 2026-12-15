@@ -63,6 +63,29 @@ pub(crate) fn resolve_confined(cwd: &str, path: &str) -> Result<PathBuf> {
     )))
 }
 
+/// Resolve `path` inside `cwd` and additionally refuse any `.git`
+/// component (case-insensitive) in the workspace-relative path.
+/// This is the writer-side resolver: writing into `.git/config` or
+/// `.git/hooks/` would turn the next operator git invocation into
+/// code execution, so every mutating writer (fs.write/fs.edit,
+/// screenshot/media output paths) must go through here instead of
+/// [`resolve_confined`] alone.
+pub(crate) fn resolve_confined_no_git(cwd: &str, path: &str) -> Result<PathBuf> {
+    let full = resolve_confined(cwd, path)?;
+    let base = workspace_root(cwd)?;
+    let rel = full.strip_prefix(&base).unwrap_or(&full);
+    if rel.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(".git"))
+    }) {
+        return Err(PrimeCortexError::PermissionDenied(format!(
+            "refusing path inside .git: {path}"
+        )));
+    }
+    Ok(full)
+}
+
 /// Path of `path` relative to `base`, with `/` separators (`.` for base).
 pub(crate) fn relative_display(base: &Path, path: &Path) -> String {
     let Ok(rel) = path.strip_prefix(base) else {

@@ -10,9 +10,10 @@
 //!   `PRIMECORTEX_SANDBOX_URL` (Modal/Daytona/E2B-style runner).
 
 use super::proc;
+use super::web_http::read_body_capped;
 use primecortex_types::{PrimeCortexError, Result};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -27,6 +28,11 @@ pub const SANDBOX_URL_ENV: &str = "PRIMECORTEX_SANDBOX_URL";
 pub const SANDBOX_TOKEN_ENV_VAR: &str = "PRIMECORTEX_SANDBOX_TOKEN_ENV";
 
 const DEFAULT_DOCKER_IMAGE: &str = "alpine:3.20";
+
+/// Hard cap on one remote-sandbox HTTP response body (TOOLS-8):
+/// the runner's JSON reply is read with this cap enforced while
+/// streaming instead of buffering unbounded into RAM.
+const MAX_REMOTE_SANDBOX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Selected command isolation backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,19 +156,44 @@ impl SandboxBackend {
     /// unit-tested; the `bwrap` binary name itself is not part of
     /// the argv, mirroring [`SandboxBackend::docker_argv`]).
     ///
-    /// Root is bound read-only (`--ro-bind / /`), then only the
-    /// workspace and the per-run home tmp dir are bound read-write
-    /// over it (later `--bind` wins for those paths), the network
-    /// namespace is unshared, and the process dies with its parent.
-    /// `home_tmp` becomes `$HOME` for the payload.
+    /// Root is bound read-only (`--ro-bind / /`), then the host
+    /// `$HOME` is masked with a tmpfs (TOOLS-10: without it the
+    /// payload could read `~/.ssh`, `~/.aws/credentials`, … under
+    /// the same uid even though writes are confined), then only
+    /// the workspace and the per-run home tmp dir are bound
+    /// read-write over it (later `--bind` wins for those paths —
+    /// a workspace under `$HOME` stays reachable through its own
+    /// bind), the network namespace is unshared, and the process
+    /// dies with its parent. `home_tmp` becomes `$HOME` for the
+    /// payload.
     #[must_use]
     pub fn bwrap_argv(workdir: &Path, command: &str, home_tmp: &Path) -> Vec<String> {
+        let host_home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self::bwrap_argv_with_host_home(workdir, command, home_tmp, host_home.as_deref())
+    }
+
+    /// [`Self::bwrap_argv`] with an explicit host-home path to mask
+    /// (test seam; production reads `$HOME`).
+    #[must_use]
+    pub fn bwrap_argv_with_host_home(
+        workdir: &Path,
+        command: &str,
+        home_tmp: &Path,
+        host_home: Option<&Path>,
+    ) -> Vec<String> {
         let workdir = workdir.to_string_lossy().into_owned();
         let home_tmp = home_tmp.to_string_lossy().into_owned();
-        vec![
-            "--ro-bind".to_owned(),
-            "/".to_owned(),
-            "/".to_owned(),
+        let mut argv: Vec<String> = vec!["--ro-bind".to_owned(), "/".to_owned(), "/".to_owned()];
+        if let Some(home) = host_home
+            && home.is_absolute()
+            && home != Path::new("/")
+        {
+            argv.push("--tmpfs".to_owned());
+            argv.push(home.to_string_lossy().into_owned());
+        }
+        argv.extend([
             "--bind".to_owned(),
             workdir.clone(),
             workdir,
@@ -181,7 +212,8 @@ impl SandboxBackend {
             "sh".to_owned(),
             "-c".to_owned(),
             command.to_owned(),
-        ]
+        ]);
+        argv
     }
 
     /// Execute `command` inside this non-local backend.
@@ -463,14 +495,17 @@ async fn run_remote_http(
         .map_err(|e| PrimeCortexError::Tool(format!("remote sandbox request failed: {e}")))?;
     if !resp.status().is_success() {
         let code = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = String::from_utf8_lossy(
+            &read_body_capped(resp, MAX_REMOTE_SANDBOX_BODY_BYTES, "remote sandbox").await?,
+        )
+        .into_owned();
         return Err(PrimeCortexError::Tool(format!(
             "remote sandbox HTTP {code}: {body}"
         )));
     }
-    let body: serde_json::Value = resp
-        .json()
-        .await
+    let body_bytes =
+        read_body_capped(resp, MAX_REMOTE_SANDBOX_BODY_BYTES, "remote sandbox").await?;
+    let body: serde_json::Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| PrimeCortexError::Tool(format!("remote sandbox invalid JSON: {e}")))?;
     Ok(SandboxOutput {
         stdout: body
@@ -686,5 +721,61 @@ mod tests {
         assert_eq!(out.stdout, "ran:cargo test");
         assert_eq!(out.exit_code, Some(0));
         assert_eq!(out.backend, "remote");
+    }
+
+    #[test]
+    fn bwrap_argv_masks_host_home_before_workspace_bind() {
+        let argv = SandboxBackend::bwrap_argv_with_host_home(
+            Path::new("/home/user/ws"),
+            "echo hi",
+            Path::new("/tmp/pc-home"),
+            Some(Path::new("/home/user")),
+        );
+        let tmpfs_pos = argv
+            .iter()
+            .position(|a| a == "--tmpfs")
+            .expect("home masked");
+        assert_eq!(argv[tmpfs_pos + 1], "/home/user");
+        let bind_pos = argv
+            .iter()
+            .position(|a| a == "/home/user/ws")
+            .expect("workspace bound");
+        assert!(
+            tmpfs_pos < bind_pos,
+            "mask must precede the workspace bind so a workspace under $HOME stays reachable"
+        );
+        // No host home (or root) -> nothing masked, argv shape kept.
+        for home in [None, Some(Path::new("/"))] {
+            let argv = SandboxBackend::bwrap_argv_with_host_home(
+                Path::new("/tmp/ws"),
+                "echo hi",
+                Path::new("/tmp/pc-home"),
+                home,
+            );
+            assert!(!argv.contains(&"--tmpfs".to_owned()), "got: {argv:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_sandbox_refuses_oversized_response_body() {
+        let app = Router::new().route("/exec", post(|| async { "x".repeat(17 * 1024 * 1024) }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let err = run_remote_http(
+            &format!("http://{addr}"),
+            None,
+            Path::new("/tmp"),
+            "echo hi",
+            Duration::from_secs(10),
+        )
+        .await
+        .expect_err("over-cap remote body must be refused");
+        assert!(
+            err.to_string().contains("cap"),
+            "refusal must name the cap, got: {err}"
+        );
     }
 }

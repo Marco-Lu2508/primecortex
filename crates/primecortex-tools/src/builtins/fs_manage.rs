@@ -11,7 +11,7 @@
 //! restores a deletion or a move.
 
 use super::path::{
-    optional_bool, relative_display, required_string, resolve_confined, workspace_root,
+    optional_bool, relative_display, required_string, resolve_confined_no_git, workspace_root,
 };
 use crate::{Tool, ToolContext};
 use async_trait::async_trait;
@@ -23,23 +23,11 @@ use std::path::{Path, PathBuf};
 /// in addition to the resolver's escape checks. Returns the
 /// resolved absolute path and the canonical workspace root.
 fn confined_target(cwd: &str, arg: &str) -> Result<(PathBuf, PathBuf)> {
-    let full = resolve_confined(cwd, arg)?;
+    let full = resolve_confined_no_git(cwd, arg)?;
     let base = workspace_root(cwd)?;
     if full == base {
         return Err(PrimeCortexError::PermissionDenied(format!(
             "refusing to act on the workspace root itself: {arg}"
-        )));
-    }
-    let rel = full.strip_prefix(&base).unwrap_or(&full);
-    // Case-insensitive: on case-insensitive filesystems `.GIT`
-    // names the same directory as `.git` (F1 optional hardening).
-    if rel.components().any(|c| {
-        c.as_os_str()
-            .to_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case(".git"))
-    }) {
-        return Err(PrimeCortexError::PermissionDenied(format!(
-            "refusing path inside .git: {arg}"
         )));
     }
     Ok((full, base))

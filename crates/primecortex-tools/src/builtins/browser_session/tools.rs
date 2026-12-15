@@ -58,9 +58,25 @@ impl Tool for BrowserOpenTool {
         }
 
         // Seamless Human+Agent co-browsing: when no isolated custom session/profile is requested,
-        // ALWAYS attach to (or launch) the shared live browser ("shared") so the user watches the
-        // agent's human-like mouse glide live in the split-pane and shares persistent logins/cookies.
+        // attach to (or launch) the shared live browser ("shared") so the user watches the
+        // agent's human-like mouse glide live in the split-pane.
+        // TOOLS-4: this tool is approval-free, so it must never attach
+        // to a PERSISTENT shared session (the Web UI shape carrying
+        // the user's logins/cookies) — that attach is the persistent-
+        // profile risk `browser.open_profile` gates on approval for.
+        // An ephemeral shared session is fine to reuse.
         if explicit_session.is_none() || explicit_session.as_deref() == Some("shared") {
+            if let Ok(existing) = lookup_web_browser("shared") {
+                let sess = existing.lock().await;
+                if sess.ephemeral_dir.is_none() {
+                    return Err(PrimeCortexError::PermissionDenied(
+                        "browser.open is approval-free and refuses to attach to the persistent \
+                         shared browser session; use browser.open_profile (approval-gated) \
+                         for persistent logins"
+                            .into(),
+                    ));
+                }
+            }
             let res = web_browser_open_with(
                 "shared",
                 initial_url.as_deref(),
@@ -193,7 +209,8 @@ impl Tool for BrowserSnapshotTool {
                 via `browser.cua`. The result may include a `consent_banner` field listing \
                 detected cookie-banner buttons ({label, kind, ref}) to click via `browser.cua`. \
                 `PRIMECORTEX_BROWSER_CONSENT` controls detection: report (default, click \
-                nothing), reject (click only a reject-labelled button), or off (no detection)."
+                nothing), reject (click only a reject-labelled button), or off (no detection). \
+                Declares `mutates: true` because the reject policy can click (TOOLS-12)."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -205,7 +222,9 @@ impl Tool for BrowserSnapshotTool {
                 "additionalProperties": false
             }),
             requires_approval: false,
-            mutates: false,
+            // TOOLS-12: the reject consent policy can click, so this
+            // is not a pure read.
+            mutates: true,
         }
     }
 
@@ -218,7 +237,7 @@ impl Tool for BrowserSnapshotTool {
             .unwrap_or(8_000)
             .min(32_000);
 
-        let arc = get_owned_session(ctx, &key)?;
+        let arc = get_owned_session(ctx, &key).await?;
         let mut sess = arc.lock().await;
         // Consent policy runs before ref extraction so a RejectOnly
         // click cannot leave refs pointing at a vanished banner.

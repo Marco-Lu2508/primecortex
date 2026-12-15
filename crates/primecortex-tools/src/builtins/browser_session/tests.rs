@@ -1,3 +1,4 @@
+use super::session::{MAX_BROWSER_SESSIONS, reap_expired_browser_sessions};
 use super::*;
 
 #[test]
@@ -126,7 +127,17 @@ fn browser_screenshot_definition_is_read_only_session_tool() {
     let def = BrowserScreenshotTool.definition();
     assert_eq!(def.name, "browser.screenshot");
     assert!(!def.requires_approval);
-    assert!(!def.mutates);
+    // TOOLS-12: screenshot writes/truncates a workspace file, so it
+    // must declare mutates (checkpoint/ledger/parallel safety).
+    assert!(def.mutates, "screenshot writes a file and must mutate");
+}
+
+#[test]
+fn browser_snapshot_and_close_declare_mutation_honestly() {
+    // TOOLS-12: snapshot can click a consent-reject button and close
+    // kills a session; neither may claim to be a pure read.
+    assert!(BrowserSnapshotTool.definition().mutates);
+    assert!(BrowserCloseTool.definition().mutates);
 }
 
 /// Fake-CDP consent case: the scan-JS evaluate returns `candidates`
@@ -379,4 +390,168 @@ fn consent_report_dedupes_selects_reject_and_serializes() {
     assert_eq!(json["buttons"][1]["kind"], "reject");
     assert_eq!(json["buttons"][1]["ref"], "Reject all");
     assert!(json.get("action").is_none());
+}
+
+/// Minimal fake-CDP WebSocket server for session-ownership tests:
+/// answers evaluates with empty strings, AX tree with no nodes.
+async fn start_fake_cdp_for_ownership() -> std::net::SocketAddr {
+    use tokio::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                use futures::{SinkExt, StreamExt};
+                while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    let Ok(req) = serde_json::from_str::<serde_json::Value>(&txt) else {
+                        continue;
+                    };
+                    let Some(id) = req.get("id").and_then(|v| v.as_i64()) else {
+                        continue;
+                    };
+                    let result = match req.get("method").and_then(|v| v.as_str()) {
+                        Some("Runtime.evaluate") => {
+                            serde_json::json!({"result": {"type": "string", "value": ""}})
+                        }
+                        Some("Accessibility.getFullAXTree") => serde_json::json!({"nodes": []}),
+                        _ => serde_json::json!({}),
+                    };
+                    let _ = ws
+                        .send(Message::Text(
+                            serde_json::json!({"id": id, "result": result})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn get_owned_session_rejects_other_owner_and_silent_fallbacks() {
+    let _guard = fake_shared_lock().lock().await;
+    let addr = start_fake_cdp_for_ownership().await;
+    let ws_url = format!("ws://{addr}/devtools/page/fake");
+    plant_fake_session("victim-owner-session", &ws_url, None)
+        .await
+        .expect("plant victim");
+    plant_fake_session("shared", &ws_url, None)
+        .await
+        .expect("plant shared");
+
+    let attacker = ToolContext {
+        cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+        session_id: "attacker-session".into(),
+    };
+    // Exact key, wrong owner: never serve another session's browser.
+    let err = match get_owned_session(&attacker, "victim-owner-session").await {
+        Ok(_) => panic!("other owner's session must be refused"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, PrimeCortexError::PermissionDenied(_)),
+        "got: {err:?}"
+    );
+    // Missing own key: no silent fallback to "shared" anymore.
+    let err = match get_owned_session(&attacker, "attacker-session").await {
+        Ok(_) => panic!("missing session must not fall back to shared"),
+        Err(e) => e,
+    };
+    assert!(matches!(err, PrimeCortexError::NotFound(_)), "got: {err:?}");
+    // The owner herself still gets her session.
+    let owner_ctx = ToolContext {
+        cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+        session_id: "victim-owner-session".into(),
+    };
+    assert!(
+        get_owned_session(&owner_ctx, "victim-owner-session")
+            .await
+            .is_ok()
+    );
+
+    let _ = close_browser_session("victim-owner-session").await;
+    let _ = close_browser_session("shared").await;
+}
+
+#[tokio::test]
+async fn browser_open_refuses_persistent_shared_session() {
+    let _guard = fake_shared_lock().lock().await;
+    let addr = start_fake_cdp_for_ownership().await;
+    let ws_url = format!("ws://{addr}/devtools/page/fake");
+    // ephemeral_dir None plants a persistent-profile shared session
+    // (the Web UI shape carrying the user's logins).
+    plant_fake_session("shared", &ws_url, None)
+        .await
+        .expect("plant persistent shared");
+    let ctx = ToolContext {
+        cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+        session_id: "browser-test-open".into(),
+    };
+    let err = BrowserOpenTool
+        .run(&ctx, serde_json::json!({}))
+        .await
+        .expect_err("approval-free open must refuse a persistent shared attach");
+    assert!(
+        matches!(err, PrimeCortexError::PermissionDenied(_)),
+        "got: {err:?}"
+    );
+    assert!(
+        format!("{err}").contains("browser.open_profile"),
+        "refusal must name the approval-gated tool, got: {err}"
+    );
+    let _ = close_browser_session("shared").await;
+}
+
+#[tokio::test]
+async fn browser_session_cap_and_idle_ttl_are_enforced() {
+    let _guard = fake_shared_lock().lock().await;
+    let addr = start_fake_cdp_for_ownership().await;
+    let ws_url = format!("ws://{addr}/devtools/page/fake");
+
+    // TTL: backdated session is reaped (and its child stopped).
+    plant_fake_session("ttl-victim-session", &ws_url, None)
+        .await
+        .expect("plant ttl victim");
+    {
+        let arc = lookup_web_browser("ttl-victim-session").expect("lookup planted ttl victim");
+        arc.lock().await.last_used_ms = 0;
+    }
+    reap_expired_browser_sessions();
+    assert!(
+        lookup_web_browser("ttl-victim-session").is_err(),
+        "idle-expired session must be reaped"
+    );
+
+    // Cap: fill the table via the direct plant seam, then a capped
+    // insert of a fresh key must be refused.
+    for i in 0..MAX_BROWSER_SESSIONS {
+        plant_fake_session(&format!("cap-fill-{i}"), &ws_url, None)
+            .await
+            .expect("plant cap filler");
+    }
+    plant_fake_session("cap-overflow", &ws_url, None)
+        .await
+        .expect("plant overflow");
+    let overflow_arc = {
+        let mut table = sessions_table().lock().expect("table");
+        table.remove("cap-overflow").expect("overflow arc")
+    };
+    let err = match insert_browser_session("cap-overflow-new", overflow_arc) {
+        Ok(_) => panic!("insert beyond the session cap must be refused"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("limit"),
+        "cap refusal must name the limit, got: {err}"
+    );
+
+    for i in 0..MAX_BROWSER_SESSIONS {
+        let _ = close_browser_session(&format!("cap-fill-{i}")).await;
+    }
 }
