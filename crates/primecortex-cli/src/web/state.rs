@@ -364,6 +364,9 @@ pub struct PendingPairingCode {
     pub attempts: u8,
 }
 
+/// Max concurrent stateless (OpenAI-compat / A2A) turns (WEB-6).
+pub(crate) const STATELESS_TURN_LIMIT: usize = 4;
+
 /// Shared server state.
 pub struct WebState {
     /// Session store (list/load/create/delete + turn persistence).
@@ -450,6 +453,9 @@ pub struct WebState {
     pub(crate) proactive_ticker_started: std::sync::atomic::AtomicBool,
     /// Opt-in Web Auth manager (HttpOnly session cookies, PBKDF2 password, OIDC/SSO, trusted proxy).
     pub auth: Arc<auth::AuthManager>,
+    /// Concurrency bound for stateless turns (OpenAI-compat/A2A):
+    /// at most [`STATELESS_TURN_LIMIT`] run at once (WEB-6).
+    pub(crate) stateless_turn_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl WebState {
@@ -501,6 +507,9 @@ impl WebState {
             proactive: Arc::new(primecortex_orchestrate::ProactiveStore::in_memory()),
             proactive_ticker_started: std::sync::atomic::AtomicBool::new(false),
             auth: Arc::new(auth::AuthManager::disabled()),
+            stateless_turn_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                STATELESS_TURN_LIMIT,
+            )),
         }
     }
 

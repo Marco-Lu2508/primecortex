@@ -73,6 +73,11 @@ pub struct ApprovalHub {
     /// (`remember` answers): set from the web builder's data dir.
     /// `None` = remembered answers are plain one-time approvals.
     pub(crate) remember_dir: std::sync::Mutex<Option<std::path::PathBuf>>,
+    /// Approval wait bound in seconds (`0` = unbounded, the chat
+    /// surface default). Stateless surfaces (OpenAI-compat, A2A)
+    /// set a finite bound on their ephemeral hub so a gated tool
+    /// call can never park a turn forever (WEB-6).
+    pub(crate) wait_timeout_secs: std::sync::atomic::AtomicU64,
 }
 
 impl ApprovalHub {
@@ -86,6 +91,20 @@ impl ApprovalHub {
     pub fn set_mode(&self, mode: ApprovalMode) {
         self.mode
             .store(mode as u8, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Bound how long [`HubApprover::approve`] may park waiting
+    /// for an answer (`0` = unbounded; stateless surfaces only).
+    pub fn set_wait_timeout_secs(&self, secs: u64) {
+        self.wait_timeout_secs
+            .store(secs, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Drop a pending approval without answering it (timeout path).
+    pub(crate) fn remove_pending(&self, approval_id: &str) {
+        if let Ok(mut map) = self.pending.try_lock() {
+            map.remove(approval_id);
+        }
     }
 
     /// Register a pending approval for `session_id` and return its
@@ -201,12 +220,29 @@ impl AsyncApprover for HubApprover {
         let _ = self
             .events
             .send(TurnUiEvent::ApprovalRequested {
-                approval_id: id,
+                approval_id: id.clone(),
                 tool: tool.to_owned(),
                 arguments: arguments.clone(),
             })
             .await;
-        rx.await.unwrap_or(false)
+        // WEB-6: stateless surfaces bound the wait (their clients
+        // cannot answer approvals); the chat hub defaults to
+        // unbounded (`0`) and keeps its watchdog behaviour.
+        let wait_secs = self
+            .hub
+            .wait_timeout_secs
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if wait_secs > 0 {
+            match tokio::time::timeout(std::time::Duration::from_secs(wait_secs), rx).await {
+                Ok(r) => r.unwrap_or(false),
+                Err(_) => {
+                    self.hub.remove_pending(&id);
+                    false
+                }
+            }
+        } else {
+            rx.await.unwrap_or(false)
+        }
     }
 
     /// Save an exact-args rule for this call into the hub's
@@ -227,6 +263,35 @@ impl AsyncApprover for HubApprover {
             eprintln!("primecortex: WARN could not save always-allow rule for {tool}: {e}");
         }
     }
+}
+
+/// Approval wait bound for stateless surfaces in seconds
+/// (`PRIMECORTEX_WEB_APPROVAL_TIMEOUT_SECS`, default 60).
+pub(crate) fn stateless_approval_timeout_secs() -> u64 {
+    std::env::var("PRIMECORTEX_WEB_APPROVAL_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(60)
+}
+
+/// A per-request approval hub for stateless turns (WEB-6): same
+/// mode (and remember dir) as the shared chat hub, but approvals
+/// nobody can answer (OpenAI/A2A clients) time out and deny
+/// instead of parking the turn forever.
+pub(crate) fn ephemeral_approvals(state: &WebState) -> Arc<ApprovalHub> {
+    let hub = Arc::new(ApprovalHub::default());
+    hub.set_mode(state.approvals.mode());
+    let dir = state
+        .approvals
+        .remember_dir
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    if let Some(dir) = dir {
+        hub.set_remember_dir(dir);
+    }
+    hub.set_wait_timeout_secs(stateless_approval_timeout_secs());
+    hub
 }
 
 /// Token from `PRIMECORTEX_WEB_TOKEN` (empty = unset).
@@ -557,5 +622,29 @@ mod gate_tests {
         let set = PolicyRuleSet::load_default(Some(&base), None).expect("reload");
         assert_eq!(set.rules.len(), 1, "denied answer must not save");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// WEB-6: with a wait bound set (stateless surfaces), an
+    /// unanswered approval denies after the bound and clears its
+    /// pending entry instead of parking forever.
+    #[tokio::test]
+    async fn approver_wait_timeout_denies_and_clears_pending() {
+        let hub = Arc::new(ApprovalHub::default());
+        hub.set_wait_timeout_secs(1);
+        let (tx, _rx) = mpsc::channel::<TurnUiEvent>(8);
+        let approver = HubApprover {
+            hub: Arc::clone(&hub),
+            events: tx,
+        };
+        let started = std::time::Instant::now();
+        let approved = approver
+            .approve("sess-1", "shell.run", &serde_json::json!({"command": "ls"}))
+            .await;
+        assert!(!approved, "timed-out approval must deny");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(1),
+            "denial must come from the timeout, not instantly"
+        );
+        assert_eq!(hub.pending_count(), 0, "timed-out entry must be cleared");
     }
 }

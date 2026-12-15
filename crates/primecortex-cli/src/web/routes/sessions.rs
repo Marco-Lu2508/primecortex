@@ -101,6 +101,11 @@ pub(crate) async fn rename_session(
     if trimmed.is_empty() {
         return Err(err_json(StatusCode::BAD_REQUEST, "title must not be empty"));
     }
+    // WEB-5: serialize with a running turn — load+save under the
+    // per-session turn lock so a rename cannot overwrite the
+    // running turn's persisted history with a stale snapshot.
+    let lock = state.turn_lock(id).await;
+    let _guard = lock.lock().await;
     let (mut session, messages) = state.store.load(id).map_err(|e| store_err(&e))?;
     session.title = Some(trimmed);
     session.updated_at = chrono::Utc::now().timestamp();
@@ -118,6 +123,10 @@ pub(crate) async fn delete_session(
     AxPath(id): AxPath<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let id = parse_id(&id)?;
+    // WEB-5: serialize with a running turn so the next sink save
+    // cannot resurrect a just-deleted session.
+    let lock = state.turn_lock(id).await;
+    let _guard = lock.lock().await;
     state.store.delete(id).map_err(|e| store_err(&e))?;
     Ok(Json(serde_json::json!({"deleted": id.to_string()})))
 }
@@ -127,6 +136,10 @@ pub(crate) async fn fork_session(
     AxPath(id): AxPath<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let id = parse_id(&id)?;
+    // WEB-5: copy under the turn lock so the fork cannot snapshot
+    // a history mid-save from a running turn.
+    let lock = state.turn_lock(id).await;
+    let _guard = lock.lock().await;
     let (forked, _) = state.store.fork(id, None).map_err(|e| store_err(&e))?;
     Ok(Json(serde_json::json!({"session": session_json(&forked)})))
 }
@@ -136,6 +149,9 @@ pub(crate) async fn compact_session(
     AxPath(id): AxPath<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let id = parse_id(&id)?;
+    // WEB-5: load+compact+save under the turn lock.
+    let lock = state.turn_lock(id).await;
+    let _guard = lock.lock().await;
     let (session, history) = state.store.load(id).map_err(|e| store_err(&e))?;
     let before_messages = history.len();
     let before_tokens: usize = history
