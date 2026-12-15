@@ -1,9 +1,10 @@
 //! Database handle, shared state, and administrative operations.
 //!
-//! Lock order (never inverted): `admin` → file lock (`LOCK`) →
-//! `commit_serial` → `state` (RwLock) → `group` (Mutex). Readers take
-//! only `state` (and `group` inside catch-up). Group commit details live
-//! in `write`/`commit`; catch-up in `catch_up`; the read view in `read`.
+//! Lock order (never inverted): `admin` → `writer_gate` → file lock
+//! (`LOCK`) → `commit_serial` → `group` (Mutex) → `state` (RwLock).
+//! Readers take only `group` + `state` (inside catch-up). Group commit
+//! details live in `write`/`commit`; catch-up in `catch_up`; the read
+//! view in `read`.
 
 pub mod catch_up;
 pub mod commit;
@@ -51,6 +52,8 @@ pub struct PreparedFrame {
     pub generation: u64,
     /// Ops with pre-images.
     pub ops: Vec<FrameOp>,
+    /// Estimated encoded size (group cap accounting).
+    pub est: usize,
     /// Per-op payload locations from encoding.
     pub locs: Vec<OpLoc>,
     /// Segment name chosen at write time.
@@ -68,11 +71,13 @@ pub struct GroupInner {
     pub overlay: BTreeMap<(u64, Vec<u8>), (u64, Option<Vec<u8>>)>,
     /// Tables created by not-yet-applied frames: `(id, name, generation)`.
     pub new_tables: Vec<(u64, String, u64)>,
-    /// Next table id to allocate (monotonic, gaps allowed).
+    /// Next table id to allocate (monotonic, gaps allowed). Allocated
+    /// only while this process holds the file lock for a generation, so
+    /// ids cannot collide across processes.
     pub next_table_id: u64,
-    /// Next txid to assign (monotonic, gaps allowed after rollbacks).
-    pub next_txid: u64,
-    /// Encoded frames of the current generation, contiguously.
+    /// Estimated encoded bytes of queued frames (group size cap).
+    pub est_bytes: usize,
+    /// Reusable leader write buffer (encoded frames of one generation).
     pub buf: Vec<u8>,
     /// Reusable payload staging buffer for frame encoding.
     pub scratch: Vec<u8>,
@@ -82,6 +87,14 @@ pub struct GroupInner {
     pub generation: u64,
     /// A leader is currently writing/applying a taken generation.
     pub leader_active: bool,
+    /// A generator thread owns the current file-lock generation
+    /// (between writer-gate acquisition and loop end). Followers may
+    /// encode only while this is set.
+    pub generation_open: bool,
+    /// The generator has acquired the exclusive file lock. Followers
+    /// wait on the condvar until this is set, guaranteeing their
+    /// catch-up + closure run while no peer can commit.
+    pub file_held: bool,
 }
 
 /// Database state behind the `state` RwLock.
@@ -115,6 +128,12 @@ pub struct DbShared {
     pub commit_serial: Mutex<()>,
     /// Serializes admin operations (define/flush/backup).
     pub admin: Mutex<()>,
+    /// Held by the generator thread for a whole file-lock generation
+    /// (flock acquisition → encode → write → apply → unlock). Followers
+    /// never take it; they encode under the generator's flock instead.
+    pub writer_gate: Mutex<()>,
+    /// Signalled when `file_held` / generation flags change.
+    pub gen_cond: std::sync::Condvar,
     /// Sharded LRU value cache keyed by `ValueRef` identity.
     pub cache: ShardedCache,
     /// `LOCK` file handle for inter-process locking.
@@ -129,6 +148,12 @@ pub struct DbShared {
 #[derive(Clone)]
 pub struct Db {
     shared: Arc<DbShared>,
+}
+
+impl std::fmt::Debug for Db {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Db").field("dir", &self.shared.dir).finish()
+    }
 }
 
 /// Point-in-time counters returned by [`Db::stats`].
@@ -195,6 +220,10 @@ impl DbShared {
         self.admin.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(crate) fn lock_gate(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.writer_gate.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(crate) fn hook(&self) -> Option<&dyn IoHook> {
         self.options.io_hook.as_deref()
     }
@@ -229,12 +258,14 @@ impl Db {
                 overlay: BTreeMap::new(),
                 new_tables: Vec::new(),
                 next_table_id: outcome.state.next_table_id,
-                next_txid: outcome.state.last_txid + 1,
+                est_bytes: 0,
                 buf: Vec::new(),
                 scratch: Vec::new(),
                 frames: Vec::new(),
                 generation: 0,
                 leader_active: false,
+                generation_open: false,
+                file_held: false,
             }),
             state: RwLock::new(DbInner {
                 state: outcome.state,
@@ -246,6 +277,8 @@ impl Db {
             }),
             commit_serial: Mutex::new(()),
             admin: Mutex::new(()),
+            writer_gate: Mutex::new(()),
+            gen_cond: std::sync::Condvar::new(),
             cache: ShardedCache::new(options.cache_bytes),
             seg_readers: Mutex::new(HashMap::new()),
             repaired_bytes: outcome.repaired_bytes,
@@ -272,10 +305,11 @@ impl Db {
     /// durability point for `Durability::Normal` handles.
     pub fn flush(&self) -> Result<()> {
         let _admin = self.shared.lock_admin();
+        let _gate = self.shared.lock_gate();
         let _file_lock = ExclusiveLock::acquire(&self.shared.lock_file)?;
         let active = {
-            let mut inner = self.shared.lock_state_write();
             let mut group = self.shared.lock_group();
+            let mut inner = self.shared.lock_state_write();
             catch_up::catch_up_inner(&self.shared, &mut inner, &mut group)?;
             inner
                 .manifest
@@ -302,10 +336,11 @@ impl Db {
     pub fn backup_to(&self, target_dir: impl AsRef<Path>) -> Result<()> {
         let target = target_dir.as_ref();
         let _admin = self.shared.lock_admin();
+        let _gate = self.shared.lock_gate();
         let _shared_lock = SharedLock::acquire(&self.shared.lock_file)?;
         let (segments, snapshot) = {
-            let mut inner = self.shared.lock_state_write();
             let mut group = self.shared.lock_group();
+            let mut inner = self.shared.lock_state_write();
             catch_up::catch_up_inner(&self.shared, &mut inner, &mut group)?;
             (inner.manifest.segments.clone(), inner.manifest.snapshot.clone())
         };

@@ -237,20 +237,14 @@ impl<'a> ReadView<'a> {
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let mut out = Vec::new();
         if let Some(map) = self.inner.state.data.get(&tid) {
+            for (key, value_ref) in map.range(prefix.to_vec()..) {
+                if !key.starts_with(prefix) {
+                    break;
+                }
+                out.push((key.clone(), self.shared.materialize_ref(&self.inner.state, value_ref)?));
+            }
             if reverse {
-                for (key, value_ref) in map.range(prefix.to_vec()..).rev() {
-                    if !key.starts_with(prefix) {
-                        break;
-                    }
-                    out.push((key.clone(), self.shared.materialize_ref(&self.inner.state, value_ref)?));
-                }
-            } else {
-                for (key, value_ref) in map.range(prefix.to_vec()..) {
-                    if !key.starts_with(prefix) {
-                        break;
-                    }
-                    out.push((key.clone(), self.shared.materialize_ref(&self.inner.state, value_ref)?));
-                }
+                out.reverse();
             }
         }
         Ok(out)

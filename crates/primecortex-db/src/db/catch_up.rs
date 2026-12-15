@@ -21,8 +21,8 @@ impl DbShared {
         if !self.options.read_catch_up {
             return Ok(());
         }
-        let mut inner = self.lock_state_write();
         let mut group = self.lock_group();
+        let mut inner = self.lock_state_write();
         catch_up_inner(self, &mut inner, &mut group)
     }
 }
@@ -52,7 +52,7 @@ pub(crate) fn catch_up_inner(
     if disk_manifest.generation != inner.manifest.generation
         || !is_prefix(&inner.state.segments_names(), &disk_manifest.segments)
     {
-        if !group.buf.is_empty() || group.leader_active {
+        if !group.frames.is_empty() || group.leader_active {
             // A local generation is in flight; applying it on top of a
             // reloaded state would corrupt positions. Retry next time.
             return Ok(());
@@ -141,9 +141,6 @@ fn is_prefix(known: &[String], full: &[String]) -> bool {
 }
 
 fn sync_allocators(inner: &DbInner, group: &mut GroupInner) {
-    if group.next_txid <= inner.state.last_txid {
-        group.next_txid = inner.state.last_txid + 1;
-    }
     if group.next_table_id < inner.state.next_table_id {
         group.next_table_id = inner.state.next_table_id;
     }
@@ -205,7 +202,6 @@ fn reload(shared: &DbShared, inner: &mut DbInner, group: &mut GroupInner) -> Res
     group.overlay.clear();
     group.new_tables.clear();
     group.next_table_id = inner.state.next_table_id;
-    group.next_txid = inner.state.last_txid + 1;
 
     let defs: Vec<(String, crate::maintainer::TableDef)> = inner
         .table_defs

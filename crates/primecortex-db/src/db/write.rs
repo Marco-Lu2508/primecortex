@@ -1,19 +1,22 @@
 //! Write path: transaction closures encode frames into the current
 //! commit generation (see `commit` for group-commit leader duties).
 //!
-//! A writer runs its closure under the state write lock against the
-//! latest applied state plus the visible overlay of queued generations,
-//! appends its encoded frame contiguously, then either becomes leader
-//! (writing + syncing + applying the generation immediately — no delay
-//! for a lone writer) or waits on its completion channel while the
-//! leader commits the generation it belongs to.
+//! The first writer of a generation (the generator) takes the writer
+//! gate and the exclusive `LOCK` file lock, then runs its closure
+//! against the caught-up state. Followers wait until the generator
+//! holds the file lock, then run their closures against the latest
+//! state plus the visible overlay of queued frames — while the file
+//! lock is held, no peer process can commit, so read-modify-write is
+//! safe across processes. The generator leads the commit loop
+//! (write + sync + apply) sharing one sync across the generation.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc;
 
-use super::commit::{run_leader, take_current, Taken, GROUP_MAX_BYTES};
-use super::{validate_table_name, Db, DbShared, FrameOp, GroupInner};
-use crate::codec::frame::{encode_frame_into, Op};
+use super::commit::{abort_if_generator, run_leader, take_current};
+use super::{validate_table_name, Db, DbShared, FrameOp, GroupInner, PreparedFrame};
+use crate::codec::frame::Op;
+use crate::codec::varint::encoded_len;
 use crate::error::{Error, Result};
 use crate::maintainer::{Maintainer, TableDef};
 use crate::state::{State, SYSTEM_TABLE_ID};
@@ -43,7 +46,7 @@ impl<'a> Tx<'a> {
         self.state.table_id(table)
     }
 
-    /// Table id for `table` (public helper for read-modify-write code).
+    /// Table id for `table`, if known or created by this transaction.
     #[must_use]
     pub fn table_id(&self, table: &str) -> Option<u64> {
         self.resolve(table)
@@ -177,23 +180,29 @@ impl<'a> Tx<'a> {
     }
 }
 
-fn take_if_leader(group: &mut GroupInner) -> Option<Taken> {
-    if !group.leader_active && !group.buf.is_empty() {
-        group.leader_active = true;
-        Some(take_current(group))
-    } else {
-        None
+fn frame_estimate(ops: &[FrameOp]) -> usize {
+    let mut est = 12 + 8 + encoded_len(ops.len() as u64);
+    for fop in ops {
+        let op = &fop.op;
+        est += 1 + encoded_len(op.table_id) + encoded_len(op.key.len() as u64) + op.key.len();
+        if let Some(value) = &op.value {
+            est += encoded_len(value.len() as u64) + value.len();
+        }
     }
+    est
 }
 
 impl Db {
     /// Run a write transaction: `f` sees the latest state (after
     /// catch-up and queued generations) via [`Tx`]; on success its ops
-    /// commit as one frame in a commit generation. Read-modify-write is
-    /// safe across processes because the frame is written under the
-    /// exclusive file lock against the caught-up state. If `f` returns
-    /// an error, nothing is encoded. If the generation's write/sync
-    /// fails, the error is returned here (and to every queued writer).
+    /// commit as one frame in a commit generation. The closure runs
+    /// while this process holds the exclusive file lock (directly as
+    /// generator, or under the in-process generator's lock as a queued
+    /// follower), so read-modify-write is safe across processes. If `f`
+    /// returns an error, nothing of this transaction is encoded. If the
+    /// generation's write/sync fails, the error is returned here (and
+    /// to every queued writer). Closures must not call back into the
+    /// database.
     pub fn write<T, F>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&mut Tx<'_>) -> Result<T>,
@@ -201,105 +210,143 @@ impl Db {
         let shared = &self.shared;
         let (sender, receiver) =
             mpsc::channel::<std::result::Result<(), String>>();
-        let (value, taken) = {
-            let mut inner = shared.lock_state_write();
-            let mut group = shared.lock_group();
-            super::catch_up::catch_up_inner(shared, &mut inner, &mut group)?;
-            if group.next_txid <= inner.state.last_txid {
-                group.next_txid = inner.state.last_txid + 1;
+
+        // Phase A: become the generator (writer gate + file lock) or
+        // wait until the current generator holds the file lock.
+        let mut gate_guard: Option<std::sync::MutexGuard<'_, ()>> = None;
+        let mut group = shared.lock_group();
+        if group.generation_open {
+            while !group.file_held {
+                group = shared
+                    .gen_cond
+                    .wait(group)
+                    .unwrap_or_else(|e| e.into_inner());
             }
-            if group.next_table_id < inner.state.next_table_id {
-                group.next_table_id = inner.state.next_table_id;
+        } else {
+            group.generation_open = true;
+            drop(group);
+            let guard = shared.lock_gate();
+            if let Err(e) = shared.lock_file.lock() {
+                let mut g = shared.lock_group();
+                g.generation_open = false;
+                shared.gen_cond.notify_all();
+                drop(g);
+                drop(guard);
+                return Err(Error::Io(e));
             }
-            let txid = group.next_txid;
-            // Split-borrow the group for the Tx; take the pieces back
-            // after the closure drops the Tx.
-            let (result, own_overlay, pending_ops, new_tables) = {
-                let GroupInner {
-                    overlay,
-                    new_tables: group_new_tables,
-                    next_table_id,
-                    ..
-                } = &mut *group;
-                let mut tx = Tx {
-                    shared,
-                    state: &inner.state,
-                    group_overlay: overlay,
-                    group_new_tables,
-                    next_table_id,
-                    own_overlay: BTreeMap::new(),
-                    ops: Vec::new(),
-                    new_tables: Vec::new(),
-                };
-                let result = f(&mut tx);
-                let Tx {
-                    own_overlay,
-                    ops,
-                    new_tables,
-                    ..
-                } = tx;
-                (result, own_overlay, ops, new_tables)
+            let mut g = shared.lock_group();
+            g.file_held = true;
+            shared.gen_cond.notify_all();
+            gate_guard = Some(guard);
+            group = g;
+        }
+
+        // Phase B: catch up + closure + queue, all under group→state
+        // locks while the file lock is held for this process.
+        let mut inner = shared.lock_state_write();
+        macro_rules! abort {
+            ($e:expr) => {{
+                let taken =
+                    abort_if_generator(shared, &mut group, gate_guard.is_some());
+                drop(inner);
+                drop(group);
+                if let Some(taken) = taken {
+                    run_leader(self, taken);
+                }
+                drop(gate_guard);
+                return Err($e);
+            }};
+        }
+        if let Err(e) = super::catch_up::catch_up_inner(shared, &mut inner, &mut group) {
+            abort!(e)
+        }
+        if group.next_table_id < inner.state.next_table_id {
+            group.next_table_id = inner.state.next_table_id;
+        }
+        let generation = group.generation;
+        let (result, own_overlay, pending_ops, new_tables) = {
+            let GroupInner {
+                overlay,
+                new_tables: group_new_tables,
+                next_table_id,
+                ..
+            } = &mut *group;
+            let mut tx = Tx {
+                shared,
+                state: &inner.state,
+                group_overlay: overlay,
+                group_new_tables,
+                next_table_id,
+                own_overlay: BTreeMap::new(),
+                ops: Vec::new(),
+                new_tables: Vec::new(),
             };
-            let value = result?;
-            if pending_ops.is_empty() && new_tables.is_empty() {
-                (value, None)
-            } else {
-                // A full buffer is handed to the leader first; this
-                // frame then starts the next generation.
-                let mut taken = if !group.leader_active
-                    && group.buf.len() >= GROUP_MAX_BYTES
-                {
-                    take_if_leader(&mut group)
-                } else {
-                    None
-                };
-                let generation = group.generation;
-                let mut frame_ops: Vec<FrameOp> = new_tables
-                    .iter()
-                    .map(|(id, name)| FrameOp {
-                        op: Op::put(
-                            SYSTEM_TABLE_ID,
-                            name.as_bytes().to_vec(),
-                            id.to_le_bytes().to_vec(),
-                        ),
-                        old: None,
-                        removed: Vec::new(),
-                    })
-                    .collect();
-                frame_ops.extend(pending_ops);
-                let ops_only: Vec<Op> = frame_ops.iter().map(|f| f.op.clone()).collect();
-                let start = group.buf.len();
-                let locs = {
-                    let GroupInner { buf, scratch, .. } = &mut *group;
-                    encode_frame_into(buf, scratch, txid, &ops_only)?
-                };
-                group.next_txid += 1;
-                let len = group.buf.len() - start;
-                group.frames.push(super::PreparedFrame {
-                    start,
-                    len,
-                    txid,
-                    generation,
-                    ops: frame_ops,
-                    locs,
-                    seg_name: String::new(),
-                    frame_offset: 0,
-                    completed: Some(sender),
-                });
-                for (key, value) in own_overlay {
-                    group.overlay.insert(key, (generation, value));
-                }
-                for (id, name) in new_tables {
-                    group.new_tables.push((id, name, generation));
-                }
-                if taken.is_none() {
-                    taken = take_if_leader(&mut group);
-                }
-                (value, taken)
-            }
+            let result = f(&mut tx);
+            let Tx {
+                own_overlay,
+                ops,
+                new_tables,
+                ..
+            } = tx;
+            (result, own_overlay, ops, new_tables)
         };
+        let value = match result {
+            Ok(value) => value,
+            Err(e) => abort!(e),
+        };
+        let (taken, encoded) = if pending_ops.is_empty() && new_tables.is_empty() {
+            let taken = abort_if_generator(shared, &mut group, gate_guard.is_some());
+            (taken, false)
+        } else {
+            let mut frame_ops: Vec<FrameOp> = new_tables
+                .iter()
+                .map(|(id, name)| FrameOp {
+                    op: Op::put(
+                        SYSTEM_TABLE_ID,
+                        name.as_bytes().to_vec(),
+                        id.to_le_bytes().to_vec(),
+                    ),
+                    old: None,
+                    removed: Vec::new(),
+                })
+                .collect();
+            frame_ops.extend(pending_ops);
+            let est = frame_estimate(&frame_ops);
+            group.frames.push(PreparedFrame {
+                start: 0,
+                len: 0,
+                txid: 0,
+                generation,
+                est,
+                ops: frame_ops,
+                locs: Vec::new(),
+                seg_name: String::new(),
+                frame_offset: 0,
+                completed: Some(sender),
+            });
+            group.est_bytes += est;
+            for (key, value) in own_overlay {
+                group.overlay.insert(key, (generation, value));
+            }
+            for (id, name) in new_tables {
+                group.new_tables.push((id, name, generation));
+            }
+            let taken = if gate_guard.is_some() && !group.leader_active {
+                group.leader_active = true;
+                Some(take_current(&mut group))
+            } else {
+                None
+            };
+            (taken, true)
+        };
+        drop(inner);
+        drop(group);
         if let Some(taken) = taken {
             run_leader(self, taken);
+        }
+        drop(gate_guard);
+        if !encoded {
+            return Ok(value);
         }
         match receiver.recv() {
             Ok(Ok(())) => Ok(value),
@@ -320,8 +367,8 @@ impl Db {
         let name = def.name.clone();
         self.write(|tx| tx.ensure_table(&name).map(|_| ()))?;
         let shared = &self.shared;
-        let mut inner = shared.lock_state_write();
         let mut group = shared.lock_group();
+        let mut inner = shared.lock_state_write();
         super::catch_up::catch_up_inner(shared, &mut inner, &mut group)?;
         inner.index_maintainer.register_table(&def.name, &def.indexes);
         if let Some(tid) = inner.state.table_id(&def.name) {
@@ -340,12 +387,12 @@ impl Db {
     pub fn add_maintainer(
         &self,
         table: &str,
-        maintainer: std::sync::Arc<dyn crate::maintainer::Maintainer>,
+        maintainer: std::sync::Arc<dyn Maintainer>,
     ) -> Result<()> {
         validate_table_name(table)?;
         let shared = &self.shared;
-        let mut inner = shared.lock_state_write();
         let mut group = shared.lock_group();
+        let mut inner = shared.lock_state_write();
         super::catch_up::catch_up_inner(shared, &mut inner, &mut group)?;
         let entries = match inner.state.table_id(table) {
             Some(tid) => shared.table_entries(&inner.state, tid)?,
