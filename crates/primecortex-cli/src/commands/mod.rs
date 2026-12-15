@@ -37,10 +37,20 @@ use primecortex_types::{
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub mod auth;
+pub mod doctor;
+pub mod gateways;
 pub mod repl;
 pub mod run;
+pub mod sessions;
 pub mod tui;
+pub mod web;
 
+pub(crate) use auth::*;
+pub(crate) use doctor::*;
+pub(crate) use gateways::*;
 pub(crate) use repl::*;
 pub(crate) use run::*;
+pub(crate) use sessions::*;
 pub(crate) use tui::*;
+pub(crate) use web::*;
