@@ -69,16 +69,28 @@ impl TeamStore {
     pub fn open(data_dir: &Path) -> Result<Self> {
         let path = data_dir.join(TEAMS_FILE_NAME);
         let mut map = BTreeMap::new();
-        if path.exists() {
-            let raw = std::fs::read_to_string(&path)
-                .map_err(|e| PrimeCortexError::Storage(format!("read {}: {e}", path.display())))?;
-            if !raw.trim().is_empty() {
-                let list: Vec<BotTeam> = serde_json::from_str(&raw).map_err(|e| {
-                    PrimeCortexError::InvalidInput(format!("parse {}: {e}", path.display()))
-                })?;
-                for t in list {
-                    map.insert(t.name.clone(), t);
+        // Legacy tolerance kept: an empty/whitespace-only file reads
+        // as an empty store. Anything else goes through the shared
+        // fail-closed loader; parse errors keep this store's
+        // historical `InvalidInput` variant (same message text).
+        let empty_file = path.is_file()
+            && std::fs::read_to_string(&path)
+                .map(|raw| raw.trim().is_empty())
+                .unwrap_or(false);
+        if !empty_file {
+            let loaded = crate::store_json::load_json_file::<Vec<BotTeam>>(&path).map_err(|e| {
+                match e {
+                    // Only parse failures keep the historical
+                    // `InvalidInput` variant; read failures stay
+                    // `Storage`, as before.
+                    PrimeCortexError::Storage(msg) if msg.starts_with("parse ") => {
+                        PrimeCortexError::InvalidInput(msg)
+                    }
+                    other => other,
                 }
+            })?;
+            for t in loaded.unwrap_or_default() {
+                map.insert(t.name.clone(), t);
             }
         }
         Ok(Self {
@@ -147,17 +159,8 @@ impl TeamStore {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                PrimeCortexError::Storage(format!("mkdir {}: {e}", parent.display()))
-            })?;
-        }
         let list: Vec<&BotTeam> = map.values().collect();
-        let json = serde_json::to_string_pretty(&list)
-            .map_err(|e| PrimeCortexError::Storage(format!("serialize teams: {e}")))?;
-        std::fs::write(path, json)
-            .map_err(|e| PrimeCortexError::Storage(format!("write {}: {e}", path.display())))?;
-        Ok(())
+        crate::store_json::save_json_file_atomic(path, &list)
     }
 }
 
@@ -295,5 +298,53 @@ mod tests {
         assert_eq!(out.member_outcomes.len(), 2);
         assert!(out.member_outcomes.iter().all(|o| o.status.is_ok()));
         assert_eq!(out.synthesis, "member/coordinator report");
+    }
+
+    fn golden_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("pc-t14-teams-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    #[test]
+    fn golden_teams_file_loads_identically() {
+        // Byte shape emitted by the pre-consolidation writer
+        // (`to_string_pretty` of the name-sorted team vec).
+        let dir = golden_dir();
+        let golden = "[\n  {\n    \"name\": \"golden-team\",\n    \"description\": \"Golden fixture team\",\n    \"members\": [\n      {\n        \"name\": \"sec\",\n        \"role\": \"Security reviewer\",\n        \"system_prompt\": \"Check auth.\"\n      }\n    ],\n    \"coordinator_prompt\": \"Merge reports.\",\n    \"created_at\": 1700000000\n  }\n]";
+        std::fs::write(dir.join("teams.json"), golden).expect("write golden");
+        let store = TeamStore::open(&dir).expect("open golden");
+        let team = store
+            .get("golden-team")
+            .expect("get golden")
+            .expect("present");
+        assert_eq!(team.description, "Golden fixture team");
+        assert_eq!(team.members.len(), 1);
+        assert_eq!(team.members[0].role, "Security reviewer");
+        assert_eq!(team.coordinator_prompt, "Merge reports.");
+        assert_eq!(team.created_at, 1_700_000_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_teams_file_fails_closed_and_empty_file_stays_empty() {
+        let dir = golden_dir();
+        let path = dir.join("teams.json");
+        std::fs::write(&path, "{not json").expect("write corrupt");
+        let err = TeamStore::open(&dir).expect_err("corrupt must fail");
+        assert!(
+            matches!(err, PrimeCortexError::InvalidInput(_)),
+            "teams parse errors keep the historical variant, got: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read back"),
+            "{not json",
+            "failed open must never overwrite the corrupt file"
+        );
+        // Legacy tolerance: whitespace-only file = empty store.
+        std::fs::write(&path, "  \n").expect("write empty");
+        let store = TeamStore::open(&dir).expect("open empty");
+        assert!(store.list().expect("list").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

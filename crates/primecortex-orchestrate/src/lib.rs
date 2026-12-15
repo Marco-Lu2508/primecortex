@@ -56,6 +56,7 @@ pub mod rlm_bridge;
 pub mod routines;
 pub mod schedule;
 pub mod schedule_tool;
+pub(crate) mod store_json;
 pub mod teams;
 pub mod wave;
 

@@ -57,14 +57,8 @@ impl AssistantStore {
     /// Load (or create) the store file at `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let assistants = if path.is_file() {
-            let text = std::fs::read_to_string(&path)
-                .map_err(|e| PrimeCortexError::Storage(format!("read {}: {e}", path.display())))?;
-            serde_json::from_str(&text)
-                .map_err(|e| PrimeCortexError::Storage(format!("parse {}: {e}", path.display())))?
-        } else {
-            Vec::new()
-        };
+        let assistants =
+            crate::store_json::load_json_file::<Vec<PersonalAssistant>>(&path)?.unwrap_or_default();
         Ok(Self {
             path,
             cache: Mutex::new(assistants),
@@ -136,18 +130,8 @@ impl AssistantStore {
         if self.path.as_os_str() == ":memory:" {
             return Ok(());
         }
-        if let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                PrimeCortexError::Storage(format!("create {}: {e}", parent.display()))
-            })?;
-        }
         let snapshot = self.cache.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let text = serde_json::to_string_pretty(&snapshot)
-            .map_err(|e| PrimeCortexError::Storage(format!("serialize assistants: {e}")))?;
-        std::fs::write(&self.path, text)
-            .map_err(|e| PrimeCortexError::Storage(format!("write {}: {e}", self.path.display())))
+        crate::store_json::save_json_file_atomic(&self.path, &snapshot)
     }
 }
 
@@ -214,6 +198,49 @@ mod tests {
             }),
             Err(PrimeCortexError::InvalidInput(_))
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn golden_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("pc-t14-assistants-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    #[test]
+    fn golden_assistants_file_loads_identically() {
+        // Written in the byte shape the pre-consolidation writer
+        // emitted (`to_string_pretty` of the record vec): loading
+        // must yield the same records before and after the move to
+        // the shared store helper.
+        let dir = golden_dir();
+        let golden = "[\n  {\n    \"name\": \"golden-reviewer\",\n    \"agent_id\": \"primecortex\",\n    \"options\": {\n      \"reasoning\": \"high\"\n    },\n    \"standing_instructions\": \"Be terse.\"\n  }\n]";
+        std::fs::write(dir.join("assistants.json"), golden).expect("write golden");
+        let store = AssistantStore::open(dir.join("assistants.json")).expect("open golden");
+        let all = store.list();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].name, "golden-reviewer");
+        assert_eq!(all[0].agent_id, "primecortex");
+        assert_eq!(all[0].options["reasoning"], "high");
+        assert_eq!(all[0].standing_instructions, "Be terse.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_assistants_file_fails_closed_without_overwrite() {
+        let dir = golden_dir();
+        let path = dir.join("assistants.json");
+        std::fs::write(&path, "{not json").expect("write corrupt");
+        let err = match AssistantStore::open(&path) {
+            Ok(_) => panic!("corrupt store must fail to open"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, PrimeCortexError::Storage(_)), "got: {err:?}");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read back"),
+            "{not json",
+            "failed open must never overwrite the corrupt file with an empty store"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
