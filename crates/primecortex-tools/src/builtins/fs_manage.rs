@@ -31,7 +31,13 @@ fn confined_target(cwd: &str, arg: &str) -> Result<(PathBuf, PathBuf)> {
         )));
     }
     let rel = full.strip_prefix(&base).unwrap_or(&full);
-    if rel.components().any(|c| c.as_os_str() == ".git") {
+    // Case-insensitive: on case-insensitive filesystems `.GIT`
+    // names the same directory as `.git` (F1 optional hardening).
+    if rel.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(".git"))
+    }) {
         return Err(PrimeCortexError::PermissionDenied(format!(
             "refusing path inside .git: {arg}"
         )));

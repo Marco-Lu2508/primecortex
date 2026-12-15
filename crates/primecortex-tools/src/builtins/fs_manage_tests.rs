@@ -88,6 +88,41 @@ async fn delete_refuses_escapes_root_and_git() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn delete_refuses_case_variant_git_dirs() {
+    // On case-insensitive filesystems `.GIT`/`Git` name the same
+    // directory as `.git`; the refusal must not depend on case.
+    let dir = temp_cwd("gitcase");
+    std::fs::create_dir_all(dir.join(".GIT")).expect("upper git dir");
+    std::fs::write(dir.join(".GIT/config"), "x").expect("upper config");
+    std::fs::create_dir_all(dir.join(".Git")).expect("mixed git dir");
+    std::fs::write(dir.join(".Git/HEAD"), "x").expect("mixed head");
+    let del = FsDeleteTool;
+    for bad in [".GIT", ".GIT/config", ".Git/HEAD"] {
+        let err = del
+            .run(&ctx(&dir), serde_json::json!({"path": bad}))
+            .await
+            .expect_err("case-variant .git must be refused");
+        assert!(
+            matches!(err, PrimeCortexError::PermissionDenied(_)),
+            "{bad}: {err:?}"
+        );
+    }
+    std::fs::write(dir.join("a.txt"), "a").expect("seed");
+    let mv = FsMoveTool;
+    let err = mv
+        .run(
+            &ctx(&dir),
+            serde_json::json!({"from": "a.txt", "to": ".GIT/moved.txt"}),
+        )
+        .await
+        .expect_err("move into .GIT must be refused");
+    assert!(matches!(err, PrimeCortexError::PermissionDenied(_)));
+    assert!(dir.join(".GIT/config").exists() || dir.join(".Git/HEAD").exists());
+    assert!(dir.join("a.txt").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn delete_and_move_refuse_symlink_escape() {
