@@ -51,7 +51,14 @@ fn base_cmd() -> Command {
     for var in AMBIENT_ENV {
         cmd.env_remove(var);
     }
-    cmd.env_remove("XDG_DATA_HOME");
+    // Commands without `--data-dir` must not fall back to
+    // `<cwd>/primecortex-data` inside the crate: give every spawn a
+    // private cwd and default data dir under the temp dir.
+    let sandbox = std::env::temp_dir().join(format!("pc-cli-parser-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&sandbox);
+    cmd.env("PRIMECORTEX_DATA_DIR", sandbox.join("data"))
+        .env("XDG_DATA_HOME", sandbox.join("xdg"))
+        .current_dir(&sandbox);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
