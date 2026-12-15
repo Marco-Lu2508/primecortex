@@ -228,6 +228,12 @@ fn cache_enabled_from(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
 }
 
+/// Debug marker for a secret-bearing string field: the secret
+/// itself is never printed, an empty value stays visibly empty.
+pub(crate) fn redacted_debug(value: &str) -> &str {
+    if value.is_empty() { "" } else { "<redacted>" }
+}
+
 /// Aggregated token usage across one or more turns.
 ///
 /// Providers report usage per turn on [`ProviderEvent::Done`]; callers fold
