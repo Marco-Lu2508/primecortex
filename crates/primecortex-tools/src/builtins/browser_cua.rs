@@ -20,9 +20,9 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use super::browser_session::{
-    BrowserSession, detect_captcha_challenge, eval_in_oopif_target, eval_string,
-    find_iframe_viewport_offset, human_click_opts, human_drag, human_move_mouse, human_scroll_at,
-    human_type, lookup_web_browser, try_dismiss_consent_banner, web_browser_close_tab,
+    BrowserSession, attach_refs_by_name, detect_captcha_challenge, eval_in_oopif_target,
+    eval_string, find_iframe_viewport_offset, handle_consent_banner, human_click_opts, human_drag,
+    human_move_mouse, human_scroll_at, human_type, lookup_web_browser, web_browser_close_tab,
     web_browser_new_tab, web_browser_open, web_browser_switch_tab, web_browser_tabs,
 };
 
@@ -1137,7 +1137,11 @@ impl Tool for BrowserCuaTool {
                 NEVER use `shell.run` to inspect browser screenshots.\n\
                 - **STAY IN THE UI:** Complete interactive tasks, forms, and workflows directly via `browser.cua` \
                 without trying to reverse-engineer internal site APIs with `browser.eval`, and keep commentary minimal.\n\
-                - **CONFIRMATION POLICY:** Cookie/GDPR consent popups require NO confirmation (auto-dismissed). \
+                - **CONFIRMATION POLICY:** Cookie/GDPR consent banners are never auto-accepted: \
+                results may carry a `consent_banner` field ({detected, buttons:[{label, kind, ref}], action?}) \
+                so you can click a button through the normal click flow. \
+                `PRIMECORTEX_BROWSER_CONSENT` selects report (default, click nothing), reject \
+                (click only a reject-labelled button), or off (no detection). \
                 Clicks/submits whose target label matches submit/pay/delete/send/publish/grant return \
                 `needs_confirmation` WITHOUT executing and halt the batch (later actions `not_executed`). \
                 For passwords/2FA/payments/security warnings/CAPTCHAs call `mark_handoff`."
@@ -1259,9 +1263,9 @@ impl Tool for BrowserCuaTool {
                         let active_id = sess.active_target_id.clone();
                         sess.agent_created_tabs.insert(active_id);
                     }
-                    let dismissed = try_dismiss_consent_banner(&mut sess).await;
+                    let consent = handle_consent_banner(&mut sess).await;
                     tabs_output = Some(serde_json::to_value(&tabs).unwrap_or_default());
-                    action_log.push(serde_json::json!({"type": "new_tab", "url": url, "dismissed_consent": dismissed}));
+                    action_log.push(serde_json::json!({"type": "new_tab", "url": url, "consent_banner": consent.as_ref().map(|r| r.to_json())}));
                     return Ok(());
                 }
                 "cleanup_temp_tabs" => {
@@ -1342,12 +1346,12 @@ impl Tool for BrowserCuaTool {
                         if !same_url {
                             tokio::time::sleep(Duration::from_millis(1350)).await;
                         }
-                        let dismissed = try_dismiss_consent_banner(&mut sess).await;
+                        let consent = handle_consent_banner(&mut sess).await;
                         action_log.push(serde_json::json!({
                             "type": kind,
                             "url": u,
                             "already_on_url": same_url,
-                            "dismissed_consent": dismissed
+                            "consent_banner": consent.as_ref().map(|r| r.to_json())
                         }));
                     } else {
                         action_log.push(serde_json::json!({"type": kind, "ok": true}));
@@ -1880,9 +1884,18 @@ impl Tool for BrowserCuaTool {
                         .push(serde_json::json!({"type": "youtube_transcript", "chars": chars}));
                 }
                 "dismiss_cookies" => {
-                    let clicked = try_dismiss_consent_banner(&mut sess).await;
-                    action_log
-                        .push(serde_json::json!({"type": "dismiss_cookies", "clicked": clicked}));
+                    // Explicit request, still policy-bound: Report
+                    // clicks nothing, RejectOnly clicks one reject
+                    // button, accept is never clicked.
+                    let consent = handle_consent_banner(&mut sess).await;
+                    let clicked = consent
+                        .as_ref()
+                        .and_then(|r| r.clicked_label.clone());
+                    action_log.push(serde_json::json!({
+                        "type": "dismiss_cookies",
+                        "clicked": clicked,
+                        "consent_banner": consent.as_ref().map(|r| r.to_json())
+                    }));
                 }
                 "console_logs" => {
                     let clear = action_field(act, "clear")
@@ -2083,6 +2096,16 @@ impl Tool for BrowserCuaTool {
         // Capture fresh Accessibility Tree + compact diff automatically after the batch!
         let arc = lookup_web_browser("shared")?;
         let mut sess = arc.lock().await;
+        // Consent observation (before the snapshot so refs attach to
+        // the fresh tree). A banner rejected earlier in this batch is
+        // gone by now; keep its stored report in that case.
+        let mut consent_report = handle_consent_banner(&mut sess).await;
+        if consent_report.is_none()
+            && let Some(stored) = &sess.last_consent_banner
+            && stored.action.as_deref() == Some("rejected")
+        {
+            consent_report = Some(stored.clone());
+        }
         let snapshot = build_ax_snapshot(&mut sess, 180).await;
         let state_text = strip_control_chars(&diff_ax_snapshots(
             sess.last_ax_snapshot.as_ref(),
@@ -2141,6 +2164,15 @@ impl Tool for BrowserCuaTool {
         let url = snapshot.url.clone();
         let title = snapshot.title.clone();
         let node_count = snapshot.nodes.len();
+        if let Some(report) = &mut consent_report {
+            let cands: Vec<(String, String)> = snapshot
+                .nodes
+                .iter()
+                .map(|n| (n.name.clone(), n.id.to_string()))
+                .collect();
+            attach_refs_by_name(report, &cands);
+            sess.last_consent_banner = Some(report.clone());
+        }
         sess.last_ax_snapshot = Some(snapshot);
 
         // Surface up to 5 new severe console/JS-exception/HTTP-5xx errors since the last step.
@@ -2177,6 +2209,9 @@ impl Tool for BrowserCuaTool {
         if let Some(ref lbl) = needs_confirmation_label {
             result["needs_confirmation"] = serde_json::json!(true);
             result["needs_confirmation_label"] = serde_json::json!(lbl);
+        }
+        if let Some(ref report) = consent_report {
+            result["consent_banner"] = report.to_json();
         }
         if let Some(ref msg) = hard_error {
             result["error"] = serde_json::json!(msg);
@@ -2365,6 +2400,9 @@ mod tests {
         use tokio::net::TcpListener;
         use tokio_tungstenite::tungstenite::Message;
 
+        let _guard = crate::builtins::browser_session::fake_shared_lock()
+            .lock()
+            .await;
         // Fake CDP server: answers every call (empty result, empty AX
         // tree, empty-string evaluates) so the batch can run headless.
         let listener = TcpListener::bind("127.0.0.1:0")

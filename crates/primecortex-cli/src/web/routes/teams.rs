@@ -157,10 +157,10 @@ pub(crate) async fn team_knowledge_post_handler(
         if item.node_id != my_node {
             let _ = state.inbox.push(
                 format!("[Team · {}] {}", item.author, item.title),
-                item.body.chars().take(240).collect::<String>(),
+                item.body.clone(),
                 "info",
                 "team",
-                Some(format!("Zeige Details zur Team-Notiz '{}'", item.title)),
+                Some(format!("Show team note details '{}'", item.title)),
                 None,
             );
         }

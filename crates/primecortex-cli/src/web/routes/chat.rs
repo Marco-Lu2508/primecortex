@@ -237,7 +237,7 @@ pub(crate) async fn chat(
         match result {
             Ok(outcome) => {
                 let stop_reason = outcome.stop_reason().to_owned();
-                let summary: String = outcome.text.chars().take(240).collect();
+                let summary = primecortex_types::truncate_preview(&outcome.text, 240);
                 let detached = live_done.receiver_count() == 0;
                 let long_run = started.elapsed() >= Duration::from_secs(20);
                 let _ = tx

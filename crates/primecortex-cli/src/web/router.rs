@@ -319,10 +319,10 @@ pub async fn serve(state: Arc<WebState>, addr: SocketAddr) -> Result<(), String>
                         if item.node_id != st.node_id {
                             let _ = inbox_bg.push(
                                 format!("[Team · {}] {}", item.author, item.title),
-                                item.body.chars().take(240).collect::<String>(),
+                                item.body.clone(),
                                 "info",
                                 "team",
-                                Some(format!("Zeige Team-Update '{}'", item.title)),
+                                Some(format!("Show team update '{}'", item.title)),
                                 None,
                             );
                         }
