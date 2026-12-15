@@ -1337,6 +1337,33 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    /// Read one whole HTTP request (head plus `Content-Length` body).
+    /// A single `read` is not enough: clients may write the head and
+    /// the body separately, and under load the mock then saw only the
+    /// head (the DCR test asserted on a body field and flaked).
+    async fn read_http_request(sock: &mut tokio::net::TcpStream) -> String {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                let body_len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if buf.len() >= pos + 4 + body_len {
+                    return String::from_utf8_lossy(&buf).into_owned();
+                }
+            }
+            let n = sock.read(&mut chunk).await.expect("mock read");
+            if n == 0 {
+                return String::from_utf8_lossy(&buf).into_owned();
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+
     #[test]
     fn pkce_s256_matches_rfc7636_test_vector() {
         // RFC 7636 Appendix B exact test vector
@@ -1402,9 +1429,7 @@ mod tests {
         let server = tokio::spawn(async move {
             for i in 0..2 {
                 let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let req = read_http_request(&mut sock).await;
                 let body = if i == 0 {
                     assert!(req.contains("grant_type=authorization_code"));
                     assert!(req.contains("code_verifier="));
@@ -1415,7 +1440,7 @@ mod tests {
                     r#"{"access_token":"tok_refreshed_999","expires_in":3600}"#
                 };
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
@@ -1476,7 +1501,7 @@ mod tests {
 
     #[tokio::test]
     async fn dcr_discovers_metadata_registers_client_and_saves_0600() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
@@ -1485,9 +1510,7 @@ mod tests {
         let server = tokio::spawn(async move {
             for _ in 0..3 {
                 let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let req = read_http_request(&mut sock).await;
                 let body = if req.contains("oauth-protected-resource") {
                     format!(r#"{{"authorization_servers":["{base_srv}"]}}"#)
                 } else if req.contains("oauth-authorization-server") {
@@ -1500,7 +1523,7 @@ mod tests {
                         .to_owned()
                 };
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
