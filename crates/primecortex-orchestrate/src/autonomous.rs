@@ -166,7 +166,8 @@ pub const DEFAULT_GATE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Run `goals` as successive turns of one conversation under `budget`,
 /// then (only on clean completion) the optional quality `gate_command`
-/// in `cwd` (`sh -c`; exit 0 = passed).
+/// in `cwd` (`sh -c`; exit 0 = passed). The gate is bounded by the
+/// *remaining* time budget (CLI-13), never by the fixed default alone.
 pub async fn run_autonomous(
     agent: &Agent,
     history: &mut Vec<Message>,
@@ -295,14 +296,36 @@ pub async fn run_autonomous(
         }
     }
 
-    let elapsed = start.elapsed();
+    // CLI-13: the gate is bounded by the caller's remaining time
+    // budget, not only by the fixed 600 s default. No remaining time
+    // means the budget stop fires here instead of the gate running
+    // past the stated `--max-seconds`.
     let gate = if matches!(stop, AutonomousStop::Completed)
         && let Some(command) = gate_command
     {
-        run_gate(&command, &ctx.cwd, DEFAULT_GATE_TIMEOUT).await
+        let remaining = budget
+            .max_duration
+            .map(|max| max.saturating_sub(start.elapsed()));
+        if remaining == Some(Duration::ZERO) {
+            stop = AutonomousStop::BudgetExhausted {
+                dimension: "time",
+                detail: format!(
+                    "time budget {}s exhausted before the quality gate could run",
+                    budget.max_duration.map_or(0, |max| max.as_secs())
+                ),
+            };
+            GateOutcome::NotConfigured
+        } else {
+            let timeout =
+                remaining.map_or(DEFAULT_GATE_TIMEOUT, |left| left.min(DEFAULT_GATE_TIMEOUT));
+            run_gate(&command, &ctx.cwd, timeout).await
+        }
     } else {
         GateOutcome::NotConfigured
     };
+    // Elapsed is measured after the gate so it covers the whole run
+    // (previously it stopped at the last turn, hiding gate time).
+    let elapsed = start.elapsed();
 
     AutonomousOutcome {
         stop,
@@ -525,6 +548,41 @@ mod tests {
         // Completion without a passing gate is still just "completed":
         // the gate verdict stays separate and honest.
         assert!(failed.completed());
+    }
+
+    /// CLI-13: the quality gate is bounded by the caller's remaining
+    /// `--max-seconds` budget, not only by the fixed 600 s default.
+    /// A 1 s budget with a `sleep 10` gate must finish near the budget
+    /// (gate timed out), never sail past it to a pass.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gate_is_bounded_by_remaining_time_budget() {
+        let agent = fake_agent();
+        let mut history = Vec::new();
+        let out = run_autonomous(
+            &agent,
+            &mut history,
+            vec!["go".into()],
+            &ctx(),
+            AutonomousBudget {
+                max_turns: None,
+                max_tokens: None,
+                max_duration: Some(Duration::from_secs(1)),
+            },
+            Some("sleep 10; echo late".into()),
+        )
+        .await;
+        assert!(
+            out.elapsed < Duration::from_secs(3),
+            "gate must not exceed the remaining budget (elapsed {:?}, gate {:?})",
+            out.elapsed,
+            out.gate
+        );
+        assert!(
+            !matches!(out.gate, GateOutcome::Passed { .. }),
+            "an over-budget gate can never pass: {:?}",
+            out.gate
+        );
     }
 
     /// Provider reporting a fixed token usage per turn.
