@@ -6,6 +6,7 @@
 //! a single reject-labelled button, and only in `RejectOnly` mode.
 //! Accept/agree/allow buttons are never clicked automatically in any
 //! mode.
+use super::consent_labels::{ACCEPT_LABELS, REJECT_LABELS, SETTINGS_LABELS};
 use super::*;
 
 /// How aggressively the browser harness may act on a consent banner,
@@ -249,110 +250,3 @@ fn label_matches(norm: &str, entries: &[&str]) -> bool {
                 .is_some_and(|rest| rest.starts_with(' ') || rest.starts_with('-'))
     })
 }
-
-/// Reject / necessary-only labels (multilingual). These are checked
-/// first so reject phrases containing "accept" still classify reject.
-const REJECT_LABELS: &[&str] = &[
-    "continue without accepting",
-    "without accepting",
-    "accept necessary only",
-    "accept only necessary",
-    "reject all",
-    "reject",
-    "decline all",
-    "decline",
-    "deny all",
-    "deny",
-    "only necessary",
-    "necessary only",
-    "necessary cookies only",
-    "only essential",
-    "essential only",
-    "essential cookies only",
-    "use necessary only",
-    "no thanks",
-    "alle ablehnen",
-    "ablehnen",
-    "nur notwendige",
-    "nur essenzielle",
-    "nur erforderliche",
-    "nur notwendige cookies",
-    "nur essenzielle cookies",
-    "refuser",
-    "tout refuser",
-    "refuser tous les cookies",
-    "rechazar",
-    "rechazar todo",
-    "solo necesarias",
-    "rifiuta",
-    "rifiuta tutto",
-    "solo necessari",
-    "solo essenziali",
-    "weigeren",
-    "alles weigeren",
-    "alle weigeren",
-    "afwijzen",
-    "alles afwijzen",
-    "alle afwijzen",
-    "alleen noodzakelijk",
-    "alleen essentieel",
-];
-
-/// Accept/agree labels — classification only; never a click target.
-const ACCEPT_LABELS: &[&str] = &[
-    "accept all",
-    "accept all cookies",
-    "accept cookies",
-    "accept",
-    "agree",
-    "i agree",
-    "allow all",
-    "allow all cookies",
-    "allow",
-    "zustimmen",
-    "alle akzeptieren",
-    "akzeptieren und weiter",
-    "akzeptieren & weiter",
-    "alles akzeptieren",
-    "alle cookies akzeptieren",
-    "akzeptieren",
-    "einverstanden",
-    "alle zulassen",
-    "ok verstanden",
-    "verstanden",
-    "accepter tout",
-    "accepter",
-    "aceptar todo",
-    "aceptar",
-    "accetta tutto",
-    "accetta",
-    "accepteren",
-    "alles accepteren",
-    "alle accepteren",
-];
-
-/// Settings/preferences labels — classification only.
-const SETTINGS_LABELS: &[&str] = &[
-    "settings",
-    "cookie settings",
-    "manage preferences",
-    "manage cookie preferences",
-    "preferences",
-    "customize",
-    "customise",
-    "configure",
-    "configuration",
-    "einstellungen",
-    "cookie einstellungen",
-    "datenschutzeinstellungen",
-    "paramètres",
-    "parametres",
-    "ajustes",
-    "configuración",
-    "configuracion",
-    "impostazioni",
-    "configurazione",
-    "instellingen",
-    "cookievoorkeuren",
-    "aanpassen",
-];

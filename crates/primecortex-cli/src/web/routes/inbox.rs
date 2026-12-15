@@ -2,22 +2,19 @@
 
 use super::*;
 
-/// Default inbox preview length in chars (see [`inbox_preview_chars`]).
-pub(crate) const INBOX_PREVIEW_DEFAULT_CHARS: usize = 600;
-
-/// Default inbox preview length in chars (`600`; env-clamped via
-/// [`inbox_preview_chars`]).
-pub(crate) const INBOX_PREVIEW_CHARS: usize = INBOX_PREVIEW_DEFAULT_CHARS;
+/// Default inbox preview length in chars (`600`, before the
+/// `PRIMECORTEX_INBOX_PREVIEW_CHARS` env override and clamping).
+pub(crate) const INBOX_PREVIEW_CHARS: usize = 600;
 
 /// Effective inbox preview length: `PRIMECORTEX_INBOX_PREVIEW_CHARS`
-/// clamped to `80..=4000`, default [`INBOX_PREVIEW_DEFAULT_CHARS`].
-/// Stored inbox bodies are always complete; only previews use this.
+/// clamped to `80..=4000`, default [`INBOX_PREVIEW_CHARS`]. Stored
+/// inbox bodies are always complete; only previews use this.
 #[must_use]
 pub(crate) fn inbox_preview_chars() -> usize {
     let raw = std::env::var("PRIMECORTEX_INBOX_PREVIEW_CHARS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(INBOX_PREVIEW_DEFAULT_CHARS);
+        .unwrap_or(INBOX_PREVIEW_CHARS);
     clamp_inbox_preview_chars(raw)
 }
 

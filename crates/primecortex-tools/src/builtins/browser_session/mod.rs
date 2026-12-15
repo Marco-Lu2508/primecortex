@@ -56,6 +56,7 @@ mod conn_api;
 mod consent;
 #[cfg(test)]
 mod consent_fixtures;
+mod consent_labels;
 mod frames;
 mod human;
 mod input;
